@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import uuid
@@ -65,6 +66,7 @@ from daimon.testing.watch_fixtures import install_poll_ports
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from pydantic import SecretStr
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import auth_identity, discord_turn_origin
@@ -140,9 +142,12 @@ async def world(db_session_factory: async_sessionmaker[AsyncSession], monkeypatc
 
 
 @asynccontextmanager
-async def turn(world: World, *, human: bool = True, dm: bool = False) -> AsyncIterator[str]:
+async def turn(
+    world: World, *, human: bool = True, dm: bool = False, attended: bool = True
+) -> AsyncIterator[str]:
     """A live Discord turn of the member, in the thread or their `dm`; `human` says whether
-    their own message started it (a routine's turn is not)."""
+    their own message started it (a routine's turn is not) and `attended` whether anyone
+    waits on it (a routine's or a timer's turn is not)."""
     async with discord_turn_origin(
         world.factory,
         world.tenant,
@@ -155,7 +160,11 @@ async def turn(world: World, *, human: bool = True, dm: bool = False) -> AsyncIt
     ) as origin:
         async with world.factory.begin() as db:
             await bind_origin_session(
-                db, origin_id=origin.id, chat_session_id="grant", human_invocation=human
+                db,
+                origin_id=origin.id,
+                chat_session_id="grant",
+                human_invocation=human,
+                attended=attended,
             )
         yield str(origin.id)
 
@@ -427,17 +436,40 @@ async def test_a_batch_is_fenced_by_the_revision_it_read(world: World) -> None:
     assert await write(collection="_feed", doc_id="f", data={"n": 1}, if_revision=1) == 2
 
 
-async def _lock(world: World, writer: LockWriter | None = None) -> None:
+async def _lock(
+    world: World, writer: LockWriter | None = None, *, also: tuple[uuid.UUID, ...] = ()
+) -> None:
+    """Lock `votes` for the member and the `also` accounts."""
     reader = LockReader(
         email="ada@example.com", google_sub="sub", discord_id="123", account_id=world.account.id
+    )
+    guests = tuple(
+        LockReader(email=f"g{n}@example.com", google_sub=f"g{n}", discord_id=f"9{n}", account_id=a)
+        for n, a in enumerate(also)
     )
     async with world.factory.begin() as db:
         page = await store.get_by_slug(db, tenant_id=world.tenant.id, slug="votes")
         assert page is not None
         lock = PageLock(
-            readers=(reader,), until=datetime.now(UTC) + timedelta(days=1), version=1, writer=writer
+            readers=(reader, *guests),
+            until=datetime.now(UTC) + timedelta(days=1),
+            version=1,
+            writer=writer,
         )
         await store.set_lock(db, page, lock, now=datetime.now(UTC))
+
+
+def _chat(world: World) -> AuthIdentity:
+    """The member's chat credential, for the turn `turn` opens."""
+    return auth_identity(
+        world.account.id,
+        world.tenant.id,
+        role=Role.USER,
+        platform="discord",
+        platform_user_id="123",
+        chat_session_id="grant",
+        chat_agent_id=derive_agent_uuid(tenant_id=world.tenant.id, ma_agent_id="agent-bound"),
+    )
 
 
 async def _run(world: World, *, sealed: bool) -> tuple[LockWriter, AuthIdentity]:
@@ -490,21 +522,16 @@ async def test_a_locked_page_serves_its_reader_in_their_dm_or_its_pinned_writer_
         )
         return written.revision
 
-    chat = auth_identity(
-        world.account.id,
-        world.tenant.id,
-        role=Role.USER,
-        platform="discord",
-        platform_user_id="123",
-        chat_session_id="grant",
-        chat_agent_id=derive_agent_uuid(tenant_id=world.tenant.id, ma_agent_id="agent-bound"),
-    )
+    chat = _chat(world)
     await _lock(world)
     with pytest.raises(ToolError, match="No page named"):
         await write(chat)
     async with turn(world) as _:
         with pytest.raises(ToolError, match="No page named"):
             await write(chat)
+    async with turn(world, dm=True, human=False, attended=False) as _:
+        with pytest.raises(ToolError, match="No page named"):
+            await write(chat)  # the reader's DM routine or timer
     async with turn(world, dm=True) as _:
         assert await write(chat) == 1, "the reader's own DM"
     with pytest.raises(ToolError, match="No page named"):
@@ -515,37 +542,164 @@ async def test_a_locked_page_serves_its_reader_in_their_dm_or_its_pinned_writer_
         await write(open_run)
 
 
-async def test_sources_must_be_readable_by_everyone_the_page_names(
+async def _member(world: World) -> uuid.UUID:
+    async with world.factory.begin() as db:
+        return (await make_account(db, tenant=world.tenant)).id
+
+
+async def test_sources_go_only_to_a_locked_page_and_each_reader_must_read_each_one(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A write drawn from channels lands only when each person can read each one now."""
+    """A write drawn from channels lands only on a locked page, when each of its readers can
+    read each channel now; each channel is asked once per reader, and nothing is written
+    otherwise."""
     await put_page(world, access="people")
+    guest = await _member(world)
     readable = {"4241"}
+    asked: list[tuple[uuid.UUID, str]] = []
 
     def member_reads(*_: object) -> object:
-        async def may_read(_account: uuid.UUID, channel: str) -> bool | None:
+        async def may_read(account: uuid.UUID, channel: str) -> bool | None:
+            asked.append((account, channel))
             return channel in readable
 
         return may_read
 
     monkeypatch.setattr(artifact_tools, "member_reads", member_reads)
+    chat = _chat(world)
 
     async def write(*sources: str) -> int:
         written = await write_impl(
-            world.runtime, world.auth, slug="votes", collection="v", doc_id="a", data={},
-            sources=sources,
-        )  # fmt: skip
+            world.runtime, chat, slug="votes", collection="v", doc_id="a", data={}, sources=sources
+        )
         return written.revision
 
-    assert await write("4241") == 1
-    with pytest.raises(ToolError, match="cannot read every source"):
-        await write("4241", "9999")
-    await put_page(world, slug="open")
-    with pytest.raises(ToolError, match="named people"):
+    await _lock(world, also=(guest,))
+    async with turn(world, dm=True) as _:
+        assert await write("4241", "4241") == 1
+        assert sorted(asked) == sorted({(a, "4241") for a in (world.account.id, guest)}), (
+            "a channel named twice is asked once per reader"
+        )
+        with pytest.raises(ToolError, match="cannot read every source"):
+            await write("4241", "9999")
+        monkeypatch.setattr(artifact_tools, "MAX_SOURCE_READERS", 1)
+        with pytest.raises(ToolError, match="at most"):
+            await write("4241")
+        monkeypatch.setattr(artifact_tools, "MAX_SOURCE_READERS", 50)
+        assert await write("4241") == 2, "the refused writes saved nothing"
+    await put_page(world, slug="open", access="people")
+    with pytest.raises(ToolError, match="locked pages"):
         await write_impl(
             world.runtime, world.auth, slug="open", collection="v", doc_id="a", data={},
             sources=["4241"],
         )  # fmt: skip
+
+
+async def test_sources_are_checked_before_the_write_and_fail_when_the_readers_change_or_time_out(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check runs outside the write's transaction, so a reader added while it runs makes
+    the write refuse; one the platform does not answer in time refuses it too."""
+    await put_page(world, access="people")
+    guest, late = await _member(world), await _member(world)
+    await _lock(world, also=(guest,))
+    chat = _chat(world)
+    slow = False
+
+    def member_reads(*_: object) -> object:
+        async def may_read(_account: uuid.UUID, _channel: str) -> bool | None:
+            if slow:
+                await asyncio.sleep(3600)  # stands in for a stuck platform; the timeout cancels it
+            await _lock(world, also=(guest, late))  # the page's readers change meanwhile
+            return True
+
+        return may_read
+
+    monkeypatch.setattr(artifact_tools, "member_reads", member_reads)
+    monkeypatch.setattr(artifact_tools, "SOURCE_CHECK_TIMEOUT", 0.05)
+
+    async def write() -> Written:
+        return await write_impl(
+            world.runtime, chat, slug="votes", collection="v", doc_id="a", data={}, sources=["4241"]
+        )
+
+    async with turn(world, dm=True) as _:
+        with pytest.raises(ToolError, match="readers changed"):
+            await write()
+        slow = True
+        with pytest.raises(ToolError, match="cannot read every source"):
+            await write()
+    async with world.factory() as db:
+        page = await store.get_by_slug(db, tenant_id=world.tenant.id, slug="votes")
+    assert page is not None and page.data_revision == 0, "nothing was written"
+
+
+async def test_a_note_is_written_for_the_callers_own_account_only(world: World) -> None:
+    """A manager's agent writes `_notes/<its person>`, single or in a batch, never another
+    account's note."""
+    await put_page(world, access="people")
+    other = await _member(world)
+    note = {"title": "Files", "items": [{"text": "Brief", "url": "https://example.org/b"}]}
+
+    async def write(account: uuid.UUID, *, batch: bool) -> int:
+        spot = {"collection": "_notes", "doc_id": str(account)}
+        extra = {"writes": [BatchWrite(**spot, data=note)]} if batch else {**spot, "data": note}
+        return (await write_impl(world.runtime, world.auth, slug="votes", **extra)).revision  # type: ignore[arg-type]
+
+    for batch in (False, True):
+        with pytest.raises(ToolError, match="your own account"):
+            await write(other, batch=batch)
+    assert await write(world.account.id, batch=False) == 1
+    assert await write(world.account.id, batch=True) == 2
+
+
+async def test_a_locked_page_is_reached_by_no_admin_and_no_manager_who_is_not_a_reader(
+    world: World,
+) -> None:
+    """An admin's token has no standing on a locked page, and a manager the lock does not
+    name (as after a reader was removed) gets none in their DM."""
+    await put_page(world, access="people")
+    await _lock(world)
+    admin = await _admin_token(world, "artifacts:data")
+    with pytest.raises(ToolError, match="No page named"):
+        await write_impl(
+            world.runtime, admin, slug="votes", collection="_feed", doc_id="f", data={}
+        )
+    assert (await list_impl(world.runtime, admin)).pages == [], "nor does it list it"
+
+    async with world.factory.begin() as db:
+        await db.execute(
+            text(
+                "UPDATE artifacts SET lock = jsonb_set(lock, '{readers}', '[]') WHERE slug = 'votes'"
+            )
+        )
+    async with turn(world, dm=True) as _:
+        with pytest.raises(ToolError, match="No page named"):
+            await write_impl(
+                world.runtime, _chat(world), slug="votes", collection="_feed", doc_id="f", data={}
+            )
+
+
+async def test_a_locked_page_lists_and_changes_settings_only_where_its_readers_dm_is(
+    world: World,
+) -> None:
+    """A reader who manages the page asks in a thread: `artifact_list` omits the page and
+    a settings-only `artifact_publish` reads it as missing. In their own DM both work."""
+    await put_page(world, access="people")
+    await _lock(world)
+    chat = _chat(world)
+    by = PersonCall(agent_id="agent-bound", origin=None)
+
+    async def settings() -> object:
+        return await publish_impl(world.runtime, chat, by=by, slug="votes", title="Votes")
+
+    async with turn(world) as _:
+        assert (await list_impl(world.runtime, chat)).pages == [], "not in a thread"
+        with pytest.raises(ToolError, match="No page named"):
+            await settings()
+    async with turn(world, dm=True) as _:
+        assert [p.slug for p in (await list_impl(world.runtime, chat)).pages] == ["votes"]
+        assert await settings()
 
 
 async def test_an_agent_shares_by_email_only_where_google_sign_in_is_on(world: World) -> None:

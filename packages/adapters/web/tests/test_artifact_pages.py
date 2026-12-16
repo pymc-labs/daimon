@@ -201,36 +201,44 @@ async def test_a_locked_page_opens_for_its_readers_google_account_with_their_not
         for n, p in (("1", t.owner), ("2", t.member))
     )
     now = datetime.now(UTC)
-    token = new_session_token()
+    token, owner_token = new_session_token(), new_session_token()
     async with db_session_factory.begin() as db:
         lock = PageLock(readers=readers, until=now + timedelta(days=1), version=1)
         await artifact_store.set_lock(db, page, lock, now=now)
         note = {"title": "Files", "items": [{"text": "Brief", "url": "https://example.org/b"}]}
         await artifact_store.write_doc(
             db, page, "_notes", str(t.member.account_id), DocumentWrite(data=note), by="op",
-            account_id=None, rule=None, now=now, limits=ArtifactPagesSettings(), private=True,
+            account_id=t.member.account_id, rule=None, now=now, limits=ArtifactPagesSettings(),
+            private=True,
         )  # fmt: skip
-        await web_sessions.create_session(
-            db,
-            token_sha256=token_sha256(token),
-            provider="google",
-            issuer="",
-            subject="sub-2",
-            people=[t.member],
-            ttl=timedelta(days=1),
-            now=now,
-        )
+        for person, sub, cookie in ((t.member, "sub-2", token), (t.owner, "sub-1", owner_token)):
+            await web_sessions.create_session(
+                db,
+                token_sha256=token_sha256(cookie),
+                provider="google",
+                issuer="",
+                subject=sub,
+                people=[person],
+                ttl=timedelta(days=1),
+                now=now,
+            )
 
     async with page_client(db_session_factory, t.member) as client:
         other = await client.get(_path(page))
     async with page_client(db_session_factory) as client:
         client.cookies.set(COOKIE, token, domain="web.example.com")
         shell = await client.get(_path(page))
+    async with page_client(db_session_factory) as client:
+        client.cookies.set(COOKIE, owner_token, domain="web.example.com")
+        theirs = await client.get(_path(page))
 
     assert other.status_code == 404, "a Discord sign-in is not the reader's Google account"
     assert shell.status_code == 200, shell.text
     bridge = json.loads(re.search(r"const bridge = (.*);\n", shell.text).group(1))  # pyright: ignore[reportOptionalMemberAccess]
     assert bridge["notes"] == note and "web.example.com" in bridge["hosts"], bridge
+    assert theirs.status_code == 200, theirs.text
+    seen = json.loads(re.search(r"const bridge = (.*);\n", theirs.text).group(1))  # pyright: ignore[reportOptionalMemberAccess]
+    assert seen["notes"] is None, "another reader of the page never sees the member's note"
 
 
 async def test_the_page_api_refuses_cross_site_calls(

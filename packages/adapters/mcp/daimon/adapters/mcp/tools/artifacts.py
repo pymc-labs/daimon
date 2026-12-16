@@ -12,6 +12,7 @@ only in a reader's own DM, for a reader who manages it, or for its pinned writer
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
@@ -75,6 +76,10 @@ CROSS_PAGE: Final = (
 )
 SOURCE_TTL: Final = timedelta(minutes=15)
 MAX_SOURCES: Final = 20
+MAX_SOURCE_READERS: Final = 50
+SOURCE_CHECK_CALLS: Final = 8  # live platform reads at once
+SOURCE_CHECK_TIMEOUT: Final = 30  # seconds for the whole check
+SOURCES_CHANGED: Final = "The page's readers changed while checking `sources`; nothing was written."
 DEFAULT_QUERY_LIMIT: Final = 100
 WriteMode = Literal["set", "merge", "update"]
 _MENTION: Final = re.compile(r"<@[!&]?(\w+)>\Z")
@@ -266,7 +271,8 @@ async def _lock_role(
     runtime: McpRuntime, db: AsyncSession, auth: AuthIdentity, artifact: ArtifactRow, lock: PageLock
 ) -> access.Role:
     """A locked page's tools serve a reader who manages it, in their own DM or as its writer:
-    a live run of the pinned version, run as them, until the lock's `until`."""
+    a live run of the pinned version, run as them, until the lock's `until`. The DM turn is
+    one a person asked, never a routine's or a timer's."""
     role = access.role_of(artifact, auth.account_id, is_admin=False, visitor=False)
     if not access.can_edit(role) or all(r.account_id != auth.account_id for r in lock.readers):
         return "none"
@@ -290,27 +296,56 @@ async def _lock_role(
         )
     place = await call_place(runtime, auth)
     own_dm = place.entry == "turn" and place.kind == "dm" and place.person == auth.account_id
-    return role if own_dm else "none"
+    return role if own_dm and place.attended else "none"
+
+
+async def _caller_role(
+    runtime: McpRuntime, db: AsyncSession, auth: AuthIdentity, caller: Caller, artifact: ArtifactRow
+) -> access.Role:
+    """The caller's role for a tool that lists or changes the page's settings: a locked
+    page's goes by the lock's place rule, as `_usable`'s does."""
+    if artifact.lock is not None:
+        return await _lock_role(runtime, db, auth, artifact, artifact.lock)
+    return _role(artifact, auth, caller)
+
+
+def _source_readers(artifact: ArtifactRow) -> frozenset[uuid.UUID] | None:
+    """Who a locked page admits, the people `sources` must be readable by; None unlocked."""
+    return None if artifact.lock is None else frozenset(r.account_id for r in artifact.lock.readers)
 
 
 async def _check_sources(
     runtime: McpRuntime, artifact: ArtifactRow, sources: Sequence[str]
-) -> None:
-    """A write drawn from chat channels lands only where everyone the page names can read
-    each of them now, through their chat account; one the platform cannot vouch for fails."""
-    if not sources:
-        return
-    if artifact.access != "people" or len(sources) > MAX_SOURCES:
-        raise ToolError(f"`sources` is for pages shared with named people: 1-{MAX_SOURCES} ids.")
-    lock = artifact.lock
-    accounts = [r.account_id for r in lock.readers] if lock else access.readers(artifact)
+) -> frozenset[uuid.UUID]:
+    """A write drawn from chat channels lands only on a locked page whose every reader can
+    read each of them now, through their chat account; one the platform cannot vouch for
+    fails. Each channel is asked once per reader, a few at a time, within a time limit.
+    Returns the readers it checked."""
+    readers = _source_readers(artifact)
+    if readers is None or not 1 <= len(sources) <= MAX_SOURCES:
+        raise ToolError(f"`sources` is for locked pages: 1-{MAX_SOURCES} ids.")
+    if len(readers) > MAX_SOURCE_READERS:
+        raise ToolError(f"`sources` is checked for at most {MAX_SOURCE_READERS} readers.")
     may_read = member_reads(runtime.session_factory, runtime.settings, artifact.tenant_id)
-    for account in dict.fromkeys(accounts):
-        for channel in sources:
-            if await may_read(account, channel) is not True:
-                raise ToolError(
-                    "Someone the page is shared with cannot read every source; nothing was written."
-                )
+    turns = asyncio.Semaphore(SOURCE_CHECK_CALLS)
+
+    async def reads(account: uuid.UUID, channel: str) -> bool:
+        async with turns:
+            return await may_read(account, channel) is True
+
+    refusal = ToolError(
+        "Someone the page is shared with cannot read every source; nothing was written."
+    )
+    try:
+        async with asyncio.timeout(SOURCE_CHECK_TIMEOUT):
+            results = await asyncio.gather(
+                *(reads(a, c) for c in dict.fromkeys(sources) for a in readers)
+            )
+    except TimeoutError as exc:
+        raise refusal from exc
+    if not all(results):
+        raise refusal
+    return readers
 
 
 def _is_email(ref: str) -> bool:
@@ -474,8 +509,9 @@ async def publish_impl(
     with refusals():
         async with runtime.session_factory.begin() as db:
             existing = await store.get_by_slug(db, tenant_id=auth.tenant_id, slug=slug)
+            role: access.Role = "none"
             if existing is not None:
-                role = _role(existing, auth, caller)
+                role = await _caller_role(runtime, db, auth, caller, existing)
                 if not access.can_use_with_tools(existing, role):
                     raise ToolError(NO_PAGE.format(slug=slug))
             fields: dict[str, object] = {
@@ -543,8 +579,9 @@ async def publish_impl(
                 if existing is None:
                     raise ToolError("A new page needs an upload: call artifact_upload_url first.")
                 saved = await _change_settings(
-                    db, caller, auth, existing, change, title=title, new_link=new_link, now=now
-                )
+                    db, caller, auth, existing, change, role=role, title=title,
+                    new_link=new_link, now=now,
+                )  # fmt: skip
             return await _page(db, auth, caller, saved)
 
 
@@ -555,6 +592,7 @@ async def _change_settings(
     artifact: ArtifactRow,
     change: access.PageChange,
     *,
+    role: access.Role,
     title: str | None,
     new_link: bool,
     now: datetime,
@@ -564,7 +602,6 @@ async def _change_settings(
         change = change.model_copy(update={"title": title}, deep=False)
     if not change.model_fields_set and not new_link:
         raise ToolError("Nothing to change: pass an upload to republish or a setting to change.")
-    role = _role(artifact, auth, caller)
     saved = artifact
     if change.model_fields_set:
         saved = await store.update_settings(
@@ -587,7 +624,11 @@ async def list_impl(runtime: McpRuntime, auth: AuthIdentity) -> Pages:
         visible = await store.list_visible(
             db, tenant_id=auth.tenant_id, account_id=auth.account_id, is_admin=caller.is_admin
         )
-        usable = [a for a in visible if access.can_use_with_tools(a, _role(a, auth, caller))]
+        usable = [
+            a
+            for a in visible
+            if access.can_use_with_tools(a, await _caller_role(runtime, db, auth, caller, a))
+        ]
         return Pages(pages=await _pages(db, auth, caller, usable))
 
 
@@ -716,6 +757,12 @@ async def write_impl(
             writes = [
                 documents.BatchWrite(collection=collection, doc_id=doc_id, data=data, mode=mode)
             ]
+    checked = None
+    if sources:
+        # Live platform reads run before the write transaction holds a connection.
+        async with runtime.session_factory() as db:
+            first, _ = await _usable(runtime, db, auth, slug)
+        checked = await _check_sources(runtime, first, sources)
     with refusals():
         async with runtime.session_factory.begin() as db:
             artifact, role = await _usable(runtime, db, auth, slug)
@@ -723,7 +770,8 @@ async def write_impl(
                 await store.visible_outside_workspace(db, artifact)
             ):
                 raise ToolError(CROSS_PAGE)
-            await _check_sources(runtime, artifact, sources)
+            if sources and _source_readers(artifact) != checked:
+                raise ToolError(SOURCES_CHANGED)
             if writes is not None:
                 revision = await store.write_docs(
                     db,
@@ -946,11 +994,11 @@ _DOC: Final = {
         is deleted (also from `_events`). Or pass `writes` (up to 500 of {collection, doc_id,
         data, mode}) for one change that saves all or nothing. `if_revision` saves only if
         the data is still at that revision (from artifact_db_query), else fails. `sources`
-        names the chat channels the data came from: on a "people" page it saves only if
-        everyone named can read each one.
+        names the chat channels the data came from: only a locked page takes them, and it
+        saves only if every reader of the page can read each one.
         Page code cannot see collections starting with `_`. If you manage the page, write
-        private ones (`_feed`) and `_notes/<account id>`: {title, items: [{text, url}]}, https
-        links the page shows that one person. If people outside the team can read the page,
+        private ones (`_feed`) and `_notes/<your account id>`: {title, items: [{text, url}]},
+        https links the page shows you. If people outside the team can read the page,
         write nothing internal to it; when an event from such a page woke you, you cannot
         write to one. Returns the new data revision.
         """

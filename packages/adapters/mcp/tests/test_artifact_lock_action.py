@@ -21,7 +21,7 @@ from daimon.core.config import ArtifactPagesSettings, Settings
 from daimon.core.mcp_tool_call import McpToolSession
 from daimon.core.membership import Membership
 from daimon.core.stores import artifact_pages as store
-from daimon.core.stores import workflows
+from daimon.core.stores import workflow_runs, workflows
 from daimon.core.stores.domain import LockReader, LockWriter, PageLock, Role
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.workflows import engine
@@ -101,13 +101,11 @@ async def _action(
     return {"sent": True, "result": result}
 
 
-async def test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The run of the version the lock pins, run as a reader who manages the page, writes
-    a fenced batch drawn from a channel everyone can read; an unpinned workflow's run, or
-    a step credential for someone else, is refused as if the page did not exist."""
-    world = await make_world(db_session, {"a": WRITE, "q": QUERY}, "a", spec_fields=SEALED)
+async def _locked_feed(
+    world: World, *, until: timedelta = timedelta(days=1)
+) -> tuple[uuid.UUID, workflows.WorkflowRow]:
+    """The page `feed`, locked for its owner and `other`, an editor who is also a reader, to
+    the pinned version of the world's workflow; returns `other` and an unpinned workflow."""
     async with world.sm.begin() as db:
         tenant = await get_tenant(db, world.tenant_id)
         assert tenant is not None
@@ -115,7 +113,7 @@ async def test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page(
         page = await store.publish(
             db, tenant_id=world.tenant_id, agent_id="ag_1", account_id=world.owner,
             is_admin=False, slug="feed", title="Feed", html="<p>feed</p>",
-            change=PageChange(access="people", people=(other,)), origin=None, new_link=False,
+            change=PageChange(access="people", editors=(other,)), origin=None, new_link=False,
             now=datetime.now(UTC), limits=ArtifactPagesSettings(),
         )  # fmt: skip
         flow = await workflows.create_workflow(
@@ -135,27 +133,46 @@ async def test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page(
         guest = LockReader(
             email="bo@example.com", google_sub="bo", discord_id="2", account_id=other
         )
+        now = datetime.now(UTC)
         await store.set_lock(
             db, page,
             PageLock(
-                readers=(reader, guest), until=datetime.now(UTC) + timedelta(days=1), version=1,
+                readers=(reader, guest), until=now + until, version=1,
                 writer=LockWriter(workflow_id=world.workflow_id, version=1),
             ),
-            now=datetime.now(UTC),
+            now=now - timedelta(days=2),
         )  # fmt: skip
-    readable = {"4241"}
+    return other, flow
 
+
+def _batch(n: str = "ab") -> dict[str, Any]:
+    rows = [{"collection": "_feed", "doc_id": c, "data": {"n": c}} for c in n]
+    return {"slug": "feed", "writes": rows, "if_revision": 0, "sources": ["4241"]}
+
+
+def _readable(monkeypatch: pytest.MonkeyPatch) -> None:
     def member_reads(*_: object) -> object:
         async def may_read(_account: uuid.UUID, channel: str) -> bool:
-            return channel in readable
+            return channel == "4241"
 
         return may_read
 
     monkeypatch.setattr(artifact_tools, "member_reads", member_reads)
-    runtime = _runtime(world)
 
-    rows = [{"collection": "_feed", "doc_id": n, "data": {"n": n}} for n in "ab"]
-    batch = {"slug": "feed", "writes": rows, "if_revision": 0, "sources": ["4241"]}
+
+async def test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The run of the version the lock pins, run as a reader who manages the page, writes
+    a fenced batch drawn from a channel everyone can read; an unpinned workflow's run, or
+    a step credential for another reader who manages the page, is refused as if the page
+    did not exist."""
+    world = await make_world(db_session, {"a": WRITE, "q": QUERY}, "a", spec_fields=SEALED)
+    other, flow = await _locked_feed(world)
+    _readable(monkeypatch)
+    runtime = _runtime(world)
+    batch = _batch()
+
     await world.grant_all()
     run = await world.run(run_as_account_id=world.owner)
     wrote = await world.claim(run.id, "a")
@@ -180,3 +197,48 @@ async def test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page(
     for auth in (await _step_auth(unpinned, world.owner), as_other):
         with pytest.raises(ToolError, match="No page named"):
             await _action(runtime, auth, "artifact_db_write", batch)
+
+
+async def test_a_run_writes_only_while_it_runs_live_and_the_lock_has_not_ended(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pinned workflow's run is refused once its lock's `until` has passed, once it is
+    no longer running, and when it is a test run."""
+    world = await make_world(db_session, {"a": WRITE, "q": QUERY}, "a", spec_fields=SEALED)
+    await _locked_feed(world)
+    _readable(monkeypatch)
+    runtime = _runtime(world)
+    await world.grant_all()
+
+    async def attempt(**kw: Any) -> dict[str, Any]:
+        run = await world.run(run_as_account_id=world.owner, **kw)
+        return await _action(
+            runtime, _step(world, world.owner, await world.claim(run.id, "a")),
+            "artifact_db_write", _batch(),
+        )  # fmt: skip
+
+    assert (await attempt())["result"]["revision"] == 1, "a live, running run writes"
+    with pytest.raises(ToolError, match="No page named"):
+        await attempt(mode="test")
+    run = await world.run(run_as_account_id=world.owner)
+    claimed = await world.claim(run.id, "a")
+    async with world.sm.begin() as db:
+        await workflow_runs.update_run(db, run.id, status="cancelled")
+    with pytest.raises(ToolError, match="No page named"):
+        # The step's own gate refuses a run that is no longer running first; the page's
+        # lock must refuse it on its own.
+        await artifact_tools.write_impl(
+            runtime, _step(world, world.owner, claimed), slug="feed",
+            collection="_feed", doc_id="c", data={},
+        )  # fmt: skip
+
+
+async def test_a_run_is_refused_once_its_locks_until_has_passed(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = await make_world(db_session, {"a": WRITE, "q": QUERY}, "a", spec_fields=SEALED)
+    await _locked_feed(world, until=timedelta(seconds=-1))
+    _readable(monkeypatch)
+    runtime = _runtime(world)
+    with pytest.raises(ToolError, match="No page named"):
+        await _action(runtime, await _step_auth(world, world.owner), "artifact_db_write", _batch())
