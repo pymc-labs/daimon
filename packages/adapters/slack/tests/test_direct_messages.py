@@ -6,6 +6,8 @@ Admission, the live role lookup and the DM store are patched on the module.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from collections.abc import AsyncIterator
 from functools import partial
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -363,6 +365,31 @@ def _marks(call: AsyncMock) -> list[str]:
     return [item.kwargs["timestamp"] for item in call.await_args_list]
 
 
+@contextlib.asynccontextmanager
+async def _first_held_at_its_mark(client: MagicMock) -> AsyncIterator[None]:
+    """Hold the first message at its mark until the block ends.
+
+    What the block sends joins that burst however long the lookups before the mark took,
+    and the quiet gap then counts from the last message the block sent.
+    """
+    marked, release = asyncio.Event(), asyncio.Event()
+
+    async def mark(**_: Any) -> None:
+        if not marked.is_set():
+            marked.set()
+            await release.wait()
+
+    client.reactions_add.side_effect = mark
+    try:
+        await asyncio.wait_for(marked.wait(), 5)
+    except TimeoutError:
+        raise AssertionError("the first message was never marked") from None
+    try:
+        yield
+    finally:
+        release.set()
+
+
 async def test_a_burst_of_dms_is_one_turn_after_the_quiet_gap(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -370,19 +397,20 @@ async def test_a_burst_of_dms_is_one_turn_after_the_quiet_gap(
     first = asyncio.create_task(
         dm_module.handle_direct_message(runtime, _dm("one", "1.1"), team_id=_TEAM)
     )
-    await asyncio.sleep(0.1)
-    await dm_module.handle_direct_message(runtime, _dm("two", "1.2"), team_id=_TEAM)
-    await asyncio.sleep(0.05)
-    assert _marks(client.reactions_add) == ["1.1", "1.2"], "marked as soon as each arrives"
+    async with _first_held_at_its_mark(client):
+        await dm_module.handle_direct_message(runtime, _dm("two", "1.2"), team_id=_TEAM)
+        assert _marks(client.reactions_add) == ["1.1", "1.2"], "marked as soon as each arrives"
+    await asyncio.sleep(0.05)  # part of the quiet gap passes with nothing new
     reply.assert_not_awaited()
-    await asyncio.sleep(0.15)
     await dm_module.handle_direct_message(runtime, _dm("three", "1.3"), team_id=_TEAM)
     await first
     reply.assert_awaited_once()
     kwargs = reply.await_args.kwargs
     assert kwargs["text"] == "one\n\ntwo\n\nthree"
     assert (kwargs["message_id"], kwargs["merged_message_ids"]) == ("1.1", ("1.2", "1.3"))
-    assert _marks(client.reactions_remove) == ["1.1", "1.2", "1.3"], "cleared after the turn"
+    assert sorted(_marks(client.reactions_remove)) == ["1.1", "1.2", "1.3"], (
+        "cleared after the turn"
+    )
     client.chat_postMessage.assert_awaited_once()
 
 
@@ -420,15 +448,6 @@ async def test_a_debounce_of_zero_answers_each_dm_at_once(
     await dm_module.handle_direct_message(runtime, _dm("again", "4.2"), team_id=_TEAM)
     assert [call.kwargs["text"] for call in reply.await_args_list] == ["hello", "again"]
     client.reactions_add.assert_not_awaited()
-
-
-async def _in_its_wait(client: MagicMock) -> None:
-    """Let the first message reach its wait, so the next one joins it there."""
-    for _ in range(200):
-        if client.reactions_add.await_count:
-            return
-        await asyncio.sleep(0.01)
-    raise AssertionError("the first message never started waiting")
 
 
 async def test_messages_sent_during_a_turn_are_answered_together_by_the_next(
@@ -513,12 +532,12 @@ async def test_a_failed_turn_takes_the_eyes_off_the_burst(
     first = asyncio.create_task(
         dm_module.handle_direct_message(runtime, _dm("one", "5.1"), team_id=_TEAM)
     )
-    await _in_its_wait(client)
-    await dm_module.handle_direct_message(runtime, _dm("two", "5.2"), team_id=_TEAM)
+    async with _first_held_at_its_mark(client):
+        await dm_module.handle_direct_message(runtime, _dm("two", "5.2"), team_id=_TEAM)
     await first
     assert len(_notices(client)) == 1, "one notice for the failed turn, no second one"
     assert dm_module._NOT_SENT not in _notices(client), "the failure's own notice tells it"  # pyright: ignore[reportPrivateUsage]
-    assert _marks(client.reactions_remove) == ["5.1", "5.2"], "both marks come off"
+    assert sorted(_marks(client.reactions_remove)) == ["5.1", "5.2"], "both marks come off"
 
 
 async def test_an_unhandled_error_tells_the_rest_of_the_burst_it_was_not_sent(
@@ -531,13 +550,13 @@ async def test_an_unhandled_error_tells_the_rest_of_the_burst_it_was_not_sent(
     first = asyncio.create_task(
         dm_module.handle_direct_message(runtime, _dm("one", "6.1"), team_id=_TEAM)
     )
-    await _in_its_wait(client)
-    await dm_module.handle_direct_message(runtime, _dm("yes", "6.2"), team_id=_TEAM)
+    async with _first_held_at_its_mark(client):
+        await dm_module.handle_direct_message(runtime, _dm("yes", "6.2"), team_id=_TEAM)
     with pytest.raises(RuntimeError):
         await first
     reply.assert_awaited_once()
     assert _notices(client) == [dm_module._NOT_SENT], "one notice for both messages"  # pyright: ignore[reportPrivateUsage]
-    assert _marks(client.reactions_remove) == ["6.1", "6.2"], "both marks come off"
+    assert sorted(_marks(client.reactions_remove)) == ["6.1", "6.2"], "both marks come off"
 
 
 async def test_a_failed_lookup_tells_the_whole_burst_once(
