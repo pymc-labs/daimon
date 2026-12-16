@@ -2526,7 +2526,7 @@ class ArtifactPagesSettings(BaseModel):
             "Google Workspace domains of the organization that owns the listed workspaces, "
             "comma-separated (`example.com`). A Google account of one, signing in on the page "
             "site, opens the workspaces' pages as a member does, managing none. Needs "
-            "`DAIMON_WEB__ARTIFACT_SITE_URL` and a list of workspaces, not `*`."
+            "the page site and a list of workspaces, not `*`."
         ),
     )
 
