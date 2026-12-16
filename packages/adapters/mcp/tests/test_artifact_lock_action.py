@@ -1,4 +1,5 @@
-"""A locked page's writer: an Action step's own `artifact_db_write`, signed for its run."""
+"""A locked page's writer: an Action step's own `artifact_db_write`, signed for its run, gets
+data back, as the engine sees it."""
 
 from __future__ import annotations
 
@@ -6,28 +7,50 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.middleware import capability_gate
 from daimon.adapters.mcp.tools import artifacts as artifact_tools
-from daimon.adapters.mcp.tools.artifacts import write_impl
+from daimon.adapters.mcp.tools.artifacts import register_artifact_tools
 from daimon.core.artifact_pages.access import PageChange
-from daimon.core.artifact_pages.documents import BatchWrite
 from daimon.core.config import ArtifactPagesSettings, Settings
+from daimon.core.mcp_tool_call import McpToolSession
 from daimon.core.membership import Membership
 from daimon.core.stores import artifact_pages as store
 from daimon.core.stores import workflows
 from daimon.core.stores.domain import LockReader, LockWriter, PageLock, Role
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.workflows import engine
+from daimon.core.workflows.spec import ActionNode
+from daimon.core.workflows.taint import untrusted_output
 from daimon.testing.factories import make_account
 from daimon.testing.workflows import World, make_world
+from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from sqlalchemy.ext.asyncio import AsyncSession
 
 SEALED = {"sealed": True, "visibility": "private"}
-WRITE = {"kind": "action", "tool": "daimon-mcp/artifact_db_write", "args": {"slug": "feed"}}
+WRITE = {
+    "kind": "action", "tool": "daimon-mcp/artifact_db_write", "args": {"slug": "feed"}, "next": "q"
+}  # fmt: skip
+QUERY = {"kind": "action", "tool": "daimon-mcp/artifact_db_query", "args": {"slug": "feed"}}
+
+
+class _Seat(Middleware):
+    """Seats the step's credential, as the identity middleware does for its token."""
+
+    def __init__(self, auth: AuthIdentity) -> None:
+        self._auth = auth
+
+    async def on_call_tool(self, context: MiddlewareContext[Any], call_next: CallNext) -> Any:
+        assert context.fastmcp_context is not None
+        await context.fastmcp_context.set_state("auth", self._auth, serializable=False)
+        return await call_next(context)
 
 
 def _runtime(world: World) -> SimpleNamespace:
@@ -45,16 +68,37 @@ def _runtime(world: World) -> SimpleNamespace:
     )
 
 
-async def _step_auth(world: World, account: uuid.UUID) -> AuthIdentity:
+def _step(world: World, account: uuid.UUID, claimed: Any) -> AuthIdentity:
     """The one-call credential `McpToolClient._own_token` signs: the run-as person, the run
     and its running Action step."""
-    await world.grant_all()
-    run = await world.run(run_as_account_id=account)
-    claimed = await world.claim(run.id, "a")
     return AuthIdentity(
         account_id=account, tenant_id=world.tenant_id, role=Role.USER,
-        workflow_run_id=run.id, execution_id=claimed.step.id, action_step=True,
+        workflow_run_id=claimed.step.run_id, execution_id=claimed.step.id, action_step=True,
     )  # fmt: skip
+
+
+async def _step_auth(world: World, account: uuid.UUID) -> AuthIdentity:
+    await world.grant_all()
+    run = await world.run(run_as_account_id=account)
+    return _step(world, account, await world.claim(run.id, "a"))
+
+
+async def _action(
+    runtime: Any, auth: AuthIdentity, tool: str, args: dict[str, Any]
+) -> dict[str, Any]:
+    """The step's output: the real tool behind the step's gate, read as the engine reads it."""
+    assert await capability_gate.step_refusal(runtime, auth, tool, args) is None
+    mcp = FastMCP("t")
+    mcp.add_middleware(_Seat(auth))
+    register_artifact_tools(mcp, runtime)
+    async with Client(mcp) as client:
+        raw = await client.call_tool_mcp(tool, args)
+    if raw.isError:
+        raise ToolError(str(raw.content))
+    sent = raw.model_dump(mode="json", by_alias=True, exclude_none=True)
+    session = SimpleNamespace(call_tool_result=AsyncMock(return_value=sent))
+    result = await McpToolSession.call_tool(session, tool, args)  # type: ignore[arg-type]
+    return {"sent": True, "result": result}
 
 
 async def test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page(
@@ -63,7 +107,7 @@ async def test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page(
     """The run of the version the lock pins, run as a reader who manages the page, writes
     a fenced batch drawn from a channel everyone can read; an unpinned workflow's run, or
     a run as someone else, is refused as if the page did not exist."""
-    world = await make_world(db_session, {"a": WRITE}, "a", spec_fields=SEALED)
+    world = await make_world(db_session, {"a": WRITE, "q": QUERY}, "a", spec_fields=SEALED)
     async with world.sm.begin() as db:
         tenant = await get_tenant(db, world.tenant_id)
         assert tenant is not None
@@ -110,21 +154,27 @@ async def test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page(
     monkeypatch.setattr(artifact_tools, "member_reads", member_reads)
     runtime = _runtime(world)
 
-    async def write(auth: AuthIdentity) -> int:
-        assert await capability_gate.step_refusal(runtime, auth, "artifact_db_write", {}) is None  # type: ignore[arg-type]
-        rows = [BatchWrite(collection="_feed", doc_id=n, data={"n": n}) for n in "ab"]
-        written = await write_impl(
-            runtime,  # type: ignore[arg-type]
-            auth,
-            slug="feed",
-            writes=rows,
-            if_revision=0,
-            sources=["4241"],  # type: ignore[arg-type]
-        )
-        return written.revision
-
-    assert await write(await _step_auth(world, world.owner)) == 1, "the pinned writer"
+    rows = [{"collection": "_feed", "doc_id": n, "data": {"n": n}} for n in "ab"]
+    batch = {"slug": "feed", "writes": rows, "if_revision": 0, "sources": ["4241"]}
+    await world.grant_all()
+    run = await world.run(run_as_account_id=world.owner)
+    wrote = await world.claim(run.id, "a")
+    written = await _action(runtime, _step(world, world.owner, wrote), "artifact_db_write", batch)
+    assert written == {"sent": True, "result": {"revision": 1, "deleted": False}}, (
+        "the pinned writer"
+    )
+    await world.execute(wrote, engine.Succeeded(written))
+    asked = await world.claim(run.id, "q")
+    query = {"slug": "feed", "collection": "_feed"}
+    read = await _action(runtime, _step(world, world.owner, asked), "artifact_db_query", query)
+    docs = read["result"]["documents"]
+    assert read == {"sent": True, "result": {"revision": 1, "documents": docs}}, "data, not text"
+    assert [(d["id"], d["data"], d["revision"]) for d in docs] == [
+        ("a", {"n": "a"}, 1), ("b", {"n": "b"}, 1)
+    ]  # fmt: skip
+    for node in (WRITE, QUERY):
+        assert untrusted_output(ActionNode.model_validate(node)), "outside input, as read_window"
     unpinned = replace(world, workflow_id=flow.id)
     for auth in (await _step_auth(unpinned, world.owner), await _step_auth(world, other)):
         with pytest.raises(ToolError, match="No page named"):
-            await write(auth)
+            await _action(runtime, auth, "artifact_db_write", batch)

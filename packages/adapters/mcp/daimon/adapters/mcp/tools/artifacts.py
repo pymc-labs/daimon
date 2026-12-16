@@ -630,7 +630,8 @@ async def query_impl(
     limit: int | None,
     doc_id: str | None = None,
 ) -> str:
-    """Documents in creation order unless `order_by`; one document by `doc_id`."""
+    """Documents in creation order unless `order_by`; one document by `doc_id`. Plain JSON
+    for an Action step, else wrapped as untrusted for a chat agent."""
     await _admit(runtime, auth, DATA_SCOPE)
     limits = runtime.settings.artifact_pages
     with refusals():
@@ -675,6 +676,9 @@ async def query_impl(
         },
         ensure_ascii=False,
     )
+    if auth.action_step:
+        # A workflow's Action gets data back; the engine counts it as outside input.
+        return body
     return render_untrusted(
         body,
         source="artifact_data",
@@ -1032,7 +1036,10 @@ def register_artifact_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         by = await person_call(runtime, auth, origin_context_id)
         return await source_impl(runtime, auth, by=by, slug=slug, version=version)
 
-    @mcp.tool(description=_DOC["artifact_db_query"], tags=scope_tags(DATA_SCOPE))
+    # No output schema: an Action step's JSON text reaches the engine as an object.
+    @mcp.tool(
+        description=_DOC["artifact_db_query"], tags=scope_tags(DATA_SCOPE), output_schema=None
+    )
     async def artifact_db_query(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         slug: str,

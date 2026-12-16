@@ -688,6 +688,10 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     ),
     "A seal needs an admin's approval": _W
     + "test_validate_rules.py::test_a_seal_needs_an_admins_grant",
+    "Such Actions get data back": (
+        "packages/adapters/mcp/tests/test_artifact_lock_action.py::"
+        "test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page",
+    ),
     "can pin one sealed version": (
         "packages/adapters/mcp/tests/test_artifact_lock_action.py::"
         "test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page",
