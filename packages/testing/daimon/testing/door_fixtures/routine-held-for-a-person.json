@@ -1,0 +1,47 @@
+{
+  "aud_sha": "qLBSCHLsOJBGeECZFTYI4pCK3TC6BHul_zi7lWGA7q8",
+  "audience": "acme-records",
+  "claims": {
+    "agent": "00000000-0000-4000-8000-0000000000a3",
+    "agent_name": "Helper",
+    "aud": "acme-records",
+    "aud_sha": "qLBSCHLsOJBGeECZFTYI4pCK3TC6BHul_zi7lWGA7q8",
+    "channel": "room-1",
+    "exp": 1797206520,
+    "iat": 1797206400,
+    "iss": "daimon-examples",
+    "jti": "example-010",
+    "owner": "chat:user-1",
+    "policy_rev": 1,
+    "rev": "e1a6f60c7e8c4278923f73cc598d813d6a4d9976db84b537db4407b6d0ee58fb",
+    "room": "team",
+    "routine": "00000000-0000-4000-8000-0000000000b1",
+    "routine_name": "Weekly add",
+    "spaces": [
+      "alpha"
+    ],
+    "ws": "chat:workspace-1"
+  },
+  "document": "{\"attended\":false,\"chat_rooms\":[\"chat:workspace-1:room-1\"],\"closed_threads\":[],\"entry\":\"routine\",\"facts_generation\":1,\"open_threads\":null,\"person\":{},\"place\":\"space\",\"policy_rev\":1,\"proof\":{\"by\":\"routine\",\"id\":\"00000000-0000-4000-8000-0000000000c1\",\"kind\":\"gate_off\",\"op\":\"dtOQMn-X2_igRmA5rzxlve1yagehs16OcI0q4mwRFaA\"},\"readers\":[\"user-1\"],\"reason\":\"every viewer holds this Space's roles\",\"room\":\"room-1\",\"server\":\"acme-records\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"}],\"thread\":null,\"unlisted_threads\":\"open\",\"v\":1}",
+  "expected": {
+    "needs_a_person": true,
+    "outcome": "accepted",
+    "place": "space",
+    "proof": "gate_off",
+    "spaces": [
+      "alpha"
+    ],
+    "stage": "approval",
+    "vendor_calls": 0,
+    "write_refused": true
+  },
+  "issuer": "daimon-examples",
+  "name": "routine-held-for-a-person",
+  "path": "/mcp",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
+  "request_body": "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":1,\"params\":{\"name\":\"records_publish\",\"arguments\":{\"table\":\"launches\",\"post\":\"Beta is out\"},\"_meta\":{\"daimon/audience\":\"{\\\"attended\\\":false,\\\"chat_rooms\\\":[\\\"chat:workspace-1:room-1\\\"],\\\"closed_threads\\\":[],\\\"entry\\\":\\\"routine\\\",\\\"facts_generation\\\":1,\\\"open_threads\\\":null,\\\"person\\\":{},\\\"place\\\":\\\"space\\\",\\\"policy_rev\\\":1,\\\"proof\\\":{\\\"by\\\":\\\"routine\\\",\\\"id\\\":\\\"00000000-0000-4000-8000-0000000000c1\\\",\\\"kind\\\":\\\"gate_off\\\",\\\"op\\\":\\\"dtOQMn-X2_igRmA5rzxlve1yagehs16OcI0q4mwRFaA\\\"},\\\"readers\\\":[\\\"user-1\\\"],\\\"reason\\\":\\\"every viewer holds this Space's roles\\\",\\\"room\\\":\\\"room-1\\\",\\\"server\\\":\\\"acme-records\\\",\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]},\\\"standing\\\":\\\"member\\\"}],\\\"thread\\\":null,\\\"unlisted_threads\\\":\\\"open\\\",\\\"v\\\":1}\",\"daimon/arguments\":\"{\\\"table\\\":\\\"launches\\\",\\\"post\\\":\\\"Beta is out\\\"}\"}}}",
+  "server_name": "acme-records",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJhdWQiOiJhY21lLXJlY29yZHMiLCJpYXQiOjE3OTcyMDY0MDAsImV4cCI6MTc5NzIwNjUyMCwiYWdlbnQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwYTMiLCJhZ2VudF9uYW1lIjoiSGVscGVyIiwid3MiOiJjaGF0OndvcmtzcGFjZS0xIiwiY2hhbm5lbCI6InJvb20tMSIsInJvb20iOiJ0ZWFtIiwicm91dGluZSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDBiMSIsInJldiI6ImUxYTZmNjBjN2U4YzQyNzg5MjNmNzNjYzU5OGQ4MTNkNmE0ZDk5NzZkYjg0YjUzN2RiNDQwN2I2ZDBlZTU4ZmIiLCJyb3V0aW5lX25hbWUiOiJXZWVrbHkgYWRkIiwib3duZXIiOiJjaGF0OnVzZXItMSIsImF1ZF9zaGEiOiJxTEJTQ0hMc09KQkdlRUNaRlRZSTRwQ0szVEM2Qkh1bF96aTdsV0dBN3E4Iiwic3BhY2VzIjpbImFscGhhIl0sInBvbGljeV9yZXYiOjEsImp0aSI6ImV4YW1wbGUtMDEwIn0.tEaM4Q1Ty89Ei2Ll5IOzl-yb5yj_k6Xhryc3yMgs6KPtPwT5QqikhK6mXUMdAvDeC9wowKPkIBrk_5A9NPnyBQ",
+  "verify_at": 1797206401,
+  "why": "an unattended routine's write of a tool that needs a person: refused by the receiver, which never accepts gate_off by: routine for it"
+}

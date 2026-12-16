@@ -2,9 +2,12 @@
 # Guard the public repo against private material.
 #
 # This repo is public. A handful of things must never appear in it: the name of
-# the companion planning repo, production hostnames and cloud project ids, paths
-# into the planning directory (symlinked in and gitignored), internal phase
-# designators, people's home-directory paths, and the names of real customers.
+# the companion planning repo, paths into the planning directory (symlinked in
+# and gitignored), internal phase designators, people's home-directory paths,
+# and the names of real customers.
+#
+# Production hostnames and cloud project ids are checked by the maintainers
+# outside this repo, so their patterns are not published here.
 #
 # Customer names cannot be listed here without publishing them, so that rule
 # reads a private pattern list supplied from outside the repo (see
@@ -135,23 +138,21 @@ redact() {
     done
 }
 
-# report <rule> <explanation> <extended-regex> [trees...]
+# report <rule> <explanation> <extended-regex> <trees...>
 report() {
     local rule="$1" why="$2" pattern="$3" hits
     shift 3
-    local trees=("$@")
-    [[ ${#trees[@]} -eq 0 ]] && trees=("${CODE_TREES[@]}")
-    hits=$(scan -E "$pattern" -- "${trees[@]}")
+    if [[ $# -eq 0 ]]; then
+        echo "FAIL [$rule] names no trees to scan"
+        exit 1
+    fi
+    hits=$(scan -E "$pattern" -- "$@")
     [[ -n "$hits" ]] && fail "$rule" "$why" "$hits"
 }
 
 report "private-repo-name" \
     "the companion planning repo must not be named in public code; say \"the companion planning repo\"" \
     'daimon-private' "${ALL_TREES[@]}"
-
-report "production-identifiers" \
-    "production hostnames and cloud project ids belong in config or the companion repo, not in source" \
-    'daimon\.decision\.ai|pymc-daimon-prod'
 
 report "planning-paths" \
     "the planning directory is gitignored here; code must not reference paths inside it" \
@@ -206,4 +207,4 @@ if [[ "$failed" -ne 0 ]]; then
     exit 1
 fi
 
-echo "lint_designators: 5 rules clean; private denylist $denylist_status"
+echo "lint_designators: 4 rules clean; private denylist $denylist_status"

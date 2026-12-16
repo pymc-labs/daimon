@@ -1,6 +1,6 @@
 """The `daimon-mcp` tools of each staged switch, one module per feature key.
 
-A staged switch (`history_search`, `spaces`, `builtin_integrations`, `github_user_access`)
+A staged switch (`spaces`, `github_user_access`)
 goes Off, then Report only (`shadow`), then On. Its tools are offered only at On: Off and
 Report only hide them from every session (`SessionToolset.hidden_daimon_tools`) and the server
 refuses them (`CapabilityGateMiddleware`), as any capability's tools (`CAPABILITY_TOOLS`).

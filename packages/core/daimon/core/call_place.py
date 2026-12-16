@@ -2,10 +2,9 @@
 
 A tool never reads a room or a person from its arguments. The MCP server builds a
 `CallPlace` from the caller's credential and the turn record Daimon wrote for it
-(`daimon.adapters.mcp.tools._call_place.call_place`), and every tool that reads by place
-takes it from there: the history tools, the built-in integrations, the Spaces decision
-(`daimon.core.place_audience`) and the key home (`daimon.core.key_home`), which it
-satisfies as a `KeyAsk`.
+(`daimon.adapters.mcp.tools._call_place.call_place`), and every reader by place takes it
+from there: the Spaces decision (`daimon.core.place_audience`) and the key home
+(`daimon.core.key_home`), which it satisfies as a `KeyAsk`.
 
 It holds only the verified facts: who, on which chat app, which room and thread, whether
 the thread is public, whether the credential is held to a room, and whether the place is

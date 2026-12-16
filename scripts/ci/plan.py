@@ -38,6 +38,8 @@ FILES: dict[str, str] = {
     "azure.yaml": "repo",
     "Makefile": "repo",
     "scripts/setup-test-db.sh": "repo",
+    # The workflow pytest-run parser, read only by the repo tests (tests/test_ci_*.py).
+    "tests/workflow_pytest_runs.py": "repo",
     # The scripts the migration-upgrade and image-smoke jobs run.
     "scripts/ci/migration_upgrade.py": "migration-check",
     "scripts/ci/image_tls_check.py": "image-check",
@@ -60,6 +62,8 @@ _PROSE = re.compile(r"^(?!defaults/|docs/|packages/|tests/|qa/)\S*\.md$")
 _LINTED_PROSE = re.compile(r"^(?:apps|scripts|\.github)/\S*\.md$")
 #: First match wins, so narrower prefixes come first.
 RULES: tuple[tuple[str, str], ...] = (
+    # The example servers, which the mcp suite replays the recorded examples through.
+    ("docs/examples/", "door"),
     ("docs/", "docs"),
     ("mkdocs.yml", "docs"),
     (".github/ISSUE_TEMPLATE/", "tooling"),
@@ -81,12 +85,15 @@ RULES: tuple[tuple[str, str], ...] = (
     ("tests/", "tests"),
     ("qa/", "tests"),
     ("packages/mux/", "mux"),
+    ("packages/door/", "door"),
     ("packages/adapters/web/", "web"),
     ("packages/adapters/discord/", "discord"),
     ("packages/adapters/slack/", "slack"),
     ("packages/adapters/teams/", "teams"),
     ("packages/adapters/mcp/", "mcp"),
     ("packages/adapters/scheduler/", "scheduler"),
+    # The frozen contract and its recorded examples, read by path by the door and mcp suites.
+    ("packages/testing/daimon/testing/door_fixtures/", "door"),
     ("packages/testing/", "testing"),
     # Only a migration or a change to the table models needs the migrate job; any other
     # core change skips it.
@@ -111,15 +118,16 @@ RULES: tuple[tuple[str, str], ...] = (
 #: (daimon.testing) import every adapter but web, so those adapters select them all.
 DAIMON = (
     "core", "mcp", "slack", "teams", "web", "parity", "discord",
-    "staging-config", "journeys", "lint", "shard-check", "simulated",
+    "staging-config", "journeys", "lint", "shard-check", "simulated", "recorded",
 )  # fmt: skip
 _HOSTS = (*DAIMON, "image-daimon")
 
 #: Suites (matrix `suite` values, or the job's own key) each area needs.
 #: tests/test_ci_plan.py checks the leaf areas against what the tests import.
 SUITES: dict[str, tuple[str, ...]] = {
-    # tests/test_docs_knowledge.py reads docs/, docker-compose.yml and .env.example.
-    "docs": ("core",),
+    # tests/test_docs_knowledge.py reads docs/, docker-compose.yml and .env.example; some
+    # parity tests read the pages whose claims they hold.
+    "docs": ("core", "parity"),
     "prose": (),
     "generated": ("lint", "core"),
     "tooling": ("lint",),
@@ -150,13 +158,16 @@ SUITES: dict[str, tuple[str, ...]] = {
         "report-host",
         "notebook-host",
         "compute-session",
+        # Every pytest run loads daimon.testing.pytest_plugin (a pytest11 entry point).
+        "door",
     ),
     # The compute-session tests drive the server with core's own caller and task scripts.
     "core": (*_HOSTS, "mux", "compute-session"),
     "migrations": (*_HOSTS, "mux", "migration-upgrade"),
     # A script, so ruff runs on it as well.
     "migration-check": ("lint", "migration-upgrade"),
-    "image-check": ("lint", "image-daimon"),
+    # tests/test_ci_workflow_contract.py runs the image's TLS check against a fake store.
+    "image-check": ("lint", "image-daimon", "core"),
     "discord": _HOSTS,
     "slack": _HOSTS,
     "teams": _HOSTS,
@@ -169,7 +180,13 @@ SUITES: dict[str, tuple[str, ...]] = {
     "notebook-host": (*DAIMON, "notebook-host", "image-notebook-host"),
     "report-host": (*DAIMON, "report-host", "image-report-host"),
     "compute-session": ("compute-session", "image-compute-session", "lint"),
+    # The package, its frozen contract and the example servers built on it.
+    "door": ("door", "mcp", "lint"),
 }
+#: Suites every change runs, whatever its paths. Servers outside this repository are built against
+#: the door's frozen contract and recorded examples, so their hash test and replay run on every
+#: pull request and no route to changing them goes unseen. They take seconds.
+ALWAYS = ("door",)
 
 Leg = dict[str, str | int]
 
@@ -181,10 +198,9 @@ def _shards(suite: str, count: int, paths: str, **extra: str | int) -> list[Leg]
 
 
 _CORE = (
-    "qa/live/tests packages/core packages/adapters/cli packages/adapters/history_sync"
-    " packages/adapters/scheduler packages/adapters/sidecar packages/testing"
-    " tests/integration tests/platform_contract tests/test_*.py tests/performance"
-    " tests/write_workflows"
+    "qa/live/tests packages/core packages/adapters/cli packages/adapters/scheduler"
+    " packages/adapters/sidecar packages/testing tests/integration tests/platform_contract"
+    " tests/test_*.py tests/performance tests/write_workflows"
 )
 #: The legs of the ci.yml jobs whose matrix the plan fills in: a pull request gets only
 #: the legs of its selected suites, so an unselected leg never starts. Add a shard here.
@@ -201,6 +217,9 @@ MATRICES: dict[str, list[Leg]] = {
                 ("parity", "tests/parity"),
                 # Whole turns on each provider, from a fresh install, over faked HTTP.
                 ("simulated", "tests/simulated"),
+                # The offline checks of the recorded goldens, the judge's catalog and the
+                # telemetry baselines; their conftests name the tests known to fail.
+                ("recorded", "tests/golden tests/judge tests/baselines"),
             )
             for leg in _shards(suite, 1, paths, **{"fetch-depth": 1})
         ),
@@ -211,6 +230,7 @@ MATRICES: dict[str, list[Leg]] = {
         {"suite": "compute-session", "paths": "apps/compute-session"},
         {"suite": "mux", "paths": "packages/mux"},
         {"suite": "harness-conformance", "paths": "tests/harness_conformance"},
+        {"suite": "door", "paths": "packages/door"},
     ],
 }
 
@@ -225,8 +245,6 @@ JOBS: dict[str, tuple[str, ...]] = {
     },
     "pytest-staging-config": ("staging-config",),
     "pytest-discord": ("discord",),
-    # The history store with its meaning index: only a history change selects it.
-    "pytest-pgvector": ("pgvector",),
     "mux-standalone": ("mux",),
     "pytest-notebook-host": ("notebook-host",),
     "shard-check": ("shard-check",),
@@ -262,13 +280,6 @@ COMPONENTS: dict[str, tuple[str, ...]] = {
     "report-host": ("report",),
 }
 _JOURNEY = re.compile(r"(^|/)test_j[0-9]+_[^/]*\.py$")
-#: The history store and its worker: their tests also run on a server with pgvector.
-_HISTORY = re.compile(
-    r"^packages/(?:adapters/history_sync/"
-    r"|core/alembic/versions/[0-9]+[a-z]?_history_[^/]*\.py$"
-    r"|core/daimon/core/stores/history\.py$"
-    r"|core/tests/test_history_[^/]*\.py$)"
-)
 
 
 def area(path: str) -> str:
@@ -304,10 +315,9 @@ def plan_tests(paths: Iterable[str] | None) -> dict[str, str]:
         suites.update(ALL_SUITES if name == "all" else SUITES[name])
         if _JOURNEY.search(path):
             suites.add("journeys")
-        if _HISTORY.match(path):
-            suites.add("pgvector")
     if paths is None:
         suites.update(ALL_SUITES)
+    suites.update(ALWAYS)
     jobs = sorted(job for job, owned in JOBS.items() if suites & set(owned))
     matrices = {
         job: json.dumps({"include": [leg for leg in legs if leg["suite"] in suites]})

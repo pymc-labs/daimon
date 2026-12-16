@@ -1,0 +1,42 @@
+{
+  "aud_sha": "gtl3ttXXr48ksXlyrEnBAHrVK2vSYI9oPRTa7Y1FGeM",
+  "audience": "acme-records",
+  "claims": {
+    "agent": "00000000-0000-4000-8000-0000000000a3",
+    "agent_name": "Helper",
+    "aud": "acme-records",
+    "aud_sha": "gtl3ttXXr48ksXlyrEnBAHrVK2vSYI9oPRTa7Y1FGeM",
+    "channel": "room-1",
+    "exp": 1797206520,
+    "iat": 1797206400,
+    "iss": "daimon-examples",
+    "jti": "example-006",
+    "msg": "msg-4",
+    "policy_rev": 1,
+    "room": "team",
+    "spaces": [
+      "alpha"
+    ],
+    "sub": "chat:user-1",
+    "ws": "chat:workspace-1"
+  },
+  "document": "{\"attended\":true,\"chat_rooms\":[\"chat:workspace-1:room-1\"],\"closed_threads\":[],\"entry\":\"turn\",\"facts_generation\":1,\"open_threads\":null,\"own\":{\"chat_rooms\":{},\"closed_threads\":[],\"open_threads\":null,\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"},{\"name\":\"beta\",\"settings\":{\"folders\":[\"folder-b\"]},\"standing\":\"member\"}],\"unlisted_threads\":\"open\"},\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":\"ana@example.test\",\"email_how\":\"imported\",\"sub\":\"chat:user-1\"},\"place\":\"space\",\"policy_rev\":1,\"proof\":{\"by\":\"operator\",\"kind\":\"gate_off\",\"op\":\"v02BfFRnmOf-3uvzBhwHp2OyO07eF-2dPMo4iPXTbbI\"},\"readers\":[\"user-1\"],\"reason\":\"every viewer holds this Space's roles\",\"room\":\"room-1\",\"server\":\"acme-records\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"}],\"thread\":null,\"unlisted_threads\":\"open\",\"v\":1}",
+  "expected": {
+    "op_checked": true,
+    "outcome": "accepted",
+    "place": "space",
+    "proof": "gate_off",
+    "spaces": [
+      "alpha"
+    ]
+  },
+  "issuer": "daimon-examples",
+  "name": "gate-off-operator",
+  "path": "/mcp",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
+  "request_body": "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":1,\"params\":{\"name\":\"records_add\",\"arguments\":{\"table\":\"launches\",\"values\":[{\"column\":\"Name\",\"new\":\"Beta\"}]},\"_meta\":{\"daimon/audience\":\"{\\\"attended\\\":true,\\\"chat_rooms\\\":[\\\"chat:workspace-1:room-1\\\"],\\\"closed_threads\\\":[],\\\"entry\\\":\\\"turn\\\",\\\"facts_generation\\\":1,\\\"open_threads\\\":null,\\\"own\\\":{\\\"chat_rooms\\\":{},\\\"closed_threads\\\":[],\\\"open_threads\\\":null,\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]},\\\"standing\\\":\\\"member\\\"},{\\\"name\\\":\\\"beta\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-b\\\"]},\\\"standing\\\":\\\"member\\\"}],\\\"unlisted_threads\\\":\\\"open\\\"},\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":\\\"ana@example.test\\\",\\\"email_how\\\":\\\"imported\\\",\\\"sub\\\":\\\"chat:user-1\\\"},\\\"place\\\":\\\"space\\\",\\\"policy_rev\\\":1,\\\"proof\\\":{\\\"by\\\":\\\"operator\\\",\\\"kind\\\":\\\"gate_off\\\",\\\"op\\\":\\\"v02BfFRnmOf-3uvzBhwHp2OyO07eF-2dPMo4iPXTbbI\\\"},\\\"readers\\\":[\\\"user-1\\\"],\\\"reason\\\":\\\"every viewer holds this Space's roles\\\",\\\"room\\\":\\\"room-1\\\",\\\"server\\\":\\\"acme-records\\\",\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]},\\\"standing\\\":\\\"member\\\"}],\\\"thread\\\":null,\\\"unlisted_threads\\\":\\\"open\\\",\\\"v\\\":1}\",\"daimon/arguments\":\"{\\\"table\\\":\\\"launches\\\",\\\"values\\\":[{\\\"column\\\":\\\"Name\\\",\\\"new\\\":\\\"Beta\\\"}]}\"}}}",
+  "server_name": "acme-records",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJhdWQiOiJhY21lLXJlY29yZHMiLCJpYXQiOjE3OTcyMDY0MDAsImV4cCI6MTc5NzIwNjUyMCwiYWdlbnQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwYTMiLCJhZ2VudF9uYW1lIjoiSGVscGVyIiwic3ViIjoiY2hhdDp1c2VyLTEiLCJ3cyI6ImNoYXQ6d29ya3NwYWNlLTEiLCJjaGFubmVsIjoicm9vbS0xIiwibXNnIjoibXNnLTQiLCJyb29tIjoidGVhbSIsImF1ZF9zaGEiOiJndGwzdHRYWHI0OGtzWGx5ckVuQkFIclZLMnZTWUk5b1BSVGE3WTFGR2VNIiwic3BhY2VzIjpbImFscGhhIl0sInBvbGljeV9yZXYiOjEsImp0aSI6ImV4YW1wbGUtMDA2In0.1W32-2AMPQvky5FcgOYeaasa3Q-lVaoEOOqCIoUS_7Jb8UHl9_oTmH7NXZ3HSZEFunHN0mZlNJTWSP5vR6ZjDA",
+  "verify_at": 1797206401,
+  "why": "nobody was asked because the deployment allows unattended writes (by: operator)"
+}

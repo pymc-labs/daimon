@@ -677,12 +677,12 @@ class Routine(Base):
 
 
 class RoutineToolApproval(Base):
-    """An admin's approval for one routine to use one built-in integration tool, while the
-    routine stays at `routine_revision` (`mcp_identity.routine_revision`).
+    """An admin's approval for one routine to make one confirmed write (`routine_approval`),
+    while the routine stays at `routine_revision` (`mcp_identity.routine_revision`).
 
     At most one live approval per routine and tool; approving the routine again marks the
-    earlier one removed. `vendor_account` is the account at the vendor the approved writes
-    act as, pinned at the first one. `imported_from` names the source system's approval it
+    earlier one removed. `vendor_account` is the outside account the approved writes act
+    as, pinned at the first one. `imported_from` names the source system's approval it
     was copied from: a receipt that keeps an import from running twice. Goes with the
     routine; erasure clears who approved or removed it."""
 

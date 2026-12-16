@@ -1,4 +1,5 @@
-"""Shared database preflight, discovered through the pytest11 entry point."""
+"""Shared database preflight and Hypothesis profiles, discovered through the pytest11
+entry point."""
 
 from __future__ import annotations
 
@@ -12,11 +13,19 @@ from typing import TYPE_CHECKING
 import pytest
 import pytest_asyncio
 import structlog
+from hypothesis import settings
 
 if TYPE_CHECKING:
     from anthropic import AsyncAnthropic
     from anthropic.types.beta import FileMetadata
     from daimon.testing.db import DatabasePreflight
+
+
+# Every property test runs `ci` unless it says otherwise; `--hypothesis-profile=full` runs
+# twenty times the examples. No deadline: a shared runner's pauses are not the code's.
+settings.register_profile("ci", max_examples=100, deadline=None)
+settings.register_profile("full", max_examples=2_000, deadline=None)
+settings.load_profile("ci")
 
 
 def use_plain_console_tracebacks() -> None:

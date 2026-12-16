@@ -1,0 +1,32 @@
+{
+  "aud_sha": "GNTKRQly3hKXY9JpzYmzHrmoKZS8FsyDcgDaWYZA1dY",
+  "audience": "acme-records",
+  "claims": {
+    "agent": "00000000-0000-4000-8000-0000000000a3",
+    "agent_name": "Helper",
+    "aud": "acme-records",
+    "aud_sha": "GNTKRQly3hKXY9JpzYmzHrmoKZS8FsyDcgDaWYZA1dY",
+    "exp": 1797206520,
+    "iat": 1797206400,
+    "iss": "daimon-examples",
+    "jti": "example-019",
+    "spaces": [],
+    "ws": "chat:workspace-1"
+  },
+  "document": "{\"attended\":false,\"chat_rooms\":[],\"closed_threads\":[],\"entry\":\"unknown\",\"facts_generation\":null,\"open_threads\":null,\"person\":{},\"place\":\"unknown\",\"policy_rev\":null,\"proof\":{\"kind\":\"none\"},\"readers\":[],\"reason\":\"no verified place\",\"room\":null,\"server\":\"acme-records\",\"spaces\":[],\"thread\":null,\"unlisted_threads\":\"open\",\"v\":1}",
+  "expected": {
+    "outcome": "accepted",
+    "place": "unknown",
+    "proof": "none",
+    "spaces": []
+  },
+  "issuer": "daimon-examples",
+  "name": "agent-chat",
+  "path": "/mcp",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
+  "request_body": "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":1,\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\",\"limit\":5},\"_meta\":{\"daimon/audience\":\"{\\\"attended\\\":false,\\\"chat_rooms\\\":[],\\\"closed_threads\\\":[],\\\"entry\\\":\\\"unknown\\\",\\\"facts_generation\\\":null,\\\"open_threads\\\":null,\\\"person\\\":{},\\\"place\\\":\\\"unknown\\\",\\\"policy_rev\\\":null,\\\"proof\\\":{\\\"kind\\\":\\\"none\\\"},\\\"readers\\\":[],\\\"reason\\\":\\\"no verified place\\\",\\\"room\\\":null,\\\"server\\\":\\\"acme-records\\\",\\\"spaces\\\":[],\\\"thread\\\":null,\\\"unlisted_threads\\\":\\\"open\\\",\\\"v\\\":1}\"}}}",
+  "server_name": "acme-records",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJhdWQiOiJhY21lLXJlY29yZHMiLCJpYXQiOjE3OTcyMDY0MDAsImV4cCI6MTc5NzIwNjUyMCwiYWdlbnQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwYTMiLCJhZ2VudF9uYW1lIjoiSGVscGVyIiwid3MiOiJjaGF0OndvcmtzcGFjZS0xIiwiYXVkX3NoYSI6IkdOVEtSUWx5M2hLWFk5SnB6WW16SHJtb0taUzhGc3lEY2dEYVdZWkExZFkiLCJzcGFjZXMiOltdLCJqdGkiOiJleGFtcGxlLTAxOSJ9.eoaYPUOYO0vuzMWbIyW1zOPpQG2bvM5Pg1L8NrhfLB8gRrqs3cqVGLwSde-df6llp-SB-GK80OGVDVNhhmNFCg",
+  "verify_at": 1797206401,
+  "why": "an agent-chat turn: the token and the document both name nobody"
+}

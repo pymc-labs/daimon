@@ -1,0 +1,33 @@
+{
+  "http_status": 503,
+  "name": "dropped-read",
+  "request": {
+    "id": 9,
+    "jsonrpc": "2.0",
+    "method": "tools/call",
+    "params": {
+      "arguments": {
+        "limit": 5,
+        "query": "launch"
+      },
+      "name": "records_search"
+    }
+  },
+  "response": {
+    "error": {
+      "code": -32003,
+      "data": {
+        "changed": false,
+        "code": "answer_changed",
+        "reason": "audience_changed",
+        "retryable": true
+      },
+      "message": "What you can see changed while this ran, so no answer was shown. Nothing changed. Ask again."
+    },
+    "id": 9,
+    "jsonrpc": "2.0"
+  },
+  "retry_after": "1",
+  "server": "acme-records",
+  "why": "the answer to a read is dropped when the audience changed while it ran: the caller gets this and asks again; the data is never shown"
+}

@@ -112,7 +112,7 @@ def _dicts(tools: Any) -> list[Any]:
 
 
 #: The capabilities Off until a server admin turns them on, which a web place offers.
-_STAGED = ("history_search", "builtin_integrations", "github_user_access", "spaces")
+_STAGED = ("github_user_access", "spaces")
 """The staged switches: Off, Report only, On."""
 _OFF_BY_DEFAULT = ("compute", "long_jobs", *_STAGED)
 

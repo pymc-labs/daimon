@@ -58,7 +58,6 @@ from dataclasses import dataclass, field
 from typing import Any, Final, Literal, cast, get_args
 
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
-from daimon.core.integration_registry import CONFIRMED as CONFIRMED_INTEGRATION_TOOLS
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint
 from daimon.core.own_tools import candidate_old_names
 from pydantic import BaseModel, ConfigDict, Field
@@ -73,7 +72,7 @@ __all__ = [
     "DELETE_APPROVAL_TOOLS",
     "RENAMED_DAIMON_TOOLS",
     "WATCH_APPROVAL_TOOLS",
-    "INTEGRATION_CONFIRMED_TOOLS",
+    "ROUTINE_APPROVABLE_TOOLS",
     "WATCH_CONFIRMED_TOOLS",
     "DAIMON_SERVER_NAME",
     "OPEN_TOOL_SAFETY",
@@ -149,7 +148,7 @@ VerdictReason = Literal[
     #: A confirmed write in a run nobody watches, whose owner the agent-chat rule counts as
     #: present (`owner_tools`), after every deny and ask rule had its say.
     "agent_chat_owner",
-    #: A built-in integration's confirmed write in a routine whose approval at its revision
+    #: A confirmed write in a routine whose approval at its revision
     #: covers it (`daimon.core.routine_approval`), after every deny and ask rule.
     "routine_approved",
 ]
@@ -213,6 +212,11 @@ CARDED_TOOLS: Final[Mapping[str, str]] = {
     "approve_server_skill_update": "skill_id",
 }
 
+#: Daimon's own server's writes that wait for a press and that a routine may run under an
+#: admin's approval at its revision (`routine_approval`): tool name to the input that names
+#: what it acts on. None today. Every session asks on them.
+ROUTINE_APPROVABLE_TOOLS: Final[Mapping[str, str]] = {}
+
 #: Daimon's own tools that wait for the card like a third-party write, keyed
 #: to the input field whose presence makes the call the write. Without it the
 #: call only previews, and runs. With it, an unattended run is always refused.
@@ -243,8 +247,7 @@ CONFIRMED_DAIMON_TOOLS: Final[Mapping[str, str]] = {
     "microsoft_send": "action",
     # Every call names its method; asks only with tool safety on.
     "microsoft_write": "method",
-    # A built-in integration's writes that ask, as its row says.
-    **CONFIRMED_INTEGRATION_TOOLS,
+    **ROUTINE_APPROVABLE_TOOLS,
 }
 
 
@@ -297,10 +300,6 @@ COMPUTE_APPROVAL_TOOLS: Final[frozenset[str]] = frozenset(
 #: `confirmation.confirmed_tools_for_tenant` leaves a skipped one out of a turn's set.
 APPROVAL_SKIPPABLE_TOOLS: Final[frozenset[str]] = WATCH_APPROVAL_TOOLS | COMPUTE_APPROVAL_TOOLS
 
-
-#: The built-in integrations' writes that wait for a press (`integration_registry`). Every
-#: session asks on them; a routine runs one only under its approval (`routine_approval`).
-INTEGRATION_CONFIRMED_TOOLS: Final[frozenset[str]] = frozenset(CONFIRMED_INTEGRATION_TOOLS)
 
 #: Asked on every turn: the requester approves a reach over the budget (`daimon.core.outbound`).
 REACH_APPROVAL_TOOLS: Final[frozenset[str]] = frozenset({"approve_reach"})
@@ -1208,8 +1207,9 @@ def _decide_tool_call(
     decided by `_owner_verdict`, with the policy on or off.
 
     `routine_approved` says a routine's approval at its revision covers the call
-    (`daimon.core.routine_approval`). It counts only for a built-in integration's confirmed
-    write in a run nobody watches, which `_owner_verdict` then decides as for an owner.
+    (`daimon.core.routine_approval`). It counts only for a confirmed write in
+    `ROUTINE_APPROVABLE_TOOLS` in a run nobody watches, which `_owner_verdict` then decides
+    as for an owner.
     """
     trusted = call.server_name is not None and call.server_name in trusted_servers
     if (
@@ -1238,7 +1238,7 @@ def _decide_tool_call(
         not attended
         and routine_approved
         and trusted
-        and call.tool_name in CONFIRMED_INTEGRATION_TOOLS
+        and call.tool_name in ROUTINE_APPROVABLE_TOOLS
         and _confirmed_daimon_write(
             call, trusted_servers=trusted_servers, confirmed_tools=confirmed_tools
         )

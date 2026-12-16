@@ -230,7 +230,6 @@ class PurgeReport(BaseModel):
     account_external_ids: int = 0
     pending_identity_links: int = 0
     access_policy_notes: int = 0
-    history: int = 0
     github_user_access: int = 0
     routine_tool_approvals: int = 0
     prompt_rewrite_backups: int = 0

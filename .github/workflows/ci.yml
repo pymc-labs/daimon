@@ -200,59 +200,13 @@ jobs:
           -p daimon.testing.ci_shard --ci-shard-by=file
           --ci-shard-suite=${{ matrix.suite }}
           --ci-shard-index=${{ matrix.shard }}
-          --ci-shard-count=${{ matrix.shards }} --durations=20
+          --ci-shard-count=${{ matrix.shards }} --durations=50
           --junitxml=${{ matrix.suite }}-shard-${{ matrix.shard }}.xml
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
         with:
           name: ${{ matrix.suite }}-shard-${{ matrix.shard }}-junit
           path: ${{ matrix.suite }}-shard-${{ matrix.shard }}.xml
-          if-no-files-found: ignore
-
-  # The history store on a Postgres with pgvector, so its meaning index is built
-  # and searched. The other jobs' Postgres has no pgvector and covers the store
-  # without it. Only a change to the store or its worker selects this job
-  # (`_HISTORY` in scripts/ci/plan.py).
-  pytest-pgvector:
-    needs: changes
-    if: contains(fromJSON(needs.changes.outputs.jobs), 'pytest-pgvector')
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    services:
-      postgres:
-        image: pgvector/pgvector:pg18
-        env:
-          POSTGRES_USER: daimon
-          POSTGRES_PASSWORD: daimon
-          POSTGRES_DB: daimon
-        ports: ["5432:5432"]
-        options: >-
-          --health-cmd="pg_isready -U daimon"
-          --health-interval=5s
-          --health-timeout=3s
-          --health-retries=10
-    env:
-      DAIMON_DATABASE__URL: postgresql+asyncpg://daimon:daimon@localhost:5432/daimon
-      DAIMON_DATABASE__TEST_URL: postgresql+asyncpg://daimon:daimon@localhost:5432/daimon_test
-      # The tests fail, rather than pass without it, if pgvector is missing.
-      DAIMON_TEST_PGVECTOR: "1"
-      TMPDIR: /dev/shm
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
-      - uses: ./.github/actions/setup-daimon
-        with:
-          database: "true"
-      - name: pytest (pgvector)
-        run: >-
-          uv run pytest packages/core/tests/test_history_*.py
-          packages/adapters/history_sync/tests
-          -n 4 --dist worksteal --timeout=300 --durations=20
-          --junitxml=pgvector.xml
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
-        if: always()
-        with:
-          name: pgvector-junit
-          path: pgvector.xml
           if-no-files-found: ignore
 
   # Exercise the staging switches together, and the production pins (both
@@ -299,7 +253,7 @@ jobs:
         run: >-
           uv run pytest
           packages/core/tests/turn/test_staging_configuration_paths.py
-          -n 2 --timeout=300 --durations=20
+          -n 2 --timeout=300 --durations=50
           --junitxml=staging-config-${{ matrix.configuration }}.xml
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
@@ -364,7 +318,7 @@ jobs:
             exit 1
           fi
           printf 'journey file: %s\n' "${journeys[@]}"
-          uv run pytest "${journeys[@]}" -n 2 --timeout=300 -rfE --tb=short --durations=20 \
+          uv run pytest "${journeys[@]}" -n 2 --timeout=300 -rfE --tb=short --durations=50 \
             --junitxml=journeys-${{ matrix.leg }}.xml
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always() && contains(fromJSON(needs.changes.outputs.suites), 'journeys')
@@ -422,7 +376,7 @@ jobs:
           (sleep 360; bash .github/scripts/discord-postgres-diagnostics.sh > "$RUNNER_TEMP/discord-postgres-hang.txt" 2>&1) &
           diagnostic_pid=$!
           trap 'kill "$diagnostic_pid" 2>/dev/null || true' EXIT
-          uv run pytest ${{ matrix.paths }} -n 2 --timeout=300 -rfE --tb=short -o faulthandler_timeout=300 -p daimon.testing.ci_shard --ci-shard-by=file --ci-shard-suite=${{ matrix.suite }} --ci-shard-index=${{ matrix.shard }} --ci-shard-count=${{ matrix.shards }} --durations=20 --junitxml=${{ matrix.suite }}-shard-${{ matrix.shard }}.xml
+          uv run pytest ${{ matrix.paths }} -n 2 --timeout=300 -rfE --tb=short -o faulthandler_timeout=300 -p daimon.testing.ci_shard --ci-shard-by=file --ci-shard-suite=${{ matrix.suite }} --ci-shard-index=${{ matrix.shard }} --ci-shard-count=${{ matrix.shards }} --durations=50 --junitxml=${{ matrix.suite }}-shard-${{ matrix.shard }}.xml
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
         with:
@@ -482,7 +436,7 @@ jobs:
       - name: pytest (${{ matrix.suite }})
         run: >-
           uv run pytest ${{ matrix.paths }} -n 4 --dist worksteal --timeout=300
-          --durations=20 --junitxml=${{ matrix.suite }}.xml
+          --durations=50 --junitxml=${{ matrix.suite }}.xml
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
         with:
@@ -490,9 +444,10 @@ jobs:
           path: ${{ matrix.suite }}.xml
           if-no-files-found: ignore
 
-  # The mux tests against an environment that holds only daimon-mux, its provider
-  # extras and the test tools, so a stray `daimon` import in mux or its tests fails
-  # here. Versions come from uv.lock; nothing is resolved fresh.
+  # The mux tests against an environment that holds only daimon-mux, its extras (the
+  # provider SDKs and `testing`) and the two pytest plugins CI runs with, so a stray
+  # `daimon` import in mux or its tests fails here. Versions come from uv.lock; nothing
+  # is resolved fresh.
   mux-standalone:
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.jobs), 'mux-standalone')
@@ -513,7 +468,7 @@ jobs:
           uv build --package daimon-mux --wheel --out-dir "$RUNNER_TEMP/mux-wheel"
           uv pip install --python "$RUNNER_TEMP/mux-venv/bin/python" \
             -r "$RUNNER_TEMP/mux-requirements.txt" -c "$RUNNER_TEMP/lock-pins.txt" \
-            pytest pytest-asyncio pytest-xdist pytest-timeout pyyaml
+            pytest-xdist pytest-timeout
           uv pip install --python "$RUNNER_TEMP/mux-venv/bin/python" --no-deps \
             "$RUNNER_TEMP"/mux-wheel/daimon_mux-*.whl
       - name: daimon is not importable and mux is the installed wheel
@@ -525,7 +480,7 @@ jobs:
         run: >-
           "$RUNNER_TEMP/mux-venv/bin/python" -m pytest
           -c packages/mux/pytest-standalone.ini --rootdir . packages/mux/tests
-          -n 4 --dist worksteal --timeout=300 --durations=20 --junitxml=mux-standalone.xml
+          -n 4 --dist worksteal --timeout=300 --durations=50 --junitxml=mux-standalone.xml
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
         with:
@@ -544,7 +499,7 @@ jobs:
       - name: pytest (notebook-host)
         run: >-
           uv run pytest apps/notebook-host -n 4 --dist worksteal --timeout=300
-          --durations=20 --junitxml=notebook-host.xml
+          --durations=50 --junitxml=notebook-host.xml
       # The real-browser isolation test: two real marimo notebooks on their own
       # *.localhost origins in headless Chromium. Playwright stays out of the
       # locked dependencies; it is only needed here.
@@ -554,7 +509,7 @@ jobs:
         run: >-
           uv run --with playwright==1.63.0 pytest
           apps/notebook-host/tests/test_notebook_origin_browser.py -m slow
-          --durations=20 --junitxml=notebook-host-browser.xml
+          --durations=50 --junitxml=notebook-host-browser.xml
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         if: always()
         with:
@@ -688,8 +643,9 @@ jobs:
           --entrypoint sh daimon:smoke -c
           'uv pip install --python /app/.venv/bin/python --no-cache
           pytest==9.0.3 pytest-asyncio==1.3.0 pytest-timeout==2.4.0 pytest-xdist==3.8.0
+          hypothesis==6.170.5
           && exec python -m pytest tests/simulated -p no:cacheprovider -n 4 --dist worksteal
-          --timeout=300 --durations=5'
+          --timeout=300 --durations=50'
 
   # Upgrades a database from the latest release and from the parent commit to
   # this tree's head as a role that is not a superuser, with rows in place.

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import uuid
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -26,10 +25,9 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.shared_channels import is_channel_shared, mark_channel_shared
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.factories import make_tenant
+from daimon.testing.source_scan import REPO_ROOT, on_reads
 from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
-
-_ROOT = Path(__file__).resolve().parents[3]
 
 
 async def test_a_recorded_channel_is_contained_and_any_other_is_open_as_the_registry_says(
@@ -101,7 +99,8 @@ async def test_a_failed_mode_read_raises_instead_of_picking_a_mode(
 def test_no_code_reads_audience_hold_through_dot_on() -> None:
     """`shadow` is on for `.on`. Every reader of this key compares `.value`."""
     offenders: list[str] = []
-    for base in (_ROOT / "packages/core/daimon", *(_ROOT / "packages/adapters").glob("*/daimon")):
+    packages = REPO_ROOT / "packages"
+    for base in (packages / "core/daimon", *(packages / "adapters").glob("*/daimon")):
         for path in base.rglob("*.py"):
             text = path.read_text()
             if "audience_hold" not in text:
@@ -112,9 +111,7 @@ def test_no_code_reads_audience_hold_through_dot_on() -> None:
                 if "audience_hold" not in (ast.get_source_segment(text, func) or ""):
                     continue
                 offenders += [
-                    f"{path.name}:{node.lineno}"
-                    for node in ast.walk(func)
-                    if isinstance(node, ast.Attribute) and node.attr == "on"
+                    f"{path.name}:{node.lineno}" for node in on_reads(func, ("audience_hold",))
                 ]
     assert not offenders, f"read audience_hold with .on (shadow counts as on): {offenders}"
 
@@ -135,8 +132,8 @@ def test_every_hold_reader_asks_channel_has_outsiders_and_none_reads_the_registr
 ):
     """Admission, `/memory`, routines and the channel list must not go around the one question."""
     offenders: list[str] = []
-    for path in sorted((_ROOT / "packages").glob("*/**/daimon/**/*.py")):
-        rel = path.relative_to(_ROOT).as_posix()
+    for path in sorted((REPO_ROOT / "packages").glob("*/**/daimon/**/*.py")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
         if "/tests/" in rel or rel in _REGISTRY_READERS_ALLOWED:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"))

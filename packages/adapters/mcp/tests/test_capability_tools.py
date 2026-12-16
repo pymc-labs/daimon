@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.capability_tools import CAPABILITY_TOOLS, WORKFLOW_STEP_TOOLS
-from daimon.core.spaces import INTEGRATIONS
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -19,10 +18,7 @@ _FAMILIES = {
     "workflows": lambda name: "workflow" in name or name in WORKFLOW_STEP_TOOLS,
     "long_jobs": lambda name: "long_job" in name,
     "compute": lambda name: name.startswith("compute_"),
-    "history_search": lambda name: "history" in name,
     "microsoft_365": lambda name: "microsoft" in name,
-    # A built-in integration's tools start with its name (`hubspot_`, `site_stats_`).
-    "builtin_integrations": lambda name: name.startswith(tuple(f"{i}_" for i in INTEGRATIONS)),
     "lead_intake": lambda name: name.startswith("lead_intake_"),
     "artifacts": lambda name: name.startswith("artifact_"),
 }
