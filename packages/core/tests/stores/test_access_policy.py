@@ -604,6 +604,10 @@ WRITERS: dict[str, str] = {
         "the Spaces file's apply, which writes the Spaces anew by design "
         "(`adapters/cli/tests/commands/test_spaces.py`)"
     ),
+    "core/daimon/core/evals/runner/turns.py": (
+        "the eval workspace enables the backend an arm names: `model_copy` of the loaded policy "
+        "with one more backend, as `approval_gate` writes"
+    ),
     "adapters/discord/daimon/adapters/discord/agent_setup/permissions_view.py": (
         "the setup roles: `model_copy` of the loaded policy with new role lists, as "
         "`approval_gate` writes"
