@@ -426,8 +426,21 @@ def test_text_when_possessive_slug_or_acronym_of_a_company_then_its_fake_in_that
 
 
 def test_text_when_short_acronym_is_lowercase_or_inside_a_word_then_kept() -> None:
-    text = "the ac unit, Ac power, MAC and ACs"
+    text = "the ac unit, Ac power, MAC, ACs, AC2 and 1AC"
     assert _scrubber(ACME).text(text) == text, "a short acronym matches only as written, whole"
+
+
+@pytest.mark.parametrize("text", ["ac-prod", "prod_ac", "@ac", "AC-prod", "ac_prod", "AC/DC"])
+def test_text_when_short_acronym_forms_a_slug_handle_or_whole_word_then_replaced(
+    text: str,
+) -> None:
+    out = _scrubber(ACME).text(text)
+    assert "ac" not in out.casefold().replace("prod", "").replace("dc", ""), out
+
+
+def test_text_when_alias_is_a_short_person_alias_then_matched_in_any_case() -> None:
+    entities = KnownEntities.model_validate({"people": [{"name": "Jane Doe", "aliases": ["JD"]}]})
+    assert "jd" not in _scrubber(entities).text("ping jd and JD").casefold()
 
 
 @pytest.mark.parametrize(
