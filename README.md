@@ -39,7 +39,7 @@ Use [`daimon workflows verify`](docs/workflows.md#cli) to check the integrity of
 
 ## What runs where
 
-You operate Daimon and Postgres. Requests can enter through [Microsoft Teams](docs/teams.md), [Slack](docs/slack.md), Discord or a schedule. Daimon applies its rules to calls routed through it.
+You operate Daimon and Postgres. Requests can enter through [Microsoft Teams](docs/teams.md), [Slack](docs/slack.md), Discord or a schedule. Developers can [call a Daimon agent](docs/web.md#agent-setup-beyond-the-config) from Claude Code, Codex or another compatible MCP client. Daimon applies its rules to calls routed through it.
 
 ```mermaid
 flowchart TD
