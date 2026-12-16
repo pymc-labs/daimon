@@ -1,6 +1,7 @@
 """One eval item end to end: hold its expected cost under the run's cap, play its turns on
 the eval surface through a `TurnPort`, collect what happened, check it and settle spend.
-Amounts are billed USD (`billing.markup` applied); `billing` bills the run's workspace."""
+Amounts are billed USD (`billing.markup` applied to model usage, not sandbox time);
+`billing` bills the run's workspace."""
 
 from __future__ import annotations
 
@@ -353,7 +354,7 @@ def _sandbox_usd(deps: ItemDeps, running: _Running, now: datetime) -> float:
     if started is None or not running.meter.sandboxed:
         return 0.0
     hours = (now - started).total_seconds() / 3600
-    return hours * deps.sandbox_rate_usd_per_hour * float(deps.markup)
+    return hours * deps.sandbox_rate_usd_per_hour
 
 
 async def _costs(

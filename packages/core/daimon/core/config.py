@@ -3322,7 +3322,7 @@ class EvalsSettings(BaseModel):
         default=Decimal("0"),
         ge=0,
         allow_inf_nan=False,
-        description="What an hour of one eval sandbox pod costs, for run cost reports.",
+        description="What an hour of one eval sandbox pod costs, billed as is without markup.",
     )
     judge_models: list[JudgeModelSetting] = Field(
         default_factory=list[JudgeModelSetting],

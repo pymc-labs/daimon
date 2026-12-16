@@ -308,6 +308,9 @@ def test_deploy_yml_inline_full_plan_matches() -> None:
             "migrate": "false", "mcp": "true", "workers": "all", "reconcile": "discord slack teams",
             "notebook_image": "false",
         }),
+        (["packages/core/daimon/core/evals/sandbox/kubernetes.py"], {
+            "daimon_image": "true", "migrate": "false", "mcp": "false", "workers": "all",
+        }),
         (["packages/core/alembic/versions/0100_x.py"], {
             "migrate": "true", "mcp": "true", "workers": "all", "smoke": "true",
         }),
