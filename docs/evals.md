@@ -80,10 +80,10 @@ The map holds only hashes and fakes, but keep it private.
 
 A company, project or channel may be `{name, aliases}`; list its acronyms as aliases.
 Each name and alias also matches its possessive (`Acme's`, `Acme'`) and slug forms
-(`acme-corp`, `acme_corp`), with the same fake. A company, project or channel written in
-capitals and shorter than 3 letters matches only as written, as a whole word (digits count as
-letters), so `AC` leaves `ac unit` and `AC2` alone; in any case it still matches in a slug or
-handle (`ac-prod`, `prod_ac`, `@ac`).
+(`acme-corp`, `acme_corp`), with the same fake. A company, project or channel in capitals,
+shorter than 3 letters, matches only as written and as a whole word (digits count as letters).
+So `AC` leaves `ac unit` and `AC2` alone. It still matches in any case in a slug or handle
+(`ac-prod`, `prod_ac`, `@ac`).
 
 To scrub many bundles one after another, pass the same `--learned names-found.json` to each
 `scrub` (and to `leftovers`). It is read first, as extra dictionary entries, and the names the
