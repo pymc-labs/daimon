@@ -1,6 +1,8 @@
 {
   "description": [
-    "Read one run: its status, failure, inputs and each step's status."
+    "Read one run: its status, failure, inputs and each step's status. A waiting ask lists",
+    "who was asked, who answered what and when, and when it times out. A For each item that",
+    "asked people has its answer (Approved, Declined, Timed out or the option chosen)."
   ],
   "parameters": {
     "additionalProperties": false,

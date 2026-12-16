@@ -64,7 +64,7 @@ export function RunPage() {
   if (!run || !overlay) return <Page crumbs={crumbs}>{q.isError && <ErrorState error={q.error} onRetry={() => void q.refetch()} />}</Page>
 
   const waitingStep = run.steps.find((s) => s.key === run.current_step)
-  const approval = run.status === "waiting" && run.waiting_reason === "approval" && waitingStep
+  const approval = run.status === "waiting" && run.waiting_reason === "approval" && waitingStep?.wait && waitingStep
   const cancel = async () => {
     if (await confirm({ title: `Cancel run ${run.number}?`, action: "Cancel run", destructive: true })) act.mutate({ op: "cancel" })
   }
@@ -176,12 +176,27 @@ function Banner({ run, events, now, act, skip, open }: { run: RunDetail; events:
       </Strip>
     )
   }
+  const asks = s?.progress
+  if (run.status === "waiting" && asks?.waiting) {
+    const ends = run.steps.filter((x) => x.item && x.key.startsWith(`${s!.key}[`) && x.wait?.status === "waiting").map((x) => x.wait!.expires_at).filter((x) => x != null).sort()
+    return (
+      <Strip tone="warning" icon={Hourglass}>
+        <span>Waiting for answers at {at}</span>
+        <Fact label="Answered"><span className="tabular">{asks.answered ?? 0} of {asks.total}</span></Fact>
+        {!!asks.people && <Fact label="Waiting on"><span className="tabular">{asks.people} {asks.people === 1 ? "person" : "people"}</span></Fact>}
+        {!!asks.timed_out && <Fact label="Timed out"><span className="tabular">{asks.timed_out}</span></Fact>}
+        {ends[0] && <Fact label="Times out in"><span className="tabular">{until(ends[0], now)}</span></Fact>}
+      </Strip>
+    )
+  }
   if (run.status === "waiting" && s?.wait?.status === "waiting") {
-    const who = s.wait.addressees.map((p) => p.name).join(", ")
+    const answered = new Set(s.wait.answers.map((a) => a.by?.id))
+    const who = s.wait.addressees.filter((p) => !answered.has(p.id)).map((p) => p.name).join(", ")
     return (
       <Strip tone="warning" icon={Hourglass}>
         <span>{s.wait.kind === "approval" ? "Waiting for approval" : s.wait.kind === "question" ? "Waiting for an answer" : "Waiting"} at {at}</span>
-        {who && <Fact label={s.wait.kind === "approval" ? "Approvers" : "Asked"}>{who}</Fact>}
+        {s.wait.answers.length > 0 && <Fact label="Answered">{s.wait.answers.map((a) => a.by?.name).join(", ")}</Fact>}
+        {who && <Fact label={s.wait.answers.length ? "Waiting on" : s.wait.kind === "approval" ? "Approvers" : "Asked"}>{who}</Fact>}
         {s.wait.sent[0] && <Fact label="Sent">{s.wait.sent[0].where}</Fact>}
         {s.wait.expires_at && <Fact label="Expires in"><span className="tabular">{until(s.wait.expires_at, now)}</span></Fact>}
       </Strip>

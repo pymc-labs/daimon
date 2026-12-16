@@ -1,5 +1,5 @@
 site_name: Daimon
-site_description: The open source data science agent for Discord and Slack
+site_description: The governance layer for enterprise agent workflows
 site_url: https://pymc-labs.github.io/daimon/
 repo_url: https://github.com/pymc-labs/daimon
 repo_name: pymc-labs/daimon
@@ -34,12 +34,10 @@ nav:
       - Routines: routines.md
       - Workflows: workflows.md
       - Advanced workflows: workflows-advanced.md
-      - Move routines in: routine-migration.md
-      - Move people in: people-migration.md
+      - Import people and routines: imports.md
       - Watches: watches.md
       - Direct messages: direct-messages.md
-      - Repository memory: repo-memory.md
-      - Context providers: context-providers.md
+      - Context and repository memory: context.md
       - Lead intake: lead-intake.md
       - Away status: away.md
       - Ask a person: support.md
@@ -50,17 +48,14 @@ nav:
       - Architecture: architecture.md
       - Isolation: isolation.md
       - Permissions: permissions.md
-      - Who can read a lead: lead-intake-readers.md
       - Approvals: approvals.md
       - Helpers and handoffs: helpers.md
       - Rooms with outside people: outside-people.md
       - Admins: admins.md
       - Unattended turns: unattended.md
       - Billing: billing.md
-      - Allowances: allowances.md
       - Long jobs: long-jobs.md
       - Agent identity: agent-identity.md
-      - Managed agents (mux): mux.md
   - Reference:
       - Configuration: configuration.md
       - Features: features.md
@@ -77,10 +72,8 @@ validation:
 
 theme:
   name: material
-  # The readme's sticker, downscaled, for the header and the sidebar; the
-  # favicon is a square crop of its face. Colours live in
-  # docs/assets/extra.css.
-  logo: assets/daimon-sticker.png
+  # One copy of the production face for the site logo and browser tab.
+  logo: assets/favicon.png
   favicon: assets/favicon.png
   icon:
     repo: fontawesome/brands/github
