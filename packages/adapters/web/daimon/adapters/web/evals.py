@@ -164,7 +164,7 @@ def evals_router(runtime: WebRuntime) -> APIRouter:
                 runtime.sessionmaker,
                 tenant_id=actor.tenant_id,
                 platform=actor.platform,
-                user_id=next(iter(actor.person_ids), None),
+                user_id=actor.key,
                 model=runtime.settings.evals.draft_model,
                 markup=runtime.settings.billing.markup,
             )
