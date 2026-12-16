@@ -937,6 +937,26 @@ async def test_a_sealed_run_shows_others_how_it_went_and_only_its_owner_what_it_
     assert "6" not in str([e.data for e in events]), "no ledger row carries what it made"
 
 
+async def test_an_own_tool_credential_finds_only_its_running_action_steps_tool(
+    db_session: AsyncSession,
+) -> None:
+    nodes = {
+        "a": {"kind": "action", "tool": "daimon-mcp/read_window", "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    async with world.sm() as s:
+        found = await runs.running_action_tool(
+            s, tenant_id=world.tenant_id, run_id=run.id, step_id=claimed.step.id
+        )
+        other = await runs.running_action_tool(
+            s, tenant_id=world.tenant_id, run_id=uuid.uuid4(), step_id=claimed.step.id
+        )
+    assert (found, other) == ("daimon-mcp/read_window", None)
+
+
 async def test_a_sealed_version_keeps_finished_runs_for_its_own_days(
     db_session: AsyncSession,
 ) -> None:

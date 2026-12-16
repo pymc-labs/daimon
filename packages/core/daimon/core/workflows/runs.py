@@ -441,6 +441,19 @@ async def running_agent_node(
     return node
 
 
+async def running_action_tool(
+    session: AsyncSession, *, tenant_id: uuid.UUID, run_id: uuid.UUID, step_id: uuid.UUID
+) -> str | None:
+    """The tool of Action step `step_id` while it runs in run `run_id`: an own-tool call
+    signed for that step (`mcp_auth.ACTION_STEP_CLAIM`) may call it and nothing else."""
+    run = await _running_run(session, tenant_id=tenant_id, run_id=run_id)
+    step = await workflow_runs.get_step(session, step_id)
+    if run is None or step is None or step.run_id != run.id or step.status != "running":
+        return None
+    node = node_of(await spec_of(session, run), step)
+    return node.tool if isinstance(node, ActionNode) else None
+
+
 async def running_agent_work(
     session: AsyncSession,
     settings: Settings,

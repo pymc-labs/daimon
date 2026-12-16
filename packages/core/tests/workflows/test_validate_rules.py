@@ -632,9 +632,14 @@ CASES: list[tuple[str, dict[str, JsonValue], set[str]]] = [
         {"error:unknown_ref"},
     ),
     (
-        "M74 an Action on a Daimon built-in",
+        "M74 an Action on an unlisted Daimon tool",
         {"nodes.a": {"kind": "action", "tool": "daimon-mcp/memory_write", "next": "done"}},
-        {"error:builtin_tool"},
+        {"error:unknown_tool"},
+    ),
+    (
+        "an Action on a listed Daimon tool",
+        {"nodes.a": {"kind": "action", "tool": "daimon-mcp/read_window", "next": "done"}},
+        set(),
     ),
     (
         "M78 a question on a schedule-only workflow goes to the owner",
@@ -1009,3 +1014,26 @@ def test_l8_platform_limits_and_templated_targets(
 def test_a_seal_needs_an_admins_grant() -> None:
     spec = _with({"sealed": True, "visibility": "private"})
     assert [g.kind for g in validate_document(spec, None).grants] == ["sealed"]
+
+
+def test_an_own_write_after_an_own_read_breaks_the_rule_of_two(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import MappingProxyType
+
+    from daimon.core import tool_safety
+    from daimon.core.workflows import validate
+
+    tools = MappingProxyType({"read_window": "read", "note_write": "write"})
+    for module in (validate, tool_safety):
+        monkeypatch.setattr(module, "ACTION_STEP_TOOLS", tools)
+    read: dict[str, JsonValue] = {"kind": "action", "tool": "daimon-mcp/read_window", "next": "w"}
+    write: dict[str, JsonValue] = {
+        "kind": "action",
+        "tool": "daimon-mcp/note_write",
+        "args": {"text": "${{ steps.a.output }}"},
+        "next": "done",
+    }
+    schedule: JsonValue = {"id": "s", "kind": "schedule", "cron": "0 9 * * *", "with": {"q": "x"}}
+    nodes: JsonValue = {"a": read, "w": write, "done": {"kind": "finish"}}
+    assert _codes(_with({"triggers": [schedule], "nodes": nodes})) == {"error:rule_of_two"}

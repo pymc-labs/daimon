@@ -59,7 +59,7 @@ from typing import Any, Final, Literal, cast, get_args
 
 from daimon.core.daimon_actions import DAIMON_ACTIONS_SERVER, daimon_action
 from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint
-from daimon.core.own_tools import candidate_old_names
+from daimon.core.own_tools import ACTION_STEP_TOOLS, candidate_old_names
 from pydantic import BaseModel, ConfigDict, Field
 
 __all__ = [
@@ -923,6 +923,8 @@ def classify_tool(
         # A Daimon action says what it does; one Daimon does not know writes.
         action = daimon_action(server_name, tool_name)
         return action.effect if action is not None else "write"
+    if server_name == DAIMON_SERVER_NAME and tool_name in ACTION_STEP_TOOLS:
+        return ACTION_STEP_TOOLS[tool_name]
     override = _keyed(policy.effects, server_name=server_name, tool_name=tool_name)
     if override is not None:
         return override

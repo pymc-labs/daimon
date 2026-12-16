@@ -11,9 +11,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal
 
 __all__ = [
+    "ACTION_STEP_TOOLS",
     "NEW_OWN_TOOLS",
     "PUBLISHED_PARTS",
     "candidate_old_names",
@@ -64,6 +65,12 @@ ROUTINE_RUN_TOOLS: Final[frozenset[str]] = frozenset({"report_routine_problem"})
 #: set, is shown none of them, so a chat never finds a tool it may not use.
 LEAD_INTAKE_STEP_TOOLS: Final[frozenset[str]] = frozenset(
     {"lead_intake_decide", "lead_intake_research_subject", "lead_intake_set_research"}
+)
+
+#: Daimon's own tools a workflow's Action step may call as its run-as person, and what each
+#: does. Any other own tool refuses at publish and at the server.
+ACTION_STEP_TOOLS: Final[Mapping[str, Literal["read", "write"]]] = MappingProxyType(
+    {"read_window": "read"}
 )
 
 _REPLACEMENT: Final[Mapping[str, str]] = MappingProxyType(

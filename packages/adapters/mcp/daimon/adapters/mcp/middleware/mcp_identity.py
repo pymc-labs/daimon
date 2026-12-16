@@ -60,7 +60,7 @@ from daimon.core.channel_backend import is_selfhosted_channel
 from daimon.core.config import Settings
 from daimon.core.host_memory import HOST_MEMORY_TAG, HOST_MEMORY_TOOLS
 from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG
-from daimon.core.mcp_auth import HOST_BUILTINS_CLAIM
+from daimon.core.mcp_auth import ACTION_STEP_CLAIM, HOST_BUILTINS_CLAIM
 from daimon.core.mcp_hold import HOLD_CLAIM, parse_hold_claim
 from daimon.core.monitoring import (
     capture_tool_call,
@@ -531,7 +531,14 @@ class IdentityMiddleware(Middleware):
         hold = _hold_from_claims(_token.claims if _token else {})
         raw_foreign_home = _token.claims.get(FOREIGN_HOME_CLAIM) if _token else None
         foreign_home_id = raw_foreign_home if isinstance(raw_foreign_home, str) else None
-        if hold is not None or foreign_home_id is not None:
+        # An Action step's own-tool call runs as its person, never with admin standing.
+        action_step = (
+            chat_execution
+            and _token is not None
+            and _token.claims.get(ACTION_STEP_CLAIM) is True
+            and signed_uuid("workflow_run_id") is not None
+        )
+        if hold is not None or foreign_home_id is not None or action_step:
             # The stored role is never relied on for a held credential or for a
             # principal verified to belong to another organisation.
             is_admin = False
@@ -616,6 +623,7 @@ class IdentityMiddleware(Middleware):
             ),
             daimon_tools=daimon_tools,
             new_own_tools=new_own_tools,
+            action_step=action_step,
             **_token_fields(_token.claims if _token else {}),
         )
         await fastmcp_ctx.set_state("auth", identity, serializable=False)

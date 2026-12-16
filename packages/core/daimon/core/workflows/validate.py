@@ -31,6 +31,7 @@ from daimon.core.lead_intake_execution import (
     is_decide_step,
     is_research_step,
 )
+from daimon.core.own_tools import ACTION_STEP_TOOLS
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, is_daimon_server
 from daimon.core.workflows.clock import next_slot
@@ -763,7 +764,12 @@ def _check_action(
         elif catalog is not None and agent is not None and agent not in catalog.agents:
             report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
     elif server == DAIMON_SERVER_NAME:
-        report.error("builtin_tool", "An Action cannot call Daimon's own tools", node_id)
+        if name not in ACTION_STEP_TOOLS:
+            listed = ", ".join(sorted(ACTION_STEP_TOOLS))
+            message = f"Unknown tool: {node.tool}. Of Daimon's own, an Action calls {listed}"
+            report.error("unknown_tool", message, node_id)
+        elif catalog is not None and agent is not None and agent not in catalog.agents:
+            report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
     elif catalog is not None and agent is not None and agent not in catalog.agents:
         report.error("unknown_agent", f"Unknown agent: {agent}", node_id)
     elif catalog is not None and not _connects(catalog, agent, node.tool):
