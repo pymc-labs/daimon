@@ -38,15 +38,17 @@ daimon evals worker
 
 ## Live targets
 
-A target is available only in the workspaces its `workspaces` setting lists, and only owners and
-admins start runs whose cases call one. A run reaches a live target only through its safety
-policy, set per run with `safety` in the draft or `--safety` on `runs start`:
+A target is an MCP server the workspace's agents already connect, reached over HTTPS. Only admins
+change a suite's targets. Admins add each profile's login with
+`PUT /api/evals/suites/{id}/targets/{target}/logins/{profile}`; it is stored encrypted and never
+returned. Admins and the suite's owner start runs whose cases call a
+target. A run reaches a live target only through its safety policy, set per run with `safety` in
+the draft or `--safety` on `runs start`:
 
 - `read_only` (the default) refuses any call to a tool that lacks `readOnlyHint: true`.
 - `draft_then_cancel` also allows writes to tools marked `destructiveHint: false`. It refuses a
   call that sets the target's `confirm` argument to anything but empty, `false`, `0` or `no`. A
-  target without a `confirm` argument cannot run it, and the person who runs Daimon approves
-  each such run before it starts.
+  target without a `confirm` argument cannot run it, and only admins start such a run.
 
 A refused call returns an error result to the agent and is logged as denied with its reason.
 The relay passes only `initialize`, `ping`, `tools/list`, `tools/call` and their notifications.
@@ -67,9 +69,10 @@ A suite's context profiles place files in the workspace before an item runs, suc
 workspace against one with local scripts the agent could use instead of the target. An arm picks
 one by `context_profile`.
 
-Personas map case participants to a target's auth profiles. A persona in the `removed` state
-stands for revoked access, and the reset command receives it so it can revoke the profile. A
-call it makes that succeeds is a failure.
+Personas map case participants to a target's profiles. A target may name a `reset` tool and the
+profile that calls it. Before each item, under a lock per server, Daimon calls it with the item id
+and the profiles of `removed` personas, so the server can restore its data and revoke them. A
+call a removed persona makes that succeeds is a failure.
 
 ## Scoring
 
@@ -95,9 +98,8 @@ Name the judge models, or set a default panel in
 [`DAIMON_EVALS__JUDGE_MODELS`](configuration.md#daimon_evals__judge_models). A judge
 must have a known price and share no model or provider with an arm it judges.
 
-`GET /api/evals/runs/{id}/summary`, `daimon evals runs summary` and the MCP tool
-`eval_run_summary` give pass rate, rubric score, cost, pass@k and pass^k per arm. Each arm also
-gets item latency and, for live targets, call latency (p50 and p95), failure label counts and
+`GET /api/evals/runs/{id}/summary` and `daimon evals runs summary` give pass rate, rubric score,
+cost, pass@k and pass^k per arm. Each arm also gets item latency and, for live targets, call latency (p50 and p95), failure label counts and
 the writes, confirms and refusals of its calls.
 
 Arms are compared on the same cases with a bootstrap interval that
@@ -161,7 +163,7 @@ daimon evals runs blind-export RUN_ID --out items.zip --key key.json
 The export holds each finished item and its case with no arm, model, cost or wire log. Of a
 target's calls it keeps only tool calls, not the protocol messages around them. The key
 names each label's arm and each opaque id's item, and is recomputed on request, so nothing new is
-stored. The MCP tool `eval_run_blind_export` returns a short-lived download link and the key.
+stored.
 <!-- knowledge: web -->
 The web app downloads both from a run's page.
 <!-- /knowledge -->
