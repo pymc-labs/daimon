@@ -14,17 +14,17 @@ daimon evals runs estimate draft.json        # low, expected and high cost in US
 daimon evals runs start draft.json --cap 10  # start, spending at most 10 USD
 daimon evals runs show RUN_ID
 daimon evals runs cancel RUN_ID
-daimon evals runs approve RUN_ID --cap 40    # the operator, past the limits below
 ```
 
-Every run needs a spending cap, and the operator pays for it. A cap above
-[`DAIMON_EVALS__ADMIN_APPROVAL_USD`](configuration.md#daimon_evals__admin_approval_usd),
-or one that takes a workspace's open runs past
-[`DAIMON_EVALS__WORKSPACE_CAP_USD`](configuration.md#daimon_evals__workspace_cap_usd),
-waits for the operator. An item starts only while its estimate fits under the cap, so a
-run that reaches it stops early as `partial` and keeps the items already done. An item
-also stops at its turn and time limits. Arms need a model with a known price. An
-agent can start a run only on the person's card in chat.
+Runs are paid from the workspace's credits, under the person who starts them, and
+count against their allowance. Every run needs a spending cap. Amounts are what the
+workspace is billed, markup included. A run does not start once the credits or the
+allowance are used up.
+
+An item starts only while its estimate fits under the cap and
+money is left, so a run that reaches either stops early as `partial` and keeps the
+items already done. An item also stops at its turn and time limits. Arms need a model
+with a known price.
 
 Eval workers run the queued items. Each item runs a copy of the arm's agent in
 its own sandbox. Set the sandbox settings,
