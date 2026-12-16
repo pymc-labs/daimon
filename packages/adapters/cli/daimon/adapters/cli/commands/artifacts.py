@@ -1,4 +1,5 @@
-"""Operator tools for artifact pages: bring in pages exported by another system."""
+"""Operator tools for artifact pages: bring in pages exported by another system, and lock
+a page for its named readers."""
 
 from __future__ import annotations
 
@@ -10,15 +11,20 @@ from typing import Annotated
 
 import typer
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
-from daimon.core.artifact_pages.importing import Bundle
+from daimon.core.artifact_pages import access
+from daimon.core.artifact_pages.importing import Bundle, LockReaderIn
+from daimon.core.artifact_pages.model import ArtifactError
 from daimon.core.config import load_settings
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
+from daimon.core.stores import artifact_pages, workflows
 from daimon.core.stores.artifact_import import ImportTarget, PageReport, import_page
+from daimon.core.stores.domain import LockReader, LockWriter, PageLock
+from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.tenants import get_tenant
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 artifacts_app = typer.Typer(help="Operator tools for artifact pages.", no_args_is_help=True)
 
@@ -110,7 +116,106 @@ def import_command(
     raise typer.Exit(asyncio.run(run()))
 
 
-_ACTIONS = ("create", "replace", "refused", "expired")
+_ACTIONS = ("create", "replace", "refused")
+
+
+def _writer(value: str | None) -> LockWriter | None:
+    if value is None or value == "none":
+        return None
+    workflow, _, version = value.partition("@")
+    try:
+        return LockWriter(workflow_id=uuid.UUID(workflow), version=int(version))
+    except ValueError as exc:
+        raise typer.BadParameter("--writer is <workflow id>@<version> or none") from exc
+
+
+@artifacts_app.command("lock")
+def lock_command(
+    slug: Annotated[str, typer.Argument(help="The page's name")],
+    tenant: Annotated[uuid.UUID, typer.Option("--tenant", help="The page's workspace")],
+    readers: Annotated[
+        Path, typer.Option("--readers", help="JSON file: [{email, google_sub, discord_id}]")
+    ],
+    until: Annotated[
+        datetime, typer.Option("--until", help="When the page expires and its writer stops (UTC)")
+    ],
+    writer: Annotated[
+        str | None,
+        typer.Option("--writer", help="<workflow id>@<version> whose live runs write, or none"),
+    ] = None,
+) -> None:
+    """Lock a page for its named readers ("Lock a page" in the imports guide).
+
+    Locking again replaces the lock; without --writer it keeps the writer it had.
+    """
+    try:
+        named = TypeAdapter(list[LockReaderIn]).validate_json(readers.read_bytes())
+    except ValidationError as exc:
+        raise typer.BadParameter(f"{readers.name}: {exc.errors()[0]['msg']}") from exc
+    ends = until if until.tzinfo is not None else until.replace(tzinfo=UTC)
+
+    async def run() -> None:
+        async with build_runtime(load_settings()) as runtime, runtime.sessionmaker.begin() as db:
+            row = await get_tenant(db, tenant)
+            if row is None or row.platform != "discord":
+                raise typer.BadParameter(f"{tenant} is not a Discord server")
+            page = await artifact_pages.get_by_slug(db, tenant_id=tenant, slug=slug)
+            if page is None:
+                raise typer.BadParameter(f"No page {slug!r} in {tenant}")
+            pinned = page.lock.writer if writer is None and page.lock else _writer(writer)
+            if pinned is not None:
+                version = await workflows.get_version(
+                    db, tenant_id=tenant, workflow_id=pinned.workflow_id, number=pinned.version
+                )
+                if version is None or not access.sealed_private(version.spec):
+                    raise typer.BadParameter(
+                        "The writer is a published version, sealed and private"
+                    )
+            accounts = [
+                await get_or_create_platform_principal(
+                    db, tenant_id=tenant, platform="discord", external_id=r.discord_id
+                )
+                for r in named
+            ]
+            lock = PageLock(
+                readers=tuple(
+                    LockReader(
+                        email=r.email.lower(),
+                        google_sub=r.google_sub,
+                        discord_id=r.discord_id,
+                        account_id=a.account_id,
+                    )
+                    for r, a in zip(named, accounts, strict=True)
+                ),
+                until=ends,
+                version=page.current_version,
+                writer=pinned,
+            )
+            try:
+                await artifact_pages.set_lock(db, page, lock, now=datetime.now(UTC))
+            except ArtifactError as exc:
+                raise typer.BadParameter(str(exc)) from exc
+        typer.echo(f"Locked {slug} for {len(named)} readers until {ends.isoformat()}")
+
+    asyncio.run(run())
+
+
+@artifacts_app.command("unlock")
+def unlock_command(
+    slug: Annotated[str, typer.Argument(help="The page's name")],
+    tenant: Annotated[uuid.UUID, typer.Option("--tenant", help="The page's workspace")],
+) -> None:
+    """Remove a page's lock; it keeps its expiry, people and data."""
+
+    async def run() -> None:
+        async with build_runtime(load_settings()) as runtime, runtime.sessionmaker.begin() as db:
+            page = await artifact_pages.get_by_slug(db, tenant_id=tenant, slug=slug)
+            if page is None or page.lock is None:
+                raise typer.BadParameter(f"No locked page {slug!r} in {tenant}")
+            await artifact_pages.set_lock(db, page, None, now=datetime.now(UTC))
+        typer.echo(f"Unlocked {slug}")
+
+    asyncio.run(run())
 
 
 async def _target(
