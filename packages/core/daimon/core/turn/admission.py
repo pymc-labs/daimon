@@ -74,8 +74,13 @@ from daimon.core.channel_backend import (
 )
 from daimon.core.channel_backend import log_backend_unsupported as _log_backend_unsupported
 from daimon.core.channel_budget_notice import spawn_budget_notice
-from daimon.core.channel_skills import turn_channel_skills, turn_platform_skills
+from daimon.core.channel_skills import (
+    feature_skill_refs,
+    turn_channel_skills,
+    turn_platform_skills,
+)
 from daimon.core.config import env_admits
+from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.errors import TurnError
@@ -148,6 +153,7 @@ from daimon.core.spend_gate import (
     AFTER_QUEUE_CHECKS,
     SpendPerson,
     SpendRequest,
+    resolve_spend_person,
     spend_gate,
     spend_gate_in_new_session,
 )
@@ -2275,6 +2281,10 @@ async def _admit_gates(
         **_room_rule(github_mode, None if is_dm or platform != "discord" else audience, person),
     )
     result = replace(result, features=await features_at(result))
+    if not daimon_record:
+        result = await _with_feature_skills(
+            deps, result, tenant_id=tenant_id, platform=platform, now=now
+        )
     await require_tool_limits_hold(deps, result)
     if follow_generation is not None:
         # Admitted: this conversation follows its agent (M03), only if its slot is
@@ -2912,9 +2922,24 @@ async def require_current_spend(
     budget_channel_id: str,
     agent_id: str,
     now: datetime,
+    principal_platform: str | None = None,
 ) -> None:
-    """The fresh spend gate for a watch send or report."""
+    """The fresh spend gate for a watch send or report.
+
+    `principal_platform` names the platform `external_user_id` is on when it is not
+    `platform` (a web watch runs as the owner's linked chat id), so the allowance is that
+    person's; the channel budget stays the thread's."""
     async with deps.sessionmaker() as session:
+        person = (
+            None
+            if principal_platform is None or principal_platform == platform
+            else await resolve_spend_person(
+                session,
+                tenant_id=tenant_id,
+                platform_user_id=external_user_id,
+                platform=principal_platform,
+            )
+        )
         block = await spend_gate(
             session,
             request=SpendRequest(
@@ -2923,6 +2948,7 @@ async def require_current_spend(
                 platform=platform,
                 channel_id=budget_channel_id,
                 agent_id=agent_id,
+                person=person,
             ),
             markup=deps.markup,
             now=now,
@@ -3415,6 +3441,36 @@ _TURN_FEATURE_KEYS: Final = tuple(
         )
     )
 )
+
+
+async def _with_feature_skills(
+    deps: TurnDeps, admission: Admission, *, tenant_id: uuid.UUID, platform: str, now: datetime
+) -> Admission:
+    """`admission` with the skill of each capability On where its turn runs, as a platform
+    skill (`feature_skill_refs`): read from the turn's own features, under the cap."""
+    refs = feature_skill_refs(admission.features)
+    revision = admission.backend_revision
+    if not refs or (revision is not None and revision.profile != MANAGED_AGENTS.profile_id):
+        return admission
+    held = {skill.skill_id for skill in admission.channel_skills}
+    room = AGENT_SKILL_CAP - len(admission.agent.skills) - len(held)
+    found = await turn_platform_skills(
+        deps.anthropic,
+        tenant_id=tenant_id,
+        platform=platform,
+        agent=admission.agent,
+        platform_skills={},
+        now=now,
+        memory=deps.platform_skill_memory,
+        cache=deps.resolver_cache,
+        extra=refs,
+    )
+    added = tuple(skill for skill in found if skill.skill_id not in held)[: max(0, room)]
+    return replace(
+        admission,
+        channel_skills=(*added, *admission.channel_skills),
+        platform_skill_ids=admission.platform_skill_ids | {skill.skill_id for skill in added},
+    )
 
 
 async def place_features(

@@ -4,7 +4,7 @@ Use the import commands to move selected data and schedules from another system.
 
 ## People
 
-The people commands import tag opt-outs, earlier private conversations, watches, reminders and repository memory. They take a version 1 JSON file, check that its `guild_id` belongs to `--tenant`, and make the changes in Daimon. Repeating the opt-out or conversation import is safe.
+The people commands import tag opt-outs, earlier private conversations, watches, reminders, pages and repository memory. They take a version 1 JSON file, check that its `guild_id` belongs to `--tenant`, and make the changes in Daimon. Repeating the opt-out or conversation import is safe.
 
 ### Import tag opt-outs
 
@@ -74,6 +74,90 @@ daimon watches rotate-link WATCH_UUID --tenant TENANT_UUID --urls-out link.json
 ```
 
 `unpause` releases timers or watches brought in paused; run `go-live` again to schedule released timers. Rotating a link replaces all callback links for that watch. The new link is shown once or written with mode 0600.
+
+<!-- knowledge: web -->
+### Import pages
+
+```bash
+daimon artifacts import DIR --tenant TENANT_UUID --agent NAME          # dry run
+daimon artifacts import DIR --tenant TENANT_UUID --agent NAME --apply
+```
+
+`DIR` holds one `.json` file per page, at most 64 MiB each; `NAME` is the agent
+they belong to. Artifacts must be [on for that agent](artifacts.md#before-you-start),
+or the command refuses. Without `--apply` the whole run is rolled back. It prints, per
+page, whether it would be created, replaced or refused, its member and visitor counts,
+and what would not work here. It never prints HTML, data or links. With `--apply` each
+page commits on its own, and the command exits 1 if any page was refused.
+
+A file is `{"version": 1, "guild_id", "exported_at", "page": {...}}`. Unknown fields are refused.
+An export marked `"provisional": true` (ids not final) only previews; `--apply` refuses it.
+In `page`:
+
+- Required: `legacy_url`, `public_id` (10 characters, `a-z2-7`), `slug`, `title`, `created_at`,
+  `updated_at`, `owner`, `access` (`workspace`, `people` or `public`), `current_version`, and
+  `versions` (`version`, `html`, `created_at`, optional `published_by`).
+- Optional: `editors`, `editors_can_share`, `people`, `link_secret`, `expires_at`, `data`
+  (`off`, `read` or `write`), `events`, `data_scale`, `data_revision`.
+- `documents`: `collection`, `doc_id`, `data`, `updated_by`, `updated_by_ref`, `created_at`,
+  `updated_at`. The `_events` collection holds sent events; other `_` names are private
+  collections such as `_feed`.
+- `lock`: `readers`, `until` and `version`, as [Lock a page](#lock-a-page) sets them. `version` is `current_version`, `expires_at` is absent
+  or `until`, and the owner, editors and people are readers.
+- `notes`: `for` (`{"platform": "discord", "id"}`), `title` and `items` (`text`, an `https`
+  `url`), at most one per person.
+- `watches`: `legacy_id`, `instructions`, `owner`, `channel_id`, `thread_id`, `place_type`,
+  `delivery`, `select`, `where`, `max_turns_per_day`, `expires_at`, `paused`.
+
+A person is `{"discord_id"}` or `{"email"}`. An email may carry `google_sub`, the Google
+account the visitor signs in with.
+
+The page keeps its `public_id`, `slug` and `link_secret`, so existing links work. The
+secret is stored encrypted like any page link; a public page without one gets a new link,
+and a secret on any other page is ignored. Discord ids become people here, made when
+missing. A person known by email becomes a visitor invited by the page's owner, and
+`google_sub` pins their Google sign-in unless another person here holds it. Only the
+newest versions the deployment keeps are imported, and a version larger than the HTML
+limit refuses the page.
+
+`legacy_url`, the page's address in the old system, becomes its `imported_from`.
+A rerun finds the page by it and replaces its versions, data, people and imported
+watches in place, so its threads and the settings made here stay. A page whose name or
+`public_id` is taken by another page, or that was imported under another name, is refused,
+as is one whose owner or editor is an [outsider](artifacts.md#who-can-open-a-page): only members edit a page.
+
+A watch is imported as a page watch and ends any callback watch imported with the same
+`legacy_id`. One in a thread with no live conversation reports in a new thread instead.
+Watches in other places, on a page that sends no events, or past five on one page are
+skipped with a warning, as is a daily limit above the workspace's. `where` is an
+[event filter](watches.md#page-watches). A `select` that is not a projection path such as
+`.data.item` imports the watch paused and without it.
+
+An expired page stays expired.
+
+The dry run also warns about what the page loads from hosts [this deployment blocks](artifacts.md#where-a-page-runs),
+frames that need a content domain, browser storage without one, and links to
+pages outside the import. To send old links to the new pages, make the old host the
+[page site](artifacts.md#a-page-site).
+
+### Lock a page
+
+```bash
+daimon artifacts lock SLUG --tenant TENANT_UUID --readers READERS.json --until 2027-03-01T00:00:00Z \
+  [--writer WORKFLOW_UUID@VERSION|none]
+daimon artifacts unlock SLUG --tenant TENANT_UUID
+```
+
+`READERS.json` is `[{"email", "google_sub", "discord_id"}]`. A locked people page opens only for
+its readers, signed in with those Google accounts (not admins), and expires at `--until` (ISO
+8601; UTC without an offset). Until then nobody publishes, restores or transfers it; settings
+only remove people or shorten the expiry.
+
+Agent tools reach a locked page only in a reader's own DM, in a turn they asked for, or from a
+live run of the pinned workflow version. That version must be `sealed`, `private` and owned by
+a reader who owns or edits the page. Without `--writer`, the lock keeps its writer.
+
+<!-- /knowledge -->
 
 ### Import repository memory
 

@@ -714,6 +714,16 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "test_workflows_ops.py::test_a_sealed_runs_step_outputs_show_only_to_the_person_it_ran_as",
     "A seal needs an admin's approval": _W
     + "test_validate_rules.py::test_a_seal_needs_an_admins_grant",
+    "Such Actions get data back": (
+        "packages/adapters/mcp/tests/test_artifact_lock_action.py::"
+        "test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page",
+    ),
+    "can pin one sealed version": (
+        "packages/adapters/mcp/tests/test_artifact_lock_action.py::"
+        "test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page",
+        "packages/adapters/cli/tests/commands/test_artifacts_import.py::"
+        "test_a_lock_pins_only_a_sealed_private_workflow_version",
+    ),
     "An ask in a thread tags the people it asks.": (
         _THREAD_TAGS,
         _FORMAT + "test_a_thread_asks_tags_sit_on_their_own_line_above_its_heading",

@@ -1,0 +1,162 @@
+{
+  "description": [
+    "Write or delete one document in a page's data; the page shows it within seconds.",
+    "",
+    "`mode` \"set\" replaces the document, \"merge\" replaces the top-level fields you pass,",
+    "\"update\" does the same to a document that must exist. Without `data` the document",
+    "is deleted (also from `_events`). Or pass `writes` (up to 500 of {collection, doc_id,",
+    "data, mode}) for one change that saves all or nothing. `if_revision` saves only if",
+    "the data is still at that revision (from artifact_db_query), else fails. `sources`",
+    "names the chat channels the data came from: only a locked page takes them, and it",
+    "saves only if every reader of the page can read each one.",
+    "Page code cannot see collections starting with `_`. If you manage the page, write",
+    "private ones (`_feed`) and `_notes/<your account id>`: {title, items: [{text, url}]},",
+    "https links the page shows you. If people outside the team can read the page,",
+    "write nothing internal to it; when an event from such a page woke you, you cannot",
+    "write to one. Returns the new data revision.",
+    "`daimon_id` (from list_daimons) is the Daimon that holds the page."
+  ],
+  "parameters": {
+    "$defs": {
+      "BatchWrite": {
+        "additionalProperties": false,
+        "description": "One write of `artifact_db_write(writes=[...])`; `data` None deletes.",
+        "properties": {
+          "collection": {
+            "type": "string"
+          },
+          "data": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/$defs/JsonValue"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "doc_id": {
+            "type": "string"
+          },
+          "mode": {
+            "default": "set",
+            "enum": [
+              "set",
+              "merge",
+              "update"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection",
+          "doc_id"
+        ],
+        "type": "object"
+      },
+      "JsonValue": {}
+    },
+    "additionalProperties": false,
+    "properties": {
+      "collection": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "daimon_id": {
+        "type": "string"
+      },
+      "data": {
+        "anyOf": [
+          {
+            "additionalProperties": {
+              "$ref": "#/$defs/JsonValue"
+            },
+            "type": "object"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "doc_id": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "if_revision": {
+        "anyOf": [
+          {
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "mode": {
+        "default": "set",
+        "enum": [
+          "set",
+          "merge",
+          "update"
+        ],
+        "type": "string"
+      },
+      "slug": {
+        "type": "string"
+      },
+      "sources": {
+        "anyOf": [
+          {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "writes": {
+        "anyOf": [
+          {
+            "items": {
+              "$ref": "#/$defs/BatchWrite"
+            },
+            "type": "array"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      }
+    },
+    "required": [
+      "daimon_id",
+      "slug"
+    ],
+    "type": "object"
+  }
+}

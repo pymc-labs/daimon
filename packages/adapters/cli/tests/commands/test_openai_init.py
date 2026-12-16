@@ -184,9 +184,11 @@ def test_init_seeds_every_default_skill_onto_a_persistent_workspace_agent(
 def test_init_leaves_out_a_skill_a_default_agent_limits_to_platforms(
     monkeypatch: pytest.MonkeyPatch, manifest_path: Path, tmp_path: Path
 ) -> None:
-    """A Teams-only default skill is added per session on Anthropic, never to an OpenAI agent."""
+    """A Teams-only default skill is added per session on Anthropic, never to an OpenAI agent;
+    nor is the pages skill, which a session gets where its capability is on."""
     defaults_root = tmp_path / "defaults"
     write_skill(defaults_root, "alpha")
+    write_skill(defaults_root, "artifacts")
     beta = write_skill(defaults_root, "beta")
     (defaults_root / "agents").mkdir()
     (defaults_root / "agents" / "daimon.yaml").write_text(

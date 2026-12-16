@@ -3,6 +3,7 @@ entry point."""
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -45,6 +46,9 @@ def use_plain_console_tracebacks() -> None:
 
 def pytest_configure() -> None:
     use_plain_console_tracebacks()
+    # Tests run with artifacts in every workspace, off for an agent as deployed; a test of
+    # the list sets its own, and one of pages turns them on (`features={"artifacts": "on"}`).
+    os.environ.setdefault("DAIMON_ARTIFACT_PAGES__WORKSPACES", "*")
 
 
 @contextmanager

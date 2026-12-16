@@ -42,10 +42,14 @@ Requirement = Literal[
     "teams_public_url",
     "support_channel",
     "support_credits",
+    "web_public_url",
+    "artifact_workspace",
 ]
 """``platform_adapter``: the chat platform's adapter is set up in this deployment.
 ``support_channel``: the platform has a request channel, the deployment's or the workspace's own.
 ``support_credits``: people have credits to ask (Everyone above 0, or any limit).
+``artifact_workspace``: the workspace has artifacts (`DAIMON_ARTIFACT_PAGES__WORKSPACES`); outside
+it the feature does not exist (`in_workspace`).
 The rest name one integration's setup: its operator switch or host address, credentials and keys."""
 DEFAULT: Final = "default"
 """The value a control writes to drop its own setting and inherit."""
@@ -1388,6 +1392,15 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         page="features.md#report-publishing",
     ),
     _capability(
+        "artifacts",
+        "Artifacts",
+        "Web pages the agent publishes. Off until turned on, per agent or below; Off takes "
+        "them offline.",
+        requires=("web_public_url", "artifact_workspace"),
+        page="artifacts.md#before-you-start",
+        default="off",
+    ),
+    _capability(
         "media",
         "Video transcripts",
         "The agent can fetch the transcript of a video. Off removes that tool here.",
@@ -1939,6 +1952,10 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
     *_GUARDRAILS,
 )
 FEATURE_KEYS: Final[tuple[str, ...]] = tuple(FEATURES)
+WORKSPACE_SKILLS: Final[Mapping[str, str]] = {"artifacts": "artifacts"}
+"""A seeded skill (`defaults/skills/<name>`) by the capability it guides. Never on an agent: a
+session gets it where the capability is On at its place (`feature_skill_refs`), and a workspace
+where the capability does not exist (`in_workspace`) is seeded without it."""
 
 
 def feature(key: str) -> FeatureSpec | None:

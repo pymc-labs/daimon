@@ -12,9 +12,16 @@ from collections.abc import Collection
 from datetime import datetime
 from typing import Any, cast
 
-from daimon.core._models import PlatformPrincipal, WebPerson, WebSession, WebSessionPerson
+from daimon.core._models import (
+    PlatformPrincipal,
+    WebIdentity,
+    WebPerson,
+    WebSession,
+    WebSessionPerson,
+)
 from daimon.core.cursor import Cursor
 from daimon.core.stores.domain import WebPersonKind, WebPersonRow, WebPersonStatus
+from daimon.core.stores.identity import get_or_create_platform_principal
 from sqlalchemy import CursorResult, delete, func, literal, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -84,6 +91,25 @@ async def get_people(session: AsyncSession, *, person_ids: list[uuid.UUID]) -> l
     return [WebPersonRow.model_validate(orm) for orm in rows]
 
 
+async def list_visitors_without_sign_in(
+    session: AsyncSession, *, email: str, provider: str
+) -> list[WebPersonRow]:
+    """Active visitors of every workspace with this email (any case) who have no sign-in of
+    `provider` yet, oldest first."""
+    has_sign_in = select(WebIdentity.person_id).where(WebIdentity.provider == provider)
+    query = (
+        select(WebPerson)
+        .where(
+            WebPerson.kind == "visitor",
+            WebPerson.status == "active",
+            func.lower(WebPerson.email) == email.lower(),
+            WebPerson.id.not_in(has_sign_in),
+        )
+        .order_by(WebPerson.created_at, WebPerson.id)
+    )
+    return [WebPersonRow.model_validate(orm) for orm in await session.scalars(query)]
+
+
 async def upsert_member(
     session: AsyncSession,
     *,
@@ -135,10 +161,11 @@ async def create_invited(
     display_name: str,
     workspace_name: str,
     email: str | None,
-    invite_id: uuid.UUID,
+    invite_id: uuid.UUID | None,
     invited_by_account_id: uuid.UUID | None,
 ) -> WebPersonRow:
-    """The person an accepted invite brings in, on an account of their own."""
+    """The person an accepted invite brings in, on an account of their own; an operator's
+    import has no invite."""
     orm = WebPerson(
         id=person_id,
         tenant_id=tenant_id,
@@ -154,6 +181,29 @@ async def create_invited(
     await session.flush()
     await session.refresh(orm)
     return WebPersonRow.model_validate(orm)
+
+
+async def create_guest(
+    session: AsyncSession, *, tenant_id: uuid.UUID, email: str, invited_by: uuid.UUID | None
+) -> WebPersonRow:
+    """A new visitor with this email, on an account of its own, named after the address."""
+    person_id = uuid.uuid4()
+    principal = await get_or_create_platform_principal(
+        session, tenant_id=tenant_id, platform="web", external_id=str(person_id)
+    )
+    others = await list_people(session, tenant_id=tenant_id, limit=50)
+    return await create_invited(
+        session,
+        person_id=person_id,
+        tenant_id=tenant_id,
+        account_id=principal.account_id,
+        kind="visitor",
+        display_name=email.split("@")[0] or "Guest",
+        workspace_name=next((p.workspace_name for p in others if p.workspace_name), ""),
+        email=email,
+        invite_id=None,
+        invited_by_account_id=invited_by,
+    )
 
 
 async def list_people(

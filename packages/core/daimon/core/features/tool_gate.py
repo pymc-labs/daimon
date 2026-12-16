@@ -71,7 +71,7 @@ def hides_tools(found: ResolvedFeature) -> bool:
         return False
     if found.key == "repo_memory":
         return found.unavailable is None and not (found.tier == "deployment" and found.locked)
-    return found.tier != "default" or found.unavailable in (None, "requires")
+    return found.tier != "default" or found.unavailable in (None, "requires", "workspace")
 
 
 #: A new own tool that does the jobs of several features' tools, by those features. It

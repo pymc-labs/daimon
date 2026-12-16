@@ -30,6 +30,8 @@ Capability = Literal[
     "workflows.view",
     "workflows.run",
     "workflows.manage",
+    "artifacts.view",
+    "artifacts.manage",
     "credits.view_own",
     "credits.manage",
     "integrations.view",
@@ -53,6 +55,8 @@ _ALL: tuple[Capability, ...] = (
     "workflows.view",
     "workflows.run",
     "workflows.manage",
+    "artifacts.view",
+    "artifacts.manage",
     "credits.view_own",
     "credits.manage",
     "integrations.view",
@@ -77,6 +81,7 @@ _BY_ROLE: dict[Role, frozenset[Capability]] = {
             "routines.manage",
             "workflows.view",
             "workflows.run",
+            "artifacts.view",
             "credits.view_own",
             "evals.use",
         }
@@ -97,6 +102,8 @@ _MODULE_OF: dict[Capability, WebModuleKey] = {
     "workflows.view": "workflows",
     "workflows.run": "workflows",
     "workflows.manage": "workflows",
+    "artifacts.view": "artifacts",
+    "artifacts.manage": "artifacts",
     "credits.view_own": "credits",
     "credits.manage": "credits",
     "integrations.view": "integrations",
@@ -114,6 +121,7 @@ _MODULES_BY_ROLE: dict[Role, frozenset[WebModuleKey]] = {
             "channels",
             "routines",
             "workflows",
+            "artifacts",
             "evals",
             "credits",
             "integrations",
@@ -127,6 +135,7 @@ _MODULES_BY_ROLE: dict[Role, frozenset[WebModuleKey]] = {
             "channels",
             "routines",
             "workflows",
+            "artifacts",
             "evals",
             "credits",
             "integrations",
@@ -134,7 +143,7 @@ _MODULES_BY_ROLE: dict[Role, frozenset[WebModuleKey]] = {
         }
     ),
     "member": frozenset(
-        {"chat", "agents", "channels", "routines", "workflows", "evals", "credits"}
+        {"chat", "agents", "channels", "routines", "workflows", "artifacts", "evals", "credits"}
     ),
     "visitor": frozenset({"chat"}),
 }
@@ -144,6 +153,7 @@ _MODULE_ORDER: tuple[WebModuleKey, ...] = (
     "channels",
     "routines",
     "workflows",
+    "artifacts",
     "evals",
     "credits",
     "integrations",

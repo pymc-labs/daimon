@@ -279,6 +279,7 @@ async def test_an_owner_mints_a_token_once_and_the_list_never_holds_it(rig: Rig)
         "agents:archive",
         "promo:redeem",
         "issues:read",
+        "artifacts:data",
         "away:write",
         "token:renew",
     ], "never the promo issuing scope"

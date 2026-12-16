@@ -37,6 +37,7 @@ nav:
       - Advanced workflows: workflows-advanced.md
       - Import people and routines: imports.md
       - Watches: watches.md
+      - Artifacts: artifacts.md
       - Direct messages: direct-messages.md
       - Context and repository memory: context.md
       - Lead intake: lead-intake.md

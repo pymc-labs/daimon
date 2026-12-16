@@ -12,7 +12,10 @@ results, so a feature that is Off here is not found (`_SEARCHING`).
 
 A tool whose setup this server lacks (`SERVER_SETUP`) leaves every list, that credential's too,
 and its call is refused as not set up: a worker can't judge that setup, and the server's
-settings, so that catalogue, stay fixed while it runs.
+settings, so that catalogue, stay fixed while it runs. So does a tool whose feature does not
+exist in the caller's workspace (`in_workspace`). Where pages are absent or not set up, or off
+for any other caller, the watch tools are listed without their page source and words
+(`without_pages`), and off Discord not at all.
 """
 
 from __future__ import annotations
@@ -27,8 +30,11 @@ import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import get_verified_origin, list_running_origins
+from daimon.adapters.mcp.tools._pageless import WATCH_TOOLS, without_pages
 from daimon.core.anthropic_guard import anthropic_disabled
+from daimon.core.config import Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
+from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.snapshot import FeaturePlace, resolve_features, server_setup_met
 from daimon.core.features.surface import ask_to_turn_on
@@ -80,6 +86,22 @@ def _unset_refusal(tool: str, key: str) -> str:
         f"{FEATURES[key].name} isn't set up here yet, so {tool} can't run. Nothing was done. "
         "Ask whoever runs Daimon to set it up."
     )
+
+
+def _pageless(settings: Settings, tenant_id: uuid.UUID) -> bool:
+    """Whether pages are absent from the workspace or not set up on this server."""
+    pages = FEATURES["artifacts"]
+    return not in_workspace(pages, settings, tenant_id) or not server_setup_met(pages, settings)
+
+
+def _watchless(settings: Settings, auth: AuthIdentity) -> bool:
+    """Without pages, watches are Discord's alone, as before pages."""
+    return auth.platform != "discord" and _pageless(settings, auth.tenant_id)
+
+
+def absent_refusal(tool: str) -> str:
+    """A tool whose feature does not exist in the caller's workspace (`in_workspace`)."""
+    return f"{tool} isn't available here. Nothing was done."
 
 
 _UNREADABLE: Final = (
@@ -308,26 +330,31 @@ async def _refusal_for(
     runtime: McpRuntime, auth: AuthIdentity, tool: str, origin_context_id: object
 ) -> tuple[str, str] | None:
     """Why `tool`'s capability refuses it at the caller's place, with the audit reason."""
+    # Off Discord the watch tools exist only where pages are on, as before pages.
+    watch = tool in WATCH_TOOLS and auth.platform != "discord"
+    if watch and _pageless(runtime.settings, auth.tenant_id):
+        return absent_refusal(tool), UNSET_REASON
     key = server_gate_key(tool)
     if key is None:
         return None
+    if not in_workspace(FEATURES[key], runtime.settings, auth.tenant_id):
+        return absent_refusal(tool), UNSET_REASON
     if not server_setup_met(FEATURES[key], runtime.settings):
         return _unset_refusal(tool, key), UNSET_REASON
+    keys = (key, "artifacts") if watch else (key,)
     try:
         places = await caller_places(runtime, auth, origin_context_id)
         found = [
-            (
-                await resolve_features(
-                    runtime.session_factory, runtime.settings, place, keys=(key,)
-                )
-            ).get(key)
+            await resolve_features(runtime.session_factory, runtime.settings, place, keys=keys)
             for place in places
         ]
     except Exception:  # named boundary: an unreadable feature refuses the call
         log.warning("capability_gate.read_failed", tool=tool, exc_info=True)
         return _UNREADABLE, DENIAL_REASON
-    if any(hides_tools(feature) for feature in found):
+    if any(hides_tools(place.get(key)) for place in found):
         return _refusal(tool, key), DENIAL_REASON
+    if watch and any(hides_tools(place.get("artifacts")) for place in found):
+        return absent_refusal(tool), DENIAL_REASON
     return None
 
 
@@ -404,10 +431,18 @@ class CapabilityGateMiddleware(Middleware):
         if not isinstance(auth, AuthIdentity):
             return tools
         settings = self._runtime.settings
-        unset = gated_tools(k for k in GATED_KEYS if not server_setup_met(FEATURES[k], settings))
+        unset = gated_tools(
+            k
+            for k in GATED_KEYS
+            if not server_setup_met(FEATURES[k], settings)
+            or not in_workspace(FEATURES[k], settings, auth.tenant_id)
+        )
         tools = [t for t in tools if t.name not in unset or not _gated(t.name)]
+        pageless = _pageless(settings, auth.tenant_id)
+        if _watchless(settings, auth):
+            tools = [t for t in tools if t.name not in WATCH_TOOLS]
         if _lists_everything(auth) and not _SEARCHING.get():
-            return tools
+            return [without_pages(t) for t in tools] if pageless else tools
         try:
             places = await caller_places(self._runtime, auth, None)
             found = [
@@ -418,6 +453,16 @@ class CapabilityGateMiddleware(Middleware):
             ]
         except Exception:  # named boundary: the list stays whole; every call is still checked
             log.warning("capability_gate.list_read_failed", exc_info=True)
+            found = []
+        # Where pages are absent or off, the watch tools never name pages, and off Discord
+        # they are gone, as without pages.
+        if pageless or any(hides_tools(place.get("artifacts")) for place in found):
+            tools = [
+                without_pages(t)
+                for t in tools
+                if auth.platform == "discord" or t.name not in WATCH_TOOLS
+            ]
+        if not found:
             return tools
         off = gated_tools(
             key for key in GATED_KEYS if any(hides_tools(place.get(key)) for place in found)
