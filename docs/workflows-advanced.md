@@ -186,7 +186,7 @@ Actions then write the locked page. Such Actions get data back, `{revision, docu
 `artifact_db_query` and `{revision, deleted}` from a write, and it is outside input.
 
 `daimon workflows show-run <run> --tenant <id> --outputs` prints each step's input and output
-as JSON, as the web view shows them to the reader.
+as JSON.
 
 ## Board and calendar
 
