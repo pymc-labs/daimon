@@ -28,8 +28,8 @@ history copy worker breaks, so stop it before this runs.
 The downgrade builds the store again, empty, with the two earlier migrations' own code.
 Copied rows do not come back; a database backup holds them.
 
-Revision ID: 0265_drop_history_store
-Revises: 0264_history_chat_copy
+Revision ID: 0266_drop_history_store
+Revises: 0265_publish_request_cards
 
 downgrade: destructive
 schema: contract
@@ -46,8 +46,8 @@ from typing import NamedTuple
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0265_drop_history_store"
-down_revision: str | None = "0264_history_chat_copy"
+revision: str = "0266_drop_history_store"
+down_revision: str | None = "0265_publish_request_cards"
 branch_labels: str | None = None
 depends_on: str | None = None
 

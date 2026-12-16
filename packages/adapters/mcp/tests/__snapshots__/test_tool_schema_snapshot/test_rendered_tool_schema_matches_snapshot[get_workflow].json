@@ -2,7 +2,9 @@
   "description": [
     "Read a workflow: its draft spec and revision, its problems, and its live version.",
     "",
-    "Read it before editing; edits name the revision they were made from."
+    "Read it before editing; edits name the revision they were made from. A publish",
+    "request waiting for an admin shows here, and so does the latest one an admin decided:",
+    "approved or declined, by whom, and their comment."
   ],
   "parameters": {
     "additionalProperties": false,

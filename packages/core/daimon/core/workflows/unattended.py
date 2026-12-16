@@ -28,12 +28,11 @@ from daimon.core.workflows.spec import (
     AgentNode,
     ApprovalNode,
     ArgRule,
-    ForEachNode,
     Spec,
     WriteRule,
     WriteScope,
 )
-from daimon.core.workflows.taint import Catalog, node_scopes, tainted_steps
+from daimon.core.workflows.taint import Catalog, node_scopes, tainted_steps, waiver_of
 from pydantic import JsonValue
 
 Writes = Literal["refuse", "propose", "allow", "policy", "ask"]
@@ -42,6 +41,8 @@ StepWrites = Writes | Mapping[str, WriteRule] | None
 Verdict = Literal["allow", "propose", "refuse"]
 #: Ledger event: ids an allowed call returned that a `created_by` rule may name later.
 CREATED: Final = "write.created"
+#: Ledger event: a write an untrusted-input waiver let go out with no person reviewing it.
+WAIVED: Final = "write.waived"
 #: One plain address: exactly one `@`, and no display name, quotes, comments, `%` or `!` routes.
 _ADDRESS: Final = re.compile(r"[A-Za-z0-9.#$&*+/=?^_{|}~-]+@([A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+)")
 
@@ -53,7 +54,9 @@ class Call:
     `writes` is what the step may do with writes (an Action under its grant is `allow`);
     `exposed` says untrusted data can steer it in this run (the Rule of Two at run time);
     `approved` says a person approved exactly this call (a bound approval whose hash still
-    matches, or a reviewed proposal). `scopes` are the step's granted `writes_to` (empty
+    matches, or a reviewed proposal). `waived` says untrusted data can steer it but an
+    admin's waiver lets it go unreviewed (`waiver_at_run`); `exposed` is then False. `scopes`
+    are the step's granted `writes_to` (empty
     while `workflow_scoped_writes` is off) and `created` the ids this run's earlier allowed
     calls returned, by `server/tool`.
     """
@@ -63,6 +66,7 @@ class Call:
     writes: Writes
     test: bool = False
     exposed: bool = False
+    waived: bool = False
     approved: bool = False
     #: The server's own listing of the tool; only `readOnlyHint` can make a read of it.
     annotations: ToolAnnotations | None = None
@@ -101,7 +105,7 @@ def decide_unattended_call(policy: ToolSafetyPolicy, call: Call) -> Decision:
         reason = "untrusted" if call.exposed else None
         return Decision("propose", reason, "A person reviews this write before it is sent.")
     if granted:
-        return Decision("allow")
+        return Decision("allow", "waived" if call.waived else None)
     return Decision("refuse", "writes_refused", "This step may not write.")
 
 
@@ -234,13 +238,22 @@ def created_ids(paths: Collection[str], result: JsonValue) -> list[str]:
 def exposed_at_run(
     spec: Spec, node_id: str, *, untrusted_inputs: bool, catalog: Catalog | None = None
 ) -> bool:
-    """Untrusted data reaches this step in this run, and no admin waived it. A manual run by
-    anyone but the publisher counts its inputs as untrusted."""
-    node = spec.nodes[node_id]
-    inner = node.do if isinstance(node, ForEachNode) else node
-    if isinstance(inner, AgentNode) and inner.untrusted_waiver:
+    """Untrusted data reaches this step in this run, and no admin waived it (the step's own
+    waiver or the workflow's). A manual run by anyone but the publisher counts its inputs as
+    untrusted."""
+    if spec.untrusted_waiver or waiver_of(spec.nodes[node_id]):
         return False
     return node_id in tainted_steps(spec, catalog, untrusted_inputs=untrusted_inputs)
+
+
+def waiver_at_run(
+    spec: Spec, node_id: str, *, untrusted_inputs: bool, catalog: Catalog | None = None
+) -> str | None:
+    """The waiver's reason when untrusted data reaches this step in this run and a waiver lets
+    its writes go unreviewed: the step's own, else the workflow's."""
+    reason = waiver_of(spec.nodes[node_id]) or spec.untrusted_waiver
+    tainted = reason and node_id in tainted_steps(spec, catalog, untrusted_inputs=untrusted_inputs)
+    return reason if tainted else None
 
 
 def bound_by(spec: Spec, node_id: str) -> str | None:
