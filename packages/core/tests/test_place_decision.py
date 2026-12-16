@@ -396,6 +396,19 @@ async def test_every_fact_is_of_the_moment_the_snapshot_began(
     assert isinstance(await _decide(committing_sessionmaker, world.turn), Off)
 
 
+async def test_a_switch_turned_off_before_the_snapshot_is_off(
+    world: World, committing_sessionmaker: Sessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bounded read saw On; by the time the snapshot reads it again it is Off (unset
+    here): the decision is Off, decided on nothing it read before."""
+
+    async def saw_on(*_: object) -> bool:
+        return True
+
+    monkeypatch.setattr(place_decision, "_switch_on", saw_on)
+    assert await _decide(committing_sessionmaker, world.turn) == Off(world.turn, OPERATION)
+
+
 async def test_the_own_dm_comparison_holds_own_dm_reach(
     world: World, committing_sessionmaker: Sessions, monkeypatch: pytest.MonkeyPatch
 ) -> None:

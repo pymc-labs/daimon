@@ -10,10 +10,12 @@ import json
 import pickle
 import time
 import uuid
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 import structlog
+from daimon.adapters.mcp import identity_relay
 from daimon.core import place_decision
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
@@ -30,10 +32,11 @@ from daimon.core.stores import audience_facts as audience_facts_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.discord_raw_facts import Channel, Member, RawFacts, replace_raw_facts
-from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.domain import FeatureTarget, TurnOriginRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.workspace_members import upsert_member
+from daimon.core.turn_hold import TurnHold
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -470,12 +473,18 @@ async def _spaces(
             )  # fmt: skip
 
 
-async def _dm(factory: async_sessionmaker[AsyncSession], person: _Person) -> str:
-    """A DM turn, in its DM channel as Discord sends it."""
-    token, _ = await _chat_session(factory, person, "dm:user-1", dm=True)
+async def _dm(
+    factory: async_sessionmaker[AsyncSession], person: _Person, held: str | None = None
+) -> str:
+    """A DM turn, in its DM channel as Discord sends it; with `held`, a credential held to
+    that room."""
+    token, mapping = await _chat_session(factory, person, "dm:user-1", dm=True)
     async with factory() as db, db.begin():
         await db.execute(text("UPDATE turn_origins SET platform_channel_id = 'dm-channel-1'"))
-    return token
+    if held is None:
+        return token
+    hold = TurnHold("discord", held, client=False)
+    return await _token(factory, person, RelayBinding("Agent A", mapping), hold)
 
 
 @pytest.mark.parametrize(
@@ -488,7 +497,9 @@ async def _dm(factory: async_sessionmaker[AsyncSession], person: _Person) -> str
         ("on", "chan-1", False, "contained"),  # facts lapsed: not known for now
         ("on", "chan-2", True, "contained"),  # a room the facts do not hold
         ("on", "dm", True, "dm"),
-        ("on", "dm", False, "dm"),  # a workspace that names no Space opens a DM to anyone
+        ("on", "dm", False, "dm"),  # stale facts: a workspace naming no Space opens a DM anyway
+        ("on", "dm held to chan-1", True, "team"),  # decided as from inside the room
+        ("on", "dm held to chan-1", False, "contained"),
     ],
 )
 async def test_a_person_s_own_turn_on_discord_is_signed_from_the_spaces_decision_only_where_on(
@@ -503,11 +514,24 @@ async def test_a_person_s_own_turn_on_discord_is_signed_from_the_spaces_decision
         db_session_factory, person, switch,
         fresh=dt.timedelta(hours=1 if fresh else -1),
     )  # fmt: skip
-    if place == "dm":
-        token = await _dm(db_session_factory, person)
+    if place.startswith("dm"):
+        token = await _dm(db_session_factory, person, "chan-1" if "held" in place else None)
     else:
         token, _ = await _chat_session(db_session_factory, person, place)
     assert await _room(db_session_factory, token) == [room]
+
+
+def test_an_operation_is_named_as_the_agent_mounts_it() -> None:
+    """The whole tool name, under the relay URL the agent mounts the server at."""
+    origin = cast(TurnOriginRow, SimpleNamespace(responder_ma_agent_id="agent_a"))
+    tool = "t" * 70
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool}}
+    found = identity_relay._operation(origin, SERVER, "https://d.test/mcp", call)
+    listing = identity_relay._operation(origin, SERVER, "https://d.test/mcp", json.loads(_LIST))
+    assert found == place_decision.Operation(
+        "agent_a", SERVER.name, f"https://d.test/mcp-identity/{SERVER.name}", tool
+    )
+    assert (listing.tool, listing.listing) == (None, True)
 
 
 async def test_a_failed_switch_read_signs_a_person_s_discord_room_contained_and_drops_the_mark(
