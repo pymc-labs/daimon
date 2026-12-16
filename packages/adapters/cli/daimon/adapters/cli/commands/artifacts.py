@@ -137,7 +137,11 @@ def lock_command(
         Path, typer.Option("--readers", help="JSON file: [{email, google_sub, discord_id}]")
     ],
     until: Annotated[
-        datetime, typer.Option("--until", help="When the page expires and its writer stops (UTC)")
+        str,
+        typer.Option(
+            "--until",
+            help="When the page expires and its writer stops (ISO 8601; UTC if no offset)",
+        ),
     ],
     writer: Annotated[
         str | None,
@@ -152,7 +156,11 @@ def lock_command(
         named = TypeAdapter(list[LockReaderIn]).validate_json(readers.read_bytes())
     except ValidationError as exc:
         raise typer.BadParameter(f"{readers.name}: {exc.errors()[0]['msg']}") from exc
-    ends = until if until.tzinfo is not None else until.replace(tzinfo=UTC)
+    try:
+        stamp = datetime.fromisoformat(until)
+    except ValueError as exc:
+        raise typer.BadParameter(f"--until {until!r} is not an ISO 8601 date and time") from exc
+    ends = stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=UTC)
 
     async def run() -> None:
         async with build_runtime(load_settings()) as runtime, runtime.sessionmaker.begin() as db:
@@ -177,6 +185,17 @@ def lock_command(
                 )
                 for r in named
             ]
+            if pinned is not None:
+                flow = await workflows.get_workflow(
+                    db, tenant_id=tenant, workflow_id=pinned.workflow_id
+                )
+                managers = {page.owner_account_id, *page.editors}
+                if flow is None or flow.owner_account_id not in managers & {
+                    a.account_id for a in accounts
+                }:
+                    raise typer.BadParameter(
+                        "The writer's owner must be a reader who owns or edits the page"
+                    )
             lock = PageLock(
                 readers=tuple(
                     LockReader(

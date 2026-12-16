@@ -201,3 +201,60 @@ async def test_a_lock_pins_only_a_sealed_private_workflow_version(operator, tmp_
     flow_id, _, _ = pins["sealed"].partition("@")
     assert page is not None and page.lock is not None, page
     assert page.lock.writer == LockWriter(workflow_id=uuid.UUID(flow_id), version=1)
+
+
+async def test_a_lock_takes_the_bundles_iso_time_and_a_writer_a_reader_owns(operator, tmp_path):
+    """`--until` reads the export bundle's ISO 8601 form (an offset, fractional seconds, or
+    `Z`); `--writer` names a workflow owned by a reader who manages the page."""
+    tenant = operator.tenant.id
+    async with operator.factory.begin() as db:
+        owner, stranger = [
+            await get_or_create_platform_principal(
+                db, tenant_id=tenant, platform="discord", external_id=discord_id
+            )
+            for discord_id in ("1001", "1002")
+        ]
+        await artifact_pages.publish(
+            db, tenant_id=tenant, agent_id="agent-1", account_id=owner.account_id,
+            is_admin=False, slug="feed", title="Feed", html="<p>f</p>",
+            change=PageChange(access="people"), origin=None, new_link=False,
+            now=datetime.now(UTC), limits=ArtifactPagesSettings(),
+        )  # fmt: skip
+        pins = {}
+        spec = {"name": "w", "visibility": "private", "sealed": True}
+        for name, account in (("mine", owner), ("theirs", stranger)):
+            flow = await workflows.create_workflow(
+                db, tenant_id=tenant, owner_account_id=account.account_id, name=name, spec=spec
+            )
+            await workflows.publish_version(
+                db, tenant_id=tenant, workflow_id=flow.id, spec=spec, spec_hash="h",
+                source="web", published_by=account.account_id,
+            )  # fmt: skip
+            pins[name] = f"{flow.id}@1"
+    readers = tmp_path / "readers.json"
+    readers.write_text(
+        json.dumps(
+            [
+                {"email": "a@example.com", "google_sub": "a", "discord_id": "1001"},
+                {"email": "b@example.com", "google_sub": "b", "discord_id": "1002"},
+            ]
+        )
+    )
+    soon = datetime.now(UTC) + timedelta(days=7)
+
+    async def lock(until: str, writer: str):
+        args = ["artifacts", "lock", "feed", "--tenant", str(tenant), "--readers", str(readers),
+                "--until", until, "--writer", writer]  # fmt: skip
+        return await asyncio.to_thread(CliRunner().invoke, app, args)
+
+    refused = await lock(soon.isoformat(), pins["theirs"])
+    assert refused.exit_code != 0 and "owner must be a reader" in refused.output, refused.output
+    bad = await lock("next week", pins["mine"])
+    assert bad.exit_code != 0 and "ISO 8601" in bad.output, bad.output
+    for until in (soon.isoformat(), soon.strftime("%Y-%m-%dT%H:%M:%S.%fZ")):
+        done = await lock(until, pins["mine"])
+        assert done.exit_code == 0, (until, done.output)
+    async with operator.factory() as db:
+        page = await artifact_pages.get_by_slug(db, tenant_id=tenant, slug="feed")
+    assert page is not None and page.lock is not None, page
+    assert page.lock.until == soon, "the bundle's own form, microseconds and all"

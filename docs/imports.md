@@ -153,8 +153,10 @@ daimon artifacts unlock SLUG --tenant TENANT_UUID
 `READERS.json` is `[{"email", "google_sub", "discord_id"}]`. A locked people page opens only for
 its readers, each signed in with that Google account, not admins, and expires at `--until`. Until
 then nobody publishes, restores or transfers it; settings can only remove people or shorten the
-expiry. Agent tools reach it only in a reader's own DM, or from a reader's live run of the pinned
-workflow version, which must be `sealed` and `private`. Without
+expiry. Agent tools reach it only in a reader's own DM, in a turn that reader asked for (never a
+routine or timer), or from a reader's live run of the pinned workflow version, which must be
+`sealed` and `private` and owned by a reader who owns or edits the page. `--until` takes ISO 8601
+with or without an offset (no offset means UTC), as the export bundle writes it. Without
 `--writer` a new lock keeps the writer it had.
 
 <!-- /knowledge -->
