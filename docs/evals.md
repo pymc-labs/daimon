@@ -4,18 +4,6 @@ Evals check how well an agent handles real work. A suite holds cases: a
 conversation, the world the agent can reach, and what a good answer does.
 Suites and their results travel between deployments as bundles.
 
-## Where to use it
-
-Evals live in the evals section of the [web app](web.md) and in the operator
-`daimon evals` commands. Chat does not offer them.
-
-<!-- knowledge: web -->
-The section is on by default. A workspace admin can hide it under **Admin** >
-**Settings**, and a deployment that sets
-[`DAIMON_WEB__MODULES`](configuration.md#daimon_web__modules) has to list
-`evals` to keep it.
-<!-- /knowledge -->
-
 ## Suites and cases
 
 A suite has an id, a name and the cases it pins. Each change to a suite saves
@@ -89,18 +77,21 @@ import takes only bundles signed by those keys or this deployment's key. A bad
 signature from a trusted key is always refused.
 
 A passphrase encrypts the bundle with AES-256-GCM and a scrypt key. Share the
-passphrase another way than the file. MCP tools never take a passphrase: export
-and import encrypted bundles from the command line.
+passphrase another way than the file. Export and import encrypted bundles from the
+command line.
 <!-- knowledge: web -->
 The web app can do both too.
 <!-- /knowledge -->
 
 ## Where to use it
 
-The same rules apply on every surface:
+Evals live in the evals section of the [web app](web.md) and in the operator
+`daimon evals` commands. Chat does not offer them. The same rules apply on both:
 
 <!-- knowledge: web -->
-- The web app, under `/api/evals`.
+- The web app, under `/api/evals`. The section is on by default. A workspace
+  admin can hide it under **Admin** > **Settings**, and a deployment that sets
+  [`DAIMON_WEB__MODULES`](configuration.md#daimon_web__modules) has to list
+  `evals` to keep it.
 <!-- /knowledge -->
-- MCP tools whose names start with `eval_`, listed in [MCP tools](mcp-tools.md).
 - The `daimon evals` commands.
