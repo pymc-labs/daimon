@@ -576,7 +576,7 @@ def create_mcp_app(
     eval_world = FakeWorld(
         effective_sessionmaker,
         ModelSimulator(effective_anthropic, effective_sessionmaker, eval_settings.simulator_model,
-                       eval_settings.simulator_effort),
+                       eval_settings.simulator_effort, effective_settings.billing.markup),
         git_root=Path(tempfile.gettempdir()) / "daimon-eval-git", objects=artifact_store,
     )  # fmt: skip
     runtime = McpRuntime(
