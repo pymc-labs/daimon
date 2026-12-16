@@ -18,8 +18,9 @@ from being `contained` only in mode `on` and only for a call signed for a person
 an internal role now (`_mark_counts`). For any other call the place is `contained`, as it
 was before the mark. Only Discord rooms have facts; any other platform sends no claim.
 
-Where the workspace's `spaces` switch is On and the Spaces build has answered
-(`daimon.core.space_access.SIGNED_ROOM`), that answer is the claim, on any platform.
+A person's own running turn on Discord is signed from the one Spaces decision for the call
+(`daimon.core.place_decision`): Off keeps the claim above (`turn_room`), any other decision
+signs its own (`decided_room`).
 """
 
 from __future__ import annotations
@@ -27,13 +28,13 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Final, Literal, Protocol
+from typing import Final, Literal
 
 import structlog
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.audience_gate import read_audience_mode
 from daimon.core.channel_audience import requester_standing
-from daimon.core.features.staged import switch_on
+from daimon.core.place_decision import Placed, Unplaced, Unreadable
 from daimon.core.stores.audience_facts import read_place_facts, settle_facts
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.turn_hold import RequesterOrg
@@ -50,41 +51,17 @@ mark beside it (`daimon.core.mcp_identity.caller_claims`)."""
 ROOM_PLATFORMS: Final = frozenset({"discord"})
 
 
-class SpaceRooms(Protocol):
-    """The Spaces answer to `turn_room` and `routine_room`, with their arguments."""
-
-    async def turn_room(
-        self,
-        sessionmaker: async_sessionmaker[AsyncSession],
-        origin: TurnOriginRow,
-        *,
-        person: str | None,
-        now: datetime,
-    ) -> SignedRoom | None: ...
-
-    async def routine_room(
-        self,
-        sessionmaker: async_sessionmaker[AsyncSession],
-        *,
-        tenant_id: uuid.UUID,
-        platform: str,
-        destination: Mapping[str, str | None] | None,
-        person: str | None,
-        now: datetime,
-    ) -> tuple[str, SignedRoom] | None: ...
+def signs_room(origin: TurnOriginRow) -> bool:
+    """Whether a call of this turn names its room: on a platform whose rooms have facts,
+    with the channel the turn speaks in. Read from the turn record alone, before anything
+    else is read or decided."""
+    return origin.platform in ROOM_PLATFORMS and bool(origin.platform_channel_id)
 
 
-async def _space_rooms(
-    sessionmaker: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
-) -> SpaceRooms | None:
-    """The Spaces answer where the workspace's `spaces` switch is On; None elsewhere."""
-    from daimon.core import space_access
-
-    rooms = space_access.SIGNED_ROOM
-    if rooms is None:
-        return None
-    async with sessionmaker() as session:
-        return rooms if await switch_on(session, tenant_id, "spaces") else None
+def decided_room(decision: Placed | Unplaced | Unreadable) -> SignedRoom:
+    """The claim a Spaces decision that is not Off signs: a placed call's own, else
+    `contained` (a place not known for now, refused, or a read that failed)."""
+    return decision.room_claim if isinstance(decision, Placed) else "contained"
 
 
 def room_of(facts: RoomFacts) -> SignedRoom:
@@ -231,8 +208,6 @@ async def turn_room(
     message was posted in, so the server can still fetch that message, while this judges
     the new thread. A new public thread takes its parent's facts, so the two agree.
     """
-    if (rooms := await _space_rooms(sessionmaker, origin.tenant_id)) is not None:
-        return await rooms.turn_room(sessionmaker, origin, person=person, now=now)
     if origin.platform not in ROOM_PLATFORMS:
         return None
     if origin_place(origin) == "dm":
@@ -267,15 +242,6 @@ async def routine_room(
     field on every path that saves a destination, and routines saved before would still
     read narrow. `packages/adapters/mcp/tests/test_identity_relay_room.py` records it.
     """
-    if (rooms := await _space_rooms(sessionmaker, tenant_id)) is not None:
-        return await rooms.routine_room(
-            sessionmaker,
-            tenant_id=tenant_id,
-            platform=platform,
-            destination=destination,
-            person=person,
-            now=now,
-        )
     if platform not in ROOM_PLATFORMS or destination is None:
         return None
     channel = destination.get("channel_id")

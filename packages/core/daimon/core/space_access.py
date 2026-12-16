@@ -25,12 +25,10 @@ Space, the workspace's deny and ask rules still hold. Where two Spaces in reach 
 with no room both hold a shared key for one server, neither is used: which one to use would
 be a guess.
 
-The ports the Spaces build fills, each None until set here and asked only where the
-workspace's `spaces` switch is On (`daimon.core.features.staged.switch_on`); while one is
-None or the switch is not On, every caller keeps today's answer:
-
-- `KEY_HOME`: which keys and rules are in reach (`daimon.core.key_home.KeyHome`).
-- `SIGNED_ROOM`: the `room` claim of a signed MCP call (`daimon.core.signed_room.SpaceRooms`).
+`KEY_HOME` is the port the Spaces build fills: which keys and rules are in reach
+(`daimon.core.key_home.KeyHome`), None until set here and asked only where the workspace's
+`spaces` switch is On (`daimon.core.features.staged.switch_on`); while it is None or the
+switch is not On, every caller keeps today's answer.
 """
 
 from __future__ import annotations
@@ -56,10 +54,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 if TYPE_CHECKING:
     from daimon.core.key_home import KeyHome
-    from daimon.core.signed_room import SpaceRooms
 
 KEY_HOME: KeyHome | None = None
-SIGNED_ROOM: SpaceRooms | None = None
 
 
 # ---- The place --------------------------------------------------------------------------------
@@ -494,7 +490,6 @@ def rule_for(access: Access, tool_key: str, server_url: str) -> ResolvedAgentToo
 
 __all__ = [
     "KEY_HOME",
-    "SIGNED_ROOM",
     "THREAD_IN_ID",
     "WORKSPACE_VIEW",
     "Access",

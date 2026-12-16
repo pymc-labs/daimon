@@ -4,16 +4,21 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
+import pickle
 import time
 import uuid
 from typing import Any
 
 import pytest
 import structlog
+from daimon.core import place_decision
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
+from daimon.core.call_place import CallPlace
+from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
 from daimon.core.config import SignedIdentityServer
 from daimon.core.mcp_identity import (
     RelayBinding,
@@ -24,6 +29,9 @@ from daimon.core.mcp_identity import (
 from daimon.core.stores import audience_facts as audience_facts_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
+from daimon.core.stores.discord_raw_facts import Channel, Member, RawFacts, replace_raw_facts
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.workspace_members import upsert_member
 from sqlalchemy import text
@@ -44,6 +52,7 @@ from .test_identity_relay import (
     _post,
     _relay,
     _routine,
+    _start_turn,
     _token,
     _tool_call,
     _Upstream,
@@ -420,6 +429,166 @@ async def test_a_call_with_no_channel_names_no_room(
         assert await _room(db_session_factory, token) == [None], (
             "a room is named only with the channel the server reads"
         )
+
+
+# ---- Where Spaces is On: the one Spaces decision -----------------------------------------------
+
+VR = DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY
+#: Discord's own facts of guild-1: `chan-1` is open to the team role, which user-1 holds.
+GUILD = RawFacts(
+    "guild-1",
+    "owner-1",
+    {"guild-1": 0, "team-role": VR},
+    (Channel("chan-1", 0, None, "general"),),
+    (Member("user-1", ("guild-1", "team-role")),),
+)
+
+
+async def _spaces(
+    factory: async_sessionmaker[AsyncSession],
+    person: _Person,
+    switch: str | None,
+    *,
+    fresh: dt.timedelta = dt.timedelta(hours=1),
+    room: RoomFacts = TEAM,
+) -> None:
+    """The room facts of `chan-1` (`room`), Discord's own facts of the guild, and the
+    workspace's `spaces` switch."""
+    now = dt.datetime.now(dt.UTC)
+    async with factory() as db, db.begin():
+        generation = await publish_facts(
+            db, tenant_id=person.tenant_id, rooms={"chan-1": StoredRoom(room)}, now=now,
+            fresh_until=now + fresh,
+        )  # fmt: skip
+        await replace_raw_facts(
+            db, tenant_id=person.tenant_id, facts=GUILD, generation=generation, now=now
+        )
+        if switch is not None:
+            await set_feature_value(
+                db, tenant_id=person.tenant_id, target=FeatureTarget("workspace"), key="spaces",
+                value=switch, set_by=None, surface="cli",
+            )  # fmt: skip
+
+
+async def _dm(factory: async_sessionmaker[AsyncSession], person: _Person) -> str:
+    """A DM turn, in its DM channel as Discord sends it."""
+    token, _ = await _chat_session(factory, person, "dm:user-1", dm=True)
+    async with factory() as db, db.begin():
+        await db.execute(text("UPDATE turn_origins SET platform_channel_id = 'dm-channel-1'"))
+    return token
+
+
+@pytest.mark.parametrize(
+    ("switch", "place", "fresh", "room"),
+    [
+        (None, "chan-1", True, "team"),
+        ("off", "chan-1", True, "team"),
+        ("shadow", "chan-1", True, "team"),
+        ("on", "chan-1", True, "team"),
+        ("on", "chan-1", False, "contained"),  # facts lapsed: not known for now
+        ("on", "chan-2", True, "contained"),  # a room the facts do not hold
+        ("on", "dm", True, "dm"),
+        ("on", "dm", False, "dm"),  # a workspace that names no Space opens a DM to anyone
+    ],
+)
+async def test_a_person_s_own_turn_on_discord_is_signed_from_the_spaces_decision_only_where_on(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    switch: str | None,
+    place: str,
+    fresh: bool,
+    room: str,
+) -> None:
+    person = await _person(db_session_factory)
+    await _spaces(
+        db_session_factory, person, switch,
+        fresh=dt.timedelta(hours=1 if fresh else -1),
+    )  # fmt: skip
+    if place == "dm":
+        token = await _dm(db_session_factory, person)
+    else:
+        token, _ = await _chat_session(db_session_factory, person, place)
+    assert await _room(db_session_factory, token) == [room]
+
+
+async def test_a_failed_switch_read_signs_a_person_s_discord_room_contained_and_drops_the_mark(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    audience_mode: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No time at all to read the switch: every read fails. Off is never inferred from that:
+    a room, marked or not, and a DM are `contained`, and nothing else of the claims changes."""
+    person = await _person(db_session_factory)
+    await _internal_role(db_session_factory, person)
+    await _member(db_session_factory, person, ("900",))
+    await _facts(db_session_factory, person, {"chan-1": BY_MARK})
+    room, _ = await _chat_session(db_session_factory, person, "chan-1")
+    dm = await _dm(db_session_factory, person)
+    read = {token: await _signed_calls(db_session_factory, token) for token in (room, dm)}
+    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", 0.0)
+    failed = {token: await _signed_calls(db_session_factory, token) for token in (room, dm)}
+    assert (read[room]["room"], read[room]["room_by"], read[dm]["room"]) == ("team", "mark", "dm")
+    stable = {"jti", "iat", "exp", "nbf"}
+    for token, claims in failed.items():
+        before = {k: v for k, v in read[token].items() if k not in stable | {"room", "room_by"}}
+        assert claims["room"] == "contained"
+        assert {k: v for k, v in claims.items() if k not in stable | {"room"}} == before
+
+
+async def test_a_turn_that_is_not_a_person_s_own_running_one_reads_no_switch(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A turn no person's message started (a continuation, a timer) keeps today's claim,
+    whatever the switch: every read of it would fail here."""
+    person = await _person(db_session_factory)
+    await _spaces(db_session_factory, person, "on")
+    token, _ = await _chat_session(db_session_factory, person, "chan-1", human=False)
+    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", 0.0)
+    assert await _room(db_session_factory, token) == ["team"]
+
+
+async def test_the_decision_is_of_the_turn_that_holds_the_session_now(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """Discord's facts make `chan-1` a team room; the room facts today's claim reads call it
+    narrow. The person's turn is decided; once its grant moves to a turn no message started,
+    the next call is that turn's, with today's claim."""
+    person = await _person(db_session_factory)
+    await _spaces(db_session_factory, person, "on", room=NARROW)
+    token, _ = await _chat_session(db_session_factory, person, "chan-1", grant="g-1")
+    first = await _room(db_session_factory, token)
+    async with db_session_factory() as db, db.begin():
+        await _start_turn(db, person, "chan-1", grant="g-1", message="msg-b", human=False)
+    assert (first, await _room(db_session_factory, token)) == (["team"], ["narrow"])
+
+
+async def test_a_decision_made_outside_the_relay_changes_no_claim(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """A decision built by hand, copied with changes, pickled or subclassed is only a value:
+    the relay decides each call itself, so the stale room stays `contained`."""
+    person = await _person(db_session_factory)
+    await _spaces(db_session_factory, person, "on", fresh=dt.timedelta(hours=-1))
+    token, _ = await _chat_session(db_session_factory, person, "chan-1")
+    caller = CallPlace(person.tenant_id, "turn", "discord", "channel", None, "user-1", "chan-1")
+    operation = place_decision.Operation("agent_a", SERVER.name, SERVER.url)
+    made = place_decision.Placed(
+        caller, operation, "space",
+        place_decision.Destination("discord", "channel", "chan-1", None, False),
+        None, (), place_decision.History((), (), None), "team",
+        place_decision.Incomplete("made"), None, (), place_decision.Release(0, None), "made",
+    )  # fmt: skip
+
+    class Forged(place_decision.Placed):
+        __slots__ = ()
+
+    forged = [
+        made,
+        dataclasses.replace(made, room_claim="dm"),
+        pickle.loads(pickle.dumps(made)),
+        Forged(*(getattr(made, f.name) for f in dataclasses.fields(made))),
+    ]
+    assert len(forged) == 4
+    assert await _room(db_session_factory, token) == ["contained"]
 
 
 ROUTINE_SERVER = SERVER.model_copy(update={"routine_claims": True})
