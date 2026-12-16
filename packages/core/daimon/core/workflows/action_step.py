@@ -5,7 +5,7 @@ proposed once a person approved them. Every such call goes through
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final, Protocol
@@ -13,13 +13,14 @@ from typing import Any, Final, Protocol
 from daimon.core.config import Settings
 from daimon.core.stores import workflow_proposals, workflow_runs, workflow_waits
 from daimon.core.stores.workflow_run_events import NewEvent, append_events, list_events
-from daimon.core.workflows import asks, engine, gate
+from daimon.core.workflows import asks, engine, gate, people
 from daimon.core.workflows.expressions import ExpressionError, render
 from daimon.core.workflows.runs import ENGINE, Park, Sessions, StepWork, key_of
 from daimon.core.workflows.spec import ActionNode, AgentNode, WriteScope, parse_duration
 from daimon.core.workflows.taint import NOT_CONNECTED
 from daimon.core.workflows.unattended import (
     CREATED,
+    WAIVED,
     Call,
     bound_by,
     call_hash,
@@ -29,6 +30,7 @@ from daimon.core.workflows.unattended import (
     decide_unattended_call,
     exposed_at_run,
     may_run_again,
+    waiver_at_run,
 )
 from daimon.core.workflows.waits import (
     PROPOSALS,
@@ -111,6 +113,35 @@ def exposed(work: StepWork) -> bool:
         untrusted_inputs=work.run.untrusted_inputs,
         catalog=work.catalog,
     )
+
+
+def waived(work: StepWork) -> str | None:
+    """The reason of the waiver that lets this step write unreviewed in this run, if any."""
+    return waiver_at_run(
+        work.spec,
+        work.step.node_id,
+        untrusted_inputs=work.run.untrusted_inputs,
+        catalog=work.catalog,
+    )
+
+
+async def record_waived(
+    sm: Sessions,
+    work: StepWork,
+    tools: Sequence[str],
+    waiver: str,
+    now: datetime,
+    *,
+    maybe: Sequence[str] = (),
+) -> None:
+    """Each write a waiver let go out with no person reviewing it, with the waiver's reason;
+    `maybe` are those whose send was cut off once it started, so they may have gone out."""
+    data: list[dict[str, Any]] = [{"tool": t, "waiver": waiver} for t in tools]
+    data += [{"tool": t, "waiver": waiver, "maybe_sent": True} for t in maybe]
+    events = [NewEvent(WAIVED, key_of(work.step), d) for d in data]
+    if events:
+        async with sm.begin() as s:
+            await append_events(s, run_id=work.run.id, events=events, actor=ENGINE, at=now)
 
 
 def _origin_channel(work: StepWork) -> str | None:
@@ -198,6 +229,7 @@ class ActionStepExecutor:
                 )
             approved = True
         scopes = await step_scopes(self.sm, self.settings, work, node)
+        waiver = waived(work)
         decision = decide_unattended_call(
             self.settings.tool_safety,
             Call(
@@ -207,6 +239,7 @@ class ActionStepExecutor:
                 "refuse" if any(s.tool == node.tool for s in node.writes_to or []) else "allow",
                 test=work.run.mode == "test",
                 exposed=exposed(work),
+                waived=waiver is not None,
                 approved=approved,
                 args=args,
                 scopes=scopes,
@@ -247,9 +280,14 @@ class ActionStepExecutor:
             if again or not err.sent:
                 message = f"{err} {err.step}".strip()
                 return engine.Failed("retryable" if err.transient else "fatal", message)
+            if waiver is not None and decision.reason == "waived":
+                await record_waived(self.sm, work, [], waiver, self.clock(), maybe=[node.tool])
             return engine.Unknown(f"{err} It may have gone out; check before running again.")
         ids = created_ids(created_paths(work.spec).get(node.tool, ()), result)
         await record_created(self.sm, work, node.tool, ids, self.clock())
+        # Recorded once it went out, so a retried call is not recorded twice.
+        if waiver is not None and decision.reason == "waived":
+            await record_waived(self.sm, work, [node.tool], waiver, self.clock())
         return engine.Succeeded({"sent": True, "result": result})
 
 
@@ -287,15 +325,27 @@ async def review_proposals(
                 s, work.step.id, approved=[p.id for p in pending], by=None, now=now
             )
         held = _held(outcome) | {RULES_CHANNEL: rules_channel}
-        return await send_proposals(sm, settings, tools, work, held, now)
+        settled = await send_proposals(sm, settings, tools, work, held, now)
+        if (waiver := waived(work)) is not None:
+            asked = {p.id for p in pending}
+            async with sm() as s:
+                ended = [
+                    p
+                    for p in await workflow_proposals.proposals_of(s, work.step.id)
+                    if p.id in asked
+                ]
+            went = [p.tool for p in ended if p.status == "sent"]
+            maybe = [p.tool for p in ended if p.status == "unknown"]
+            await record_waived(sm, work, went, waiver, now, maybe=maybe)
+        return settled
     approvers = node.review if isinstance(node.review, list) else []
     async with sm() as s:
-        addressees, tokens, workflow, _ = await approvers_of(s, work, approvers, now)
+        addressees, tokens, workflow, dropped = await approvers_of(s, work, approvers, now)
     deliver = node.ask_in or "dm"
     if node.memory == "personal":
         # Its calls can carry the run-as person's memory, so only they see them.
         run_as = work.run.run_as_account_id
-        addressees, tokens, deliver = [str(run_as)] if run_as else [], [], "dm"
+        addressees, tokens, deliver, dropped = [str(run_as)] if run_as else [], [], "dm", []
     title = node.title or work.step.node_id
     calls: list[dict[str, JsonValue]] = [
         {"tool": p.tool, "args": p.arguments, "reason": p.reason} for p in pending
@@ -324,6 +374,7 @@ async def review_proposals(
         | (_held(outcome) if outcome is not None else {"attempt": str(attempt_id)}),
         expires_at=now + REVIEW_EXPIRES,
         remind_at=now + REVIEW_REMIND,
+        warnings=tuple(w for w in [people.dropped_warning(dropped)] if w),
     )
 
 

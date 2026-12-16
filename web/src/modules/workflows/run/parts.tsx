@@ -1,11 +1,12 @@
 import { Download, FileText, ShieldAlert } from "lucide-react"
 
 import { cn } from "@/lib/utils"
-import { STEP } from "../kinds"
-import type { FileRef, StepStatus } from "../types"
+import { ANSWER, STEP } from "../kinds"
+import type { FileRef, StepAnswer, StepStatus } from "../types"
 
-export function StepIcon({ status, className }: { status: StepStatus; className?: string }) {
-  const S = STEP[status]
+/** A step's status icon; an item that succeeded by its ask's answer shows that answer instead. */
+export function StepIcon({ status, answer, className }: { status: StepStatus; answer?: StepAnswer | null; className?: string }) {
+  const S = answer ? { ...ANSWER[answer.kind], label: answer.label } : STEP[status]
   return <S.icon className={cn("size-3.5 shrink-0", S.cls, status === "running" && "animate-spin", className)} aria-label={S.label} />
 }
 

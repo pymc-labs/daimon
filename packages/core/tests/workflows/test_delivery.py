@@ -276,6 +276,10 @@ async def test_post_time_rules_and_dms(db_session: AsyncSession) -> None:
     assert await post_refusal(post, place_id="C0HOME", limits=tight, mentioned=("U2", "U3")) == (
         "reach"
     ), "tagging more people than the limit refuses"
+    ask = replace(post, row=post.row.model_copy(update={"kind": "ask"}))
+    assert (
+        await post_refusal(ask, place_id="C0HOME", limits=tight, mentioned=("U2", "U3")) is None
+    ), "a thread ask tags only the people its wait asks, which the reach limit does not count"
 
 
 def test_targets_name_threads_on_every_platform() -> None:

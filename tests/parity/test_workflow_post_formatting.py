@@ -105,3 +105,12 @@ async def test_an_asks_title_is_a_heading_everywhere() -> None:
 
     send = inspect.getsource(discord_posts)
     assert "content=chunk" in send and "escape" not in send, "Discord: the markdown as written"
+
+
+async def test_a_thread_asks_tags_sit_on_their_own_line_above_its_heading() -> None:
+    """`post_text` puts a thread ask's tags on a line of their own, so its title stays a heading."""
+    [(_, block)] = await render_slack_tables(f"<@U1> <@U2>\n{WORDS}")
+    assert block["text"].startswith("<@U1> <@U2>\n## Check the draft"), f"Slack: {block}"
+    body = ask_card(f"@Ana @Bo\n{WORDS}", ASK).body or []
+    texts = [(b.text, b.weight) for b in body if isinstance(b, TextBlock)]
+    assert texts[:2] == [("@Ana @Bo", None), ("Check the draft", "Bolder")], f"Teams: {texts}"

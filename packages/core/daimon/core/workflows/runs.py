@@ -48,7 +48,13 @@ from daimon.core.workflows.endings import run_channel as run_channel
 from daimon.core.workflows.engine import Event, Outcome, RunEnd, RunFacts, StepView, Transition
 from daimon.core.workflows.expressions import ExpressionError, evaluate, render
 from daimon.core.workflows.graph import ancestors
-from daimon.core.workflows.items import ItemState, item_label, items_next, items_problem
+from daimon.core.workflows.items import (
+    ItemState,
+    item_label,
+    items_next,
+    items_problem,
+    items_waiting,
+)
 from daimon.core.workflows.lanes import agent_of, lane_key
 from daimon.core.workflows.preflight import GATE_REASONS, Cleared, Place, Refusal, check
 from daimon.core.workflows.run_views import hides_output, secret_steps
@@ -167,8 +173,8 @@ class Park:
     next_check_at: datetime | None = None
     #: What the wait posts on chat (an approval's DMs or thread).
     ask: Ask | None = None
-    #: A `step.warning` to log once the wait opens (files an approval left out).
-    warning: dict[str, JsonValue] | None = None
+    #: `step.warning`s to log once the wait opens (files or people an approval left out).
+    warnings: tuple[dict[str, JsonValue], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -641,10 +647,11 @@ async def _apply(
             if end.status in ("failed", "timed_out"):
                 report_after_commit(session, run, end.reason or end.status)
     else:
-        projected = engine.project_status([_view(r) for r in rows])
+        rows_now = await _with_waiting_items(session, loaded.spec, rows)
+        projected = engine.project_status([_view(r) for r in rows_now])
         status, reason = projected or ("running", None)
         if status == "waiting" and reason is None:
-            reason = next((r.waiting_reason for r in rows if r.status == "waiting"), "unknown")
+            reason = next((r.waiting_reason for r in rows_now if r.status == "waiting"), "unknown")
         if (status, reason) != (run.status, run.waiting_reason):
             if status == "waiting":
                 events.append(Event("run.waiting", None, {"reason": reason}))
@@ -693,6 +700,28 @@ async def _close_asks(
         )
         for wait in (await workflow_waits.waits_by_id(session, closed)).values():
             await asks.queue_updates(session, wait, _ASK_STEP_CANCELLED)
+
+
+async def _with_waiting_items(
+    session: AsyncSession, spec: Spec, rows: Sequence[StepRow]
+) -> Sequence[StepRow]:
+    """The steps as the run's status reads them: a running For each whose items all wait
+    on people or events waits too, with its items' reason, so the run reads waiting."""
+    fan = [
+        r
+        for r in rows
+        if r.status == "running" and isinstance(spec.nodes.get(r.node_id), ForEachNode)
+    ]
+    if not fan:
+        return rows
+    items = await workflow_runs.list_items(session, run_id=fan[0].run_id)
+    out: list[StepRow] = []
+    for r in rows:
+        mine = [i for i in items if i.parent_step_id == r.id]
+        if r in fan and (reason := items_waiting([(i.status, i.waiting_reason) for i in mine])):
+            r = r.model_copy(update={"status": "waiting", "waiting_reason": reason})
+        out.append(r)
+    return out
 
 
 async def _cancel_items(
@@ -804,8 +833,10 @@ async def _advance_items(
     *,
     now: datetime,
     before: Sequence[Event] = (),
+    actor: str = ENGINE,
 ) -> None:
-    """Start the items there is room for, or settle the For each once its items are done."""
+    """Start the items there is room for, or settle the For each once its items are done;
+    `actor` is who settled the item that moved it (an answer's person)."""
     node = loaded.spec.nodes[parent.node_id]
     assert isinstance(node, ForEachNode)
     items = await workflow_runs.list_items(session, run_id=parent.run_id, parent_step_id=parent.id)
@@ -838,7 +869,7 @@ async def _advance_items(
     if nxt.cancel:
         events += await _cancel_items(session, parent, now=now, reason="too_many_failures")
     if nxt.outcome is None:
-        await _apply(session, loaded, Transition((), tuple(events), None), now=now)
+        await _apply(session, loaded, Transition((), tuple(events), None), now=now, actor=actor)
         return
     if isinstance(nxt.outcome, engine.Succeeded):
         made = sum(len(i.files) for i in states if i.status == "succeeded")
@@ -849,7 +880,7 @@ async def _advance_items(
     transition = engine.resolve(
         loaded.spec, loaded.views(), parent.node_id, parent.visit, nxt.outcome, loaded.facts
     )
-    await _apply(session, loaded, transition, now=now, before=events)
+    await _apply(session, loaded, transition, now=now, actor=actor, before=events)
 
 
 async def _settle_item(
@@ -860,6 +891,7 @@ async def _settle_item(
     *,
     now: datetime,
     before: Sequence[Event] = (),
+    actor: str = ENGINE,
 ) -> None:
     """An item's final outcome; an unknown outcome counts as a failed item."""
     assert item.parent_step_id is not None and item.item_index is not None
@@ -886,7 +918,7 @@ async def _settle_item(
     parent = await workflow_runs.get_step(session, item.parent_step_id)
     assert parent is not None, "an item's For each outlives it"
     await workflow_runs.save_items(session, parent=parent, items={item.item_index: write})
-    await _advance_items(session, loaded, parent, now=now, before=[*before, *events])
+    await _advance_items(session, loaded, parent, now=now, before=[*before, *events], actor=actor)
 
 
 async def _resolve(
@@ -1044,6 +1076,11 @@ def _finish_output(spec: Spec, rows: Sequence[StepRow]) -> JsonValue:
 
 async def _notify(session: AsyncSession, channel: str, payload: str) -> None:
     await session.execute(select(func.pg_notify(channel, payload)))
+
+
+async def notify_run(session: AsyncSession, run: RunRow) -> None:
+    """Wake the run's page and card after a ledger row written outside `_apply`."""
+    await _notify(session, run_channel(run.tenant_id), str(run.id))
 
 
 # --- starting ---
@@ -1684,8 +1721,7 @@ async def _park(
             if blocked:
                 data["reason"] = blocked.reason
             events.append(Event("wait.opened", key_of(step), data))
-            if park.warning:
-                events.append(Event(engine.STEP_WARNING, key_of(step), park.warning))
+            events += [Event(engine.STEP_WARNING, key_of(step), w) for w in park.warnings]
             if park.ask is not None:
                 events += await asks.queue(
                     session,
@@ -1746,7 +1782,7 @@ async def resume(
         error_message=_cut(outcome.message) if isinstance(outcome, engine.Failed) else None,
     )
     if step.item_index is not None:
-        await _settle_item(session, loaded, step, outcome, now=now, before=before)
+        await _settle_item(session, loaded, step, outcome, now=now, before=before, actor=actor)
         return
     transition = engine.resolve(
         loaded.spec, loaded.views(), step.node_id, step.visit, outcome, loaded.facts

@@ -6,15 +6,20 @@ import uuid
 from collections.abc import Callable
 from datetime import timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 import pytest
+from daimon.core._models import WorkflowWait
 from daimon.core.config import Settings
-from daimon.core.stores import workflow_run_events, workflow_runs, workflow_waits
-from daimon.core.workflows import engine, preflight, run_views, runs
+from daimon.core.stores import tenants, workflow_run_events, workflow_runs, workflow_waits
+from daimon.core.workflows import chat_cards, engine, inbox, preflight, run_views, runs, waits
+from daimon.core.workflows.access import Who
 from daimon.core.workflows.call_step import WorkflowStepExecutor
 from daimon.core.workflows.preflight import Refusal
+from daimon.core.workflows.service import Env
+from daimon.testing.factories import make_account
 from daimon.testing.workflows import NOW, World, make_world
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
@@ -443,3 +448,262 @@ async def test_items_cancelled_by_too_many_failures_close_their_asks(
     async with world.sm() as s:
         asked = await workflow_waits.waits_of_step(s, claimed.step.id)
     assert [w.status for w in asked] == ["cancelled"], f"the item's ask closes: {asked}"
+
+
+def ask_each(**ask: Any) -> dict[str, Any]:
+    """Ask each release's two people to sign off; `ask` changes the item's approval."""
+    do = {
+        "kind": "approval",
+        "approvers": ["${{ item.a }}", "${{ item.b }}"],
+        "min_approvals": 2,
+        "show": "Sign off on ${{ item.name }}?",
+        **ask,
+    }
+    return {
+        "ask": {"kind": "for_each", "items": "${{ inputs.releases }}", "do": do, "concurrency": 50}
+        | {"next": "f"},
+        "f": {"kind": "finish", "output": "${{ steps.ask.output }}"},
+    }
+
+
+async def people(db_session: AsyncSession, world: World, n: int) -> list[uuid.UUID]:
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    made = [(await make_account(db_session, tenant=tenant)).id for _ in range(n)]
+    await db_session.commit()
+    return made
+
+
+async def answer(
+    world: World, who: uuid.UUID, wait_id: uuid.UUID, route: str, days: int = 0, **kw: Any
+) -> waits.Decided:
+    return await waits.decide_wait(
+        world.sm,
+        world.settings,
+        Who(world.tenant_id, who),
+        wait_id,
+        waits.Answer(route=route, **kw),
+        via="web",
+        now=NOW + timedelta(days=days),
+    )
+
+
+async def test_each_item_asks_its_own_people_and_their_answers_are_the_output(
+    db_session: AsyncSession,
+) -> None:
+    """Items park on their own and settle days apart; a reject is an item's answer."""
+    world = await make_world(db_session, ask_each(), "ask")
+    a1, b1, a2, b2 = await people(db_session, world, 4)
+    releases = [
+        {"a": str(a1), "b": str(b1), "name": "v1.2"},
+        {"a": str(a2), "b": str(b2), "name": "v1.3"},
+    ]
+    run = await world.run(inputs={"releases": releases})
+    first, second = await world.park(run.id, "ask[0]"), await world.park(run.id, "ask[1]")
+    async with world.sm() as s:
+        wait = await workflow_waits.get_wait(s, first)
+    assert wait is not None and set(wait.addressees) == {str(a1), str(b1)}, "the item's people"
+    assert (wait.shown or {})["show"] == "Sign off on v1.2?", "templates see the item"
+    async with world.sm() as s:
+        shown = await run_views.step_detail(s, run, "ask[0]", None, now=NOW)
+    assert shown is not None and shown.input == {"show": "Sign off on v1.2?"}, "asked"
+    async with world.sm.begin() as s:
+        await s.execute(
+            update(WorkflowWait)
+            .where(WorkflowWait.id == first)
+            .values(shown=(wait.shown or {}) | {"show": "As sent"})
+        )
+        shown = await run_views.step_detail(s, run, "ask[0]", None, now=NOW)
+    assert shown is not None and shown.input == {"show": "As sent"}, (
+        "the text sent, not re-rendered"
+    )
+    detail = await inbox.item(Env(world.sm, world.settings, Who(world.tenant_id, a1), NOW), first)
+    assert (detail.step, [r.name for r in detail.routes]) == ("ask[0]", ["reject", "approve"])
+
+    assert (await answer(world, a1, first, "approve")).status == "counted", "one of two"
+    await answer(world, b2, second, "reject", comment="Not ready")
+    items = await world.items(run.id)
+    assert [items[k].status for k in ("ask[0]", "ask[1]")] == ["waiting", "succeeded"], items
+    async with world.sm() as s:
+        settled = await workflow_run_events.list_events(s, run.id, types=["step.succeeded"])
+    by = {e.step_key: e.actor for e in settled}
+    assert by.get("ask[1]") == runs.account_actor(b2), f"the answer is the person's: {by}"
+    assert (await answer(world, b1, first, "approve", days=10)).status == "decided"
+
+    done = await world.get(run.id)
+    output = (await world.steps(run.id))["f"].output
+    assert done.status == "succeeded" and isinstance(output, list), f"{done}"
+    answers = cast(list[dict[str, Any]], output)
+    assert [(o["route"], o["by"]) for o in answers] == [("approve", str(b1)), ("reject", str(b2))]
+    with pytest.raises(waits.WaitGone, match="already answered"):
+        await answer(world, a2, second, "approve", days=11)
+
+
+async def test_an_item_reminds_then_times_out_to_its_answer(db_session: AsyncSession) -> None:
+    timeout = {"after": "5d", "route": "no"}
+    choice = {"answer": "choice", "options": ["no", "yes"], "timeout": timeout}
+    world = await make_world(db_session, ask_each(**choice, remind_every="2d"), "ask")
+    a, b = await people(db_session, world, 2)
+    run = await world.run(inputs={"releases": [{"a": str(a), "b": str(b), "name": "v1.2"}]})
+    wait_id = await world.park(run.id, "ask[0]")
+    for days in (2, 5):
+        async with world.sm() as s:
+            [due] = await workflow_runs.due_waits(
+                s, kind="approval", now=NOW + timedelta(days=days), limit=10
+            )
+        await waits.on_due(world.sm, world.settings, due, now=NOW + timedelta(days=days))
+    output = (await world.steps(run.id))["f"].output
+    assert isinstance(output, list) and output[0]["route"] == "no", (
+        f"the timeout's answer: {output}"
+    )
+    types = await world.verified(run.id)
+    assert "wait.reminded" in types and "wait.timed_out" in types, types
+    with pytest.raises(waits.WaitGone, match="closed"):
+        await answer(world, a, wait_id, "yes", days=6)
+
+
+async def test_an_item_timing_out_to_fail_ends_the_run_and_closes_the_other_asks(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, ask_each(timeout={"after": "1d", "route": "fail"}), "ask")
+    a1, b1, a2, b2 = await people(db_session, world, 4)
+    releases = [
+        {"a": str(a1), "b": str(b1), "name": "1"},
+        {"a": str(a2), "b": str(b2), "name": "2"},
+    ]
+    run = await world.run(inputs={"releases": releases})
+    await world.park(run.id, "ask[0]")
+    later = await world.park(run.id, "ask[1]", NOW + timedelta(hours=1))
+    async with world.sm() as s:
+        [due, _] = await workflow_runs.due_waits(
+            s, kind="approval", now=NOW + timedelta(hours=25), limit=10
+        )
+    await waits.on_due(world.sm, world.settings, due, now=NOW + timedelta(days=1))
+    failed = await world.get(run.id)
+    assert failed.status == "failed" and "No one answered in time" in str(failed.failure_message)
+    with pytest.raises(waits.WaitGone, match="This request is closed"):
+        await answer(world, a2, later, "approve", days=2)
+
+
+async def test_a_run_whose_items_wait_on_people_reads_waiting_with_who_answered(
+    db_session: AsyncSession,
+) -> None:
+    """Items that only wait make the run wait; the run page, card and inbox count answers."""
+    world = await make_world(db_session, ask_each(), "ask")
+    a1, b1, a2, b2 = await people(db_session, world, 4)
+    releases = [
+        {"a": str(a1), "b": str(b1), "name": "v1.2"},
+        {"a": str(a2), "b": str(b2), "name": "v1.3"},
+    ]
+    run = await world.run(inputs={"releases": releases})
+    first, second = await world.park(run.id, "ask[0]"), await world.park(run.id, "ask[1]")
+    waiting = await world.get(run.id)
+    assert (waiting.status, waiting.waiting_reason) == ("waiting", "approval"), f"{waiting}"
+    detail = await inbox.item(Env(world.sm, world.settings, Who(world.tenant_id, a1), NOW), first)
+    assert (detail.title, detail.step_title) == ("Sign off on v1.2?", "Ask"), detail
+
+    await answer(world, a1, first, "approve", days=1)
+    await answer(world, b2, second, "reject", days=2, comment="Away")
+    async with world.sm() as s:
+        view = await run_views.detail(s, await world.get(run.id), "Sign-offs")
+    step = next(x for x in view.steps if x.key == "ask")
+    assert step.status == "waiting" and step.progress == {
+        "total": 2, "done": 1, "answered": 1, "waiting": 1, "timed_out": 0, "people": 1,
+    }, f"one item answered, one waits on Bo alone: {step}"  # fmt: skip
+    item = next(x for x in view.steps if x.key == "ask[0]")
+    assert item.wait and [a.decision for a in item.wait.answers] == ["approve"], item.wait
+    assert view.waiting_on == 1, "the summary counts the people still to answer"
+    facts = chat_cards.run_card(view, None).facts
+    want = {
+        "⏸️ Ask (1 of 2 done), 1 declined",
+        "Answered: 1 of 2",
+        "Waiting on: 1 person",
+        "Then: F",
+    }
+    assert want <= set(facts), f"the card counts the asks and says what is next: {facts}"
+    assert len([f for f in facts if "Ask" in f]) == 2, f"items stay off the card: {facts}"
+
+
+async def test_an_item_declined_or_timed_out_reads_as_its_answer_on_every_path(
+    db_session: AsyncSession,
+) -> None:
+    """An item's answer is its output, so its step succeeds; it must not read as a success."""
+    world = await make_world(
+        db_session, ask_each(timeout={"after": "1d", "route": "reject"}), "ask"
+    )
+    a1, b1, a2, b2, a3, b3 = await people(db_session, world, 6)
+    releases = [
+        {"a": str(a1), "b": str(b1), "name": "v1.2"},
+        {"a": str(a2), "b": str(b2), "name": "v1.3"},
+        {"a": str(a3), "b": str(b3), "name": "Ed and Flo"},
+    ]
+    run = await world.run(inputs={"releases": releases})
+    first, second = await world.park(run.id, "ask[0]"), await world.park(run.id, "ask[1]")
+    await world.park(run.id, "ask[2]")
+    await answer(world, a1, first, "approve")
+    await answer(world, b1, first, "approve")
+    await answer(world, b2, second, "reject", comment="Away")
+    async with world.sm() as s:
+        [due] = await workflow_runs.due_waits(
+            s, kind="approval", now=NOW + timedelta(days=2), limit=10
+        )
+    await waits.on_due(world.sm, world.settings, due, now=NOW + timedelta(days=2))
+    async with world.sm() as s:
+        view = await run_views.detail(s, await world.get(run.id), "Sign-offs")
+    items = [x for x in view.steps if x.item]
+    assert [x.status for x in items] == ["succeeded"] * 3, "each item's step succeeded"
+    assert [x.answer and x.answer.label for x in items] == ["Approved", "Declined", "Timed out"]
+    assert [x.answer and x.answer.kind for x in items] == ["approved", "declined", "timed_out"]
+    ask = next(x for x in view.steps if x.key == "ask")
+    assert ask.answer is None, "only an item has an answer"
+    card = chat_cards.run_card(view, None).facts
+    assert "✅ Ask (3 of 3 done), 1 approved, 1 declined, 1 timed out" in card, card
+
+
+def _item(decision: str | None) -> run_views.StepRun:
+    wait = run_views.RunWait(
+        id="w",
+        kind="approval",
+        status="completed",
+        addressees=[],
+        opened_at="",
+        expires_at=None,
+        decision=decision,
+    )
+    return run_views.StepRun(
+        key="ask[0]",
+        node="ask",
+        visit=1,
+        item={"index": 0, "label": "Ann"},
+        status="succeeded",
+        wait=wait,
+    )
+
+
+def _each(do: dict[str, object]) -> dict[str, object]:
+    return {"nodes": {"ask": {"kind": "for_each", "do": do}}}
+
+
+def test_an_item_that_chose_an_option_reads_as_its_button() -> None:
+    spec = _each({"kind": "approval"})
+    item = _item("needs_changes")
+    item.answer = run_views.item_answer(item, spec)
+    assert item.answer == run_views.StepAnswer(kind="chose", label="Needs changes")
+    assert run_views.answer_tally([item], "ask") == ["1 chose Needs changes"]
+    other = _item("otherwise")
+    assert run_views.item_answer(other, spec) == run_views.StepAnswer(
+        kind="answered", label="Replied"
+    )
+    other.status = "failed"
+    assert run_views.item_answer(other, spec) is None, "a failed item is plainly failed"
+
+
+def test_an_agent_item_that_asked_or_was_reviewed_has_no_answer() -> None:
+    """Its question or review is part of its work; it succeeded, whatever was decided."""
+    for do in ({"kind": "agent", "can_ask": True}, {"kind": "agent", "review": ["owner"]}):
+        for decision in ("answer", "reject"):
+            assert run_views.item_answer(_item(decision), _each(do)) is None, (do, decision)
+
+
+def test_a_for_each_counts_done_only_where_items_ask() -> None:
+    assert run_views.progress_words({"done": 8, "total": 12, "answered": 7}) == "8 of 12 done"
+    assert run_views.progress_words({"done": 5, "total": 12}) == "5 of 12"

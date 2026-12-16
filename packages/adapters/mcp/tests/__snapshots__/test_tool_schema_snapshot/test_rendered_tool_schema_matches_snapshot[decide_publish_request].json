@@ -1,0 +1,31 @@
+{
+  "description": [
+    "Admins: approve a publish request, which publishes it as its requester, or decline",
+    "it with an optional comment. In a chat conversation this decides nothing: it puts the",
+    "request's card in the thread, and an admin presses Approve or Decline there.",
+    "The requester sees the outcome on their Publish card in chat, or else by private",
+    "message where one reaches them, and on the workflow."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "approve": {
+        "type": "boolean"
+      },
+      "comment": {
+        "default": "",
+        "maxLength": 500,
+        "type": "string"
+      },
+      "request_id": {
+        "format": "uuid",
+        "type": "string"
+      }
+    },
+    "required": [
+      "request_id",
+      "approve"
+    ],
+    "type": "object"
+  }
+}

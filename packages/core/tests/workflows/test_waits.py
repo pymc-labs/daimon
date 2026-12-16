@@ -20,10 +20,12 @@ from daimon.core.stores import (
     workflows,
 )
 from daimon.core.stores import workflow_publish_requests as publish_requests
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.workflows import engine, inbox, runs, service, waits
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import ApprovalNode, parse_spec
+from daimon.testing.factories import make_platform_principal
 from daimon.testing.workflows import NOW, World, make_world
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -410,8 +412,6 @@ async def test_an_admin_approves_a_publish_request_from_the_inbox(
     env = Env(world.sm, world.settings, Who(world.tenant_id, admin, admin=True), NOW)
     items = await inbox.list_items(env)
     assert [(i.kind, i.title) for i in items] == [("publish", "Publish v2 of T")], items
-    with pytest.raises(service.Invalid, match="Add a comment"):
-        await inbox.decide(env, request.id, inbox.Decide(route="reject"))
     decided = await inbox.decide(env, request.id, inbox.Decide(route="approve"))
     assert decided.decision is not None and decided.decision.route == "approve", decided
     async with world.sm() as s:
@@ -419,6 +419,33 @@ async def test_an_admin_approves_a_publish_request_from_the_inbox(
             s, tenant_id=world.tenant_id, workflow_id=world.workflow_id
         )
     assert (versions[0].number, versions[0].published_by_account_id) == (2, world.owner)
+
+
+async def test_an_admin_declines_a_publish_request_without_a_comment(
+    db_session: AsyncSession,
+) -> None:
+    """Decline, its comment optional, on the web as on every other path."""
+    world = await make_world(db_session, {"ok": {"kind": "approval", "next": "f"}, **FINISH}, "ok")
+    admin = await _person(db_session, world)
+    async with world.sm.begin() as s:
+        request = await publish_requests.open_request(
+            s,
+            tenant_id=world.tenant_id,
+            workflow_id=world.workflow_id,
+            revision=1,
+            spec={"name": "T"},
+            note="",
+            grants=[],
+            requested_by=world.owner,
+        )
+    env = Env(world.sm, world.settings, Who(world.tenant_id, admin, admin=True), NOW)
+    detail = await inbox.item(env, request.id)
+    assert [(r.label, r.comment_optional) for r in detail.routes] == [
+        ("Decline", True),
+        ("Approve", False),
+    ], detail.routes
+    decided = await inbox.decide(env, request.id, inbox.Decide(route="reject", comment=""))
+    assert decided.decision is not None and decided.decision.label == "Declined", decided
 
 
 # Every surface that decides a wait calls `waits.decide_wait`; step tools and agents never do.
@@ -509,10 +536,52 @@ async def test_an_approval_whose_approvers_are_unreachable_fails_with_the_reason
     assert "`person:not-an-id` is not a person" in (step.error_message or ""), "names why"
 
 
+async def test_an_approval_names_people_by_chat_user_id_and_its_thread_ask_tags_them(
+    db_session: AsyncSession,
+) -> None:
+    """A static `person:discord:<id>` and a rendered `discord:<id>` name the linked accounts,
+    the thread ask tags exactly them, and an id linked to no one is a warning on the run."""
+    nodes = {
+        "ok": {
+            "kind": "approval",
+            "approvers": ["person:discord:111", "${{ inputs.people }}", "admins"],
+            "deliver": "thread",
+            "next": "f",
+        },
+        **FINISH,
+    }
+    world = await make_world(db_session, nodes, "ok", home="100")
+    tenant = await get_tenant(db_session, world.tenant_id)
+    linked = [
+        (
+            await make_platform_principal(
+                db_session, platform="discord", external_id=e, tenant=tenant
+            )
+        ).account_id
+        for e in ("111", "222")
+    ]
+    await db_session.commit()
+    run = await world.run(inputs={"people": ["discord:222", "discord:999"]})
+    wait_id = await _park(world, run.id, "ok")
+    async with world.sm() as s:
+        wait = await workflow_waits.get_wait(s, wait_id)
+        [ask] = await workflow_deliveries.deliveries_of_wait(s, wait_id)
+        events = await workflow_run_events.list_events(s, run.id, types=[engine.STEP_WARNING])
+    assert wait is not None and wait.addressees == [str(a) for a in linked], wait
+    assert ask.target["kind"] == "channel", ask.target
+    assert ask.payload["mention"] == [f"person:{a}" for a in linked], (
+        "the thread ask tags the people it asks; admins add no tag"
+    )
+    assert [e.data["warning"] for e in events] == ["people_dropped"], events
+    assert "`discord:999` has no linked Daimon account" in str(events[0].data["message"])
+
+
 async def test_an_approval_that_needs_more_approvals_than_there_are_approvers_fails(
     db_session: AsyncSession,
 ) -> None:
-    nodes = {"ok": {"kind": "approval", "min_approvals": 2, "next": "f"}, **FINISH}
+    """An approver left out does not count as agreeing: the step fails and names them."""
+    ask = {"kind": "approval", "approvers": ["owner", "person:discord:999"], "min_approvals": 2}
+    nodes = {"ok": ask | {"next": "f"}, **FINISH}
     world = await make_world(db_session, nodes, "ok")
     run = await world.run()
     claimed = await world.claim(run.id, "ok")
@@ -521,3 +590,4 @@ async def test_an_approval_that_needs_more_approvals_than_there_are_approvers_fa
     step = (await world.steps(run.id))["ok"]
     assert step.status == "failed", step
     assert "needs 2 approvals but only 1 person" in (step.error_message or ""), step.error_message
+    assert "`discord:999` has no linked Daimon account" in (step.error_message or ""), "who"
