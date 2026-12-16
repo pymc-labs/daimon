@@ -1181,7 +1181,7 @@ def init_sentry(
     *,
     dsn: str | None,
     environment: str,
-    process: Literal["discord", "history_sync", "mcp", "scheduler", "slack", "teams", "web"],
+    process: Literal["discord", "mcp", "scheduler", "slack", "teams", "web"],
     release: str | None,
     traces_sample_rate: float,
     integrations: list[Integration],

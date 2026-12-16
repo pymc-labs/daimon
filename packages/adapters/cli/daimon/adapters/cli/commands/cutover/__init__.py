@@ -1,7 +1,8 @@
-"""`daimon cutover`: the one-time steps that move a workspace onto Spaces and built-in tools.
+"""`daimon cutover`: the one-time steps that move a workspace off a source system's tools:
+reword saved text that names them, and copy its routine tool approvals and account links.
 
-Hidden: it runs whatever the switches say, because these steps come before an operator
-switches them on. Each step's work is in its own module; the commands here only build the
+Hidden: an operator runs these steps once for a workspace, before the source system's tools
+go. Each step's work is in its own module; the commands here only build the
 runtime and print what the work says.
 """
 
@@ -25,7 +26,7 @@ from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 cutover_app = typer.Typer(
-    help="Copy keys and links, reword saved text, and export the old archive.",
+    help="Reword saved text, and copy routine tool approvals and account links.",
     hidden=True,
     no_args_is_help=True,
 )

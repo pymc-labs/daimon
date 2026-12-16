@@ -121,26 +121,7 @@ def test_test_helpers_run_every_pytest_job() -> None:
         "docker-build",
         "harness-image",
         "migration-upgrade",
-        "pytest-pgvector",
     }
-
-
-@pytest.mark.parametrize(
-    ("path", "selected"),
-    [
-        ("packages/core/alembic/versions/0300_history_store.py", True),
-        ("packages/core/alembic/versions/0301b_history_reads.py", True),
-        ("packages/core/daimon/core/stores/history.py", True),
-        ("packages/core/tests/test_history_store.py", True),
-        ("packages/adapters/history_sync/daimon/adapters/history_sync/worker.py", True),
-        ("packages/core/alembic/versions/0300_spaces_stage_c.py", False),
-        ("packages/core/daimon/core/stores/history_notes.py", False),
-        ("packages/adapters/mcp/daimon/adapters/mcp/server.py", False),
-    ],
-)
-def test_only_a_history_change_runs_the_pgvector_job(path: str, selected: bool) -> None:
-    _, jobs = _tests([path])
-    assert ("pytest-pgvector" in jobs) == selected
 
 
 def test_a_migration_runs_the_upgrade_check_and_nothing_else_does() -> None:
