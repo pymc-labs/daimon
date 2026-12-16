@@ -9,6 +9,7 @@ codes it shares are listed in the shared fixtures
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import uuid
@@ -59,6 +60,7 @@ from daimon.core.workflows.graph import (
     templates_of,
 )
 from daimon.core.workflows.lanes import FRESH, agent_of, lane_skills
+from daimon.core.workflows.people import names_person
 from daimon.core.workflows.spec import (
     MAX_AGENT_TIMEOUT,
     MAX_CODE_TIMEOUT,
@@ -86,6 +88,7 @@ from daimon.core.workflows.spec import (
     WorkflowNode,
     WriteScope,
     business_days,
+    node_hash,
     parse_duration,
     parse_spec,
     private_steps,
@@ -187,6 +190,8 @@ class Grant(BaseModel):
     kind: GrantKind
     node: str | None = None
     detail: str
+    #: A workflow-wide waiver's digest of its reason and the tainted writers it lets through.
+    pin: str | None = None
 
 
 class Validation(BaseModel):
@@ -313,7 +318,7 @@ def validate_spec(
     tainted = tainted_steps(spec, catalog)
     classes, grants = _classes_and_grants(spec, catalog, tainted, run_budget_usd)
     for node_id, node in nodes.items():
-        waived = waiver_of(node)
+        waived = waiver_of(node) or spec.untrusted_waiver
         # Scoped writes pin their destination, so untrusted input may steer only `free` args.
         unscoped = node_writes(node, catalog)
         if node_id in tainted and unscoped and not bound_by(spec, node_id) and not waived:
@@ -675,13 +680,11 @@ def _check_node(
                 report.error(
                     "for_each_output", "An agent run for each item needs an output", node_id
                 )
-            if (
-                inner.next
-                or inner.on_error
-                or inner.on_max_visits
-                or getattr(inner, "routes", None)
-            ):
+            routed = not isinstance(inner, ApprovalNode) and getattr(inner, "routes", None)
+            if inner.next or inner.on_error or inner.on_max_visits or routed:
                 report.error("do_edges", "The step run for each item has no next steps", node_id)
+            if isinstance(inner, ApprovalNode):
+                _check_approval(spec, node_id, inner, report, item=True)
             if isinstance(inner, AgentNode):
                 _check_agent(spec, node_id, inner, catalog, report)
             if isinstance(inner, ActionNode):
@@ -920,7 +923,8 @@ def _check_deliver(spec: Spec, node_id: str, deliver: Deliver, report: _Report) 
 
 def _check_templated(spec: Spec, node_id: str, deliver: Deliver, report: _Report) -> None:
     """A templated address lands only where `delivery.address` lets it: a templated mention
-    must be listed in destinations, or the post is refused (D4, D5)."""
+    must be listed in destinations, or the post is refused (D4, D5). A templated person in
+    `to` or `also` may also be one this run's asks DM."""
     listed = spec.destinations or []
     people = [d for d in listed if d.startswith(("person:", "role:"))]
     if any(expressions_in(m) for m in deliver.mention or []) and not people:
@@ -929,29 +933,46 @@ def _check_templated(spec: Spec, node_id: str, deliver: Deliver, report: _Report
             "A templated mention needs the people or roles it may name in destinations",
             node_id,
         )
-    if expressions_in(deliver.to) and len(people) == len(listed):
+    person_to = deliver.to.startswith("person:")
+    if expressions_in(deliver.to) and not person_to and len(people) == len(listed):
         report.warn(
             "unlisted_target",
             "A templated to reaches only home, origin, this run's threads or a channel in "
             "destinations, and destinations lists none",
             node_id,
         )
-    if any(expressions_in(a) for a in deliver.also or []) and not people:
+    named = [*(deliver.also or []), *([deliver.to] if person_to else [])]
+    if any(expressions_in(a) for a in named) and not people and not _asks_by_dm(spec):
         report.warn(
             "unlisted_target",
-            "A templated also reaches only owner, run_as or a person in destinations, and "
-            "destinations lists none",
+            "A templated person in to or also reaches only owner, run_as, a person in "
+            "destinations or a person an ask DMs, and this workflow has neither",
             node_id,
         )
 
 
+def _asks_by_dm(spec: Spec) -> bool:
+    """An approval or an agent's review DMs the people its approvers name, who then count as
+    asked (`delivery.Reach.asked`). Admins, roles and the thread answer from the inbox or a
+    thread (`asks._targets`, `waits.approvers_of`), so they are not asked."""
+    for node in spec.nodes.values():
+        inner = node.do if isinstance(node, ForEachNode) else node
+        if isinstance(inner, ApprovalNode):
+            who, asks_in = inner.approvers or ["owner"], inner.deliver
+        elif isinstance(inner, AgentNode) and isinstance(inner.review, list):
+            who, asks_in = inner.review, inner.ask_in
+        else:
+            continue
+        named = [t for t in who if t not in ("admins", "thread") and not t.startswith("role:")]
+        if named and asks_in in (None, "dm"):
+            return True
+    return False
+
+
 def _check_person(token: str, node_id: str | None, report: _Report) -> None:
-    """`person:<id>` names an account by its id: anything else reaches no one."""
-    if token.startswith("person:") and not expressions_in(token):
-        try:
-            uuid.UUID(token.removeprefix("person:"))
-        except ValueError:
-            report.error("bad_person", f"{token} is not a person id", node_id)
+    """`person:<id>` names an account by its id or a chat user id: anything else reaches no one."""
+    if token.startswith("person:") and not expressions_in(token) and not names_person(token):
+        report.error("bad_person", f"{token} is not a person id", node_id)
 
 
 def _check_files(spec: Spec, node_id: str, files: JsonValue, report: _Report) -> None:
@@ -1230,12 +1251,14 @@ def _wait_source(spec: Spec, source: str) -> bool:
     )
 
 
-def _check_approval(spec: Spec, node_id: str, node: ApprovalNode, report: _Report) -> None:
+def _check_approval(
+    spec: Spec, node_id: str, node: ApprovalNode, report: _Report, *, item: bool = False
+) -> None:
     approvers = node.approvers or ["owner"]
     routes = node.routes or {}
     _check_approvers(spec, node_id, node, approvers, report)
     _warn_no_files(spec, node_id, node.attach or "", report)
-    if node.answer in (None, "approve") and "reject" not in routes:
+    if node.answer in (None, "approve") and "reject" not in routes and not item:
         report.warn("no_reject_route", "A rejection fails the run: add a reject route", node_id)
     if "triggered_by" in approvers and not node.allow_self_approval:
         report.error("self_approval", "Naming who started the run needs self-approval on", node_id)
@@ -1243,6 +1266,14 @@ def _check_approval(spec: Spec, node_id: str, node: ApprovalNode, report: _Repor
         report.error("approver_thread", "Anyone in the thread needs delivery to a thread", node_id)
     if node.deliver == "thread" and not node.channel and spec.home is None:
         report.error("no_home", "A thread needs a channel or a home channel", node_id)
+    if item:
+        _check_item_approval(node_id, node, report)
+        return
+    if node.options is not None:
+        message = (
+            "Options are the answers of a choice run for each item; a step's choice has routes"
+        )
+        report.error("approval_options", message, node_id)
     if node.timeout and node.timeout.route != "fail" and node.timeout.route not in routes:
         report.error("unknown_route", f"Timeout route missing: {node.timeout.route}", node_id)
     if node.answer == "choice" and len(routes) < 2:
@@ -1260,6 +1291,39 @@ def _check_approval(spec: Spec, node_id: str, node: ApprovalNode, report: _Repor
             )
         else:
             _check_bound_args(spec, node_id, bound, report)
+
+
+#: The longest reason for a waiver, so the admin's approval card shows all of it.
+MAX_WAIVER: Final = 300
+#: Answers and routes an ask already gives a meaning (`waits.APPROVE`, a timeout's `fail`, ...).
+_RESERVED_ANSWERS: Final = frozenset(
+    {"approve", "reject", "answer", "otherwise", "proposals", "fail", "timeout"}
+)
+
+
+def _check_item_approval(node_id: str, node: ApprovalNode, report: _Report) -> None:
+    """An item has no steps to go to: its answer, a reject or a choice included, is its
+    output, so routes, binds and otherwise cannot apply."""
+    if node.routes or node.otherwise:
+        message = "An approval run for each item has no steps to route to"
+        hint = "; list a choice's answers in options" if node.answer == "choice" else ""
+        report.error("item_routes", message + hint, node_id)
+    if node.binds:
+        report.error("item_binds", "An approval run for each item cannot bind Actions", node_id)
+    if node.options is not None and node.answer != "choice":
+        report.error("approval_options", "Options are the answers of a choice", node_id)
+    options = node.options or []
+    if reserved := sorted(set(options) & _RESERVED_ANSWERS):
+        message = f"Options cannot be named {', '.join(reserved)}: the engine answers with those"
+        report.error("approval_options", message, node_id)
+    if node.answer == "choice" and len(set(options)) < 2:
+        report.error("approval_routes", "A choice needs two or more options", node_id)
+    answers = {"choice": options, "text": ["answer"], "form": ["answer"]}.get(
+        node.answer or "approve", ["approve", "reject"]
+    )
+    if node.timeout and node.timeout.route not in ("fail", *answers):
+        message = f"Timeout route must be fail or {' or '.join(answers)}"
+        report.error("unknown_route", message, node_id)
 
 
 def _check_approvers(
@@ -1455,6 +1519,7 @@ def _gated(spec: Spec, loop: set[str]) -> bool:
 
 
 def _person_gate(node: AnyNode, loop: set[str]) -> bool:
+    node = node.do if isinstance(node, ForEachNode) else node
     if not isinstance(node, ApprovalNode):
         return False
     route = node.timeout and node.routes and node.routes.get(node.timeout.route)
@@ -1619,7 +1684,7 @@ def _check_ask_limits(
                 f"{key}: a {name} answer box takes at most {limits.text} characters",
                 node_id,
             )
-    if limits.routes is not None and len(node.routes or {}) > limits.routes:
+    if limits.routes is not None and len(node.options or node.routes or {}) > limits.routes:
         report.error(
             "platform_limit", f"A {name} question shows at most {limits.routes} buttons", node_id
         )
@@ -1783,8 +1848,9 @@ def _check_step_budgets(spec: Spec, catalog: Catalog | None, report: _Report) ->
 
 
 def _span(node: AnyNode) -> timedelta:
-    """How long a step waits at most: a timer, or a wait's or approval's timeout."""
+    """How long a step waits at most: a timer, or a wait's or approval's (an item's too) timeout."""
     texts: list[str | None] = []
+    node = node.do if isinstance(node, ForEachNode) else node
     if isinstance(node, WaitNode):
         texts = [node.for_, node.timeout]
     elif isinstance(node, ApprovalNode):
@@ -1945,6 +2011,12 @@ def _check_schedule(
 def _check_spec(spec: Spec, report: _Report) -> None:
     if spec.limits and _longer(spec.limits.deadline, MAX_DEADLINE):
         report.error("limit", "A run's deadline is at most 90 days")
+    # Checked here, not in the schema, so a version published with a longer one still parses.
+    waivers = [(None, spec.untrusted_waiver), *((k, waiver_of(n)) for k, n in spec.nodes.items())]
+    for node_id, waiver in waivers:
+        if waiver and len(waiver) > MAX_WAIVER:
+            message = f"A waiver's reason is at most {MAX_WAIVER} characters"
+            report.error("waiver_too_long", message, node_id)
     if spec.timezone and not _is_timezone(spec.timezone):
         report.error("bad_timezone", f"Unknown timezone: {spec.timezone}")
     if any(expressions_in(x) for x in spec.destinations or []):
@@ -1989,13 +2061,24 @@ def _writes(node: AnyNode) -> list[str]:
     return [*named, "Agent writes"] if rules.get("*") == "allow" or not named else named
 
 
+def grant_pins(spec: Spec, node: str | None, pin: str | None) -> dict[str, str]:
+    """What a grant row pins: its step as granted, or what a workflow-wide waiver covers."""
+    if node is None:
+        return {"waiver_hash": pin} if pin else {}
+    return {"node_hash": node_hash(spec.nodes[node])} if node in spec.nodes else {}
+
+
 def _classes_and_grants(
     spec: Spec, catalog: Catalog | None, tainted: set[str], run_budget_usd: float
 ) -> tuple[dict[str, list[RuleClass]], list[Grant]]:
     classes: dict[str, list[RuleClass]] = {}
     grants: list[Grant] = []
+    exposed: list[list[str]] = []
     for node_id, node in spec.nodes.items():
         writes = node_writes(node, catalog)
+        # Every tainted step, not just `node_writes` ones: `writes: policy` writes under it too.
+        if node_id in tainted and not bound_by(spec, node_id):
+            exposed.append([node_id, node_hash(node)])
         scopes = node_scopes(node)
         c: list[RuleClass] = ["U"] if node_id in tainted else []
         if isinstance(node, AgentNode | ForEachNode) or (
@@ -2018,6 +2101,11 @@ def _classes_and_grants(
             grants.append(Grant(kind="code_network", node=node_id, detail="Network on"))
         if waiver := waiver_of(node):
             grants.append(Grant(kind="untrusted_waiver", node=node_id, detail=waiver))
+    if spec.untrusted_waiver:
+        # Pinned to what it covers, so a new or changed tainted step needs a fresh approval.
+        covered = json.dumps([spec.untrusted_waiver, sorted(exposed)])
+        pin = hashlib.sha256(covered.encode()).hexdigest()
+        grants.append(Grant(kind="untrusted_waiver", detail=spec.untrusted_waiver, pin=pin))
     for trigger in spec.triggers or []:
         if isinstance(trigger, WebhookTrigger) and not trigger.verify:
             grants.append(Grant(kind="unverified_webhook", detail=trigger.id))

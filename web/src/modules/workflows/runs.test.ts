@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 
 import { cancel, decideUnknown, redrive, start, verify, visible, type Run, type Script } from "@/mock/workflows-runs"
 import { SPECS } from "@/mock/workflows-specs"
-import { axis, edgeStates, nodeRuns, project, timeline } from "./runs"
+import { axis, edgeStates, nodeRuns, progressWords, project, timeline } from "./runs"
 import type { RunEvent, Spec } from "./types"
 
 const T = Date.parse("2026-11-13T09:00:00Z")
@@ -125,5 +125,55 @@ describe("timeline", () => {
   it("picks a readable axis step", () => {
     expect(axis(0, 60_000)).toEqual([0, 15_000, 30_000, 45_000, 60_000])
     expect(axis(0, 3_600_000).length).toBeLessThanOrEqual(6)
+  })
+})
+
+describe("item answers", () => {
+  /** One For each item whose ask ends as `end`, then succeeds: its answer is its output. */
+  const item = (i: number, end: RunEvent["type"], data: RunEvent["data"]) => {
+    const step = `ask[${i}]`
+    const ev = (type: RunEvent["type"], d: RunEvent["data"] = {}): RunEvent =>
+      ({ seq: 0, at: "2026-11-13T09:00:00Z", type, step, actor: "Engine", detail: "", data: d, hash: "" })
+    return [
+      ev("step.ready", { node: "ask", visit: 1, item: { index: i, label: `Item ${i}` } }),
+      ev("step.started", { attempt: 1 }),
+      ev("wait.opened", { id: `w${i}`, kind: "approval", addressees: [maya] }),
+      ev(end, data),
+      ev("step.succeeded"),
+    ]
+  }
+
+  const each = (kind: string, extra = {}) => ({ nodes: { ask: { kind: "for_each", do: { kind, ...extra } } } }) as unknown as Spec
+
+  it("reads an item as its ask's answer, not a plain success (`run_views.item_answer`)", () => {
+    const s = project(
+      [
+        ...item(0, "wait.decided", { decision: "approve", by: maya }),
+        ...item(1, "wait.decided", { decision: "reject", by: maya }),
+        ...item(2, "wait.timed_out", { route: "reject" }),
+        ...item(3, "wait.decided", { decision: "needs_changes", by: maya }),
+      ],
+      each("approval"),
+    )
+    expect(s.steps.map((x) => [x.status, x.answer?.kind, x.answer?.label])).toEqual([
+      ["succeeded", "approved", "Approved"],
+      ["succeeded", "declined", "Declined"],
+      ["succeeded", "timed_out", "Timed out"],
+      ["succeeded", "chose", "Needs changes"],
+    ])
+  })
+
+  it("gives an agent item that asked or was reviewed no answer", () => {
+    const events = [...item(0, "wait.decided", { decision: "answer", by: maya }), ...item(1, "wait.decided", { decision: "reject", by: maya })]
+    for (const spec of [each("agent", { can_ask: true }), each("agent", { review: ["owner"] }), undefined]) {
+      expect(project(events, spec).steps.map((x) => x.answer)).toEqual([null, null])
+    }
+  })
+})
+
+describe("progressWords", () => {
+  it("counts a For each that asks people as done, answers and timeouts together", () => {
+    expect(progressWords({ done: 8, total: 12, answered: 7, waiting: 4, timed_out: 1, people: 4 })).toBe("8 of 12 done")
+    expect(progressWords({ done: 5, total: 12 })).toBe("5 of 12")
   })
 })

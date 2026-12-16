@@ -164,12 +164,13 @@ A step that sees outside input must not also write. Outside input is a webhook
 body, a manual run's inputs, an answer from someone who cannot edit the workflow, or a
 fetched web page.
 Validation refuses such a step unless an Approval before it binds the write. A write inside a
-[scope](workflows-advanced.md#writes-inside-a-scope) is the one exception.
+[scope](workflows-advanced.md#writes-inside-a-scope) or a
+[waiver](workflows-advanced.md#trust-outside-input) is exempt.
 
 A bound write sends exactly what was approved. An Agent step sets each write
 tool to allow, ask or refuse, and refuses any tool it does not name. An ask
 pauses the step until a person answers, in a DM, the step's thread or the inbox;
-the agent then hears what was sent and carries on. A step set to propose
+the agent then hears what was sent. A step set to propose
 its writes sends only the ones a person approves, at most once: if sending was
 cut off, the step hears it may have been sent.
 
@@ -179,10 +180,11 @@ Validation warns on a step that names a tool they refuse or ask about.
 A test run asks only its tester, who answers every ask. A test run never writes
 to real systems.
 
-Some settings need an admin's approval before a version goes live: writes
-without asking, built-in tools, code with network access, an unsigned webhook,
-a budget over the default, or a step that trusts outside input. The admin approves
-from the inbox, and the grant carries over to later versions.
+Some settings need an admin's approval before going live: writes without
+asking, built-in tools, code with network access, an unsigned webhook, a budget
+over the default, or a step that trusts outside input. The admin approves from a
+DM or the inbox, and the grant carries over to later versions. The member is told
+where the answer shows.
 
 ## Runs
 
@@ -272,7 +274,6 @@ daimon workflows fork <run> --tenant <id> --step <node>
 fills each `<NAME>` in the file and refuses a name the file does not use. `start`
 types each `--input` by the workflow's input schema. `follow` prints each step change
 and ledger event until the run ends, and exits with an error unless it succeeded.
-`approve-publish` and `deny-publish` decide a publish request.
 
 ### Asks and webhooks
 

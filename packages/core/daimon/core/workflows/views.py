@@ -11,11 +11,14 @@ from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
+from daimon.core.config import DirectMessagePolicy, env_admits
 from daimon.core.routines import hides_moved_output
 from daimon.core.stores import identity, platform_names, web_people, workflow_triggers
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores import workflow_reads as reads
 from daimon.core.stores import workflows as workflows_store
+from daimon.core.stores.direct_messages import dm_enabled
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.stores.workflows import WorkflowAccessRow, WorkflowRow, WorkflowVersionRow
 from daimon.core.tool_safety import ToolSafetyPolicy
@@ -36,7 +39,7 @@ GONE_PERSON = "Someone who left"
 CLI_OPERATOR = "CLI operator"
 _TOP = (
     "name", "goal", "home", "visibility", "label", "inputs", "triggers", "concurrency",
-    "defaults", "limits", "start",
+    "defaults", "limits", "untrusted_waiver", "start",
 )  # fmt: skip
 
 
@@ -82,6 +85,8 @@ class PublishRequest(BaseModel):
     decided_by: Person | None
     decided_at: str | None
     comment: str | None
+    #: Where its requester sees the answer, shown to them alone (`told_where`).
+    told: str | None = None
 
 
 class Published(BaseModel):
@@ -126,6 +131,8 @@ class Workflow(WorkflowSummary):
     updated_at: str
     is_admin: bool
     pending_request: PublishRequest | None
+    #: The newest request once an admin decided it, until a later publish.
+    decided_request: PublishRequest | None = None
     published: Published | None
     migration: dict[str, Any] | None
     run_budget_usd: float | None
@@ -201,14 +208,18 @@ def diff(base: Mapping[str, Any] | None, spec: Mapping[str, Any]) -> list[Change
 async def people_of(
     session: AsyncSession, tenant_id: uuid.UUID, account_ids: Collection[uuid.UUID | None]
 ) -> dict[uuid.UUID, Person]:
-    """Each account's name; an account the CLI made is its operator, and one the web app
-    does not know otherwise is left out."""
+    """Each account's name: the web app's, else the one their chat shows; an account the
+    CLI made is its operator, and one neither knows is left out."""
     wanted = {a for a in account_ids if a is not None}
     found = await web_people.get_people_for_accounts(
         session, tenant_id=tenant_id, account_ids=wanted
     )
     names = {a: Person(id=str(a), name=p.display_name) for a, p in found.items()}
-    for account_id in wanted - set(found):
+    chat = await platform_names.account_names(
+        session, tenant_id=tenant_id, account_ids=wanted - set(names)
+    )
+    names |= {a: Person(id=str(a), name=name) for a, name in chat.items()}
+    for account_id in wanted - set(names):
         if await identity.list_cli_principals_for_account(session, account_id=account_id):
             names[account_id] = Person(id=str(account_id), name=CLI_OPERATOR)
     return names
@@ -394,6 +405,56 @@ def request_view(
     )
 
 
+#: The chat platforms a publish request's cards and answers reach by private message.
+DM_PLATFORMS: frozenset[str] = frozenset({"discord", "slack", "teams"})
+#: Where a requester sees the answer: the card they pressed Publish on, a private message,
+#: or the workflow itself.
+TOLD_ON_CARD = "This card shows their answer."
+TOLD_IN_CHAT = "Your Publish card in chat shows their answer."
+TOLD_BY_DM = "You get a private message with their answer."
+TOLD_LATER = "Open this workflow later to see their answer."
+
+
+async def dm_platform(session: AsyncSession, tenant_id: uuid.UUID) -> str | None:
+    """The workspace's chat platform where it allows Daimon's private messages
+    (`direct_messages`), else None."""
+    tenant = await get_tenant(session, tenant_id)
+    if tenant is None or tenant.platform not in DM_PLATFORMS:
+        return None
+    return tenant.platform if await dm_enabled(session, tenant_id=tenant_id) else None
+
+
+async def requester_dm(
+    session: AsyncSession,
+    policies: Mapping[uuid.UUID, DirectMessagePolicy],
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID | None,
+) -> str | None:
+    """The chat user id a requester hears the answer at by private message, where the
+    workspace and the deployment (`env_admits`) allow one, as the admins' cards."""
+    platform = await dm_platform(session, tenant_id)
+    if platform is None or account_id is None:
+        return None
+    users = await identity.platform_external_ids(
+        session, tenant_id=tenant_id, platform=platform, account_ids=[account_id]
+    )
+    user = users.get(account_id)
+    return user if user is not None and env_admits(policies, tenant_id, user) else None
+
+
+async def told_where(
+    session: AsyncSession,
+    policies: Mapping[uuid.UUID, DirectMessagePolicy],
+    request: publish_requests.PublishRequestRow,
+) -> str:
+    """Where the requester sees the answer: a chat requester on their card, anyone else by
+    private message where one reaches them, else on the workflow."""
+    if request.origin:
+        return TOLD_IN_CHAT
+    dm = await requester_dm(session, policies, request.tenant_id, request.requested_by_account_id)
+    return TOLD_LATER if dm is None else TOLD_BY_DM
+
+
 async def workflow_view(
     session: AsyncSession,
     workflow: WorkflowRow,
@@ -402,6 +463,7 @@ async def workflow_view(
     now: datetime,
     default_budget_usd: float,
     policy: ToolSafetyPolicy,
+    dm_policies: Mapping[uuid.UUID, DirectMessagePolicy],
     access: Sequence[WorkflowAccessRow] | None = None,
 ) -> Workflow:
     """The workflow page's record, for a caller who may see it."""
@@ -423,8 +485,19 @@ async def workflow_view(
     spend = (
         await reads.spend_since(session, tenant_id=workflow.tenant_id, since=_month_start(now))
     ).get(workflow.id, 0)
-    request = await publish_requests.pending_request(
+    latest = await publish_requests.latest_request(
         session, tenant_id=workflow.tenant_id, workflow_id=workflow.id
+    )
+    request = latest if latest is not None and latest.status == "pending" else None
+    # The latest answer shows until a version published after it goes live.
+    decided = (
+        latest
+        if latest is not None
+        and latest.decided_at is not None
+        and (
+            live is None or live.number == latest.version or live.published_at <= latest.decided_at
+        )
+        else None
     )
     holding = [
         workflow.owner_account_id,
@@ -432,7 +505,7 @@ async def workflow_view(
         live.approved_by_account_id if live else None,
         workflow.draft_updated_by_account_id,
         *(r.account_id for r in access),
-        *((request.requested_by_account_id,) if request else ()),
+        *((latest.requested_by_account_id, latest.decided_by_account_id) if latest else ()),
     ]
     names = await people_of(session, workflow.tenant_id, holding)
     owner = person(names, workflow.owner_account_id)
@@ -480,7 +553,16 @@ async def workflow_view(
         can_run=rights.run,
         updated_at=iso(max(workflow.updated_at, workflow.draft_updated_at)) or "",
         is_admin=who.admin,
-        pending_request=request_view(request, workflow, names) if request else None,
+        pending_request=None
+        if request is None
+        else request_view(request, workflow, names).model_copy(
+            update={
+                "told": await told_where(session, dm_policies, request)
+                if request.requested_by_account_id == who.account_id
+                else None
+            }
+        ),
+        decided_request=request_view(decided, workflow, names) if decided else None,
         published=Published(
             version=live.number,
             by=person(names, live.published_by_account_id),

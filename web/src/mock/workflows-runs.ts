@@ -1,5 +1,5 @@
 // Scripted runs: a walk over the spec writes each run's ledger. Live runs hold rows in the future that the stream releases on time.
-import { project } from "@/modules/workflows/runs"
+import { askProgress, project } from "@/modules/workflows/runs"
 import { allEdges, ancestors, edgeKey, edgesOf, finishDeliver, outputFields, titleOf, toolWrites, type FlowEdge } from "@/modules/workflows/spec"
 import type {
   ActivityLine, EventType, Field, Node, Person, Proposal, RunDetail, RunEvent, RunSummary, RunTest, Spec, StepDetail, TriggerKind, WaitKind,
@@ -255,7 +255,43 @@ function itemsOf(run: Run, n: Node): string[] {
   return Array.isArray(v) ? v.map(String) : ["First", "Second", "Third"]
 }
 
+const ACCOUNTS = [
+  ["Larkspur analytics", "Ana Silva"], ["Fernhill CRM", "Ben Okafor"], ["Mosswood billing", "Chloe Martin"], ["Cedar data warehouse", "Dev Patel"],
+  ["Harbour support desk", "Elena Rossi"], ["Birchline email", "Finn Murphy"], ["Quarry CI runner", "Grace Kim"], ["Willow design files", "Hugo Lambert"],
+  ["Alder payroll", "Isla Novak"], ["Juniper wiki", "Jamal Reed"], ["Tarn status page", "Kai Tanaka"], ["Rowan staging", "Lena Fischer"],
+].map(([name, owner]) => ({ name, owner: { id: `p_${owner!.split(" ")[0]!.toLowerCase()}`, name: owner! } }))
+
+/** An approval per item: each owner answers over days; a reject decides, silence times out. */
+function askEach(c: Ctx, id: string, key: string, n: Node, v: number, t: number) {
+  const after = durMs(typeof n.do?.timeout === "string" ? n.do.timeout : n.do?.timeout?.after) ?? 5 * 24 * H
+  emit(c, t, "step.started", key, "Engine", `${ACCOUNTS.length} items`, { attempt: 1, total: ACCOUNTS.length })
+  let end = t
+  ACCOUNTS.forEach(({ name: label, owner }, i) => {
+    const k = `${key}[${i}]`
+    emit(c, t + 100, "step.ready", k, "Engine", label, { node: id, visit: v, item: { index: i, label } })
+    emit(c, t + 200, "step.started", k, "Engine", "Started", { attempt: 1 })
+    // The third ask ends after a day, so its timeout is already in.
+    const ends = i === 2 ? t + 24 * H : t + after
+    emit(c, t + 200, "wait.opened", k, "Engine", `Approval from ${owner.name}`, { id: waitId(c.run, k), kind: "approval", addressees: [owner], expires_at: iso(ends) })
+    // Most answer within days; the second owner declines, and the third never answers.
+    const at = t + 200 + (0.5 + 70 * rand(k + c.run.id)) * H
+    let done = ends
+    if (i !== 2 && at < ends) {
+      const no = i === 1
+      emit(c, at, "wait.decided", k, owner.name, `${no ? "Rejected" : "Approved"} by ${owner.name}`, { decision: no ? "reject" : "approve", by: owner, answer: null })
+      done = at
+    } else emit(c, done, "wait.timed_out", k, "Engine", "Timed out", { route: "reject" })
+    emit(c, done, "step.succeeded", k, "Engine", "Succeeded")
+    end = Math.max(end, done)
+  })
+  emit(c, t + 300, "run.waiting", null, "Engine", "Waiting for approval", { reason: "approval" })
+  emit(c, end, "run.resumed", null, "Engine", "Resumed")
+  emit(c, end, "step.succeeded", key, "Engine", `${ACCOUNTS.length} of ${ACCOUNTS.length} done`)
+  go(c, choose(c, id, n, v), end)
+}
+
 function each(c: Ctx, id: string, key: string, n: Node, v: number, t: number) {
+  if (n.do?.kind === "approval") return askEach(c, id, key, n, v, t)
   const items = itemsOf(c.run, n)
   const agent = agentOf(c.run.spec, n.do ?? n)
   const free = Array<number>(n.concurrency ?? 1).fill(t + 300)
@@ -401,6 +437,7 @@ export function summaryOf(run: Run, now = Date.now()): RunSummary {
     step_title: at ? titleOf(at, run.spec.nodes[at]) : null,
     version: run.version, test: !!run.test, workflow: run.wf, waiting_reason: st.waiting_reason, triggered_by: run.trigger.kind === "manual" ? run.by ?? run.owner : null,
     redriven: ev.some((e) => e.type === "run.redriven"),
+    waiting_on: st.status === "waiting" ? askProgress(st.steps.flatMap((s) => s.wait ?? [])).people ?? null : null,
   }
 }
 
@@ -410,7 +447,7 @@ export function detailOf(run: Run, now = Date.now()): RunDetail {
   const sum = summaryOf(run, now)
   const deadline = durMs(run.spec.limits?.deadline)
   return {
-    ...sum, ...project(ev), spec: run.spec, inputs: run.inputs, untrusted_inputs: untrustedRun(run), parent: run.parent,
+    ...sum, ...project(ev, run.spec), spec: run.spec, inputs: run.inputs, untrusted_inputs: untrustedRun(run), parent: run.parent,
     delivery: run.delivery, test_options: run.test, budget_usd: run.spec.limits?.budget_usd ?? (run.spec.defaults?.budget_usd ?? 1) * Math.max(agents, 1),
     deadline_at: deadline ? iso(ms(sum.started_at) + deadline) : null, events: ev.length, head_hash: ev.at(-1)?.hash ?? GENESIS,
   }
@@ -447,7 +484,7 @@ function outputOf(run: Run, node: string, item?: string): unknown {
 /** Resolves `${{ ... }}` expressions against the run's inputs and earlier outputs. */
 function resolve(run: Run, expr: string, item?: string): unknown {
   const m = expr.match(/^\$\{\{\s*(.+?)\s*\}\}$/)
-  if (!m) return expr
+  if (!m) return expr.replace(/\$\{\{\s*item(\.\w+)?\s*\}\}/g, item ?? "")
   const path = m[1]!.split(".")
   if (path[0] === "item") return item
   if (path[0] === "inputs") return path.length > 1 ? run.inputs[path[1]!] : run.inputs
@@ -472,7 +509,7 @@ export function stepDetail(run: Run, key: string, attempt: number | null, now = 
   const a = st.attempts[(attempt ?? st.attempts.length) - 1] ?? null
   const agent = n.kind === "agent" ? agentOf(run.spec, n) : null
   const mine = ev.filter((e) => e.step === key)
-  const exprs = n.kind === "agent" ? n.inputs ?? {} : n.kind === "action" ? n.args ?? {} : {}
+  const exprs = n.kind === "agent" ? n.inputs ?? {} : n.kind === "action" ? n.args ?? {} : n.kind === "approval" && n.show ? { show: n.show } : {}
   const input = Object.fromEntries(Object.entries(exprs).map(([k, e]) => [k, resolve(run, e, st.item?.label)]))
   const untrusted = !untrustedRun(run) ? [] : Object.entries(exprs).flatMap(([k, e]) =>
     /^\$\{\{\s*inputs\s*\}\}$/.test(e) ? Object.keys(run.inputs).map((f) => `input.${k}.${f}`) : /inputs\./.test(e) ? [`input.${k}`] : [])

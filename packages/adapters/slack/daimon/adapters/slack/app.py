@@ -246,6 +246,7 @@ from daimon.adapters.slack.vision import (
 from daimon.adapters.slack.workflow_cards import (
     FORM_CALLBACK_ID,
     card_editor,
+    card_sender,
     handle_workflow_click,
     handle_workflows_command,
     is_workflow_action,
@@ -1000,9 +1001,11 @@ class SlackApp:
                 post=routine_poster(sm, results, platform="slack", settings=settings),
                 workflow=make_slack_workflow_poster(self.runtime),
                 run_cards=chat_cards.follower(
-                    self.runtime.sessionmaker,
+                    sm,
+                    settings,
                     platform="slack",
                     links=web_at(self.runtime),
+                    send=card_sender(self.runtime),
                     edit=card_editor(self.runtime),
                 ),
                 should_stop=lambda: self.draining,

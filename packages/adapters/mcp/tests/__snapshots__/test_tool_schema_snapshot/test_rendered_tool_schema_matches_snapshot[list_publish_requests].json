@@ -1,0 +1,11 @@
+{
+  "description": [
+    "Admins: the members' publish requests waiting for approval, each with what",
+    "approving allows (grants)."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {},
+    "type": "object"
+  }
+}

@@ -17,6 +17,8 @@ WORKFLOW_AUTHORING_TOOLS: Final = frozenset(
         "edit_workflow_draft",
         "validate_workflow",
         "publish_workflow",
+        "list_publish_requests",
+        "decide_publish_request",
         "run_workflow",
         "list_workflow_runs",
         "get_workflow_run",

@@ -271,6 +271,8 @@ EXEMPT: dict[str, str] = {
     "create_workflow": _WORKFLOW,
     "edit_workflow_draft": _WORKFLOW,
     "publish_workflow": _WORKFLOW,
+    "list_publish_requests": _READS,
+    "decide_publish_request": _WORKFLOW,
     "run_workflow": _WORKFLOW,
     "cancel_workflow_run": _WORKFLOW,
     "retry_workflow_run": _WORKFLOW,
