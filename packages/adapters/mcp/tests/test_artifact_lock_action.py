@@ -106,7 +106,7 @@ async def test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page(
 ) -> None:
     """The run of the version the lock pins, run as a reader who manages the page, writes
     a fenced batch drawn from a channel everyone can read; an unpinned workflow's run, or
-    a run as someone else, is refused as if the page did not exist."""
+    a step credential for someone else, is refused as if the page did not exist."""
     world = await make_world(db_session, {"a": WRITE, "q": QUERY}, "a", spec_fields=SEALED)
     async with world.sm.begin() as db:
         tenant = await get_tenant(db, world.tenant_id)
@@ -175,6 +175,8 @@ async def test_a_live_run_of_the_pinned_sealed_version_writes_its_locked_page(
     for node in (WRITE, QUERY):
         assert untrusted_output(ActionNode.model_validate(node)), "outside input, as read_window"
     unpinned = replace(world, workflow_id=flow.id)
-    for auth in (await _step_auth(unpinned, world.owner), await _step_auth(world, other)):
+    again = await world.run(run_as_account_id=world.owner)
+    as_other = _step(world, other, await world.claim(again.id, "a"))
+    for auth in (await _step_auth(unpinned, world.owner), as_other):
         with pytest.raises(ToolError, match="No page named"):
             await _action(runtime, auth, "artifact_db_write", batch)
