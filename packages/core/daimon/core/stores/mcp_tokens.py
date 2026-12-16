@@ -59,6 +59,7 @@ async def create_mcp_token_row(
     purpose: McpTokenPurpose | None = None,
     client: str | None = None,
     renewal_root: uuid.UUID | None = None,
+    eval_item_id: uuid.UUID | None = None,
 ) -> None:
     """Insert a new mcp_tokens row.
 
@@ -85,6 +86,7 @@ async def create_mcp_token_row(
         purpose=purpose,
         client=client,
         renewal_root=renewal_root,
+        eval_item_id=eval_item_id,
     )
     session.add(orm)
     await session.flush()

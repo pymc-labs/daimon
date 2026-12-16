@@ -29,7 +29,7 @@ Binding = Literal["turn", "session_mutable", "session_identity", "provision", "r
 in place on the next message. ``session_identity``: held by the live session until ``/new`` or a
 replacement (system prompt, skills, memory). ``provision``: on the agent's next save or sync.
 ``restart``: read once when the process starts."""
-Category = Literal["model_input", "chat", "capabilities", "limits", "guardrails"]
+Category = Literal["model_input", "chat", "capabilities", "web", "limits", "guardrails"]
 Requirement = Literal[
     "platform_adapter",
     "anthropic_key",
@@ -525,7 +525,7 @@ _ADMIN: Final = Authority(DelegatedAction.CHANNEL_PERMISSIONS)
 # Monitoring keeps what people say: workspace admins switch it on, an agent's owner may not.
 _ADMIN_NOT_OWNER: Final = Authority(DelegatedAction.CHANNEL_PERMISSIONS, agent_owner=False)
 WEB_MODULES: Final[tuple[str, ...]] = (
-    "chat", "agents", "channels", "routines", "credits", "integrations", "workflows",
+    "chat", "agents", "channels", "routines", "credits", "integrations", "workflows", "evals",
 )  # fmt: skip
 _WORKFLOW_TIERS: Final[tuple[Tier, ...]] = ("deployment", "workspace", "agent", "channel")
 
@@ -909,7 +909,7 @@ _WORKSPACE: Final[tuple[FeatureSpec, ...]] = tuple(
     FeatureSpec(
         key=f"web.{module}",
         name=f"Web app: {module}",
-        category="capabilities",
+        category="web",
         effect="capability",
         values=_ON_OFF,
         default="on",
@@ -942,6 +942,20 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         authority=_ADMIN,
         legacy_env=("DAIMON_TOOL_SAFETY__ENABLED",),
         page="approvals.md#when-daimon-asks",
+    ),
+    FeatureSpec(
+        key="eval_package_registries",
+        name="Eval sandbox registries",
+        category="guardrails",
+        effect="guardrail",
+        values={"passthrough": "Reach registries", "deny": "Block registries"},
+        default="deny",
+        tiers=("deployment",),
+        binds="turn",
+        doc="Block answers installs from the fake world.",
+        platforms=EVERY_PLATFORM,
+        authority=_ADMIN,
+        page="evals.md#sandboxes",
     ),
     FeatureSpec(
         key="host_call_gate",
