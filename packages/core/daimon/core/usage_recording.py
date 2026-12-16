@@ -32,6 +32,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_agent_tool_use_event impo
 from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_event import (
     BetaManagedAgentsSpanModelRequestEndEvent,
 )
+from daimon.core.auxiliary_calls import AuxiliaryPurpose
 from daimon.core.model_presets import OPUS, OPUS_FAST
 from daimon.core.pricing import (
     AGENT_WEB_SEARCH_USD,
@@ -600,7 +601,7 @@ _AUXILIARY_PURPOSES = {
 
 async def record_auxiliary_usage(
     *,
-    purpose: Literal["thread_naming", "classifier", "owner_notice"],
+    purpose: AuxiliaryPurpose,
     provider: Provider,
     sessionmaker: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
