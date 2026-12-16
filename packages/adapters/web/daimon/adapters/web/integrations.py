@@ -59,6 +59,8 @@ _SCOPE_LABELS: dict[str, str] = {
     "promo:redeem": "Redeem promo codes",
     "issues:read": "Read failures and warnings",
     "artifacts:data": "Read and write page data",
+    "away:write": "Replace away statuses from a feed",
+    "token:renew": "Renew itself before it expires",
 }
 _ERROR_WORDS = 80
 

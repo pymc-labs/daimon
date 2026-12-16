@@ -9,23 +9,27 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core._models import Tenant
+from daimon.core._models import PlatformPrincipal, Tenant, WorkflowDelivery, WorkflowRun
 from daimon.core.config import AnthropicSettings, DatabaseSettings, DiscordSettings, Settings
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores import workflow_runs, workflows
-from daimon.core.stores.domain import Platform
+from daimon.core.stores.accounts import set_role
+from daimon.core.stores.direct_messages import set_dm_enabled
+from daimon.core.stores.domain import Platform, Role
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.workflow_run_events import list_events
-from daimon.core.workflows import engine, runs
+from daimon.core.workflows import engine, runs, service
+from daimon.core.workflows.access import Who
 from daimon.core.workflows.catalog import AgentLister
 from daimon.core.workflows.ledger import verify
 from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.runs import Start, StepWork
-from daimon.core.workflows.spec import node_hash, parse_spec
-from daimon.core.workflows.validate import validate_spec
+from daimon.core.workflows.spec import parse_spec
+from daimon.core.workflows.validate import grant_pins, validate_spec
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from pydantic import PostgresDsn, SecretStr
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 11, 20, 12, tzinfo=UTC)
@@ -106,6 +110,40 @@ class World:
         assert not isinstance(run, Refusal), f"the run starts: {run}"
         return run
 
+    async def run_with_files(
+        self,
+        files: Sequence[dict[str, Any]],
+        **kw: Any,  # noqa: ANN401 - Start fields
+    ) -> workflow_runs.RunRow:
+        """Run a flow whose agent step `a` makes `files`: the ones a later Finish may attach."""
+        run = await self.run(**kw)
+        await self.execute(await self.claim(run.id, "a"), engine.Succeeded(files=tuple(files)))
+        return await self.get(run.id)
+
+    async def delivery_notes(self, kind: str = "finish") -> list[str | None]:
+        """The note each settled post of `kind` carries, oldest first."""
+        async with self.sm() as s:
+            found = await s.scalars(
+                select(WorkflowDelivery.note)
+                .where(
+                    WorkflowDelivery.workflow_id == self.workflow_id, WorkflowDelivery.kind == kind
+                )
+                .order_by(WorkflowDelivery.created_at)
+            )
+            return list(found)
+
+    async def warnings(self) -> list[dict[str, Any]]:
+        """The data of every `step.warning` on this workflow's runs, oldest first."""
+        async with self.sm() as s:
+            ids = await s.scalars(
+                select(WorkflowRun.id).where(WorkflowRun.workflow_id == self.workflow_id)
+            )
+            return [
+                dict(e.data)
+                for run_id in ids.all()
+                for e in await list_events(s, run_id, types=["step.warning"])
+            ]
+
     async def get(self, run_id: uuid.UUID) -> workflow_runs.RunRow:
         async with self.sm() as s:
             run = await workflow_runs.get_run(s, run_id)
@@ -158,7 +196,7 @@ class World:
             "approval": ApprovalExecutor(self.sm, clock=lambda: now)
         }
         await runs.execute(self.sm, self.settings, executors, claimed, clock=lambda: now)
-        step = (await self.steps(run_id))[key]
+        step = claimed.step
         async with self.sm() as s:
             return (await workflow_waits.waits_of_step(s, step.id))[-1].id
 
@@ -188,7 +226,7 @@ class World:
                 {
                     "kind": g.kind,
                     "node_id": g.node,
-                    "pins": {"node_hash": node_hash(spec.nodes[g.node])} if g.node else {},
+                    "pins": grant_pins(spec, g.node, g.pin),
                 }
                 for g in needed
             ]
@@ -234,6 +272,42 @@ async def make_world(
     await db_session.commit()
     sm = async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
     return World(sm, make_settings(**settings), tenant.id, owner.id, flow_id)
+
+
+async def make_publish_request(
+    db_session: AsyncSession,
+    *,
+    platform: Platform,
+    workspace_id: str,
+    member_user: str,
+    admin_user: str,
+) -> tuple[World, publish_requests.PublishRequestRow]:
+    """A request filed outside chat by `member_user` to publish an unsigned webhook, waiting
+    on `admin_user`, an admin, both linked on `platform` in a workspace that allows private
+    messages."""
+    hook = {"triggers": [{"id": "hook", "kind": "webhook"}]}
+    world = await make_world(
+        db_session, {"f": {"kind": "finish"}}, "f", platform=platform,
+        workspace_id=workspace_id, spec_fields=hook,
+    )  # fmt: skip
+    tenant = await get_tenant(db_session, world.tenant_id)
+    admin = await make_account(db_session, tenant=tenant)
+    await set_role(db_session, admin.id, Role.ADMIN)
+    for user, account in ((member_user, world.owner), (admin_user, admin.id)):
+        principal = PlatformPrincipal(
+            tenant_id=world.tenant_id, platform=platform, external_id=user, account_id=account
+        )
+        db_session.add(principal)
+    await set_dm_enabled(db_session, tenant_id=world.tenant_id, enabled=True)
+    await db_session.commit()
+    env = service.Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
+    await service.request_publish(env, world.workflow_id, "")
+    async with world.sm() as session:
+        request = await publish_requests.pending_request(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+    assert request is not None, "the member's publish waits on an admin"
+    return world, request
 
 
 def _spec(nodes: dict[str, Any], start: str) -> dict[str, Any]:

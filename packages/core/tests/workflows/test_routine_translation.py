@@ -431,7 +431,13 @@ async def _env(db: AsyncSession) -> Env:
         update(Tenant).where(Tenant.id == tenant.id).values(funding_mode="operator_funded")
     )
     sm = async_sessionmaker(bind=db.bind, expire_on_commit=False)
-    return Env(sm, make_settings(), Who(tenant.id, account.id, admin=True), NOW, agents_with({}))
+    return Env(
+        sm,
+        make_settings(),
+        Who(tenant.id, account.id, admin=True),
+        NOW,
+        agents_with({"daimon": []}),
+    )
 
 
 async def test_a_routine_moves_with_its_state_and_comes_back_through_the_database(
@@ -440,8 +446,8 @@ async def test_a_routine_moves_with_its_state_and_comes_back_through_the_databas
     env = await _env(db_session)
     tid = env.who.tenant_id
     row = await new_routine(
-        db_session, tid, created_by_user_id="owner-1", cron_expr="0 * * * *", channel_id="c1",
-        destination_kind="channel", destination_id="c1", next_fire_at=SLOT,
+        db_session, tid, created_by_user_id="owner-1", cron_expr="0 * * * *", channel_id="100000000000000001",
+        destination_kind="channel", destination_id="100000000000000001", next_fire_at=SLOT,
     )  # fmt: skip
     await db_session.execute(
         update(Routine)
@@ -499,7 +505,7 @@ async def test_a_sandboxed_routine_moves_with_its_grant_and_stays_until_it_is_of
     env = await _env(db_session)
     tid = env.who.tenant_id
     row = await new_routine(
-        db_session, tid, created_by_user_id="owner-1", cron_expr="0 * * * *", channel_id="c1",
+        db_session, tid, created_by_user_id="owner-1", cron_expr="0 * * * *", channel_id="100000000000000001",
         next_fire_at=SLOT,
     )  # fmt: skip
     await db_session.commit()
@@ -521,7 +527,7 @@ async def test_a_sandboxed_routine_moves_with_its_grant_and_stays_until_it_is_of
         spec = await s.scalar(
             text("SELECT spec FROM workflow_versions WHERE workflow_id = :i"), {"i": flow}
         )
-    assert seen == [row.id] and grant is not None
+    assert set(seen) == {row.id} and grant is not None  # read for the probe and under the lock
     assert (grant.kind, grant.node_id, grant.approved_by_account_id) == (
         "builtins",
         "run",
@@ -532,7 +538,7 @@ async def test_a_sandboxed_routine_moves_with_its_grant_and_stays_until_it_is_of
         await convert.to_routine(env, flow)
 
 
-@pytest.mark.parametrize("channel", ["c1", None])
+@pytest.mark.parametrize("channel", ["100000000000000001", None])
 async def test_failure_notice_one_place(db_session: AsyncSession, channel: str | None) -> None:
     """A routine told its channel and its owner; a moved one tells home, else the owner."""
     env = await _env(db_session)
@@ -553,7 +559,7 @@ async def test_failure_notice_one_place(db_session: AsyncSession, channel: str |
             await s.scalars(select(WorkflowDelivery).where(WorkflowDelivery.kind == "notice"))
         )
     assert [n.target for n in notices] == [
-        target_for("home", home="c1", mode="live", run_as=mover, owner=mover)
+        target_for("home", home="100000000000000001", mode="live", run_as=mover, owner=mover)
         if channel
         else dm_target(mover, home=None)
     ], "one notice per streak, in one place"

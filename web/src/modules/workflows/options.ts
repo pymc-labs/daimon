@@ -1,9 +1,11 @@
 // Choices a step offers, with the words the inspector shows; the publish review reads them back.
-import type { AnswerShape, AskWhere, Catalog, Node } from "./types"
+import type { AnswerShape, AskWhere, Catalog, Node, WriteRule } from "./types"
 
 export type Choices<T extends string = string> = [T, string][]
 
-export const WRITES: Choices<NonNullable<Node["writes"]>> = [["refuse", "Refuse"], ["propose", "Propose"], ["allow", "Allow"], ["policy", "As the server allows"]]
+export const RULES: Choices<WriteRule> = [["refuse", "Refuse"], ["ask", "Ask"], ["allow", "Allow"]]
+/** With the one-word settings a spec may still carry, as a review reads them back. */
+export const WRITES: Choices = [...RULES, ["propose", "Propose"], ["policy", "As the server allows"]]
 export const SESSION: Choices = [["main", "Main lane"], ["fresh", "Fresh"]]
 export const BUILTINS: Choices<NonNullable<Node["builtins"]>> = [["none", "None"], ["read", "Read"], ["all", "All"]]
 export const NETWORK: Choices<NonNullable<Node["network"]>> = [["off", "Off"], ["on", "On"]]

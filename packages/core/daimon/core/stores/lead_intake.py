@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -15,6 +15,7 @@ from daimon.core._models import (
     LeadIntakeConfig,
     LeadIntakeEffect,
     LeadIntakeExecution,
+    LeadIntakeFailure,
     LeadIntakeRecord,
     LeadMailboxMessageRecord,
     LeadMailboxScanRecord,
@@ -24,23 +25,34 @@ from daimon.core._models import (
 )
 from daimon.core.github_credentials import decrypt_token, encrypt_token
 from daimon.core.lead_intake import (
+    CapturedRoute,
     IntakeBusy,
     IntakeConfig,
+    IntakePolicy,
     IntakeRecord,
     LeadDestination,
     LeadEffectState,
+    LeadProgress,
+    LeadSource,
     LeadSubmission,
     captured_here,
     normalize_project,
 )
-from daimon.core.lead_intake_access import LeadReadDenied, LeadReadTarget, read_target
+from daimon.core.lead_intake_access import (
+    LeadReadDenied,
+    LeadReadTarget,
+    actual_thread_id,
+    joinable,
+    read_target,
+)
 from daimon.core.lead_intake_execution import (
     WorkflowExecution,
     current_intake_execution,
     lane_grant,
 )
+from daimon.core.stores.identity import find_platform_principal
 from pydantic import BaseModel, Field
-from sqlalchemy import case, delete, func, literal, select, text, tuple_, update
+from sqlalchemy import ColumnElement, case, delete, func, literal, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -49,6 +61,9 @@ class MailboxState(BaseModel):
     checkpoint: datetime | None = None
     discovered: list[str] = Field(default_factory=list)
     error_code: str | None = None
+    #: The record a workflow's apply step stopped after, so the next run goes on from it. A
+    #: release that does not know it drops it on save: the next run then starts over.
+    apply_after: UUID | None = None
 
 
 class IntakeStore:
@@ -77,6 +92,22 @@ class IntakeStore:
         )
         async with self.sessions() as session, session.begin():
             existing = await session.get(LeadIntakeConfig, self.tenant_id, with_for_update=True)
+            # The sales channel is never a route's: a routed enquiry is never a sales lead.
+            routed = set(
+                await session.scalars(
+                    select(LeadIntakeRecord.destination_channel_id).where(
+                        LeadIntakeRecord.tenant_id == self.tenant_id,
+                        LeadIntakeRecord.route.is_not(None),
+                        LeadIntakeRecord.status.in_(("pending", "review")),
+                        LeadIntakeRecord.expires_at > datetime.now(UTC),
+                    )
+                )
+            )
+            if existing is not None:
+                policy = IntakePolicy.model_validate(existing.policy or {})
+                routed |= {r.channel_id for r in policy.routes}
+            if config.channel_id in routed:
+                raise ValueError("sales_channel_is_a_route")
             if existing is not None:
                 previous = IntakeConfig.model_validate(existing.config)
                 excluded = {"mode", "revision"}
@@ -112,6 +143,30 @@ class IntakeStore:
                 )
             )
 
+    async def policy(self) -> IntakePolicy:
+        """Who is told and what stays in the inbox; the default when none was set."""
+        async with self.sessions() as session:
+            value = await session.scalar(
+                select(LeadIntakeConfig.policy).where(LeadIntakeConfig.tenant_id == self.tenant_id)
+            )
+        return IntakePolicy.model_validate(value or {})
+
+    async def set_policy(self, policy: IntakePolicy) -> None:
+        """Operator entrypoint; needs no revision: a routed enquiry keeps the route it was
+        captured for. A route may not use the sales channel."""
+        config, _ = await self.configuration()
+        if any(r.channel_id == config.channel_id for r in policy.routes):
+            raise ValueError("route_is_sales_channel")
+        async with self.sessions() as session, session.begin():
+            updated = await session.scalar(
+                update(LeadIntakeConfig)
+                .where(LeadIntakeConfig.tenant_id == self.tenant_id)
+                .values(policy=policy.model_dump(mode="json"))
+                .returning(LeadIntakeConfig.tenant_id)
+            )
+        if updated is None:
+            raise ValueError("intake_not_configured")
+
     async def configuration(self) -> tuple[IntakeConfig, dict[str, str]]:
         async with self.sessions() as session:
             row = await session.get(LeadIntakeConfig, self.tenant_id)
@@ -134,18 +189,79 @@ class IntakeStore:
                 raise IntakeBusy("intake_busy")
             yield
 
+    @asynccontextmanager
+    async def serialize(self, key: str) -> AsyncIterator[None]:
+        """Wait for, then hold, a lock on `key` until the block ends: a short critical section
+        that must not run twice at once, such as finding a sender's lead and storing a mail."""
+        async with self.sessions() as session, session.begin():
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"lead-serial:{self.tenant_id}:{key}"},
+            )
+            yield
+
+    async def earlier_lead(
+        self,
+        enquirer_email: str,
+        config: IntakeConfig,
+        *,
+        exclude: UUID | None = None,
+    ) -> IntakeRecord | None:
+        """The earliest lead still held from `enquirer_email` in the sales channel that a later
+        mail can join: not another team's, not itself a follow-up, and with a thread, or still
+        pending under the current configuration (it will have one). Only payloads still held
+        are read, so an erased or expired lead never matches; the payload is sealed, so each
+        candidate is opened here."""
+        wanted = enquirer_email.strip().casefold()
+        if not wanted:
+            return None
+        async with self.sessions() as session:
+            rows = (
+                await session.execute(
+                    select(LeadIntakeRecord)
+                    .where(
+                        LeadIntakeRecord.tenant_id == self.tenant_id,
+                        LeadIntakeRecord.destination_channel_id == config.channel_id,
+                        LeadIntakeRecord.route.is_(None),
+                        LeadIntakeRecord.status.in_(("pending", "review", "completed")),
+                        LeadIntakeRecord.encrypted_payload.is_not(None),
+                        LeadIntakeRecord.expires_at > datetime.now(UTC),
+                    )
+                    .order_by(LeadIntakeRecord.created_at, LeadIntakeRecord.id)
+                )
+            ).scalars()
+            ids = [
+                record.id
+                for record in map(self._record, rows)
+                if record.id != exclude
+                and record.submission is not None
+                and record.submission.follow_up_of is None
+                and (record.submission.evidence.enquirer_email or "").strip().casefold() == wanted
+            ]
+        for intake_id in ids:
+            record = await self.get(intake_id)  # with its effects, for its thread
+            if joinable(record, config):
+                return record
+        return None
+
     async def accept(
         self,
         config: IntakeConfig,
         submission: LeadSubmission,
         actor_id: str | None,
         provenance: tuple[UUID, UUID] | None = None,
+        *,
+        archive_due: bool = False,
+        route: CapturedRoute | None = None,
+        channel_id: str | None = None,
+        thread_id: str | None = None,
     ) -> IntakeRecord:
+        """Store one mail's decision once; a replay returns the first record.
+
+        `thread_id` is the earlier lead's thread a follow-up (`follow_up_of`) is posted in,
+        so its readers are that thread's from the start. A follow-up gets no research."""
         run = isinstance(provenance, WorkflowExecution)
-        connection = "gmail" if submission.source.kind == "gmail" else "discord"
-        digest = hashlib.sha256(
-            f"{self.tenant_id}:{connection}:{submission.source.key}".encode()
-        ).hexdigest()
+        digest = self.digest_of(submission.source)
         now = datetime.now(UTC)
         raw = submission.evidence.raw_source
         evidence = submission.evidence.model_copy(update={"raw_source": None})
@@ -154,6 +270,7 @@ class IntakeStore:
             id=uuid4(),
             tenant_id=self.tenant_id,
             source_digest=digest,
+            # A mail kept for a person is `rejected` too: final for every release.
             status="rejected" if submission.classification == "other" else "pending",
             submission=submission,
             actor_id=actor_id,
@@ -162,11 +279,17 @@ class IntakeStore:
             workflow_id=config.workflow_id if run else None,
             workflow_run_id=provenance[0] if run else None,
             execution_id=provenance[1] if provenance else None,
-            config_revision=config.revision,
+            # A routed enquiry is never the sales channel's: revision 0 keeps the release
+            # before this one from ever delivering it, whatever it does with the payload.
+            config_revision=0 if route is not None else config.revision,
             created_at=now,
-            destination=LeadDestination(guild_id=config.guild_id, channel_id=config.channel_id),
+            destination=LeadDestination(
+                guild_id=config.guild_id, channel_id=channel_id or config.channel_id
+            ),
             expires_at=now + timedelta(days=config.retention_days),
             raw_expires_at=now + timedelta(days=config.raw_retention_days),
+            progress=LeadProgress(discord_thread_id=thread_id),
+            research_state="skipped" if submission.follow_up_of is not None else None,
         )
         async with self.sessions() as session, session.begin():
             await session.execute(
@@ -183,7 +306,12 @@ class IntakeStore:
                     expires_at=record.expires_at,
                     raw_expires_at=record.raw_expires_at,
                     destination_guild_id=config.guild_id,
-                    destination_channel_id=config.channel_id,
+                    destination_channel_id=channel_id or config.channel_id,
+                    needs_person=submission.needs_person,
+                    archive_due=archive_due,
+                    # A routine fire's, for judging failed runs; a workflow lane's is not.
+                    execution_id=provenance[1] if provenance and not run else None,
+                    route=route.model_dump(mode="json") if route is not None else None,
                 )
                 .on_conflict_do_nothing(index_elements=["tenant_id", "source_digest"])
             )
@@ -195,15 +323,21 @@ class IntakeStore:
                     )
                 )
             ).scalar_one()
-            await session.execute(
-                update(LeadMailboxMessageRecord)
-                .where(
-                    LeadMailboxMessageRecord.tenant_id == self.tenant_id,
-                    LeadMailboxMessageRecord.source_digest == digest,
-                )
-                .values(intake_id=row.id, disposition=row.status, encrypted_message_id=None)
-            )
+            await self._settle(session, digest, row.id, row.status)
             return self._record(row)
+
+    async def _settle(
+        self, session: AsyncSession, digest: str, intake_id: UUID, status: str
+    ) -> None:
+        """Mark the mail's ledger row decided, so it is never listed as undecided again."""
+        await session.execute(
+            update(LeadMailboxMessageRecord)
+            .where(
+                LeadMailboxMessageRecord.tenant_id == self.tenant_id,
+                LeadMailboxMessageRecord.source_digest == digest,
+            )
+            .values(intake_id=intake_id, disposition=status, encrypted_message_id=None)
+        )
 
     def _record(self, row: LeadIntakeRecord) -> IntakeRecord:
         # Readers come from the capture-time columns, which survive erasure.
@@ -212,7 +346,13 @@ class IntakeStore:
         )
         if row.encrypted_payload is not None and row.expires_at > datetime.now(UTC):
             record = IntakeRecord.model_validate_json(self.open(row.encrypted_payload))
-            return record.model_copy(update={"destination": destination})
+            return record.model_copy(
+                update={
+                    "destination": destination,
+                    "archive_due": row.archive_due,
+                    "route": CapturedRoute.model_validate(row.route) if row.route else None,
+                }
+            )
         return IntakeRecord(
             id=row.id,
             tenant_id=self.tenant_id,
@@ -225,6 +365,54 @@ class IntakeStore:
             expires_at=row.expires_at,
             raw_expires_at=row.raw_expires_at,
         )
+
+    def digest_of(self, source: LeadSource) -> str:
+        """The tenant-scoped digest a source's record and ledger row are keyed by."""
+        connection = "gmail" if source.kind == "gmail" else "discord"
+        return hashlib.sha256(f"{self.tenant_id}:{connection}:{source.key}".encode()).hexdigest()
+
+    async def existing(self, source: LeadSource) -> IntakeRecord | None:
+        """The record already stored for `source`, if any; a replay returns it unchanged.
+
+        It also settles the mail's ledger row, as `accept` does, for a row a scan wrote late.
+        """
+        digest = self.digest_of(source)
+        async with self.sessions() as session, session.begin():
+            row = (
+                await session.execute(
+                    select(LeadIntakeRecord.id, LeadIntakeRecord.status).where(
+                        LeadIntakeRecord.tenant_id == self.tenant_id,
+                        LeadIntakeRecord.source_digest == digest,
+                    )
+                )
+            ).first()
+            if row is None:
+                return None
+            await self._settle(session, digest, row.id, row.status)
+        return await self.get(row.id)
+
+    async def record_failure(
+        self,
+        source: LeadSource | None,
+        reason: str,
+        provenance: tuple[UUID, UUID] | None = None,
+    ) -> None:
+        """Keep a submit that stored nothing: its mail's digest, a reason code and the run."""
+        run = isinstance(provenance, WorkflowExecution)
+        async with self.sessions() as session, session.begin():
+            session.add(
+                LeadIntakeFailure(
+                    tenant_id=self.tenant_id,
+                    id=uuid4(),
+                    at=datetime.now(UTC),
+                    source_digest=self.digest_of(source) if source else None,
+                    reason=reason[:200],
+                    routine_id=provenance[0] if provenance and not run else None,
+                    workflow_run_id=provenance[0] if provenance and run else None,
+                    # A routine fire's, for judging failed runs; a workflow lane's is not.
+                    execution_id=provenance[1] if provenance and not run else None,
+                )
+            )
 
     def mailbox_key(self, config: IntakeConfig) -> str:
         """Discovery state follows the mailbox, so renaming its connection strands nothing."""
@@ -252,6 +440,52 @@ class IntakeStore:
                 )
             )
             return accepted is not None or expired_discovery is not None
+
+    async def decided(self, digest: str) -> IntakeRecord | None:
+        """The record a decision on the mail with this ledger digest stored, if any: how a
+        workflow step's retry finds what an earlier attempt of it decided."""
+        async with self.sessions() as session:
+            intake_id = await session.scalar(
+                select(LeadIntakeRecord.id).where(
+                    LeadIntakeRecord.tenant_id == self.tenant_id,
+                    LeadIntakeRecord.source_digest == digest,
+                )
+            )
+        return await self.get(intake_id) if intake_id is not None else None
+
+    def _waits(self, config: IntakeConfig) -> tuple[ColumnElement[bool], ...]:
+        """A ledger row of this mailbox whose mail still waits for a decision: discovered,
+        its id still held, not expired. Each scan lists it again (`mailbox`)."""
+        return (
+            LeadMailboxMessageRecord.tenant_id == self.tenant_id,
+            LeadMailboxMessageRecord.mailbox_key == self.mailbox_key(config),
+            LeadMailboxMessageRecord.disposition == "discovered",
+            LeadMailboxMessageRecord.encrypted_message_id.is_not(None),
+            LeadMailboxMessageRecord.expires_at > datetime.now(UTC),
+        )
+
+    async def discovered_message(self, config: IntakeConfig, digest: str) -> str | None:
+        """The mail id an unexpired discovery's ledger digest names, or None: how a workflow
+        step, which only ever holds the digest, reaches its own mail."""
+        async with self.sessions() as session:
+            sealed = await session.scalar(
+                select(LeadMailboxMessageRecord.encrypted_message_id).where(
+                    LeadMailboxMessageRecord.source_digest == digest, *self._waits(config)
+                )
+            )
+        return self.open(sealed) if sealed is not None else None
+
+    async def waiting(self, config: IntakeConfig, digests: Collection[str]) -> set[str]:
+        """Which of these ledger digests name mail that still waits for a decision."""
+        if not digests:
+            return set()
+        async with self.sessions() as session:
+            found = await session.scalars(
+                select(LeadMailboxMessageRecord.source_digest).where(
+                    LeadMailboxMessageRecord.source_digest.in_(list(digests)), *self._waits(config)
+                )
+            )
+        return set(found)
 
     async def is_discovered(self, config: IntakeConfig, message_id: str) -> bool:
         async with self.sessions() as session:
@@ -284,13 +518,32 @@ class IntakeStore:
                 )
             ).scalars()
             record.effects = [_effect_state(e) for e in effects] if record.submission else []
-            return record
+        if (
+            record.submission is not None
+            and record.submission.follow_up_of is not None
+            and actual_thread_id(record) is None
+        ):
+            # Until it has posted, a follow-up's readers are its earlier lead's: that lead's
+            # thread, or the thread its uncertain creation may have made. Read, never saved.
+            try:
+                earlier = await self.get(record.submission.follow_up_of)
+            except ValueError:
+                return record
+            config, _ = await self.configuration()
+            if record.error_code == "earlier_thread_unreachable" or not joinable(earlier, config):
+                return record  # it will join another lead or become one: its own readers
+            record.effects = [
+                *record.effects,
+                *(e for e in earlier.effects if e.step in ("starter", "thread")),
+            ]
+        return record
 
     async def list(
         self,
         limit: int = 100,
         *,
         pending_only: bool = False,
+        archive_due_only: bool = False,
         after_id: UUID | None = None,
         destination_channel_id: str | None = None,
         authorize_read: Callable[[LeadReadTarget], Awaitable[None]] | None = None,
@@ -300,12 +553,20 @@ class IntakeStore:
             query = select(LeadIntakeRecord).where(LeadIntakeRecord.tenant_id == self.tenant_id)
             if destination_channel_id is not None:
                 # A prefilter only: every returned record is still authorized.
+                # The sales channel's records, and every routed enquiry: each goes to the
+                # channel it was captured for, whatever the routes are now.
                 query = query.where(
-                    LeadIntakeRecord.destination_channel_id == destination_channel_id
+                    (LeadIntakeRecord.destination_channel_id == destination_channel_id)
+                    | LeadIntakeRecord.route.is_not(None)
                 )
             if pending_only:
                 query = query.where(
                     LeadIntakeRecord.status.in_(("pending", "review")),
+                    LeadIntakeRecord.expires_at > datetime.now(UTC),
+                )
+            if archive_due_only:
+                query = query.where(
+                    LeadIntakeRecord.archive_due.is_(True),
                     LeadIntakeRecord.expires_at > datetime.now(UTC),
                 )
             if after_id is not None:
@@ -316,16 +577,24 @@ class IntakeStore:
                 )
             # Stream the query and apply the live permission predicate before
             # counting the visible page. Hidden IDs never become client cursors.
+            # Archive retries take the least recently tried first.
+            order = (
+                (LeadIntakeRecord.archive_tried_at.asc().nulls_first(),) if archive_due_only else ()
+            )
             rows = await session.stream_scalars(
-                query.order_by(LeadIntakeRecord.created_at, LeadIntakeRecord.id).execution_options(
-                    yield_per=100
-                )
+                query.order_by(
+                    *order, LeadIntakeRecord.created_at, LeadIntakeRecord.id
+                ).execution_options(yield_per=100)
             )
             records: list[IntakeRecord] = []
             try:
                 async for row in rows:
                     record = await self.get(row.id)
-                    if config_revision is not None and record.config_revision != config_revision:
+                    if (
+                        config_revision is not None
+                        and record.route is None  # a routed enquiry keeps its own route
+                        and record.config_revision != config_revision
+                    ):
                         continue
                     if authorize_read is not None:
                         try:
@@ -343,6 +612,10 @@ class IntakeStore:
         async with self.sessions() as session:
             status = case(
                 (LeadIntakeRecord.expires_at <= datetime.now(UTC), "expired"),
+                (
+                    (LeadIntakeRecord.status == "rejected") & LeadIntakeRecord.needs_person,
+                    "held",
+                ),
                 else_=LeadIntakeRecord.status,
             )
             counts = await session.execute(
@@ -363,21 +636,69 @@ class IntakeStore:
                     LeadMailboxScanRecord.state == "completed",
                 )
             )
-            unclassified = await session.scalar(
-                select(func.count())
-                .select_from(LeadMailboxMessageRecord)
-                .where(
-                    LeadMailboxMessageRecord.tenant_id == self.tenant_id,
-                    LeadMailboxMessageRecord.disposition == "discovered",
-                    LeadMailboxMessageRecord.expires_at > datetime.now(UTC),
+            unclassified, oldest_undecided = (
+                await session.execute(
+                    select(func.count(), func.min(LeadMailboxMessageRecord.discovered_at)).where(
+                        LeadMailboxMessageRecord.tenant_id == self.tenant_id,
+                        LeadMailboxMessageRecord.disposition == "discovered",
+                        LeadMailboxMessageRecord.expires_at > datetime.now(UTC),
+                    )
+                )
+            ).one()
+            day = datetime.now(UTC) - timedelta(days=1)
+            failed = await session.scalar(
+                select(func.count()).where(
+                    LeadIntakeFailure.tenant_id == self.tenant_id, LeadIntakeFailure.at > day
+                )
+            )
+            last_failure = (
+                await session.execute(
+                    select(LeadIntakeFailure.at, LeadIntakeFailure.reason)
+                    .where(LeadIntakeFailure.tenant_id == self.tenant_id)
+                    .order_by(LeadIntakeFailure.at.desc())
+                    .limit(1)
+                )
+            ).first()
+            archive_due = await session.scalar(
+                select(func.count()).where(
+                    LeadIntakeRecord.tenant_id == self.tenant_id,
+                    LeadIntakeRecord.archive_due.is_(True),
                 )
             )
             return {
                 "status_counts": dict(counts.tuples().all()),
+                "archive_due_count": archive_due,
                 "oldest_pending_at": oldest,
                 "last_successful_scan_at": last_scan,
                 "unclassified_count": unclassified,
+                "oldest_undecided_at": oldest_undecided,
+                "failed_submits_last_day": failed,
+                "last_failed_submit": (
+                    {"at": last_failure.at, "reason": last_failure.reason} if last_failure else None
+                ),
             }
+
+    async def archive_tried(self, intake_id: UUID) -> None:
+        """An archive was tried and is still due: retries take the others first."""
+        async with self.sessions() as session, session.begin():
+            await session.execute(
+                update(LeadIntakeRecord)
+                .where(
+                    LeadIntakeRecord.tenant_id == self.tenant_id, LeadIntakeRecord.id == intake_id
+                )
+                .values(archive_tried_at=datetime.now(UTC))
+            )
+
+    async def archived(self, intake_id: UUID) -> None:
+        """Nothing more is due for the non-lead's mail: archived, kept or gone."""
+        async with self.sessions() as session, session.begin():
+            await session.execute(
+                update(LeadIntakeRecord)
+                .where(
+                    LeadIntakeRecord.tenant_id == self.tenant_id, LeadIntakeRecord.id == intake_id
+                )
+                .values(archive_due=False)
+            )
 
     async def save(self, record: IntakeRecord) -> None:
         if record.tenant_id != self.tenant_id:
@@ -393,6 +714,19 @@ class IntakeStore:
                 .values(status=record.status, encrypted_payload=self.seal(record.model_dump_json()))
             )
 
+    async def save_research(self, record: IntakeRecord) -> None:
+        """Save a record's research fields while it is live: under its row lock, refused once
+        erased or expired, so research never outlives the record it belongs to."""
+        async with self.sessions() as session, session.begin():
+            await self._lock_live(session, record.id)
+            await session.execute(
+                update(LeadIntakeRecord)
+                .where(
+                    LeadIntakeRecord.tenant_id == self.tenant_id, LeadIntakeRecord.id == record.id
+                )
+                .values(encrypted_payload=self.seal(record.model_dump_json()))
+            )
+
     async def adopt(self, intake_id: UUID, revision: int) -> None:
         """Rebind unfinished work to an operator-reviewed revision, audited.
 
@@ -404,6 +738,9 @@ class IntakeStore:
             record = await self.get(intake_id)
             if revision != config.revision or record.status not in {"pending", "review"}:
                 raise ValueError("configuration_or_intake_not_eligible")
+            if record.route is not None:
+                # It keeps its captured route and needs no revision; adopting would end that.
+                raise ValueError("routed_enquiry_not_adoptable")
             if not captured_here(record, config):
                 raise ValueError("destination_change_not_adoptable")
             for step in ("starter", "company", "contact", "deal"):
@@ -412,6 +749,19 @@ class IntakeStore:
             before = str(record.config_revision)
             record.config_revision, record.error_code = revision, None
             await self.audit(record, "deployment-operator", before, config.model_dump_json())
+
+    async def claimed_thread_posts(self, record: IntakeRecord) -> list[str]:
+        """The thread posts other records' follow-ups made: recovery never takes one of them."""
+        async with self.sessions() as session:
+            claimed = await session.scalars(
+                select(LeadIntakeEffect.remote_id).where(
+                    LeadIntakeEffect.tenant_id == self.tenant_id,
+                    LeadIntakeEffect.intake_id != record.id,
+                    LeadIntakeEffect.step.startswith("follow_up:"),
+                    LeadIntakeEffect.remote_id.is_not(None),
+                )
+            )
+            return [value for value in claimed if value is not None]
 
     async def starter_recovery_facts(self, record: IntakeRecord) -> tuple[list[str], bool]:
         async with self.sessions() as session:
@@ -566,13 +916,7 @@ class IntakeStore:
             # state contains only the checkpoint/error, never a second ID copy.
             encrypted_ids = await session.scalars(
                 select(LeadMailboxMessageRecord.encrypted_message_id)
-                .where(
-                    LeadMailboxMessageRecord.tenant_id == self.tenant_id,
-                    LeadMailboxMessageRecord.mailbox_key == key,
-                    LeadMailboxMessageRecord.disposition == "discovered",
-                    LeadMailboxMessageRecord.expires_at > datetime.now(UTC),
-                    LeadMailboxMessageRecord.encrypted_message_id.is_not(None),
-                )
+                .where(*self._waits(config))
                 .order_by(
                     LeadMailboxMessageRecord.expires_at, LeadMailboxMessageRecord.source_digest
                 )
@@ -580,10 +924,38 @@ class IntakeStore:
             state.discovered = [self.open(value) for value in encrypted_ids if value is not None]
             return state
 
+    async def apply_cursor(self, config: IntakeConfig) -> UUID | None:
+        """Where a workflow's apply step goes on from: lead intake's own state, never one a
+        person reads."""
+        return (await self.mailbox(config)).apply_after
+
+    async def save_apply_cursor(self, config: IntakeConfig, after: UUID | None) -> None:
+        await self._write_mailbox(config, lambda now: now.model_copy(update={"apply_after": after}))
+
     async def save_mailbox(self, config: IntakeConfig, state: MailboxState) -> None:
+        """Save the scan's coverage. The apply cursor stays as it is now: only
+        `save_apply_cursor` moves it, so a scan and an apply step never undo each other."""
+        await self._write_mailbox(
+            config, lambda now: state.model_copy(update={"apply_after": now.apply_after})
+        )
+
+    async def _write_mailbox(
+        self, config: IntakeConfig, change: Callable[[MailboxState], MailboxState]
+    ) -> None:
+        """Change the stored state under its row lock, from what is stored now."""
         key = self.mailbox_key(config)
         async with self.sessions() as session, session.begin():
-            encrypted = self.seal(state.model_copy(update={"discovered": []}).model_dump_json())
+            stored = await session.scalar(
+                select(LeadMailboxState.encrypted_state)
+                .where(
+                    LeadMailboxState.tenant_id == self.tenant_id,
+                    LeadMailboxState.mailbox_key == key,
+                )
+                .with_for_update()
+            )
+            now = MailboxState.model_validate_json(self.open(stored)) if stored else MailboxState()
+            state = change(now).model_copy(update={"discovered": []})
+            encrypted = self.seal(state.model_dump_json())
             await session.execute(
                 insert(LeadMailboxState)
                 .values(tenant_id=self.tenant_id, mailbox_key=key, encrypted_state=encrypted)
@@ -645,7 +1017,13 @@ class IntakeStore:
                 )
             )
 
-    async def start_scan(self, config: IntakeConfig, start: datetime, end: datetime) -> UUID:
+    async def start_scan(
+        self,
+        config: IntakeConfig,
+        start: datetime,
+        end: datetime,
+        execution_id: UUID | None = None,
+    ) -> UUID:
         identity = uuid4()
         async with self.sessions() as session, session.begin():
             session.add(
@@ -658,6 +1036,7 @@ class IntakeStore:
                     state="running",
                     discovered_count=0,
                     started_at=datetime.now(UTC),
+                    execution_id=execution_id,
                 )
             )
         return identity
@@ -675,9 +1054,18 @@ class IntakeStore:
                         mailbox_key=self.mailbox_key(config),
                         encrypted_message_id=self.seal(message),
                         disposition="discovered",
+                        discovered_at=datetime.now(UTC),
                         expires_at=datetime.now(UTC) + timedelta(days=config.retention_days),
                     )
-                    .on_conflict_do_nothing()
+                    # A row an older release wrote has no time: the first scan now dates it.
+                    .on_conflict_do_update(
+                        index_elements=["tenant_id", "source_digest"],
+                        set_={
+                            "discovered_at": func.coalesce(
+                                LeadMailboxMessageRecord.discovered_at, datetime.now(UTC)
+                            )
+                        },
+                    )
                 )
 
             await session.execute(
@@ -726,6 +1114,7 @@ async def _grant(
     sessions: async_sessionmaker[AsyncSession],
     tenant_id: UUID,
     lifetime_s: float,
+    routine_revision: str | None = None,
     **holder: UUID,
 ) -> AsyncIterator[UUID]:
     """A grant row for `holder` (a routine or a workflow run) while the block runs."""
@@ -736,6 +1125,7 @@ async def _grant(
                 tenant_id=tenant_id,
                 id=identity,
                 expires_at=datetime.now(UTC) + timedelta(seconds=lifetime_s),
+                routine_revision=routine_revision,
                 **holder,
             )
         )
@@ -758,14 +1148,18 @@ async def routine_execution(
     routine_id: UUID,
     *,
     lifetime_s: float,
+    revision: str | None = None,
 ) -> AsyncIterator[None]:
     """A live grant ends with the scheduler fire, including cancellation.
 
     Every fire holds one: lead intake tools and `report_routine_problem` check it
     (`execution_is_active`). `lifetime_s` is the fire's own outer bound, so a grant
     a dead process left behind expires no later than its fire would have been stopped.
+    `revision` is the routine's revision as the fire claimed it (`fire_revision`).
     """
-    async with _grant(sessions, tenant_id, lifetime_s, routine_id=routine_id) as identity:
+    async with _grant(
+        sessions, tenant_id, lifetime_s, routine_revision=revision, routine_id=routine_id
+    ) as identity:
         token = current_intake_execution.set((routine_id, identity))
         try:
             yield
@@ -811,6 +1205,17 @@ async def execution_is_active(
 ) -> bool:
     row = await session.get(LeadIntakeExecution, (tenant_id, execution_id))
     return row is not None and row.routine_id == routine_id and row.expires_at > datetime.now(UTC)
+
+
+async def fire_revision(
+    session: AsyncSession, tenant_id: UUID, routine_id: UUID, execution_id: UUID
+) -> str | None:
+    """The routine revision a live fire of `routine_id` started under; None when the grant
+    is gone, expired, another's, or recorded none."""
+    row = await session.get(LeadIntakeExecution, (tenant_id, execution_id))
+    if row is None or row.routine_id != routine_id or row.expires_at <= datetime.now(UTC):
+        return None
+    return row.routine_revision
 
 
 async def workflow_execution_is_active(
@@ -884,7 +1289,13 @@ async def _purge(session: AsyncSession, now: datetime, tenant_id: UUID | None) -
     await session.execute(
         update(LeadIntakeRecord)
         .where(*in_tenant, LeadIntakeRecord.expires_at <= now)
-        .values(encrypted_payload=None, encrypted_raw=None, status="expired", actor_digest=None)
+        .values(
+            encrypted_payload=None,
+            encrypted_raw=None,
+            status="expired",
+            actor_digest=None,
+            archive_due=False,
+        )
     )
 
 
@@ -904,7 +1315,13 @@ async def erase_actor(session: AsyncSession, tenant_id: UUID, actor_id: str) -> 
     await session.execute(
         update(LeadIntakeRecord)
         .where(LeadIntakeRecord.tenant_id == tenant_id, LeadIntakeRecord.id.in_(identities))
-        .values(encrypted_payload=None, encrypted_raw=None, actor_digest=None, status="expired")
+        .values(
+            encrypted_payload=None,
+            encrypted_raw=None,
+            actor_digest=None,
+            status="expired",
+            archive_due=False,
+        )
     )
     return len(identities)
 
@@ -931,6 +1348,32 @@ async def _configs(session: AsyncSession, tenant_ids: set[UUID]) -> list[tuple[U
         )
     )
     return [(tenant, IntakeConfig.model_validate(payload)) for tenant, payload in rows]
+
+
+async def notice_accounts(
+    session: AsyncSession, tenant_id: UUID, workflow_id: UUID, *, platform: str
+) -> list[UUID]:
+    """The accounts of the people lead intake's policy names, when lead intake is bound to
+    this workflow: they, not its owner or home channel, hear of its failing runs. Empty
+    when it is not bound or none of them has an account here."""
+    row = (
+        await session.execute(
+            select(LeadIntakeConfig.config, LeadIntakeConfig.policy)
+            .where(LeadIntakeConfig.tenant_id == tenant_id)
+            # Shared with the card's queueing: a concurrent bind waits for it, not between.
+            .with_for_update(read=True)
+        )
+    ).first()
+    if row is None or not row.config or row.config.get("workflow_id") != str(workflow_id):
+        return []
+    found: list[UUID] = []
+    for user in IntakePolicy.model_validate(row.policy or {}).owner_user_ids:
+        principal = await find_platform_principal(
+            session, tenant_id=tenant_id, platform=platform, external_id=user
+        )
+        if principal is not None and principal.account_id not in found:
+            found.append(principal.account_id)
+    return found
 
 
 async def bound_config(
@@ -993,6 +1436,10 @@ async def purge_auxiliary(
     )
     if tenant_id is not None:
         query = query.where(LeadMailboxScanRecord.tenant_id == tenant_id)
+    await session.execute(query)
+    query = delete(LeadIntakeFailure).where(LeadIntakeFailure.at <= now - timedelta(days=90))
+    if tenant_id is not None:
+        query = query.where(LeadIntakeFailure.tenant_id == tenant_id)
     await session.execute(query)
 
 

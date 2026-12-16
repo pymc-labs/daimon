@@ -5,15 +5,24 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 
 import pytest
-from daimon.core.scheduler import RoutineDispatcher, _record_fire_error, run_one_tick
+from daimon.core import scheduler
+from daimon.core.scheduler import (
+    RoutineDispatcher,
+    _record_fire_error,
+    drain_owner_notices,
+    run_one_tick,
+)
 from daimon.core.stores.domain import CatchUpPolicy, RoutineRow, TenantRow
 from daimon.core.stores.routines import get_routine, update_routine
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
+from daimon.core.turn.outcomes import current_outcome
+from daimon.core.turn.termination import TerminationReason
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import MARouter
 from mux.testing.drivers.anthropic.ma_models import ma_session
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -165,6 +174,9 @@ async def test_capacity_remains_bounded_across_ticks_and_shutdown_joins_fires(
 
     async def fire(row: RoutineRow) -> None:
         fired.append(row.id)
+        observation = current_outcome.get()
+        assert observation is not None
+        observation.session_id = "ses_running"  # its agent may have its input now
         started.set()
         await release.wait()
 
@@ -189,14 +201,89 @@ async def test_capacity_remains_bounded_across_ticks_and_shutdown_joins_fires(
         assert not dispatcher.in_flight_ids
         async with db_session_factory() as session:
             stopped = await get_routine(session, running.id, tenant_id=running.tenant_id)
-        assert stopped is not None and stopped.last_error == "scheduler_shutdown"
+        assert stopped is not None and stopped.last_error == "scheduler_shutdown", (
+            "a started fire is a failure and never runs again"
+        )
         async with db_session_factory() as session:
             cancelled = await get_routine(session, waiting.id, tenant_id=waiting.tenant_id)
-        assert cancelled is not None and cancelled.last_error == "scheduler_shutdown"
+        assert cancelled is not None and cancelled.last_error is None, "no error for a waiter"
+        assert cancelled.next_fire_at == waiting.next_fire_at, "its slot is given back"
         assert fired == [running.id]
     finally:
         release.set()
         await dispatcher.close()
+
+
+@pytest.mark.parametrize("fault", ["rolled_back", "answer_lost", "database_gone"])
+async def test_a_give_back_with_no_answer_is_a_cut_run_only_if_it_did_not_happen(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    """Never both, and never neither while the database answers: a give-back rolled back is
+    a failure its owner hears of once; one that committed though its answer was lost runs
+    again and is no failure; with no database at all, two log lines are left."""
+    routine = await seed(db_session, due=NOW - timedelta(minutes=1))
+    dispatcher = RoutineDispatcher(1, clock=lambda: NOW)
+    waiting, written = asyncio.Event(), asyncio.Event()
+    told: list[str] = []
+    give_back = scheduler.release_claimed_slot
+    lost = OperationalError("UPDATE routines", {}, Exception("connection lost"))
+
+    async def fire(_row: RoutineRow) -> None:
+        waiting.set()  # no session bound: its agent has nothing
+        await asyncio.Event().wait()
+
+    async def notify(_row: RoutineRow, reason: str, _channel_told: bool) -> None:
+        told.append(reason)
+
+    async def release(session: AsyncSession, row: RoutineRow) -> bool:
+        if fault == "answer_lost":
+            async with db_session_factory() as other, other.begin():
+                await give_back(other, row)
+            raise lost
+        if fault == "database_gone":
+            raise lost
+        await give_back(session, row)
+        written.set()
+        await asyncio.Event().wait()  # no answer within the limit: rolled back
+        return True
+
+    async def no_database(_session: AsyncSession, _row: RoutineRow) -> bool:
+        raise lost
+
+    monkeypatch.setattr(scheduler, "release_claimed_slot", release)
+    monkeypatch.setattr(scheduler, "SLOT_RELEASE_TIMEOUT_S", 0.05)
+    if fault == "database_gone":
+        monkeypatch.setattr(scheduler, "record_cut_unless_given_back", no_database)
+    await _run_one_tick(
+        now=NOW,
+        sm=db_session_factory,
+        fire=fire,
+        max_concurrent_fires=1,
+        dispatcher=dispatcher,
+        notify_owner=notify,
+    )
+    await asyncio.wait_for(waiting.wait(), timeout=10)
+    with capture_logs() as logs:
+        await dispatcher.close()
+    await drain_owner_notices(timeout_s=5)
+
+    async with db_session_factory() as session:
+        row = await get_routine(session, routine.id, tenant_id=routine.tenant_id)
+    assert row is not None
+    given_back = row.next_fire_at == routine.next_fire_at
+    assert (row.last_error, given_back, told) == {
+        "rolled_back": ("scheduler_shutdown", False, [TerminationReason.INTERRUPTED]),
+        "answer_lost": (None, True, []),
+        "database_gone": (None, False, []),
+    }[fault]
+    assert written.is_set() == (fault == "rolled_back"), "the timeout came after the write"
+    events = {e["event"] for e in logs}
+    assert "release_claimed_slot failed" in events
+    assert ("routine.fire_failed" in events) == (fault == "rolled_back"), "an issue iff recorded"
+    assert ("record_cut_unless_given_back failed" in events) == (fault == "database_gone")
 
 
 async def test_slots_due_between_ticks_are_skipped_when_fire_completes(
@@ -467,10 +554,18 @@ async def test_benign_fire_skip_logs_fire_skipped_at_info(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """A fire that did not run on purpose is `routine.fire_skipped`, never `fire_failed`."""
+    """A fire that did not run on purpose is `routine.fire_skipped`, never `fire_failed`; one
+    an update cut short after its agent had it is a failure."""
     routine = await seed(db_session, due=NOW)
+    interrupted = TerminationReason.INTERRUPTED
     with capture_logs() as logs:
         await _record_fire_error(db_session_factory, routine, "scheduler_shutdown", None)
+        await _record_fire_error(db_session_factory, routine, "scheduler_shutdown", interrupted)
     assert [
-        (e["event"], e["log_level"]) for e in logs if e["event"].startswith("routine.fire")
-    ] == [("routine.fire_skipped", "info")]
+        (e["event"], e["log_level"], e["reason"])
+        for e in logs
+        if e["event"].startswith("routine.fire")
+    ] == [
+        ("routine.fire_skipped", "info", "scheduler_shutdown"),
+        ("routine.fire_failed", "warning", "interrupted"),
+    ]

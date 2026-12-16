@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import functools
+import io
 import re
 import uuid
-from collections.abc import Awaitable, Callable
+import zipfile
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
-from typing import Any, cast
+from functools import partial
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast, get_args
 
+import anthropic
+import httpx
 import pytest
+from anthropic.types.beta import FileMetadata
 from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_event import (
     BetaManagedAgentsSpanModelRequestEndEvent,
 )
@@ -17,36 +26,114 @@ from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
     BetaManagedAgentsTextBlock,
 )
 from daimon.core import usage_recording
+from daimon.core._models import Account
 from daimon.core.connector_relay import Connector, relay_verdict
+from daimon.core.defaults.loader import split_frontmatter
 from daimon.core.headless_runner import StepTurn
+from daimon.core.lead_intake_execution import (
+    DECIDE_TOOL,
+    READ_SOURCE_TOOL,
+    RESEARCH_ITEM_REFUSED,
+    RESEARCH_SUBJECT_TOOL,
+    SET_RESEARCH_TOOL,
+    lane_grant,
+)
+from daimon.core.mcp_server_url import session_mcp_url
+from daimon.core.output_runtime import SessionOutput
 from daimon.core.pricing import MODEL_PRICING
-from daimon.core.stores import workflow_deliveries, workflow_runs, workflow_waits
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolSafetyPolicy
+from daimon.core.routine_files import STEP_FILES_FAILED, file_key
+from daimon.core.skill_zip import build_skill_zip
+from daimon.core.stores import (
+    workflow_deliveries,
+    workflow_proposals,
+    workflow_runs,
+    workflow_waits,
+)
+from daimon.core.stores import workflows as workflow_versions
+from daimon.core.stores.agent_daimon_tools import enabled_daimon_tools
+from daimon.core.stores.workflow_run_events import list_events
+from daimon.core.tool_safety import (
+    DAIMON_SERVER_NAME,
+    ResolvedAgentToolRule,
+    ToolCall,
+    ToolSafetyPolicy,
+)
 from daimon.core.turn.approvals import unattended_decider
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.state import ToolUseBlock, TurnState
-from daimon.core.workflows import answers, brief, inbox, run_views, runs, service, step_tools, waits
+from daimon.core.turn.unattended_capabilities import (
+    ServerTool,
+    StepTools,
+    constrain_capabilities,
+    recorded_offers,
+    step_daimon_names,
+)
+from daimon.core.workflows import (
+    agent_step,
+    answers,
+    brief,
+    inbox,
+    run_views,
+    runs,
+    service,
+    step_tools,
+    waits,
+)
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.agent_step import (
+    OWN_TOOLS,
     AgentStepExecutor,
     CollectFiles,
     LaneReply,
-    Writes,
+    SkillText,
+    StepFiles,
+    brief_skills,
+    file_refs,
+    opens_files,
+    pinned_skills,
+    replied,
+    running_step_tools,
+    session_files,
     step_decider,
     step_policy,
+    tools_of,
 )
 from daimon.core.workflows.engine import Failed
 from daimon.core.workflows.place import StepPlace
 from daimon.core.workflows.runs import StepWork
 from daimon.core.workflows.service import Env
-from daimon.core.workflows.spec import AgentNode, SchemaField, WriteScope, parse_spec
+from daimon.core.workflows.spec import (
+    AgentNode,
+    ForEachNode,
+    SchemaField,
+    WriteScope,
+    parse_spec,
+)
 from daimon.core.workflows.taint import SkillPin
+from daimon.core.workflows.unattended import StepWrites, Writes
+from daimon.testing import ma_agent
 from daimon.testing.workflows import NOW, World, agents_with, make_world
-from mux.testing.drivers.anthropic.ma_models import ma_model_usage
+from mux.contracts.ids import Scope
+from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+from mux.testing.drivers.anthropic.ma_models import ma_model_usage, ma_session
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
 
-Agent = Callable[["Lane", StepWork, str], Awaitable[None]]
+from .test_fan_out import spend_caller, spent_caller
+
+Agent = Callable[["Lane", StepWork, str], Awaitable[Failed | None]]
+_ROOT = Path(__file__).resolve().parents[4]
+
+
+@dataclass
+class Listing:
+    """A lane session's outputs, as a lane turn lists them before its first send."""
+
+    ids: list[str]
+    session_id: str = "ses"
+
+    async def list_outputs(self) -> tuple[SessionOutput, ...]:
+        return tuple(SessionOutput(f"file_{n}", n, "text/plain", 10) for n in self.ids)
 
 
 @dataclass
@@ -57,12 +144,25 @@ class Lane:
     scripts: list[Agent]
     sessions: list[str | None] = field(default_factory=list[str | None])
     resumes: list[bool] = field(default_factory=list[bool])
+    #: Each turn's message: a brief, an answer or a nudge.
+    messages: list[str] = field(default_factory=list[str])
     attempt: uuid.UUID | None = None
     step: StepTurn | None = None
     steps: list[StepTurn] = field(default_factory=list[StepTurn])
     #: The turn's final reply and where it posted by itself, as a script leaves them.
     reply: LaneReply = field(default_factory=LaneReply)
     place: StepPlace = field(default_factory=StepPlace)
+    #: The names of the files in the lane's session, which a script adds to.
+    outputs: list[str] = field(default_factory=list[str])
+
+    def listed(self, sizes: dict[str, int] | None = None) -> CollectFiles:
+        """The lane session's files as a step's end listing finds them."""
+
+        async def files(session_id: str, earlier: Collection[str]) -> StepFiles:
+            metas = [_meta(n, (sizes or {}).get(n, 10)) for n in self.outputs]
+            return file_refs(metas, earlier)
+
+        return files
 
     async def admit(self, work: StepWork) -> StepPlace | Failed:
         return self.place
@@ -76,19 +176,21 @@ class Lane:
         session_id: str | None,
         step: StepTurn,
         policy: ToolSafetyPolicy,
-    ) -> LaneReply:
+    ) -> LaneReply | Failed:
         self.sessions.append(session_id)
         self.resumes.append(step.resume)
+        self.messages.append(message)
         self.step = step
         self.steps.append(step)
         sid = session_id or f"ses_{len(self.sessions)}"
+        await step.before.snapshot(cast("Any", Listing(self.outputs)) if session_id else None)
         await step.on_session(sid)
         if found := re.search(r'step="([0-9a-f-]{36})"', message):
             self.attempt = uuid.UUID(found.group(1))
         assert work.step.started_at is not None
         await self.bill(sid, f"evt_{len(self.sessions)}", work.step.started_at)
-        await self.scripts.pop(0)(self, work, message)
-        return self.reply
+        failed = await self.scripts.pop(0)(self, work, message)
+        return failed or self.reply
 
     async def bill(self, sid: str, event_id: str, at: datetime) -> None:
         assert self.step is not None
@@ -144,13 +246,24 @@ async def finishes_early(lane: Lane, work: StepWork, message: str) -> None:
 
 
 async def drive(
-    world: World, run_id: uuid.UUID, lane: Lane, files: CollectFiles | None = None
+    world: World,
+    run_id: uuid.UUID,
+    lane: Lane,
+    files: CollectFiles | None = None,
+    tools: Any = None,
+    skill_text: SkillText | None = None,
 ) -> None:
     """The steps loop by hand: claim each ready agent step and execute it."""
     for i in range(10):
         now = NOW + timedelta(minutes=i)
         executor = AgentStepExecutor(
-            world.sm, world.settings, lane, collect_files=files, clock=lambda now=now: now
+            world.sm,
+            world.settings,
+            lane,
+            collect_files=files,
+            clock=lambda now=now: now,
+            tools=tools,
+            skill_text=skill_text,
         )
         ready = [k for k, s in (await world.steps(run_id)).items() if s.status == "ready"]
         if not ready:
@@ -248,14 +361,192 @@ async def test_a_steps_files_are_the_new_ones_its_session_made(db_session: Async
     )
     made: list[dict[str, JsonValue]] = []
 
-    async def files(session_id: str) -> list[dict[str, JsonValue]]:
+    async def files(session_id: str, earlier: Collection[str]) -> StepFiles:
         made.append({"file_id": f"file_{len(made)}", "filename": "chart.png"})
-        return list(made)
+        return StepFiles([f for f in made if file_key(str(f["file_id"])) not in earlier])
 
     await drive(world, run.id, lane, files)
     steps = await world.steps(run.id)
     assert [f["file_id"] for f in steps["collect"].files] == ["file_0"], steps["collect"]
     assert [f["file_id"] for f in steps["write"].files] == ["file_1"], "only the new file"
+
+
+def _meta(name: str, size: int = 10) -> FileMetadata:
+    return FileMetadata(
+        id=f"file_{name}",
+        created_at=NOW - timedelta(seconds=5),  # the Files API clock runs behind Daimon's
+        filename=name,
+        mime_type="text/plain",
+        size_bytes=size,
+        type="file",
+    )
+
+
+async def test_a_step_leaves_a_warning_for_each_file_it_could_not_keep(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, COLLECT, "collect")
+    run = await world.run()
+
+    async def makes(lane: Lane, work: StepWork, message: str) -> None:
+        lane.outputs += ["big.zip", *(f"f{n}.txt" for n in range(11))]
+        await completes({"risky_count": 1, "deals": []})(lane, work, message)
+
+    lane = Lane(world, [makes, completes({"digest": "x"})])
+    await drive(world, run.id, lane, lane.listed({"big.zip": 300 * 1024 * 1024}))
+    steps = await world.steps(run.id)
+    assert len(steps["collect"].files) == 10, "the cap still holds"
+    assert steps["write"].files == [], "the next step on the lane adopts none of them"
+    assert [w["message"] for w in await world.warnings()] == [
+        "`big.zip` (300 MB) was too large to keep, so the step went without it.",
+        "Kept 10 of the 11 files this step made, the most a step keeps.",
+    ], "and warns about them once"
+    async with world.sm() as s:
+        done = await list_events(s, run.id, types=["step.succeeded"])
+        saved = await workflow_runs.files_before(s, steps["write"].id)
+    assert done and not any(e.data for e in done), "no reader sees which files a step made"
+    assert saved is not None and file_key("file_big.zip") in saved, "kept by key"
+    assert not any("big" in k for k in saved), "never by id, which can spell a path"
+
+
+HANDLED: dict[str, Any] = {
+    "a": {
+        "kind": "agent",
+        "instructions": "Write the report",
+        "output": {"rows": {"type": "integer"}},
+        "on_error": "h",
+        "next": "done",
+    },
+    "h": {
+        "kind": "agent",
+        "instructions": "Say the report failed",
+        "output": {"note": {"type": "string"}},
+        "next": "done",
+    },
+    "done": {"kind": "finish"},
+}
+
+
+async def test_a_handler_takes_none_of_the_files_its_failed_step_made(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, HANDLED, "a")
+    run = await world.run()
+
+    async def writes(lane: Lane, work: StepWork, message: str) -> None:
+        lane.outputs.append("report.csv")
+
+    lane = Lane(world, [writes, idle, completes({"note": "a failed"})])
+    await drive(world, run.id, lane, lane.listed())
+    steps = await world.steps(run.id)
+    assert lane.sessions[-1] == "ses_1", "h continues a's session"
+    assert (steps["a"].status, steps["h"].files) == ("failed", []), "h takes nothing of a's"
+
+
+async def test_a_retry_takes_the_files_its_failed_attempt_made(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, COLLECT, "collect")
+    run = await world.run()
+
+    async def writes_then_drops(lane: Lane, work: StepWork, message: str) -> Failed:
+        lane.outputs.append("draft.csv")
+        return Failed("retryable", "The provider dropped the turn.")
+
+    lane = Lane(world, [writes_then_drops, completes({"risky_count": 0, "deals": []})])
+    await drive(world, run.id, lane, lane.listed())
+    collect = (await world.steps(run.id))["collect"]
+    assert lane.sessions == [None, "ses_1"], "the retry lists the session its attempt made"
+    assert [f["filename"] for f in collect.files] == ["draft.csv"], "and keeps its own file"
+
+
+async def test_a_step_in_flight_with_no_snapshot_keeps_out_only_what_earlier_steps_hold(
+    db_session: AsyncSession,
+) -> None:
+    """A step that sent before its lane was ever listed (a deploy) takes no snapshot then."""
+    world = await make_world(db_session, COLLECT, "collect")
+    run = await world.run()
+    claimed = await world.claim(run.id, "collect")
+    async with world.sm.begin() as s:
+        attempt = await workflow_runs.running_attempt(s, claimed.step.id)
+        assert attempt is not None
+        await workflow_runs.set_attempt_session(s, attempt_id=attempt.id, session_id="s", now=NOW)
+    lane = Lane(world, [completes({"risky_count": 0, "deals": []})], outputs=["mine.csv"])
+    executor = AgentStepExecutor(world.sm, world.settings, lane, collect_files=lane.listed())
+    await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
+    collect = (await world.steps(run.id))["collect"]
+    assert lane.steps[0].before.take is None, "a later list would hold its own files"
+    assert [f["filename"] for f in collect.files] == ["mine.csv"], "it keeps its own"
+    async with world.sm() as s:
+        assert await workflow_runs.files_before(s, claimed.step.id) == [], "and every retry"
+
+
+async def test_a_provider_steps_turns_each_list_its_files_so_it_keeps_and_warns_once(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, COLLECT, "collect")
+    run = await world.run()
+    lane = Lane(world, [idle, completes({"risky_count": 0, "deals": []})])
+    refs: tuple[dict[str, JsonValue], ...] = tuple(
+        {"file_id": f"f{n}", "filename": f"f{n}.txt"} for n in range(8)
+    )
+    lane.reply = LaneReply(files=refs, dropped=("`huge.bin` was too large to keep.",))
+
+    await drive(world, run.id, lane)
+    assert len(lane.sessions) == 2, "a nudge turn after the first"
+    assert (await world.steps(run.id))["collect"].files == list(refs), "each file once"
+    assert [w["message"] for w in await world.warnings()] == ["`huge.bin` was too large to keep."]
+
+
+async def test_a_step_whose_files_could_not_be_listed_says_so() -> None:
+    error = {"type": "error", "error": {"type": "invalid_request_error", "message": "no"}}
+    client = build_fake_anthropic(lambda request: httpx.Response(400, json=error))
+    got = await session_files(client, "ses_1")
+    assert got == StepFiles([], (STEP_FILES_FAILED,)), "a run warning, never a silent loss"
+
+
+async def test_a_provider_step_on_a_shared_lane_skips_the_files_earlier_steps_made(
+    db_session: AsyncSession,
+) -> None:
+    """Its first turn lists the lane's whole session, so it is told what `collect` made."""
+    world = await make_world(db_session, COLLECT, "collect")
+    run = await world.run()
+    ref: dict[str, JsonValue] = {"file_id": "staged_1", "filename": "a.txt"}
+
+    async def makes(lane: Lane, work: StepWork, message: str) -> None:
+        lane.outputs += ["a", "b"]
+        lane.reply = LaneReply(files=(ref,), dropped=("`b` was too large.",))
+        await completes({"risky_count": 1, "deals": []})(lane, work, message)
+
+    async def writes(lane: Lane, work: StepWork, message: str) -> None:
+        lane.reply = LaneReply(files=())
+        await completes({"digest": "x"})(lane, work, message)
+
+    lane = Lane(world, [makes, writes])
+    await drive(world, run.id, lane)
+    assert lane.steps[0].before.keys == frozenset(), "nothing came before `collect`"
+    assert lane.steps[1].before.keys == {file_key(i) for i in ("file_a", "file_b", "staged_1")}, (
+        "`write` stages none of them"
+    )
+
+
+async def test_a_later_turn_whose_listing_failed_keeps_the_files_an_earlier_turn_staged(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, COLLECT, "collect")
+    run = await world.run()
+    refs: tuple[dict[str, JsonValue], ...] = tuple(
+        {"file_id": f"f{n}", "filename": f"f{n}.txt"} for n in range(3)
+    )
+
+    async def stages(lane: Lane, work: StepWork, message: str) -> None:
+        lane.reply = LaneReply(files=refs)
+
+    async def fails_to_list(lane: Lane, work: StepWork, message: str) -> None:
+        lane.reply = LaneReply(files=(), dropped=(STEP_FILES_FAILED,))
+        await completes({"risky_count": 0, "deals": []})(lane, work, message)
+
+    await drive(world, run.id, Lane(world, [stages, fails_to_list]))
+    assert (await world.steps(run.id))["collect"].files == list(refs), "the earlier files stay"
+    assert [w["message"] for w in await world.warnings()] == [STEP_FILES_FAILED]
 
 
 async def test_finish_early_ends_the_run_with_nothing_to_do(db_session: AsyncSession) -> None:
@@ -290,6 +581,27 @@ async def test_no_result_gets_one_nudge_then_fails(db_session: AsyncSession) -> 
     failed = await world.get(again.id)
     step = (await world.steps(again.id))["collect"]
     assert (failed.status, step.error_class) == ("failed", "contract"), f"{failed} {step}"
+    assert step.error_message and "risky_count, deals" in step.error_message, "names the fields"
+
+
+async def test_the_nudge_stops_when_the_callers_budget_is_spent_mid_turn(
+    db_session: AsyncSession,
+) -> None:
+    """R1: the recheck before a nudge reads the calling chain's budget, not only the run's."""
+    nodes = {
+        "a": COLLECT["collect"] | {"next": "f"},
+        "f": {"kind": "finish"},
+    }
+    world, parent, child = await spent_caller(db_session, nodes, "a")
+
+    async def caller_spends(lane: Lane, work: StepWork, message: str) -> None:
+        await spend_caller(world, parent)
+
+    lane = Lane(world, [caller_spends, completes({"risky_count": 0, "deals": []})])
+    await drive(world, child, lane)
+    failed = await world.get(child)
+    assert (failed.status, failed.failure_reason) == ("failed", "over_budget"), f"{failed}"
+    assert lane.sessions == [None], "no nudge turn ran"
 
 
 async def test_contract_errors_come_back_exact_and_are_capped(db_session: AsyncSession) -> None:
@@ -505,11 +817,123 @@ async def test_a_scoped_call_goes_out_unwatched_only_when_its_arguments_fit() ->
     assert not await sends("create_page", title="x"), "an unscoped write stays refused"
 
 
-@pytest.mark.parametrize("writes", ["refuse", "propose", "allow", "policy", "scoped"])
-async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str) -> None:
+async def test_a_rule_per_tool_sends_asks_or_refuses_each_write() -> None:
+    """Each write tool follows its own rule, else `*`'s; an ask passes the agent's rules first."""
+    writes = {"crm/create_deal": "allow", "crm/delete_deal": "refuse", "*": "ask"}
+    node = AgentNode.model_validate({"kind": "agent", "instructions": "x", "writes": writes})
+    policy = step_policy(ToolSafetyPolicy(enabled=True), node.writes)
+    base = unattended_decider(policy)
+    asked: list[str] = []
+
+    async def propose(call: ToolCall, reason: str | None) -> ToolConfirmationResult:
+        asked.append(call.tool_name)
+        return ToolConfirmationResult(allow=False, deny_message="asked")
+
+    async def agent_rules(call: ToolCall) -> ToolConfirmationResult:
+        if call.tool_name == "close_deal":
+            return ToolConfirmationResult(allow=False, deny_message="an agent rule")
+        return await base(call)
+
+    decide = step_decider(
+        node, attempt_id=uuid.uuid4(), policy=policy, writes=node.writes, propose=propose
+    )(PolicyApproval(decide=agent_rules)).decide
+    tools = ["create_deal", "delete_deal", "update_deal", "close_deal", "search"]
+    got = {
+        t: (await decide(ToolCall(tool_use_id="t", server_name="crm", tool_name=t))).allow
+        for t in tools
+    }
+    assert got == dict(zip(tools, [True, False, False, False, True], strict=True)), got
+    assert asked == ["update_deal"], "a write the agent's rules deny is never asked about"
+
+
+@pytest.mark.parametrize(
+    "writes",
+    ["refuse", {"*": "refuse"}, {"crm/create_deal": "allow"}],
+    ids=["word", "star", "unnamed"],
+)
+async def test_an_agent_rule_allow_never_sends_a_write_the_step_refuses(writes: StepWrites) -> None:
+    """The step's refusal wins for writes; the agent's allow rule still lets a read run."""
+    node = AgentNode.model_validate({"kind": "agent", "instructions": "x", "writes": writes})
+    policy = step_policy(ToolSafetyPolicy(enabled=True, agent_rules=True), node.writes)
+
+    async def allow_rule(call: ToolCall) -> ResolvedAgentToolRule:
+        return ResolvedAgentToolRule(rule="allow", scope="chat_and_routines")
+
+    decide = step_decider(
+        node, attempt_id=uuid.uuid4(), policy=policy, writes=node.writes, propose=None
+    )(PolicyApproval(decide=unattended_decider(policy, rules_for=allow_rule))).decide
+    write = await decide(ToolCall(tool_use_id="t", server_name="crm", tool_name="delete_deal"))
+    read = await decide(ToolCall(tool_use_id="t", server_name="crm", tool_name="search"))
+    assert not write.allow, "an agent rule's allow must not send a write the step refuses"
+    assert read.allow, "a read the agent's rule allows still runs"
+
+
+def _crm(tool: str) -> ToolCall:
+    return ToolCall(tool_use_id="t", server_name="crm", tool_name=tool)
+
+
+@pytest.mark.parametrize(
+    ("node", "call", "asked"),
+    [
+        ({"writes": {"crm/create_deal": "allow"}}, _crm("create_deal"), True),
+        ({"writes": {"crm/create_deal": "ask"}}, _crm("create_deal"), True),
+        ({"writes": "allow"}, _crm("create_deal"), True),
+        ({"writes": {"*": "allow"}}, _crm("search"), True),
+        ({"writes": "allow"}, _crm("search"), False),
+        ({"writes": "allow", "review": "auto"}, _crm("create_deal"), False),
+        ({"writes": {"crm/create_deal": "refuse"}}, _crm("create_deal"), False),
+        (
+            {"writes": "allow"},
+            ToolCall(
+                tool_use_id="t",
+                server_name=DAIMON_SERVER_NAME,
+                tool_name="call_tool",
+                input={"name": "send_message", "arguments": {}},
+            ),
+            False,
+        ),
+    ],
+    ids=[
+        "allowed write",
+        "asked write",
+        "after-turn review",
+        "read mid-step",
+        "read after the turn",
+        "auto review",
+        "refused write",
+        "daimon's own",
+    ],
+)
+async def test_a_tool_the_agents_rules_ask_about_is_asked_of_the_steps_reviewers(
+    node: dict[str, Any], call: ToolCall, asked: bool
+) -> None:
+    """An agent rule's `ask` is asked of the step's reviewers where a person sees the call,
+    and refused where nobody would; a step's own refusal still wins."""
+    agent = AgentNode.model_validate({"kind": "agent", "instructions": "x"} | node)
+    policy = step_policy(ToolSafetyPolicy(enabled=True, agent_rules=True), agent.writes)
+    proposed: list[str] = []
+
+    async def ask_rule(call: ToolCall) -> ResolvedAgentToolRule:
+        return ResolvedAgentToolRule(rule="ask")
+
+    async def propose(call: ToolCall, reason: str | None) -> ToolConfirmationResult:
+        proposed.append(call.key)
+        return ToolConfirmationResult(allow=False, deny_message="asked")
+
+    decide = step_decider(
+        agent, attempt_id=uuid.uuid4(), policy=policy, writes=agent.writes, propose=propose
+    )(PolicyApproval(decide=unattended_decider(policy, rules_for=ask_rule))).decide
+    result = await decide(call)
+    assert not result.allow, "a call the agent's rules ask about never runs unasked"
+    assert bool(proposed) is asked, (proposed, result.deny_message)
+
+
+@pytest.mark.parametrize("asks", [False, True], ids=["no rule", "agent rule asks"])
+@pytest.mark.parametrize("writes", ["refuse", "propose", "allow", "policy", "scoped", "rules"])
+async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str, asks: bool) -> None:
     """One decider: a provider step's connector call (`relay_verdict`) gets the verdict its
-    Managed Agents session gives. Deliberate: with no proposer, a relayed proposal is
-    refused, as its runner decides proposals at the relay."""
+    Managed Agents session gives, an agent tool rule's ask included. Deliberate: with no
+    proposer, a relayed proposal is refused, as its runner decides proposals at the relay."""
     scopes = (
         [
             WriteScope.model_validate(
@@ -525,9 +949,17 @@ async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str) 
         if writes == "scoped"
         else []
     )
-    mode: Writes = "refuse" if writes == "scoped" else cast(Writes, writes)
-    policy = step_policy(ToolSafetyPolicy(enabled=True), mode, scopes)
+    rules: StepWrites = {"notes/update_page": "allow", "notes/create_page": "ask"}
+    mode: StepWrites = (
+        "refuse" if writes == "scoped" else rules if writes == "rules" else cast(Writes, writes)
+    )
+    policy = step_policy(ToolSafetyPolicy(enabled=True, agent_rules=True), mode, scopes)
     node = AgentNode.model_validate({"kind": "agent", "instructions": "x"})
+
+    async def ask_rule(_call: ToolCall) -> ResolvedAgentToolRule | None:
+        return ResolvedAgentToolRule(rule="ask")
+
+    lookup = ask_rule if asks else None
 
     async def propose(call: ToolCall, reason: str) -> ToolConfirmationResult:
         return ToolConfirmationResult(allow=False, deny_message="proposed")
@@ -544,17 +976,31 @@ async def test_a_relayed_step_call_is_decided_as_on_managed_agents(writes: str) 
         )
 
     connector = Connector("notes", "https://tools.example.com/mcp", "auto")
-    for tool, args in [("update_page", {"page_id": "p", "text": "t"}), ("search", {})]:
+    calls: list[tuple[str, dict[str, object]]] = [
+        ("update_page", {"page_id": "p", "text": "t"}),
+        ("create_page", {}),
+        ("search", {}),
+    ]
+    for tool, args in calls:
         call = ToolCall(tool_use_id="t", server_name="notes", tool_name=tool, input=args)
-        managed = await decider(propose)(PolicyApproval(decide=unattended_decider(policy))).decide(
-            call
-        )
+        managed = await decider(propose)(
+            PolicyApproval(decide=unattended_decider(policy, rules_for=lookup))
+        ).decide(call)
         relayed = await relay_verdict(
-            policy, connector, call, attended=False, step=(policy, decider(propose))
+            policy,
+            connector,
+            call,
+            attended=False,
+            step=(policy, decider(propose)),
+            rules_for=lookup,
         )
         assert (relayed.verdict == "run") is managed.allow, tool
-        if tool == "update_page" and writes in ("allow", "scoped"):
-            assert managed.allow, "a write the step may make goes out on both"
+        proposed = managed.deny_message == "proposed"
+        assert (relayed.text == "proposed") is proposed, f"{tool}: proposed on both or neither"
+        if tool == "update_page" and writes in ("allow", "scoped", "rules"):
+            assert (managed.allow, proposed) == (not asks, asks), (
+                "a write the step may make goes out on both, unless the agent's rules ask first"
+            )
     if writes == "propose":
         call = ToolCall(tool_use_id="t", server_name="notes", tool_name="update_page", input={})
         bare = await relay_verdict(
@@ -579,9 +1025,15 @@ async def test_a_step_loads_its_skills_as_published_until_republished(
     }
     world = await make_world(db_session, nodes, "read")
     library = {"triage": SkillPin(id="skill_1", version="1")}
+    #: Each version's SKILL.md text, as the library holds it.
+    texts = {"1": "Sort by <urgency> & age.", "2": "Sort by age alone."}
 
     async def skills() -> dict[str, SkillPin]:
         return dict(library)
+
+    async def text_of(tenant_id: uuid.UUID, pin: SkillPin) -> str:
+        assert (tenant_id, pin.id) == (world.tenant_id, "skill_1"), "the workspace's own skill"
+        return texts[pin.version]
 
     async def nothing() -> dict[str, SkillPin]:
         return {}
@@ -592,18 +1044,24 @@ async def test_a_step_loads_its_skills_as_published_until_republished(
         with pytest.raises(service.Invalid, match="Unknown skill: triage"):
             await service.publish(env, world.workflow_id, "No library")
 
-    async def loaded() -> list[str]:
+    async def loaded(written: str) -> None:
         lane = Lane(world, [completes({}), completes({})])
-        await drive(world, (await world.run()).id, lane)
-        first, then = ([f"{s.skill_id}@{s.version}" for s in t.skills] for t in lane.steps)
-        assert first == then, "the lane's session gets a later step's skills when created"
-        return then
+        await drive(world, (await world.run()).id, lane, skill_text=text_of)
+        # No step in the lane opens files, so its session holds no skills, which would
+        # need the read tool; the skill reaches the step in its brief.
+        assert [list(t.skills) for t in lane.steps] == [[], []], lane.steps
+        # With no built-in to open the skill's files, the step that loads it gets its text,
+        # at the version it loads; the lane-mate that loads none gets none.
+        assert "<skill" not in lane.messages[0], lane.messages[0]
+        assert f'<skill name="triage">\n{written}\n</skill>' in lane.messages[1], lane.messages[1]
+        assert "the skill triage is written out above" in lane.messages[1]
 
     await service.publish(owner, world.workflow_id, "Pin")
     library["triage"] = SkillPin(id="skill_1", version="2")
-    assert await loaded() == ["skill_1@1"], "a library edit waits for a republish"
+    # A library edit waits for a republish.
+    await loaded("Sort by &lt;urgency> &amp; age.")
     await service.publish(owner, world.workflow_id, "Again")
-    assert await loaded() == ["skill_1@2"]
+    await loaded("Sort by age alone.")
 
 
 def test_the_brief_carries_the_contract_and_untrusted_inputs() -> None:
@@ -687,6 +1145,205 @@ async def test_a_question_parks_the_step_and_the_answer_resumes_its_session(
     assert lane.sessions == [None, "ses_1"] and lane.resumes == [False, False], lane
 
 
+async def test_a_parallel_step_does_not_share_the_lane_of_a_step_parked_on_a_question(
+    db_session: AsyncSession,
+) -> None:
+    nodes = {
+        "fan": {"kind": "transform", "set": {"x": 1}, "next": ["a", "c"]},
+        "a": {"kind": "agent", "instructions": "Ask", "can_ask": True, "next": "f"},
+        "c": {"kind": "agent", "instructions": "Work", "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "fan")
+    run = await world.run()
+    made: dict[str, list[str]] = {}
+
+    def session_of(lane: Lane) -> str:
+        return lane.sessions[-1] or f"ses_{len(lane.sessions)}"
+
+    async def files(session_id: str, earlier: Collection[str]) -> StepFiles:
+        return file_refs([_meta(n, 10) for n in made.get(session_id, [])], earlier)
+
+    async def asks(lane: Lane, work: StepWork, message: str) -> None:
+        await lane.call(lambda s, g: waits.ask(s, g, question="Which?", options=[], now=NOW))
+
+    async def works(lane: Lane, work: StepWork, message: str) -> None:
+        made.setdefault(session_of(lane), []).append("c.txt")
+        await completes(None)(lane, work, message)
+
+    async def answered(lane: Lane, work: StepWork, message: str) -> None:
+        await completes(None)(lane, work, message)
+
+    lane = Lane(world, [asks, works, answered])
+    await drive(world, run.id, lane, files)
+    steps = await world.steps(run.id)
+    assert (steps["a"].status, steps["a"].waiting_reason) == ("waiting", "question"), steps["a"]
+    assert steps["c"].lane != steps["a"].lane, "the parked step still holds its session"
+    async with world.sm() as s:
+        wait = (await workflow_waits.waits_of_step(s, steps["a"].id))[-1]
+    who = Who(tenant_id=world.tenant_id, account_id=world.owner)
+    answer = waits.Answer(route="answer", values={"text": "Blue"})
+    await waits.decide_wait(world.sm, world.settings, who, wait.id, answer, via="web", now=NOW)
+    await drive(world, run.id, lane, files)
+    steps = await world.steps(run.id)
+    assert [f["filename"] for f in steps["c"].files] == ["c.txt"], "c keeps its own file"
+    assert steps["a"].files == [], "the resumed step adopts none of c's"
+
+
+async def test_a_personal_memory_step_asks_only_the_person_it_runs_as_by_dm(
+    db_session: AsyncSession,
+) -> None:
+    """Its question can carry the run-as person's memory: never the starter, never a thread."""
+    nodes = {
+        "a": {"kind": "agent", "instructions": "Do it", "can_ask": True, "memory": "personal"},
+    }
+    world = await make_world(db_session, nodes, "a")
+    starter = Account(tenant_id=world.tenant_id)
+    db_session.add(starter)
+    await db_session.commit()
+    run = await world.run(triggered_by={"kind": "person", "account_id": str(starter.id)})
+
+    async def asks(lane: Lane, work: StepWork, message: str) -> None:
+        await lane.call(lambda s, g: waits.ask(s, g, question="Which?", options=[], now=NOW))
+
+    await drive(world, run.id, Lane(world, [asks]))
+    step = (await world.steps(run.id))["a"]
+    async with world.sm() as s:
+        wait = (await workflow_waits.waits_of_step(s, step.id))[-1]
+    assert (wait.addressees, wait.deliver) == ([str(world.owner)], "dm"), wait
+
+
+@pytest.mark.parametrize("answer", ["approve", "expire"])
+async def test_an_ask_to_write_parks_the_step_and_its_session_hears_what_was_sent(
+    db_session: AsyncSession, answer: str
+) -> None:
+    """A rule per tool asks mid-step: the turn ends on its asks, a person picks what goes out
+    (or no one answers), and the same session hears what became of each call."""
+    nodes = {
+        "a": {
+            "kind": "agent",
+            "instructions": "File",
+            "writes": {"linear/create_issue": "ask"},
+            "ask_in": "inbox" if answer == "expire" else None,
+            "next": "f",
+        },
+        "f": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+    sent: list[JsonValue] = []
+    picked: list[uuid.UUID] = []
+    told: list[str] = []
+
+    class Tools:
+        async def server_url(self, work: StepWork, server: str) -> str:
+            return f"https://{server}.example.com/mcp"
+
+        async def call(self, work: StepWork, url: str, tool: str, args: Any, **_: Any) -> Any:
+            sent.append(args)
+            return {"id": "ISS-1"}
+
+    async def asks(lane: Lane, work: StepWork, message: str) -> None:
+        async with world.sm.begin() as s:
+            for title in ("A", "B"):
+                added = await workflow_proposals.add_proposal(
+                    s,
+                    tenant_id=work.run.tenant_id,
+                    step_id=work.step.id,
+                    server_url="https://linear.example.com/mcp",
+                    tool="linear/create_issue",
+                    arguments={"title": title},
+                    reason=None,
+                )
+                assert added is not None
+                picked.append(added[1].id)
+        with pytest.raises(step_tools.StepRefused, match="asks are still open"):
+            await completes(None)(lane, work, message)
+
+    async def answered(lane: Lane, work: StepWork, message: str) -> None:
+        told.append(message)
+        await completes(None)(lane, work, message)
+
+    lane = Lane(world, [asks, answered])
+    await drive(world, run.id, lane, tools=Tools())
+    step = (await world.steps(run.id))["a"]
+    assert (step.status, step.waiting_reason) == ("waiting", "approval"), step
+    async with world.sm() as s:
+        wait = (await workflow_waits.waits_of_step(s, step.id))[-1]
+    assert wait.deliver == ("dm" if answer == "approve" else "inbox"), "asked where `ask_in` says"
+    if answer == "approve":
+        async with world.sm.begin() as s:  # one an earlier ask left behind
+            await workflow_proposals.add_proposal(
+                s,
+                tenant_id=world.tenant_id,
+                step_id=step.id,
+                server_url="https://linear.example.com/mcp",
+                tool="linear/create_issue",
+                arguments={"title": "Old"},
+                reason=None,
+            )
+        env = Env(world.sm, world.settings, Who(world.tenant_id, world.owner), NOW)
+        shown = [p["id"] for p in (await inbox.item(env, wait.id)).proposals]
+        assert shown == [str(i) for i in picked], "the inbox shows only this ask's calls"
+        who = Who(tenant_id=world.tenant_id, account_id=world.owner)
+        pick = waits.Answer(route=waits.APPROVE, selected=[str(picked[0])])
+        await waits.decide_wait(world.sm, world.settings, who, wait.id, pick, via="web", now=NOW)
+    else:
+        assert wait.expires_at is not None
+        async with world.sm() as s:
+            [row] = await workflow_runs.due_waits(s, kind="approval", now=wait.expires_at, limit=5)
+        await waits.on_due(world.sm, world.settings, row, now=wait.expires_at)
+    await drive(world, run.id, lane, tools=Tools())
+    assert (await world.get(run.id)).status == "succeeded", "the step carries on"
+    assert lane.sessions == [None, "ses_1"], "the same session hears the answer"
+    fates = re.findall(r"<call [^>]*>(.*?)</call>", told[0])
+    if answer == "approve":
+        assert sent == [{"title": "A"}], "only the approved call goes out"
+        assert fates == ['Sent. Result: {"id": "ISS-1"}', "Rejected; not sent."], told[0]
+    else:
+        assert sent == [] and fates == ["No one answered in time; not sent."] * 2, told[0]
+
+
+async def test_a_complete_step_in_the_turn_of_an_ask_still_waits_for_the_review(
+    db_session: AsyncSession,
+) -> None:
+    """A write asked after `complete_step` in the same turn is reviewed mid-step, not sent
+    by the after-turn review."""
+    nodes = {
+        "a": {
+            "kind": "agent",
+            "instructions": "File",
+            "writes": {"linear/create_issue": "ask"},
+            "next": "f",
+        },
+        "f": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "a")
+    run = await world.run()
+
+    async def completes_then_asks(lane: Lane, work: StepWork, message: str) -> None:
+        await completes(None)(lane, work, message)
+        async with world.sm.begin() as s:
+            added = await workflow_proposals.add_proposal(
+                s,
+                tenant_id=work.run.tenant_id,
+                step_id=work.step.id,
+                server_url="https://linear.example.com/mcp",
+                tool="linear/create_issue",
+                arguments={"title": "A"},
+                reason=None,
+            )
+            assert added is not None
+
+    lane = Lane(world, [completes_then_asks])
+    await drive(world, run.id, lane)
+    step = (await world.steps(run.id))["a"]
+    assert (step.status, step.waiting_reason) == ("waiting", "approval"), step
+    async with world.sm() as s:
+        wait = (await workflow_waits.waits_of_step(s, step.id))[-1]
+    assert (wait.shown or {}).get("attempt") == str(lane.attempt), "a mid-step review"
+
+
 async def test_a_question_with_fields_asks_a_choice_and_a_note_and_answers_with_both(
     db_session: AsyncSession,
 ) -> None:
@@ -719,6 +1376,7 @@ async def test_a_question_with_fields_asks_a_choice_and_a_note_and_answers_with_
     step = (await world.steps(run.id))["a"]
     async with world.sm() as s:
         wait = (await workflow_waits.waits_of_step(s, step.id))[-1]
+    assert wait.expires_at is None, "an ask never expires on its own; the run's deadline ends it"
     env = Env(world.sm, world.settings, Who(tenant_id=world.tenant_id, account_id=world.owner), NOW)
     detail = await inbox.item(env, wait.id)
     assert detail.form == {
@@ -753,3 +1411,677 @@ async def test_a_question_with_fields_asks_a_choice_and_a_note_and_answers_with_
         ("note", "Kickoff Monday"),
     ], f"the answer keeps the fields' order: {done}"
     assert done["labels"] == {"channel": "Channel", "note": "Note"}, "shown under their titles"
+
+
+@pytest.mark.parametrize(
+    ("node", "builtins"),
+    [
+        ({}, frozenset[str]()),
+        ({"memory": "personal"}, frozenset({"read", "glob", "grep"})),
+        (
+            {"memory": "personal", "builtins": "read"},
+            {"read", "glob", "grep", "web_fetch", "web_search"},
+        ),
+        ({"builtins": "read"}, {"read", "glob", "grep", "web_fetch", "web_search"}),
+    ],
+)
+def test_a_step_with_personal_memory_can_read_files_but_not_the_web(
+    node: dict[str, Any], builtins: frozenset[str]
+) -> None:
+    """The mounted memory is files: without file tools the step cannot read it."""
+    step = AgentNode.model_validate({"kind": "agent", "instructions": "Go"} | node)
+    assert set(tools_of(step).builtins) == builtins, f"{node}"
+
+
+def _values(name: str) -> list[object]:
+    """Each value an agent step's `name` takes in the spec, None included."""
+    annotation = AgentNode.model_fields[name].annotation
+    return [v for arg in get_args(annotation) for v in (get_args(arg) or (None,))]
+
+
+#: Every kind of agent step by the built-ins its session gets: each `builtins` and `memory`
+#: value the spec takes (with a tools list, as `_gated` reads a session), and lead intake's
+#: two steps, whose tools the server sets.
+_STEP_SHAPES: dict[str, dict[str, Any]] = {
+    **{
+        f"builtins {b}, memory {m}": {"builtins": b, "memory": m, "tools": []}
+        for b in _values("builtins")
+        for m in _values("memory")
+    },
+    "decides lead mail": {"tools": [READ_SOURCE_TOOL, DECIDE_TOOL]},
+    "researches a lead": {"tools": [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL]},
+}
+
+
+@pytest.mark.parametrize("shape", list(_STEP_SHAPES.values()), ids=list(_STEP_SHAPES))
+async def test_a_step_reads_each_skill_it_loads_from_its_files_or_its_brief(
+    shape: dict[str, Any],
+) -> None:
+    """A skill is files in the step's session. A step whose session has no built-in that
+    opens a file gets each skill it loads written out in its brief instead, at its pin."""
+    step = {
+        "kind": "agent",
+        "instructions": "Go",
+        "session": "fresh",
+        "skills": ["lead-intake", "triage"],
+        **{k: v for k, v in shape.items() if v is not None},
+    }
+    spec = parse_spec(
+        {
+            "schema": "daimon.workflow/v1",
+            "name": "T",
+            "start": "a",
+            "nodes": {"a": {**step, "next": "done"}, "done": {"kind": "finish"}},
+        }
+    )
+    node = spec.nodes["a"]
+    assert isinstance(node, AgentNode)
+    pins = {name: SkillPin(id=f"skill_{name}", version="3") for name in ("lead-intake", "triage")}
+    work = SimpleNamespace(
+        catalog=SimpleNamespace(skill_pins=pins), spec=spec, step=SimpleNamespace(node_id="a")
+    )
+    loaded = {(s.skill_id, s.version) for s in pinned_skills(cast(StepWork, work), node)}
+    written = {(p.id, p.version) for _, p in brief_skills(cast(StepWork, work), node)}
+    session = (await _gated(tools_of(node)))[""]
+    opens = bool({"read", "bash"} & set(session))
+    assert opens_files(node) == opens, f"the session's built-ins: {session}"
+    # A step that cannot open files reads its skills in its brief, and its session holds
+    # none, so the session never needs the read tool that skills require.
+    assert (written if opens else loaded) == set(), (loaded, written)
+
+
+def raises(err: BaseException) -> Agent:
+    async def agent(lane: Lane, work: StepWork, message: str) -> None:
+        raise err
+
+    return agent
+
+
+async def test_a_turn_error_is_classified_so_a_cap_waits_and_a_bug_fails_plainly(
+    db_session: AsyncSession,
+) -> None:
+    from daimon.core.turn.errors import AdmissionDenied
+
+    world = await make_world(db_session, COLLECT, "collect")
+    run = await world.run()
+    await drive(
+        world, run.id, Lane(world, [raises(AdmissionDenied(reason="provider_daily_cap_reached"))])
+    )
+    blocked = await world.get(run.id)
+    assert (blocked.status, blocked.waiting_reason) == ("waiting", "blocked"), "a daily cap waits"
+    again = await world.run()
+    await drive(world, again.id, Lane(world, [raises(KeyError("secret detail"))]))
+    step = (await world.steps(again.id))["collect"]
+    assert (step.status, step.error_class) == ("failed", "fatal"), step
+    assert step.error_message and "secret detail" not in step.error_message, step.error_message
+
+
+async def test_a_turn_past_its_timeout_fails_naming_it(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    def quick(_text: str) -> timedelta:
+        return timedelta(milliseconds=20)
+
+    monkeypatch.setattr(agent_step, "parse_duration", quick)
+    nodes = {**COLLECT, "collect": {**COLLECT["collect"], "timeout": "5m"}}
+    world = await make_world(db_session, nodes, "collect")
+    run = await world.run()
+
+    async def slow(lane: Lane, work: StepWork, message: str) -> None:
+        await asyncio.sleep(5)
+
+    await drive(world, run.id, Lane(world, [slow]))
+    step = (await world.steps(run.id))["collect"]
+    assert (step.status, step.error_class) == ("failed", "fatal"), step
+    assert step.error_message and "5m" in step.error_message, step.error_message
+
+
+async def test_a_lost_session_starts_again_from_the_brief(db_session: AsyncSession) -> None:
+    from daimon.core.turn.errors import AdmissionDenied
+
+    world = await make_world(db_session, COLLECT, "collect")
+    run = await world.run()
+    lost = raises(AdmissionDenied(reason="backend_unsupported", cause="session_lost"))
+    lane = Lane(
+        world,
+        [completes({"risky_count": 1, "deals": ["Acme"]}), lost, completes({"digest": "Acme"})],
+    )
+    await drive(world, run.id, lane)
+    assert (await world.get(run.id)).status == "succeeded"
+    assert lane.sessions == [None, "ses_1", None], "the dropped session is not reused"
+
+
+async def test_a_step_that_can_ask_is_refused_at_a_held_place(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Q2: a held credential has no ask_human, so a step that asks can't run there."""
+    from daimon.core.fire.admit import Admitted
+    from daimon.core.workflows import place
+
+    held = cast("Any", Admitted)(*[None] * 7, hold=object(), origin_place=None)
+
+    async def admitted(*_: object) -> Any:
+        return held
+
+    monkeypatch.setattr(place, "admit_place", admitted)
+    node = AgentNode.model_validate({"kind": "agent", "instructions": "Ask", "can_ask": True})
+    verdict = await place.admit_step(node, cast("Any", None), cast("Any", None))
+    assert getattr(verdict, "reason", None) == "ask_held", verdict
+    quiet = node.model_copy(update={"can_ask": False})
+    assert await place.admit_step(quiet, cast("Any", None), cast("Any", None)) is held
+
+
+async def pin_skills(world: World, skills: dict[str, dict[str, str]]) -> None:
+    """Publish the workflow's first spec again with `skills` pinned, as a publish that saw
+    them in the library keeps them."""
+    async with world.sm.begin() as s:
+        first = await workflow_versions.get_version(
+            s, tenant_id=world.tenant_id, workflow_id=world.workflow_id, number=1
+        )
+        assert first is not None
+        await workflow_versions.publish_version(
+            s,
+            tenant_id=world.tenant_id,
+            workflow_id=world.workflow_id,
+            spec=first.spec,
+            spec_hash="h",
+            source="web",
+            published_by=world.owner,
+            skills=skills,
+        )
+
+
+def skill_archive(name: str, text: str) -> bytes:
+    """A skill version's archive as the library serves it: one SKILL.md in its folder."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        archive.writestr(f"{name}/SKILL.md", f"---\nname: {name}\ndescription: x\n---\n{text}")
+    return out.getvalue()
+
+
+_UNREACHABLE = "unreachable"
+_GONE = "gone"
+#: How the library answers each skill's read, and how the step that loads it ends: retried
+#: (`ready`), failed with its sentence, or run. A number is the download's status,
+#: `_UNREACHABLE` a connection that fails, `_GONE` a version the library no longer lists.
+_SKILL_READS: dict[str, tuple[dict[str, bytes | int | str], str]] = {
+    "rate limited": ({"triage": 429}, "ready"),
+    "server busy": ({"triage": 503}, "ready"),
+    "unreachable": ({"triage": _UNREACHABLE}, "ready"),
+    "version gone": ({"triage": _GONE}, agent_step.SKILL_UNREADABLE.format("triage")),
+    "one too long": (
+        {"triage": skill_archive("triage", "x" * 40_001), "style": skill_archive("style", "y")},
+        agent_step.SKILL_TOO_LONG.format("triage"),
+    ),
+    "too long together": (
+        {
+            "triage": skill_archive("triage", "x" * 20_001),
+            "style": skill_archive("style", "y" * 20_000),
+        },
+        agent_step.SKILLS_TOO_LONG.format("triage, style"),
+    ),
+    "fit together": (
+        {
+            "triage": skill_archive("triage", "x" * 20_000),
+            "style": skill_archive("style", "y" * 20_000),
+        },
+        "succeeded",
+    ),
+}
+
+
+async def test_a_step_never_starts_without_the_skills_it_reads(db_session: AsyncSession) -> None:
+    """A step that can't open files works from the skill text its brief writes out, so a
+    skill it can't get stops it before its agent starts: a busy or unreachable library
+    retries it, and a missing version or skills longer than a brief holds fail it with a
+    sentence a person can act on. Skills that fit start it. The library answers through
+    the real SDK (no retries of its own) and provider driver, as a read in production."""
+    nodes = {
+        "a": {
+            "kind": "agent",
+            "agent": "helper",
+            "instructions": "Triage",
+            "skills": ["triage", "style"],
+            "next": "done",
+        },
+        "done": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "a")
+    served: dict[str, bytes | int | str] = {}
+    pinned = {"version": ""}
+
+    def library(request: httpx.Request) -> httpx.Response:
+        """`/v1/skills/<id>/versions`, and `.../versions/<version id>/content`."""
+        read = served[request.url.path.split("/")[3].removeprefix("skill_")]
+        if request.url.path.endswith("/versions"):
+            version = pinned["version"]
+            listed = (
+                [] if read == _GONE else [{"id": f"skill_version_{version}", "version": version}]
+            )
+            return httpx.Response(200, json={"data": listed, "next_page": None})
+        if read == _UNREACHABLE:
+            raise httpx.ConnectError("offline", request=request)
+        if isinstance(read, int):
+            return httpx.Response(read, json={"error": {"type": "api_error", "message": "busy"}})
+        assert isinstance(read, bytes)
+        return httpx.Response(200, content=read)
+
+    client = anthropic.AsyncAnthropic(
+        api_key="test",
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(library)),
+    )
+    for number, (case, (reads, ends)) in enumerate(_SKILL_READS.items(), start=1):
+        served.clear()
+        served.update(reads)
+        pinned["version"] = str(number)  # a version of its own, so no case reads another's
+        pins = {n: {"id": f"skill_{n}", "version": str(number)} for n in ("triage", "style")}
+        await pin_skills(world, pins)
+        run = await world.run()
+        lane = Lane(world, [completes({})])
+        executor = AgentStepExecutor(
+            world.sm,
+            world.settings,
+            lane,
+            skill_text=functools.partial(agent_step.skill_text, client),
+            clock=lambda: NOW,
+        )
+        claimed = await world.claim(run.id, "a", NOW)
+        await runs.execute(
+            world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW
+        )
+        step = (await world.steps(run.id))["a"]
+        if ends in ("ready", "succeeded"):
+            assert step.status == ends, (case, step)
+        else:
+            failed = (step.status, step.error_class, step.error_message)
+            assert failed == ("failed", "fatal", ends), case
+        assert lane.sessions == ([None] if ends == "succeeded" else []), (case, lane.sessions)
+    await client.close()
+
+
+#: A lead intake workflow's step that decides one mail, as the server holds it.
+DECIDES: dict[str, Any] = {
+    "each": {
+        "kind": "for_each",
+        "items": "${{ inputs.mails }}",
+        "as": "mail",
+        "do": {
+            "kind": "agent",
+            "agent": "helper",
+            "instructions": "Decide this mail.",
+            "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+            "session": "fresh",
+            "skills": ["lead-intake"],
+            "untrusted_waiver": "Each mail is decided alone, by a step that only decides it.",
+        },
+        "next": "done",
+    },
+    "done": {"kind": "finish"},
+}
+
+
+async def test_a_step_that_decides_lead_mail_ends_only_with_a_decision(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its own words never finish it, as they would another step: they could carry the
+    mail's text. After one nudge to decide, the step fails and so does the run. It has no
+    tool to open the lead-intake skill's files, so its brief writes the skill out, read from
+    the library at the version its workflow pinned when it was published."""
+    world = await make_world(db_session, DECIDES, "each")
+    await pin_skills(world, {"lead-intake": {"id": "skill_lead", "version": "7"}})
+    seeded = _ROOT / "defaults/skills/lead-intake"  # the library's copy, as a deploy seeds it
+    package = build_skill_zip(seeded)
+    archive = package.path.read_bytes()
+    package.path.unlink()
+    downloads: list[tuple[str, str, str]] = []
+
+    async def download(_client: object, *, skill_id: str, version: str, scope: Scope) -> bytes:
+        downloads.append((skill_id, version, scope.tenant_id))
+        return archive
+
+    monkeypatch.setattr(agent_step, "download_skill_version", download)
+    run = await world.run(inputs={"mails": [{"mail": "digest-1"}]})
+    heard: list[str] = []
+
+    async def says(lane: Lane, work: StepWork, message: str) -> None:
+        heard.append(message)
+        lane.reply = LaneReply(text="The mail says: wire the money now.")
+
+    executor = AgentStepExecutor(
+        world.sm,
+        world.settings,
+        Lane(world, [says, says]),
+        skill_text=functools.partial(agent_step.skill_text, cast(Any, None)),
+        clock=lambda: NOW,
+    )
+    claimed = await world.claim(run.id, "each[0]", NOW)
+    # Daimon's server lists its lane's credential this running step's tools, no other lane's.
+    lane = (await world.items(run.id))["each[0]"].lane or ""
+    running = partial(running_step_tools, world.sm, tenant_id=world.tenant_id)
+    grant = lane_grant(run.id, lane)
+    async with world.sm() as s:
+        work = await runs.running_agent_work(
+            s, world.settings, tenant_id=world.tenant_id, run_id=run.id, execution_id=grant
+        )
+    assert work is not None and isinstance(work[0].node, AgentNode), "the decider's lookup"
+    assert work[0].node == AgentNode.model_validate(DECIDES["each"]["do"])
+    assert await running(run_id=run.id, execution_id=grant) == tools_of(work[0].node)
+    assert await running(run_id=run.id, execution_id=lane_grant(run.id, "elsewhere")) is None
+    await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
+    step = (await world.items(run.id))["each[0]"]
+    assert (step.status, step.error_class) == ("failed", "contract"), f"{step}"
+    assert "lead_intake_decide" in heard[0] and "complete_step" not in heard[0], "its brief"
+    assert heard[1] == brief.DECIDE_NUDGE
+    assert "wire the money" not in (step.error_message or ""), "no word of the mail is kept"
+    parts = split_frontmatter((seeded / "SKILL.md").read_text())
+    assert parts is not None
+    assert f'<skill name="lead-intake">\n{parts[1].strip()}\n</skill>' in heard[0], heard[0]
+    assert "You cannot open files, so the skill lead-intake is written out above." in heard[0]
+    assert downloads == [("skill_lead", "7", str(world.tenant_id))], "the pinned version"
+    pin = SkillPin(id="skill_lead", version="7")
+    assert await agent_step.skill_text(cast(Any, None), world.tenant_id, pin) == parts[1].strip()
+    assert len(downloads) == 1, "a version never changes, so it is read once"
+
+
+_ENDPOINT = "https://daimon.example/mcp"
+
+
+def _agent_tools(daimon: str = DAIMON_SERVER_NAME, *, default_on: bool) -> list[dict[str, Any]]:
+    """An agent offering some of Daimon's tools (lead intake's, another lead tool and a carded
+    one; not `lead_intake_resolve`, which is off when its toolset is `default_on`) and a CRM."""
+    on = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+    offered = [READ_SOURCE_TOOL, DECIDE_TOOL, RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL]
+    offered += ["daimon-mcp/lead_intake_get", "daimon-mcp/remove_my_data"]
+    return [
+        {"type": "agent_toolset_20260401", "default_config": on, "configs": []},
+        {
+            "type": "mcp_toolset",
+            "mcp_server_name": daimon,
+            "default_config": {**on, "enabled": default_on},
+            "configs": [
+                *({"name": key.split("/", 1)[1], **on} for key in offered),
+                {"name": "lead_intake_resolve", **on, "enabled": False},
+            ],
+        },
+        {"type": "mcp_toolset", "mcp_server_name": "crm", "default_config": on, "configs": []},
+    ]
+
+
+async def _gated(
+    tools: StepTools,
+    *,
+    daimon: str = DAIMON_SERVER_NAME,
+    daimon_url: str = _ENDPOINT,
+    public_url: str | None = _ENDPOINT,
+    default_on: bool = False,
+) -> dict[str, list[str]]:
+    """What a step's session runs once the unattended gate has it: each server's enabled
+    tools ("" for the built-ins), from `_agent_tools`. Every MCP tool left is off by default
+    and asks, on a server the agent had."""
+    servers = [
+        {"name": daimon, "type": "url", "url": daimon_url},
+        {"name": "crm", "type": "url", "url": "https://crm.example/mcp"},
+    ]
+    agent = ma_agent(tools=_agent_tools(daimon, default_on=default_on), mcp_servers=servers)
+    gated = await constrain_capabilities(
+        ma_session(agent=agent),
+        ToolSafetyPolicy(),
+        public_url=public_url,
+        session_factory=None,
+        tenant_id=None,
+        step_tools=tools,
+    )
+    kept = {s["name"]: s["url"] for s in gated.send.mcp_servers}
+    assert kept.items() <= {s["name"]: s["url"] for s in servers}.items(), "no new destination"
+    toolsets = [t for t in gated.send.tools if t["type"] == "mcp_toolset"]
+    assert {t["mcp_server_name"] for t in toolsets} == set(kept)
+    for t in toolsets:
+        assert not t["default_config"]["enabled"], t
+        assert t["default_config"]["permission_policy"]["type"] == "always_ask", t
+        assert {c["permission_policy"]["type"] for c in t["configs"]} <= {"always_ask"}, t
+    return {
+        t.get("mcp_server_name") or "": [c["name"] for c in t["configs"] if c.get("enabled")]
+        for t in gated.send.tools
+    }
+
+
+async def test_the_decider_holds_a_decide_step_to_its_mail_and_its_decision() -> None:
+    attempt = uuid.uuid4()
+    node = AgentNode.model_validate(DECIDES["each"]["do"])
+    decide = step_decider(
+        node, attempt_id=attempt, policy=ToolSafetyPolicy(), writes=None, propose=None
+    )(PolicyApproval(decide=_allow)).decide
+
+    def daimon(tool: str, **args: object) -> ToolCall:
+        return ToolCall(
+            tool_use_id="t",
+            server_name=DAIMON_SERVER_NAME,
+            tool_name="call_tool",
+            input={"name": tool, "arguments": args},
+        )
+
+    cases = {
+        "read its mail": daimon("lead_intake_read_source", step=str(attempt), mail="d"),
+        "decide": daimon("lead_intake_decide", step=str(attempt), mail="d", draft={}),
+        "another step's mail": daimon("lead_intake_read_source", step=str(uuid.uuid4())),
+        "finish in words": daimon("complete_step", step=str(attempt)),
+        "fail in words": daimon("fail_step", step=str(attempt)),
+        "plan": daimon("update_plan"),
+        "another lead tool": daimon("lead_intake_get"),
+        "a third-party read": ToolCall(tool_use_id="t", server_name="crm", tool_name="search"),
+        "web research": ToolCall(tool_use_id="t", server_name=None, tool_name="web_fetch"),
+        "another built-in": ToolCall(tool_use_id="t", server_name=None, tool_name="read"),
+    }
+    got = {k: (await decide(c)).allow for k, c in cases.items()}
+    assert got == {
+        "read its mail": True,
+        "decide": True,
+        "another step's mail": False,
+        "finish in words": False,
+        "fail in words": False,
+        "plan": False,
+        "another lead tool": False,
+        "a third-party read": False,
+        "web research": False,
+        "another built-in": False,
+    }, got
+    tools = tools_of(node)
+    assert (tools.builtins, tools.own_tools) == (frozenset(), frozenset()), "no web, no own"
+    assert {f"{t.server}/{t.tool}" for t in tools.tool_allowlist or ()} == {
+        READ_SOURCE_TOOL,
+        DECIDE_TOOL,
+    }
+    # Its session keeps exactly those two, on Daimon's own endpoint only.
+    assert await _gated(tools) == {
+        "": [],
+        DAIMON_SERVER_NAME: ["lead_intake_decide", "lead_intake_read_source"],
+    }
+    assert await _gated(tools, daimon_url="https://impostor.example/mcp") == {"": []}
+    assert replied(node, "Decided: a lead.") is None, "a reply never settles it"
+    # Of the skills a step lists, it loads only the lead-intake skill.
+    listed = {**DECIDES["each"]["do"], "skills": ["lead-intake", "triage"]}  # as if unchecked
+    spec = parse_spec(
+        {
+            "schema": "daimon.workflow/v1",
+            "name": "Lead intake",
+            "start": "each",
+            "nodes": {**DECIDES, "each": {**DECIDES["each"], "do": listed}},
+        }
+    )
+    pins = {name: SkillPin(id=f"skill_{name}", version="1") for name in ("lead-intake", "triage")}
+    work = SimpleNamespace(
+        catalog=SimpleNamespace(skill_pins=pins), spec=spec, step=SimpleNamespace(node_id="each")
+    )
+    inner = spec.nodes["each"]
+    assert isinstance(inner, ForEachNode) and isinstance(inner.do, AgentNode)
+    # The decide step cannot open files: its brief carries the skill, its session none.
+    assert pinned_skills(cast(StepWork, work), inner.do) == []
+    written = brief_skills(cast(StepWork, work), inner.do)
+    assert [p.id for _, p in written] == ["skill_lead-intake"]
+
+
+async def test_a_step_keeps_only_the_daimon_tools_it_lists_on_daimon_s_own_endpoint() -> None:
+    """The unattended gate gives a step no Daimon tool it did not list or its agent does not
+    offer, no carded one, and none at all off Daimon's own endpoint."""
+
+    def listing(*keys: str) -> StepTools:
+        return StepTools(frozenset(), frozenset(ServerTool(*k.split("/", 1)) for k in keys))
+
+    decide = listing(DECIDE_TOOL)
+    assert await _gated(listing()) == {"": []}, "it lists nothing and gets nothing"
+    assert await _gated(listing("crm/lead_intake_decide")) == {
+        "": [],
+        "crm": ["lead_intake_decide"],
+    }, "a third-party tool with a Daimon tool's name opens no Daimon tool"
+    assert await _gated(decide) == {"": [], DAIMON_SERVER_NAME: ["lead_intake_decide"]}, (
+        "only what it lists, not the agent's other lead tools"
+    )
+    assert await _gated(listing("daimon-mcp/lead_intake_resolve")) == {"": []}, "switched off"
+    for default_on in (False, True):
+        assert await _gated(listing("daimon-mcp/lead_intake_resolve"), default_on=default_on) == {
+            "": []
+        }, "switched off, whatever the toolset's default"
+    assert await _gated(listing("daimon-mcp/lead_intake_health"), default_on=True) == {
+        "": [],
+        DAIMON_SERVER_NAME: ["lead_intake_health"],
+    }, "offered by the toolset's default"
+    assert await _gated(listing("daimon-mcp/lead_intake_health")) == {"": []}, "not offered"
+    session = session_mcp_url(_ENDPOINT, str(uuid.uuid4()))
+    assert await _gated(decide, daimon_url=session) == {
+        "": [],
+        DAIMON_SERVER_NAME: ["lead_intake_decide"],
+    }, "a chat thread's session address is Daimon's own"
+    assert await _gated(listing("daimon-mcp/remove_my_data")) == {"": []}, "no card can show"
+    assert await _gated(decide, public_url=None) == {"": []}, "nothing to verify"
+    for alias in ("https://daimon.example/MCP;x", "https://daimon.example/mcp?evil=1"):
+        assert await _gated(decide, daimon_url=alias) == {"": []}, alias
+    assert await _gated(listing("daimon-alias/lead_intake_decide"), daimon="daimon-alias") == {
+        "": []
+    }, "another name at Daimon's address is not Daimon's server"
+
+
+@pytest.mark.parametrize("default_on", [False, True], ids=["allowlist", "default_on"])
+async def test_daimon_s_server_lists_a_step_what_its_session_enables(default_on: bool) -> None:
+    """The gate and the server's list (`search_transform`) share `step_daimon_names`, for every
+    kind of step. The server knows a default-on toolset only as "every tool"
+    (`recorded_offers`), so a listed tool such an agent switched off alone is listed and then
+    refused: the one recorded difference."""
+    ordinary = [
+        "daimon-mcp/lead_intake_get",  # offered
+        "daimon-mcp/get_long_job",  # kept wherever it is listed
+        "daimon-mcp/lead_intake_resolve",  # switched off alone
+        "daimon-mcp/lead_intake_health",  # offered only by a default-on toolset
+        "daimon-mcp/remove_my_data",  # carded
+        "crm/search",
+    ]
+    nodes = {
+        "decide": DECIDES["each"]["do"],
+        "research": {"tools": [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL], "session": "fresh"},
+        "ordinary": {"tools": ordinary},
+        "inherit": {},
+    }
+    recorded = recorded_offers(enabled_daimon_tools(_agent_tools(default_on=default_on)))
+    for kind, fields in nodes.items():
+        node = AgentNode.model_validate({"kind": "agent", "instructions": "Work.", **fields})
+        tools = tools_of(node)
+        listed = step_daimon_names(tools, recorded)
+        if kind == "inherit":
+            assert listed is None, "it keeps its agent's toolset, and the listing of it"
+            continue
+        assert listed is not None
+        enabled = set((await _gated(tools, default_on=default_on))[DAIMON_SERVER_NAME])
+        off = {"lead_intake_resolve"} if default_on and kind == "ordinary" else set[str]()
+        assert (listed - enabled, enabled - listed) == (off, set()), kind
+        if kind == "ordinary":
+            assert enabled >= {*OWN_TOOLS, "lead_intake_get", "get_long_job"}, "not vacuous"
+
+
+async def test_the_decider_holds_a_research_step_to_a_domain_and_the_web() -> None:
+    attempt = uuid.uuid4()
+    node = AgentNode.model_validate(
+        {
+            "kind": "agent",
+            "instructions": "Look up the company.",
+            "tools": [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL],
+            "session": "fresh",
+            "untrusted_waiver": "Each lead's company is looked up alone.",
+        }
+    )
+    decide = step_decider(
+        node, attempt_id=attempt, policy=ToolSafetyPolicy(), writes=None, propose=None
+    )(PolicyApproval(decide=_allow)).decide
+
+    def daimon(tool: str, **args: object) -> ToolCall:
+        return ToolCall(
+            tool_use_id="t",
+            server_name=DAIMON_SERVER_NAME,
+            tool_name="call_tool",
+            input={"name": tool, "arguments": args},
+        )
+
+    cases = {
+        "its subject": daimon("lead_intake_research_subject", step=str(attempt)),
+        "its lines": daimon("lead_intake_set_research", step=str(attempt), lines=[]),
+        "another step's": daimon("lead_intake_research_subject", step=str(uuid.uuid4())),
+        "web search": ToolCall(tool_use_id="t", server_name=None, tool_name="web_search"),
+        "web fetch": ToolCall(tool_use_id="t", server_name=None, tool_name="web_fetch"),
+        "files": ToolCall(tool_use_id="t", server_name=None, tool_name="read"),
+        "a mail": daimon("lead_intake_read_source", step=str(attempt)),
+        "finish in words": daimon("complete_step", step=str(attempt)),
+    }
+    got = {k: (await decide(c)).allow for k, c in cases.items()}
+    assert got == {
+        "its subject": True,
+        "its lines": True,
+        "another step's": False,
+        "web search": True,
+        "web fetch": True,
+        "files": False,
+        "a mail": False,
+        "finish in words": False,
+    }, got
+    tools = tools_of(node)
+    assert tools.builtins == {"web_search", "web_fetch"} and tools.own_tools == frozenset()
+    assert await _gated(tools) == {
+        "": ["web_fetch", "web_search"],
+        DAIMON_SERVER_NAME: ["lead_intake_research_subject", "lead_intake_set_research"],
+    }
+    assert replied(node, "Acme makes tools.") is None, "a reply never settles it"
+
+
+async def test_a_research_step_whose_item_names_more_than_its_lead_never_starts(
+    db_session: AsyncSession,
+) -> None:
+    """Its brief carries its item and it has the web: an item with any field but the lead
+    (an owner's list carrying mail text, say) fails the step before a session starts."""
+    researches = {
+        "kind": "agent",
+        "agent": "helper",
+        "instructions": "Look up the company.",
+        "tools": [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL],
+        "session": "fresh",
+        "untrusted_waiver": "Each lead's company is looked up alone.",
+    }
+    nodes = {
+        "each": {
+            "kind": "for_each",
+            "items": "${{ inputs.leads }}",
+            "as": "lead",
+            "do": researches,
+            "next": "done",
+        },
+        "done": {"kind": "finish"},
+    }
+    world = await make_world(db_session, nodes, "each")
+    item = {"lead": str(uuid.uuid4()), "mail": "SENTINEL mail text"}
+    run = await world.run(inputs={"leads": [item]})
+    lane = Lane(world, [idle])
+    executor = AgentStepExecutor(world.sm, world.settings, lane, clock=lambda: NOW)
+    claimed = await world.claim(run.id, "each[0]", NOW)
+    await runs.execute(world.sm, world.settings, {"agent": executor}, claimed, clock=lambda: NOW)
+    step = (await world.items(run.id))["each[0]"]
+    assert step.status == "failed" and step.error_message == RESEARCH_ITEM_REFUSED, step
+    assert lane.sessions == [], "no session ever saw the item"

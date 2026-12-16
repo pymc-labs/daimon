@@ -65,17 +65,27 @@ _FEATURE_OF: Final[dict[str, str]] = {tool: key for key, tools in _TOOLS.items()
 def hides_tools(found: ResolvedFeature) -> bool:
     """Off here hides the feature's tools. Platform, backend and dependency gaps at the
     default tier hide nothing. Memory's tools are registered only once it is set up and not
-    locked Off, so a gap or a lock there leaves nothing to hide; any other Off hides them."""
-    if found.on:
+    locked Off, so a gap or a lock there leaves nothing to hide; any other Off hides them.
+    A staged switch's Report only (`shadow`) hides them too: it changes nothing people see."""
+    if found.on and found.value != "shadow":
         return False
     if found.key == "repo_memory":
         return found.unavailable is None and not (found.tier == "deployment" and found.locked)
     return found.tier != "default" or found.unavailable in (None, "requires", "workspace")
 
 
+#: A new own tool that does the jobs of several features' tools, by those features. It
+#: leaves a session only when all of them are Off; each call is gated by the part it is.
+MERGED_TOOL_FEATURES: Final[dict[str, frozenset[str]]] = {
+    "publish": frozenset({"notebooks", "report_publish"}),
+}
+
+
 def gated_tools(keys: Iterable[str]) -> frozenset[str]:
     """The Daimon tools a session loses when `keys` (from `GATED_KEYS`) are Off."""
-    return frozenset[str]().union(*(_TOOLS[key] for key in keys)) - SESSION_KEPT_TOOLS
+    off = frozenset(keys)
+    merged = {tool for tool, parts in MERGED_TOOL_FEATURES.items() if parts <= off}
+    return (frozenset[str]().union(*(_TOOLS[key] for key in off)) | merged) - SESSION_KEPT_TOOLS
 
 
 def server_gate_key(tool: str) -> str | None:

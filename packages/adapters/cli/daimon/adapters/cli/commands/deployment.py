@@ -6,13 +6,15 @@ from collections.abc import Awaitable, Callable
 from typing import Annotated
 
 import typer
+from daimon.adapters.cli.commands.workspace_move import move_workspace_app
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
 from daimon.core.config import load_settings
 from daimon.core.stores.deployment_identity import reset_deployment_id
 from rich.console import Console
 
-deployment_app = typer.Typer(help="This install's own id.")
+deployment_app = typer.Typer(help="This install's own id and workspace.")
+deployment_app.add_typer(move_workspace_app, name="move-workspace")
 
 
 def _run(command: Callable[[CliRuntime, Console], Awaitable[None]]) -> None:

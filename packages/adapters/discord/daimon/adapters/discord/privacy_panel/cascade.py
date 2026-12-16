@@ -1,4 +1,4 @@
-"""CascadePreviewView + build_cascade_preview_container — red accent, confirm/cancel.
+"""CascadePreviewView + build_cascade_preview_container — confirm/cancel.
 
 Confirm → opens DeleteConfirmModal. Cancel → re-renders the main panel.
 """
@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import uuid
 
-from daimon.adapters.discord import layout, theme
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord import layout
+from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.privacy_panel.modal import DeleteConfirmModal
 from daimon.adapters.discord.privacy_panel.state import PurgePreview
 from daimon.adapters.discord.runtime import DiscordRuntime
@@ -20,7 +20,7 @@ import discord
 def build_cascade_preview_container(
     preview: PurgePreview, *, bot_display_name: str = "daimon", providers: tuple[str, ...] = ()
 ) -> discord.ui.Container[discord.ui.LayoutView]:
-    """Red-accent V2 container for the cascade delete preview.
+    """V2 container for the cascade delete preview; its header says it is irreversible.
 
     Opens on what Delete removes and leaves (`delete_scope_lines`).
 
@@ -64,7 +64,6 @@ def build_cascade_preview_container(
         discord.ui.TextDisplay("\n\n".join(delete_scope_lines(bot_display_name, providers))),
         layout.hairline(),
         discord.ui.TextDisplay("\n".join(body_rows)),
-        accent_colour=theme.COLOR_RED,
     )
     return container
 
@@ -120,9 +119,7 @@ class CascadePreviewView(discord.ui.LayoutView):
 
     async def _on_confirm(self, interaction: discord.Interaction) -> None:
         if not self.runtime.settings.privacy.delete_enabled:
-            await interaction.response.send_message(
-                embed=build_notice_embed(DELETE_PAUSED), ephemeral=True
-            )
+            await interaction.response.send_message(view=notice_card(DELETE_PAUSED), ephemeral=True)
             return
         await interaction.response.send_modal(
             DeleteConfirmModal(
@@ -152,7 +149,7 @@ class CascadePreviewView(discord.ui.LayoutView):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:  # type: ignore[override]  # base uses broader Interaction[Client] type
         if interaction.user.id != self.allowed_user_id:
             await interaction.response.send_message(
-                embed=build_notice_embed("Only the command invoker can use these buttons."),
+                view=notice_card("Only the command invoker can use these buttons."),
                 ephemeral=True,
             )
             return False

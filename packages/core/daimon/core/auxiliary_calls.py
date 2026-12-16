@@ -20,9 +20,13 @@ from mux.contracts.completions import CompletionEffort, Completions, CompletionU
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider, Scope
 from mux.drivers.anthropic import AnthropicCompletions
+from mux.profiles import PERSISTENT_WORKSPACE
 
 type AuxiliaryPurpose = Literal["thread_naming", "classifier", "owner_notice"]
-type CompletionsFactory = Callable[[], Completions]
+#: Builds a provider's side-call driver on its deployment key. The argument is the
+#: project the deployment names for that key (`DAIMON_CHANNEL_OPENAI_PROJECT`), or
+#: None for the key's own default.
+type CompletionsFactory = Callable[[str | None], Completions]
 
 
 class AuxiliaryUnavailable(DaimonError):
@@ -69,13 +73,19 @@ async def auxiliary_complete(
     max_tokens: int,
     effort: CompletionEffort | None = None,
     anthropic_model: str | None = None,
+    openai_project: str | None = None,
 ) -> AuxiliaryCompletion:
-    """One side call. Metering is the caller's (`usage_recording.record_auxiliary_usage`)."""
+    """One side call. Metering is the caller's (`usage_recording.record_auxiliary_usage`).
+
+    `openai_project` is the deployment's (`TurnDeps.openai_project`): an OpenAI side
+    call names it, as every other call on that key does.
+    """
     require_anthropic_allowed()
     chosen = auxiliary_provider(anthropic, provider)
     model = (anthropic_model if chosen == DEFAULT_BACKEND else None) or AUXILIARY_MODELS[chosen]
     factory = _completions(chosen) if chosen != DEFAULT_BACKEND else None
-    driver = factory() if factory is not None else AnthropicCompletions(anthropic)
+    project = openai_project if chosen == PERSISTENT_WORKSPACE.provider else None
+    driver = factory(project) if factory is not None else AnthropicCompletions(anthropic)
     scope = Scope.legacy_host_authorized(call_site=f"auxiliary_calls:{purpose}")
     result = await driver.complete(scope, model, system, prompt, max_tokens, effort)
     return AuxiliaryCompletion(result.text, result.usage, result.refused, chosen, model)

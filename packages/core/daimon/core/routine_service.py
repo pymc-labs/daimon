@@ -50,6 +50,11 @@ class RoutineRefused(UserFacingError):
     """A routine change was refused; the message is plain text for the person."""
 
 
+class PlacementUnchecked(RoutineRefused):
+    """The platform could not be asked about a place just now (a timeout, an error status):
+    a routine save refuses it; a workflow publish only warns (`destination_problems`)."""
+
+
 class InvalidSchedule(RoutineRefused):
     """The cron expression or time zone cannot be scheduled."""
 

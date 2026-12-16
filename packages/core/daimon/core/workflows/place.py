@@ -9,15 +9,17 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from datetime import datetime
+from typing import Any, Final
 
-from daimon.core.fire.admit import Admitted
+from daimon.core.fire.admit import AdmitReads, Admitted, Refused, Verdict, admit_place
 from daimon.core.fire.subject import Subject
 from daimon.core.routine_sandbox import RoutineSandbox
-from daimon.core.stores import identity, tenants, workflow_runs, workflows
+from daimon.core.stores import identity, tenants, workflow_runs, workflow_triggers, workflows
 from daimon.core.stores.domain import RoutineDestinationKind
 from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.workflows.delivery import target_for
+from daimon.core.workflows.preflight import homed
 from daimon.core.workflows.runs import lane_step, node_of, run_spec
 from daimon.core.workflows.spec import AgentNode
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -40,6 +42,22 @@ class StepPlace:
     #: A private step's run-as person's Discord DM, for a run that posts to them: what
     #: its relay credential signs room `dm` for.
     dm_channel: str | None = None
+
+
+#: Q2: a held place's credential has no `ask_human` (`mcp_hold.HELD_STEP_TOOLS`).
+ASK_HELD: Final = (
+    "This step can ask people questions, but its channel is limited to itself, so it can't. "
+    "Turn off its questions, or move it to another channel."
+)
+
+
+async def admit_step(node: AgentNode, subject: Subject, reads: AdmitReads) -> Verdict:
+    """An agent step's verdict at its place, as a routine fire's (`admit_place`): a step
+    that can ask is refused where a hold applies, since its questions can't be asked there."""
+    verdict = await admit_place(subject, reads)
+    if isinstance(verdict, Admitted) and verdict.hold is not None and node.can_ask:
+        return Refused("ask_held", error=ASK_HELD)
+    return verdict
 
 
 def step_place(at: str | None, *, home: str | None, origin: Mapping[str, Any] | None) -> str | None:
@@ -154,6 +172,7 @@ async def bound_step(
     if flow is None or tenant is None or (run.mode == "live" and flow.live_version != run.version):
         return None
     spec = await run_spec(session, run)
+    flow = homed(flow, spec)
     step = await lane_step(session, run, spec, execution_id)
     node = node_of(spec, step) if step is not None else None
     ids = await identity.platform_external_ids(
@@ -174,3 +193,31 @@ async def bound_step(
     )
     version = run.version if run.mode == "live" else None
     return BoundStep(flow, subject, node.at, node.memory == "personal", version)
+
+
+async def notify_builtins_revoked(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    workflow_id: uuid.UUID,
+    step_name: str,
+    node_id: str,
+    now: datetime,
+) -> bool:
+    """Tell the workflow's owner, once a day per step, that a step's built-in tools went off
+    because its agent or environment changed after they were approved."""
+    flow = await workflows.get_workflow(session, tenant_id=tenant_id, workflow_id=workflow_id)
+    if flow is None:
+        return False
+    return await workflow_triggers.notify_owner_once(
+        session,
+        tenant_id=tenant_id,
+        workflow_id=flow.id,
+        reason=f"builtins_revoked:{node_id}",
+        text=(
+            f"The built-in tools of the {step_name} step in {flow.name} are off, because its "
+            "agent or environment changed after they were approved. Publish the workflow "
+            "again to ask for approval."
+        ),
+        now=now,
+    )

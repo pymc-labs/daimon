@@ -175,7 +175,8 @@
                 "session_spend_control",
                 "workspace_export_import",
                 "neutral_catalog",
-                "agent_delete"
+                "agent_delete",
+                "video_input"
               ],
               "type": "string"
             },

@@ -190,10 +190,14 @@ AFTER_MERGE_COLUMNS = {
     ("usage_observation", "observed_at"),
     ("routines", "delivery_hold"),
     ("routines", "owner_notice"),
+    ("routines", "last_problem"),
+    ("routines", "last_problem_claim_at"),
     ("lead_intake_executions", "workflow_run_id"),
     ("lead_intake_executions", "routine_id"),
+    ("lead_intake_executions", "routine_revision"),
     ("compute_tasks", "wait_until"),
     ("compute_sessions", "wake_turns"),
+    ("mcp_tokens", "renewal_root"),
 }
 AFTER_MERGE_OBJECTS = {
     "ix_usage_observation_provider_observed_at",
@@ -439,6 +443,23 @@ def _assert_head(connection: Connection, expected: str = HEAD) -> None:
             and kind == "column"
             and name == "name"
             and getattr(getattr(obj, "table", None), "name", None) == "routines"
+        ):
+            return False
+        # Added by the lead intake migrations (0242 to 0245), the head.
+        if (
+            expected != HEAD
+            and kind == "column"
+            and (name, getattr(getattr(obj, "table", None), "name", None))
+            in {
+                ("discovered_at", "lead_mailbox_messages"),
+                ("needs_person", "lead_intakes"),
+                ("archive_due", "lead_intakes"),
+                ("archive_tried_at", "lead_intakes"),
+                ("policy", "lead_intake_configs"),
+                ("execution_id", "lead_mailbox_scans"),
+                ("execution_id", "lead_intakes"),
+                ("route", "lead_intakes"),
+            }
         ):
             return False
         # Added by the server skills migration (0179), the head.

@@ -30,6 +30,7 @@ from daimon.core.channel_environments import (
     build_limited_network_confirm,
 )
 from daimon.core.credential_requests import mint_request_token
+from daimon.core.erasure import ERASABLE
 from daimon.core.privacy import (
     DELETE_PAUSED,
     MONITORED_LINE,
@@ -1074,6 +1075,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "agent_post_requesters": "agent_post_requesters",
         "agent_chat_session_links": "agent_chat_session_links",
         "platform_user_names": "platform_user_names",
+        "away_statuses": "away_statuses",
         "teams_messages": "teams_messages",
         "microsoft_user_tokens": "microsoft_user_tokens",
         "artifacts": "artifacts",
@@ -1091,6 +1093,13 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "mux_release_requests": "mux_release_requests",
         "mux_operations": "mux_operations",
         "host_call_cards": "host_call_cards",
+        "account_external_ids": "account_external_ids",
+        "pending_identity_links": "pending_identity_links",
+        "access_policy_notes": "access_policy_notes",
+        "history": "history",
+        "github_user_access": "github_user_access",
+        "routine_tool_approvals": "routine_tool_approvals",
+        "prompt_rewrite_backups": "prompt_rewrite_backups",
     }
 
     uncovered = report_fields - set(mapping.keys())
@@ -1201,6 +1210,10 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         # An agent-chat session's record of where it came from: erasure clears its grant,
         # channel and account (`erasure.ERASABLE`, `agent_chat_session_links`).
         "usage_reconcile_progress": "agent_chat_account_id, no FK; cleared with grant and channel",
+        # A person's accounts elsewhere and the ties held for their chat user ids
+        # (`erasure.ERASABLE`); who made a tie for someone else is ON DELETE SET NULL.
+        "account_external_ids": "account_id FK cascade; external_ids.delete_for_account",
+        "pending_identity_links": "by chat user id; external_ids.delete_pending_for_platform_user",
     }
     # Intentional exclusions, each justified inline.
     allowlist: frozenset[str] = frozenset(
@@ -1356,8 +1369,31 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             "support_menus",
             "support_menu_places",
             "support_channels",
+            # Discord's own statement of who is in a server (a member's user id, role ids
+            # and time-out) and of a channel's overwrites, some naming a member. The next
+            # sync writes them back, and deleting a current member's row could open a room
+            # they cannot see. A member row goes when the person leaves the server
+            # (`discord_raw_facts.drop_members`) or the install ends; a member overwrite
+            # when its channel goes, a whole-set replace no longer lists it, or the
+            # install ends.
+            "discord_member_facts",
+            "discord_overwrite_facts",
+            # The numbers of a workspace's access policy writes. Erasure clears the notes
+            # (`why`, `approved_by`) the person typed on their own writes
+            # (`access_policy_notes`), then who wrote them is ON DELETE SET NULL. A note
+            # another admin typed may name the person; it is the workspace's record and
+            # stays until the workspace is retired.
+            "access_policy_revisions",
+            # An operator's decision before switching Spaces on: `decided_by` is a name
+            # typed by whoever ran the switch, tied to no account or chat user id
+            # (`spaces.record_decision`). It is the workspace's record and goes when the
+            # workspace is retired (tenant_id ON DELETE CASCADE).
+            "space_switch_decisions",
         }
     )
+    assert allowlist <= set(Base.metadata.tables), "an allowlisted table no longer exists"
+    # A module that erases its own rows names its tables on its `ERASABLE` entry.
+    purged |= {table: f"erasure entry {e.key}" for e in ERASABLE for table in e.tables}
 
     in_scope: dict[str, str] = {}
     for name, table in Base.metadata.tables.items():

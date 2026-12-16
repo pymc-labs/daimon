@@ -1,4 +1,4 @@
-"""View-shape tests for RoutinesPanelView (LayoutView): picker, buttons, gates, container colors."""
+"""View-shape tests for RoutinesPanelView (LayoutView): picker, buttons, gates."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ import discord
 import pytest
 
 # pyright: reportPrivateUsage=false
-from daimon.adapters.discord import theme
 from daimon.adapters.discord.routines_panel.embeds import build_panel_container
 from daimon.adapters.discord.routines_panel.panel import (
     RoutinesPanelView,
@@ -24,11 +23,12 @@ from daimon.adapters.discord.routines_panel.panel import (
 from daimon.adapters.discord.routines_panel.state import (
     RoutineEntry,
     RoutinesPanelState,
-    derive_state,
 )
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.routines import derive_glyph
 from daimon.core.stores.domain import RoutineRow
 from daimon.testing.builders import new_routine
 from sqlalchemy.exc import SQLAlchemyError
@@ -59,12 +59,11 @@ def _make_row(**overrides: Any) -> RoutineRow:
 
 def _make_entry(*, sandbox_by: Any = None, **overrides: Any) -> RoutineEntry:
     row = _make_row(**overrides)
-    glyph, color = derive_state(row)
+    glyph = derive_glyph(row)
     return RoutineEntry(
         routine=row,
         agent_name="agent",
         glyph=glyph,
-        color=color,
         label=row.trigger_message[:60] or row.id.hex[:8],
         sandbox_by=sandbox_by,
     )
@@ -187,43 +186,28 @@ def test_picker_disabled_when_empty_roster() -> None:
     assert picker.options[0].value == "__none__", "empty roster must use __none__ sentinel"
 
 
-def test_accent_colour_per_state() -> None:
-    """Container accent: non-blurple states carry color bar; blurple-pending has None."""
-    paused = _make_entry(enabled=False)
-    container_paused = build_panel_container(
-        _make_state([paused]), now=datetime(2026, 5, 14, 12, 0, tzinfo=UTC)
+@pytest.mark.parametrize(
+    ("entry", "label"),
+    [
+        (_make_entry(enabled=False), "Paused"),
+        (_make_entry(enabled=True, last_fired_at=None), "Not run yet"),
+        (
+            _make_entry(
+                enabled=True, last_fired_at=datetime(2026, 5, 1, tzinfo=UTC), last_error="boom"
+            ),
+            "Error recorded",
+        ),
+        (_make_entry(enabled=True, last_fired_at=datetime(2026, 5, 1, tzinfo=UTC)), "No errors"),
+    ],
+    ids=["paused", "never_run", "error", "success"],
+)
+def test_each_state_is_said_in_words_without_a_stripe(entry: RoutineEntry, label: str) -> None:
+    """A Daimon card draws no stripe: the header's state label says what a colour did."""
+    container = build_panel_container(
+        _make_state([entry]), now=datetime(2026, 5, 14, 12, 0, tzinfo=UTC)
     )
-    assert container_paused.accent_colour == theme.COLOR_PAUSED, (
-        "paused-state container must carry COLOR_PAUSED as accent"
-    )
-
-    blurple = _make_entry(enabled=True, last_fired_at=None)
-    container_blurple = build_panel_container(
-        _make_state([blurple]), now=datetime(2026, 5, 14, 12, 0, tzinfo=UTC)
-    )
-    assert container_blurple.accent_colour is None, (
-        "blurple-pending container must have no accent (F5 default = no accent)"
-    )
-
-    error = _make_entry(
-        enabled=True,
-        last_fired_at=datetime(2026, 5, 1, tzinfo=UTC),
-        last_error="boom",
-    )
-    container_error = build_panel_container(
-        _make_state([error]), now=datetime(2026, 5, 14, 12, 0, tzinfo=UTC)
-    )
-    assert container_error.accent_colour == theme.COLOR_RED, (
-        "errored-state container must carry COLOR_RED as accent"
-    )
-
-    success = _make_entry(enabled=True, last_fired_at=datetime(2026, 5, 1, tzinfo=UTC))
-    container_success = build_panel_container(
-        _make_state([success]), now=datetime(2026, 5, 14, 12, 0, tzinfo=UTC)
-    )
-    assert container_success.accent_colour == theme.COLOR_GREEN, (
-        "success-state container must carry COLOR_GREEN as accent"
-    )
+    assert container.accent_colour is None
+    assert label in _collect_text_display_content(container)[0]
 
 
 def test_view_output_disabled_for_never_run() -> None:
@@ -381,7 +365,6 @@ async def test_unauthorized_pause_click_rejected(monkeypatch: pytest.MonkeyPatch
         routine=row,
         agent_name="a",
         glyph=entry.glyph,
-        color=entry.color,
         label="t",
     )
 
@@ -420,7 +403,9 @@ async def test_unauthorized_pause_click_rejected(monkeypatch: pytest.MonkeyPatch
     await pause_btn.callback(interaction)
 
     interaction.response.send_message.assert_called_once()
-    text = interaction.response.send_message.call_args.kwargs["embed"].description
+    text = "\n".join(
+        component_text(interaction.response.send_message.call_args.kwargs["view"].to_components())
+    )
     assert "creator or a server admin" in text, (
         "non-creator non-admin must see the explicit gate message"
     )
@@ -439,7 +424,6 @@ async def test_creator_can_pause(monkeypatch: pytest.MonkeyPatch) -> None:
         routine=row,
         agent_name="a",
         glyph=entry.glyph,
-        color=entry.color,
         label="t",
     )
     session = _mock_session_with_row(row)
@@ -497,7 +481,6 @@ async def test_pause_callback_db_failure_sends_ephemeral_error_not_raise(
         routine=row,
         agent_name="a",
         glyph=entry.glyph,
-        color=entry.color,
         label="t",
     )
     session = _mock_session_with_row(row)
@@ -550,7 +533,6 @@ async def test_pause_callback_unexpected_error_sends_ephemeral_error_not_raise(
         routine=row,
         agent_name="a",
         glyph=entry.glyph,
-        color=entry.color,
         label="t",
     )
     session = _mock_session_with_row(row)
@@ -600,7 +582,6 @@ async def test_admin_can_pause_anyone(monkeypatch: pytest.MonkeyPatch) -> None:
         routine=row,
         agent_name="a",
         glyph=entry.glyph,
-        color=entry.color,
         label="t",
     )
     session = _mock_session_with_row(row)
@@ -663,7 +644,6 @@ async def test_picker_callback_value_outside_guild_rejected(
         routine=row_local,
         agent_name="a",
         glyph=entry.glyph,
-        color=entry.color,
         label="t",
     )
     session = _mock_session_with_row(row_mismatched)
@@ -698,7 +678,9 @@ async def test_picker_callback_value_outside_guild_rejected(
 
     await pause_btn.callback(interaction)
     interaction.response.send_message.assert_called_once()
-    text = interaction.response.send_message.call_args.kwargs["embed"].description
+    text = "\n".join(
+        component_text(interaction.response.send_message.call_args.kwargs["view"].to_components())
+    )
     assert "is from another server" in text, (
         "cross-guild routine ids must be rejected with an explicit message"
     )
@@ -746,7 +728,6 @@ def test_panel_container_subtext_contains_cron_and_agent() -> None:
         routine=entry.routine,
         agent_name="my-agent",
         glyph=entry.glyph,
-        color=entry.color,
         label=entry.label,
     )
     state = _make_state([entry_with_agent])
@@ -798,24 +779,6 @@ def test_panel_container_no_last_run_dim_line_for_never_run() -> None:
     )
 
 
-def test_panel_container_paused_state_has_accent_colour() -> None:
-    entry = _make_entry(enabled=False)  # paused
-    state = _make_state([entry])
-    container = build_panel_container(state, now=_NOW)
-    assert container.accent_colour == theme.COLOR_PAUSED, (
-        "paused-state container must carry the paused color as accent"
-    )
-
-
-def test_panel_container_pending_first_run_has_no_accent() -> None:
-    entry = _make_entry(enabled=True, last_fired_at=None)  # blurple / never run
-    state = _make_state([entry])
-    container = build_panel_container(state, now=_NOW)
-    assert container.accent_colour is None, (
-        "blurple-pending container must have no accent (F5 default = no accent)"
-    )
-
-
 def test_panel_container_empty_roster_returns_container_with_hint() -> None:
     state = _make_state([])
     container = build_panel_container(state, now=_NOW)
@@ -844,10 +807,8 @@ async def test_private_delivery_choice_belongs_to_owner_only(
             cron_expr="0 9 * * *",
             trigger_message="summary",
         )
-    glyph, color = derive_state(row)
-    entry = RoutineEntry(
-        routine=row, agent_name="daimon", glyph=glyph, color=color, label="summary"
-    )
+    glyph = derive_glyph(row)
+    entry = RoutineEntry(routine=row, agent_name="daimon", glyph=glyph, label="summary")
     runtime = _make_runtime()
     runtime.sessionmaker = db_session_factory
     view = RoutinesPanelView(_make_state([entry]), runtime=runtime, allowed_user_id=clicker)
@@ -923,10 +884,8 @@ async def test_private_delivery_for_a_role_gated_agent_needs_the_owners_live_rol
         AsyncMock(return_value=SimpleNamespace(id="ag", name="daimon", metadata={})),
     )
     monkeypatch.setattr(panel_mod, "_rerender", AsyncMock())
-    glyph, color = derive_state(row)
-    entry = RoutineEntry(
-        routine=row, agent_name="daimon", glyph=glyph, color=color, label="summary"
-    )
+    glyph = derive_glyph(row)
+    entry = RoutineEntry(routine=row, agent_name="daimon", glyph=glyph, label="summary")
     runtime = _make_runtime()
     runtime.sessionmaker = db_session_factory
     runtime.anthropic = MagicMock()
@@ -1009,10 +968,8 @@ async def test_creator_resume_checks_live_roles_after_answering_but_pause_does_n
     )
     monkeypatch.setattr(panel_mod.checks, "is_guild_admin", AsyncMock(return_value=False))
     monkeypatch.setattr(panel_mod, "_rerender", AsyncMock())
-    glyph, color = derive_state(row)
-    entry = RoutineEntry(
-        routine=row, agent_name="daimon", glyph=glyph, color=color, label="summary"
-    )
+    glyph = derive_glyph(row)
+    entry = RoutineEntry(routine=row, agent_name="daimon", glyph=glyph, label="summary")
     runtime = _make_runtime()
     runtime.sessionmaker = db_session_factory
     runtime.anthropic = MagicMock()
@@ -1067,10 +1024,8 @@ async def test_panel_thread_dm_conversion_retains_and_checks_thread(
                 policy=TenantAccessPolicy(channel_rules={"789": ChannelRule(readers="inside")}),
             )
 
-    glyph, color = derive_state(row)
-    entry = RoutineEntry(
-        routine=row, agent_name="daimon", glyph=glyph, color=color, label="summary"
-    )
+    glyph = derive_glyph(row)
+    entry = RoutineEntry(routine=row, agent_name="daimon", glyph=glyph, label="summary")
     runtime = _make_runtime()
     runtime.sessionmaker = db_session_factory
     runtime.settings = MagicMock()
@@ -1156,7 +1111,7 @@ async def test_legacy_private_output_button_checks_owner(
         )
         row = await get_routine(session, row.id, tenant_id=tenant.id)
     assert row is not None
-    entry = RoutineEntry(routine=row, agent_name="daimon", glyph="⏸", color=0, label="legacy")
+    entry = RoutineEntry(routine=row, agent_name="daimon", glyph="⏸", label="legacy")
     runtime = _make_runtime()
     runtime.sessionmaker = db_session_factory
     view = RoutinesPanelView(_make_state([entry]), runtime=runtime, allowed_user_id=clicker)
@@ -1213,7 +1168,7 @@ async def test_resume_race_replies_already_running_without_callback_error(monkey
     await button.callback(interaction)
     interaction.followup.send.assert_awaited_once()
     sent = interaction.followup.send.await_args.kwargs
-    assert sent["embed"].description == "This routine is already on."
+    assert "\n".join(component_text(sent["view"].to_components())) == "This routine is already on."
     assert sent["ephemeral"] is True
     error.assert_not_awaited()
 

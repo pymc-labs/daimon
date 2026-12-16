@@ -67,6 +67,7 @@ PORT_ALLOWED = {
     "core/daimon/core/workspace_transfer.py": "workspace files are Anthropic session resources",
     "core/daimon/core/agent_convert.py": "reads the Anthropic source agent it converts",
     "core/daimon/core/defaults/platform_export.py": "exports platform seed agents from Anthropic",
+    "core/daimon/core/workspace_move_copy.py": "copies Anthropic resources between workspaces",
     "adapters/cli/daimon/adapters/cli/mux_compat.py": "wrappers take records",
     "adapters/mcp/daimon/adapters/mcp/resource_ports.py": SESSIONS,
     "adapters/discord/daimon/adapters/discord/startup_replay.py": SESSIONS,

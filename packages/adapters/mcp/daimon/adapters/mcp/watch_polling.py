@@ -39,6 +39,7 @@ from daimon.adapters.mcp.tools.discord._visibility import (
     _check_thread_view,  # pyright: ignore[reportPrivateUsage]
     _check_view_permission,  # pyright: ignore[reportPrivateUsage]
     _ensure_thread_parent_cached,  # pyright: ignore[reportPrivateUsage]
+    is_public_thread,
 )
 from daimon.core.agent_mcp_credentials import resolve_hidden_mcp_server_names
 from daimon.core.artifact_pages.documents import build_list_query
@@ -110,6 +111,7 @@ from daimon.core.tool_safety import (
     ToolCall,
     ToolSafetyPolicy,
     classify_tool,
+    operator_denied_key,
 )
 from daimon.core.turn.approvals import agent_rule_lookup
 from daimon.core.turn_hold import TurnHold
@@ -176,7 +178,7 @@ RELAY_POLL_TTL = timedelta(minutes=2)
 
 def operator_denied(policy: ToolSafetyPolicy, *, server_name: str, tool: str) -> bool:
     """A `denied` entry, or an `effects` pin that makes the tool a write, refuses the poll."""
-    if f"{server_name}/{tool}" in policy.denied or server_name in policy.denied:
+    if operator_denied_key(policy, server_name=server_name, tool_name=tool) is not None:
         return True
     # With the server's own read-only hint assumed, only an operator pin can say write.
     hinted = ToolAnnotations(read_only_hint=True, destructive_hint=False)
@@ -318,6 +320,7 @@ async def poll_read_place(
                 channel_id=str(channel.id),
                 parent_channel_id=str(parent.id),
                 category_id=str(parent.category_id) if parent.category_id else None,
+                public_thread=is_public_thread(channel),
             )
         else:
             _check_view_permission(channel, member)

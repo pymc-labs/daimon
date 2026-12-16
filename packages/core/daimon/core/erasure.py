@@ -18,22 +18,29 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from daimon.core.stores import (
+    access_policy,
     account_records,
     accounts,
     agent_posts,
     artifact_pages,
+    away,
     credential_requests,
     direct_messages,
     dm_access,
     dm_carry_overs,
+    external_ids,
     github_connect,
+    github_user_access,
     held_timers,
+    history,
     host_call_cards,
     identity,
     lead_intake,
     mcp_tokens,
     monitoring,
     ops_events,
+    prompt_backups,
+    routine_approvals,
     routines,
     secret_shares,
     slack_turn_contexts,
@@ -59,6 +66,7 @@ from daimon.core.stores import support_escalation as escalations
 from daimon.core.stores import teams_message_admissions as teams_messages
 from daimon.core.stores.account_records import AccountTable
 from daimon.core.stores.domain import CliPrincipalRow, PlatformPrincipalRow
+from daimon.core.stores.external_ids import ExternalId
 from sqlalchemy.ext.asyncio import AsyncSession
 
 Principal = CliPrincipalRow | PlatformPrincipalRow
@@ -66,11 +74,25 @@ Principal = CliPrincipalRow | PlatformPrincipalRow
 
 @dataclass(frozen=True)
 class Subject:
-    """An account and its principals, as erasure sees them."""
+    """An account and its principals, as erasure sees them, read before anything goes: a
+    late entry still knows the chat user ids and accounts elsewhere that earlier entries
+    removed."""
 
     account_id: uuid.UUID
     cli: tuple[CliPrincipalRow, ...] = ()
     platform: tuple[PlatformPrincipalRow, ...] = ()
+    external: tuple[ExternalId, ...] = ()
+    """The account's ties to accounts elsewhere (a company email, a GitHub account)."""
+
+    @property
+    def chat_users(self) -> tuple[tuple[uuid.UUID, str, str], ...]:
+        """(tenant, chat app, user id) of each chat account."""
+        return tuple((pp.tenant_id, pp.platform, pp.external_id) for pp in self.platform)
+
+    @property
+    def external_values(self) -> tuple[tuple[str, str], ...]:
+        """(kind, value) of each tie elsewhere."""
+        return tuple((e.kind, e.value) for e in self.external)
 
     @property
     def principals(self) -> tuple[Principal, ...]:
@@ -84,6 +106,16 @@ class Subject:
     def user_keys(self) -> list[tuple[uuid.UUID, str]]:
         """(tenant, platform user) keys: rows cast before an account existed carry only these."""
         return [(pp.tenant_id, pp.external_id) for pp in self.platform]
+
+
+async def subject_of(session: AsyncSession, account_id: uuid.UUID) -> Subject:
+    """The account's subject as stored now. Purge and the preview read it once, first."""
+    return Subject(
+        account_id,
+        tuple(await identity.list_cli_principals_for_account(session, account_id=account_id)),
+        tuple(await identity.list_platform_principals_for_account(session, account_id=account_id)),
+        tuple(await external_ids.list_for_account(session, account_id=account_id)),
+    )
 
 
 Count = Callable[[AsyncSession, Subject], Awaitable[int]]
@@ -103,6 +135,9 @@ class Erasable:
     principal: ErasePrincipal | None = None
     account: EraseAccount | None = None
     example: Example | None = None
+    tables: tuple[str, ...] = ()
+    """Modelled tables this entry covers, named by the module that erases them; the
+    privacy guard counts them as purged."""
 
 
 def kind_of(principal: Principal) -> Literal["cli", "platform"]:
@@ -388,6 +423,24 @@ async def _count_cards(session: AsyncSession, subject: Subject) -> int:
     return await host_call_cards.count_for_account(session, account_id=subject.account_id)
 
 
+async def _history_count(session: AsyncSession, subject: Subject) -> int:
+    return await history.count_person(
+        session,
+        account_id=subject.account_id,
+        chat_users=subject.chat_users,
+        external=subject.external_values,
+    )
+
+
+async def _history_erase(session: AsyncSession, subject: Subject) -> int:
+    return await history.erase_person(
+        session,
+        account_id=subject.account_id,
+        chat_users=subject.chat_users,
+        external=subject.external_values,
+    )
+
+
 ERASABLE: tuple[Erasable, ...] = (
     by_account(
         "gemini_records", (gemini.count_records_for_account, gemini.delete_records_for_account)
@@ -526,6 +579,12 @@ ERASABLE: tuple[Erasable, ...] = (
         _tpu(names.delete_user_names_for_platform_user),
         count=_tpu(names.count_user_names_for_platform_user),
     ),
+    # The person's away statuses, from every source, and their /back marker.
+    by_user(
+        "away_statuses",
+        _tpu(away.delete_for_platform_user),
+        count=_tpu(away.count_for_platform_user),
+    ),
     # Receipts lose the person and any unhandled words but stay as the duplicate guard.
     by_user(
         "teams_messages",
@@ -543,6 +602,55 @@ ERASABLE: tuple[Erasable, ...] = (
     by_account(
         "user_configs",
         (accounts.count_user_config_for_account, accounts.delete_user_config_for_account),
+    ),
+    # The person's accounts elsewhere (a company email, a GitHub account), and the ties an
+    # admin or an import held for their chat user ids before they had an account.
+    by_account(
+        "account_external_ids",
+        (external_ids.count_for_account, external_ids.delete_for_account),
+    ),
+    by_user(
+        "pending_identity_links",
+        _tpu(external_ids.delete_pending_for_platform_user),
+        count=_tpu(external_ids.count_pending_for_platform_user),
+    ),
+    # The notes the person typed on access settings changes they made; the account's own
+    # deletion then clears who made them.
+    by_account(
+        "access_policy_notes",
+        (access_policy.count_notes_by_account, access_policy.clear_notes_by_account),
+    ),
+    # The person's copied history, and what Daimon keeps of their own GitHub access: each
+    # module erases its own rows and names its tables. The history is kept by who wrote it
+    # where, so it reads the whole subject, chat user ids and accounts elsewhere included.
+    Erasable(
+        "history",
+        count=_history_count,
+        account=_history_erase,
+        tables=history.TABLES,
+    ),
+    replace(
+        by_account(
+            "github_user_access",
+            (github_user_access.count_for_account, github_user_access.delete_for_account),
+        ),
+        tables=github_user_access.TABLES,
+    ),
+    # Who approved or withdrew a routine's tool approval (the approval stays, the person
+    # goes), and the rewording step's backups of the person's own text.
+    replace(
+        by_account(
+            "routine_tool_approvals",
+            (routine_approvals.count_for_account, routine_approvals.erase_for_account),
+        ),
+        tables=routine_approvals.TABLES,
+    ),
+    replace(
+        by_account(
+            "prompt_rewrite_backups",
+            (prompt_backups.count_for_account, prompt_backups.erase_for_account),
+        ),
+        tables=prompt_backups.TABLES,
     ),
     by_account(
         "direct_message_conversations",

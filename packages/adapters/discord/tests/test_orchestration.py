@@ -21,11 +21,12 @@ import pytest
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.adapters.discord.theme import COLOR_RED
 from daimon.adapters.discord.views import CancelView
 from daimon.core import allowance_limits
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import McpSettings, ThreadNamingSettings
+from daimon.core.discord_card import component_text
+from daimon.core.features.service import set_workspace_feature
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.session_snapshot import (
@@ -57,6 +58,9 @@ from .harness import make_bot
 from .shared_fakes import make_channel_message as _make_channel_message
 from .shared_fakes import make_turn_deps as _make_turn_deps
 
+# These tests pin the plain card and reactions.
+pytestmark = pytest.mark.usefixtures("plain_cards")
+
 
 def _snapshot_of(session: BetaManagedAgentsSession) -> SessionSnapshot:
     """The configuration a mapping row records for the session it maps to.
@@ -73,6 +77,21 @@ def _snapshot_of(session: BetaManagedAgentsSession) -> SessionSnapshot:
         vault_id=None,
         sent_skills=session.agent.skills,
     )
+
+
+async def _reactions_off(factory: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> None:
+    """The queue and card paths read the workspace, not the process env."""
+    async with factory.begin() as session:
+        await set_workspace_feature(
+            session,
+            None,
+            tenant_id=tenant_id,
+            platform="discord",
+            key="status_reactions",
+            value="off",
+            account_id=None,
+            surface="cli",
+        )
 
 
 def _make_runtime(
@@ -130,6 +149,12 @@ def _make_runtime(
             deployment_default=deployment_default,
         ),
     )
+
+
+def _card_words(kwargs: dict[str, Any]) -> str:
+    """The words of a card that a turn card was edited into (`card.card_edit`)."""
+    assert kwargs["content"] is None and kwargs["embeds"] == [], "a card holds no text or embed"
+    return "\n".join(component_text(kwargs["view"].to_components()))
 
 
 class _EmptyEventPage:
@@ -262,7 +287,10 @@ class TestNewThreadCreation:
         message.reply.assert_awaited_once()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         reply = message.reply.await_args  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
         assert reply.kwargs["mention_author"] is False  # pyright: ignore[reportUnknownMemberType]
-        assert reply.kwargs["embed"].description == "Couldn't open a thread. @mention Daimon again."  # pyright: ignore[reportUnknownMemberType]
+        assert (
+            "\n".join(component_text(reply.kwargs["view"].to_components()))
+            == "Couldn't open a thread. @mention Daimon again."
+        )  # pyright: ignore[reportUnknownMemberType]
         message.channel.send.assert_not_awaited()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         assert bot.turn_queue.in_flight() == 0
         assert bot.turn_queue.depth() == 0
@@ -415,8 +443,8 @@ class TestNewThreadCreation:
         mock_thread.parent_id = 789
         mock_thread.send = AsyncMock(
             side_effect=[
-                types.SimpleNamespace(id=1000, edit=AsyncMock()),
-                types.SimpleNamespace(id=1001, edit=AsyncMock()),
+                types.SimpleNamespace(id=message_id, edit=AsyncMock(), delete=AsyncMock())
+                for message_id in (1000, 1001, 1002)
             ]
         )
         message.create_thread.return_value = mock_thread  # pyright: ignore[reportAttributeAccessIssue]
@@ -424,7 +452,7 @@ class TestNewThreadCreation:
         from daimon.core.turn.state import TextBlock, TurnState
 
         async def finish_turn(*, lifecycle, **kwargs):
-            # Long enough to overflow the card into a second message.
+            # Long enough for an answer of two messages under the card.
             state = TurnState(content=[TextBlock(kind="text", text="word " * 500)])
             await lifecycle.on_terminal_success(state)
             return state
@@ -445,17 +473,17 @@ class TestNewThreadCreation:
                 tenant_id=tenant.id,
                 platform="discord",
                 channel_id="9999",
-                message_ids=["1000", "1001"],
+                message_ids=["1000", "1001", "1002"],
             )
             assert thread_row is not None, "the auto-opened thread is recorded under its parent"
             by_id = {r.message_id: r for r in turn_rows}
-            assert set(by_id) == {"1000", "1001"}, "the status card and the overflow are recorded"
+            assert set(by_id) == {"1000", "1001", "1002"}, "the card and both answer messages"
             rows = [thread_row, *turn_rows]
             agent_uuid = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_test")
             assert {r.agent_id for r in rows} == {agent_uuid}, "keyed by the turn's agent"
             assert {r.requester_platform_user_id for r in rows} == {"111"}, "and who asked"
             assert (thread_row.source, thread_row.kind) == ("auto_thread", "thread")
-            for message_id in ("1000", "1001"):
+            for message_id in ("1000", "1001", "1002"):
                 row = by_id[message_id]
                 assert (row.source, row.kind, row.channel_id) == ("turn", "message", "9999")
                 assert row.turn_card_intent_id is not None, "each names its turn"
@@ -491,7 +519,9 @@ class TestNewThreadCreation:
 
         message.create_thread.assert_not_called()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         message.channel.send.assert_called_once()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-        sent_text: str = message.channel.send.call_args.kwargs["embed"].description  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
+        sent_text: str = "\n".join(
+            component_text(message.channel.send.call_args.kwargs["view"].to_components())
+        )  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
         # One notice whatever is missing; CR-01: it points at /agent-setup.
         assert sent_text == (
             "Daimon isn't set up in this channel yet.\n\nAsk an admin to run `/agent-setup`."
@@ -541,14 +571,12 @@ class TestNewThreadCreation:
         await bot.on_message(message)
 
         message.create_thread.assert_called_once()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-        assert any("embeds" in c.kwargs for c in mock_thread.send.call_args_list), (
-            "status embed should have been posted before the session create failed"
-        )
+        assert any(
+            isinstance(c.kwargs.get("view"), CancelView) for c in mock_thread.send.call_args_list
+        ), "the status card should have been posted before the session create failed"
         message.channel.send.assert_not_called()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         card.edit.assert_awaited_once()
-        edit_kwargs = card.edit.call_args.kwargs
-        assert edit_kwargs["view"] is None and edit_kwargs["content"] is None
-        error_text: str = edit_kwargs["embed"].description
+        error_text = _card_words(card.edit.call_args.kwargs)
         assert "rid:" not in error_text, "the full trace id stays in logs"
         assert error_text.startswith(
             "Daimon couldn't reach its AI service.\n\nTry again in a minute.\n\n-# Ref "
@@ -601,7 +629,9 @@ class TestNewThreadCreation:
 
         message.channel.send.assert_not_called()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         assert mock_thread.send.await_count == 2, "card, then the error below it"
-        error_text: str = mock_thread.send.call_args.kwargs["embed"].description
+        error_text: str = "\n".join(
+            component_text(mock_thread.send.call_args.kwargs["view"].to_components())
+        )
         assert "couldn't reach its AI service" in error_text
         retire.assert_not_awaited()  # the card is still up: recovery owns its intent
         mock_run_turn.assert_not_called()
@@ -657,11 +687,14 @@ class TestNewThreadCreation:
         await bot.on_message(message)
 
         message.channel.send.assert_not_called()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-        contents = [c.kwargs.get("content") for c in card.edit.call_args_list]
+        contents = [c.kwargs.get("content") for c in mock_thread.send.call_args_list]
         assert any(c is not None and "The answer" in c for c in contents)
         db_error = "Something went wrong on our side."
-        assert not any(c is not None and db_error in c for c in contents), "answer overwritten"
-        error_text: str = mock_thread.send.call_args.kwargs["embed"].description
+        edits = [_card_words(c.kwargs) for c in card.edit.call_args_list if "view" in c.kwargs]
+        assert not any(db_error in c for c in edits), "answer overwritten"
+        error_text: str = "\n".join(
+            component_text(mock_thread.send.call_args.kwargs["view"].to_components())
+        )
         assert db_error in error_text
 
     @patch("daimon.adapters.discord.bot.retire_terminal_turn_card", new_callable=AsyncMock)
@@ -716,10 +749,7 @@ class TestNewThreadCreation:
         await bot.on_message(message)
 
         message.channel.send.assert_not_called()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-        assert (
-            "couldn't reach its AI service"
-            in replacement.edit.call_args.kwargs["embed"].description
-        )
+        assert "couldn't reach its AI service" in _card_words(replacement.edit.call_args.kwargs)
         retire.assert_not_awaited()
 
 
@@ -734,6 +764,7 @@ class TestConcurrentTurnProtection:
         db_session_factory: async_sessionmaker[AsyncSession],
     ) -> None:
         tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
+        await _reactions_off(db_session_factory, tenant.id)
 
         runtime = _make_runtime(tenant.id, db_session_factory)
         bot = make_bot(runtime)
@@ -797,7 +828,7 @@ class TestHandleMentionErrorBoundary:
 
         # The error lands on the turn's own card in its thread, not the channel.
         message.channel.send.assert_not_called()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-        error_text: str = card.edit.call_args.kwargs["embed"].description
+        error_text = _card_words(card.edit.call_args.kwargs)
         assert "rid:" not in error_text, (
             f"error boundary must not publish trace ids; got: {error_text!r}"
         )
@@ -874,7 +905,9 @@ class TestSetupHook:
         ):
             await bot.setup_hook()
 
-        assert len(add_cog_calls) == 15, "setup_hook should add exactly 15 Cogs"
+        assert len(add_cog_calls) == 17, "setup_hook should add exactly 17 Cogs"
+        assert sum(type(cog).__name__ == "AwayCog" for cog in add_cog_calls) == 1
+        assert sum(type(cog).__name__ == "AwayReactionCog" for cog in add_cog_calls) == 1
         assert sum(type(cog).__name__ == "WorkflowsCog" for cog in add_cog_calls) == 1
         assert sum(type(cog).__name__ == "LeadsCog" for cog in add_cog_calls) == 1
         assert sum(type(cog).__name__ == "SettingsCog" for cog in add_cog_calls) == 1
@@ -926,7 +959,9 @@ class TestInvokerAccessPolicy:
         mock_run_turn.assert_not_called()
         message.create_thread.assert_not_called()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         message.channel.send.assert_called_once()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-        sent_text: str = message.channel.send.call_args.kwargs["embed"].description  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
+        sent_text: str = "\n".join(
+            component_text(message.channel.send.call_args.kwargs["view"].to_components())
+        )  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
         assert "can't accept your request here" in sent_text, sent_text
 
     @patch("daimon.core.turn.admission.resolve_agent", new_callable=AsyncMock)
@@ -1070,7 +1105,9 @@ class TestProtectedChannelNotice:
             message.create_thread.assert_not_called()
         message.add_reaction.assert_awaited_once_with("🔒")
         message.author.send.assert_awaited_once()
-        notice = message.author.send.await_args.kwargs["embed"].description
+        notice = "\n".join(
+            component_text(message.author.send.await_args.kwargs["view"].to_components())
+        )
         assert "<#789>" in notice, "the notice names the protected channel, not the thread"
         assert "**Who can post**" in notice and "**Nobody**" in notice, "names the rule"
         assert "server admin" in notice and "/agent-setup" in notice, "says who can change it"
@@ -1416,7 +1453,9 @@ class TestProtectedChannelNoticeNeedsAMatchedRule:
 
         message.channel.send.assert_not_called()
         message.add_reaction.assert_awaited_once_with("🔒")
-        notice = message.author.send.await_args.kwargs["embed"].description
+        notice = "\n".join(
+            component_text(message.author.send.await_args.kwargs["view"].to_components())
+        )
         assert "<#789>" in notice and "its category is **Nobody**" in notice, (
             "a category rule is named as the category's, not the channel's"
         )
@@ -1833,7 +1872,9 @@ class TestBillingAdmissionGate:
         mock_run_turn.assert_not_called()
         message.create_thread.assert_not_called()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
         message.channel.send.assert_called_once()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-        sent_text: str = message.channel.send.call_args.kwargs["embed"].description  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
+        sent_text: str = "\n".join(
+            component_text(message.channel.send.call_args.kwargs["view"].to_components())
+        )  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
         assert (
             sent_text
             == "You've used your monthly limit.\n\nAsk the team running Daimon to raise it."
@@ -2373,7 +2414,9 @@ class TestUnpromptedAdmission:
         mention = _make_thread_message()
         await bot._orchestrate(mention, "123456", tenant.id)  # pyright: ignore[reportPrivateUsage]
         mention.channel.send.assert_called_once()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-        sent: str = mention.channel.send.call_args.kwargs["embed"].description  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
+        sent: str = "\n".join(
+            component_text(mention.channel.send.call_args.kwargs["view"].to_components())
+        )  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
         assert "credit" in sent.lower(), "a mention still gets the depleted-credit notice"
 
     @patch("daimon.core.turn.admission.resolve_agent", new_callable=AsyncMock)
@@ -2409,7 +2452,9 @@ class TestUnpromptedAdmission:
         mention = _make_thread_message()
         await bot._orchestrate(mention, "123456", tenant.id)  # pyright: ignore[reportPrivateUsage]
         mention.channel.send.assert_called_once()  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue]
-        sent: str = mention.channel.send.call_args.kwargs["embed"].description  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
+        sent: str = "\n".join(
+            component_text(mention.channel.send.call_args.kwargs["view"].to_components())
+        )  # pyright: ignore[reportUnknownMemberType, reportAttributeAccessIssue, reportUnknownVariableType]
         assert "budget is used up" in sent, "a mention gets the channel budget notice"
 
 
@@ -2450,8 +2495,12 @@ class TestOverCapQueue:
         return [str(c.kwargs.get("content")) for c in card.edit.await_args_list]
 
     @staticmethod
-    def _card_embeds(card: MagicMock) -> list[discord.Embed]:
-        return [c.kwargs["embed"] for c in card.edit.await_args_list if c.kwargs.get("embed")]
+    def _card_words(card: MagicMock) -> list[str]:
+        return [
+            "\n".join(component_text(c.kwargs["view"].to_components()))
+            for c in card.edit.await_args_list
+            if c.kwargs.get("view")
+        ]
 
     @patch("daimon.core.turn.admission.resolve_agent", new_callable=AsyncMock)
     @patch("daimon.core.turn.admission.resolve_environment", new_callable=AsyncMock)
@@ -2474,9 +2523,13 @@ class TestOverCapQueue:
         mock_create_session.return_value = ma_session(id="sess-queued")
         bot, held, thread, _card, turn = await self._queued_turn(db_session, db_session_factory)
 
-        embed = cast("list[discord.Embed]", thread.send.await_args.kwargs["embeds"])[0]
-        assert embed.title == "Working on it…", "the same card as any turn; no queue words"
-        assert "slot" not in (embed.description or "").lower()
+        card_text: str = "\n".join(
+            component_text(thread.send.await_args.kwargs["view"].to_components())
+        )
+        assert card_text.startswith("**Working on it…**"), (
+            "the same card as any turn; no queue words"
+        )
+        assert "slot" not in card_text.lower()
         await asyncio.sleep(0.05)
         mock_create_session.assert_not_called()
 
@@ -2509,12 +2562,10 @@ class TestOverCapQueue:
         view._cancel.set()  # pyright: ignore[reportPrivateUsage]  # the Stop click
         await asyncio.wait_for(turn, 5)
 
-        (embed,) = self._card_embeds(card)
-        assert (embed.title, embed.description, embed.color.value) == (  # type: ignore[union-attr]
-            "Stopped.",
-            "Send a message to start again.",
-            COLOR_RED,
-        ), "a stop while queued ends the card on the red Stopped card, not plain text"
+        (words,) = self._card_words(card)
+        assert words == "### Stopped.\nSend a message to start again.", (
+            "a stop while queued ends the card on the Stopped card, not plain text"
+        )
         assert self._card_texts(card) == ["None"], "no plain content beside the card"
         assert bot.turn_queue.depth() == 0
         held.release()
@@ -2555,11 +2606,10 @@ class TestOverCapQueue:
 
         await asyncio.wait_for(bot.on_message(message), 5)
 
-        (embed,) = self._card_embeds(card)
-        assert embed.description == "Something went wrong. Mention me to try again.", (
+        (words,) = self._card_words(card)
+        assert words == "Something went wrong. Mention me to try again.", (
             "the max wait ends the card with the ordinary error"
         )
-        assert embed.color.value == COLOR_RED, "the queue ending is the red error card"  # type: ignore[union-attr]
         mock_create_session.assert_not_called()
         assert bot.turn_queue.depth() == 0
         assert bot.turn_queue.in_flight() == 1, "only the other guild's turn holds a slot"
@@ -2606,16 +2656,8 @@ class TestOverCapQueue:
         ):
             await restarted._reconcile_turn_card_intent(intent)  # pyright: ignore[reportPrivateUsage]
 
-        titles = [
-            embed.title
-            for call in card.edit.await_args_list
-            for embed in cast("list[discord.Embed]", call.kwargs.get("embeds") or [])
-        ] + [
-            call.kwargs["embed"].title
-            for call in card.edit.await_args_list
-            if call.kwargs.get("embed") is not None
-        ]
-        assert "Daimon restarted before this request finished." in titles
+        words = [_card_words(call.kwargs) for call in card.edit.await_args_list]
+        assert any("Daimon restarted before this request finished." in text for text in words)
         turn.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await turn
@@ -2722,6 +2764,7 @@ async def _over_cap_turn(
 ) -> AsyncIterator[_OverCapTurn]:
     """A channel mention behind the only (process-wide) slot, with a scriptable reaction transport."""
     tenant = await make_tenant(db_session, platform="discord", workspace_id="123456")
+    await _reactions_off(db_session_factory, tenant.id)
     await _setup_workspace_and_config(db_session, tenant.id)
     bot = make_bot(_make_runtime(tenant.id, db_session_factory))
     bot.turn_queue.global_cap = 1

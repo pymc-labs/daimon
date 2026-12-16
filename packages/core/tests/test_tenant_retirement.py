@@ -52,11 +52,18 @@ from daimon.testing.factories import (
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.contracts.ids import ResourceRef
 from mux.contracts.usage import UsageObservation as Observation
-from mux.testing.drivers.anthropic.ma import MARouter, list_response
+from mux.testing.drivers.anthropic.ma import (
+    MARouter,
+    build_fake_anthropic,
+    list_response,
+    not_found_response,
+)
 from mux.testing.drivers.anthropic.ma_transport import ScriptedTransport
 from pydantic import SecretStr
 from sqlalchemy import Numeric, func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from .shared_fakes import until_lock_wait
 
 # Tenant tables with a money column that are purged anyway, and why.
 PURGED_DESPITE_MONEY = {
@@ -262,6 +269,41 @@ async def test_host_cleanup_calls_the_tenant_admin_route(status: int, settings: 
         ("DELETE", f"https://notebooks.example/admin/tenants/{tenant_id}/notebooks"),
     ], "each host's tenant route is called; a 404 counts as done"
     assert calls[0].headers["Authorization"] == "Bearer r", "the admin secret authorizes it"
+
+
+async def test_a_session_left_in_the_previous_workspace_is_deleted_there(
+    settings: Settings,
+) -> None:
+    """After a deployment moves Anthropic workspaces, a 404 from the current key
+    is retried with the previous workspace's; only a 404 from both is done."""
+    asked: dict[str, list[str]] = {"current": [], "previous": []}
+
+    def workspace(name: str, holds: set[str]) -> anthropic.AsyncAnthropic:
+        def delete(request: httpx.Request, match: re.Match[str]) -> httpx.Response:
+            asked[name].append(match.group(1))
+            if match.group(1) not in holds:
+                return not_found_response("no such session")
+            return httpx.Response(200, json={"id": match.group(1), "type": "session_deleted"})
+
+        router = MARouter()
+        router.add("DELETE", r"/v1/sessions/([^/]+)", delete)
+        return build_fake_anthropic(router.dispatch)
+
+    async with httpx.AsyncClient() as http:
+        delete = tenant_retirement.deleters(
+            workspace("current", set()),
+            settings,
+            http,
+            uuid.uuid4(),
+            legacy_anthropic=workspace("previous", {"sesn_old"}),
+        )["sessions"]
+        await delete("sesn_old")
+        with pytest.raises(anthropic.NotFoundError):
+            await delete("sesn_gone")
+    assert asked == {
+        "current": ["sesn_old", "sesn_gone"],
+        "previous": ["sesn_old", "sesn_gone"],
+    }, "each session is asked of the current workspace first, then the previous one"
 
 
 async def test_purge_leaves_no_row_in_any_purged_table(
@@ -505,6 +547,8 @@ def own_connections(db_engine: AsyncEngine, db_clean: None) -> async_sessionmake
 
 async def test_a_reinstall_waits_for_the_running_delete_then_stops_the_rest(
     own_connections: async_sessionmaker[AsyncSession],
+    db_committing_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sm = own_connections
     tenant_id = (
@@ -520,21 +564,43 @@ async def test_a_reinstall_waits_for_the_running_delete_then_stops_the_rest(
 
     deleted: list[str] = []
     reinstall: list[asyncio.Task[Any]] = []
+    lock_item = store.lock_item
 
-    async def delete(item: str) -> None:
-        if not reinstall:
-            reinstall.append(
-                asyncio.create_task(
-                    provision_tenant(sm, platform="discord", workspace_id="racing-guild")
+    async def lock_after_the_reinstall(
+        session: AsyncSession, *, tenant_id: uuid.UUID, kind: str, item: str
+    ) -> bool:
+        # Postgres does not promise a waiting writer the row before a new reader, so the
+        # next item asks for its lock only once the reinstall has taken its turn.
+        if reinstall:
+            await reinstall[0]
+        return await lock_item(session, tenant_id=tenant_id, kind=kind, item=item)
+
+    monkeypatch.setattr(store, "lock_item", lock_after_the_reinstall)
+
+    # The reinstall runs on one known connection, so the delete can hold its lock until
+    # the database shows that connection waiting for it, however long that takes. It and
+    # the probe come from the roomier pool: `db_engine` holds two connections.
+    async with db_committing_engine.connect() as reinstalling:
+        pid = await reinstalling.scalar(select(func.pg_backend_pid()))
+        await reinstalling.commit()
+        assert pid is not None
+        reinstall_sm = async_sessionmaker(bind=reinstalling, expire_on_commit=False)
+
+        async def delete(item: str) -> None:
+            if not reinstall:
+                reinstall.append(
+                    asyncio.create_task(
+                        provision_tenant(
+                            reinstall_sm, platform="discord", workspace_id="racing-guild"
+                        )
+                    )
                 )
-            )
-            await asyncio.sleep(0.5)
-            assert not reinstall[0].done(), "the reinstall waits for the running delete"
-        deleted.append(item)
+                await until_lock_wait(db_committing_engine, pid)
+                assert not reinstall[0].done(), "the reinstall waits for the running delete"
+            deleted.append(item)
 
-    deleters = {kind: delete for kind in store.PENDING_KINDS}
-    assert await tenant_retirement.clean_upstream(sm, tenant_id=tenant_id, deleters=deleters)
-    await reinstall[0]
+        deleters = {kind: delete for kind in store.PENDING_KINDS}
+        assert await tenant_retirement.clean_upstream(sm, tenant_id=tenant_id, deleters=deleters)
     assert deleted == ["s1"], f"only the delete already running finishes: {deleted}"
     async with sm() as session:
         assert await store.get_work(session, tenant_id=tenant_id) is None, "the queue is dropped"

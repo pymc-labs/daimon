@@ -38,7 +38,13 @@ from daimon.core.stores.feature_values import (
     list_feature_values,
     set_feature_value,
 )
-from daimon.core.stores.routines import create_routine, delete_routine, update_routine
+from daimon.core.stores.routines import (
+    create_routine,
+    delete_routine,
+    operator_reword_routine,
+    prompt_sha256,
+    update_routine,
+)
 from daimon.testing.factories import make_tenant
 from pydantic import PostgresDsn, SecretStr
 from sqlalchemy import event
@@ -296,18 +302,27 @@ async def test_an_agent_drift_keeps_the_agent_opt_in(
     assert await _pin(db_session_factory, row) == AGENT_PIN, "kept"
 
 
-async def test_a_material_edit_clears_the_routine_on_and_a_schedule_edit_keeps_it(
+async def test_a_material_edit_clears_the_routine_on_and_a_schedule_edit_or_reword_keeps_it(
     db_session: AsyncSession, db_session_factory: Sessions
 ) -> None:
-    """Changing what was approved clears the routine's On; the schedule does not."""
+    """Changing what was approved clears the routine's On; the schedule does not, nor does
+    the operator's reword, which keeps the pin as it was."""
     row = await _routine(db_session)
     await _set(db_session_factory, row, "routine", "on", pin=PIN)
     place = routine_place(row, "discord")
     async with db_session_factory.begin() as session:
-        await update_routine(
+        edited = await update_routine(
             session, row.id, tenant_id=row.tenant_id, cron_expr="0 10 * * *", edited_by="owner-1"
         )
     assert await own_opt_in(db_session_factory, place) == ("on", PIN), "kept"
+    assert edited is not None
+    async with db_session_factory.begin() as session:
+        await operator_reword_routine(
+            session, row.id, tenant_id=row.tenant_id, trigger_message="reworded",
+            expected_sha256=prompt_sha256(edited.trigger_message),
+            expected_updated_at=edited.updated_at, operator="ops", reason="tool rename",
+        )  # fmt: skip
+    assert await own_opt_in(db_session_factory, place) == ("on", PIN), "kept by the reword"
     async with db_session_factory.begin() as session:
         await update_routine(
             session, row.id, tenant_id=row.tenant_id, trigger_message="new", edited_by="owner-1"

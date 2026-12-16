@@ -39,12 +39,14 @@ from daimon.core.features.snapshot import FeaturePlace, resolve_features, server
 from daimon.core.features.surface import ask_to_turn_on
 from daimon.core.features.tool_gate import (
     GATED_KEYS,
+    MERGED_TOOL_FEATURES,
     gated_tools,
     hides_tools,
     server_gate_key,
 )
 from daimon.core.ma_resolver import find_agent_by_derived_uuid_cached
 from daimon.core.mux_backend import resource_scope
+from daimon.core.own_tools import candidate_old_names
 from daimon.core.rule_views import routine_feature_place
 from daimon.core.security_audit import record_denial
 from daimon.core.stores.domain import TurnOriginRow
@@ -265,8 +267,7 @@ async def step_refusal(
     editing automations, a tool its list leaves out, a write it may not make. None: allowed.
     Managed Agents decides in the session, so only a provider turn's credential (its registry
     row's surface) or a self-hosted harness's is decided here."""
-    provider = auth.no_confirmation_surface or auth.anthropic_disabled
-    if auth.workflow_run_id is None or not provider:
+    if auth.workflow_run_id is None or not auth.server_decides_step:
         return None
     step = await running_step_decider(
         runtime.session_factory,
@@ -290,6 +291,55 @@ async def step_refusal(
     )
     result = await step[1](PolicyApproval(decide=allow)).decide(call)
     return None if result.allow else result.deny_message or _NO_STEP
+
+
+def _gated(tool: str) -> bool:
+    """Whether a feature can take `tool` off a list: its own, or all of a merged tool's."""
+    return server_gate_key(tool) is not None or tool in MERGED_TOOL_FEATURES
+
+
+async def _refusal_for(
+    runtime: McpRuntime, auth: AuthIdentity, tool: str, origin_context_id: object
+) -> tuple[str, str] | None:
+    """Why `tool`'s capability refuses it at the caller's place, with the audit reason."""
+    key = server_gate_key(tool)
+    if key is None:
+        return None
+    if not in_workspace(FEATURES[key], runtime.settings, auth.tenant_id):
+        return absent_refusal(tool), UNSET_REASON
+    if not server_setup_met(FEATURES[key], runtime.settings):
+        return _unset_refusal(tool, key), UNSET_REASON
+    try:
+        places = await caller_places(runtime, auth, origin_context_id)
+        found = [
+            (
+                await resolve_features(
+                    runtime.session_factory, runtime.settings, place, keys=(key,)
+                )
+            ).get(key)
+            for place in places
+        ]
+    except Exception:  # named boundary: an unreadable feature refuses the call
+        log.warning("capability_gate.read_failed", tool=tool, exc_info=True)
+        return _UNREADABLE, DENIAL_REASON
+    if any(hides_tools(feature) for feature in found):
+        return _refusal(tool, key), DENIAL_REASON
+    return None
+
+
+async def capability_refusal(
+    runtime: McpRuntime, auth: AuthIdentity, tool: str, origin_context_id: str | None
+) -> str | None:
+    """Why `tool`'s capability refuses it here, recorded as a denial; None when it may run.
+
+    A new own tool calls this with the older tool it resolved a call to, so the part it
+    runs is gated as that tool is.
+    """
+    refusal = await _refusal_for(runtime, auth, tool, origin_context_id)
+    if refusal is None:
+        return None
+    record_denial(refusal[1])
+    return refusal[0]
 
 
 class CapabilityGateMiddleware(Middleware):
@@ -321,34 +371,22 @@ class CapabilityGateMiddleware(Middleware):
                 return await call_next(context)
             finally:
                 _SEARCHING.reset(token)
-        key = server_gate_key(tool)
-        if key is None or not isinstance(auth, AuthIdentity):
+        if not isinstance(auth, AuthIdentity):
             return await call_next(context)
-        if not in_workspace(FEATURES[key], self._runtime.settings, auth.tenant_id):
-            record_denial(UNSET_REASON)
-            raise ToolError(absent_refusal(tool))
-        if not server_setup_met(FEATURES[key], self._runtime.settings):
-            record_denial(UNSET_REASON)
-            raise ToolError(_unset_refusal(tool, key))
-        try:
-            places = await caller_places(
-                self._runtime, auth, (context.message.arguments or {}).get("origin_context_id")
-            )
-            found = [
-                (
-                    await resolve_features(
-                        self._runtime.session_factory, self._runtime.settings, place, keys=(key,)
-                    )
-                ).get(key)
-                for place in places
-            ]
-        except Exception as exc:  # named boundary: an unreadable feature refuses the call
-            log.warning("capability_gate.read_failed", tool=tool, exc_info=True)
-            record_denial(DENIAL_REASON)
-            raise ToolError(_UNREADABLE) from exc
-        if any(hides_tools(feature) for feature in found):
-            record_denial(DENIAL_REASON)
-            raise ToolError(_refusal(tool, key))
+        arguments = context.message.arguments or {}
+        origin_context_id = arguments.get("origin_context_id")
+        parts = candidate_old_names(tool, arguments)
+        # A new own tool is refused here only when every older tool its call can stand
+        # for is Off; the tool checks the one it resolves to (`capability_refusal`).
+        refusals = [
+            await _refusal_for(self._runtime, auth, part, origin_context_id)
+            for part in sorted(parts or {tool})
+        ]
+        refused = [refusal for refusal in refusals if refusal is not None]
+        if refused and len(refused) == len(refusals):
+            text, reason = refused[0]
+            record_denial(reason)
+            raise ToolError(text)
         return await call_next(context)
 
     async def on_list_tools(
@@ -368,7 +406,7 @@ class CapabilityGateMiddleware(Middleware):
             if not server_setup_met(FEATURES[k], settings)
             or not in_workspace(FEATURES[k], settings, auth.tenant_id)
         )
-        tools = [t for t in tools if t.name not in unset or server_gate_key(t.name) is None]
+        tools = [t for t in tools if t.name not in unset or not _gated(t.name)]
         pages = FEATURES["artifacts"]
         pageless = not in_workspace(pages, settings, auth.tenant_id) or not server_setup_met(
             pages, settings
@@ -394,4 +432,4 @@ class CapabilityGateMiddleware(Middleware):
         off = gated_tools(
             key for key in GATED_KEYS if any(hides_tools(place.get(key)) for place in found)
         )
-        return [t for t in tools if t.name not in off or server_gate_key(t.name) is None]
+        return [t for t in tools if t.name not in off or not _gated(t.name)]

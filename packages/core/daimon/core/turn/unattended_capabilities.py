@@ -27,7 +27,9 @@ split: a server named `linear/bridge` would otherwise alias a tool on
 `ENTRY_POINT_POLICY` records each entry point's skills policy. Built-in
 sandbox tools are off except in isolated long-job workers; the admin opt-in is the
 `routine_sandbox_tools` feature, and `capability_policy` honours it only for
-the `routine` entry point.
+the `routine` entry point. A session with skills keeps `read` (`SKILL_READER`):
+skills need it, and Managed Agents refuses an update that removes it while the
+session has skills.
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import partial
 from typing import Any, Final, Literal, NamedTuple, NoReturn, cast, get_args
 
 import structlog
@@ -50,12 +53,14 @@ from anthropic.types.beta.beta_managed_agents_session_agent_update_param import 
     BetaManagedAgentsSessionAgentUpdateParam,
 )
 from daimon.core.context_prompt import TurnContext
-from daimon.core.mcp_server_url import same_mcp_endpoint
+from daimon.core.features.model_input import with_read_kept
+from daimon.core.mcp_server_url import is_session_mcp_url, same_mcp_endpoint, same_mcp_url
 from daimon.core.session_ports_compat import update_session_record
 from daimon.core.stores.thread_sessions import invalidate_session_tools
 from daimon.core.tool_safety import (
     CARDED_TOOLS,
     DAIMON_SERVER_NAME,
+    INTEGRATION_CONFIRMED_TOOLS,
     SERVER_SEPARATOR,
     WATCH_CONFIRMED_TOOLS,
     ToolCall,
@@ -70,6 +75,7 @@ from daimon.core.turn.approvals import daimon_rule_tools_for
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from mux.contracts.ids import Revision, Scope
+from mux.drivers.anthropic import URL_TOOLS
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -139,6 +145,19 @@ class StepTools:
             return None
         return self.tool_allowlist | {ServerTool(daimon_server, t) for t in self.own_tools}
 
+    def daimon_tools(self, daimon_server: str, offers: Callable[[str], bool]) -> frozenset[str]:
+        """Daimon's tools this step keeps on the verified endpoint: its own, and those it
+        lists that its agent still `offers`. A step with no own tools (one that decides lead
+        intake mail) has only these."""
+        listed = self.tool_allowlist or ()
+        return self.own_tools | {
+            t.tool for t in listed if t.server == daimon_server and offers(t.tool)
+        }
+
+
+#: The built-in a session with skills keeps: skills are read through it, and Managed
+#: Agents refuses a session update that disables it while the session has skills.
+SKILL_READER: Final = "read"
 
 _CLOSED: Final[CapabilityPolicy] = CapabilityPolicy(allow_builtins=False, allow_skills=False)
 
@@ -184,12 +203,14 @@ def protected_tools(policy: ToolSafetyPolicy) -> frozenset[str]:
 
     Every one a deployment could offer, whether or not this one does: a
     session that asks on a tool it lacks costs nothing. `microsoft_write`
-    asks only with the policy on, as it does in chat.
+    asks only with the policy on, as it does in chat. A built-in integration's
+    write asks too, so a routine's approval decides it (`routine_approval`).
     """
     return (
         frozenset({"lead_intake_resolve"})
         | WATCH_CONFIRMED_TOOLS
         | frozenset(CARDED_TOOLS)
+        | INTEGRATION_CONFIRMED_TOOLS
         | backend_switch_tools(enabled=True)
         | microsoft_send_tools(enabled=True, tool_safety_on=policy.enabled)
     )
@@ -345,6 +366,23 @@ _DEFAULT_SHAPE = _object(enabled=_FLAG, permission_policy=_POLICY_SHAPE)
 _CONFIG_SHAPE = _object(name=_TEXT, enabled=_FLAG, permission_policy=_POLICY_SHAPE)
 
 
+_URL_LIST = _nullable(_list(_TEXT))
+_URL_SPLIT = _object(allowed=_URL_LIST, blocked=_URL_LIST)
+
+
+def _url_sources(value: object, path: str) -> str | None:
+    """The shapes Managed Agents echoes: any URL, a list, or allowed and blocked lists."""
+    entries = _entries(value)
+    if isinstance(value, BaseModel) and entries is not None:
+        # A newer SDK may parse the echo into a model, whose unset fields read None.
+        entries = {name: field for name, field in entries.items() if field is not None}
+    if value is None or entries == {"type": "any"}:
+        return None
+    if isinstance(value, list):
+        return _list(_TEXT)(cast("list[object]", value), path)
+    return _URL_SPLIT(value, path)
+
+
 def _builtin_config(value: object, path: str) -> str | None:
     # A built-in config may echo its own name as `type` (the driver's schema).
     entries = _entries(value)
@@ -353,6 +391,12 @@ def _builtin_config(value: object, path: str) -> str | None:
     config = dict(entries)
     if "type" in config and config.pop("type") != config.get("name"):
         return f"unreviewed provider type at {path}.type: capability behavior has not been reviewed"
+    if "url_sources" in config:
+        if config.get("name") not in URL_TOOLS:
+            return _field_at(f"{path}.url_sources")
+        # Sources only narrow a URL tool's reach: with none it reaches any URL.
+        if (failed := _url_sources(config.pop("url_sources"), f"{path}.url_sources")) is not None:
+            return failed
     return _CONFIG_SHAPE(config, path)
 
 
@@ -508,7 +552,8 @@ class ConstrainedSession:
 
     send: SessionToolConfig
     original: SessionToolConfig
-    #: False when `send` equals what the session already carries.
+    #: False when `send` equals what the session carries now (not `original`, which may
+    #: restore read the session lacks).
     changed: bool
 
 
@@ -517,11 +562,18 @@ def _configs(tool: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def _disabled_builtins(tool: dict[str, Any], keep: frozenset[str] = frozenset()) -> dict[str, Any]:
-    """Built-ins off, except the reviewed names in `keep`, each enabled alone."""
+    """Built-ins off, except the reviewed names in `keep`, each enabled alone.
+
+    A kept name the toolset does not list gets its own config with the toolset's
+    default permission policy, as Managed Agents reports an added config.
+    """
     off = {"enabled": False}
     configs = [{**config, "enabled": config.get("name") in keep} for config in _configs(tool)]
     named = {str(config.get("name")) for config in configs}
-    configs += [{"name": n, "enabled": True} for n in sorted(keep - named)]
+    default_config: Mapping[str, Any] = tool.get("default_config") or {}
+    policy = default_config.get("permission_policy")
+    inherited: dict[str, Any] = {} if policy is None else {"permission_policy": policy}
+    configs += [{"name": n, "enabled": True, **inherited} for n in sorted(keep - named)]
     return {
         **tool,
         "default_config": {**(tool.get("default_config") or {}), **off},
@@ -545,6 +597,56 @@ def _asking(tool: dict[str, Any]) -> dict[str, Any]:
         "default_config": {**(tool.get("default_config") or {}), "permission_policy": ask},
         "configs": [{**config, "permission_policy": ask} for config in _configs(tool)],
     }
+
+
+def daimon_offers(tools: list[dict[str, Any]], name: str) -> bool:
+    """Whether the agent's own Daimon toolset has `name` on: its config for that tool, else
+    the toolset's default. Every Daimon toolset and every config naming it must say on, so
+    a repeated entry that turns it off wins. No Daimon toolset offers nothing."""
+    found = False
+    for tool in tools:
+        if tool.get("type") != MCP_TOOLSET or tool.get("mcp_server_name") != DAIMON_SERVER_NAME:
+            continue
+        default_config: Mapping[str, Any] = tool.get("default_config") or {}
+        default = bool(default_config.get("enabled", True))
+        named = [config for config in _configs(tool) if config.get("name") == name]
+        if not all(bool(config.get("enabled", default)) for config in named or [{}]):
+            return False
+        found = True
+    return found
+
+
+def recorded_offers(enabled: frozenset[str] | None) -> Callable[[str], bool]:
+    """`daimon_offers` as Daimon's server knows the agent's toolset: the names it enables one
+    by one (`stores.agent_daimon_tools`), or every tool when its default is on (None).
+
+    The server keeps no record of a tool a default-on toolset switches off alone, so it
+    counts that tool as offered: for a step that lists one, the server lists one tool more
+    than the step's session enables, and the session refuses its call.
+    """
+    if enabled is None:
+        return lambda _name: True
+    return enabled.__contains__
+
+
+def step_daimon_names(
+    step_tools: StepTools, offers: Callable[[str], bool]
+) -> frozenset[str] | None:
+    """Daimon's tools a workflow step's session enables on Daimon's own endpoint, by name;
+    None for a step that keeps its agent's own toolset (`tools: inherit`).
+
+    Its own tools, the ones it lists that its agent still `offers`, and `get_long_job` when
+    it lists that. Never a carded tool: no card can be shown. `constrain_capabilities`
+    enables these on Daimon's verified endpoint, and Daimon's server lists them to a
+    Managed Agents step's credential (`search_transform`) with the offers it recorded
+    (`recorded_offers`).
+    """
+    allowlist = step_tools.allowlist(DAIMON_SERVER_NAME)
+    if allowlist is None:
+        return None
+    kept = {"get_long_job", *step_tools.daimon_tools(DAIMON_SERVER_NAME, offers)}
+    named = {t.tool for t in allowlist if t.server == DAIMON_SERVER_NAME}
+    return frozenset(named & kept) - CARDED_TOOLS.keys()
 
 
 def _without_carded(tool: dict[str, Any]) -> dict[str, Any]:
@@ -647,6 +749,11 @@ async def constrain_capabilities(
     `protected_tools` and rule tools are listed as `session_tools_for_policy`
     lists them, and a foreign `daimon-mcp` URL is healed. `step_tools` narrows a
     workflow step further: only its reviewed built-ins, only its listed tools.
+    A session with skills keeps `SKILL_READER` on, with its own permission policy, and is
+    restored with it on. Daimon's built-ins default to `always_allow` (`dump_agent_spec`), so
+    a read call does not pause; a read config set to ask still pauses, and
+    `capability_posture` refuses it like any built-in, so such a session's skills stay
+    unread unattended but its update is valid.
     """
     keep = frozenset[str]()
     if step_tools is not None:
@@ -654,7 +761,11 @@ async def constrain_capabilities(
         allow_builtins = False
         tool_allowlist = step_tools.allowlist(DAIMON_SERVER_NAME)
     require_allowed_capabilities(snapshot, allow_skills=allow_skills)
-    original = SessionToolConfig.of(snapshot)
+    actual = original = SessionToolConfig.of(snapshot)
+    if snapshot.agent.skills:
+        keep |= {SKILL_READER}
+        # A session stripped before this rule is restored with read on, not as it was.
+        original = replace(original, tools=with_read_kept(original.tools))
     tools = [dict(tool) for tool in original.tools]
     servers = [dict(server) for server in original.mcp_servers]
     tools = [
@@ -664,8 +775,13 @@ async def constrain_capabilities(
         for tool in tools
         if tool.get("type") != CUSTOM_TOOL
     ]
-    # Only this read on the verified deployment endpoint may retain own-server access.
-    own_names = {"get_long_job", *(step_tools.own_tools if step_tools else ())}
+    # Only this read, and the Daimon tools a step keeps (`step_daimon_names`), keep
+    # own-server access, and only on the deployment's own endpoint, as
+    # `heal_reserved_server` trusts it.
+    step_names = (
+        step_daimon_names(step_tools, partial(daimon_offers, tools)) if step_tools else None
+    )
+    own_names = frozenset({"get_long_job"}) if step_names is None else step_names
     own_reads = frozenset(
         ServerTool(server["name"], name)
         for server in servers
@@ -673,7 +789,9 @@ async def constrain_capabilities(
         if server["name"] == DAIMON_SERVER_NAME
         and public_url is not None
         and isinstance(server.get("url"), str)
-        and same_mcp_endpoint(server["url"], public_url)
+        and (
+            same_mcp_url(server["url"], public_url) or is_session_mcp_url(server["url"], public_url)
+        )
     )
     if tool_allowlist is not None:
         tools, servers = _allowlisted(
@@ -706,7 +824,7 @@ async def constrain_capabilities(
             send.tools, send.mcp_servers, tool_allowlist, public_url=public_url, own_reads=own_reads
         )
         send = SessionToolConfig(tools=kept_tools, mcp_servers=kept_servers)
-    return ConstrainedSession(send=send, original=original, changed=send != original)
+    return ConstrainedSession(send=send, original=original, changed=send != actual)
 
 
 async def invalidate_cached_tools(

@@ -14,7 +14,7 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -22,18 +22,30 @@ from daimon.adapters.mcp.tools._channel_policy import get_session_turn_origin
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._own_card import post_own_card
 from daimon.adapters.mcp.tools._web_url import tenant_links
+from daimon.adapters.mcp.tools.routines import PlaceUnchecked, resolve_place
 from daimon.core.access_policy import DM_SCOPE_PREFIX, place_thread_id
+from daimon.core.errors import UserFacingError
 from daimon.core.posted_controls import PostedCard
+from daimon.core.routine_service import PlacementUnchecked
 from daimon.core.stores.direct_messages import get_conversation_by_scope
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.workflows import MadeIn
 from daimon.core.teams_threads import conversation_of
 from daimon.core.web_links import TenantLinks, WebAt
-from daimon.core.workflows import chat_cards, exchange, run_views, service, views
+from daimon.core.workflows import (
+    chat_cards,
+    exchange,
+    inbox,
+    publish_asks,
+    run_views,
+    service,
+    views,
+)
 from daimon.core.workflows import edits as edits_module
 from daimon.core.workflows.access import Who
-from daimon.core.workflows.catalog import tenant_agents, tenant_skills
+from daimon.core.workflows.catalog import tenant_agents, tenant_environments, tenant_skills
 from daimon.core.workflows.chat_cards import ChatPlace
+from daimon.core.workflows.delivery import DestinationCheck
 from daimon.core.workflows.service import Env, NewWorkflow, Patch, WorkflowError
 from daimon.core.workflows.validate import Validation
 from fastmcp import Context, FastMCP
@@ -45,6 +57,10 @@ CARD_PLATFORMS = frozenset({"discord", "slack", "teams"})
 DRAFT_CARD = "The draft card is in the thread."
 PUBLISH_CARD = "The draft card is in the thread. It goes live when the person presses Publish."
 RUN_CARD = "The run card is in the thread. The run starts when the person presses Run."
+REQUEST_CARD = (
+    "The request card is in the thread. Nothing is decided until an admin presses Approve "
+    "or Decline on it."
+)
 
 
 def _env(runtime: McpRuntime, auth: AuthIdentity) -> Env:
@@ -62,7 +78,25 @@ def _env(runtime: McpRuntime, auth: AuthIdentity) -> Env:
         now=datetime.now(UTC),
         agents=tenant_agents(runtime.client, auth.tenant_id, runtime.session_factory),
         skills=tenant_skills(runtime.client, auth.tenant_id),
+        environments=tenant_environments(runtime.client, auth.tenant_id, runtime.session_factory),
+        destinations=_destinations(runtime, auth),
     )
+
+
+def _destinations(runtime: McpRuntime, auth: AuthIdentity) -> DestinationCheck | None:
+    """The routine destination check as the caller, for a person on a chat platform."""
+    if auth.platform not in CARD_PLATFORMS or auth.platform_user_id is None:
+        return None
+
+    async def check(kind: Literal["channel", "thread"] | None, place: str) -> object:
+        try:
+            return await resolve_place(runtime, auth, kind, place)
+        except PlaceUnchecked as err:
+            raise PlacementUnchecked(str(err)) from err
+        except ToolError as err:
+            raise UserFacingError(str(err)) from err
+
+    return check
 
 
 @contextmanager
@@ -109,6 +143,7 @@ def _run_line(run: run_views.RunSummary) -> Json:
         "workflow": run.workflow,
         "status": run.status,
         "waiting_reason": run.waiting_reason,
+        "waiting_on": run.waiting_on,
         "current_step": run.current_step,
         "label": run.label,
         "test": run.test,
@@ -125,7 +160,16 @@ async def _workflow_view(env: Env, workflow_id: uuid.UUID) -> Json:
         **_listed(workflow),
         "can_edit": workflow.can_edit,
         "can_run": workflow.can_run,
-        "pending_publish_request": workflow.pending_request is not None,
+        "pending_publish_request": (
+            None
+            if workflow.pending_request is None
+            else workflow.pending_request.model_dump(mode="json")
+        ),
+        "decided_publish_request": (
+            None
+            if workflow.decided_request is None
+            else workflow.decided_request.model_dump(mode="json")
+        ),
         "draft": {
             "revision": draft.revision,
             "base_version": draft.base_version,
@@ -144,6 +188,13 @@ def _links_of(runtime: McpRuntime, auth: AuthIdentity) -> WebAt:
     return at
 
 
+def _in_chat_turn(auth: AuthIdentity) -> bool:
+    """Whether this call is a Discord, Slack or Teams turn's own. A hub or coding-key
+    identity may carry a platform too, but no chat session grant, which only a turn's
+    token holds."""
+    return auth.platform in CARD_PLATFORMS and auth.chat_session_id is not None
+
+
 async def _chat_origin(runtime: McpRuntime, auth: AuthIdentity) -> TurnOriginRow | None:
     """The chat turn whose thread takes this call's cards, or None outside one."""
     if auth.platform not in CARD_PLATFORMS:
@@ -156,7 +207,7 @@ async def _made_in(runtime: McpRuntime, auth: AuthIdentity) -> MadeIn:
     and thread, a moved private conversation's the channel it came from; one whose source
     cannot be read stays unknown, so the workflow posts nothing by DM."""
     unknown = MadeIn(known=False, channel_id=None, thread_id=None)
-    if auth.platform not in CARD_PLATFORMS or auth.chat_session_id is None:
+    if not _in_chat_turn(auth):
         return service.MADE_OUTSIDE_CHAT
     origin = await _chat_origin(runtime, auth)
     if origin is None:
@@ -195,7 +246,8 @@ async def _post_draft(
 ) -> None:
     draft = await service.get_draft(env, workflow_id)
     web = await tenant_links(runtime, auth)
-    await _post(runtime, auth, origin, chat_cards.draft_card(workflow_id, draft, web))
+    card = chat_cards.draft_card(workflow_id, draft, web, admin=env.who.admin)
+    await _post(runtime, auth, origin, card)
 
 
 async def _list_workflows_impl(runtime: McpRuntime, auth: AuthIdentity) -> list[Json]:
@@ -278,12 +330,54 @@ async def _publish_workflow_impl(
 ) -> Json:
     env = _env(runtime, auth)
     with _errors():
-        if (origin := await _chat_origin(runtime, auth)) is not None:
+        origin = await _chat_origin(runtime, auth)
+        if origin is None and _in_chat_turn(auth):
+            raise ToolError(
+                "This conversation's thread cannot be read, so nothing was published. Ask again "
+                "in a new message here to get the Publish card."
+            )
+        if origin is not None:
             # Publishing from chat is the person's press on the draft card.
             await _post_draft(runtime, env, auth, origin, workflow_id)
             return {"id": str(workflow_id), "status": "waiting", "message": PUBLISH_CARD}
-        published = await service.publish(env, workflow_id, note, source="chat")
+        published = await publish_asks.publish_or_ask(env, workflow_id, note, source="chat")
+    if isinstance(published, publish_asks.Asked):
+        message = f"{published.waiting}. {published.told}"
+        return {"id": str(workflow_id), "status": "waiting", "message": message}
     return {"id": published.id, "status": published.status, "live_version": published.live_version}
+
+
+async def _list_publish_requests_impl(runtime: McpRuntime, auth: AuthIdentity) -> list[Json]:
+    env = _env(runtime, auth)
+    with _errors():
+        listed = await inbox.list_items(env)
+        asks = [i for i in listed if i.kind == "publish" and i.decision is None]
+        details = [await inbox.item(env, uuid.UUID(i.id)) for i in asks]
+    return [d.publish.model_dump(mode="json") for d in details if d.publish is not None]
+
+
+async def _decide_publish_request_impl(
+    runtime: McpRuntime, auth: AuthIdentity, request_id: uuid.UUID, approve: bool, comment: str
+) -> Json:
+    env = _env(runtime, auth)
+    route = "approve" if approve else "reject"
+    with _errors():
+        origin = await _chat_origin(runtime, auth)
+        if origin is None and _in_chat_turn(auth):
+            raise ToolError(
+                "This conversation's thread cannot be read, so nothing was decided. The admin "
+                "was sent the request card: they press Approve or Decline there."
+            )
+        if origin is not None:
+            # In chat, text the agent read could ask to decide: the admin's own press does.
+            web = await tenant_links(runtime, auth)
+            await chat_cards.post_request(
+                env, request_id, web, lambda card: _post(runtime, auth, origin, card)
+            )
+            return {"id": str(request_id), "status": "waiting", "message": REQUEST_CARD}
+        await inbox.decide(env, request_id, inbox.Decide(route=route, comment=comment or None))
+        decided = (await inbox.item(env, request_id)).publish
+    return {} if decided is None else decided.model_dump(mode="json")
 
 
 async def _run_workflow_impl(
@@ -297,6 +391,11 @@ async def _run_workflow_impl(
     env = _env(runtime, auth)
     with _errors():
         origin = await _chat_origin(runtime, auth)
+        if origin is None and not test and _in_chat_turn(auth):
+            raise ToolError(
+                "This conversation's thread cannot be read, so nothing was started. Ask again "
+                "in a new message here to get the Run card."
+            )
         if origin is not None and not test:
             # A live run from chat starts on the person's press, with the inputs shown.
             workflow = await service.get(env, workflow_id)
@@ -339,11 +438,36 @@ async def _get_workflow_run_impl(
         "ended_at": run.ended_at,
         "failure": None if run.failure is None else run.failure.model_dump(mode="json"),
         "inputs": run.inputs,
-        "steps": [
-            {"key": s.key, "node": s.node, "status": s.status, "route": s.route, "reason": s.reason}
-            for s in run.steps
-        ],
+        "steps": [_step_line(s) for s in run.steps],
     }
+
+
+def _step_line(step: run_views.StepRun) -> Json:
+    """A step, a For each's progress, an item's label, and an ask's people and answers."""
+    line: Json = {
+        "key": step.key,
+        "node": step.node,
+        "status": step.status,
+        "route": step.route,
+        "reason": step.reason,
+    }
+    if step.item:
+        line["item"] = step.item.get("label")
+    if step.answer:
+        line["answer"] = step.answer.label
+    if step.progress:
+        line["progress"] = dict(step.progress)
+    if (wait := step.wait) and wait.kind in ("approval", "question"):
+        line["ask"] = {
+            "status": wait.status,
+            "asked": [p.name for p in wait.addressees],
+            "answers": [
+                {"by": a.by.name if a.by else None, "answer": a.decision, "at": a.at}
+                for a in wait.answers
+            ],
+            "expires_at": wait.expires_at,
+        }
+    return line
 
 
 async def _clear_workflow_state_impl(
@@ -370,7 +494,9 @@ def register_workflow_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def get_workflow(ctx: Context, workflow_id: uuid.UUID) -> Json:  # pyright: ignore[reportUnusedFunction]
         """Read a workflow: its draft spec and revision, its problems, and its live version.
 
-        Read it before editing; edits name the revision they were made from.
+        Read it before editing; edits name the revision they were made from. A publish
+        request waiting for an admin shows here, and so does the latest one an admin decided:
+        approved or declined, by whom, and their comment.
         """
         return await _get_workflow_impl(runtime, await _auth(ctx), workflow_id)
 
@@ -426,9 +552,33 @@ def register_workflow_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     ) -> Json:
         """Publish the draft as the next live version.
 
-        Needs a person who may edit it, a draft without errors and no grants still to approve.
+        Needs a person who may edit it and a draft without errors. A member's draft that needs
+        an admin's approval (grants) goes to the admins instead; the result says who has it
+        and where the person sees the answer.
         """
         return await _publish_workflow_impl(runtime, await _auth(ctx), workflow_id, note)
+
+    @mcp.tool
+    async def list_publish_requests(ctx: Context) -> list[Json]:  # pyright: ignore[reportUnusedFunction]
+        """Admins: the members' publish requests waiting for approval, each with what
+        approving allows (grants)."""
+        return await _list_publish_requests_impl(runtime, await _auth(ctx))
+
+    @mcp.tool
+    async def decide_publish_request(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context,
+        request_id: uuid.UUID,
+        approve: bool,
+        comment: Annotated[str, Field(max_length=500)] = "",
+    ) -> Json:
+        """Admins: approve a publish request, which publishes it as its requester, or decline
+        it with an optional comment. In a chat conversation this decides nothing: it puts the
+        request's card in the thread, and an admin presses Approve or Decline there.
+        The requester sees the outcome on their Publish card in chat, or else by private
+        message where one reaches them, and on the workflow."""
+        return await _decide_publish_request_impl(
+            runtime, await _auth(ctx), request_id, approve, comment
+        )
 
     @mcp.tool
     async def run_workflow(  # pyright: ignore[reportUnusedFunction]
@@ -456,7 +606,9 @@ def register_workflow_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     @mcp.tool
     async def get_workflow_run(ctx: Context, run_id: uuid.UUID) -> Json:  # pyright: ignore[reportUnusedFunction]
-        """Read one run: its status, failure, inputs and each step's status."""
+        """Read one run: its status, failure, inputs and each step's status. A waiting ask lists
+        who was asked, who answered what and when, and when it times out. A For each item that
+        asked people has its answer (Approved, Declined, Timed out or the option chosen)."""
         return await _get_workflow_run_impl(runtime, await _auth(ctx), run_id)
 
     @mcp.tool

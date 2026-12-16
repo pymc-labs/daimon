@@ -5,8 +5,8 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from daimon.adapters.discord.agent_setup.github_connect_card import connect_embed
-from daimon.adapters.discord.agent_setup.github_home import connect_button_view
+from daimon.adapters.discord.agent_setup.github_connect_card import connect_card
+from daimon.adapters.discord.agent_setup.github_home import connect_controls
 from daimon.adapters.discord.checks import is_platform_admin
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.github_connect_cards import resolve_connect_card
@@ -61,10 +61,10 @@ async def send_pending_notice(
             workspace_id=str(interaction.guild_id),
             agent_name=None,
         )
+        login = discord.utils.escape_markdown(notice.account_login)
+        removed = f"GitHub connection to {login} was removed."
         await interaction.followup.send(
-            f"GitHub connection to {notice.account_login} was removed.",
-            embed=connect_embed(card),
-            view=connect_button_view(url),
+            view=connect_card(card, controls=connect_controls(url), lead=removed),
             ephemeral=True,
             allowed_mentions=discord.AllowedMentions.none(),
         )

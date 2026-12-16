@@ -271,9 +271,192 @@ class TenantAccessPolicyRecord(Base):
     enabled_backends_explicit: Mapped[FalseFlag]
 
 
+class AccessPolicyRevision(Base):
+    """One write of a tenant's access policy: its number, the one it was made on, who wrote
+    it, why and who approved it. An editor that showed a person the policy names the
+    revision it showed, and the write is refused when the policy moved on since."""
+
+    __tablename__ = "access_policy_revisions"
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "rev", name="pk_access_policy_revisions"),
+        CheckConstraint("rev > 0", name="ck_access_policy_revisions_rev"),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    rev: Mapped[int]
+    parent: Mapped[int | None]
+    written_by_account_id: Mapped[AccountSetNull]
+    why: Mapped[str | None]
+    approved_by: Mapped[str | None]
+    written_at: Mapped[TsNow]
+
+
+class Space(Base):
+    """A workspace's Space: the workspace itself (one each, made with the workspace), a named
+    Space from the access policy, or a room set made from an agent pinned to rooms.
+
+    A room set remembers the agent name it was made from (`pinned_agent_name`), so a room an
+    older release pins to that agent later joins it. Rows keyed by a Space name it in
+    `space_id`; until a workspace is prepared they name only their agent.
+    """
+
+    __tablename__ = "spaces"
+    __table_args__ = (
+        CheckConstraint("kind IN ('workspace', 'space', 'room_set')", name="ck_spaces_kind"),
+        Index("ix_spaces_tenant_id", "tenant_id"),
+        Index(
+            "uq_spaces_one_workspace",
+            "tenant_id",
+            unique=True,
+            postgresql_where=text("kind = 'workspace'"),
+        ),
+        Index(
+            "uq_spaces_label",
+            "tenant_id",
+            "label",
+            unique=True,
+            postgresql_where=text("kind = 'space'"),
+        ),
+        Index(
+            "uq_spaces_pinned_agent",
+            "tenant_id",
+            "pinned_agent_name",
+            unique=True,
+            postgresql_where=text("pinned_agent_name IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    tenant_id: Mapped[TenantFK]
+    kind: Mapped[str]
+    label: Mapped[str]
+    pinned_agent_name: Mapped[str | None]
+    created_at: Mapped[TsNow]
+
+
+class SpaceRoom(Base):
+    """A room (a parent channel) kept in a Space of its own; at most one Space per room."""
+
+    __tablename__ = "space_rooms"
+    __table_args__ = (Index("ix_space_rooms_space_id", "space_id"),)
+
+    tenant_id: Mapped[TenantFK] = mapped_column(primary_key=True)
+    channel_id: Mapped[str] = mapped_column(primary_key=True)
+    space_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+
+
+class SpaceAgent(Base):
+    """While both keys live: the agent whose rows a Space took over. One agent per Space and
+    one Space per agent, so the release still running keeps reading and writing by agent."""
+
+    __tablename__ = "space_agents"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "ma_agent_id", name="uq_space_agents_ma_agent"),
+        UniqueConstraint("space_id", name="uq_space_agents_space"),
+    )
+
+    tenant_id: Mapped[TenantFK] = mapped_column(primary_key=True)
+    agent_uuid: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    ma_agent_id: Mapped[str]
+    agent_name: Mapped[str]
+    space_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+
+
+class SpaceMoveAgent(Base):
+    """While both keys live: a workspace's agents as the provider listed them when it was
+    prepared. Agent names live at the provider, not here."""
+
+    __tablename__ = "space_move_agents"
+
+    tenant_id: Mapped[TenantFK] = mapped_column(primary_key=True)
+    agent_uuid: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    agent_name: Mapped[str]
+    ma_agent_id: Mapped[str]
+    is_default: Mapped[FalseFlag]
+
+
+class SpaceStatus(Base):
+    """Whether a workspace's rows were given their Spaces, and what happened since that it
+    must see again before its `spaces` switch can turn on (`stale_reason`)."""
+
+    __tablename__ = "space_status"
+
+    tenant_id: Mapped[TenantPk]
+    default_agent_name: Mapped[str | None]
+    prepared_at: Mapped[datetime | None]
+    verified_at: Mapped[datetime | None]
+    stale_reason: Mapped[str | None]
+
+
+class SpaceSwitchDecision(Base):
+    """An operator's decision on one difference the check before switching Spaces on found."""
+
+    __tablename__ = "space_switch_decisions"
+    __table_args__ = (
+        CheckConstraint(
+            "decision IN ('keep', 'move', 'copy', 'share_across_spaces', 'drop')",
+            name="ck_space_switch_decisions_decision",
+        ),
+    )
+
+    tenant_id: Mapped[TenantFK] = mapped_column(primary_key=True)
+    difference_key: Mapped[str] = mapped_column(primary_key=True)
+    decision: Mapped[str]
+    target_space_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("spaces.id", ondelete="CASCADE")
+    )
+    decided_by: Mapped[str]
+    decided_at: Mapped[TsNow]
+
+
+class SpaceReleaseSeen(Base):
+    """A running process and the schema level its code needs, so the change that removes the
+    agent key waits until no process that still reads it is running."""
+
+    __tablename__ = "space_release_seen"
+
+    process: Mapped[str] = mapped_column(primary_key=True)
+    release: Mapped[str]
+    level: Mapped[int]
+    booted_at: Mapped[TsNow]
+    seen_at: Mapped[TsNow]
+
+
+class SpaceSchemaFloor(Base):
+    """One row: the lowest schema level a process may run at. A process below it refuses."""
+
+    __tablename__ = "space_schema_floor"
+    __table_args__ = (CheckConstraint("one", name="ck_space_schema_floor_one"),)
+
+    one: Mapped[bool] = mapped_column(primary_key=True, server_default=text("true"))
+    min_level: Mapped[int]
+
+
 class AgentToolRuleRecord(Base):
     __tablename__ = "agent_tool_rules"
     __table_args__ = (
+        Index(
+            "ix_agent_tool_rules_space",
+            "tenant_id",
+            "space_id",
+        ),
+        Index(
+            "uq_agent_tool_rules_space",
+            "tenant_id",
+            "space_id",
+            "tool_key",
+            unique=True,
+            postgresql_where=text("channel_id IS NULL AND space_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_agent_tool_rules_space_room",
+            "tenant_id",
+            "space_id",
+            "tool_key",
+            "channel_id",
+            unique=True,
+            postgresql_where=text("channel_id IS NOT NULL AND space_id IS NOT NULL"),
+        ),
         Index(
             "uq_agent_tool_rules_global",
             "tenant_id",
@@ -301,6 +484,9 @@ class AgentToolRuleRecord(Base):
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     tenant_id: Mapped[uuid.UUID]
     agent_id: Mapped[str]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     agent_name: Mapped[str]
     tool_key: Mapped[str]
     channel_id: Mapped[str | None]
@@ -319,6 +505,9 @@ class AgentToolRuleHistoryRecord(Base):
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     tenant_id: Mapped[uuid.UUID]
     agent_id: Mapped[str]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     tool_key: Mapped[str]
     channel_id: Mapped[str | None]
     revision: Mapped[int]
@@ -472,13 +661,99 @@ class Routine(Base):
     created_at: Mapped[TsNow]
     updated_at: Mapped[TsNow]
     # A failure notice for a Slack or Teams owner, until that adapter sends it (0224).
-    # Mapped before `delivery_hold`: 0221's down/up test re-adds that column last.
+    # Mapped before `delivery_hold`, as is every later column: 0221's down/up test re-adds
+    # that column last.
     owner_notice: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    # What the run that started a streak of reported problems said kept it from its task,
+    # and that run's claim, NULL after a run that reported none: its owner is told once per
+    # streak, and a notice of it that goes unsent ends only that streak (0251).
+    last_problem: Mapped[str | None]
+    last_problem_claim_at: Mapped[datetime | None]
     # The hold the fire of that pending result ran under (`daimon.core.routine_hold`):
     # NULL for a legacy row, else `{"held": false}` or `{"held": true, "channel_id": ...}`.
     delivery_hold: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     # 0212 leaves the old `sandbox_*` columns and `routine_sandbox_history` unmapped for the
     # release still running during a deploy; a later release drops them.
+
+
+class RoutineToolApproval(Base):
+    """An admin's approval for one routine to use one built-in integration tool, while the
+    routine stays at `routine_revision` (`mcp_identity.routine_revision`).
+
+    At most one live approval per routine and tool; approving the routine again marks the
+    earlier one removed. `vendor_account` is the account at the vendor the approved writes
+    act as, pinned at the first one. `imported_from` names the source system's approval it
+    was copied from: a receipt that keeps an import from running twice. Goes with the
+    routine; erasure clears who approved or removed it."""
+
+    __tablename__ = "routine_tool_approvals"
+    __table_args__ = (
+        Index(
+            "uq_routine_tool_approvals_live",
+            "tenant_id",
+            "routine_id",
+            "tool",
+            unique=True,
+            postgresql_where=text("removed_at IS NULL"),
+        ),
+        Index(
+            "uq_routine_tool_approvals_imported",
+            "tenant_id",
+            "imported_from",
+            unique=True,
+            postgresql_where=text("imported_from IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    routine_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("routines.id", ondelete="CASCADE"))
+    tool: Mapped[str]
+    routine_revision: Mapped[str]
+    approved_by_account_id: Mapped[AccountSetNull]
+    approved_at: Mapped[TsNow]
+    vendor_account: Mapped[str | None]
+    imported_from: Mapped[str | None]
+    removed_at: Mapped[datetime | None]
+    removed_by_account_id: Mapped[AccountSetNull]
+
+
+class PromptRewriteBackup(Base):
+    """One place the rewording step changes (a routine's prompt, an agent's instructions, a
+    memory note): its text before and after, what undoing it needs and how far it got. One
+    run's rows share `run_id`, in `position` order. `owner_account_id` is the person whose
+    text it is, when it is one person's; the row goes with their account."""
+
+    __tablename__ = "prompt_rewrite_backups"
+    __table_args__ = (
+        PrimaryKeyConstraint("run_id", "position", name="pk_prompt_rewrite_backups"),
+        UniqueConstraint("run_id", "place", name="uq_prompt_rewrite_backups_place"),
+        CheckConstraint("position >= 0", name="ck_prompt_rewrite_backups_position"),
+        CheckConstraint(
+            "status IN ('planned', 'written', 'undone', 'kept')",
+            name="ck_prompt_rewrite_backups_status",
+        ),
+        Index("ix_prompt_rewrite_backups_tenant_made_at", "tenant_id", "made_at"),
+        Index(
+            "ix_prompt_rewrite_backups_owner",
+            "owner_account_id",
+            postgresql_where=text("owner_account_id IS NOT NULL"),
+        ),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    run_id: Mapped[uuid.UUID]
+    position: Mapped[int]
+    place: Mapped[str]
+    before_text: Mapped[str]
+    after_text: Mapped[str]
+    undo_facts: Mapped[dict[str, Any]] = mapped_column(server_default=text("'{}'::jsonb"))
+    status: Mapped[str] = mapped_column(server_default="planned")
+    owner_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE")
+    )
+    made_at: Mapped[TsNow]
+    updated_at: Mapped[TsNow]
 
 
 class ThreadSession(Base):
@@ -509,6 +784,13 @@ class ThreadSession(Base):
     # or the channel a DM was moved from (`Admission.budget_channel_id`). NULL
     # when unknown; agent reach then counts the session as possibly anywhere.
     channel_id: Mapped[str | None]
+    # Where the session runs, recorded when it is made, so work outside a turn (a
+    # token refresh) finds its Space: the platform, the room, the thread and whether
+    # the platform called the thread public. NULL on sessions made before.
+    origin_platform: Mapped[str | None]
+    origin_channel_id: Mapped[str | None]
+    origin_thread_id: Mapped[str | None]
+    public_thread: Mapped[FalseFlag]
     # Immutable copy of the MA billing stamp. Empty means a legacy row whose
     # stamp is unknown; preparation replaces it before the next billed turn.
     budget_channel_id: Mapped[str | None]
@@ -661,6 +943,8 @@ class UserSkill(Base):
     tenant_id: Mapped[TenantFK]
     principal_id: Mapped[uuid.UUID]
     agent_name: Mapped[str]
+    # The Space a skill imported for the workspace was imported into; NULL before Spaces.
+    space_id: Mapped[uuid.UUID | None]
     name: Mapped[str]
     source_repo_url: Mapped[str]
     source_repo_branch: Mapped[str] = mapped_column(server_default="")
@@ -739,6 +1023,19 @@ class AgentMcpCredential(Base):
 
     __tablename__ = "agent_mcp_credentials"
     __table_args__ = (
+        Index(
+            "ix_agent_mcp_credentials_space",
+            "tenant_id",
+            "space_id",
+        ),
+        Index(
+            "uq_agent_mcp_credentials_space_url",
+            "tenant_id",
+            "space_id",
+            "mcp_server_url",
+            unique=True,
+            postgresql_where=text("space_id IS NOT NULL"),
+        ),
         UniqueConstraint(
             "tenant_id",
             "agent_id",
@@ -751,6 +1048,11 @@ class AgentMcpCredential(Base):
     tenant_id: Mapped[TenantFK]
     # No FK: agents live in MA, not the local DB (same rationale as UserSkill.agent_name).
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
+    # A workspace key an admin lets into rooms kept apart in Spaces of their own.
+    shared_across_spaces: Mapped[FalseFlag]
     mcp_server_url: Mapped[str]
     encrypted_token: Mapped[bytes]
     created_at: Mapped[TsNow]
@@ -1314,12 +1616,30 @@ class AgentFile(Base):
 
     __tablename__ = "agent_files"
     __table_args__ = (
+        Index(
+            "ix_agent_files_space",
+            "tenant_id",
+            "space_id",
+        ),
+        Index(
+            "uq_agent_files_space_key",
+            "tenant_id",
+            "space_id",
+            "key",
+            unique=True,
+            postgresql_where=text("space_id IS NOT NULL"),
+        ),
         PrimaryKeyConstraint("tenant_id", "agent_id", "key", name="pk_agent_files"),
         CheckConstraint("encoding IN ('plain', 'fernet_v1')", name="ck_agent_files_encoding"),
     )
 
     tenant_id: Mapped[TenantFK]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
+    # A workspace key an admin lets into rooms kept apart in Spaces of their own.
+    shared_across_spaces: Mapped[FalseFlag]
     key: Mapped[str]
     content: Mapped[str]
     encoding: Mapped[str] = mapped_column(server_default="plain")
@@ -1637,6 +1957,10 @@ class McpToken(Base):
     # 'token' for a key shown once on screen). Display only; NULL for older keys and
     # for every other kind of credential.
     client: Mapped[str | None]
+    # The jti of the first token of the renewal family this operator token belongs to, set
+    # on a token that renewed itself; NULL on the first token. A record, not a constraint:
+    # the root is not a foreign key, so purging it does not block the rest.
+    renewal_root: Mapped[uuid.UUID | None]
 
 
 class CodingKeyClaim(Base):
@@ -1857,6 +2181,29 @@ class ConnectorToken(Base):
 
     __tablename__ = "connector_tokens"
     __table_args__ = (
+        Index(
+            "ix_connector_tokens_space",
+            "tenant_id",
+            "space_id",
+            "account_id",
+        ),
+        Index(
+            "uq_connector_tokens_space_person",
+            "tenant_id",
+            "space_id",
+            "account_id",
+            "server_url",
+            unique=True,
+            postgresql_where=text("account_id IS NOT NULL AND space_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_connector_tokens_space_shared",
+            "tenant_id",
+            "space_id",
+            "server_url",
+            unique=True,
+            postgresql_where=text("account_id IS NULL AND space_id IS NOT NULL"),
+        ),
         CheckConstraint(
             "refresh_owner IN ('ma', 'daimon')", name="ck_connector_tokens_refresh_owner"
         ),
@@ -1885,6 +2232,9 @@ class ConnectorToken(Base):
         ForeignKey("accounts.id", ondelete="CASCADE")
     )
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     server_url: Mapped[str]
     access_token_encrypted: Mapped[bytes]
     refresh_token_encrypted: Mapped[bytes | None]
@@ -2004,6 +2354,9 @@ class CredentialRequest(Base):
     kind: Mapped[str]
     tenant_id: Mapped[TenantFK]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     account_id: Mapped[uuid.UUID]
     target: Mapped[str]
     mcp_server_url: Mapped[str | None]
@@ -2098,6 +2451,9 @@ class McpOAuthFlow(Base):
     tenant_id: Mapped[TenantFK]
     account_id: Mapped[uuid.UUID]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     server_name: Mapped[str]
     mcp_server_url: Mapped[str]
     redirect_uri: Mapped[str]
@@ -3171,6 +3527,8 @@ class TenantGitHubRepo(Base):
     repo_id: Mapped[int] = mapped_column(BigInteger)
     # Null: any agent in the workspace may be granted it. Set: only that agent.
     scope_agent_id: Mapped[uuid.UUID | None]
+    # The Space of `scope_agent_id`, kept in step by the `spaces_stage_a` trigger.
+    scope_space_id: Mapped[uuid.UUID | None]
     owner_id: Mapped[int] = mapped_column(BigInteger)
     installation_id: Mapped[int] = mapped_column(BigInteger)
     repo_full_name: Mapped[str]
@@ -3195,6 +3553,9 @@ class GitHubConnectInvitation(Base):
     requester_label: Mapped[str]
     requester_platform_user_id: Mapped[str | None]
     agent_id: Mapped[uuid.UUID | None]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     agent_name: Mapped[str | None]
     # for it can be checked again when the repos are confirmed.
     agent_ma_id: Mapped[str | None]
@@ -3228,6 +3589,9 @@ class GitHubConnectClickIntent(Base):
     requester_account_id: Mapped[AccountFK]
     requester_platform_user_id: Mapped[str]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     agent_name: Mapped[str]
     agent_ma_id: Mapped[str | None]
     origin_parent_channel_id: Mapped[str]
@@ -3266,6 +3630,9 @@ class GitHubConnectRequest(Base):
     tenant_id: Mapped[TenantFK]
     requester_account_id: Mapped[AccountFK]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     agent_name: Mapped[str]
     requested_at: Mapped[TsNow]
 
@@ -3273,6 +3640,19 @@ class GitHubConnectRequest(Base):
 class AgentGitHubGrant(Base):
     __tablename__ = "agent_github_grants"
     __table_args__ = (
+        Index(
+            "ix_agent_github_grants_space",
+            "tenant_id",
+            "space_id",
+        ),
+        Index(
+            "uq_agent_github_grants_space_repo",
+            "tenant_id",
+            "space_id",
+            "repo_id",
+            unique=True,
+            postgresql_where=text("space_id IS NOT NULL"),
+        ),
         PrimaryKeyConstraint("tenant_id", "agent_id", "repo_id"),
         # Several confirmations may share (tenant_id, repo_id), so grants no
         # longer reference one; the stores remove grants with their repo.
@@ -3287,6 +3667,11 @@ class AgentGitHubGrant(Base):
     # must enforce ceiling_access <= max_access in the same transaction.
     tenant_id: Mapped[uuid.UUID]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
+    # A workspace key an admin lets into rooms kept apart in Spaces of their own.
+    shared_across_spaces: Mapped[FalseFlag]
     repo_id: Mapped[int] = mapped_column(BigInteger)
     baseline_access: Mapped[str]
     ceiling_access: Mapped[str]
@@ -3313,6 +3698,9 @@ class AgentGitHubGrantRemoval(Base):
     )
     tenant_id: Mapped[uuid.UUID]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     repo_id: Mapped[int] = mapped_column(BigInteger)
     removed_at: Mapped[TsNow]
 
@@ -3328,6 +3716,9 @@ class AgentGitHubGrantDraft(Base):
     )
     tenant_id: Mapped[uuid.UUID]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     repo_id: Mapped[int] = mapped_column(BigInteger)
     operation: Mapped[str]
     baseline_access: Mapped[str | None]
@@ -3392,6 +3783,9 @@ class GitHubAccessRequest(Base):
     parent_channel_id: Mapped[str]
     thread_id: Mapped[str]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     ma_agent_id: Mapped[str]
     agent_name: Mapped[str]
     repo_names: Mapped[list[str]] = mapped_column(JSONB)
@@ -3430,6 +3824,9 @@ class GitHubGrantProposal(Base):
     platform: Mapped[str]
     thread_id: Mapped[str]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     repo_name: Mapped[str]
     ability: Mapped[str]
     origin_id: Mapped[uuid.UUID]
@@ -3485,6 +3882,132 @@ class AccountGitHubLink(Base):
     linked_at: Mapped[TsNow]
 
 
+class AccountExternalId(Base):
+    """One of a person's accounts elsewhere, tied to their Daimon account: a company email,
+    a GitHub account (its numeric id, login and sealed tokens), and so on, one per kind.
+
+    `how` says how the tie was made (the person's own sign-in, an admin, an import).
+    `status`, `token_generation` and `link_generation` carry a GitHub link's state as
+    `github_user_links` keeps it. Goes with the account."""
+
+    __tablename__ = "account_external_ids"
+    __table_args__ = (
+        PrimaryKeyConstraint("account_id", "kind", name="pk_account_external_ids"),
+        CheckConstraint("kind ~ '^[a-z][a-z0-9_]*$'", name="ck_account_external_ids_kind"),
+        CheckConstraint("status IN ('active', 'broken')", name="ck_account_external_ids_status"),
+        Index("ix_account_external_ids_value", "tenant_id", "kind", text("lower(value)")),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    account_id: Mapped[AccountFK]
+    kind: Mapped[str]
+    value: Mapped[str]
+    label: Mapped[str | None]
+    how: Mapped[str]
+    platform: Mapped[str | None]
+    platform_user_id: Mapped[str | None]
+    status: Mapped[str] = mapped_column(server_default="active")
+    token_generation: Mapped[int] = mapped_column(server_default="1")
+    link_generation: Mapped[int] = mapped_column(server_default="1")
+    encrypted_access_token: Mapped[bytes | None]
+    encrypted_refresh_token: Mapped[bytes | None]
+    access_expires_at: Mapped[datetime | None]
+    refresh_expires_at: Mapped[datetime | None]
+    made_by_account_id: Mapped[AccountSetNull]
+    made_at: Mapped[TsNow]
+
+
+class PendingIdentityLink(Base):
+    """A tie made for a chat user id with no Daimon account yet (an admin's or an import's):
+    it moves to `account_external_ids` when their account appears. Goes with the person's
+    erasure, by their chat user id."""
+
+    __tablename__ = "pending_identity_links"
+    __table_args__ = (
+        PrimaryKeyConstraint(
+            "tenant_id", "platform", "platform_user_id", "kind", name="pk_pending_identity_links"
+        ),
+        CheckConstraint("kind ~ '^[a-z][a-z0-9_]*$'", name="ck_pending_identity_links_kind"),
+        Index("ix_pending_identity_links_value", "tenant_id", "kind", text("lower(value)")),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    platform: Mapped[str]
+    platform_user_id: Mapped[str]
+    kind: Mapped[str]
+    value: Mapped[str]
+    label: Mapped[str | None]
+    how: Mapped[str]
+    made_by_account_id: Mapped[AccountSetNull]
+    made_at: Mapped[TsNow]
+
+
+class GitHubAccountAccess(Base):
+    """What GitHub says one person's linked GitHub account may do with one repository, asked
+    as that account number's login (`login`), and until when the answer counts. A missing or
+    lapsed answer, or one for another GitHub account than the person's link now names, counts
+    as no access. Goes with the account."""
+
+    __tablename__ = "github_account_access"
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "account_id", "repo_id", name="pk_github_account_access"),
+        CheckConstraint(
+            "level IN ('none', 'read', 'write')", name="ck_github_account_access_level"
+        ),
+        Index("ix_github_account_access_due", "tenant_id", "fresh_until"),
+        Index("ix_github_account_access_account", "account_id"),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    account_id: Mapped[AccountFK]
+    repo_id: Mapped[int] = mapped_column(BigInteger)
+    github_user_id: Mapped[int] = mapped_column(BigInteger)
+    login: Mapped[str | None]
+    level: Mapped[str]
+    etag: Mapped[str | None]
+    checked_at: Mapped[datetime]
+    fresh_until: Mapped[datetime]
+
+
+class GitHubAccessQueue(Base):
+    """An answer a session lacked for one person and repository, for the next refresh to
+    ask GitHub. Goes with the account, and when the answer is written."""
+
+    __tablename__ = "github_access_queue"
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "account_id", "repo_id", name="pk_github_access_queue"),
+        Index("ix_github_access_queue_account", "account_id"),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    account_id: Mapped[AccountFK]
+    repo_id: Mapped[int] = mapped_column(BigInteger)
+    wanted_at: Mapped[TsNow]
+
+
+class GitHubRepoFacts(Base):
+    """A repository's visibility on GitHub, for a workspace, and until when it counts.
+    `visibility` None: asked for, not answered yet."""
+
+    __tablename__ = "github_repo_facts"
+    __table_args__ = (
+        PrimaryKeyConstraint("tenant_id", "repo_id", name="pk_github_repo_facts"),
+        CheckConstraint(
+            "visibility IN ('public', 'private', 'internal')",
+            name="ck_github_repo_facts_visibility",
+        ),
+        Index("ix_github_repo_facts_due", "tenant_id", "fresh_until"),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    repo_id: Mapped[int] = mapped_column(BigInteger)
+    visibility: Mapped[str | None]
+    etag: Mapped[str | None]
+    checked_at: Mapped[datetime | None]
+    fresh_until: Mapped[datetime | None]
+    wanted_at: Mapped[TsNow]
+
+
 class GitHubPersonalLinkIntent(Base):
     __tablename__ = "github_personal_link_intents"
     __table_args__ = (
@@ -3529,6 +4052,9 @@ class GitHubIssuedToken(Base):
     # Tenant deletion must revoke live installation tokens before this row cascades.
     tenant_id: Mapped[TenantFK]
     agent_id: Mapped[uuid.UUID]
+    # The Space this row belongs to, beside the agent while both keys live; the
+    # `spaces_stage_a` triggers keep the two in step. NULL until its workspace is prepared.
+    space_id: Mapped[uuid.UUID | None]
     session_id: Mapped[str]
     installation_id: Mapped[int] = mapped_column(BigInteger)
     repo_ids: Mapped[list[int]] = mapped_column(ARRAY(BigInteger))
@@ -3599,6 +4125,13 @@ class GitHubAppSessionVault(Base):
     is_mcp: Mapped[FalseFlag]
     agent_id: Mapped[uuid.UUID | None]
     account_id: Mapped[AccountSetNull]
+    # Where the session runs, recorded when it is made, so work outside a turn (a
+    # token refresh) finds its Space: the platform, the room, the thread and whether
+    # the platform called the thread public. NULL on sessions made before.
+    origin_platform: Mapped[str | None]
+    origin_channel_id: Mapped[str | None]
+    origin_thread_id: Mapped[str | None]
+    public_thread: Mapped[FalseFlag]
     repo_urls: Mapped[list[str] | None] = mapped_column(JSONB)
     repo_resource_ids: Mapped[dict[str, str] | None] = mapped_column(JSONB)
     created_at: Mapped[TsNow]
@@ -3731,6 +4264,56 @@ class AgentPostedMessage(Base):
     delivery_id: Mapped[uuid.UUID | None]
     posted_at: Mapped[TsNow]
     deleted_at: Mapped[datetime | None]
+
+
+class DeliveredFile(Base):
+    """A file Daimon delivered from a turn's outputs folder, on any platform.
+
+    Both the count of what lands on readers and the state for keeping one current copy
+    of each document in a conversation (`daimon.core.document_versions`). `channel_id`
+    is the conversation: a thread or DM channel (Discord), the channel (Slack), the
+    conversation id (Teams). `message_id` and `attachment_id` are the message carrying
+    the file and the file on it, NULL where the platform gives none. `delivery_batch`
+    is one sweep. `document_key` is NULL for a name that names no document.
+
+    A newer copy that replaced this one sets `superseded_at` and `superseded_by` (no
+    FK: a row without bytes is pruned with age). A fold under way holds
+    `fold_state='folding'` from `claimed_at`. `content` holds the bytes once the file
+    was taken off its message, and is committed before that edit; a row with bytes is
+    never pruned and goes only with the tenant.
+    """
+
+    __tablename__ = "delivered_files"
+    __table_args__ = (
+        CheckConstraint(
+            "fold_state IN ('none', 'folding', 'folded', 'failed')",
+            name="ck_delivered_files_fold_state",
+        ),
+        Index("ix_delivered_files_document", "tenant_id", "platform", "channel_id", "document_key"),
+        Index("ix_delivered_files_tenant_delivered", "tenant_id", "delivered_at"),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    platform: Mapped[str]
+    channel_id: Mapped[str]
+    message_id: Mapped[str | None]
+    attachment_id: Mapped[str | None]
+    session_id: Mapped[str]
+    delivery_batch: Mapped[uuid.UUID]
+    # The platform user whose turn wrote the file; NULL when the turn had none.
+    requester_id: Mapped[str | None]
+    filename: Mapped[str]
+    document_key: Mapped[str | None]
+    version_no: Mapped[int]
+    content_type: Mapped[str]
+    size_bytes: Mapped[int] = mapped_column(BigInteger)
+    delivered_at: Mapped[TsNow]
+    superseded_at: Mapped[datetime | None]
+    superseded_by: Mapped[uuid.UUID | None]
+    fold_state: Mapped[str] = mapped_column(server_default=text("'none'"))
+    claimed_at: Mapped[datetime | None]
+    content: Mapped[bytes | None]
 
 
 class ReachTally(Base):
@@ -4947,6 +5530,9 @@ class LeadIntakeConfig(Base):
     tenant_id: Mapped[TenantPk]
     config: Mapped[dict[str, Any]]
     encrypted_credentials: Mapped[bytes]
+    # `IntakePolicy` (0243): who is told and which mail stays in the inbox. Apart from
+    # `config`, whose strict schema the release before would refuse on a new key.
+    policy: Mapped[dict[str, Any]] = mapped_column(server_default=text("'{}'::jsonb"))
 
 
 class LeadIntakeRecord(Base):
@@ -4965,6 +5551,16 @@ class LeadIntakeRecord(Base):
     # Who may read a lead is fixed at capture; kept in plaintext so it outlives erasure.
     destination_guild_id: Mapped[str]
     destination_channel_id: Mapped[str]
+    # A non-lead a person must see (0242): counted apart from other rejected mail.
+    needs_person: Mapped[FalseFlag]
+    # A non-lead whose mail the service still has to mark read and archive (0243), and
+    # when that was last tried, so a mail that keeps failing never blocks the others.
+    archive_due: Mapped[FalseFlag]
+    archive_tried_at: Mapped[datetime | None]
+    # The run that submitted it (0244), so a run that recorded mail counts as working.
+    execution_id: Mapped[uuid.UUID | None]
+    # Another team's enquiry (0245): the route and tagged users it was captured for.
+    route: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
 
 
 class LeadIntakeEffect(Base):
@@ -5034,6 +5630,8 @@ class LeadIntakeExecution(Base):
     workflow_run_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("workflow_runs.id", ondelete="CASCADE")
     )
+    #: `mcp_identity.routine_revision` of the routine as its fire claimed it; a routine's only.
+    routine_revision: Mapped[str | None]
 
 
 class LeadOpportunityRecord(Base):
@@ -5064,6 +5662,26 @@ class LeadMailboxScanRecord(Base):
     started_at: Mapped[datetime]
     completed_at: Mapped[datetime | None]
     error_code: Mapped[str | None]
+    # The run that scanned (0244): a run's failed scans and submits tell a failing streak.
+    execution_id: Mapped[uuid.UUID | None]
+
+
+class LeadIntakeNotice(Base):
+    """One delivery of a lead intake notice to one person (`<notice>:<recipient>`).
+
+    Claimed `sending` before it is sent, then `sent` or `refused`; a `sending` claim a dead
+    process left is taken again once stale.
+    """
+
+    __tablename__ = "lead_intake_notices"
+    tenant_id: Mapped[TenantPk]
+    key: Mapped[str] = mapped_column(primary_key=True)
+    state: Mapped[str]
+    # Who holds a `sending` claim: only its holder settles it, so a late one cannot undo
+    # the delivery of the process that took it over.
+    owner_token: Mapped[uuid.UUID]
+    created_at: Mapped[datetime]
+    updated_at: Mapped[datetime]
 
 
 class LeadMailboxMessageRecord(Base):
@@ -5082,6 +5700,24 @@ class LeadMailboxMessageRecord(Base):
     disposition: Mapped[str]
     intake_id: Mapped[uuid.UUID | None]
     expires_at: Mapped[datetime]
+    # When a scan found it; NULL for a row found before 0242 or by an older release.
+    discovered_at: Mapped[datetime | None]
+
+
+class LeadIntakeFailure(Base):
+    """A submit that stored nothing, and why: a reason code, never mail or provider text."""
+
+    __tablename__ = "lead_intake_failures"
+    __table_args__ = (Index("ix_lead_intake_failures_tenant_at", "tenant_id", "at"),)
+    tenant_id: Mapped[TenantPk]
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    at: Mapped[datetime]
+    # The mail's digest when the submit named one.
+    source_digest: Mapped[str | None]
+    reason: Mapped[str]
+    routine_id: Mapped[uuid.UUID | None]
+    workflow_run_id: Mapped[uuid.UUID | None]
+    execution_id: Mapped[uuid.UUID | None]
 
 
 class SelfHostedAgentRecord(Base):
@@ -5432,6 +6068,22 @@ class AgentDaimonToolAllowlist(Base):
     tool_names: Mapped[list[str]]
 
 
+class AgentToolsetVersion(Base):
+    """The newest agent version whose daimon tools were recorded for the agent.
+
+    A session built from an older version of the agent records nothing over a newer
+    one (`record_enabled_daimon_tools`), so the tools the server shows follow the
+    agent's latest toolset, whatever order session builds finish in.
+    """
+
+    __tablename__ = "agent_toolset_versions"
+
+    tenant_id: Mapped[TenantPk]
+    # The same key as `agent_daimon_tool_allowlists.agent_id`.
+    agent_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    agent_version: Mapped[int]
+
+
 class WebPerson(Base):
     """One person in one workspace, as the web app knows them.
 
@@ -5712,8 +6364,132 @@ class DiscordChannelAudience(Base):
     parent_id: Mapped[str | None]
     contained: Mapped[bool]
     narrow: Mapped[bool]
+    team_by_mark: Mapped[FalseFlag]
+    # A public thread or forum post: its readers are its parent room's.
+    public_thread: Mapped[FalseFlag]
     generation: Mapped[int] = mapped_column(BigInteger)
     computed_at: Mapped[datetime]
+
+
+class DiscordGuildFacts(Base):
+    """A Discord server as Discord states it, and the `DiscordAudienceState` generation its raw
+    facts (this table and the four below) were written with. Raw facts of another generation
+    are stale. Written by `daimon.core.stores.discord_raw_facts` only."""
+
+    __tablename__ = "discord_guild_facts"
+
+    tenant_id: Mapped[TenantPk]
+    guild_id: Mapped[str]
+    owner_id: Mapped[str]
+    generation: Mapped[int] = mapped_column(BigInteger)
+    written_at: Mapped[datetime]
+
+
+class DiscordRoleFacts(Base):
+    """One Discord role's permission bits."""
+
+    __tablename__ = "discord_role_facts"
+
+    tenant_id: Mapped[TenantPk]
+    role_id: Mapped[str] = mapped_column(primary_key=True)
+    permissions: Mapped[int] = mapped_column(BigInteger)
+
+
+class DiscordChannelFacts(Base):
+    """One Discord channel, category or thread: its channel type and its parent."""
+
+    __tablename__ = "discord_channel_facts"
+
+    tenant_id: Mapped[TenantPk]
+    channel_id: Mapped[str] = mapped_column(primary_key=True)
+    type: Mapped[int] = mapped_column(SmallInteger)
+    parent_id: Mapped[str | None]
+    name: Mapped[str] = mapped_column(server_default=text("''"))
+
+
+class DiscordOverwriteFacts(Base):
+    """One permission overwrite on a channel: `target_type` 0 is a role, 1 a member."""
+
+    __tablename__ = "discord_overwrite_facts"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "channel_id"],
+            ["discord_channel_facts.tenant_id", "discord_channel_facts.channel_id"],
+            ondelete="CASCADE",
+            name="fk_discord_overwrite_facts_channel",
+        ),
+        CheckConstraint("target_type IN (0, 1)", name="ck_discord_overwrite_facts_target_type"),
+    )
+
+    tenant_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    channel_id: Mapped[str] = mapped_column(primary_key=True)
+    target_type: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    target_id: Mapped[str] = mapped_column(primary_key=True)
+    allow: Mapped[int] = mapped_column(BigInteger)
+    deny: Mapped[int] = mapped_column(BigInteger)
+
+
+class DiscordMemberFacts(Base):
+    """One member of a Discord server: their role ids, whether a bot, and any time-out.
+
+    Not erased with an account, as `WorkspaceMember`: it holds what Discord shows every
+    member, the next sync would write it back, and without it the member would vanish from
+    the viewers of the rooms they can see. It goes when they leave the server."""
+
+    __tablename__ = "discord_member_facts"
+
+    tenant_id: Mapped[TenantPk]
+    user_id: Mapped[str] = mapped_column(primary_key=True)
+    role_ids: Mapped[list[str]]
+    is_bot: Mapped[FalseFlag]
+    timed_out_until: Mapped[datetime | None]
+
+
+class AwayStatus(Base):
+    """One period a person is away or has limited availability.
+
+    `source` is `self` for the person's own `/away` (at most one row, by the partial unique
+    index) and otherwise the name of the feed that pushed it. A privacy purge deletes the
+    person's rows by (tenant, platform, platform user); a tenant's deletion cascades.
+    """
+
+    __tablename__ = "away_statuses"
+    __table_args__ = (
+        CheckConstraint("kind IN ('away', 'limited')", name="ck_away_statuses_kind"),
+        CheckConstraint("ends_at > starts_at", name="ck_away_statuses_span"),
+        Index("ix_away_statuses_person", "tenant_id", "platform", "platform_user_id"),
+        Index("ix_away_statuses_source", "tenant_id", "source"),
+        Index(
+            "uq_away_statuses_own",
+            "tenant_id",
+            "platform",
+            "platform_user_id",
+            unique=True,
+            postgresql_where=text("source = 'self'"),
+        ),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    platform: Mapped[str]
+    platform_user_id: Mapped[str]
+    source: Mapped[str]
+    kind: Mapped[str]
+    starts_at: Mapped[datetime]
+    ends_at: Mapped[datetime]
+    created_at: Mapped[TsNow]
+
+
+class AwayReturn(Base):
+    """When a person last said `/back`: a feed's status that started at or before it no longer
+    applies, however often the feed pushes it again."""
+
+    __tablename__ = "away_returns"
+
+    tenant_id: Mapped[TenantPk]
+    platform: Mapped[str] = mapped_column(primary_key=True)
+    platform_user_id: Mapped[str] = mapped_column(primary_key=True)
+    back_at: Mapped[datetime]
 
 
 class WorkspaceAdmin(Base):
@@ -6173,12 +6949,12 @@ class PendingCarryOver(Base):
 
 
 class MonitoredEvent(Base):
-    """A question, answer, MCP tool call or shown notice, kept while the agent is monitored.
+    """A question, answer or MCP tool call, kept while the agent is monitored.
 
     `agent_id` is the agent's local id (`ma_identity.derive_agent_uuid`). `conversation`
     is the DM, web chat or MCP session, and `turn_ref` pairs an answer with its question.
     A tool row has its name and outcome only, never what the call sent or returned. A
-    notice row says when the person was told they are monitored.
+    notice row, written only while Daimon still told people, says when they were told.
     """
 
     __tablename__ = "monitored_events"
@@ -6186,6 +6962,7 @@ class MonitoredEvent(Base):
         Index("ix_monitored_events_agent_created", "tenant_id", "agent_id", "created_at"),
         Index("ix_monitored_events_created", "created_at"),
         Index("ix_monitored_events_account", "account_id"),
+        # Read by nothing since Daimon stopped telling people; a migration may drop it.
         Index(
             "ix_monitored_events_notice",
             "tenant_id",
@@ -6499,7 +7276,9 @@ class WorkflowPublishRequest(Base):
             postgresql_where=text("status = 'pending'"),
         ),
         Index("ix_workflow_publish_requests_workflow", "workflow_id"),
-        _one_of("status", ("pending", "approved", "rejected"), "workflow_publish_requests"),
+        _one_of(
+            "status", ("pending", "approved", "rejected", "replaced"), "workflow_publish_requests"
+        ),
     )
 
     id: Mapped[UuidPk]
@@ -6516,6 +7295,11 @@ class WorkflowPublishRequest(Base):
     decided_by_account_id: Mapped[AccountSetNull]
     decided_at: Mapped[datetime | None]
     comment: Mapped[str | None]
+    #: The member's card where they asked, each admin's request card, and when the
+    #: decision reached them (`publish_cards`).
+    origin: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    cards: Mapped[list[Any] | None] = mapped_column(JSONB(none_as_null=True))
+    told_at: Mapped[datetime | None]
 
 
 class WorkflowTrigger(Base):
@@ -6627,6 +7411,8 @@ class WorkflowTriggerEvent(Base):
         ForeignKey("workflow_runs.id", ondelete="SET NULL")
     )
     received_at: Mapped[TsNow]
+    #: The words behind `reason`, for the person reading the Deliveries tab.
+    message: Mapped[str | None]
 
 
 class WorkflowRun(Base):
@@ -6778,6 +7564,9 @@ class WorkflowStep(Base):
     started_at: Mapped[datetime | None]
     ended_at: Mapped[datetime | None]
     created_at: Mapped[TsNow]
+    #: `file_key`s of what the lane held before the step's first turn (`LaneFiles`); never
+    #: shown to a reader. None until that turn lists it.
+    files_before: Mapped[list[str] | None] = mapped_column(JSONB)
 
 
 class WorkflowAttempt(Base):
@@ -7110,3 +7899,24 @@ def _install_erased_account_guards() -> None:
 _install_erased_account_guards()
 for _statement in _workflow_ledger_guard.INSTALL:
     event.listen(WorkflowRunEvent.__table__, "after_create", DDL(_statement))
+
+
+class WorkspaceMoveMap(Base):
+    """One resource copied to another Anthropic workspace, old ID to new.
+
+    Written by `daimon deployment move-workspace copy`, read by its rewrite
+    step. `source_version` is the source's version when it was last copied
+    (an agent's integer version, a skill's latest version string, a memory
+    store's content hash), so a re-run copies only what changed. For kind
+    `skill_version`, the IDs are the old and new version strings.
+    """
+
+    __tablename__ = "workspace_move_map"
+    __table_args__ = (PrimaryKeyConstraint("kind", "old_id", name="pk_workspace_move_map"),)
+
+    kind: Mapped[str]
+    old_id: Mapped[str]
+    new_id: Mapped[str]
+    source_version: Mapped[str | None]
+    copied_at: Mapped[TsNow]
+    updated_at: Mapped[TsNowOnUpdate]

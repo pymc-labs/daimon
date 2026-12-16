@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.core.features.snapshot import FeatureSnapshot
+    from daimon.core.outside_access import RoomReaders
     from daimon.core.turn_hold import TurnHold
     from daimon.core.workflows.context import WorkflowContext
 
@@ -349,6 +350,15 @@ PAGE_SENTENCE = (
 )
 ROUTINE_WEB_SENTENCE = " Web links: web.url or a tool result's web_url; never any other."
 
+#: Who besides the team can view the channel (`render_turn_origin`'s `room_readers`).
+WHO_CAN_VIEW: dict[str, str] = {
+    "outside": "People outside your organisation can view this channel.",
+    "outside_counted_as_team": (
+        "People here without an internal role can view this channel."
+        " An admin counts them as your team here."
+    ),
+}
+
 
 def render_turn_origin(
     origin: TurnOriginRow,
@@ -365,6 +375,7 @@ def render_turn_origin(
     page: PageOrigin | None = None,
     workflow: WorkflowContext | None = None,
     daimon_tools: bool = True,
+    room_readers: RoomReaders | None = None,
 ) -> str:
     """Render server-provided location and identity separately from user history.
 
@@ -415,6 +426,10 @@ def render_turn_origin(
     `page` is the artifact page the message was sent from, for a viewer's ask thread.
     `workflow` is the workflow the person has open in the web app (Ask Daimon), with the
     node they selected; its name is theirs and is clipped and JSON-encoded like the rest.
+
+    `room_readers` says that people with no internal role can view the channel, and whether
+    an admin counts them as team there (`daimon.core.outside_access.room_cue`): one fixed
+    sentence under `who_can_view`, never a name or a count.
     """
     if features is not None and not features.on("web_awareness"):
         web = None
@@ -448,6 +463,8 @@ def render_turn_origin(
     if words is not None:
         controls["words"] = words
     controls["effective_role"] = "admin" if effective_is_admin else "user"
+    if room_readers is not None:
+        controls["who_can_view"] = WHO_CAN_VIEW[room_readers]
     if session_state is not None:
         controls["session_state"] = {
             "state": session_state.state,

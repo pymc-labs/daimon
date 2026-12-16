@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import discord
 from daimon.adapters.discord.checks import require_manage_guild
+from daimon.core.discord_card import component_text
 
 _ROUTINES_HANDOVER = "Please open `/routines` to review this server’s scheduled routines."
 
@@ -89,7 +90,7 @@ async def test_require_manage_guild_rejects_member_without_perms() -> None:
         if call_args.kwargs.get("ephemeral") is None
         else call_args.kwargs.get("ephemeral") is True
     ), "non-admin member rejected ephemerally"
-    sent_msg = call_args.kwargs["embed"].description
+    sent_msg = "\n".join(component_text(call_args.kwargs["view"].to_components()))
     assert _ROUTINES_HANDOVER in sent_msg, "rejection message must be sent on rejection"
     assert not interaction._inner_called, (
         "non-admin member rejected ephemerally — inner fn not called"

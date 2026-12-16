@@ -77,6 +77,7 @@ def test_every_feature_is_well_formed(spec: FeatureSpec) -> None:
 
 
 _PRE_AGENT = "read before the turn's agent is chosen, so it stops at the channel"
+_STAGED = "a server admin's staged switch, for the whole server or one workspace"
 _NARROWED: dict[str, str] = {
     "approvals": "set in the access policy; only a live native platform admin changes it",
     "guidance": "provision: applied when an agent is saved or synced, with no channel or thread",
@@ -88,6 +89,7 @@ _NARROWED: dict[str, str] = {
     "thread_auto_archive": "read when a thread opens for its agent, before the thread exists",
     "status_reactions": "read per message and agent, before a thread setting could apply",
     "protected_notice_reaction": "read when a mention is refused, before a thread is chosen",
+    "away_reaction": "read per message in the room it was posted, with no agent chosen",
     "answer_bots": "read per message and agent, before a thread setting could apply",
     "budget_notices": "read when a turn is refused for budget, before an agent or thread resolves",
     "cost_footer": "read by the finished-turn footer, which has no deployment settings or agent",
@@ -101,6 +103,9 @@ _NARROWED: dict[str, str] = {
     "dm_completion_pings": "a workspace policy for DMs, which have no channel or thread to choose",
     "thread_new": "read when /new runs, before an agent is chosen",
     "audience_hold": "a server admin's choice, read at admission once for the whole server",
+    "spaces": _STAGED,
+    "history_search": _STAGED,
+    "builtin_integrations": _STAGED,
     "dm_history_depth": "DMs have no channel or thread; an agent and its workspace set the memory",
     "dm_debounce_seconds": "read before any agent is chosen, so only the workspace sets it",
     "tool_safety": "operator-only security switch",
@@ -118,6 +123,7 @@ _NARROWED: dict[str, str] = {
     "long_jobs_max_usd": "checked when a job starts, from its workspace and agent",
     "long_jobs_max_deadline": "checked when a job starts, from its workspace and agent",
     "callback_watch_lifetime": "a server admin's limit, read when a callback watch is made",
+    "document_versions": "a server's choice for all its threads, read when an answer's files land",
     "daily_model_cap": "counts the team's spend, so a workspace or agent limit",
     "conversation_retention": "a workspace's record policy, swept with no agent or thread",
     "thread_providers": "an agent owner's consent, checked when a conversation's model is picked",
@@ -126,6 +132,7 @@ _NARROWED: dict[str, str] = {
     "routine_sandbox_tools": "an admin's opt-in for routine runs, so a workspace, agent or routine",
     "routine_result_header": "read when a routine posts, which has no thread; the routine sets its own",
     "github_follow_org": "an admin's choice for one agent, read by the GitHub repo refresh",
+    "github_user_access": _STAGED,
     "model_reactions": "a workspace or agent display choice, read when the turn starts",
     "tool_server_names": "a workspace or agent display choice, read when the turn starts",
     "turn_time_limit": "a workspace or agent limit, read once when the turn starts",
@@ -659,6 +666,7 @@ _CONFIG_SWITCHES: dict[str, str] = {
     "HarnessAuthBinding.auth_mode": _SHAPE,
     "SignedIdentityServer.requester_meta": _SHAPE,
     "SignedIdentityServer.agent_chat_requester": _SHAPE,
+    "SignedIdentityServer.agent_chat_claims": _SHAPE,
     "SignedIdentityServer.routine_claims": _SHAPE,
     "SignedIdentityServer.wake_claims": _SHAPE,
     "SignedIdentityServer.dm_routine_claims": _SHAPE,

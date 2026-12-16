@@ -9,6 +9,7 @@ Executors (agent steps, actions, code; M2 onwards) plug in through `StepExecutor
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -16,9 +17,12 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Final, Literal, Protocol
 
+import structlog
 from daimon.core import delivery as delivery_loop
-from daimon.core.config import Settings
+from daimon.core.billing_panel import fmt_usd
+from daimon.core.config import DirectMessagePolicy, Settings
 from daimon.core.lead_intake_execution import lane_grant
+from daimon.core.routine_files import files_cut_note
 from daimon.core.stores import (
     workflow_deliveries,
     workflow_runs,
@@ -27,8 +31,8 @@ from daimon.core.stores import (
     workflows,
 )
 from daimon.core.stores.workflow_run_events import NewEvent, append_events, posted_links
-from daimon.core.stores.workflow_runs import RunRow, StepRow, StepWrite
-from daimon.core.workflows import asks, board, callbacks, delivery, engine
+from daimon.core.stores.workflow_runs import AttemptRow, RunRow, StepRow, StepWrite
+from daimon.core.workflows import asks, board, callbacks, delivery, engine, run_views
 from daimon.core.workflows.asks import Ask
 from daimon.core.workflows.clock import add_duration, run_times
 from daimon.core.workflows.endings import (
@@ -44,9 +48,15 @@ from daimon.core.workflows.endings import run_channel as run_channel
 from daimon.core.workflows.engine import Event, Outcome, RunEnd, RunFacts, StepView, Transition
 from daimon.core.workflows.expressions import ExpressionError, evaluate, render
 from daimon.core.workflows.graph import ancestors
-from daimon.core.workflows.items import ItemState, item_label, items_next, items_problem
+from daimon.core.workflows.items import (
+    ItemState,
+    item_label,
+    items_next,
+    items_problem,
+    items_waiting,
+)
 from daimon.core.workflows.lanes import agent_of, lane_key
-from daimon.core.workflows.preflight import Cleared, Place, Refusal, check
+from daimon.core.workflows.preflight import GATE_REASONS, Cleared, Place, Refusal, check
 from daimon.core.workflows.run_views import hides_output, secret_steps
 from daimon.core.workflows.spec import (
     ActionNode,
@@ -59,8 +69,10 @@ from daimon.core.workflows.spec import (
     parse_spec,
     private_steps,
 )
-from daimon.core.workflows.state import STATE_LIMIT, reads_of
+from daimon.core.workflows.state import STATE_LIMIT, merged, reads_of
+from daimon.core.workflows.step_errors import classify_step_error
 from daimon.core.workflows.taint import Catalog, SkillPin, catalog_of
+from daimon.core.workflows.unattended import may_run_again
 from pydantic import JsonValue
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -79,11 +91,12 @@ _MESSAGE_LIMIT: Final = 500
 #: How long a webhook's dedupe stub outlives its payload: senders redeliver within days.
 REPLAY_WINDOW: Final = timedelta(days=30)
 _SWEEP_BATCH: Final = 500
+log = structlog.get_logger(__name__)
 _ASK_STEP_CANCELLED: Final = "Closed: this step was cancelled."
 #: Runs a key may queue behind its active ones.
 QUEUE_LIMIT: Final = 100
 #: How many runs deep a chain of event or call starts may go.
-MAX_CHAIN_DEPTH: Final = 3
+MAX_CHAIN_DEPTH: Final = workflow_runs.MAX_CHAIN_DEPTH
 
 
 def account_actor(account_id: uuid.UUID) -> str:
@@ -105,6 +118,8 @@ class Start:
     untrusted_inputs: bool = False
     label: str | None = None
     budget_usd: Decimal | None = None
+    #: A ceiling on the run's budget: what a calling run and its step have left.
+    budget_cap: Decimal | None = None
     pinned: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
     #: The run the pinned outputs came from, for the run page.
     pinned_from: uuid.UUID | None = None
@@ -119,6 +134,8 @@ class Start:
     origin: dict[str, Any] | None = None
     #: A test run's library skills, pinned as a publish would (`catalog.spec_skills`).
     skills: dict[str, dict[str, str]] | None = None
+    #: The starter can resume the workflow (its owner or an admin), so a pause says to do that.
+    may_resume: bool = False
 
 
 @dataclass(frozen=True)
@@ -156,6 +173,8 @@ class Park:
     next_check_at: datetime | None = None
     #: What the wait posts on chat (an approval's DMs or thread).
     ask: Ask | None = None
+    #: `step.warning`s to log once the wait opens (files or people an approval left out).
+    warnings: tuple[dict[str, JsonValue], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -183,6 +202,17 @@ def node_of(spec: Spec, step: StepRow) -> AnyNode:
     return node.do if isinstance(node, ForEachNode) and step.item_index is not None else node
 
 
+def _log_refused(event: str, run: RunRow, reason: str | None, *, step: StepRow) -> None:
+    """A preflight or budget rule stopped a step: the rule, never the message text."""
+    log.warning(
+        event,
+        run_id=str(run.id),
+        workflow_id=str(run.workflow_id),
+        step=key_of(step),
+        reason=reason,
+    )
+
+
 def step_budget(spec: Spec, node: AnyNode) -> Decimal | None:
     """The step's `budget_usd`, else the workflow's `defaults.budget_usd`."""
     own = None if isinstance(node, FinishNode) else node.budget_usd
@@ -195,7 +225,9 @@ def over_step_budget(spec: Spec, step: StepRow) -> engine.Failed | None:
     budget = step_budget(spec, node_of(spec, step))
     if budget is None or step.cost_usd < budget:
         return None
-    return engine.Failed("gate", f"The step spent its ${budget} budget.", reason="step_over_budget")
+    return engine.Failed(
+        "gate", f"The step spent its {fmt_usd(budget)} budget.", reason="step_over_budget"
+    )
 
 
 def _kind_of(spec: Spec, key: str) -> str:
@@ -236,6 +268,10 @@ class Loaded:
     steps: list[StepRow]
     facts: RunFacts
     catalog: Catalog | None = None
+    # The deprecated env DM policy, for the failure notice's choice of DMs.
+    dm_policies: Mapping[uuid.UUID, DirectMessagePolicy] = field(
+        default_factory=dict[uuid.UUID, DirectMessagePolicy]
+    )
 
     def views(self) -> list[StepView]:
         return [_view(s) for s in self.steps]
@@ -322,6 +358,7 @@ async def _load(session: AsyncSession, settings: Settings, run: RunRow, now: dat
         trigger={"kind": run.trigger_kind, "key": run.trigger_key},
         now=now,
         max_steps=_max_steps(spec, settings),
+        max_items=settings.workflows.max_items,
         private_steps=private_steps(spec),
         pinned={
             n: StepView(n, 1, "succeeded", route=p.get("route"), output=p.get("output"))
@@ -331,7 +368,7 @@ async def _load(session: AsyncSession, settings: Settings, run: RunRow, now: dat
     steps = await workflow_runs.list_steps(session, run.id)
     pins = {k: SkillPin.model_validate(v) for k, v in skills.items()}
     catalog = catalog_of(settings.tool_safety, agent_tools, pins or None)
-    return Loaded(run, workflow, spec, steps, facts, catalog)
+    return Loaded(run, workflow, spec, steps, facts, catalog, settings.direct_message_policies)
 
 
 def lane_of(work: StepWork) -> str:
@@ -363,6 +400,47 @@ async def lane_step(
     )
 
 
+async def _running_run(
+    session: AsyncSession, *, tenant_id: uuid.UUID, run_id: uuid.UUID
+) -> RunRow | None:
+    """The tenant's run while it runs: the first half of the lane rule (`lane_attempt`)."""
+    run = await workflow_runs.get_run(session, run_id, tenant_id=tenant_id)
+    return run if run is not None and run.status == "running" else None
+
+
+async def lane_attempt(
+    session: AsyncSession, run: RunRow, spec: Spec, execution_id: uuid.UUID | None
+) -> tuple[StepRow, AttemptRow] | None:
+    """The agent step running in the lane of `execution_id` (`lane_step`) with its running
+    attempt; None when either is missing. A running run (`_running_run`) and this are the one
+    rule both `running_agent_work` and `running_agent_node` find a credential's step by."""
+    step = await lane_step(session, run, spec, execution_id)
+    attempt = await workflow_runs.running_attempt(session, step.id) if step else None
+    return None if step is None or attempt is None else (step, attempt)
+
+
+async def running_agent_node(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    run_id: uuid.UUID,
+    execution_id: uuid.UUID | None,
+) -> AgentNode | None:
+    """The node of the agent step `running_agent_work` finds, read from the run, its spec, its
+    steps and items and the attempt only, without the workflow, facts, places and catalogue a
+    step's decider needs. Daimon's server lists a step's tools by it on each `tools/list`."""
+    run = await _running_run(session, tenant_id=tenant_id, run_id=run_id)
+    if run is None:
+        return None
+    spec = await spec_of(session, run)
+    found = await lane_attempt(session, run, spec, execution_id)
+    if found is None:
+        return None
+    node = node_of(spec, found[0])
+    assert isinstance(node, AgentNode), "`lane_step` finds only agent steps"
+    return node
+
+
 async def running_agent_work(
     session: AsyncSession,
     settings: Settings,
@@ -371,16 +449,16 @@ async def running_agent_work(
     run_id: uuid.UUID,
     execution_id: uuid.UUID | None,
 ) -> tuple[StepWork, uuid.UUID] | None:
-    """The agent step attempt running in the lane of `execution_id` (`lane_step`), as its
+    """The agent step attempt running in the lane of `execution_id` (`lane_attempt`), as its
     executor got it but with no expression context, and the attempt's id."""
-    run = await workflow_runs.get_run(session, run_id, tenant_id=tenant_id)
-    if run is None or run.status != "running":
+    run = await _running_run(session, tenant_id=tenant_id, run_id=run_id)
+    if run is None:
         return None
     loaded = await _load(session, settings, run, datetime.now(UTC))
-    step = await lane_step(session, run, loaded.spec, execution_id)
-    attempt = await workflow_runs.running_attempt(session, step.id) if step else None
-    if step is None or attempt is None:
+    found = await lane_attempt(session, run, loaded.spec, execution_id)
+    if found is None:
         return None
+    step, attempt = found
     work = StepWork(
         run,
         step,
@@ -392,6 +470,20 @@ async def running_agent_work(
         loaded.catalog,
     )
     return work, attempt.id
+
+
+def _state_too_large(state: Mapping[str, JsonValue]) -> str:
+    """The saved state's size and its largest keys, so the author knows what to trim."""
+
+    def kb(value: object) -> int:
+        return -(-len(json.dumps(value, ensure_ascii=False).encode()) // 1024)
+
+    largest = sorted(state, key=lambda k: kb(state[k]), reverse=True)[:3]
+    keys = ", ".join(f"{k} ({kb(state[k])} KB)" for k in largest)
+    return (
+        f"The saved state would be {kb(state)} KB, over its {STATE_LIMIT // 1024} KB. "
+        f"Largest keys: {keys}."
+    )
 
 
 async def _workflow_facts(
@@ -480,10 +572,24 @@ async def _apply(
     rows = await workflow_runs.list_steps(session, run.id)
     events = list(before) + list(transition.events)
     if loaded.spec.card is not None:
-        card = board.render_card(loaded.spec, [_view(r) for r in rows], loaded.facts, now=now)
+        card, broken = board.render_card(
+            loaded.spec, [_view(r) for r in rows], loaded.facts, now=now
+        )
         await workflow_runs.update_run(session, run.id, card=card)
+        # Said once: a field that was already blank on the last card is not said again.
+        events += [
+            Event(
+                engine.STEP_WARNING,
+                None,
+                engine.card_warning(name, why),
+            )
+            for name, why in broken.items()
+            if (run.card or {}).get(name, "") is not None
+        ]
     end = transition.end
     for e in events:
+        if e.type == engine.STEP_WARNING:
+            log_after_commit(session, "workflow.step.warning", run, warning=e.data.get("warning"))
         if e.type == "step.failed" and e.step:
             log_after_commit(
                 session,
@@ -492,6 +598,7 @@ async def _apply(
                 step=e.step,
                 kind=_kind_of(loaded.spec, e.step),
                 error_class=e.data.get("error_class"),
+                reason=e.data.get("reason"),
                 mode=run.mode,
             )
     for r in rows:
@@ -510,7 +617,7 @@ async def _apply(
         )
         if saved is None:
             # The run's own `run.succeeded` is replaced, so the ledger shows one ending.
-            message = f"The saved state would pass {STATE_LIMIT // 1024} KB"
+            message = _state_too_large(merged(loaded.workflow.state, end.state))
             end = RunEnd("failed", reason="state_too_large", message=message, step=end.step)
             events = [e for e in events if e.type != "run.succeeded"]
             events.append(Event("run.failed", end.step, {"reason": end.reason, "message": message}))
@@ -540,10 +647,11 @@ async def _apply(
             if end.status in ("failed", "timed_out"):
                 report_after_commit(session, run, end.reason or end.status)
     else:
-        projected = engine.project_status([_view(r) for r in rows])
+        rows_now = await _with_waiting_items(session, loaded.spec, rows)
+        projected = engine.project_status([_view(r) for r in rows_now])
         status, reason = projected or ("running", None)
         if status == "waiting" and reason is None:
-            reason = next((r.waiting_reason for r in rows if r.status == "waiting"), "unknown")
+            reason = next((r.waiting_reason for r in rows_now if r.status == "waiting"), "unknown")
         if (status, reason) != (run.status, run.waiting_reason):
             if status == "waiting":
                 events.append(Event("run.waiting", None, {"reason": reason}))
@@ -594,6 +702,28 @@ async def _close_asks(
             await asks.queue_updates(session, wait, _ASK_STEP_CANCELLED)
 
 
+async def _with_waiting_items(
+    session: AsyncSession, spec: Spec, rows: Sequence[StepRow]
+) -> Sequence[StepRow]:
+    """The steps as the run's status reads them: a running For each whose items all wait
+    on people or events waits too, with its items' reason, so the run reads waiting."""
+    fan = [
+        r
+        for r in rows
+        if r.status == "running" and isinstance(spec.nodes.get(r.node_id), ForEachNode)
+    ]
+    if not fan:
+        return rows
+    items = await workflow_runs.list_items(session, run_id=fan[0].run_id)
+    out: list[StepRow] = []
+    for r in rows:
+        mine = [i for i in items if i.parent_step_id == r.id]
+        if r in fan and (reason := items_waiting([(i.status, i.waiting_reason) for i in mine])):
+            r = r.model_copy(update={"status": "waiting", "waiting_reason": reason})
+        out.append(r)
+    return out
+
+
 async def _cancel_items(
     session: AsyncSession,
     parent: StepRow,
@@ -636,7 +766,7 @@ async def _fan_out(
     context = engine.expression_context(loaded.spec, loaded.views(), parent.node_id, loaded.facts)
     try:
         value: JsonValue = render(node.items, context, now=now)
-        problem = items_problem(value)
+        problem = items_problem(value, loaded.facts.max_items)
     except ExpressionError as err:
         value, problem = None, str(err)
     await workflow_runs.save_steps(
@@ -703,13 +833,15 @@ async def _advance_items(
     *,
     now: datetime,
     before: Sequence[Event] = (),
+    actor: str = ENGINE,
 ) -> None:
-    """Start the items there is room for, or settle the For each once its items are done."""
+    """Start the items there is room for, or settle the For each once its items are done;
+    `actor` is who settled the item that moved it (an answer's person)."""
     node = loaded.spec.nodes[parent.node_id]
     assert isinstance(node, ForEachNode)
     items = await workflow_runs.list_items(session, run_id=parent.run_id, parent_step_id=parent.id)
     states = [
-        ItemState(i.item_index or 0, i.status, i.output, i.error_class, i.error_message)
+        ItemState(i.item_index or 0, i.status, i.output, i.error_class, i.error_message, i.files)
         for i in items
     ]
     nxt = items_next(node, states)
@@ -737,12 +869,18 @@ async def _advance_items(
     if nxt.cancel:
         events += await _cancel_items(session, parent, now=now, reason="too_many_failures")
     if nxt.outcome is None:
-        await _apply(session, loaded, Transition((), tuple(events), None), now=now)
+        await _apply(session, loaded, Transition((), tuple(events), None), now=now, actor=actor)
         return
+    if isinstance(nxt.outcome, engine.Succeeded):
+        made = sum(len(i.files) for i in states if i.status == "succeeded")
+        if made > len(nxt.outcome.files):
+            kept = len(nxt.outcome.files)
+            note = engine.files_warning(files_cut_note(made, kept))
+            events.append(Event(engine.STEP_WARNING, key_of(parent), note))
     transition = engine.resolve(
         loaded.spec, loaded.views(), parent.node_id, parent.visit, nxt.outcome, loaded.facts
     )
-    await _apply(session, loaded, transition, now=now, before=events)
+    await _apply(session, loaded, transition, now=now, actor=actor, before=events)
 
 
 async def _settle_item(
@@ -753,10 +891,12 @@ async def _settle_item(
     *,
     now: datetime,
     before: Sequence[Event] = (),
+    actor: str = ENGINE,
 ) -> None:
     """An item's final outcome; an unknown outcome counts as a failed item."""
     assert item.parent_step_id is not None and item.item_index is not None
     key = key_of(item)
+    events: list[Event]
     if isinstance(outcome, engine.Succeeded):
         write = _ended("succeeded", now) | {
             "output": outcome.output,
@@ -764,16 +904,21 @@ async def _settle_item(
             "files": list(outcome.files),
             "posted": list(outcome.posted),
         }
-        event = Event("step.succeeded", key, {})
+        warned = [engine.files_warning(n) for n in outcome.dropped]
+        events = [Event("step.succeeded", key, {})]
+        events += [Event(engine.STEP_WARNING, key, w) for w in warned]
     else:
         error_class = outcome.error_class if isinstance(outcome, engine.Failed) else "unknown"
         message = _cut(outcome.message)
         write = _ended("failed", now) | {"error_class": error_class, "error_message": message}
-        event = Event("step.failed", key, {"error_class": error_class, "message": message})
+        data: dict[str, JsonValue] = {"error_class": error_class, "message": message}
+        if isinstance(outcome, engine.Failed) and outcome.reason:
+            data["reason"] = outcome.reason
+        events = [Event("step.failed", key, data)]
     parent = await workflow_runs.get_step(session, item.parent_step_id)
     assert parent is not None, "an item's For each outlives it"
     await workflow_runs.save_items(session, parent=parent, items={item.item_index: write})
-    await _advance_items(session, loaded, parent, now=now, before=[*before, event])
+    await _advance_items(session, loaded, parent, now=now, before=[*before, *events], actor=actor)
 
 
 async def _resolve(
@@ -841,7 +986,9 @@ async def _queue_posts(
             facts=loaded.facts,
             node_id=node_id,
         )
-    queued = await delivery.queue_failure_notice(session, run=run, workflow=wf, spec=spec, end=end)
+    queued = await delivery.queue_failure_notice(
+        session, run=run, workflow=wf, spec=spec, end=end, dm_policies=loaded.dm_policies
+    )
     return [] if queued is None else [queued]
 
 
@@ -931,6 +1078,11 @@ async def _notify(session: AsyncSession, channel: str, payload: str) -> None:
     await session.execute(select(func.pg_notify(channel, payload)))
 
 
+async def notify_run(session: AsyncSession, run: RunRow) -> None:
+    """Wake the run's page and card after a ledger row written outside `_apply`."""
+    await _notify(session, run_channel(run.tenant_id), str(run.id))
+
+
 # --- starting ---
 
 
@@ -943,7 +1095,7 @@ def _deadline(spec: Spec, settings: Settings, now: datetime) -> datetime:
 def _budget(spec: Spec, settings: Settings, start: Start, cleared: Cleared) -> Decimal:
     limits = spec.limits.budget_usd if spec.limits and spec.limits.budget_usd else None
     asked = start.budget_usd or (Decimal(str(limits)) if limits else cleared.run_budget_usd)
-    return min(asked, settings.workflows.max_run_budget_usd)
+    return min(asked, settings.workflows.max_run_budget_usd, start.budget_cap or asked)
 
 
 Conflict = Literal["queue", "skip", "replace", "debounce"]
@@ -964,12 +1116,47 @@ def on_conflict(spec: Spec, trigger_kind: str) -> Conflict:
     return asked or ("skip" if trigger_kind == "schedule" else "queue")
 
 
-def concurrency_key(spec: Spec, inputs: dict[str, Any], now: datetime) -> str | None:
-    """The spec's key on these inputs; None holds the whole workflow as one key."""
+def start_context(
+    spec: Spec, inputs: dict[str, Any], start: Start, workflow: JsonValue, now: datetime
+) -> dict[str, JsonValue]:
+    """What `label` and `concurrency.key` read: the run's facts known before it exists."""
+    return {
+        "inputs": inputs,
+        "trigger": {"kind": start.trigger_kind, "key": start.trigger_key},
+        "workflow": workflow,
+        "run": {"mode": start.mode, **run_times(now, spec.timezone)},
+    }
+
+
+async def keyer(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    workflow_id: uuid.UUID,
+    spec: Spec,
+    trigger_kind: str,
+    trigger_key: str,
+    now: datetime,
+) -> Callable[[dict[str, Any]], str | None]:
+    """The concurrency key a trigger's start gets from its inputs, for the paths that need
+    it before the run exists (a held event, an offered one): one rule with `start_run`."""
+    workflow = await workflows.get_workflow(session, tenant_id=tenant_id, workflow_id=workflow_id)
+    assert workflow is not None, "a trigger's workflow outlives it"
+    facts = await _workflow_facts(session, workflow, spec)
+    start = Start(workflow_id, None, {}, trigger_kind=trigger_kind, trigger_key=trigger_key)
+
+    def key_of_inputs(inputs: dict[str, Any]) -> str | None:
+        return concurrency_key(spec, start_context(spec, inputs, start, facts, now), now)
+
+    return key_of_inputs
+
+
+def concurrency_key(spec: Spec, context: dict[str, JsonValue], now: datetime) -> str | None:
+    """The spec's key on a start's `context` (`start_context`); None holds the whole
+    workflow as one key."""
     source = spec.concurrency.key if spec.concurrency else None
     if not source:
         return None
-    context: dict[str, JsonValue] = {"inputs": inputs}
     value = (
         render(source, context, now=now) if "${{" in source else evaluate(source, context, now=now)
     )
@@ -1007,8 +1194,11 @@ async def start_run(
             spec_document: dict[str, Any] = workflow.draft_spec
             skills = start.skills or {}
             version = workflow.live_version or 0
+        elif workflow.status == "needs_owner":
+            return Refusal("paused", "Its owner left. Ask an admin to take it over.")
         elif workflow.status != "active":
-            return Refusal("paused", "This workflow is paused. Ask its owner.")
+            words = "Resume it to run it." if start.may_resume else "Ask its owner."
+            return Refusal("paused", f"This workflow is paused. {words}")
         elif workflow.live_version is None:
             return Refusal("not_published", "Publish this workflow before running it.")
         else:
@@ -1026,22 +1216,32 @@ async def start_run(
             # Another person's fork reuses none of the run-as person's private results.
             hidden = secret_steps(await run_spec(session, source))
             source_steps = [s for s in source_steps if s.node_id not in hidden]
-    spec = parse_spec(spec_document)
+        spec = parse_spec(spec_document)
+        workflow_facts = await _workflow_facts(session, workflow, spec)
     given = start.inputs if start.inputs is not None else (source.inputs if source else {})
     inputs, problems = engine.resolve_inputs(spec, given)
     if problems:
         return Refusal("invalid_inputs", problems[0])
     if start.fork_of and start.fork_of[1] not in spec.nodes:
         return Refusal("not_found", "That step is not in this version.")
+    context = start_context(spec, inputs, start, workflow_facts, now)
     try:
-        key = concurrency_key(spec, inputs, now)
+        key = concurrency_key(spec, context, now)
     except ExpressionError as err:
-        return Refusal("invalid_inputs", f"The concurrency key failed: {err}")
+        source_key = spec.concurrency.key if spec.concurrency else ""
+        return Refusal("invalid_inputs", f"The concurrency key {source_key} failed: {err}")
     limit = _active_limit(spec, settings, start.trigger_kind)
     conflict = on_conflict(spec, start.trigger_kind)
     place = Place(tenant_id, workflow, spec, version, start.mode, start.run_as_account_id)
     cleared = await check(sm, settings, place, now=now)
     if isinstance(cleared, Refusal):
+        log.info(
+            "workflow.run.refused",
+            tenant_id=str(tenant_id),
+            workflow_id=str(workflow.id),
+            reason=cleared.reason,
+            trigger=start.trigger_kind,
+        )
         return cleared
     if conflict == "replace":
         await _replace(sm, settings, workflow.id, key, start.mode, limit, now)
@@ -1063,6 +1263,9 @@ async def start_run(
         )
         if active >= limit and queued_count >= QUEUE_LIMIT:
             return Refusal("queue_full", f"{QUEUE_LIMIT} runs are already waiting. Try later.")
+        label, unlabeled = (
+            (start.label, None) if start.label is not None else _label(spec_document, context, now)
+        )
         run = await workflow_runs.create_run(
             session,
             tenant_id=tenant_id,
@@ -1075,7 +1278,7 @@ async def start_run(
             trigger_key=start.trigger_key,
             inputs=inputs,
             untrusted_inputs=start.untrusted_inputs or bool(source and source.untrusted_inputs),
-            label=start.label if start.label is not None else _label(spec_document, inputs, now),
+            label=label,
             concurrency_key=key,
             budget_usd=_budget(spec, settings, start, cleared),
             deadline_at=_deadline(spec, settings, now),
@@ -1096,6 +1299,12 @@ async def start_run(
             origin=start.origin,
         )
         queued = [Event("run.queued", None, {"trigger": start.trigger_kind})]
+        if unlabeled:
+            warned: dict[str, JsonValue] = {
+                "warning": "label_failed",
+                "message": f"The run's label failed: {unlabeled}",
+            }
+            queued.append(Event(engine.STEP_WARNING, None, warned))
         if start.fork_of:
             copied = _fork_copies(spec, source_steps, start.fork_of[1])
             await workflow_runs.save_steps(
@@ -1125,16 +1334,19 @@ async def start_run(
     return result
 
 
-def _label(spec: dict[str, Any], inputs: dict[str, Any], now: datetime) -> str | None:
-    """The run's name in lists, from the spec's `label` template."""
+def _label(
+    spec: dict[str, Any], context: dict[str, JsonValue], now: datetime
+) -> tuple[str | None, str | None]:
+    """The run's name in lists from the spec's `label` template on the start `context`,
+    and why it failed to render, if it did."""
     template = spec.get("label")
     if not isinstance(template, str):
-        return None
+        return None, None
     try:
-        text = render(template, {"inputs": inputs}, now=now)
-    except ExpressionError:
-        return None
-    return str(text)[:120] if text not in (None, "") else None
+        text = render(template, context, now=now)
+    except ExpressionError as err:
+        return None, str(err)
+    return (str(text)[:120] if text not in (None, "") else None), None
 
 
 async def _replace(
@@ -1285,17 +1497,20 @@ async def execute(
     """Run one claimed attempt: preflight, then the node kind's executor, then settle."""
     async with sm() as session:
         loaded = await _load(session, settings, claimed.run, clock())
+        budget, spent = await workflow_runs.chain_budget(session, loaded.run)
     node = node_of(loaded.spec, claimed.step)
     refusal = await check(
         sm,
         settings,
         loaded.place(),
         now=clock(),
-        budget_usd=loaded.run.budget_usd,
-        cost_usd=loaded.run.cost_usd,
+        budget_usd=budget,
+        cost_usd=spent,
+        node_id=claimed.step.node_id,
     )
     outcome: Outcome | Park | Parked | Posted
     if isinstance(refusal, Refusal):
+        _log_refused("workflow.step.refused", claimed.run, refusal.reason, step=claimed.step)
         if refusal.gate:
             await _block(sm, settings, claimed, refusal, now=clock())
             return
@@ -1305,6 +1520,7 @@ async def execute(
             reason=refusal.reason,
         )
     elif over := over_step_budget(loaded.spec, claimed.step):
+        _log_refused("workflow.step.refused", claimed.run, over.reason, step=claimed.step)
         outcome = over
     elif (executor := executors.get(node.kind)) is None:
         outcome = engine.Failed("fatal", f"{node.kind.capitalize()} steps are not available yet")
@@ -1325,7 +1541,11 @@ async def execute(
         try:
             outcome = await executor(work)
         except Exception as err:  # an executor bug fails its step, never the loop
-            outcome = engine.Failed("fatal", _cut(f"{type(err).__name__}: {err}") or "")
+            outcome = classify_step_error(err, site=f"workflow.runs.execute.{node.kind}")
+    if isinstance(outcome, engine.Failed) and outcome.reason in GATE_REASONS:
+        # A spend gate or provider cap the step met mid-way: it waits, as at preflight.
+        await _block(sm, settings, claimed, Refusal(outcome.reason, outcome.message), now=clock())
+        return
     if isinstance(outcome, Park):
         await _park(sm, settings, claimed, outcome, now=clock())
         return
@@ -1390,7 +1610,7 @@ async def settle(
             error_message=_cut(outcome.message) if isinstance(outcome, engine.Failed) else None,
         )
         loaded = await _load(session, settings, run, now)
-        delay = engine.retry_delay_s(node_of(loaded.spec, step), number, outcome)
+        delay = _retry_delay_s(settings, node_of(loaded.spec, step), number, outcome)
         if delay is not None and isinstance(outcome, engine.Failed):
             await _retry_later(
                 session,
@@ -1501,6 +1721,7 @@ async def _park(
             if blocked:
                 data["reason"] = blocked.reason
             events.append(Event("wait.opened", key_of(step), data))
+            events += [Event(engine.STEP_WARNING, key_of(step), w) for w in park.warnings]
             if park.ask is not None:
                 events += await asks.queue(
                     session,
@@ -1561,7 +1782,7 @@ async def resume(
         error_message=_cut(outcome.message) if isinstance(outcome, engine.Failed) else None,
     )
     if step.item_index is not None:
-        await _settle_item(session, loaded, step, outcome, now=now, before=before)
+        await _settle_item(session, loaded, step, outcome, now=now, before=before, actor=actor)
         return
     transition = engine.resolve(
         loaded.spec, loaded.views(), step.node_id, step.visit, outcome, loaded.facts
@@ -1585,8 +1806,10 @@ async def recheck_blocked(
     """A blocked step's recheck: ready again once the gate clears, failed when the day is up."""
     async with sm() as session:
         run = await workflow_runs.get_run(session, wait.run_id)
+        blocked = await workflow_runs.get_step(session, wait.step_id)
         loaded = None if run is None else await _load(session, settings, run, now)
-    if loaded is None:
+        chain = None if loaded is None else await workflow_runs.chain_budget(session, loaded.run)
+    if loaded is None or blocked is None or chain is None:
         return
     expired = wait.expires_at is not None and wait.expires_at <= now
     refusal = (
@@ -1597,8 +1820,9 @@ async def recheck_blocked(
             settings,
             loaded.place(),
             now=now,
-            budget_usd=loaded.run.budget_usd,
-            cost_usd=loaded.run.cost_usd,
+            budget_usd=chain[0],
+            cost_usd=chain[1],
+            node_id=blocked.node_id,
         )
     )
     async with sm.begin() as session:
@@ -1631,11 +1855,19 @@ async def recheck_blocked(
         await _write_step(session, loaded, step, write, [event], now=now)
 
 
+def _retry_delay_s(
+    settings: Settings, node: AnyNode, number: int, outcome: engine.Outcome
+) -> int | None:
+    """`engine.retry_delay_s`, knowing an Action that reads or is idempotent may run again."""
+    rerun = isinstance(node, ActionNode) and may_run_again(settings.tool_safety, node)
+    return engine.retry_delay_s(node, number, outcome, safe_to_rerun=rerun)
+
+
 async def reclaim(sm: Sessions, settings: Settings, *, step_id: uuid.UUID, now: datetime) -> None:
     """A lease ran out with its worker gone. An agent step whose session was saved keeps its
     attempt and is reattached to that session; a code step always does, as its worker is found
     by attempt and runs nothing before the session is saved. Nothing sent yet, or an
-    idempotent node: run it again. Otherwise a write may have happened, and the step is
+    idempotent node or a read: run it again. Otherwise a write may have happened, and the step is
     `unknown` for its owner."""
     async with sm.begin() as session:
         held = await _locked_step(session, step_id, None, "running")
@@ -1655,7 +1887,8 @@ async def reclaim(sm: Sessions, settings: Settings, *, step_id: uuid.UUID, now: 
             session, step_id=step_id, status="abandoned", now=now, error_class="unknown"
         )
         sent = bool(attempts) and attempts[-1].send_intent_at is not None
-        if not sent or (isinstance(node, ActionNode) and node.idempotent):
+        again = isinstance(node, ActionNode) and may_run_again(settings.tool_safety, node)
+        if not sent or again:
             await _retry_later(
                 session, loaded, step, now=now, delay=timedelta(0), message="The worker stopped"
             )
@@ -1710,17 +1943,19 @@ async def settle_from_child(
         if child.status == "succeeded":
             rows = await workflow_runs.list_steps(session, child.id)
             last = _last_finish(await spec_of(session, child), rows)
-            outcome = engine.Succeeded(
-                last.output if last else None,
-                summary=ran,
-                files=engine.file_refs(
-                    last.files, {i for r in rows if r is not last for i in engine.file_ids(r.files)}
-                )
-                if last
-                else (),
-            )
+            # The Finish kept only held files, at most ten, and warned in the child's run.
+            held = {i for r in rows if r is not last for i in engine.file_ids(r.files)}
+            files = engine.file_refs(last.files, held) if last else ()
+            outcome = engine.Succeeded(last.output if last else None, summary=ran, files=files)
         else:
-            outcome = engine.Failed("agent", child.failure_message or ran)
+            # A called workflow's private step failure stays private to the parent's readers.
+            private = child.failure_step is not None and run_views.node_of(
+                child.failure_step
+            ) in secret_steps(await spec_of(session, child))
+            node = run_views.node_of(child.failure_step) if child.failure_step else None
+            said = f"{ran} at step {node}" if node else ran
+            said += f": {child.failure_message}" if child.failure_message else "."
+            outcome = engine.Failed("agent", run_views.PRIVATE_FAILED if private else said)
         await workflow_runs.finish_attempt(
             session,
             step_id=step_id,
@@ -1732,6 +1967,8 @@ async def settle_from_child(
         data: dict[str, JsonValue] = {
             "decision": child.status,
             "run": {"id": str(child.id), "number": child.number},
+            "step": child.failure_step,
+            "reason": child.failure_reason,
         }
         event = Event("wait.decided", key_of(step), data)
         loaded = await _load(session, settings, run, now)
@@ -1767,20 +2004,6 @@ async def park_post(
     await settle_from_post(sm, settings, step_id=claimed.step.id, now=now)
 
 
-#: Why a post did not go, in words for the run page.
-_NOT_POSTED: Final[dict[str, str]] = {
-    "not_a_destination": "The post went to a place this workflow does not list.",
-    "protected_channel": "The channel does not take Daimon's posts.",
-    "creator_cannot_post": "The person the run runs as cannot post there.",
-    "destination_unavailable": "The place to post is gone or out of reach.",
-    "dm_disabled": "Direct messages are off here.",
-    "recipient_not_on_platform": "The person has no linked account here.",
-    "speaker_not_on_platform": "The person the run runs as has no linked account here.",
-    "reach": "The post would reach more places or people than allowed.",
-    "restricted_source": "The workflow was made in a channel whose content stays there.",
-}
-
-
 async def settle_from_post(
     sm: Sessions, settings: Settings, *, step_id: uuid.UUID, now: datetime
 ) -> bool:
@@ -1802,7 +2025,7 @@ async def settle_from_post(
         elif post.note == delivery.NOTHING_TO_POST:
             outcome = engine.Succeeded({"status": "skipped"}, summary="Nothing to post")
         else:
-            why = _NOT_POSTED.get(post.note or "", "The post did not go.")
+            why = delivery_loop.not_posted(post.note)
             # Nothing of it landed: the step's retry may send it again.
             kind = "retryable" if post.note == delivery_loop.NOT_SENT else "fatal"
             outcome = engine.Failed(kind, why, reason=post.note or post.status)
@@ -1820,7 +2043,7 @@ async def settle_from_post(
         loaded = await _load(session, settings, run, now)
         attempts = await workflow_runs.list_attempts(session, step_id)
         number = attempts[-1].number if attempts else 1
-        delay = engine.retry_delay_s(node_of(loaded.spec, step), number, outcome)
+        delay = _retry_delay_s(settings, node_of(loaded.spec, step), number, outcome)
         if failed and delay is not None:
             await _retry_later(
                 session,
@@ -1928,9 +2151,11 @@ async def redrive(
     deadline = deadline_at or loaded.run.deadline_at
     if deadline is not None and deadline <= now:
         return Refusal("deadline", "The run's deadline has passed. Give it a later one.")
-    cleared = await check(
-        sm, settings, loaded.place(), now=now, budget_usd=budget, cost_usd=loaded.run.cost_usd
-    )
+    async with sm() as session:  # as `execute` gates: the least left in the calling chain
+        limit, spent = await workflow_runs.chain_budget(
+            session, loaded.run.model_copy(update={"budget_usd": budget})
+        )
+    cleared = await check(sm, settings, loaded.place(), now=now, budget_usd=limit, cost_usd=spent)
     if isinstance(cleared, Refusal):
         return cleared
     async with sm.begin() as session:
@@ -1940,7 +2165,10 @@ async def redrive(
         loaded = await _load(session, settings, run, now)
         transition = engine.redrive(loaded.spec, loaded.views(), loaded.facts)
         if transition is None:
-            return Refusal("not_redrivable", "Nothing failed in this run.")
+            failure = run.failure_message or "The run itself failed, not one of its steps"
+            return Refusal(
+                "not_redrivable", f"{failure.rstrip('.')}. No step to retry: start a new run."
+            )
         count = run.redrive_count + 1
         await workflow_runs.update_run(
             session,

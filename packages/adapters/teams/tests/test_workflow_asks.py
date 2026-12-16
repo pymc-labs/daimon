@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from daimon.adapters.teams import workflow_asks
@@ -32,7 +32,9 @@ ROSTER = {"aad-1": "29:owner", "aad-2": "29:derick"}
 class RosterChats(SdkDirectChats):
     """The real posting code over the offline sender; a DM opens on the home channel."""
 
-    async def member(self, conversation_id: str, aad_object_id: str) -> str | None:
+    async def member(
+        self, conversation_id: str, aad_object_id: str, *, strict: bool = False
+    ) -> str | None:
         return ROSTER.get(aad_object_id)
 
     async def open_chat(self, member_id: str) -> str:
@@ -66,8 +68,9 @@ async def _deliver(world: World, recorder: SurfaceRecorder) -> None:
         return None
 
     poster = make_teams_workflow_poster(
-        world.sm, chats, tenant_id=world.tenant_id, settings=world.settings, links=no_links
-    )
+        world.sm, chats, tenant_id=world.tenant_id, settings=world.settings, links=no_links,
+        outputs=AsyncMock(),  # asks carry no files
+    )  # fmt: skip
 
     async def no_routine(row: RoutineRow) -> DeliveryOutcome:
         raise AssertionError("no routine is due")

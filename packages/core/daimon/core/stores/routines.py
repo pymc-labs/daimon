@@ -1,18 +1,15 @@
 """Routines store — CRUD plus concurrency-safe `claim_due_fireable` and
 `advance_stale` helpers.
 
-`claim_due_fireable` is a 2-step null-out: step 1 atomically claims a
-batch of due rows by `UPDATE ... WHERE id IN (SELECT id ... FOR UPDATE
-SKIP LOCKED LIMIT N)` and zeroes their `next_fire_at` (Postgres has no
-direct `UPDATE ... LIMIT`, hence the subquery). Step 2 walks the
-returned rows and recomputes `next_fire_at` per row from cron. A crash
-between the two phases leaves an orphan (`next_fire_at IS NULL`); the
-companion `advance_stale` call recovers those plus any rows whose
-`next_fire_at` slipped past the freshness cutoff.
+`claim_due_fireable` locks a batch of due routines and clears their
+`next_fire_at`, then recomputes each next slot from cron in the same
+transaction. `advance_stale` recovers rows left without a next slot
+if recomputing it failed, and advances slots past the freshness cutoff.
 """
 
 from __future__ import annotations
 
+import hashlib
 import uuid as _uuid
 from collections.abc import Collection, Mapping
 from datetime import UTC, datetime, timedelta
@@ -29,6 +26,7 @@ from daimon.core.errors import RoutineAlreadyRunning, StoreError
 from daimon.core.permissions import limiting_ids_at
 from daimon.core.routine_files import OUTBOX_FILES, PREFIX, plain_payload
 from daimon.core.routine_move import routine_never_fired
+from daimon.core.stores import locked_batch_ids
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import (
     SANDBOX_KEY,
@@ -378,7 +376,8 @@ async def update_routine(
 
 
 #: What an admin approved when opting a routine in to sandbox tools: who runs
-#: it, what it is told, and where it posts. Changing any of them clears the opt-in.
+#: it, what it is told, and where it posts. Changing any of them clears the opt-in,
+#: except the operator's prompt replacement (`operator_reword_routine`).
 _SANDBOX_MATERIAL: Final = (
     "agent_id",
     "agent_name",
@@ -396,6 +395,7 @@ async def _save_routine_edit(
     *,
     expected_updated_at: datetime | None = None,
     edited_by: str = "unknown",
+    keep_owner: bool = False,
 ) -> RoutineRow:
     """All configuration writers share CAS, monotone revisions and erasure.
 
@@ -403,7 +403,13 @@ async def _save_routine_edit(
     the routine's own sandbox opt-in (`clear_pinned_on`) in the same
     transaction, so the owner cannot carry an opt-in over to a new agent,
     prompt or destination.
+
+    `keep_owner` is only for `operator_reword_routine`: the owner, a DM recipient and
+    the sandbox opt-in (as pinned, never refreshed) stay; a DM routine's output is still
+    erased. It takes a new `trigger_message` and nothing else.
     """
+    if keep_owner and set(values) != {"trigger_message"}:
+        raise ValueError("keep_owner changes trigger_message and nothing else")
     if "enabled" in values:
         values.update(
             handback_paused_at=None,
@@ -415,7 +421,9 @@ async def _save_routine_edit(
     )
     if material_changed and (not edited_by.strip() or edited_by == "unknown"):
         raise StoreError("Changing a routine's behavior requires its editor's platform user id.")
-    authority_transferred = material_changed and edited_by != current.created_by_user_id
+    authority_transferred = (
+        material_changed and not keep_owner and edited_by != current.created_by_user_id
+    )
     if authority_transferred:
         values["created_by_user_id"] = edited_by
         if values.get("destination_kind", current.destination_kind) == "dm":
@@ -504,7 +512,7 @@ async def _save_routine_edit(
             reason="material_edit",
             turn_ref=f"routine:{current.id}",
         )
-    if material_changed:
+    if material_changed and not keep_owner:
         # Imported here: the feature service reads these stores.
         from daimon.core.features.service import clear_pinned_on
 
@@ -523,6 +531,134 @@ async def _save_routine_edit(
             )
     await session.flush()
     return RoutineRow.model_validate(orm)
+
+
+def prompt_sha256(text: str) -> str:
+    """The SHA-256 hex digest of a routine's prompt as UTF-8, which an operator reword binds."""
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def reword_blocked_by(row: RoutineRow) -> str | None:
+    """Why an operator reword must wait, in the operator's words, or None.
+
+    A result post is waiting or being posted, or a fire is claimed with no recorded finish.
+    An edit now would drop that run's result, and for a DM routine erase its waiting post.
+    A claim whose run crashed reads the same as one still running, so the wording says both
+    and names what clears it; elapsed time alone never does.
+    """
+    if row.delivery_status in ("pending", "claimed"):
+        return (
+            "a result post is waiting or being posted; try again once it has been posted or skipped"
+        )
+    if row.last_fired_at is not None and row.last_finished_claim_at != row.last_fired_at:
+        return (
+            f"the run claimed at {row.last_fired_at.isoformat()} has no recorded finish: it is "
+            "still running, or it stopped without finishing. The routine's next finished run "
+            "clears this, and that run uses the current prompt. A paused routine runs "
+            "again only after it is resumed"
+        )
+    return None
+
+
+async def _locked_routine(
+    session: AsyncSession, routine_id: _uuid.UUID, *, tenant_id: _uuid.UUID
+) -> RoutineRow | None:
+    """The row under `FOR UPDATE`, read fresh. No ORM instance outlives this call, so a
+    later `UPDATE ... RETURNING` in the session maps the written row, not a stale one."""
+    orm = await session.scalar(
+        select(Routine)
+        .where(Routine.id == routine_id, Routine.tenant_id == tenant_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return None if orm is None else RoutineRow.model_validate(orm)
+
+
+#: `{routine_id}`: what an operator reword says when the routine has no row.
+NO_ROUTINE_TO_REWORD: Final = (
+    "{routine_id}: no routine with this id in the selected team. A routine moved to a "
+    "workflow has none; change its prompt with `daimon workflows`. Nothing was changed."
+)
+
+
+async def operator_reword_routine(
+    session: AsyncSession,
+    routine_id: _uuid.UUID,
+    *,
+    tenant_id: _uuid.UUID,
+    trigger_message: str,
+    expected_sha256: str,
+    expected_updated_at: datetime,
+    operator: str,
+    reason: str,
+) -> RoutineRow:
+    """Replace the prompt for the operator; the owner, destination and sandbox opt-in stay.
+
+    Binds the revision the operator previewed (`expected_updated_at`, so also its owner,
+    agent and destination) and the text they read (`expected_sha256`), under the row lock,
+    and refuses while a run or delivery is unfinished (`reword_blocked_by`). A DM routine's
+    stored output is erased as on any edit of it. One `security_audit` row in the same
+    transaction keeps the reason and both hashes, never the text. Caller owns the
+    transaction; only the CLI's `daimon routines reword` calls it
+    (`test_routine_authority.py`).
+    """
+    reason = reason.strip()
+    if not reason:
+        raise StoreError("Give a reason; the audit log keeps it. Nothing was changed.")
+    if not operator.strip():
+        raise StoreError("Set cli.local_user, the operator's name. Nothing was changed.")
+    if not trigger_message.strip():
+        raise StoreError("The new prompt is empty. Nothing was changed.")
+    current = await _locked_routine(session, routine_id, tenant_id=tenant_id)
+    if current is None:
+        raise StoreError(NO_ROUTINE_TO_REWORD.format(routine_id=routine_id))
+    if current.updated_at != expected_updated_at:
+        raise StoreError(
+            f"{routine_id}: the routine changed after the preview (updated_at "
+            f"{current.updated_at.isoformat()}); preview it again. Nothing was changed."
+        )
+    if why := reword_blocked_by(current):
+        raise StoreError(f"{routine_id}: {why}. Nothing was changed.")
+    before = prompt_sha256(current.trigger_message)
+    if before != expected_sha256.strip().lower():
+        raise StoreError(
+            f"{routine_id}: the current prompt's SHA-256 is {before}, not the expected one; "
+            "preview it again. Nothing was changed."
+        )
+    if trigger_message == current.trigger_message:
+        raise StoreError(f"{routine_id}: the new prompt is the current one. Nothing was changed.")
+    if current.destination_kind == "dm":
+        await validate_dm_source(
+            session, tenant_id, current.source_channel_id, current.source_thread_id
+        )
+    operator_id = f"operator:{operator.strip()}"
+    row = await _save_routine_edit(
+        session,
+        current,
+        {"trigger_message": trigger_message},
+        expected_updated_at=expected_updated_at,
+        edited_by=operator_id,
+        keep_owner=True,
+    )
+    tenant = await session.get(Tenant, tenant_id)
+    if tenant is None:
+        raise StoreError("Routine tenant no longer exists.")
+    await append_event(
+        session,
+        tenant_id=tenant_id,
+        account_id=None,
+        agent_id=None,
+        platform=tenant.platform,
+        platform_user_id=operator_id,
+        admin_subject_kind="user" if current.created_by_user_id is not None else None,
+        admin_subject_id=current.created_by_user_id,
+        tool_name="routines",
+        operation="operator_reword",
+        outcome="allowed",
+        reason=f"{reason} [before={before[:12]} after={prompt_sha256(trigger_message)[:12]}]",
+        turn_ref=f"routine:{routine_id}",
+    )
+    return row
 
 
 async def update_routine_agent_id(
@@ -739,6 +875,12 @@ async def mark_due(
     return RoutineRow.model_validate(orm)
 
 
+#: The error a run an update cut short records (`daimon.core.fire.run.fire`). It neither
+#: starts nor ends a failing streak: its room is not told, so the next failure is still
+#: told as the first, and inside a streak it keeps the streak's own error.
+INTERRUPTED_ERROR: Final = "scheduler_shutdown"
+
+
 async def record_result(
     session: AsyncSession,
     routine_id: _uuid.UUID,
@@ -753,12 +895,21 @@ async def record_result(
     expected_private: RoutineRow | None = None,
     expected_row: RoutineRow | None = None,
     producing_agent_id: str | None = None,
-) -> None:
+    problem: str | None = None,
+) -> bool:
     """Set `last_result_tail` and `last_error` in a single UPDATE.
 
-    `error=None` clears `last_error` (sets NULL); `error="..."` sets it.
+    `error=None` clears `last_error` (sets NULL); `error="..."` sets it, except that
+    `INTERRUPTED_ERROR` keeps an earlier failure's error.
     `tail` accepts the complete final reply. The preview keeps its last 1000
     characters, with an explicit truncation marker when shortened.
+
+    A finished run (`error=None`) that reported no problem clears `last_problem`. One that
+    reported `problem`, what kept it from its task, sets it, with the run's claim in
+    `last_problem_claim_at`, only when that UPDATE was accepted and it is NULL, in a second
+    statement under the same row lock, and then returns True: the first problem of a streak,
+    the one its owner hears of. Any other write returns False. A failure leaves it
+    (`daimon.core.scheduler.tell_owner`).
 
     `delivery_payload` may override the reply with a versioned file-reference
     envelope; the preview always remains plain text.
@@ -788,7 +939,14 @@ async def record_result(
             if first_space is not None:
                 preview = preview[first_space + 1 :]
         preview = marker + preview
-    values: dict[str, object] = {"last_result_tail": preview, "last_error": error}
+    values: dict[str, object] = {
+        "last_result_tail": preview,
+        "last_error": func.coalesce(Routine.last_error, error)
+        if error == INTERRUPTED_ERROR
+        else error,
+    }
+    if error is None and problem is None:
+        values["last_problem"] = None
     if delivery is not None:
         queued_payload = delivery_payload if delivery_payload is not None else plain_payload(tail)
         values.update(
@@ -829,12 +987,26 @@ async def record_result(
             # Persist the actual producer, including resolver self-healing, in
             # the same fenced write as its content. Delivery verifies THIS ID.
             values["agent_id"] = producing_agent_id
-    await session.execute(statement.values(**values))
+    content = await session.execute(statement.values(**values))
+    fired_row = expected_row or expected_private
+    first_problem = False
+    if error is None and problem is not None and cast(CursorResult[Any], content).rowcount == 1:
+        streak = await session.execute(
+            update(Routine)
+            .where(Routine.id == routine_id, Routine.last_problem.is_(None))
+            .values(
+                last_problem=problem,
+                last_problem_claim_at=Routine.last_fired_at
+                if fired_row is None
+                else fired_row.last_fired_at,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        first_problem = cast(CursorResult[Any], streak).rowcount == 1
     # Completion is independent of content/configuration fences: even a fire
     # whose edited destination rejects its result has finished. Fence by claim
     # time so an older completion cannot settle a newer claim.
     completion = update(Routine).where(Routine.id == routine_id)
-    fired_row = expected_row or expected_private
     if fired_row is not None:
         completion = completion.where(
             Routine.tenant_id == fired_row.tenant_id,
@@ -846,6 +1018,7 @@ async def record_result(
         )
     )
     await session.flush()
+    return first_problem
 
 
 async def queue_failure_notice(
@@ -858,8 +1031,9 @@ async def queue_failure_notice(
     """Queue `notice` for the destination if this failure starts a failing streak.
 
     Call it before `record_result` writes the failure, in the same transaction:
-    the notice is queued only while `last_error` is still null, so a routine
-    that keeps failing posts once and stays quiet until a run succeeds. It is
+    the notice is queued only while `last_error` is still null, or holds only an
+    update's cut (`INTERRUPTED_ERROR`), so a routine that keeps failing posts once
+    and stays quiet until a run succeeds. It is
     also never queued for a routine without a destination, and never replaces
     a post already waiting or in flight, so an undelivered result still wins.
     Returns whether a notice was queued.
@@ -872,7 +1046,7 @@ async def queue_failure_notice(
                 Routine.id == routine_id,
                 _captured_routine(expected_row) if expected_row is not None else true(),
                 Routine.destination_kind.is_not(None),
-                Routine.last_error.is_(None),
+                or_(Routine.last_error.is_(None), Routine.last_error == INTERRUPTED_ERROR),
                 or_(
                     Routine.delivery_status.is_(None),
                     Routine.delivery_status.not_in(("pending", "claimed")),
@@ -984,12 +1158,10 @@ async def claim_routine_deliveries(
         select(Routine.id)
         .where(Routine.delivery_status == "pending", Routine.tenant_id.in_(tenant_ids))
         .order_by(Routine.last_fired_at.asc().nulls_first())
-        .limit(limit)
-        .with_for_update(skip_locked=True)
     )
     result = await session.execute(
         update(Routine)
-        .where(Routine.id.in_(due))
+        .where(Routine.id.in_(locked_batch_ids(due, limit)))
         .values(
             delivery_status="claimed",
             delivery_lease_owner=owner,
@@ -1003,15 +1175,92 @@ async def claim_routine_deliveries(
     return rows
 
 
+#: What a held owner notice is about. A failure (a cut run among them) and a problem the run
+#: reported keep separate streaks (`daimon.core.scheduler.starts_streak`) but share one slot.
+HeldNoticeKind = Literal["failure", "problem"]
+
+
 async def queue_owner_notice(
-    session: AsyncSession, routine_id: _uuid.UUID, notice: dict[str, Any]
-) -> None:
-    """Hold a failure notice for the owner's adapter, replacing one it has not sent yet."""
+    session: AsyncSession,
+    routine_id: _uuid.UUID,
+    notice: dict[str, Any],
+    *,
+    owner: str,
+    kind: HeldNoticeKind = "failure",
+    claim: datetime | None = None,
+) -> bool:
+    """Hold a notice for `owner`, stamped with `owner` and the routine's revision now, so it
+    is dropped once either changes (`held_notice_applies`), and with `claim`, the claim of
+    the run it tells of. Returns whether it was held.
+
+    The slot holds one notice: the latest of its kind replaces one not sent yet. A failure
+    also replaces a problem; a problem never replaces a failure. A problem left out goes
+    unsent (`release_unsent_problem`). A notice held by older code, with no kind, is a
+    failure, as it was.
+    """
+    found = (
+        await session.execute(
+            select(Routine.updated_at, Routine.owner_notice)
+            .where(Routine.id == routine_id)
+            .with_for_update()
+        )
+    ).one_or_none()
+    if found is None:
+        return False
+    revision, waiting = found
+    held = {
+        **notice,
+        "owner": owner,
+        "revision": revision.isoformat(),
+        "kind": kind,
+        "claim": None if claim is None else claim.isoformat(),
+    }
+    if kind == "problem" and waiting is not None and waiting.get("kind", "failure") == "failure":
+        await release_unsent_problem(session, routine_id, held)
+        return False
     await session.execute(
         update(Routine)
         .where(Routine.id == routine_id)
-        .values(owner_notice=notice)
+        .values(owner_notice=held)
         .execution_options(synchronize_session=False)
+    )
+    if waiting is not None:
+        await release_unsent_problem(session, routine_id, waiting)
+    return True
+
+
+async def release_unsent_problem(
+    session: AsyncSession, routine_id: _uuid.UUID, held: Mapping[str, Any]
+) -> None:
+    """End the streak of a held problem notice that goes unsent: replaced, left out for a
+    failure, or dropped because its routine changed. Its owner never heard of it, so the
+    routine's next problem is told. Only the streak of the run it recorded (`claim`) ends:
+    one a newer run has started since keeps its `last_problem`. A failure ends nothing."""
+    if held.get("kind") != "problem":
+        return
+    claim = held.get("claim")
+    await session.execute(
+        update(Routine)
+        .where(
+            Routine.id == routine_id,
+            Routine.last_problem.is_not(None),
+            Routine.last_problem_claim_at.is_not_distinct_from(
+                None if claim is None else datetime.fromisoformat(claim)
+            ),
+        )
+        .values(last_problem=None)
+        .execution_options(synchronize_session=False)
+    )
+
+
+def held_notice_applies(row: RoutineRow, held: Mapping[str, Any]) -> bool:
+    """Whether a held notice still applies: its routine has the owner it was made for and has
+    not been edited, paused, resumed or moved since. One held before this stamp goes."""
+    if "revision" not in held:
+        return True
+    return (
+        held.get("owner") == row.created_by_user_id
+        and held["revision"] == row.updated_at.isoformat()
     )
 
 
@@ -1105,9 +1354,7 @@ async def claim_due_fireable(
     """
     window_start = now - max_age
 
-    # Postgres does not support `UPDATE ... LIMIT`, so we select the ids in a
-    # subquery with FOR UPDATE SKIP LOCKED + LIMIT, then UPDATE the outer set.
-    id_subq = (
+    due = (
         select(Routine.id)
         .where(
             Routine.enabled.is_(True),
@@ -1118,14 +1365,11 @@ async def claim_due_fireable(
             Routine.next_fire_at <= now,
         )
         .order_by(Routine.next_fire_at)
-        .limit(limit)
-        .with_for_update(skip_locked=True)
-        .scalar_subquery()
     )
 
     claim_stmt = (
         update(Routine)
-        .where(Routine.id.in_(id_subq))
+        .where(Routine.id.in_(locked_batch_ids(due, limit)))
         .values(
             next_fire_at=None,
             last_fired_at=now,
@@ -1154,26 +1398,60 @@ async def claim_due_fireable(
     return claimed_rows
 
 
+def _slot_moved_on(row: RoutineRow, slot: datetime) -> ColumnElement[bool]:
+    """The routine as `claim_due_fireable` claimed it at `slot`, its schedule still moved on
+    past that slot: unchanged since (its revision, as `skip_slots_during_fire` checks), not
+    claimed again, and its slot not given back."""
+    return and_(
+        Routine.id == row.id,
+        Routine.tenant_id == row.tenant_id,
+        Routine.enabled.is_(True),
+        Routine.updated_at == row.updated_at,
+        Routine.last_fired_at == row.last_fired_at,
+        Routine.last_fired_slot == slot,
+        or_(Routine.next_fire_at.is_(None), Routine.next_fire_at > slot),
+    )
+
+
 async def release_claimed_slot(session: AsyncSession, row: RoutineRow) -> bool:
     """Give a slot claimed by `claim_due_fireable` back, so the next tick fires it.
 
-    For a fire that could not start through no fault of the routine (its feature could not
-    be read). Fenced on the claim: a routine that was edited, paused or claimed again since
-    keeps its schedule. Returns whether the slot was restored.
+    For a fire that could not start through no fault of the routine: its feature could not
+    be read, or a shutdown stopped it before its agent received anything. Fenced by
+    `_slot_moved_on`: a routine edited, paused, resumed, deleted or claimed again since
+    keeps that change. "Run now" (`mark_due`) is no edit, and the restored slot still runs
+    it. Returns whether the slot was restored.
     """
     if row.last_fired_slot is None:
         return False
     result = await session.execute(
         update(Routine)
-        .where(
-            Routine.id == row.id,
-            Routine.tenant_id == row.tenant_id,
-            Routine.enabled.is_(True),
-            Routine.last_fired_at == row.last_fired_at,
-            Routine.last_fired_slot == row.last_fired_slot,
-            or_(Routine.next_fire_at.is_(None), Routine.next_fire_at > row.last_fired_slot),
-        )
+        .where(_slot_moved_on(row, row.last_fired_slot))
         .values(next_fire_at=row.last_fired_slot)
+        .execution_options(synchronize_session=False)
+    )
+    await session.flush()
+    return cast(CursorResult[Any], result).rowcount == 1
+
+
+async def record_cut_unless_given_back(session: AsyncSession, row: RoutineRow) -> bool:
+    """Record a run a shutdown stopped before its agent got anything as cut short, when its
+    slot may not have gone back: what `record_result` writes for `INTERRUPTED_ERROR`, in one
+    UPDATE fenced as `release_claimed_slot` is. A give-back that committed though its answer
+    was lost matches nothing, so the run runs again and is never also a failure; a routine
+    changed since its claim keeps that change. Returns whether the run was recorded.
+    """
+    if row.last_fired_slot is None:
+        return False
+    result = await session.execute(
+        update(Routine)
+        .where(_slot_moved_on(row, row.last_fired_slot))
+        .values(
+            last_result_tail=None,
+            last_error=func.coalesce(Routine.last_error, INTERRUPTED_ERROR),
+            last_finished_at=datetime.now(UTC),
+            last_finished_claim_at=Routine.last_fired_at,
+        )
         .execution_options(synchronize_session=False)
     )
     await session.flush()

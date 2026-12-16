@@ -16,6 +16,7 @@ from typing import Any, Literal, cast, get_args
 
 from daimon.core._models import Base, TenantAccessPolicyRecord
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
+from daimon.core.stores.access_policy import record_policy_revision
 from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.domain import ContinuationReason
 from daimon.core.stores.workflow_agent_rename import (
@@ -277,6 +278,10 @@ async def rename_policy_keys(
             update(TenantAccessPolicyRecord)
             .where(TenantAccessPolicyRecord.tenant_id == tenant_id)
             .values(policy=renamed)
+        )
+        # Numbered like every write, so an editor that showed the old names is refused.
+        await record_policy_revision(
+            session, tenant_id=tenant_id, why=f"agent {old} renamed to {new}"
         )
     return changed
 

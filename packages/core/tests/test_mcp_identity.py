@@ -721,13 +721,20 @@ def test_a_dm_routine_names_its_owner_and_dm_and_no_message() -> None:
         "room": "dm",
         "routine": "r-1",
     }
-    assert not {"msg", "wake"} & set(payload), "no message and no wake"
+    assert not {"msg", "wake", "room_by"} & set(payload), "no message, no wake, no mark"
     channel = caller_claims(
         issuer="daimon-test", audience="https://tools.example.com", agent_id="agent-1",
         platform="discord", workspace_id="456", platform_user_id="42", agent_name="Helper",
         place=TurnPlace("5", None), room="team", routine="r-1",
     )  # fmt: skip
     assert channel.sub is None, "a channel routine still names no person"
+    assert channel.room_by is None
+    marked = caller_claims(
+        issuer="daimon-test", audience="https://tools.example.com", agent_id="agent-1",
+        platform="discord", workspace_id="456", platform_user_id="42", agent_name="Helper",
+        place=TurnPlace("5", None), room="team_by_mark", routine="r-1",
+    )  # fmt: skip
+    assert (marked.room, marked.room_by, marked.sub) == ("team", "mark", None)
 
 
 @pytest.mark.parametrize(
@@ -775,6 +782,45 @@ def test_agent_chat_requester_is_off_by_default_and_needs_requester_meta() -> No
         )
 
 
+def test_agent_chat_claims_are_off_by_default_and_need_a_signed_server() -> None:
+    signed = {**_SERVER, "issuer": "i", "audience": "https://tools.example.com"}
+    plain = _settings([signed])
+    assert plain.servers[0].agent_chat_claims is False and not plain.names_agent_chat_requester
+    assert _settings([{**signed, "agent_chat_claims": True}]).names_agent_chat_requester, (
+        "the driver is recorded once a server is signed it"
+    )
+    with pytest.raises(ValidationError, match="agent_chat_claims needs a signed server"):
+        _settings([{**_BEARER, "agent_chat_claims": True}], bearers=json.dumps({"internal": "k-1"}))
+
+
+def test_an_agent_chat_is_signed_with_its_person_and_nothing_else() -> None:
+    def claims(**changed: Any) -> IdentityClaims:
+        given: dict[str, Any] = {
+            "issuer": "daimon-test", "audience": "https://tools.example.com", "agent_id": "agent-1",
+            "platform": "discord", "workspace_id": "456", "platform_user_id": "123",
+            "agent_name": "Helper", "place": None, "agent_chat": True, **changed,
+        }  # fmt: skip
+        return caller_claims(**given)
+
+    payload = claims().payload(now=NOW)
+    assert (payload["sub"], payload["ws"], payload["chat"]) == (
+        "discord:123",
+        "discord:456",
+        "agent",
+    )
+    assert not {"channel", "msg", "room", "routine", "wake"} & payload.keys(), "no place"
+    for bad in (
+        {"platform_user_id": None},
+        {"workspace_id": None},
+        {"place": TurnPlace("chan-1", "msg-1")},
+        {"place": TurnPlace("chan-1", None), "room": "dm"},
+        {"place": TurnPlace("chan-1", None), "room": "team", "routine": "r1"},
+    ):
+        with pytest.raises(ValueError):
+            claims(**bad)
+    assert "chat" not in claims(agent_chat=False).payload(now=NOW), "no other call carries it"
+
+
 def test_an_agent_chat_binding_reads_back_and_stands_alone() -> None:
     bound = RelayBinding("Helper", agent_chat="sesn_1")
     assert parse_relay_claim(bound.claim()) == bound, "the agent-chat session reads back"
@@ -784,6 +830,15 @@ def test_an_agent_chat_binding_reads_back_and_stands_alone() -> None:
         {"agent_name": "Helper", "agent_chat": "sesn_1", "session": str(uuid.uuid4())},
         {"agent_name": "Helper", "agent_chat": "sesn_1", "routine": str(uuid.uuid4())},
         {"agent_name": "Helper", "agent_chat": "sesn_1", "watch": str(uuid.uuid4())},
+    ):
+        with pytest.raises(ValueError):
+            parse_relay_claim(bad)
+    made = RelayBinding("Helper", chat_grant="g-1")
+    assert parse_relay_claim(made.claim()) == made, "a session being created reads back"
+    for bad in (
+        {"agent_name": "Helper", "chat_grant": ""},
+        {"agent_name": "Helper", "chat_grant": "g-1", "agent_chat": "sesn_1"},
+        {"agent_name": "Helper", "chat_grant": "g-1", "session": str(uuid.uuid4())},
     ):
         with pytest.raises(ValueError):
             parse_relay_claim(bad)

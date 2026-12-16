@@ -2,31 +2,55 @@
 
 from __future__ import annotations
 
+import asyncio
+import uuid
 from dataclasses import replace
-from typing import Any
+from datetime import timedelta
+from functools import partial
+from types import SimpleNamespace
+from typing import Any, cast
 
+import pytest
+from cryptography.fernet import Fernet
 from daimon.core._models import WorkflowDelivery
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.config import DirectMessagePolicy, WebSettings
 from daimon.core.delivery import DeliveryOutcome, JobPoster, poll_once
+from daimon.core.errors import UserFacingError
+from daimon.core.github_credentials import build_multifernet
+from daimon.core.lead_intake import IntakeConfig, IntakePolicy
 from daimon.core.outbound.reach import ReachPlan
-from daimon.core.stores import accounts, tenants
+from daimon.core.output_delivery import MAX_BYTES_CEILING
+from daimon.core.routine_service import PlacementUnchecked
+from daimon.core.stores import accounts, platform_names, tenants, workflow_deliveries, workflow_runs
+from daimon.core.stores import workflows as workflows_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.direct_messages import set_dm_enabled
 from daimon.core.stores.domain import RoutineRow
+from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.lead_intake import IntakeStore
 from daimon.core.stores.workflow_deliveries import DeliveryRow
+from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.web_links import WebLinks
+from daimon.core.workflows import delivery, run_views
 from daimon.core.workflows.delivery import (
     DM_OFF,
+    EACH_RUN,
+    DestinationProblems,
     WorkflowPost,
     clear_post,
+    destination_problems,
     post_refusal,
+    queue_finish,
     target_for,
 )
+from daimon.core.workflows.engine import RunFacts
+from daimon.core.workflows.spec import parse_spec
 from daimon.testing.factories import make_platform_principal
 from daimon.testing.workflows import NOW, World, make_world
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from structlog.testing import capture_logs
 
 DIGEST: dict[str, Any] = {
     "t": {"kind": "transform", "set": {"n": "${{ inputs.n }}"}, "next": "f"},
@@ -86,6 +110,29 @@ async def test_a_finish_queues_its_post_and_the_shared_poller_settles_it(
     )
 
 
+@pytest.mark.fresh_schema
+async def test_workflow_delivery_claim_leaves_the_next_post_pending(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, DIGEST, "t", home="555")
+    await world.run(inputs={"n": 1})
+    await db_session.execute(text("ANALYZE workflow_deliveries, tenants"))
+    await db_session.commit()
+    await world.run(inputs={"n": 2})
+
+    claim = partial(
+        workflow_deliveries.claim_deliveries,
+        db_session,
+        platform="discord",
+        now=NOW,
+        lease=timedelta(minutes=2),
+        limit=1,
+    )
+    [first] = await claim(owner="a")
+    [second] = await claim(owner="b")
+    assert first.id != second.id
+
+
 async def test_the_owner_is_told_once_per_streak_of_failures(db_session: AsyncSession) -> None:
     world = await make_world(db_session, FLAKY, "b", home="555")
     for ok in (False, False, True, False):
@@ -96,14 +143,85 @@ async def test_the_owner_is_told_once_per_streak_of_failures(db_session: AsyncSe
     )
     assert notices[0].target["channel_id"] == "555", "the notice goes to the home channel"
 
+    # Bound to lead intake, the same notice goes to the people lead intake's policy names,
+    # by DM, never the home channel or the owner; with none of them here, as before.
+    fernet = build_multifernet((Fernet.generate_key().decode(),))
+    store = IntakeStore(world.sm, fernet, world.tenant_id)
+    config = IntakeConfig(
+        agent_id=world.workflow_id,
+        guild_id="1",
+        channel_id="2",
+        source_connection_id="gmail-1",
+        gmail_mailbox="owner@example.test",
+        crm_connection_id="hubspot-1",
+        portal_id="3",
+        recipients=("intake@example.test",),
+        workflow_id=world.workflow_id,
+        reconciliation_start=NOW - timedelta(days=1),
+    )
+    await store.configure(config, {"hubspot_access_token": "synthetic"})
+    await store.set_policy(IntakePolicy(owner_user_ids=("400",)))
+    for ok in (True, False):  # a new streak, but "400" has no account here: as before
+        await world.run(inputs={"ok": ok})
+    async with world.sm.begin() as s:
+        told = await get_or_create_platform_principal(
+            s, tenant_id=world.tenant_id, platform="discord", external_id="400"
+        )
+    for ok in (True, False, False):  # another streak: to "400" alone, once
+        await world.run(inputs={"ok": ok})
+    after = [r for r in await _rows(world) if r.kind == "notice"]
+    assert [n.payload["run_number"] for n in after] == [1, 4, 6, 8]
+    assert after[2].target["channel_id"] == "555", "no one of the policy's here: home"
+    assert after[3].target == {"kind": "dm", "account_id": str(told.account_id), "via": "555"}
+    # A DM that `clear_post` would refuse is no notice, and neither is a policy that cannot
+    # be read: in each case the card goes home again.
+    from daimon.core._models import LeadIntakeConfig, Workflow
+    from daimon.core.config import DirectMessagePolicy
+    from sqlalchemy import update
+
+    async def dms(on: bool) -> None:
+        await set_dm_enabled(db_session, tenant_id=world.tenant_id, enabled=on)
+
+    async def env(on: bool) -> None:
+        policies = {} if on else {world.tenant_id: DirectMessagePolicy(mode="disabled")}
+        world.settings = world.settings.model_copy(update={"direct_message_policies": policies})
+
+    async def made_open(on: bool) -> None:
+        made = None if on else {"known": False, "channel_id": "555", "thread_id": None}
+        await db_session.execute(
+            update(Workflow).where(Workflow.id == world.workflow_id).values(made_in=made)
+        )
+
+    async def readable(on: bool) -> None:
+        if not on:
+            await db_session.execute(
+                update(LeadIntakeConfig)
+                .where(LeadIntakeConfig.tenant_id == world.tenant_id)
+                .values(policy={"owner_user_ids": 5})
+            )
+
+    number = 9
+    for case in (dms, env, made_open, readable):
+        await case(False)
+        await db_session.commit()
+        for ok in (True, False):
+            await world.run(inputs={"ok": ok})
+        number += 2
+        last = [r for r in await _rows(world) if r.kind == "notice"][-1]
+        assert (last.payload["run_number"], last.target["channel_id"]) == (number, "555"), case
+        await case(True)
+        await db_session.commit()
+
 
 async def test_post_time_rules_and_dms(db_session: AsyncSession) -> None:
     world = await make_world(db_session, _digest("owner"), "t", platform="slack", home="C0HOME")
     await world.run(inputs={"n": 1})
     [dm] = await _rows(world)
     assert dm.target["kind"] == "dm", "owner and run_as deliver by DM"
+    await set_dm_enabled(db_session, tenant_id=world.tenant_id, enabled=False)
+    await db_session.commit()
     assert await clear_post(world.sm, dm, platform="slack", dm_policies={}) == DM_OFF, (
-        "Slack DMs start off"
+        "Slack DMs turned off refuse"
     )
     await set_dm_enabled(db_session, tenant_id=world.tenant_id, enabled=True)
     await db_session.commit()
@@ -158,6 +276,10 @@ async def test_post_time_rules_and_dms(db_session: AsyncSession) -> None:
     assert await post_refusal(post, place_id="C0HOME", limits=tight, mentioned=("U2", "U3")) == (
         "reach"
     ), "tagging more people than the limit refuses"
+    ask = replace(post, row=post.row.model_copy(update={"kind": "ask"}))
+    assert (
+        await post_refusal(ask, place_id="C0HOME", limits=tight, mentioned=("U2", "U3")) is None
+    ), "a thread ask tags only the people its wait asks, which the reach limit does not count"
 
 
 def test_targets_name_threads_on_every_platform() -> None:
@@ -201,3 +323,314 @@ async def test_a_workflow_made_where_content_stays_posts_nothing_by_dm(
     )
     await db_session.commit()
     assert await clear_post(world.sm, dm, platform="slack", dm_policies={}) == "restricted_source"
+
+
+FILES_IN = {"inputs": {"type": "object", "properties": {"files": {}, "title": {"type": "string"}}}}
+
+
+def _with(deliver: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "f": {"kind": "finish", "output": "x", "deliver": {"to": "home", "message": "m"} | deliver}
+    }
+
+
+async def test_a_forged_file_id_is_never_posted(db_session: AsyncSession) -> None:
+    world = await make_world(
+        db_session,
+        _with({"files": "${{ inputs.files }}"}),
+        "f",
+        home="C0HOME",
+        spec_fields=FILES_IN,
+    )
+    with capture_logs() as logs:
+        await world.run(inputs={"files": [{"file_id": "file_forged", "filename": "x.txt"}]})
+    [row] = await _rows(world)
+    assert row.payload["files"] == [], "a file id no step of the run holds names nothing"
+    assert any(e["event"] == "workflow_post.cut" and e["what"] == "files" for e in logs), logs
+
+
+async def test_an_empty_thread_title_falls_back_to_the_run_label(db_session: AsyncSession) -> None:
+    world = await make_world(
+        db_session, _with({"thread": "${{ inputs.title }}"}), "f", home="C0HOME",
+        spec_fields=FILES_IN | {"label": "Weekly digest"},
+    )  # fmt: skip
+    await world.run(inputs={"title": ""})
+    [row] = await _rows(world)
+    assert row.target["title"] == "Weekly digest", "an empty title must not post at the root"
+
+
+async def test_a_title_over_the_cap_is_cut_and_logged(db_session: AsyncSession) -> None:
+    world = await make_world(
+        db_session, _with({"thread": "${{ inputs.title }}"}), "f", home="C0HOME",
+        spec_fields=FILES_IN,
+    )  # fmt: skip
+    with capture_logs() as logs:
+        await world.run(inputs={"title": "t" * 150})
+    [row] = await _rows(world)
+    assert len(row.target["title"]) == 100, "the platforms take 100 characters"
+    assert any(e["event"] == "workflow_post.cut" and e["what"] == "title" for e in logs), logs
+
+
+async def test_a_finish_whose_post_cannot_render_says_so(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, _digest("home"), "t", home="C0HOME")
+    run = await world.run(inputs={"n": 1})
+    async with world.sm() as session:
+        workflow = await workflows_store.get_workflow(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+        assert workflow is not None
+        spec = parse_spec(workflow.draft_spec)
+        facts = RunFacts({"n": 1}, {}, {}, {}, NOW)
+        with capture_logs() as logs:
+            # Without the step the template reads, rendering the post fails.
+            events = await queue_finish(
+                session, run=run, workflow=workflow, spec=spec, steps=[], facts=facts, node_id="f"
+            )
+    assert [e.type for e in events] == ["delivery.finish_not_posted"], events
+    assert any(e["event"] == "workflow_finish.not_posted" for e in logs), logs
+
+
+async def _problems(world: World, db_session: AsyncSession, **kw: Any) -> DestinationProblems:
+    async with world.sm() as session:
+        flow = await workflows_store.get_workflow(
+            session, tenant_id=world.tenant_id, workflow_id=world.workflow_id
+        )
+        assert flow is not None
+        spec = parse_spec(flow.draft_spec)
+    return await destination_problems(
+        world.sm, spec, tenant_id=world.tenant_id, publisher_id=world.owner, **kw
+    )
+
+
+async def _linked(db_session: AsyncSession, world: World, platform: str) -> None:
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    assert tenant is not None and owner is not None
+    await make_platform_principal(
+        db_session, platform=platform, external_id="U1", tenant=tenant, account=owner
+    )
+    await db_session.commit()
+
+
+async def test_a_new_channel_is_a_warning_and_an_error_only_when_the_surface_says_it_is_gone(
+    db_session: AsyncSession,
+) -> None:
+    """L17: a channel Daimon's directory has not seen may be new; only a resolver can refuse it."""
+    world = await make_world(db_session, _digest("home"), "t", platform="slack", home="C0HOME")
+    await _linked(db_session, world, "slack")
+    unseen = await _problems(world, db_session)
+    assert unseen.errors == [], "a channel Daimon has not seen yet may be new"
+    assert [w.split(":")[0] for w in unseen.warnings] == ["C0HOME"], unseen
+
+    asked: list[tuple[object, str]] = []
+
+    async def takes(kind: object, place: str) -> object:
+        asked.append((kind, place))
+        return None
+
+    assert await _problems(world, db_session, resolve=takes) == DestinationProblems([], []), (
+        "the surface found it, so nothing to say"
+    )
+    assert asked == [("channel", "C0HOME")], asked
+
+    async def gone(kind: object, place: str) -> object:
+        raise UserFacingError("Daimon isn't in C0HOME, so a routine can't deliver there.")
+
+    closed = await _problems(world, db_session, resolve=gone)
+    assert closed.errors == ["C0HOME: Daimon isn't in C0HOME, so the workflow can't deliver there."]
+    await platform_names.upsert_channel_names(
+        db_session, tenant_id=world.tenant_id, platform="slack", names={"C0HOME": "ops"}
+    )
+    await db_session.commit()
+    assert await _problems(world, db_session) == DestinationProblems([], []), "seen, may post"
+    assert (await _problems(world, db_session, resolve=gone)).errors == closed.errors, (
+        "seen once is not proof it is still there"
+    )
+
+
+async def test_a_place_the_surface_could_not_answer_for_warns_and_is_logged(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """X07: only a definite gone or closed is an error; a timeout or an error status, or a
+    probe past the overall bound, leaves the place unchecked, a warning, with its rule logged."""
+    world = await make_world(db_session, _digest("home"), "t", platform="slack", home="C0HOME")
+    await _linked(db_session, world, "slack")
+
+    async def down(kind: object, place: str) -> object:
+        raise PlacementUnchecked("Slack couldn't check it just now.")
+
+    async def slow(kind: object, place: str) -> object:
+        await asyncio.sleep(5)
+        return None
+
+    monkeypatch.setattr(delivery, "PROBE_BUDGET_S", 0.05)
+    for resolve, rule in ((down, "destination_resolver"), (slow, "probe_budget")):
+        with capture_logs() as logs:
+            found = await _problems(world, db_session, resolve=resolve)
+        assert found == DestinationProblems([], [], ["C0HOME"]), (rule, found)
+        assert [(e["reason"], e["rule"]) for e in logs if "rule" in e] == [
+            ("destination_unchecked", rule)
+        ], logs
+
+
+async def test_a_malformed_id_is_not_asked_about(db_session: AsyncSession) -> None:
+    """A home or mention channel that fails the static id check (`bad_channel`) is not probed."""
+    world = await make_world(
+        db_session,
+        _digest("not-a-channel"),
+        "t",
+        platform="slack",
+        home="not-a-channel",
+        spec_fields={"triggers": [{"id": "m", "kind": "mention", "channels": ["nope"]}]},
+    )
+    await _linked(db_session, world, "slack")
+    asked: list[str] = []
+
+    async def record(kind: object, place: str) -> object:
+        asked.append(place)
+
+    found = await _problems(world, db_session, resolve=record)
+    assert asked == [] and found == DestinationProblems([], []), (asked, found)
+
+
+async def test_threads_and_mention_channels_are_asked_about_as_they_run(
+    db_session: AsyncSession,
+) -> None:
+    """X20: a literal Slack thread is checked as a thread; C1: a mention channel is asked
+    about too, and a refusal there is a warning (who posts there is each author)."""
+    world = await make_world(
+        db_session,
+        _digest("C0HOME:1700000000.000100"),
+        "t",
+        platform="slack",
+        home="C0HOME",
+        spec_fields={"triggers": [{"id": "m", "kind": "mention", "channels": ["C0LISTEN"]}]},
+    )
+    await _linked(db_session, world, "slack")
+    asked: list[tuple[object, str]] = []
+
+    async def closed_to_listen(kind: object, place: str) -> object:
+        asked.append((kind, place))
+        if place == "C0LISTEN":
+            raise UserFacingError("Daimon isn't in C0LISTEN. Nothing was saved.")
+        return None
+
+    found = await _problems(world, db_session, resolve=closed_to_listen)
+    assert sorted(asked, key=str) == sorted(
+        [("channel", "C0HOME"), ("thread", "C0HOME:1700000000.000100"), ("channel", "C0LISTEN")],
+        key=str,
+    )
+    assert found.errors == [], found
+    assert found.warnings == [
+        "Mentions in C0LISTEN may not reach Daimon: Daimon isn't in C0LISTEN."
+    ]
+
+
+async def test_a_post_speaking_as_whoever_starts_the_run_only_warns_about_the_speaker(
+    db_session: AsyncSession,
+) -> None:
+    """X06: the publisher with no Slack account is an error only when posts speak as them."""
+    world = await make_world(db_session, _digest("home"), "t", platform="slack", home="C0HOME")
+    as_publisher = await _problems(world, db_session)
+    as_starter = await _problems(world, db_session, speaks_as_publisher=False)
+    assert as_publisher.errors and as_publisher.errors[0].startswith("C0HOME:"), as_publisher
+    assert as_starter.errors == [], as_starter
+    assert any(w.endswith(EACH_RUN) for w in as_starter.warnings), as_starter
+
+
+async def test_discord_publisher_membership_is_left_to_the_run(db_session: AsyncSession) -> None:
+    """Deliberate gap (L13): on Discord, whether the publisher may post (`invoker_not_allowed`)
+    needs their live membership, which only the surface reads; the run checks it per post."""
+    world = await make_world(db_session, _digest("home"), "t", platform="discord", home="111")
+    await _linked(db_session, world, "discord")
+    await platform_names.upsert_channel_names(
+        db_session, tenant_id=world.tenant_id, platform="discord", names={"111": "ops"}
+    )
+    await db_session.commit()
+    row = DeliveryRow(
+        id=uuid.uuid4(), tenant_id=world.tenant_id, workflow_id=world.workflow_id, run_id=None,
+        wait_id=None, step_id=None, kind="post", target={"kind": "channel", "channel_id": "111"},
+        payload={"speaker": str(world.owner)}, status="pending", lease_owner=None,
+        lease_expires_at=None, note=None, created_at=NOW, sent_at=None,
+    )  # fmt: skip
+    assert await clear_post(world.sm, row, platform="discord", dm_policies={}) == (
+        "invoker_not_allowed"
+    ), "a post checks membership it has not read"
+    assert await _problems(world, db_session) == DestinationProblems([], []), "publish leaves it"
+
+
+async def test_a_finish_that_could_not_post_tells_the_owner_by_dm_when_home_is_where_it_failed(
+    db_session: AsyncSession,
+) -> None:
+    world = await make_world(db_session, _digest("home"), "t", platform="slack", home="C0HOME")
+    run = await world.run(inputs={"n": 3})
+
+    async def workflow(row: DeliveryRow) -> DeliveryOutcome:
+        return DeliveryOutcome(status="skipped", note="bot_not_in_channel")
+
+    async def routine(row: RoutineRow) -> DeliveryOutcome:
+        raise AssertionError("no routine is due")
+
+    assert await poll_once(world.sm, platform="slack", post=JobPoster(routine, workflow), now=NOW)
+    [finish, notice] = [r for r in await _rows(world) if r.kind in ("finish", "notice")]
+    assert finish.status == "skipped", finish
+    assert notice.target["kind"] == "dm", "the home channel is not where to say it failed"
+    assert "its result was not posted" in notice.payload["text"], notice.payload
+    assert "not in that channel" in notice.payload["text"], "in words, not the code"
+    async with world.sm() as session:
+        fresh = await workflow_runs.get_run(session, run.id)
+        assert fresh is not None
+        shown = await run_views.detail(session, fresh, "T", private=False)
+    assert shown.delivery == "The post did not go: Daimon is not in that channel.", shown.delivery
+
+
+async def test_a_post_that_went_without_a_file_leaves_one_warning_on_its_run(
+    db_session: AsyncSession,
+    apart_sm: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its `also` direct message cut the same file, so the run says it once, even when two
+    service processes settle the post and the direct message at the same moment."""
+    nodes = _digest("home")
+    nodes["f"]["deliver"] |= {"also": ["owner"]}
+    world = await make_world(db_session, nodes, "t", platform="slack", home="C0HOME")
+    run = await world.run(inputs={"n": 3})
+    assert len(await _rows(world)) == 2, "the post and its direct message"
+    claim = workflow_deliveries.claim_deliveries
+    monkeypatch.setattr(workflow_deliveries, "claim_deliveries", partial(claim, limit=1))
+    both_posted = asyncio.Barrier(2)
+
+    async def workflow(row: DeliveryRow) -> DeliveryOutcome:
+        await both_posted.wait()  # neither settles before the other has posted
+        return DeliveryOutcome(status="delivered", warnings=("`big.zip` was left out.",))
+
+    async def routine(row: RoutineRow) -> DeliveryOutcome:
+        raise AssertionError("no routine is due")
+
+    poster = JobPoster(routine, workflow)
+    polled = await asyncio.gather(
+        *(poll_once(apart_sm, platform="slack", post=poster, now=NOW) for _ in range(2))
+    )
+    assert polled == [1, 1], "each process settles one row"
+    async with world.sm() as s:
+        [warned] = await list_events(s, run.id, types=["step.warning"])
+    assert warned.data == {"warning": "post_cut", "message": "`big.zip` was left out."}
+    assert "delivery.sent" in await world.verified(run.id)
+
+
+def test_a_post_file_over_daimons_own_ceiling_is_cut_with_the_same_warning() -> None:
+    def ref(name: str, size: int) -> dict[str, object]:
+        return {"file_id": name, "filename": name, "mime_type": "text/plain", "size_bytes": size}
+
+    big = ref("big.zip", MAX_BYTES_CEILING + 1)
+    post = cast(
+        "Any",
+        SimpleNamespace(row=SimpleNamespace(id="d", payload={"files": [big, ref("a.txt", 5)]})),
+    )
+
+    files = delivery.prepare_files(post, per_file=MAX_BYTES_CEILING, per_message=MAX_BYTES_CEILING)
+
+    assert [f.filename for f in files.attach] == ["a.txt"]
+    assert files.cut == (
+        "`big.zip` (200 MB) was too large to attach, so the post went without it.",
+    )

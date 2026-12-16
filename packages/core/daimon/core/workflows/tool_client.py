@@ -3,10 +3,11 @@ MCP server, with the agent's own credential for that exact URL, as the watch pol
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Final
 
 import anthropic
 from daimon.core.config import Settings
@@ -32,13 +33,68 @@ from daimon.core.mcp_tool_call import (
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
 from daimon.core.stores import agent_mcp_credentials as credential_store
-from daimon.core.tool_safety import DAIMON_SERVER_NAME
-from daimon.core.workflows.action_step import ToolFailed
+from daimon.core.stores.domain import AgentMcpCredentialRow
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall
+from daimon.core.turn.approvals import agent_rule_lookup, rule_for
+from daimon.core.workflows.action_step import Claim, NotClaimed, ToolFailed
 from daimon.core.workflows.code_worker import Targets
 from daimon.core.workflows.polls import Polled, PollFailed, PollPaused
 from daimon.core.workflows.runs import Sessions, StepWork
 from daimon.core.workflows.unattended import Call, decide_unattended_call
 from pydantic import JsonValue
+
+_TRANSIENT: Final = frozenset(("timeout", "transport", "unavailable"))
+# What happened, then the step a person can take. A kind is a `CallFailure` or "unavailable"
+# (a 429 or 5xx answer, which a retry may get past).
+_FAILURES: Final[dict[str, tuple[str, str]]] = {
+    "address": (
+        "Daimon can't reach {server}: its address doesn't lead to a public server.",
+        "Ask an admin to check it.",
+    ),
+    "redirect": ("{server} moved to another address.", "Ask an admin to update it."),
+    "refused": (
+        "{server} refused the call.",
+        "Ask an admin to check the agent's access to {server}.",
+    ),
+    "unavailable": ("{server} is busy or down right now.", "Try again."),
+    "too_large": (
+        "{server} sent back more than Daimon can read.",
+        "Change the step to ask for less.",
+    ),
+    "protocol": (
+        "{server} sent an answer Daimon couldn't read.",
+        "Ask an admin to check {server}.",
+    ),
+    "tool_error": (
+        "{server} reported an error for this call.",
+        "Check what the step sends, or ask an admin.",
+    ),
+    "timeout": ("{server} took too long to answer.", "Try again."),
+    "transport": ("The connection to {server} dropped.", "Try again."),
+}
+# A server signed in per person answers 401 or 403 before any call.
+NO_SIGN_IN: Final = (
+    "The agent has no sign-in of its own for {server}."
+    " An agent step can use the sign-in of the person the workflow runs as."
+)
+_NO_SIGN_IN_STEP: Final = "Ask an admin to connect {server} for the agent."
+_SIGN_IN_REFUSED: Final = (401, 403)
+
+
+def failure_kind(err: McpCallError) -> str:
+    """`err`'s kind, or "unavailable" for a refusal that is a 429 or a server error."""
+    status = err.status
+    outage = err.kind == "refused" and status is not None and (status == 429 or status >= 500)
+    return "unavailable" if outage else err.kind
+
+
+def failure_text(kind: str, server: str, *, no_sign_in: bool = False) -> tuple[str, str]:
+    """What happened and the step a person can take, for a failed call. `no_sign_in` when the
+    server turned the call away and the agent has no credential of its own for it."""
+    text, step = _FAILURES[kind]
+    if no_sign_in:
+        text, step = f"{text} {NO_SIGN_IN}", _NO_SIGN_IN_STEP
+    return text.format(server=server), step.format(server=server)
 
 
 def _enabled(agent: Any, server: str, tool: str) -> bool:  # noqa: ANN401 - MA agent
@@ -70,21 +126,114 @@ class McpToolClient:
         return urls[0] if len(urls) == 1 else None
 
     async def call(
-        self, work: StepWork, url: str, tool: str, args: dict[str, JsonValue]
+        self,
+        work: StepWork,
+        url: str,
+        tool: str,
+        args: dict[str, JsonValue],
+        *,
+        timeout_s: float | None = None,
+        asked: bool = False,
+        channel: str | None = None,
+        claim: Claim | None = None,
     ) -> JsonValue:
-        agent_id, agent = await self._agent(work)
+        try:
+            agent_id, agent = await self._agent(work)
+        except anthropic.APIError:
+            raise ToolFailed(
+                "Daimon couldn't load the step's agent.", sent=False, transient=True
+            ) from None
         names = [str(s.name) for s in agent.mcp_servers if same_ascii_mcp_url(str(s.url), url)]
         if len(names) != 1 or names[0] == DAIMON_SERVER_NAME or not _enabled(agent, names[0], tool):
-            raise ToolFailed("The agent no longer allows this tool")
+            raise ToolFailed(
+                "The agent no longer allows this tool.",
+                sent=False,
+                step="Ask an admin to allow it for the agent.",
+            )
+        await self._check_rule(work, agent_id, names[0], tool, url, channel=channel, asked=asked)
         token = await self._token(work, agent_id, url)
+        sent = False  # set once the session is up, so a failure at `initialize` never counts
         try:
-            async with mcp_tool_session(ascii_mcp_url(url), token, limits=INTERACTIVE_LIMITS) as s:
+            async with (
+                asyncio.timeout(timeout_s),
+                mcp_tool_session(ascii_mcp_url(url), token, limits=INTERACTIVE_LIMITS) as s,
+            ):
+                if claim is not None and not await claim():
+                    raise NotClaimed
+                sent = True
                 return await s.call_tool(tool, args)
+        except TimeoutError:
+            text, step = failure_text("timeout", names[0])
+            raise ToolFailed(text, sent=sent, transient=True, step=step) from None
         except McpCallError as err:
-            raise ToolFailed(f"The tool call failed ({err.kind})") from err
+            kind = failure_kind(err)
+            turned_away = (
+                token is None
+                and not sent
+                and err.status in _SIGN_IN_REFUSED
+                and not await self._stored(work, agent_id, url)
+            )
+            text, step = failure_text(kind, names[0], no_sign_in=turned_away)
+            raise ToolFailed(text, sent=sent, transient=kind in _TRANSIENT, step=step) from err
+
+    async def _check_rule(
+        self,
+        work: StepWork,
+        agent_id: str,
+        server: str,
+        tool: str,
+        url: str,
+        *,
+        channel: str | None,
+        asked: bool,
+    ) -> None:
+        """The agent's tool rules as a step's turn reads them (`rule_for`), at `channel`: a deny
+        refuses, and an ask refuses unless a person approved this exact call (`asked`)."""
+        lookup = agent_rule_lookup(
+            self.sm,
+            tenant_id=work.run.tenant_id,
+            agent_id=agent_id,
+            server_urls={server: url},
+            channel_id=channel,
+        )
+        call = ToolCall(tool_use_id="", server_name=server, tool_name=tool)
+        rule, read_error = await rule_for(self.settings.tool_safety, call, lookup)
+        if read_error:
+            raise ToolFailed(
+                "Daimon couldn't check the agent's tool rules.", sent=False, transient=True
+            )
+        if rule is None or rule.rule == "allow" or (rule.rule == "ask" and asked):
+            return
+        deny = rule.rule == "deny"
+        raise ToolFailed(
+            "The agent's tool rules refuse this tool."
+            if deny
+            else "The agent's tool rules ask a person before this tool runs.",
+            sent=False,
+            step="Ask an admin to allow it for the agent."
+            if deny
+            else "Bind this Action to an Approval, or ask an admin to allow the tool.",
+        )
 
     async def _token(self, work: StepWork, agent_id: str, url: str) -> str | None:
         return await agent_token(self.sm, self.settings, work.run.tenant_id, agent_id, url)
+
+    async def _stored(self, work: StepWork, agent_id: str, url: str) -> bool:
+        """Whether the agent has a credential for the server, readable or not."""
+        return bool(await stored_credentials(self.sm, work.run.tenant_id, agent_id, url))
+
+
+async def stored_credentials(
+    sm: Sessions, tenant_id: uuid.UUID, agent_id: str, url: str
+) -> list[AgentMcpCredentialRow]:
+    """The agent's credential rows for exactly this server URL."""
+    async with sm() as s:
+        rows = await credential_store.list_credentials(
+            s,
+            tenant_id=tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id),
+        )
+    return [r for r in rows if same_ascii_mcp_url(r.mcp_server_url, url)]
 
 
 async def agent_token(
@@ -92,17 +241,11 @@ async def agent_token(
 ) -> str | None:
     """The agent's own credential for exactly this server URL, or None when it has none."""
     keys = tuple(k.get_secret_value() for k in settings.crypto.keys)
-    async with sm() as s:
-        rows = await credential_store.list_credentials(
-            s,
-            tenant_id=tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id),
-        )
-    matches = [r for r in rows if same_ascii_mcp_url(r.mcp_server_url, url)]
+    matches = await stored_credentials(sm, tenant_id, agent_id, url)
     if not matches or not keys:
         return None
     if len(matches) > 1:
-        raise ToolFailed("The agent has more than one credential for this server")
+        raise ToolFailed("The agent has more than one credential for this server.", sent=False)
     return decrypt_token(build_multifernet(keys), matches[0].encrypted_token)
 
 

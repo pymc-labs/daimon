@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, cast
+from zoneinfo import ZoneInfo
 
+import structlog
 from daimon.core._models import (
     Tenant,
     Workflow,
@@ -24,6 +26,7 @@ from daimon.core._models import (
     WorkflowTrigger,
     WorkflowTriggerEvent,
     WorkflowTriggerSecret,
+    WorkflowVersion,
 )
 from daimon.core.cron import InvalidScheduleError
 from daimon.core.workflows.clock import next_slot
@@ -32,6 +35,8 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy import Integer, case, delete, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+
+log = structlog.get_logger(__name__)
 
 EventStatus = Literal["accepted", "started", "skipped", "rejected", "duplicate"]
 
@@ -85,6 +90,7 @@ class EventRow(_Row):
     status: str
     http_status: int | None
     reason: str | None
+    message: str | None
     headers: dict[str, Any] | None
     payload: dict[str, Any] | None
     inputs: dict[str, Any] | None
@@ -215,12 +221,104 @@ async def set_listening(
 # --- schedules ---
 
 
+def _adopted_slot(
+    spec: Mapping[str, Any], slot: datetime | None, last: datetime | None, now: datetime
+) -> datetime | None:
+    """Where a schedule that adopted `spec["timezone"]` goes next, given the slot it was
+    waiting for and the last it fired. A slot the new zone shares stays. A frequent cron
+    restarts on the new grid. A daily or sparser one takes the next new-grid slot, except
+    that it never fires twice on one local day, and a slot on a day the new grid has not fired
+    or will not fire (due or still pending) stays as it was."""
+    if slot is None or "at" in spec:
+        return slot
+    if _next_slot(spec, slot - timedelta(seconds=1)) == slot:
+        return slot
+    first = _next_slot(spec, now)
+    second = first and _next_slot(spec, first)
+    if first is None or second is None:
+        return slot
+    if second - first < timedelta(days=1):
+        return first
+    zone = ZoneInfo(spec["timezone"])
+
+    def day(at: datetime) -> date:
+        return at.astimezone(zone).date()
+
+    fired = last and day(last)
+    if day(first) == fired:
+        first = second
+    if slot < first and day(slot) not in (fired, day(first)):
+        return slot
+    return first
+
+
+async def adopt_workflow_zones(session: AsyncSession, *, now: datetime) -> int:
+    """A schedule live before slots read the workflow's timezone has none of its own, so its
+    slots ran in UTC until a republish. Give it the workflow's zone, once (the zone is then
+    its own, so the next tick skips it), and move its pending slot as `_adopted_slot` says,
+    so a day neither fires twice nor skips. Each is logged and the owner told; returns how
+    many were moved."""
+    zone = WorkflowVersion.spec["timezone"].as_string()
+    stale = await session.execute(
+        select(WorkflowTrigger, zone, Workflow.name)
+        .join(Workflow, Workflow.id == WorkflowTrigger.workflow_id)
+        .join(
+            WorkflowVersion,
+            (WorkflowVersion.workflow_id == Workflow.id)
+            & (WorkflowVersion.number == Workflow.live_version),
+        )
+        .where(
+            WorkflowTrigger.kind == "schedule",
+            WorkflowTrigger.config.has_key("spec"),
+            WorkflowTrigger.config["spec"]["timezone"].astext.is_(None),
+            zone.is_not(None),
+        )
+        .with_for_update(of=WorkflowTrigger, skip_locked=True)
+    )
+    moved = 0
+    for orm, name, workflow_name in stale.tuples():
+        live = TriggerRow.model_validate(orm).live
+        if live is None:
+            continue
+        spec = {**live, "timezone": name}
+        adopted = _adopted_slot(spec, orm.next_fire_at, orm.last_fired_slot, now)
+        await session.execute(
+            update(WorkflowTrigger)
+            .where(WorkflowTrigger.id == orm.id)
+            .values(
+                config={**orm.config, "spec": spec},
+                next_fire_at=adopted if orm.next_fire_at is not None else None,
+            )
+        )
+        log.info(
+            "workflow_schedule.zone_adopted",
+            trigger_id=str(orm.id),
+            workflow_id=str(orm.workflow_id),
+            timezone=name,
+            was=orm.next_fire_at and orm.next_fire_at.isoformat(),
+            next=adopted and adopted.isoformat(),
+        )
+        await add_owner_notice(
+            session,
+            tenant_id=orm.tenant_id,
+            workflow_id=orm.workflow_id,
+            topic=f"zone_adopted:{orm.trigger_key}",
+            text=(
+                f"The {orm.trigger_key} schedule of {workflow_name} now runs at its times in "
+                f"{name}, the workflow's timezone, instead of UTC."
+            ),
+        )
+        moved += 1
+    return moved
+
+
 async def claim_due_schedules(
     session: AsyncSession, *, now: datetime, max_age: timedelta, limit: int
 ) -> list[tuple[TriggerRow, datetime]]:
     """Due schedule slots of active, published workflows, locked SKIP LOCKED: each row moves
     to its next slot after `now`. A slot older than `max_age` fires only under
     `catch_up: run-once`; otherwise it is skipped. Returns `(trigger, slot)` that fire."""
+    await adopt_workflow_zones(session, now=now)
     rows = await session.scalars(
         select(WorkflowTrigger)
         .join(Workflow, Workflow.id == WorkflowTrigger.workflow_id)
@@ -456,7 +554,7 @@ async def record_event(
 
 
 #: Rows that are not deliveries a sender got through: they never count toward its limit.
-_UNCOUNTED = ("signature", "rate_limited")
+_UNCOUNTED = ("signature", "no_secret", "paused", "rate_limited")
 
 
 async def count_events_since(
@@ -581,11 +679,12 @@ async def mark_event(
     status: Literal["started", "skipped", "rejected"],
     run_id: uuid.UUID | None = None,
     reason: str | None = None,
+    message: str | None = None,
 ) -> None:
     await session.execute(
         update(WorkflowTriggerEvent)
         .where(WorkflowTriggerEvent.id == event_id)
-        .values(status=status, run_id=run_id, reason=reason)
+        .values(status=status, run_id=run_id, reason=reason, message=message)
     )
 
 
@@ -715,6 +814,27 @@ async def add_owner_notice(
         )
     )
     await session.flush()
+
+
+async def notify_owner_once(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    workflow_id: uuid.UUID,
+    reason: str,
+    text: str,
+    now: datetime,
+) -> bool:
+    """Tell the owner why events are refused (`refused:<reason>`), at most once a day;
+    whether a notice went."""
+    topic = f"refused:{reason}"
+    since = now - timedelta(days=1)
+    if await notice_sent_since(session, workflow_id=workflow_id, topic=topic, since=since):
+        return False
+    await add_owner_notice(
+        session, tenant_id=tenant_id, workflow_id=workflow_id, topic=topic, text=text
+    )
+    return True
 
 
 # --- the Triggers tab ---

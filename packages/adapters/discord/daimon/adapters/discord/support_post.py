@@ -24,9 +24,7 @@ _NOT_NOTIFIED_LINE = f"-# {CLIENT_NOT_NOTIFIED}"
 
 CANNOT_SEE: Final = "Daimon can't see this channel. Add it to the channel."
 NOT_TEXT: Final = "Pick a text channel."
-NEEDS_PERMISSIONS: Final = (
-    "Daimon needs View Channel, Send Messages and Embed Links in this channel."
-)
+NEEDS_PERMISSIONS: Final = "Daimon needs View Channel and Send Messages in this channel."
 
 
 async def post_blocker(bot: commands.Bot, channel_id: str) -> str | None:
@@ -39,7 +37,8 @@ async def post_blocker(bot: commands.Bot, channel_id: str) -> str | None:
     if not isinstance(channel, discord.TextChannel):
         return NOT_TEXT
     can = channel.permissions_for(channel.guild.me)
-    return None if can.view_channel and can.send_messages and can.embed_links else NEEDS_PERMISSIONS
+    # Cards are Components V2 messages, which need no Embed Links.
+    return None if can.view_channel and can.send_messages else NEEDS_PERMISSIONS
 
 
 @dataclass(frozen=True)

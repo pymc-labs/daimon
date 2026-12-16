@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
@@ -20,18 +20,20 @@ from daimon.adapters.scheduler.workflows import (
     run_once,
 )
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
+from daimon.core.audience_facts import RoomFacts
 from daimon.core.channel_backend import channel_ref
 from daimon.core.fire import admit, run
 from daimon.core.fire.run import FireDeps, fire_turn
 from daimon.core.fire.store import FireStore
 from daimon.core.fire.subject import routine_subject
-from daimon.core.headless_runner import StepTurn
+from daimon.core.headless_runner import LaneFiles, StepTurn
 from daimon.core.lead_intake_execution import (
     WorkflowExecution,
     current_intake_execution,
     lane_grant,
 )
 from daimon.core.membership import CachedMembershipResolver, Membership
+from daimon.core.models_catalog import priced_claude_ids
 from daimon.core.provider_routine import (
     STEP_SHELL_NEEDS_GRANT,
     TEST_SHELL_NEEDS_GRANT,
@@ -39,15 +41,18 @@ from daimon.core.provider_routine import (
     workflow_scope_thread,
 )
 from daimon.core.routine_delivery import QUIET_RUN_SENTENCE
+from daimon.core.routine_files import file_key
 from daimon.core.stores import identity, tenants, workflow_deliveries, workflow_runs, workflows
 from daimon.core.stores import workflow_publish_requests as publish_requests
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.audience_facts import StoredRoom, publish_facts
 from daimon.core.stores.routines import create_routine
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolCall, ToolSafetyPolicy
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.posture import PolicyApproval, ToolConfirmationResult
 from daimon.core.turn.state import TurnState
+from daimon.core.turn_hold import TurnHold
 from daimon.core.workflows import agent_step, engine, runs
 from daimon.core.workflows.agent_step import AUTHORING_TOOLS, AgentStepExecutor, step_decider
 from daimon.core.workflows.brief import render_brief
@@ -79,7 +84,8 @@ def test_only_admit_place_runs_the_access_hold_and_origin_checks() -> None:
             if isinstance(node, ast.Call)
         }
         assert not called & OWNED, f"{module.__name__} checks {called & OWNED} itself"
-        assert "admit_place" in called or module is agent_step, module.__name__
+        # A step's place goes through `place.admit_step`, which calls `admit_place`.
+        assert {"admit_place", "admit_step"} & called or module is agent_step, module.__name__
 
 
 def _file(module: ModuleType) -> str:
@@ -258,6 +264,25 @@ async def test_step_cannot_edit_routines() -> None:
             input={"name": tool, "arguments": {}},
         )  # fmt: skip
         assert not (await decide(call)).allow, tool
+    # The reshaped tools, by the part each call stands for: making or changing a routine is
+    # refused; a reminder, a list and a look are not.
+    reshaped: list[tuple[str, dict[str, object], bool]] = [
+        ("schedule", {"every": "0 9 * * 1"}, False),
+        ("schedules", {"action": "pause"}, False),
+        ("schedules", {"action": "remove", "kind": "routine"}, False),
+        ("schedule", {"at": "2026-12-01T09:00:00+00:00"}, True),
+        ("schedules", {"action": "list"}, True),
+        ("schedules", {"action": "show", "id": "the digest"}, True),
+    ]
+    for tool, arguments, allowed in reshaped:
+        for call in (
+            ToolCall(tool_use_id="t", server_name=DAIMON_SERVER_NAME, tool_name=tool, input=arguments),
+            ToolCall(
+                tool_use_id="t", server_name=DAIMON_SERVER_NAME, tool_name="call_tool",
+                input={"name": tool, "arguments": arguments},
+            ),
+        ):  # fmt: skip
+            assert (await decide(call)).allow is allowed, (tool, arguments)
 
 
 async def test_brief_carries_place_facts(
@@ -348,6 +373,38 @@ async def test_a_routine_and_an_agent_step_at_its_place_get_one_verdict(
     assert said == reason or kind == "lapsed" and reason == "owner_lacks_agent_role", said
 
 
+@pytest.mark.parametrize(("roles", "held"), [(("900",), False), ((), True)])
+async def test_a_routine_into_a_team_room_is_held_unless_its_owner_is_internal(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, roles: tuple[str, ...], held: bool
+) -> None:
+    """A team room is open for its internal people only. A routine saved by a person who
+    has no internal role now runs held to the room, as it did before the room was marked."""
+
+    async def on(*_args: object, **_kw: object) -> str:
+        return "on"
+
+    monkeypatch.setattr("daimon.core.channel_audience.audience_mode", on)
+    world = await _world(db_session, policy=TenantAccessPolicy(internal_role_ids=("900",)))
+    async with world.sm.begin() as s:
+        await publish_facts(
+            s,
+            tenant_id=world.tenant_id,
+            rooms={HOME: StoredRoom(RoomFacts(False, False, team_by_mark=True))},
+            now=datetime.now(UTC),
+            fresh_until=datetime.now(UTC) + timedelta(hours=1),
+        )
+        row = await create_routine(
+            s, tenant_id=world.tenant_id, created_by_user_id=OWNER, agent_id="agent_a",
+            agent_name="helper", cron_expr="0 9 * * *", timezone_="UTC", trigger_message="go",
+            destination_kind="channel", destination_id=HOME, channel_id=HOME,
+        )  # fmt: skip
+    verdict = await admit.admit_place(
+        routine_subject(row), admit.AdmitReads(world.sm, world.settings, _member(roles))
+    )
+    assert isinstance(verdict, admit.Admitted), verdict
+    assert verdict.hold == (TurnHold("discord", HOME, client=False) if held else None)
+
+
 @dataclass(frozen=True)
 class _Admission:
     """The fields a provider step's turn reads of its admission."""
@@ -360,7 +417,7 @@ class _Admission:
 
 
 class _Outputs:
-    """A provider session's workspace holding one file."""
+    """A provider session's workspace holding a file, and one over the upload limit."""
 
     session_id = "prov_ses"
 
@@ -368,7 +425,10 @@ class _Outputs:
         meta = SimpleNamespace(
             id="o1", filename="a.csv", mime_type="text/csv", size_bytes=3, max_read_bytes=None
         )
-        return [meta]
+        return [
+            meta,
+            SimpleNamespace(**vars(meta) | {"filename": "big.zip", "size_bytes": 25_000_000}),
+        ]
 
     async def read_output(self, _id: str) -> bytes:
         return b"a,b"
@@ -383,12 +443,11 @@ async def _provider_step(
     refused: AdmissionDenied | None = None,
     world: World | None = None,
     mode: str = "live",
+    before: LaneFiles | None = None,
 ) -> tuple[Any, dict[str, Any], dict[str, Any], runs.StepWork]:
     """Step `a` admitted at a place on `provider`, then one turn of it: what the turn returned,
     what its admission and its run were given, and the step."""
-    world = world or await _world(
-        db_session, {"a": STEP["a"] | {"model": "m-step"}, "f": STEP["f"]}
-    )
+    world = world or await _world(db_session, {"a": STEP["a"], "f": STEP["f"]})
     monkeypatch.setattr(admit, "place_provider", AsyncMock(return_value=provider))
     lane = _lane(world, monkeypatch, None)
     work = await _work(world, mode=mode)
@@ -404,14 +463,17 @@ async def _provider_step(
     sessions: list[str] = []
 
     async def admit_turn(_deps: object, row: Any, **kw: Any) -> Any:
-        admitted.update(kw, row=row)
+        admitted.update(kw, row=row, execution=current_intake_execution.get())
         if refused is not None:
             raise refused
-        return _Admission(agent, revision)
+        # The real admission applies the step's skills before it pins (`step`).
+        return kw["step"](_Admission(agent, revision))
 
     async def run_turn(_deps: object, admission: _Admission, **kw: Any) -> ProviderRoutineRun:
         ran.update(kw, admission=admission, execution=current_intake_execution.get())
         await kw["on_session"]("prov_ses")
+        if kw["on_outputs"] is not None:  # the lane before the turn: the same files
+            await kw["on_outputs"](_Outputs())
         return ProviderRoutineRun("Done.", TurnState(content=[]), cast("Any", _Outputs()))
 
     async def on_session(sid: str) -> None:
@@ -424,11 +486,12 @@ async def _provider_step(
     step = StepTurn(
         tools=cast("Any", None), decide=lambda p: p, workflow_run_id=work.run.id,
         workflow_step_id=work.step.id, on_session=on_session, resume=resume, skills=("s1",),  # type: ignore[arg-type]
+        before=before or LaneFiles(),
     )  # fmt: skip
     reply = await lane(
         work, place=place, message="brief", session_id=None, step=step, policy=ToolSafetyPolicy()
     )
-    ran_turn = not resume and refused is None
+    ran_turn = bool(ran)
     assert sessions == (["prov_ses"] if ran_turn else []), "the attempt and lane keep the session"
     return reply, admitted, ran, work
 
@@ -450,12 +513,37 @@ async def test_a_provider_step_is_billed_to_home_as_on_managed_agents(
     assert ran["admission"].budget_channel_id == "C0HOME", "billed to home"
 
 
+async def test_a_provider_step_with_its_own_model_is_refused_by_name(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its model would be a second revision of its place's at the same number: refused."""
+    model = min(priced_claude_ids())  # one publish takes, as its home is on Anthropic
+    world = await _world(db_session, {"a": STEP["a"] | {"model": model}, "f": STEP["f"]})
+    reply, _, ran, _ = await _provider_step(db_session, monkeypatch, "openai", world=world)
+    assert isinstance(reply, engine.Failed) and reply.reason == "step_model", reply
+    assert "OpenAI" in reply.message and not ran, reply
+
+
+async def test_a_provider_steps_first_turn_lists_its_lane_and_stages_none_of_what_it_held(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    saved: list[frozenset[str]] = []
+
+    async def take(keys: frozenset[str]) -> None:
+        saved.append(keys)
+
+    before = LaneFiles(take=take)
+    reply, _, _, _ = await _provider_step(db_session, monkeypatch, "gemini", before=before)
+    assert saved == [{file_key("o1")}], "saved once, before the turn sends"
+    assert reply.files == () and reply.dropped == (), "an earlier step's file, never this one's"
+
+
 @pytest.mark.parametrize("provider", ["openai", "gemini"])
 async def test_provider_step_runs_in_its_lane_on_the_places_provider(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, provider: Provider
 ) -> None:
     """Admitted as a provider routine at the step's place, run in its lane's own scope with
-    the step's model and skills, under the run's credential; its files are staged."""
+    the step's skills, under the run's credential; its files are staged."""
     reply, admitted, ran, work = await _provider_step(db_session, monkeypatch, provider)
     assert (admitted["owner"], admitted["refusal"]) == (OWNER, STEP_SHELL_NEEDS_GRANT), admitted
     assert admitted["row"].channel_id == HOME, "configured by the step's place"
@@ -464,19 +552,24 @@ async def test_provider_step_runs_in_its_lane_on_the_places_provider(
     lane = lane_key(work.spec, work.step.node_id, node, work.step.visit)
     assert ran["scope_id"] == workflow_scope_thread(work.run.id, lane), ran
     assert (ran["prompt"], ran["reuse_existing"]) == ("brief", False), ran
+    assert admitted["execution"] == ran["execution"], (
+        "admitted inside the step's execution, so the pinned target carries its step tools"
+    )
     execution = ran["execution"]
     assert isinstance(execution, WorkflowExecution) and execution == (
         work.run.id,
         lane_grant(work.run.id, lane),
     ), "the turn's Daimon credential carries the run and lane: its step's tools and decider"
     admission = ran["admission"]
-    assert admission.backend_revision.model == "m-step", "the step's model runs"
     assert admission.backend_revision.backend == provider
     assert admission.channel_skills == ("s1",), "the step's pinned skills ride along"
     assert not isinstance(reply, engine.Failed) and reply.text == "Done.", reply
     assert reply.files is not None and [(f["filename"], f["staged"]) for f in reply.files] == [
         ("a.csv", True)
     ], "the file is staged while the provider session is live: `steps.<id>.files`"
+    assert reply.dropped == (
+        "`big.zip` (23.8 MB) was too large to keep, so the step went without it.",
+    ), "a file over the upload limit is named in the run's words"
 
 
 async def _granted_world(db_session: AsyncSession, draft: str) -> World:

@@ -1,0 +1,809 @@
+"""`daimon spaces check | apply | export-yaml` on a made-up Discord workspace.
+
+The workspace has two teams. "north" holds every room whose viewers all hold the north role;
+"south" is pinned to the south room. Every name, id and repository here is invented.
+"""
+
+from __future__ import annotations
+
+import re
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from io import StringIO
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from daimon.adapters.cli.commands import spaces as spaces_cmd
+from daimon.adapters.cli.commands.spaces import (
+    SpacesRefused,
+    spaces_apply,
+    spaces_check,
+    spaces_export,
+)
+from daimon.adapters.cli.tenant import TenantSelector
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.audience_facts import RoomFacts
+from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
+from daimon.core.scope import ChannelScopeRef
+from daimon.core.space_access import Access, NoRoom, Place, Room, Standing, resolve_place
+from daimon.core.spaces import WORKSPACE, Audience, Call, spaces_of
+from daimon.core.stores import spaces as space_store
+from daimon.core.stores.access_policy import (
+    PolicyBase,
+    load_access_policy_and_revision,
+    set_access_policy,
+)
+from daimon.core.stores.audience_facts import StoredRoom, publish_facts
+from daimon.core.stores.discord_raw_facts import (
+    ROLE,
+    Channel,
+    Member,
+    Overwrite,
+    RawFacts,
+    StoredRawFacts,
+    replace_raw_facts,
+)
+from daimon.core.stores.domain import FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.scoped_config_write import set_fields
+from daimon.core.stores.spaces import Pin, named_space_id
+from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
+from rich.console import Console
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+GUILD = "1300000000000000001"
+NORTH_ROLE, SOUTH_ROLE = "1300000000000000021", "1300000000000000022"
+ALICE, BOB, CAROL = "1300000000000000011", "1300000000000000012", "1300000000000000013"
+OPEN_ROOM, NORTH_ROOM, SOUTH_ROOM = (
+    "1300000000000000031",
+    "1300000000000000032",
+    "1300000000000000033",
+)
+READS = DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY
+DEFAULT_AGENT = "daimon"
+
+FILE = f"""\
+why: Keep each team's things in its own rooms.
+approved_by: A test admin
+spaces:
+  north:
+    member_roles: ["{NORTH_ROLE}"]
+    repos_read: [example-org/north-tools]
+  south:
+    member_roles: ["{SOUTH_ROLE}"]
+    rooms: ["{SOUTH_ROOM}"]
+"""
+
+
+@dataclass(frozen=True)
+class World:
+    sessions: async_sessionmaker[AsyncSession]
+    tenant: uuid.UUID
+    person: uuid.UUID
+
+    @property
+    def selector(self) -> TenantSelector:
+        return TenantSelector(tenant_id=str(self.tenant))
+
+
+def _kept_for(role: str) -> tuple[Overwrite, ...]:
+    """A room only the holders of `role` view."""
+    return (Overwrite(ROLE, GUILD, 0, DISCORD_VIEW_CHANNEL), Overwrite(ROLE, role, READS, 0))
+
+
+async def _world(
+    sessions: async_sessionmaker[AsyncSession], rooms: Mapping[str, StoredRoom] | None = None
+) -> World:
+    """The workspace, with the audience hold's room facts `rooms` (none by default)."""
+    now = datetime.now(UTC)
+    async with sessions.begin() as session:
+        row = await make_tenant(session, platform="discord", workspace_id=GUILD)
+        tenant, person = row.id, (await make_account(session, tenant=row)).id
+        await make_tenant_github_repo(
+            session,
+            tenant_id=tenant,
+            repo_id=7101,
+            full_name="example-org/north-tools",
+            installation_id=4401,
+        )
+        generation = await publish_facts(
+            session,
+            tenant_id=tenant,
+            rooms=rooms or {},
+            now=now,
+            fresh_until=now + timedelta(hours=1),
+        )
+        await replace_raw_facts(
+            session,
+            tenant_id=tenant,
+            facts=RawFacts(
+                guild_id=GUILD,
+                owner_id="1300000000000000099",
+                roles={GUILD: READS, NORTH_ROLE: 0, SOUTH_ROLE: 0},
+                channels=(
+                    Channel(OPEN_ROOM, 0, name="open-room"),
+                    Channel(NORTH_ROOM, 0, name="north-room", overwrites=_kept_for(NORTH_ROLE)),
+                    Channel(SOUTH_ROOM, 0, name="south-room", overwrites=_kept_for(SOUTH_ROLE)),
+                ),
+                members=(
+                    Member(ALICE, (NORTH_ROLE,)),
+                    Member(BOB, (NORTH_ROLE,)),
+                    Member(CAROL, (SOUTH_ROLE,)),
+                ),
+            ),
+            generation=generation,
+            now=now,
+        )
+    return World(sessions, tenant, person)
+
+
+def _file(tmp_path: Path, text: str = FILE, name: str = "spaces.yaml") -> Path:
+    path = tmp_path / name
+    path.write_text(text)
+    return path
+
+
+async def _checked(w: World, path: Path, *, full: bool = False) -> tuple[str, int]:
+    """The check's report and exit code."""
+    out = StringIO()
+    code = await spaces_check(
+        sessions=w.sessions,
+        console=Console(file=out, width=400),
+        selector=w.selector,
+        path=path,
+        default_agent=DEFAULT_AGENT,
+        full=full,
+    )
+    return out.getvalue(), code
+
+
+async def _check(w: World, path: Path) -> str:
+    return (await _checked(w, path))[0]
+
+
+def _base(report: str) -> str:
+    found = re.search(r"--base (\S+)", report)
+    assert found, report
+    return found.group(1)
+
+
+def _proposal(report: str) -> str:
+    found = re.search(r"Proposed access settings digest: (\w+)", report)
+    assert found, report
+    return found.group(1)
+
+
+async def _apply(w: World, path: Path, base: str, *, stage_only: bool) -> str:
+    out = StringIO()
+    await spaces_apply(
+        sessions=w.sessions,
+        console=Console(file=out, width=400),
+        selector=w.selector,
+        path=path,
+        base=base,
+        stage_only=stage_only,
+        why=None,
+        approved_by=None,
+        os_user="operator",
+        default_agent=DEFAULT_AGENT,
+    )
+    return out.getvalue()
+
+
+async def _revision(w: World) -> int:
+    async with w.sessions() as session:
+        return (await load_access_policy_and_revision(session, tenant_id=w.tenant))[1].rev
+
+
+async def _base_of(w: World) -> PolicyBase:
+    async with w.sessions() as session:
+        return (await load_access_policy_and_revision(session, tenant_id=w.tenant))[1]
+
+
+async def _switch(w: World, value: str) -> None:
+    async with w.sessions.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=w.tenant,
+            target=FeatureTarget("workspace"),
+            key="spaces",
+            value=value,
+            set_by=None,
+            surface="cli",
+        )
+
+
+async def test_check_says_what_apply_would_change_and_who_reaches_less_and_changes_nothing(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    report = await _check(w, _file(tmp_path))
+    assert (
+        'Adds the Space "north": 1 member role, no guest role, no pinned room, so it holds '
+        "each other room whose viewers all hold its roles, 1 repository to read." in report
+    )
+    assert 'Adds the Space "south": 1 member role, no guest role, 1 pinned room.' in report
+    assert "The rooms and roles the file names: all found in the Discord server." in report
+    assert (
+        "Rooms where someone would reach less: 1\n"
+        f"- #open-room ({OPEN_ROOM}), for 3 of its 3 viewers: loses the whole workspace.\n"
+        in report
+    ), "carol, of the south team, views the open room"
+    assert (
+        f"- #north-room ({NORTH_ROOM}), for 2 of its 2 viewers: gains the Space "
+        '"north", example-org/north-tools (7101) to read; loses the whole workspace.' in report
+    ), "what a Space opens counts, not only its name"
+    assert (
+        f'- #south-room ({SOUTH_ROOM}), for 1 of its 1 viewers: gains the Space "south"; '
+        f"loses the whole workspace, chat from #open-room ({OPEN_ROOM})." in report
+    )
+    assert (
+        "People in a private place (a direct message, the web app, their own AI app):\n"
+        '- 2 would reach more and less: gains the Space "north"; loses the whole workspace. '
+        f"Discord ids: {ALICE}, {BOB}." in report
+    )
+    assert (
+        "- People, across the rooms they view and their private place: 3 would reach more "
+        "and less, 0 the same as today." in report
+    )
+    assert "Nothing changes for any room or person until the spaces switch is On here." in report
+    assert re.fullmatch(r"0:none:[0-9a-f]{16}", _base(report)), "no row yet: bound to the file"
+    assert f"--base {_base(report)} --stage-only --tenant {w.tenant}" in report
+    assert await _revision(w) == 0, "check changes nothing"
+    async with w.sessions() as session:
+        assert (await space_store.space_ids(session, tenant_id=w.tenant)).named == {}
+
+
+async def test_stage_only_stores_the_spaces_and_changes_nothing_any_place_reaches(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    path = _file(tmp_path)
+    base = _base(await _check(w, path))
+    places = [
+        Place(w.tenant, "discord", Room(room), w.person, standing=standing, known=True)
+        for room in (OPEN_ROOM, NORTH_ROOM, SOUTH_ROOM)
+        for standing in (None, Standing((WORKSPACE,)), Standing(("north",)))
+    ] + [
+        Place(
+            w.tenant,
+            "discord",
+            NoRoom("direct message"),
+            w.person,
+            standing=Standing(s),
+            known=True,
+        )
+        for s in ((WORKSPACE,), ("north",), ("north", "south"))
+    ]
+
+    async def reach() -> list[Access]:
+        async with w.sessions() as session:
+            return [await resolve_place(session, p) for p in places]
+
+    before = await reach()
+    with pytest.raises(SpacesRefused, match="The spaces switch is Off here.*Nothing was changed"):
+        await _apply(w, path, base, stage_only=False)
+    with pytest.raises(SpacesRefused, match="changed since you checked"):
+        await _apply(w, path, "0:stale", stage_only=True)
+    out = await _apply(w, path, base, stage_only=True)
+    assert "Stored as access settings revision 1." in out
+    assert "Nothing changes for any room or person until the spaces switch is On" in out
+    async with w.sessions() as session:
+        policy, _ = await load_access_policy_and_revision(session, tenant_id=w.tenant)
+        assert list(policy.spaces) == ["north", "south"]
+        assert policy.spaces["north"]["repos_read"] == ["7101"], "resolved from the connection"
+        ids = await space_store.space_ids(session, tenant_id=w.tenant)
+        assert ids.named == {n: named_space_id(w.tenant, n) for n in ("north", "south")}
+        assert ids.pinned == {SOUTH_ROOM: named_space_id(w.tenant, "south")}
+    assert await reach() == before, "staged Spaces change nothing a place reaches"
+    # Keys and grants in reach are compared with real rows in core's
+    # `test_spaces_stored_while_the_switch_is_off_change_nothing_a_place_reaches`.
+
+    await _switch(w, "on")
+    after = await reach()
+    north = places.index(
+        Place(
+            w.tenant,
+            "discord",
+            NoRoom("direct message"),
+            w.person,
+            standing=Standing(("north",)),
+            known=True,
+        )
+    )
+    assert after[north].spaces.named and after[north] != before[north], "On, they count"
+    with pytest.raises(SpacesRefused, match="On here, so a stored change takes effect at once"):
+        await _apply(w, path, _base(await _check(w, path)), stage_only=True)
+
+
+async def test_apply_refuses_a_change_made_since_the_check(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    path = _file(tmp_path)
+    base = _base(await _check(w, path))
+    async with w.sessions.begin() as session:
+        await set_access_policy(
+            session, tenant_id=w.tenant, policy=TenantAccessPolicy(excluded_room_ids=(OPEN_ROOM,))
+        )
+    with pytest.raises(SpacesRefused, match=r"changed since you checked \(now revision 1\)"):
+        await _apply(w, path, base, stage_only=True)
+    assert await _revision(w) == 1
+
+
+async def test_a_room_kept_for_an_agent_cannot_be_pinned_to_a_space(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    w = await _world(schema_sessionmaker)
+
+    async def pins(session: AsyncSession, *, tenant_id: uuid.UUID) -> dict[str, Pin]:
+        return {SOUTH_ROOM: Pin("room_set", "helper")}
+
+    monkeypatch.setattr(space_store, "room_pins", pins)
+    path = _file(tmp_path)
+    report = await _check(w, path)
+    refusal = f'#south-room ({SOUTH_ROOM}) is kept for the agent "helper".'
+    assert f"Apply would refuse:\n- {refusal}" in report and "--base" not in report
+    async with w.sessions() as session:
+        _, base = await load_access_policy_and_revision(session, tenant_id=w.tenant)
+    shown = f"{base.rev}:{base.digest[:16]}:{_proposal(report)[:16]}"
+    with pytest.raises(SpacesRefused, match=re.escape(refusal)):
+        await _apply(w, path, shown, stage_only=True)
+    assert await _revision(w) == 0
+
+
+async def test_export_reads_back_as_no_change(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    path = _file(tmp_path)
+    first = await _check(w, path)
+    await _apply(w, path, _base(first), stage_only=True)
+    exported = await spaces_export(sessions=w.sessions, selector=w.selector)
+    assert "example-org/north-tools" in exported and f"'{SOUTH_ROOM}'" in exported
+    again = await _check(w, _file(tmp_path, exported))
+    assert "- Nothing: the Spaces are as stored." in again
+    assert _proposal(again) == _proposal(first)
+
+
+@pytest.mark.parametrize(
+    ("text", "said"),
+    [
+        ("spaces:\n  north:\n    member_roles: ['1']\n    colour: blue\n", "unknown keys"),
+        (
+            "spaces:\n  north:\n    member_roles: ['1']\n    repos_read: [example-org/elsewhere]\n",
+            "'example-org/elsewhere', which has no numeric GitHub repository id",
+        ),
+        ("- not a mapping\n", "must be a YAML mapping"),
+        (
+            "spaces:\n  north:\n    member_roles: ['1']\n  north:\n    member_roles: ['2']\n",
+            "names 'north' twice in one place (line 4)",
+        ),
+        (
+            "spaces:\n  north:\n    member_roles: ['1']\nspaces:\n  south:\n"
+            "    member_roles: ['2']\n",
+            "names 'spaces' twice in one place (line 4)",
+        ),
+        (
+            "spaces:\n  north:\n    member_roles: ['1']\n    member_roles: ['2']\n",
+            "names 'member_roles' twice in one place (line 4)",
+        ),
+    ],
+)
+async def test_a_file_with_a_problem_is_refused_before_anything_is_read_or_written(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path, text: str, said: str
+) -> None:
+    w = await _world(schema_sessionmaker)
+    with pytest.raises(SpacesRefused, match=re.escape(said)):
+        await _check(w, _file(tmp_path, text))
+    assert await _revision(w) == 0
+
+
+async def test_apply_is_bound_to_the_policy_the_check_showed(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    path = _file(tmp_path)
+    shown = _base(await _check(w, path))
+    other = _base(await _check(w, _file(tmp_path, FILE.replace("south:", "east:"), "other.yaml")))
+    assert shown != other, "with no stored row, two files still get two tokens"
+    path.write_text(FILE.replace("    repos_read: [example-org/north-tools]\n", ""))
+    with pytest.raises(SpacesRefused, match="differs from what the check showed"):
+        await _apply(w, path, shown, stage_only=True)
+    path.write_text(FILE)
+    with pytest.raises(SpacesRefused, match="differs from what the check showed"):
+        await _apply(w, path, other, stage_only=True)
+    assert await _revision(w) == 0
+    await _apply(w, path, shown, stage_only=True)
+    assert await _revision(w) == 1
+
+
+async def test_space_order_is_part_of_what_the_check_showed(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """The first Space's key is used where two hold one for a tool server, so swapping two
+    Spaces is a different policy even though it sorts the same."""
+    w = await _world(schema_sessionmaker)
+    north, south = FILE.split("  south:\n")
+    head, north_block = north.split("spaces:\n")
+    swapped = f"{head}spaces:\n  south:\n{south}{north_block}"
+    first = await _check(w, _file(tmp_path))
+    second = await _check(w, _file(tmp_path, swapped))
+    assert _proposal(first) != _proposal(second)
+    with pytest.raises(SpacesRefused, match="differs from what the check showed"):
+        await _apply(w, _file(tmp_path, swapped), _base(first), stage_only=True)
+
+
+async def test_a_space_whose_contents_change_is_a_change_for_everyone_who_reaches_it(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    async with w.sessions.begin() as session:
+        await make_tenant_github_repo(
+            session,
+            tenant_id=w.tenant,
+            repo_id=7102,
+            full_name="example-org/north-docs",
+            installation_id=4401,
+        )
+    await _switch(w, "on")
+    path = _file(tmp_path)
+    out = await _apply(w, path, _base(await _check(w, path)), stage_only=False)
+    assert "Rooms and people reach these Spaces from their next message." in out
+    path.write_text(
+        FILE.replace(
+            "    repos_read: [example-org/north-tools]\n",
+            "    repos_read: [example-org/north-tools, 7102]\n"
+            "    mcp_servers: [https://wiki.example.test/mcp]\n",
+        )
+    )
+    report = await _check(w, path)
+    assert (
+        "Rooms where someone would reach more: 1\n"
+        f"- #north-room ({NORTH_ROOM}), for 2 of its 2 viewers: gains example-org/north-docs "
+        "(7102) to read.\n" in report
+    ), "the same people, the same Space, one more repository; no key is claimed"
+    assert 'The Space "north", tool servers: adds https://wiki.example.test/mcp.' in report
+    assert spaces_cmd.NOT_COMPARED in report
+    assert "People in a private place" not in report, "repositories open in rooms only"
+    assert (
+        "- People, across the rooms they view and their private place: 2 would reach "
+        "more, 1 the same as today." in report
+    )
+    assert "- Rooms: 1 would reach more, 2 the same as today." in report
+
+
+async def test_a_place_that_cannot_be_decided_is_never_counted_the_same(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    w = await _world(schema_sessionmaker)
+
+    def undecided(facts: object, call: Call) -> Audience:
+        return Audience("unknown", (), (), (), "not decided")
+
+    monkeypatch.setattr(spaces_cmd, "decide", undecided)
+    report = await _check(w, _file(tmp_path))
+    assert "Rooms where someone cannot be decided: 3" in report
+    assert (
+        f"- #open-room ({OPEN_ROOM}), with no viewers: Daimon cannot decide what they reach."
+        in report
+    )
+    assert (
+        f"- 3 cannot be decided: Daimon cannot decide what they reach. Discord ids: {ALICE}"
+        in report
+    )
+    assert "their private place: 3 cannot be decided, 0 the same as today." in report
+    assert "- Rooms: 3 cannot be decided, 0 the same as today." in report
+
+
+async def test_a_pin_dropped_after_staging_shows_in_the_check_and_apply_puts_it_back(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """A change to an agent's pinned rooms can drop a named Space's pin (migration
+    0258's trigger) without a new settings revision."""
+    w = await _world(schema_sessionmaker)
+    path = _file(tmp_path)
+    await _apply(w, path, _base(await _check(w, path)), stage_only=True)
+    assert "Pinned rooms that differ" not in await _check(w, path)
+    async with w.sessions.begin() as session:
+        await space_store.put_named_spaces(
+            session, tenant_id=w.tenant, rooms={"north": (), "south": ()}
+        )
+    report = await _check(w, path)
+    dropped = (
+        f'#south-room ({SOUTH_ROOM}) is not pinned, but the stored Spaces pin it to "south". '
+        "Apply pins it again."
+    )
+    assert f"Pinned rooms that differ from the stored Spaces:\n- {dropped}" in report
+    assert "- Nothing: the Spaces are as stored." in report, "the revision did not move"
+    out = await _apply(w, path, _base(report), stage_only=True)
+    assert f"- Pinned rooms put back as the file says: {dropped}" in out
+    async with w.sessions() as session:
+        ids = await space_store.space_ids(session, tenant_id=w.tenant)
+    assert ids.pinned == {SOUTH_ROOM: named_space_id(w.tenant, "south")}
+    assert "Pinned rooms that differ" not in await _check(w, path)
+
+
+MISSING_ROLE, MISSING_ROOM, MISSING_EXCLUDED = (
+    "1300000000000000029",
+    "1300000000000000039",
+    "1300000000000000038",
+)
+
+
+async def test_rooms_and_roles_the_server_lacks_warn_when_staged_and_refuse_when_live(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    path = _file(
+        tmp_path,
+        FILE.replace(f'["{NORTH_ROLE}"]', f'["{NORTH_ROLE}", "{MISSING_ROLE}"]')
+        .replace(f'["{SOUTH_ROOM}"]', f'["{SOUTH_ROOM}", "{MISSING_ROOM}"]')
+        .replace("spaces:\n", f'excluded_rooms: ["{MISSING_EXCLUDED}"]\nspaces:\n', 1),
+    )
+    missing = [
+        f'The Space "north" names role {MISSING_ROLE} in member_roles, which the server lacks.',
+        f'The Space "south" pins room {MISSING_ROOM}, which the server lacks.',
+        f"excluded_rooms names room {MISSING_EXCLUDED}, which the server lacks.",
+    ]
+    report = await _check(w, path)
+    listed = "\n".join(f"- {m}" for m in missing)
+    assert f"Warnings (apply refuses these once the spaces switch is On):\n{listed}" in report
+    assert "- The rooms and roles the file names: 3 not found (listed above)." in report
+    out = await _apply(w, path, _base(report), stage_only=True)
+    assert f"apply refuses them once the switch is On:\n{listed}" in out
+    await _switch(w, "on")
+    report = await _check(w, path)
+    assert "Apply would refuse while the spaces switch is On" in report
+    shown = f"1:{(await _base_of(w)).digest[:16]}:{_proposal(report)[:16]}"
+    with pytest.raises(SpacesRefused, match=re.escape(missing[0])):
+        await _apply(w, path, shown, stage_only=False)
+    assert await _revision(w) == 1
+
+
+async def test_repositories_the_workspace_has_not_connected_are_refused(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    path = _file(
+        tmp_path,
+        FILE.replace("[example-org/north-tools]", "[example-org/north-tools, 7999]")
+        + "resolved_repo_ids:\n  example-org/elsewhere: 7998\n",
+    )
+    report = await _check(w, path)
+    problems = [
+        "resolved_repo_ids gives example-org/elsewhere the number 7998, which is not a "
+        "repository this workspace has connected.",
+        'The Space "north" names repository 7999 in repos_read, which this workspace has not '
+        "connected.",
+    ]
+    assert all(p in report for p in problems) and "--base" not in report
+    with pytest.raises(SpacesRefused, match=re.escape(problems[1])):
+        await _apply(w, path, f"0:none:{_proposal(report)[:16]}", stage_only=True)
+    assert await _revision(w) == 0
+
+
+async def test_with_no_discord_facts_the_check_says_how_to_get_them(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    w = await _world(schema_sessionmaker)
+
+    async def none(sessions: object, *, tenant_id: uuid.UUID) -> StoredRawFacts | None:
+        return None
+
+    monkeypatch.setattr(spaces_cmd, "read_raw_facts", none)
+    path = _file(tmp_path)
+    report = await _check(w, path)
+    assert (
+        "Daimon records these facts only while the spaces or history_search switch is at "
+        "Report only or On for this workspace. To get them:\n"
+        f"1. daimon features set spaces shadow --tenant {w.tenant}\n"
+        "2. Wait for the next Discord facts refresh" in report
+    )
+    assert "The rooms and roles the file names: not checked" in report
+    out = await _apply(w, path, _base(report), stage_only=True)
+    assert "could not be checked: Daimon holds no fresh Discord facts" in out
+    await _switch(w, "on")
+    report = await _check(w, path)
+    shown = f"1:{(await _base_of(w)).digest[:16]}:{_proposal(report)[:16]}"
+    with pytest.raises(SpacesRefused, match="could not be checked"):
+        await _apply(w, path, shown, stage_only=False)
+
+
+async def _pin_agent(w: World, room: str, agent: str) -> None:
+    async with w.sessions.begin() as session:
+        await set_fields(
+            session,
+            scope=ChannelScopeRef(tenant_id=w.tenant, channel_id=room),
+            tenant_id=w.tenant,
+            agent_name=agent,
+            mode="agent",
+        )
+
+
+async def test_a_room_pinned_to_a_space_and_to_an_agent_is_a_conflict_a_person_resolves(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """The Space's pin wins over an agent pinned to the same room (migration
+    0263_named_space_pins_stay), so check names the room; live apply refuses it."""
+    w = await _world(schema_sessionmaker)
+    path = _file(tmp_path)
+    await _pin_agent(w, OPEN_ROOM, "helper")
+    await _pin_agent(w, SOUTH_ROOM, DEFAULT_AGENT)
+    assert "and to the agent" not in await _check(w, path), "the default agent"
+    await _pin_agent(w, SOUTH_ROOM, "helper")
+    report = await _check(w, path)
+    conflict = (
+        f'#south-room ({SOUTH_ROOM}) is pinned to the Space "south" and to the agent "helper". '
+        "Unpin the agent from the room, or leave the room out of the Space."
+    )
+    assert f"Warnings (apply refuses these once the spaces switch is On):\n- {conflict}\n" in (
+        report
+    ), "the open room is pinned to no Space"
+    out = await _apply(w, path, _base(report), stage_only=True)
+    assert f"apply refuses them once the switch is On:\n- {conflict}" in out
+    unpinned = _file(tmp_path, FILE.replace(f'    rooms: ["{SOUTH_ROOM}"]\n', ""), "next.yaml")
+    assert (
+        f'#south-room ({SOUTH_ROOM}) is pinned to the Space "south" and to the agent "helper". '
+        "The file does not pin it to a Space, so apply leaves the agent."
+    ) in await _check(w, unpinned)
+    await _switch(w, "on")
+    report = await _check(w, path)
+    assert "Apply would refuse while the spaces switch is On" in report
+    shown = f"1:{(await _base_of(w)).digest[:16]}:{_proposal(report)[:16]}"
+    with pytest.raises(SpacesRefused, match=re.escape(conflict)):
+        await _apply(w, path, shown, stage_only=False)
+
+
+async def test_check_shows_why_a_prepared_workspace_must_be_checked_again(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prepared workspace names its own default agent, and records why it is stale."""
+    w = await _world(schema_sessionmaker)
+    reason = f"room {SOUTH_ROOM} is pinned to a named Space and to agent other"
+
+    async def status(session: AsyncSession, *, tenant_id: uuid.UUID) -> object:
+        return SimpleNamespace(
+            prepared_at=datetime.now(UTC), default_agent_name="helper", stale_reason=reason
+        )
+
+    monkeypatch.setattr(space_store, "status_of", status)
+    await _pin_agent(w, SOUTH_ROOM, "helper")
+    report = await _check(w, _file(tmp_path))
+    assert f"Preparing this workspace for Spaces must be checked again: {reason}." in report
+    assert "and to the agent" not in report, "helper is this one's default"
+
+
+async def test_space_order_survives_storage_and_export(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """The stored JSON keeps no key order, and the first Space's key wins: "south" before
+    "north" must come back in that order, though both sort and store the other way."""
+    w = await _world(schema_sessionmaker)
+    north, south = FILE.split("  south:\n")
+    head, north_block = north.split("spaces:\n")
+    path = _file(tmp_path, f"{head}spaces:\n  south:\n{south}{north_block}")
+    first = await _check(w, path)
+    await _apply(w, path, _base(first), stage_only=True)
+    async with w.sessions() as session:
+        policy, _ = await load_access_policy_and_revision(session, tenant_id=w.tenant)
+    assert policy.space_order == ("south", "north")
+    assert list(spaces_of(policy.model_dump(mode="json"))) == ["south", "north"], "as decided"
+    exported = await spaces_export(sessions=w.sessions, selector=w.selector)
+    assert exported.index("  south:") < exported.index("  north:")
+    again = await _check(w, _file(tmp_path, exported, "exported.yaml"))
+    assert "- Nothing: the Spaces are as stored." in again
+    assert _proposal(again) == _proposal(first)
+
+
+async def test_chat_is_compared_with_the_audience_holds_room_facts(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the audience hold On, a room with no room facts reads as kept to itself, so the
+    check reads the stored ones, as a turn does: the open room's chat shows elsewhere."""
+    w = await _world(
+        schema_sessionmaker,
+        {
+            OPEN_ROOM: StoredRoom(RoomFacts(contained=False, narrow=False)),
+            SOUTH_ROOM: StoredRoom(RoomFacts(contained=False, narrow=True)),
+        },
+    )
+    async with w.sessions.begin() as session:
+        await set_feature_value(
+            session,
+            tenant_id=w.tenant,
+            target=FeatureTarget("workspace"),
+            key="audience_hold",
+            value="on",
+            set_by=None,
+            surface="cli",
+        )
+    path = _file(
+        tmp_path, f'why: x\napproved_by: y\nexcluded_rooms: ["{OPEN_ROOM}"]\nspaces: {{}}\n'
+    )
+    report = await _check(w, path)
+    assert (
+        f"- #north-room ({NORTH_ROOM}), for 2 of its 2 viewers: loses chat from #open-room "
+        f"({OPEN_ROOM}).\n" in report
+    ), "the open room's chat showed there today"
+    assert f"chat from #south-room ({SOUTH_ROOM})" not in report, "narrow: read only inside"
+
+    async def no_status(session: AsyncSession, *, tenant_id: uuid.UUID, now: datetime) -> None:
+        return None
+
+    monkeypatch.setattr(spaces_cmd, "read_status", no_status)
+    report = await _check(w, path)
+    assert "Chat from other rooms is not compared" in report
+    assert "- Rooms: 3 cannot be decided, 0 the same as today." in report, "never the same"
+
+
+async def test_the_everyone_role_is_refused_and_check_exits_3_when_apply_would_refuse(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    report, code = await _checked(w, _file(tmp_path))
+    assert code == 0, "a clean plan"
+    path = _file(tmp_path, FILE.replace(f'["{SOUTH_ROLE}"]', f'["{GUILD}"]'), "everyone.yaml")
+    report, code = await _checked(w, path)
+    refusal = (
+        f'The Space "south" names the server\'s everyone role ({GUILD}) in member_roles. '
+        "Everyone holds it, so the Spaces decision ignores it and it lets nobody in."
+    )
+    assert code == spaces_cmd.REFUSES == 3
+    assert f"Apply would refuse:\n- {refusal}" in report and "--base" not in report
+    assert report.index("Summary:") < report.index("Apply would refuse:")
+    assert report.index("Apply would refuse:") < report.index("What apply would change:")
+    with pytest.raises(SpacesRefused, match=re.escape(refusal)):
+        await _apply(w, path, f"0:none:{_proposal(report)[:16]}", stage_only=True)
+    await _apply(w, _file(tmp_path), _base(await _check(w, _file(tmp_path))), stage_only=True)
+    report, code = await _checked(w, _file(tmp_path))
+    assert code == 0 and "- Changes to the Spaces: none, they are as stored." in report
+
+
+async def test_the_report_shows_a_few_of_each_list_unless_asked_for_all(
+    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    w = await _world(schema_sessionmaker)
+    many = "".join(f"  s{i:02}:\n    member_roles: ['{NORTH_ROLE}']\n" for i in range(12))
+    path = _file(tmp_path, f"why: x\napproved_by: y\nspaces:\n{many}")
+    report, _ = await _checked(w, path)
+    assert "- Changes to the Spaces: 12." in report
+    assert 'Adds the Space "s09"' in report and 'Adds the Space "s10"' not in report
+    assert "- And 2 more. Run the check with --full to see them all." in report
+    report, _ = await _checked(w, path, full=True)
+    assert 'Adds the Space "s11"' in report and "--full to see them all" not in report
+
+
+async def test_a_room_put_in_a_room_set_after_the_check_is_refused_under_the_lock(
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Apply's plan reads the pins before the rooms are locked; the write reads them again
+    under the lock. Needs a test database at migration 0263_named_space_pins_stay."""
+    w = await _world(schema_sessionmaker)
+    path = _file(tmp_path)
+    base = _base(await _check(w, path))
+    reads: list[None] = []
+
+    async def pins(session: AsyncSession, *, tenant_id: uuid.UUID) -> dict[str, Pin]:
+        reads.append(None)
+        return {SOUTH_ROOM: Pin("room_set", "helper")} if len(reads) > 1 else {}
+
+    monkeypatch.setattr(space_store, "room_pins", pins)
+    with pytest.raises(SpacesRefused, match="pinned to the agent after the check"):
+        await _apply(w, path, base, stage_only=True)
+    assert await _revision(w) == 0, "the whole write rolled back"

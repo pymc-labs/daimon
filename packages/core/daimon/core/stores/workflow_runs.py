@@ -10,10 +10,10 @@ reclaimed) meanwhile.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Literal, TypedDict, Unpack
+from typing import Any, Final, Literal, TypedDict, Unpack
 
 from daimon.core._models import (
     Workflow,
@@ -28,12 +28,14 @@ from daimon.core._models import (
 from daimon.core.stores.file_uploads import delete_run_uploads
 from daimon.core.workflows.engine import ACTIVE, ErrorClass, StepStatus
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import and_, delete, func, literal, select, true, update
+from sqlalchemy import and_, delete, func, literal, or_, select, true, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 ACTIVE_RUN_STATES = ("queued", "running", "waiting")
 ACTIVITY_LIMIT = 200
+#: How deep workflows call (and chain) others; a called run's cost reaches each caller.
+MAX_CHAIN_DEPTH = 3
 AttemptStatus = Literal["running", "succeeded", "failed", "abandoned"]
 
 
@@ -301,24 +303,58 @@ async def add_cost(
     cost_usd: Decimal,
     attempt_id: uuid.UUID | None = None,
 ) -> None:
-    """Roll a debit up to the run, and to its step and attempt when known."""
-    await session.execute(
-        update(WorkflowRun)
-        .where(WorkflowRun.id == run_id)
-        .values(cost_usd=WorkflowRun.cost_usd + cost_usd)
-    )
-    if step_id is not None:
-        await session.execute(
-            update(WorkflowStep)
-            .where(WorkflowStep.id == step_id)
-            .values(cost_usd=WorkflowStep.cost_usd + cost_usd)
-        )
+    """Roll a debit up to the run, and to its step and attempt when known; a called run's
+    debit also reaches each calling run and its Workflow step, up to `MAX_CHAIN_DEPTH`."""
     if attempt_id is not None:
         await session.execute(
             update(WorkflowAttempt)
             .where(WorkflowAttempt.id == attempt_id)
             .values(cost_usd=WorkflowAttempt.cost_usd + cost_usd)
         )
+    at: uuid.UUID | None = run_id
+    for _ in range(MAX_CHAIN_DEPTH + 1):
+        if at is None:
+            return
+        if step_id is not None:
+            await session.execute(
+                update(WorkflowStep)
+                .where(WorkflowStep.id == step_id)
+                .values(cost_usd=WorkflowStep.cost_usd + cost_usd)
+            )
+        parent = (
+            await session.execute(
+                update(WorkflowRun)
+                .where(WorkflowRun.id == at)
+                .values(cost_usd=WorkflowRun.cost_usd + cost_usd)
+                .returning(WorkflowRun.parent_run_id, WorkflowRun.parent_step_id)
+            )
+        ).first()
+        at, step_id = (parent[0], parent[1]) if parent else (None, None)
+
+
+async def chain_budget(session: AsyncSession, run: RunRow) -> tuple[Decimal, Decimal]:
+    """`(budget, spent)` of `run` or the calling run above it with the least left. Each debit
+    reaches every caller (`add_cost`), so calls running at once share their caller's budget."""
+    budget, spent = run.budget_usd, run.cost_usd
+    at = run.parent_run_id
+    for _ in range(MAX_CHAIN_DEPTH):
+        row = (
+            None
+            if at is None
+            else (
+                await session.execute(
+                    select(
+                        WorkflowRun.budget_usd, WorkflowRun.cost_usd, WorkflowRun.parent_run_id
+                    ).where(WorkflowRun.id == at)
+                )
+            ).one_or_none()
+        )
+        if row is None:
+            break
+        if row.budget_usd - row.cost_usd < budget - spent:
+            budget, spent = row.budget_usd, row.cost_usd
+        at = row.parent_run_id
+    return budget, spent
 
 
 async def attempt_of_session(
@@ -686,16 +722,36 @@ async def set_lane(session: AsyncSession, *, step_id: uuid.UUID, lane: str) -> N
 async def lane_busy(
     session: AsyncSession, *, run_id: uuid.UUID, lane: str, step_id: uuid.UUID
 ) -> bool:
-    """Whether another step of the run is running on `lane` (one turn at a time a session)."""
+    """Whether another step of the run holds `lane`: running, or parked on a question its
+    session is still waiting on (one turn at a time a session)."""
     other = await session.scalar(
         select(WorkflowStep.id).where(
             WorkflowStep.run_id == run_id,
             WorkflowStep.lane == lane,
-            WorkflowStep.status == "running",
+            or_(
+                WorkflowStep.status == "running",
+                and_(WorkflowStep.status == "waiting", WorkflowStep.waiting_reason == "question"),
+            ),
             WorkflowStep.id != step_id,
         )
     )
     return other is not None
+
+
+async def files_before(session: AsyncSession, step_id: uuid.UUID) -> list[str] | None:
+    """What the step's lane held before its first turn (`LaneFiles`), if that was saved."""
+    return await session.scalar(select(WorkflowStep.files_before).where(WorkflowStep.id == step_id))
+
+
+async def save_files_before(
+    session: AsyncSession, *, step_id: uuid.UUID, keys: Collection[str]
+) -> None:
+    """Save the step's snapshot once: a later attempt keeps the first."""
+    await session.execute(
+        update(WorkflowStep)
+        .where(WorkflowStep.id == step_id, WorkflowStep.files_before.is_(None))
+        .values(files_before=sorted(keys))
+    )
 
 
 async def get_lane(session: AsyncSession, *, run_id: uuid.UUID, lane: str) -> str | None:
@@ -1036,6 +1092,10 @@ async def orphaned_children(session: AsyncSession, *, limit: int) -> list[uuid.U
     return list(rows)
 
 
+#: How a live run ends when it ran to an end; a cancelled run was stopped by a person.
+RUN_ENDS: Final = ("succeeded", "failed", "timed_out")
+
+
 async def last_ended(
     session: AsyncSession, *, workflow_id: uuid.UUID, before: uuid.UUID | None = None
 ) -> RunRow | None:
@@ -1046,7 +1106,7 @@ async def last_ended(
             WorkflowRun.workflow_id == workflow_id,
             WorkflowRun.id != before if before is not None else true(),
             WorkflowRun.mode == "live",
-            WorkflowRun.status.in_(("succeeded", "failed", "timed_out")),
+            WorkflowRun.status.in_(RUN_ENDS),
         )
         .order_by(WorkflowRun.ended_at.desc().nulls_last(), WorkflowRun.number.desc())
         .limit(1)
@@ -1163,6 +1223,23 @@ async def live_grants(
         )
     )
     return [GrantRow.model_validate(orm) for orm in rows]
+
+
+async def ever_granted(
+    session: AsyncSession, *, workflow_id: uuid.UUID, version: int, kind: str, node_id: str
+) -> bool:
+    """Whether the version ever held a `kind` grant for `node_id`, a revoked one included."""
+    found = await session.scalar(
+        select(WorkflowGrant.id)
+        .where(
+            WorkflowGrant.workflow_id == workflow_id,
+            WorkflowGrant.version == version,
+            WorkflowGrant.kind == kind,
+            WorkflowGrant.node_id == node_id,
+        )
+        .limit(1)
+    )
+    return found is not None
 
 
 async def pin_grant(

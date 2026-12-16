@@ -54,6 +54,9 @@ from .conftest import make_tenant
 from .harness import make_bot
 from .shared_fakes import AsyncIter as _AsyncIter
 
+# The answer replacing the card in place is the older mode.
+pytestmark = pytest.mark.usefixtures("plain_cards")
+
 _GUILD_ID = 123456
 _THREAD_ID = 9999
 _PARENT_ID = 789
@@ -711,7 +714,7 @@ async def test_archived_edits_do_not_stop_a_turn_whose_answer_is_then_delivered(
     assert world.failed_writes == 2, "the archived progress edits really failed"
     assert world.interrupts() == 0, "and did not stop the turn"
     assert not [e for e in logs if e["event"] == "turn.thread_gone"]
-    delivered = [c.kwargs.get("content") or "" for c in world.card.edit.await_args_list]
+    delivered = [c.kwargs.get("content") or "" for c in world.thread.send.await_args_list]
     assert any("partial answer" in content for content in delivered), "the answer arrived"
     async with world.sessionmaker() as session:
         outcomes = await list_outcomes(session, world.tenant_id)

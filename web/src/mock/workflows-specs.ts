@@ -280,6 +280,7 @@ nodes:
       kind: agent
       instructions: Profile the competitor from its website and recent news. Pricing, positioning, customers.
       inputs: {name: "\${{ item }}"}
+      output: {profile: {type: string}}
       builtins: read
     next: synthesise
   synthesise:
@@ -581,9 +582,42 @@ nodes:
     deliver: {to: home, message: "\${{ steps.find.output.renewals }}"}
 `
 
+const ACCESS = `schema: daimon.workflow/v1
+name: Weekly access review
+goal: Ask each account's owner to keep or remove its access, and post the answers.
+home: {channel: C0DELIVERY}
+visibility: shared
+triggers:
+  - {id: weekly, kind: schedule, cron: "0 9 * * 1", timezone: Europe/London, catch_up: skip}
+defaults: {agent: daimon}
+start: list
+nodes:
+  list:
+    kind: agent
+    title: List accounts
+    instructions: List every account with access, with its owner.
+    output: {accounts: {type: array, items: {type: object}}}
+    next: ask
+  ask:
+    kind: for_each
+    title: Ask each owner
+    items: \${{ steps.list.output.accounts }}
+    concurrency: 50
+    do:
+      kind: approval
+      approvers: ["\${{ item.owner }}"]
+      show: "Keep access for \${{ item.name }}? Reject removes it."
+      timeout: {after: 5d, route: reject}
+    next: done
+  done:
+    kind: finish
+    title: Post the answers
+    deliver: {to: home, message: "\${{ steps.ask.output }}"}
+`
+
 export const SPECS = {
   lead: parse(INBOUND_LEAD), digest: parse(DIGEST), meeting: parse(MEETING), profit: parse(PROFIT), triage: parse(TRIAGE),
-  research: parse(RESEARCH), content: parse(CONTENT), onboard: parse(ONBOARD), alert: parse(ALERT), board: parse(BOARD), renewal: parse(RENEWAL),
+  research: parse(RESEARCH), content: parse(CONTENT), onboard: parse(ONBOARD), alert: parse(ALERT), board: parse(BOARD), renewal: parse(RENEWAL), access: parse(ACCESS),
   readout: parse(oneStep("Weekly channel readout", "mmm", "0 9 * * 1", "Europe/Stockholm", "Summarize last week's channel contribution for Larkspur and flag any interval wider than 20%.", "C0MMM")),
   price: parse(oneStep("Overnight price test", "pricing", "30 8 * * 1-5", "America/New_York", "Post the overnight price test readout.", "C0PRICING")),
   prs: parse(oneStep("Stale pull requests", "reviewer", "0 17 * * 5", "Europe/London", "List pull requests open for more than a week.", "C0ENG")),

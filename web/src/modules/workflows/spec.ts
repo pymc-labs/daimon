@@ -1,5 +1,6 @@
 // Pure spec logic shared by the canvas and the mock server: edges, references, validation, diffs and edits.
-import type { AnswerShape, ArgRule, Change, Field, Grant, Kind, Node, Problem, RuleClass, Spec, Validation, WriteScope } from "./types"
+import { usd } from "@/lib/format"
+import type { AnswerShape, ArgRule, Change, Field, Grant, Kind, Node, Problem, RuleClass, Spec, Validation, WriteRule, WriteScope } from "./types"
 
 export type EdgeKind = "next" | "route" | "case" | "else" | "error" | "max" | "otherwise"
 /** One edge of the graph. `slot` says where `from` points at `to`, so edits can rewire it. */
@@ -18,6 +19,18 @@ export function edgesOf(id: string, n: Node): FlowEdge[] {
   if (n.on_error && n.on_error !== "fail") out.push({ from: id, to: n.on_error, kind: "error", label: "error", slot: "on_error" })
   if (n.on_max_visits) out.push({ from: id, to: n.on_max_visits, kind: "max", label: `after ${n.max_visits ?? 3} visits`, slot: "on_max_visits" })
   return out
+}
+
+/** `output_required` after the output fields changed: a renamed field stays required under its new name, a removed one drops out. */
+export function keepRequired(now: Record<string, Field>, required?: string[], renamed?: [string, string]) {
+  if (!required) return required
+  return required.map((r) => (renamed && r === renamed[0] ? renamed[1] : r)).filter((r) => r in now)
+}
+
+/** Output fields with `from` renamed `to` in its place, or null when `to` already names a field. */
+export function renameField(fields: Record<string, Field>, from: string, to: string) {
+  if (to in fields) return null
+  return Object.fromEntries(Object.entries(fields).map(([k, f]) => [k === from ? to : k, f]))
 }
 
 /** A short edge label from a CEL condition: the last identifier, or the compared value. */
@@ -125,19 +138,21 @@ export const finishDeliver = (n: Node) => (typeof n.deliver === "object" ? n.del
 export function outputFields(n: Node): Record<string, Field> {
   switch (n.kind) {
     case "agent": case "code": return typeof n.output === "object" ? n.output : {}
-    case "approval": return { route: { enum: Object.keys(n.routes ?? { approve: 1, reject: 1 }) }, text: { type: "string" }, values: { type: "object" }, files: { type: "array" }, by: { type: "string" }, via: { type: "string" }, ...(n.form ?? {}) }
+    case "approval": return { route: { enum: n.options ?? Object.keys(n.routes ?? { approve: 1, reject: 1 }) }, text: { type: "string" }, values: { type: "object" }, files: { type: "array" }, by: { type: "string" }, via: { type: "string" }, ...(n.form ?? {}) }
     case "transform": return Object.fromEntries(Object.keys(n.set ?? {}).map((k) => [k, {}]))
     default: return {}
   }
 }
 
 const UNTRUSTED_OUT: Kind[] = ["action", "wait"]
-/** An approval that takes data (a form, text) from someone who may not be an owner or editor: what it returns is untrusted input. */
-export const humanAnswer = (n: Node) =>
-  n.kind === "approval" && (Object.keys(n.form ?? {}).length > 0 || n.answer === "text" || n.answer === "form") && [n.approvers ?? []].flat().some((a) => a !== "owner" && a !== "editors")
+/** An approval (or a For each asking each item) that takes data (a form, text) from someone who may not be an owner or editor: what it returns is untrusted input. */
+export const humanAnswer = (node: Node): boolean => {
+  const n = node.kind === "for_each" && node.do ? node.do : node
+  return n.kind === "approval" && (Object.keys(n.form ?? {}).length > 0 || n.answer === "text" || n.answer === "form") && [n.approvers ?? []].flat().some((a) => a !== "owner" && a !== "editors")
+}
 const untrustedOut = (n?: Node) => !!n && (UNTRUSTED_OUT.includes(n.kind) || humanAnswer(n))
-const UNTRUSTED_TRIGGERS = ["webhook", "event", "mention", "poll"]
-const hasUntrustedTrigger = (spec: Spec) => (spec.triggers ?? []).some((t) => UNTRUSTED_TRIGGERS.includes(t.kind))
+// Any workflow can be run by hand with inputs of the runner's own, so its inputs are never trusted.
+const hasUntrustedTrigger = (_spec: Spec) => true
 /** Saved state and the last run's result were written by earlier runs that read outside data. */
 const fromRuns = (r: string) => r === "workflow" || r.startsWith("workflow.state") || r.startsWith("workflow.last_run")
 
@@ -197,6 +212,12 @@ export function titleOf(id: string, n?: Node) {
   return n?.title || (id.charAt(0).toUpperCase() + id.slice(1)).replace(/_/g, " ")
 }
 
+// As `validate.py` and `spec.py`: a waiver's longest reason, answers an ask already means, non-approval items at once.
+const MAX_WAIVER = 300
+const WAIVER_TOO_LONG = `A waiver's reason is at most ${MAX_WAIVER} characters`
+const RESERVED_ANSWERS = ["approve", "reject", "answer", "otherwise", "proposals", "fail", "timeout"]
+const MAX_ITEMS_AT_ONCE = 10
+
 export function validate(spec: Spec): Validation {
   const errors: Problem[] = []
   const warnings: Problem[] = []
@@ -205,6 +226,7 @@ export function validate(spec: Spec): Validation {
   const nodes = spec.nodes
   if (!nodes[spec.start]) err("start", `Start step missing: ${spec.start}`)
   if (!Object.values(nodes).some((n) => n.kind === "finish")) err("no_finish", "No Finish step")
+  if ((spec.untrusted_waiver?.length ?? 0) > MAX_WAIVER) err("waiver_too_long", WAIVER_TOO_LONG)
   if (spec.triggers?.some((t) => t.kind === "event" && !EVENT_SOURCE.test(t.source ?? ""))) err("bad_event_source", BAD_EVENT_SOURCE)
   const seen = reachable(spec)
   const hidden = privateSteps(spec)
@@ -228,6 +250,16 @@ export function validate(spec: Spec): Validation {
       else if (part === "output" && field && Object.keys(outputFields(nodes[sid])).length && !outputFields(nodes[sid])[field]) err("unknown_ref", `Unknown field: ${r}`, id)
     }
     if (n.kind === "for_each" && (n.concurrency ?? 1) > 5 && n.do?.kind === "agent") warn("cost", "Agent per item, high concurrency", id)
+    if (n.kind === "for_each" && n.do && n.do.kind !== "approval" && (n.concurrency ?? 1) > MAX_ITEMS_AT_ONCE) err("schema", `Agent, code, action, workflow and post items run at most ${MAX_ITEMS_AT_ONCE} at once; approval items up to 200`, id)
+    const ask = n.kind === "for_each" ? n.do : n
+    if (ask?.kind === "approval" && ask.options) {
+      const reserved = ask.options.filter((o) => RESERVED_ANSWERS.includes(o)).sort()
+      if (n.kind === "approval") err("approval_options", "Options are the answers of a choice run for each item; a step's choice has routes", id)
+      else if (ask.answer !== "choice") err("approval_options", "Options are the answers of a choice", id)
+      if (reserved.length) err("approval_options", `Options cannot be named ${reserved.join(", ")}: the engine answers with those`, id)
+    }
+    const agent = agentOf(n)
+    if (agent?.kind === "agent" && (agent.untrusted_waiver?.length ?? 0) > MAX_WAIVER) err("waiver_too_long", WAIVER_TOO_LONG, id)
   }
   const back = backEdges(spec)
   for (const e of allEdges(spec)) {
@@ -239,7 +271,7 @@ export function validate(spec: Spec): Validation {
   const { classes, grants } = safety(spec)
   for (const [id, c] of Object.entries(classes)) {
     // Scoped writes pin their destination, so only unscoped ones break the Rule of Two.
-    if (c.includes("U") && writes(nodes[id]!) && !boundBy(spec, id) && !nodes[id]!.untrusted_waiver) err("rule_of_two", "Untrusted input reaches a write", id)
+    if (c.includes("U") && writes(nodes[id]!) && !boundBy(spec, id) && !nodes[id]!.untrusted_waiver && !spec.untrusted_waiver) err("rule_of_two", "Untrusted input reaches a write", id)
   }
   return { errors, warnings, grants, classes }
 }
@@ -267,9 +299,39 @@ function gated(spec: Spec, loop: Set<string>) {
 const boundBy = (spec: Spec, id: string) =>
   Object.entries(spec.nodes).find(([, n]) => n.kind === "approval" && [n.binds ?? []].flat().includes(id))?.[0]
 
+/** An agent step's write rules per tool; one word rules `*`. */
+export const rulesOf = (n: Node): Record<string, string> => (typeof n.writes === "object" ? n.writes : { "*": n.writes ?? "refuse" })
+
+const WORD: Record<string, WriteRule | ""> = { refuse: "refuse", propose: "ask", allow: "allow", policy: "" }
+
+/** The rule one tool gets: its own, else `*`'s, else refuse; `""` while the server's policy decides. */
+export const ruleAt = (n: Node, tool: string): WriteRule | "" =>
+  typeof n.writes === "object" ? (n.writes[tool] ?? (tool === "*" ? "refuse" : (n.writes["*"] ?? "refuse"))) : WORD[n.writes ?? "refuse"]!
+
+/** Set one tool's rule, keeping only entries that differ from what it would get anyway. While the
+ * server's policy decides, only `*` changes, and that replaces the policy for every tool. */
+export function setRule(x: Node, tool: string, rule: WriteRule) {
+  if (x.writes === "policy" && tool !== "*") return
+  const word = typeof x.writes === "string" ? WORD[x.writes] : ""
+  const rules: Record<string, WriteRule> = typeof x.writes === "object" ? { ...x.writes } : word && word !== "refuse" ? { "*": word } : {}
+  if (rule === (tool === "*" ? "refuse" : (rules["*"] ?? "refuse"))) delete rules[tool]
+  else rules[tool] = rule
+  x.writes = Object.keys(rules).length ? rules : undefined
+  if (x.review === "auto") x.review = undefined
+}
+
 /** A write beyond the step's `writes_to` scopes. */
 export const writes = (n: Node) =>
-  (n.kind === "action" && toolWrites(n.tool) && !(n.writes_to ?? []).some((s) => s.tool === n.tool)) || (n.kind === "agent" && n.writes === "allow")
+  (n.kind === "action" && toolWrites(n.tool) && !(n.writes_to ?? []).some((s) => s.tool === n.tool)) ||
+  (n.kind === "agent" && (Object.values(rulesOf(n)).includes("allow") || n.review === "auto"))
+
+/** What a write grant names: the Action's tool, each tool an agent may write, or all. */
+function writeDetails(n: Node) {
+  if (n.kind === "action") return [n.tool ?? ""]
+  const rules = typeof n.writes === "object" ? n.writes : {}
+  const named = Object.keys(rules).filter((t) => rules[t] === "allow" && t !== "*")
+  return rules["*"] === "allow" || !named.length ? [...named, "Agent writes"] : named
+}
 const ruleText = (r: ArgRule) =>
   [
     ...(r.in ?? []).map((x) => `is ${x}`),
@@ -314,15 +376,16 @@ export function safety(spec: Spec) {
     if (writes(n) || scopesOf(n).length) c.push("W")
     for (const s of scopesOf(n)) grants.push({ kind: "scoped_write", node: id, detail: scopeText(s) })
     classes[id] = c
-    if (writes(n) && !boundBy(spec, id)) grants.push({ kind: "unattended_write", node: id, detail: n.tool ?? "Agent writes" })
+    if (writes(n) && !boundBy(spec, id)) for (const detail of writeDetails(n)) grants.push({ kind: "unattended_write", node: id, detail })
     const b = n.builtins ?? n.do?.builtins
     if (b && b !== "none") grants.push({ kind: "builtins", node: id, detail: b === "all" ? "All built-ins" : "Read built-ins" })
     if (n.kind === "code" && n.network === "on") grants.push({ kind: "code_network", node: id, detail: "Network on" })
     if (n.untrusted_waiver) grants.push({ kind: "untrusted_waiver", node: id, detail: n.untrusted_waiver })
   }
+  if (spec.untrusted_waiver) grants.push({ kind: "untrusted_waiver", detail: spec.untrusted_waiver })
   for (const t of spec.triggers ?? []) if (t.kind === "webhook" && !t.verify) grants.push({ kind: "unverified_webhook", detail: t.id })
   const budget = Math.max(spec.defaults?.budget_usd ?? 0, spec.limits?.budget_usd ?? 0)
-  if (budget > 5) grants.push({ kind: "budget_over_default", detail: `$${budget} a run` })
+  if (budget > 5) grants.push({ kind: "budget_over_default", detail: `${usd(budget)} a run` })
   return { classes, grants }
 }
 
@@ -331,7 +394,7 @@ export const problemsAt = (v: Validation | undefined, id: string) => [...(v?.err
 
 // ---------- Diff ----------
 
-const TOP: (keyof Spec)[] = ["name", "goal", "home", "visibility", "label", "inputs", "triggers", "concurrency", "defaults", "limits", "start"]
+const TOP: (keyof Spec)[] = ["name", "goal", "home", "visibility", "label", "inputs", "triggers", "concurrency", "defaults", "limits", "untrusted_waiver", "start"]
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 
 export function diff(base: Spec | null, next: Spec): Change[] {

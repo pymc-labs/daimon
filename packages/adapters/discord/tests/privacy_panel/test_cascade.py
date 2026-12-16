@@ -9,7 +9,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
-from daimon.adapters.discord import theme
 from daimon.adapters.discord.privacy_panel.cascade import (
     CascadePreviewView,
     build_cascade_preview_container,
@@ -75,13 +74,11 @@ async def test_cascade_interaction_check_rejects_non_invoker() -> None:
     interaction.response.send_message.assert_awaited_once()
 
 
-def test_cascade_container_is_red() -> None:
-    """Cascade container accent must be brand red (D-COLOR-01)."""
+def test_cascade_container_says_irreversible_without_a_stripe() -> None:
+    """No accent colour: the header's words carry the warning."""
     container = build_cascade_preview_container(_make_preview())
-    assert container.accent_colour == theme.COLOR_RED, (
-        f"Cascade container accent must be brand red 0x{theme.COLOR_RED:06X};"
-        f" got {container.accent_colour}"
-    )
+    assert container.accent_colour is None, "a Daimon card draws no stripe"
+    assert "**irreversible**" in _text_displays(container)[0]
 
 
 def test_cascade_container_header_starts_with_confirm_delete() -> None:

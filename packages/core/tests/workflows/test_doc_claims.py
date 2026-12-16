@@ -26,6 +26,7 @@ _OPS = "packages/adapters/cli/tests/commands/test_workflows_ops.py::"
 _LANES = "packages/adapters/scheduler/tests/test_workflow_agent_lanes.py::"
 _ASKS = "packages/adapters/{}/tests/test_workflow_asks.py::"
 _GAPS = "tests/parity/test_workflow_chat_gaps.py::test_the_recorded_gaps_still_hold"
+_FORMAT = "tests/parity/test_workflow_post_formatting.py::"
 _P = _W + "test_post_step.py::"
 _MENTION = _W + "test_mentions.py::"
 _STATE = _W + "test_state.py::"
@@ -43,6 +44,14 @@ _SKILLS = (
     _W + "test_agent_step.py::test_a_step_loads_its_skills_as_published_until_republished",
     f"{_V}[a poll wait and skills the library has]",
 )
+_RULES = (
+    _W + "test_unattended.py::test_a_tool_takes_its_own_rule_else_the_star_rule_else_refuse",
+    _W + "test_agent_step.py::test_a_rule_per_tool_sends_asks_or_refuses_each_write",
+)
+_ASK = (
+    _W + "test_agent_step.py::"
+    "test_an_ask_to_write_parks_the_step_and_its_session_hears_what_was_sent",
+)
 _TRIGGERS = f"{_V}[valid mention, poll and schedule triggers]"
 _SHAPES = f"{_V}[mention, poll and schedule shapes]"
 _ROUTINE = _W + "test_convert.py::test_converted_step_writes_as_the_server_allows"
@@ -53,6 +62,35 @@ _PLACE = (
     _W + "test_validate.py::test_an_agent_works_in_a_channel_or_thread_and_a_personal_one_nowhere"
 )
 _PRIVATE = _W + "test_validate.py::test_only_a_post_to_the_person_reads_a_personal_steps_result"
+_RULES_CASES = _W + "test_validate_rules.py::test_each_rule_raises_exactly_its_problems"
+_EACH = _W + "test_fan_out.py::test_each_item_asks_its_own_people_and_their_answers_are_the_output"
+_LATE = _W + "test_fan_out.py::test_an_item_reminds_then_times_out_to_its_answer"
+_FAIL = (
+    _W + "test_fan_out.py::test_an_item_timing_out_to_fail_ends_the_run_and_closes_the_other_asks"
+)
+_WAIVER = (
+    _W + "test_unattended.py::"
+    "test_a_workflow_waiver_lifts_the_rule_of_two_for_every_step_but_not_its_write_grants",
+    _W
+    + "test_actions.py::test_a_workflow_waiver_sends_an_unbound_write_and_records_it_with_its_reason",
+    _W + "test_actions.py::test_a_workflow_waiver_holds_only_for_the_reason_and_writers_approved",
+)
+_CHAT_ASK = (
+    _W + "test_chat_cards.py::"
+    "test_a_members_publish_reaches_an_admin_in_chat_and_both_cards_hear_the_outcome"
+)
+_THREAD_TAGS = (
+    _W + "test_waits.py::test_an_approval_names_people_by_chat_user_id_and_its_thread_ask_tags_them"
+)
+_CHAT_IDS = (
+    _THREAD_TAGS,
+    _P + "test_a_post_names_people_by_chat_user_id_and_leaves_out_unlinked_ones",
+    _P + "test_a_post_to_a_chat_user_id_goes_to_their_linked_account",
+)
+_TOO_FEW = (
+    _W + "test_waits.py::test_an_approval_that_needs_more_approvals_than_there_are_approvers_fails",
+    _W + "test_fan_out.py::test_too_many_failures_fail_the_for_each_and_cancel_the_rest",
+)
 _IDENTITY = tuple(
     f"packages/adapters/{p}/tests/test_workflow_delivery.py::{t}"
     for p, t in [
@@ -87,6 +125,58 @@ _STRANGERS = (
 )
 
 CLAIMS: Mapping[str, str | tuple[str, ...]] = {
+    "the run says so": (
+        _W + "test_engine.py::test_a_finish_says_when_it_leaves_listed_files_out",
+        _W + "test_fan_out.py::"
+        "test_a_for_each_with_too_many_files_keeps_the_most_a_step_keeps_and_says_so",
+        _W + "test_waits.py::test_an_approval_attaching_too_many_files_keeps_the_most_and_says_so",
+    ),
+    "`output_required` does the same": _RULES_CASES,
+    "unless it sits under `has()`": _RULES_CASES,
+    "a step can't pick its own model": _W + "test_step_model_lane.py::"
+    "test_publish_refuses_a_step_model_where_its_lane_would",
+    "needs an owner, its schedules and mentions are skipped": (
+        _W + "test_triggers.py::test_a_schedule_is_skipped_while_its_workflow_needs_an_owner",
+        _MENTION + "test_a_mention_is_left_to_chat_while_its_workflow_needs_an_owner",
+    ),
+    "never fires a day twice or skips it": _W + "test_triggers.py::"
+    "test_a_schedule_adopting_the_workflows_zone_never_fires_a_day_twice_or_skips_it",
+    "The ask never expires on its own": (
+        _W + "test_agent_step.py::"
+        "test_a_question_with_fields_asks_a_choice_and_a_note_and_answers_with_both",
+        _W + "test_runs.py::test_deadline_and_budget_end_the_run",
+    ),
+    "Whole and decimal numbers mix": _W
+    + "test_expressions.py::test_numeric_mixes_int_and_double_as_json_numbers",
+    "a failing expression names the field and the value": (
+        _W + "test_expressions.py::test_errors_name_the_function_and_value_without_a_dump",
+        _W + "test_expressions.py::test_render_names_the_field_an_error_sits_in",
+    ),
+    "run the same checks and name each problem": _W
+    + "test_publish_checks.py::test_every_entry_shows_publish_checks",
+    "Errors include a disabled feature": _W
+    + "test_publish_checks.py::test_every_preflight_refusal_has_a_publish_case",
+    "does not block": _W + "test_publish_checks.py::test_publish_shows_each_rule_a_run_applies",
+    "`required` lists the mandatory ones": _W
+    + "test_spec.py::test_nested_properties_required_and_spend_cap_parse_and_are_checked",
+    "A refused delivery keeps its reason": _W
+    + "test_triggers.py::test_a_refused_event_keeps_its_words_is_logged_and_tells_the_owner_once",
+    "answers 409": _W
+    + "test_ingress.py::test_a_delivery_to_a_paused_workflow_is_a_409_the_owner_can_see",
+    "that nobody can answer fails at once": _W
+    + "test_waits.py::test_an_approval_whose_approvers_are_unreachable_fails_with_the_reason",
+    "`timeout` is enforced": _W
+    + "test_agent_step.py::test_a_turn_past_its_timeout_fails_naming_it",
+    "cost counts toward its caller": _W
+    + "test_fan_out.py::test_a_childs_budget_is_what_its_caller_has_left_and_its_cost_reaches_it",
+    "Calls running at once share the caller's budget": _W
+    + "test_fan_out.py::test_children_running_at_once_share_their_callers_budget",
+    "`spend_cap_usd` sets": _W
+    + "test_spec.py::test_nested_properties_required_and_spend_cap_parse_and_are_checked",
+    "use the workflow's `timezone`": (
+        _W + "test_triggers.py::test_a_schedule_without_its_own_zone_reads_the_workflows",
+        _W + "test_triggers.py::test_the_spend_cap_day_starts_at_midnight_in_the_workflows_zone",
+    ),
     "is a graph of steps that runs on its own": (
         "packages/adapters/scheduler/tests/test_workflow_loops.py::"
         "test_a_manual_run_finishes_through_the_loops"
@@ -95,7 +185,6 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "test_a_stale_draft_save_is_refused_and_publishing_numbers_versions",
     "tamper-evident record": _W + "test_engine.py::test_ledger_chain_verifies_and_detects_edits",
     "Workflows are On by default": _DEFAULTS,
-    "An admin turns on": _DEFAULTS,
     "every path refuses": (
         _WEB + "test_every_workflows_route_refuses_when_the_feature_is_off",
         "packages/adapters/mcp/tests/test_capability_gate.py::"
@@ -112,6 +201,12 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "A loop needs": f"{_V}[a loop without max visits]",
     "load skills from the workspace library": _SKILLS,
     "Each publish pins the version": _SKILLS[0],
+    "gets its skills' SKILL.md, at most 40,000 characters, or fails before starting": (
+        _SKILLS[0],
+        _W + "test_agent_step.py::"
+        "test_a_step_reads_each_skill_it_loads_from_its_files_or_its_brief",
+        _W + "test_agent_step.py::test_a_step_never_starts_without_the_skills_it_reads",
+    ),
     "The files a step makes stay available": _W + "test_staged_files.py::"
     "test_staged_files_when_posted_twice_then_stay_until_their_run_is_deleted",
     "Only signed deliveries count": _W + "test_ingress.py::"
@@ -170,6 +265,19 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         *_STRANGERS,
     ),
     "The web app's inbox shows the same asks.": _INBOX,
+    "A post or ask is markdown in chat": (
+        _FORMAT + "test_an_asks_title_is_a_heading_everywhere",
+        _W + "test_waits.py::test_a_chat_ask_heads_its_post_with_the_untitled_step_in_words",
+    ),
+    "A post's files go on its message": _FORMAT + "test_the_recorded_file_gaps_still_hold",
+    "On Teams they follow the message": _FORMAT + "test_the_recorded_file_gaps_still_hold",
+    "A file that is too big, or that Daimon cannot read or send": (
+        _FORMAT + "test_the_recorded_file_gaps_still_hold",
+        "packages/adapters/discord/tests/test_workflow_delivery.py::"
+        "test_a_result_carries_its_files_and_names_one_too_big_for_discord",
+        "packages/adapters/teams/tests/test_workflow_delivery.py::"
+        "test_a_file_teams_cannot_take_is_a_line_and_the_post_still_counts_as_delivered",
+    ),
     "On Discord, the person answers by reply": (
         _ASKS.format("discord") + "test_ask_derick_by_dm_resolves_by_reply_and_closes_the_ask",
         _ASKS.format("slack") + "test_ask_derick_by_dm_resolves_in_the_thread_under_it",
@@ -222,6 +330,8 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     ),
     "one card for each streak of failures": _W
     + "test_delivery.py::test_the_owner_is_told_once_per_streak_of_failures",
+    "the card goes by DM to the people lead intake tells": _W
+    + "test_delivery.py::test_the_owner_is_told_once_per_streak_of_failures",
     "sees outside input must not also write": _UNTRUSTED[0],
     "Outside input is": _UNTRUSTED,
     "unless an Approval before it binds the write": f"{_V}[binds an action after an agent]",
@@ -229,10 +339,24 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "A write inside a": _UNATT,
     "sends exactly what was approved": _W
     + "test_actions.py::test_3_inbound_lead_sends_exactly_the_approved_email",
+    "sets each write tool to allow, ask or refuse": _RULES,
+    "map each write tool to": _RULES,
+    "An ask pauses the step": _ASK,
+    "An `ask` waits mid-step": (*_ASK, f"{_V}[write rules: who asks and where]"),
+    "Daimon's own writes cannot ask": f"{_V}[write rules: who asks and where]",
     "propose its writes sends only": _W
     + "test_actions.py::test_approved_proposals_are_sent_and_the_rest_are_not",
     "`writes: propose`": _W
     + "test_actions.py::test_approved_proposals_are_sent_and_the_rest_are_not",
+    "one they ask about is asked of the step's approvers": (
+        _W
+        + "test_agent_step.py::test_a_tool_the_agents_rules_ask_about_is_asked_of_the_steps_reviewers",
+        _W + "test_tool_client.py::test_the_agents_tool_rules_at_the_steps_channel_decide_the_call",
+    ),
+    "Validation warns on a step that names a tool": _W
+    + "test_validate.py::test_a_step_warns_of_agent_tool_rules_on_the_tools_it_names",
+    "A test run asks only its tester": _W
+    + "test_waits.py::test_a_test_run_asks_only_its_tester_who_answers_alone",
     "test run never writes to real systems": _W
     + "test_actions.py::test_one_rule_decides_every_unattended_call",
     "Some settings need an admin's approval": (
@@ -240,6 +364,13 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         f"{_V}[an unverified webhook]",
         f"{_V}[a budget over the default]",
         f"{_V}[agents per item at high concurrency with built-ins]",
+    ),
+    "from a DM or the inbox": _CHAT_ASK,
+    "The member is told where the answer shows": (
+        _CHAT_ASK,
+        _W + "test_chat_cards.py::"
+        "test_a_member_who_asked_outside_chat_hears_the_answer_and_its_comment_by_dm",
+        _MCP + "test_a_members_publish_that_needs_grants_goes_to_an_admin_who_decides_it",
     ),
     "the grant carries over to later versions": (
         _W + "test_waits.py::test_an_admin_approves_a_publish_request_from_the_inbox",
@@ -285,11 +416,19 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         + "test_moved_routine_parity.py::test_a_moved_routine_is_admitted_where_its_fire_was",
     ),
     "reads where it posted in `steps.<id>.posted`": f"{_V}[a personal step still shows where it posted]",
-    "With personal memory, the step reads": _PRIVATE,
+    "With personal memory, the step reads": (
+        _PRIVATE,
+        _W + "test_agent_step.py::test_a_step_with_personal_memory_can_read_files_but_not_the_web",
+    ),
     "so only a Post to that person can use the result": (
         _PRIVATE,
         f"{_V}[only a post to the run-as person reads a personal result]",
         f"{_V}[an agent with personal memory works nowhere]",
+    ),
+    "It asks only that person, by DM.": (
+        _W
+        + "test_agent_step.py::test_a_personal_memory_step_asks_only_the_person_it_runs_as_by_dm",
+        f"{_V}[write rules: who asks and where]",
     ),
     "Only that person or an admin can restart the run": _W
     + "test_runs.py::test_only_the_run_as_person_or_an_admin_redrives_a_private_run",
@@ -321,6 +460,10 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
         _CLI + "test_a_file_imports_as_a_draft_lists_shows_and_exports_the_same_spec",
         _CLI + "test_import_refuses_an_owner_who_is_not_on_the_tenant",
     ),
+    "before or after the subcommand": _CLI
+    + "test_tenant_parses_before_or_after_the_subcommand_and_a_file_reads_stdin",
+    "reads stdin": _CLI
+    + "test_tenant_parses_before_or_after_the_subcommand_and_a_file_reads_stdin",
     "checks a run's record": _CLI + "test_runs_are_listed_redriven_cancelled_and_verified",
     "`update` replaces the draft": _OPS
     + "test_a_draft_is_filled_updated_validated_and_published_from_a_file",
@@ -330,8 +473,6 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     + "test_a_run_starts_with_typed_inputs_is_shown_followed_and_forked",
     "`follow` prints each step change": _OPS
     + "test_a_run_starts_with_typed_inputs_is_shown_followed_and_forked",
-    "decide a publish request": _OPS
-    + "test_a_publish_request_is_approved_or_denied_with_a_comment",
     "acts as that member instead": _OPS + "test_an_ask_is_answered_only_as_the_member_it_is_for",
     "Only the member an ask": _OPS + "test_an_ask_is_answered_only_as_the_member_it_is_for",
     "`inbox` lists the open asks": (
@@ -357,6 +498,10 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "`to` is `home`, `owner`": _P + "test_addresses_land_in_reach_or_are_refused",
     "`origin` is the thread a mention": _P + "test_addresses_land_in_reach_or_are_refused",
     "A templated target must be one of": _P + "test_addresses_land_in_reach_or_are_refused",
+    "A templated person in `to` or": (
+        _P + "test_a_templated_post_dms_a_person_the_run_asked_and_refuses_anyone_else",
+        _P + "test_a_templated_also_may_dm_an_asked_person_but_a_mention_may_not",
+    ),
     "Anything else is refused and": _P + "test_a_refused_post_fails_its_step",
     "A test run posts to the tester only": _P
     + "test_an_unlisted_address_with_no_channels_listed_is_refused_and_tests_dm_the_tester",
@@ -466,6 +611,19 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     "A templated `to` must": _P + "test_addresses_land_in_reach_or_are_refused",
     "A `post` step and `finish.deliver` take": _P + "test_addresses_land_in_reach_or_are_refused",
     "`thread` finds or creates": _P + "test_a_titled_thread_is_found_or_made_once",
+    "asks each item's people on its own": _EACH,
+    "Its templates read": _EACH,
+    "Each item waits for its own answers": (_EACH, _LATE),
+    "While its items only wait": (
+        _W
+        + "test_fan_out.py::test_a_run_whose_items_wait_on_people_reads_waiting_with_who_answered"
+    ),
+    "and the For each lists them": _EACH,
+    "A reject or a timeout is an answer.": (_EACH, _LATE),
+    "A timeout `route: fail` fails the item.": _FAIL,
+    "An item has no steps to go to": _RULES_CASES,
+    "A choice lists its answers in `options`.": (_RULES_CASES, _LATE),
+    "may run up to 200 at once": _RULES_CASES,
     # The skill.
     "nothing goes live until someone publishes it": _EDIT,
     "passing that revision as `base_revision`": _EDIT,
@@ -486,6 +644,20 @@ CLAIMS: Mapping[str, str | tuple[str, ...]] = {
     ),
     "A branch condition is one whole expression.": f"{_V}[a branch condition without markers]",
     "take no expressions": f"{_V}[instructions with an expression]",
+    "can `do` an `approval` to ask each item's people": (_EACH, _LATE),
+    "a choice lists `options: [yes, no]`": (_RULES_CASES, _LATE),
+    "allow `concurrency` up to 200": _RULES_CASES,
+    "lets every step write after reading outside": _WAIVER,
+    "needs an admin's approval, and": _WAIVER,
+    "Each write still needs its own grant": _WAIVER,
+    "A spec-level `untrusted_waiver: <reason>` lifts this for every step": _WAIVER,
+    "A person is `person:<account id>` or a chat user id": _CHAT_IDS,
+    "People in `review`, `also` and `mention` are `person:<account id>`": (*_CHAT_IDS, *_TOO_FEW),
+    "An approval left unable to reach enough people fails": _TOO_FEW,
+    "An ask in a thread tags the people it asks.": (
+        _THREAD_TAGS,
+        _FORMAT + "test_a_thread_asks_tags_sit_on_their_own_line_above_its_heading",
+    ),
 }
 
 #: Sentences that direct the reader or point elsewhere; they claim no behaviour.
@@ -501,7 +673,6 @@ GUIDANCE = (
     "lists where it posted itself",
     "How workflows run, how people take part",
     "Deployment caps on steps, runs, items and webhooks are under",
-    "Name the workspace with `--tenant`.",
     "Read it with `get_workflow`.",
     "Note `revision`.",
     "Read it again and redo the edit.",

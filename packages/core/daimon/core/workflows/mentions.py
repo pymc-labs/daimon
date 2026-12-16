@@ -4,7 +4,7 @@ Every chat handler calls `claim_reply`, then `claim_mention`, then admits the me
 (`tests/parity/test_workflow_answer_paths.py`). A claimed mention starts its run here, as its
 author with untrusted inputs, through the starts loop's own `settle_event`. Anything short of a
 started run (no match, workflows or mentions off, no right to run, a held key) leaves the
-message to ordinary chat; only a held key or a refusal is recorded, as a skipped event.
+message to ordinary chat; only a held key or a refusal is recorded, and a refusal is answered.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.web_links import WebAt
 from daimon.core.workflows import gate, triggers
 from daimon.core.workflows.access import may_run
-from daimon.core.workflows.chat_cards import ChatPlace, run_card_of
+from daimon.core.workflows.chat_cards import ChatPlace, notice, run_card_of
 from daimon.core.workflows.runs import Sessions
 from daimon.core.workflows.triggers import MappingError, passes
 from pydantic import JsonValue
@@ -134,6 +134,12 @@ def _matches(trigger: store.TriggerRow, context: dict[str, JsonValue], now: date
         return False  # the starts rule rejects it on the event; here it is chat
 
 
+def _refused(event: store.EventRow) -> Claimed:
+    """A refused mention is answered to its author, not left to chat."""
+    why = (event.message or "it was refused").rstrip(".")
+    return Claimed(notice(f"This did not start a workflow: {why}."))
+
+
 async def _start(
     sm: Sessions,
     settings: Settings,
@@ -143,7 +149,7 @@ async def _start(
     now: datetime,
 ) -> uuid.UUID | Claimed | None:
     """Record the event, then start it as the starts loop would; a held key or a refusal
-    marks it skipped and leaves the message to chat."""
+    marks it skipped and leaves the message to chat; a refusal is answered."""
     async with sm.begin() as session:
         event, first = await store.record_event(
             session,
@@ -163,9 +169,13 @@ async def _start(
             settled = await store.get_event(
                 session, trigger_id=trigger.id, event_id=event.id, lock=True
             )
-            return None if settled and settled.status in ("skipped", "rejected") else Claimed()
+            if settled and settled.status == "rejected":
+                return _refused(settled)
+            return None if settled and settled.status == "skipped" else Claimed()
         run = await triggers.settle_event(sm, settings, session, *claimed[0], now)
     if run is None:
-        return None
+        async with sm() as session:
+            settled = await store.get_event(session, trigger_id=trigger.id, event_id=event.id)
+        return _refused(settled) if settled and settled.status == "rejected" else None
     log.info("workflow_mention.started", run_id=str(run.id), trigger_id=str(trigger.id))
     return run.id

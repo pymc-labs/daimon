@@ -58,6 +58,7 @@ Capability = Literal[
     "workspace_export_import",
     "neutral_catalog",
     "agent_delete",
+    "video_input",
 ]
 
 CORE_CAPABILITIES: frozenset[Capability] = frozenset(

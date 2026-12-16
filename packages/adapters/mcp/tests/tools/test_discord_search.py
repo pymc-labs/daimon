@@ -27,6 +27,7 @@ from daimon.core.config import (
     DiscordSettings,
     Settings,
 )
+from daimon.core.discord_card import card_components
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.domain import Role
 from daimon.core.untrusted import UNTRUSTED_NOTE
@@ -923,17 +924,32 @@ async def test_search_rows_carry_author_username_and_role(
                 messages=[
                     [_search_hit_payload(message_id="m1", author_bot=False)],
                     [_search_hit_payload(message_id="m2", author_bot=True)],
+                    [
+                        {
+                            **_search_hit_payload(message_id="m3", author_bot=True, content=""),
+                            "flags": 1 << 15,
+                            "components": card_components("Repo added.", title="GitHub"),
+                        }
+                    ],
+                    [
+                        {
+                            **_search_hit_payload(message_id="m4", author_bot=True, content=""),
+                            "embeds": [{"title": "Old card", "description": "Before cards."}],
+                        }
+                    ],
                 ],
-                total_results=2,
+                total_results=4,
             )
         raise AssertionError(f"unexpected route {route.method} {route.path}")
 
     patch_discord_http(monkeypatch, handler)
     result = await _search_messages_impl(_runtime_with_discord_token(), _auth(), content="x")
-    assert len(result.rows) == 2
+    assert len(result.rows) == 4
     assert result.rows[0].author_username == "caller"
     assert result.rows[0].role == "user"
     assert result.rows[1].role == "assistant", "bot author must have role 'assistant'"
+    assert result.rows[2].content == "### GitHub\nRepo added.", "a card's words are its text"
+    assert result.rows[3].content == "Old card\nBefore cards.", "so are an older embed's"
 
 
 # A member who may view a channel but not read its history (Discord's "Read

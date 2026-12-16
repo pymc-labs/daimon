@@ -60,6 +60,7 @@ from daimon.core.routine_delivery import (
     render_fallback_dm,
     render_fallback_post,
     routine_agent_name,
+    routine_requester_name,
     tenant_dm_still_open,
 )
 from daimon.core.routine_files import deliver_routine_files, payload_for
@@ -651,6 +652,7 @@ def make_discord_poster(
                 source=job.source,
                 parent_channel_id=parent_channel_id,
                 delivery_id=delivery_id,
+                role="routine",  # only the result's chunks are recorded here
             )
 
         identity = (
@@ -666,6 +668,7 @@ def make_discord_poster(
                     render_fallback_post(
                         job,
                         platform="discord",
+                        requester_name=await routine_requester_name(sessionmaker, job, "discord"),
                         agent_name=await routine_agent_name(sessionmaker, job),
                         header=job.header,
                     ),
@@ -702,6 +705,7 @@ def make_discord_poster(
                         job,
                         as_agent=True,
                         platform="discord",
+                        requester_name=await routine_requester_name(sessionmaker, job, "discord"),
                         agent_name=identity.name,
                         header=job.header,
                     ),

@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest"
 
 import { SPECS } from "@/mock/workflows-specs"
-import type { Spec } from "./types"
-import { insertNode, removeNode, safety, scopeText, setAnswer, validate } from "./spec"
+import type { Field, Node, Spec } from "./types"
+import { diff, insertNode, keepRequired, outputFields, removeNode, renameField, ruleAt, safety, scopeText, setAnswer, setRule, validate } from "./spec"
 
 const codes = (s: Parameters<typeof validate>[0]) => validate(s).errors.map((p) => `${p.code}:${p.node ?? ""}`)
 
@@ -58,6 +58,28 @@ describe("validate", () => {
     review.approvers = ["person:p_1"]
     expect(safety(s).classes.send).toContain("U")
   })
+
+  it("taints the answers of a For each that asks each item's people for data", () => {
+    const ask: Node = { kind: "approval", approvers: ["${{ item }}"], answer: "text" }
+    const s: Spec = {
+      schema: "daimon.workflow/v1", name: "W", visibility: "private", start: "ask",
+      nodes: {
+        ask: { kind: "for_each", items: "${{ inputs.people }}", do: ask, next: "send" },
+        send: { kind: "action", tool: "gmail/send_message", args: { body: "${{ steps.ask.output }}" }, next: "done" },
+        done: { kind: "finish" },
+      },
+    }
+    expect(safety(s).classes.send).toContain("U")
+  })
+
+  it("lists an item's choice answers from its options", () => {
+    expect(outputFields({ kind: "approval", answer: "choice", options: ["yes", "no"] }).route).toEqual({ enum: ["yes", "no"] })
+  })
+
+  it("marks a changed workflow waiver", () => {
+    const base = structuredClone(SPECS.content)
+    expect(diff(base, { ...base, untrusted_waiver: "Replies only to the sender." })).toContainEqual(expect.objectContaining({ field: "untrusted_waiver" }))
+  })
 })
 
 describe("loops and scoped grants", () => {
@@ -89,5 +111,59 @@ describe("loops and scoped grants", () => {
       nodes: { send: { kind: "action", tool: "mail/send_reply", writes_to: [scope], next: "done" }, done: { kind: "finish" } },
     }
     expect(safety(s).grants).toContainEqual({ kind: "scoped_write", node: "send", detail: scopeText(scope) })
+  })
+})
+
+describe("write rules per tool", () => {
+  it("reads a tool's rule and keeps only the entries that differ from it", () => {
+    const n: Node = { kind: "agent", writes: "propose", review: "auto" }
+    expect(ruleAt(n, "gmail/send_message")).toBe("ask")
+    setRule(n, "gmail/send_message", "allow")
+    expect(n).toEqual({ kind: "agent", writes: { "*": "ask", "gmail/send_message": "allow" } })
+    setRule(n, "gmail/send_message", "ask")
+    setRule(n, "*", "refuse")
+    expect(n.writes).toBeUndefined()
+    expect(ruleAt({ kind: "agent", writes: "policy" }, "*")).toBe("")
+  })
+
+  it("leaves the server's policy only through the rule for every tool", () => {
+    const n: Node = { kind: "agent", writes: "policy" }
+    setRule(n, "gmail/send_message", "allow")
+    expect(n.writes, "one tool cannot silently refuse all others").toBe("policy")
+    setRule(n, "*", "ask")
+    expect(n.writes).toEqual({ "*": "ask" })
+  })
+
+  it("names each tool the step may send unasked in its grant", () => {
+    const s: Spec = {
+      schema: "daimon.workflow/v1", name: "send", start: "a",
+      nodes: { a: { kind: "agent", writes: { "gmail/send_message": "allow", "linear/create_issue": "ask" }, next: "done" }, done: { kind: "finish" } },
+    }
+    expect(safety(s).grants).toEqual([{ kind: "unattended_write", node: "a", detail: "gmail/send_message" }])
+  })
+})
+
+describe("renameField", () => {
+  const str = { type: "string" } as const
+  it("renames in place and refuses a name already in use", () => {
+    expect(Object.keys(renameField({ a: str, b: str, c: str }, "b", "x")!)).toEqual(["a", "x", "c"])
+    expect(renameField({ a: str, b: { type: "number" } }, "b", "a")).toBeNull()
+  })
+})
+
+describe("keepRequired", () => {
+  const str: Field = { type: "string" }
+  it("follows a renamed field and drops a removed one", () => {
+    expect(keepRequired({ a: str, c: str }, ["b"], ["b", "c"])).toEqual(["c"])
+    expect(keepRequired({ a: str }, ["a", "b"])).toEqual(["a"])
+  })
+  it("follows a rename that reorders the keys", () => {
+    // An integer-like name sorts first, so "b" -> "1" moves it ahead of "a".
+    const now = Object.fromEntries([["a", str], ["1", str]])
+    expect(Object.keys(now)).toEqual(["1", "a"])
+    expect(keepRequired(now, ["b"], ["b", "1"])).toEqual(["1"])
+  })
+  it("leaves every-field-required alone", () => {
+    expect(keepRequired({ a: str }, undefined)).toBeUndefined()
   })
 })

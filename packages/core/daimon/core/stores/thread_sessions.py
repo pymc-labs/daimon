@@ -35,7 +35,12 @@ from daimon.core.session_snapshot import (
     refreshed_unavailable_state,
 )
 from daimon.core.stores.access_policy import lock_access_policy
-from daimon.core.stores.domain import ThreadSessionRow, TransferKind, UnsavedWorkChoice
+from daimon.core.stores.domain import (
+    SessionPlace,
+    ThreadSessionRow,
+    TransferKind,
+    UnsavedWorkChoice,
+)
 from daimon.core.stores.worker_ownership import owner_is_alive
 from pydantic import JsonValue
 from sqlalchemy import and_, func, select, update
@@ -384,6 +389,7 @@ async def create_thread_session(
     transfer_kind: TransferKind | None = None,
     seal_ids: frozenset[str] | None = None,
     id: _uuid.UUID | None = None,
+    place: SessionPlace | None = None,
 ) -> ThreadSessionRow:
     """Insert a new thread-session mapping row and return the Pydantic domain type.
 
@@ -401,7 +407,8 @@ async def create_thread_session(
     froze, with its two fingerprints; omitting it writes a row that reads as
     "configuration unknown", which is exactly what every pre-continuity row is.
     `predecessor_id`, `transfer_file_id` and `transfer_kind` are set only when
-    this row replaces an earlier session and carries its work forward.
+    this row replaces an earlier session and carries its work forward. `place` is where
+    the session runs, which work outside a turn reads.
     """
     await lock_access_policy(session, tenant_id=tenant_id)
     kwargs: dict[str, object] = {
@@ -424,6 +431,7 @@ async def create_thread_session(
         "predecessor_id": predecessor_id,
         "transfer_file_id": transfer_file_id,
         "transfer_kind": transfer_kind,
+        **(place.columns() if place is not None else {}),
     }
     if created_at is not None:
         kwargs["created_at"] = created_at

@@ -3,7 +3,8 @@
 `_run_loops` ends all loops when one loop raises, so a database error inside any
 sweep would stop routine dispatch until a restart. `scheduler_step` is the shared
 boundary; the contract test fails when a step in `tick` or the `--once` sequence
-lacks it and is not in the allow-list.
+lacks it and is not in the allow-list. A step handed over through `functools.partial`
+(each staged switch's loop) is checked in the module that defines it.
 """
 
 from __future__ import annotations
@@ -15,7 +16,7 @@ import inspect
 from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -23,6 +24,7 @@ import pytest
 import structlog.testing
 from cryptography.fernet import Fernet, MultiFernet
 from daimon.adapters.scheduler import main as scheduler_main
+from daimon.adapters.scheduler import staged
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.adapters.scheduler.main import (
     _close_github_app_sessions,  # pyright: ignore[reportPrivateUsage]  # boundary behaviour test
@@ -68,9 +70,10 @@ def _called_names(nodes: list[ast.AST]) -> list[str]:
 def tick_step_names(source: str) -> set[str]:
     """Steps run by the `--once` path and by every callable passed to `_run_loops`.
 
-    A callback can be a lambda, a name, or an expression holding names. A name that
-    resolves to a function nested in the entrypoint (such as `tick`) is searched for
-    its steps. A name that resolves to a module-level function is itself a step.
+    A callback can be a lambda, a name, a `functools.partial`, or an expression holding
+    them. A name that resolves to a function nested in the entrypoint (such as `tick`) is
+    searched for its steps. A name that resolves to a module-level function is itself a
+    step, and so is the function a `functools.partial` wraps (`staged.run_staged_loop`).
     """
     tree = ast.parse(source)
     module_level = {n.name for n in tree.body if isinstance(n, ast.AsyncFunctionDef)}
@@ -97,18 +100,43 @@ def tick_step_names(source: str) -> set[str]:
                         scopes.append(nested[inner.id])
                     elif isinstance(inner, ast.Name) and inner.id in module_level:
                         direct.add(inner.id)
+                    elif (
+                        isinstance(inner, ast.Call)
+                        and _call_name(inner) in ("functools.partial", "partial")
+                        and inner.args
+                    ):
+                        direct.add(ast.unparse(inner.args[0]))
     return set(_called_names(scopes)) | direct
 
 
-def unguarded_steps(source: str) -> set[str]:
-    """Steps that neither carry `@scheduler_step` nor sit in the allow-list."""
-    tree = ast.parse(source)
-    guarded: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, ast.AsyncFunctionDef) and any(
-            isinstance(d, ast.Name) and d.id == "scheduler_step" for d in node.decorator_list
-        ):
-            guarded.add(node.name)
+def _guarded(source: str) -> set[str]:
+    """The module-level functions of `source` that carry `@scheduler_step`."""
+    return {
+        node.name
+        for node in ast.parse(source).body
+        if isinstance(node, ast.AsyncFunctionDef)
+        and any(isinstance(d, ast.Name) and d.id == "scheduler_step" for d in node.decorator_list)
+    }
+
+
+def _module_source(name: str) -> str | None:
+    """The source of the module `main` imports by `name` (`staged`); None when `name` is
+    not one (a local object such as `long_jobs`)."""
+    module = getattr(scheduler_main, name, None)
+    return Path(inspect.getfile(module)).read_text() if isinstance(module, ModuleType) else None
+
+
+def unguarded_steps(source: str, modules: dict[str, str] | None = None) -> set[str]:
+    """Steps that neither carry `@scheduler_step` nor sit in the allow-list. A step named
+    `module.function` is checked in that module's source: `modules[module]`, else the
+    module `main` imports by that name."""
+    guarded = _guarded(source)
+    for step in tick_step_names(source):
+        module, dot, function = step.partition(".")
+        if dot and "." not in function:
+            text = (modules or {}).get(module) or _module_source(module)
+            if text is not None and function in _guarded(text):
+                guarded.add(step)
     return tick_step_names(source) - guarded - set(ALLOWED_UNGUARDED)
 
 
@@ -134,6 +162,17 @@ def test_every_workflow_loop_step_is_behind_the_shared_boundary() -> None:
     steps = {f.__name__ for f in workflow_loops.STEPS.values()}
     assert len(steps) == 7 and steps <= guarded, f"unguarded loop steps: {steps - guarded}"
     assert {"_workflow_loops", "_workflows_once"} <= tick_step_names(_main_source()), "registered"
+
+
+def test_every_staged_loop_is_behind_the_shared_boundary() -> None:
+    """Each staged switch's loop runs through `functools.partial(staged.run_staged_loop, ...)`;
+    the contract follows the partial to `staged`, and flags it when its boundary is gone."""
+    assert "staged.run_staged_loop" in tick_step_names(_main_source())
+    staged_source = Path(inspect.getfile(staged)).read_text()
+    marker = "@scheduler_step\nasync def run_staged_loop("
+    assert marker in staged_source
+    removed = staged_source.replace(marker, "async def run_staged_loop(", 1)
+    assert unguarded_steps(_main_source(), {"staged": removed}) == {"staged.run_staged_loop"}
 
 
 def test_allow_list_has_no_stale_entries() -> None:

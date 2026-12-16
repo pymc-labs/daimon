@@ -13,6 +13,7 @@ from daimon.core.access_policy import (
     agent_invoker_roles,
     is_invoker_allowed,
     place_thread_id,
+    with_public_thread_room,
 )
 from daimon.core.audience_refusal import AUDIENCE_CONTAINED, audience_refusal
 from daimon.core.defaults.metadata import (
@@ -305,6 +306,10 @@ class Place:
     # A thread whose parent channel isn't known (a routine saved before its
     # parent was recorded): while some channel's readers are own it may lie in one.
     parent_unresolved: bool = False
+    # The platform's live word that `channel_id` is a public thread under
+    # `parent_channel_id`: it lies in its parent's room even before the room facts list it
+    # (a new or archived thread; `with_public_thread_room`).
+    public_thread: bool = False
     # What the channel rules say here. Filled in by `authorize` from the
     # policy; never pass it.
     permissions: ChannelPermissions = field(default_factory=ChannelPermissions)
@@ -1199,6 +1204,10 @@ def authorize(
     """Decide one action against the tenant access policy. Pure; see the module docstring."""
     agent = agent if agent is not None else AgentRef.none()
     place = place if place is not None else Place()
+    if place.public_thread and place.parent_channel_id is not None:
+        policy = with_public_thread_room(
+            policy, channel_id=place.parent_channel_id, thread_id=place.channel_id
+        )
 
     decision = _decide(
         policy,

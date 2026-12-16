@@ -10,36 +10,51 @@ the `--owner` it names, who owns the new draft. Each refuses while `workflows` i
 from __future__ import annotations
 
 import json
+import sys
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Annotated
 
 import typer
 from daimon.adapters.cli.errors import run_cli
-from daimon.adapters.cli.flags import JSON_OPTION
+from daimon.adapters.cli.flags import JSON_OPTION, TenantLast
 from daimon.adapters.cli.output import emit_rows
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
+from daimon.core.channel_post_check import slack_token
 from daimon.core.config import load_settings
+from daimon.core.discord_destination import DiscordRestDestinationResolver
 from daimon.core.errors import UserFacingError
+from daimon.core.github_credentials import build_multifernet
+from daimon.core.slack_destination import SlackRestDestinationResolver
 from daimon.core.stores.accounts import get_account
-from daimon.core.stores.identity import get_or_create_cli_principal
+from daimon.core.stores.domain import TenantRow
+from daimon.core.stores.identity import get_or_create_cli_principal, platform_external_ids
 from daimon.core.stores.routines import list_routines_for_tenant
+from daimon.core.stores.teams_installations import list_teams_installations
 from daimon.core.stores.tenants import get_tenant
+from daimon.core.teams_destination import TeamsRestDestinationResolver
 from daimon.core.workflows import convert, exchange, run_views, service
 from daimon.core.workflows.access import Who, who_of
-from daimon.core.workflows.catalog import tenant_agents, tenant_skills
+from daimon.core.workflows.catalog import tenant_agents, tenant_environments, tenant_skills
+from daimon.core.workflows.delivery import DestinationCheck
 from daimon.core.workflows.service import Env, NewWorkflow, WorkflowError
 from pydantic import BaseModel
 from rich.console import Console
+from sqlalchemy.ext.asyncio import AsyncSession
 
-workflows_app = typer.Typer(help="Workflows: list, show, move files, look after runs, convert.")
+workflows_app = typer.Typer(
+    help="Workflows: list, show, move files, look after runs, convert.", cls=TenantLast
+)
 state_app = typer.Typer(help="What a workflow saves between runs.")
 workflows_app.add_typer(state_app, name="state")
 
 Tenant = Annotated[uuid.UUID, typer.Option("--tenant", help="The workspace's tenant uuid.")]
 SET_HELP = "Fill <NAME> in the file with a value: NAME=value. Repeatable."
+#: A workflow file, or `-` for stdin.
+FILE_ARGUMENT = typer.Argument(exists=True, dir_okay=False, allow_dash=True, help="A file, or -.")
 Version = Annotated[
     int | None, typer.Option("--version", help="A published version; default is the draft.")
 ]
@@ -68,9 +83,12 @@ async def operator_env(
     rt: CliRuntime, tenant_id: uuid.UUID, *, owner: uuid.UUID | None = None
 ) -> Env:
     """The env a command acts in: the operator as a workspace admin, or `owner` as
-    themselves. Refuses an unknown tenant, an owner not on it, and workflows Off."""
+    themselves. Refuses an unknown tenant, an owner not on it, and workflows Off. `owner`'s
+    places are checked as theirs over the bot's credential (`_destinations`)."""
+    destinations: DestinationCheck | None = None
     async with rt.sessionmaker.begin() as session:
-        if await get_tenant(session, tenant_id) is None:
+        tenant = await get_tenant(session, tenant_id)
+        if tenant is None:
             raise UserFacingError(f"No tenant {tenant_id}. See `daimon tenants list`.")
         if owner is None:
             principal = await get_or_create_cli_principal(
@@ -81,6 +99,11 @@ async def operator_env(
             account = await get_account(session, owner)
             on_tenant = account is not None and account.tenant_id == tenant_id
             who = await who_of(session, tenant_id, owner) if on_tenant else None
+            ids = await platform_external_ids(
+                session, tenant_id=tenant_id, platform=tenant.platform, account_ids=[owner]
+            )
+            if (user := ids.get(owner)) is not None:
+                destinations = await _destinations(rt, session, tenant, user)
     if who is None:
         raise UserFacingError(f"Account {owner} is not an active member of this tenant.")
     agents = tenant_agents(rt.anthropic, tenant_id, rt.sessionmaker)
@@ -91,9 +114,31 @@ async def operator_env(
         now=datetime.now(UTC),
         agents=agents,
         skills=tenant_skills(rt.anthropic, tenant_id),
+        environments=tenant_environments(rt.anthropic, tenant_id, rt.sessionmaker),
+        destinations=destinations,
     )
     await said(service.ensure_on(env))
     return env
+
+
+async def _destinations(
+    rt: CliRuntime, session: AsyncSession, tenant: TenantRow, user: str
+) -> DestinationCheck | None:
+    """The platform check of places as `user`, where this process holds the bot's credential:
+    Discord's bot token, the Slack install's stored token, or the Teams app's secret."""
+    settings = rt.settings
+    if tenant.platform == "discord" and (discord := settings.discord) is not None:
+        token = discord.bot_token.get_secret_value()
+        return DiscordRestDestinationResolver(token, guild_id=tenant.external_id, owner_id=user)
+    if tenant.platform == "slack":
+        keys = tuple(k.get_secret_value() for k in settings.crypto.keys)
+        fernet = build_multifernet(keys) if keys else None
+        token = partial(slack_token, rt.sessionmaker, fernet, tenant.external_id)
+        return SlackRestDestinationResolver(token, owner_id=user)
+    if tenant.platform == "teams" and settings.teams is not None:
+        teams = await list_teams_installations(session, tenant_id=tenant.id)
+        return TeamsRestDestinationResolver(settings.teams, teams, owner_id=user)
+    return None
 
 
 async def said[T](call: Awaitable[T]) -> T:
@@ -113,6 +158,11 @@ def pairs(items: Sequence[str], flag: str) -> dict[str, str]:
             raise UserFacingError(f"{flag} {item!r} should look like name=value.")
         found[name] = value
     return found
+
+
+def read_file(path: Path) -> str:
+    """A workflow file's text; `-` reads it from stdin."""
+    return sys.stdin.read() if str(path) == "-" else path.read_text(encoding="utf-8")
 
 
 def fill(text: str, items: Sequence[str]) -> str:
@@ -184,7 +234,7 @@ async def import_workflow(
     values: Sequence[str] = (),
 ) -> uuid.UUID:
     env = await operator_env(rt, tenant_id, owner=owner)
-    text = fill(path.read_text(encoding="utf-8"), values)
+    text = fill(read_file(path), values)
     body = NewWorkflow.model_validate({"from": "import", "yaml": text})
     made = await said(
         service.create(env, body, rt.settings.defaults_root, made_in=service.MADE_OUTSIDE_CHAT)
@@ -349,6 +399,14 @@ async def clear_state(
     console.print("The saved state is cleared.", markup=False, highlight=False)
 
 
+async def set_paused(
+    rt: CliRuntime, console: Console, tenant_id: uuid.UUID, workflow_id: uuid.UUID, paused: bool
+) -> None:
+    env = await operator_env(rt, tenant_id)
+    shown = await said(service.patch(env, workflow_id, service.Patch(paused=paused)))
+    console.print(f"{shown.name} is {shown.status}.", markup=False, highlight=False)
+
+
 def in_runtime(make: Callable[[CliRuntime, Console], Awaitable[object]]) -> None:
     settings = load_settings()
     console = Console(highlight=False)
@@ -388,9 +446,21 @@ def export_command(
     )
 
 
+@workflows_app.command("pause")
+def pause_command(workflow: uuid.UUID, tenant: Tenant) -> None:
+    """Pause a workflow: its triggers start no runs until it resumes."""
+    in_runtime(lambda rt, c: set_paused(rt, c, tenant, workflow, True))
+
+
+@workflows_app.command("resume")
+def resume_command(workflow: uuid.UUID, tenant: Tenant) -> None:
+    """Resume a paused workflow."""
+    in_runtime(lambda rt, c: set_paused(rt, c, tenant, workflow, False))
+
+
 @workflows_app.command("import")
 def import_command(
-    path: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
+    path: Annotated[Path, FILE_ARGUMENT],
     tenant: Tenant,
     owner: Annotated[uuid.UUID, typer.Option("--owner", help="The account that owns the draft.")],
     set_: Annotated[list[str] | None, typer.Option("--set", help=SET_HELP)] = None,

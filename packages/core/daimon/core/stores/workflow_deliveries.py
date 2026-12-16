@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from typing import Any, Literal
 
 from daimon.core._models import Tenant, WorkflowDelivery, WorkflowStep
+from daimon.core.stores import locked_batch_ids
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -99,12 +100,10 @@ async def claim_deliveries(
         select(WorkflowDelivery.id)
         .where(WorkflowDelivery.status == "pending", WorkflowDelivery.tenant_id.in_(tenant_ids))
         .order_by(WorkflowDelivery.created_at)
-        .limit(limit)
-        .with_for_update(skip_locked=True)
     )
     result = await session.execute(
         update(WorkflowDelivery)
-        .where(WorkflowDelivery.id.in_(due))
+        .where(WorkflowDelivery.id.in_(locked_batch_ids(due, limit)))
         .values(
             status="claimed",
             lease_owner=owner,

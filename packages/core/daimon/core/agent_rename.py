@@ -45,16 +45,17 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.defaults._reconcile import reconcile_lock_key
 from daimon.core.defaults.ma_index import list_agents_by_tenant
-from daimon.core.defaults.metadata import MA_METADATA_KEY_READER_OF
+from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_READER_OF
 from daimon.core.defaults.rename_agents import (
     agents_named,
     is_managed,
     rename_on_provider,
     source_readers,
 )
-from daimon.core.errors import DaimonError
+from daimon.core.errors import AgentNameReserved, DaimonError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent
+from daimon.core.reader_agent import refuse_reader_name
 from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.agent_rename import (
     agent_name_collisions,
@@ -127,6 +128,12 @@ def plan_from_listing(
         raise AgentRenameRefused(
             f"{old!r} is a built-in agent that Daimon keeps in sync, so it cannot be renamed."
         )
+    try:
+        refuse_reader_name(
+            new, (n for a in agents for n in (a.name, a.metadata.get(MA_METADATA_KEY_NAME, "")))
+        )
+    except AgentNameReserved as exc:
+        raise AgentRenameRefused(str(exc)) from exc
     holders = [a for a in agents_named(agents, new) if MA_METADATA_KEY_READER_OF not in a.metadata]
     if any(not is_managed(a) for a in holders):
         raise AgentRenameRefused(

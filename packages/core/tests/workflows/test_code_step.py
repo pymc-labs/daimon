@@ -11,17 +11,22 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+from anthropic.types.beta import FileMetadata
 from daimon.core.config import Settings
 from daimon.core.stores import workflow_runs
 from daimon.core.workflows import engine, runs
 from daimon.core.workflows.code_step import (
+    INPUT_LIMIT,
+    RESULT_LIMIT,
+    TOO_LARGE,
     CodeJob,
+    CodeResult,
     CodeStepExecutor,
     code_command,
     read_result,
     result_name,
 )
-from daimon.core.workflows.code_worker import ManagedCodeWorker
+from daimon.core.workflows.code_worker import ManagedCodeWorker, split_outputs
 from daimon.core.workflows.preflight import Refusal
 from daimon.core.workflows.spec import CodeNode
 from daimon.testing.ma_models import ma_agent, ma_environment
@@ -33,7 +38,10 @@ from mux.testing.drivers.anthropic.ma import (
     list_response,
 )
 from mux.testing.drivers.anthropic.ma_models import ma_session
+from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from .test_fan_out import spend_caller, spent_caller
 
 SCRIPT = """import json
 data = json.load(open("input.json"))
@@ -87,14 +95,63 @@ def test_a_result_from_another_attempt_or_a_bad_exit_is_not_trusted() -> None:
     ), "a lost result retries"
 
 
+def test_a_large_or_nan_result_fails_naming_why_and_never_retries() -> None:
+    nan = b'{"nonce": "n1", "exit_code": 0, "stdout": "", "output": {"total": NaN}}'
+    assert read_result(nan, "n1", NODE).reason == "not_json_numbers"  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType]
+    large = read_result(b" " * (RESULT_LIMIT + 1), "n1", NODE)
+    assert large == engine.Failed("fatal", TOO_LARGE, "result_too_large"), large
+
+
+def test_the_result_record_is_read_and_every_other_output_is_a_step_file() -> None:
+    def meta(name: str, size: int = 10) -> FileMetadata:
+        return FileMetadata(
+            id=f"file_{name}",
+            created_at=NOW,
+            filename=name,
+            mime_type="image/png",
+            size_bytes=size,
+            type="file",
+        )
+
+    big = meta("big.zip", 300 * 1024 * 1024)
+    record, made = split_outputs([meta(result_name("n1")), meta("chart.png"), big], "n1")
+    refs = made.refs
+    assert record is not None and record.filename == result_name("n1"), "the attempt's record"
+    large, _ = split_outputs([meta(result_name("n1"), RESULT_LIMIT + 1)], "n1")
+    assert large is not None, "an oversized record is found, so the step can say so"
+    assert [r["filename"] for r in refs] == ["chart.png"], f"the record is no step file: {refs}"
+    assert made.dropped == (
+        "`big.zip` (300 MB) was too large to keep, so the step went without it.",
+    ), "a file over Daimon's ceiling is named, not silently left out"
+
+
 async def test_code_steps_are_refused_while_the_feature_is_off(db_session: AsyncSession) -> None:
     world = await make_world(db_session, CODE, "c")
+    world.settings = world.settings.model_copy(
+        update={"features": {"workflows": "on", "workflow_code": "off"}}
+    )
     refused = await runs.start_run(
         world.sm, world.settings, tenant_id=world.tenant_id, start=world.start(), now=NOW
     )
     assert refused == Refusal(
         "code_off", "Code steps are off here. Ask an admin to turn them on."
     ), f"{refused}"
+
+
+async def test_inputs_over_the_cap_fail_naming_their_size(db_session: AsyncSession) -> None:
+    world = await make_world(db_session, CODE, "c")
+    world.settings = code_on(world.settings)
+    run = await world.run(inputs={"xs": [1] * INPUT_LIMIT})
+
+    async def worker(_work: runs.StepWork, job: CodeJob) -> CodeResult:
+        raise AssertionError("never sent")
+
+    executor = CodeStepExecutor(world.sm, worker, clock=lambda: NOW)
+    claimed = await world.claim(run.id, "c")
+    await runs.execute(world.sm, world.settings, {"code": executor}, claimed, clock=lambda: NOW)
+    step = (await world.steps(run.id))["c"]
+    assert (step.status, step.error_class) == ("failed", "fatal"), step
+    assert step.error_message and "192KB, over the 64KB" in step.error_message, step
 
 
 async def test_the_executor_renders_inputs_and_checks_its_attempts_nonce(
@@ -105,16 +162,27 @@ async def test_the_executor_renders_inputs_and_checks_its_attempts_nonce(
     run = await world.run(inputs={"xs": [2, 5]})
     jobs: list[CodeJob] = []
 
-    async def worker(_work: runs.StepWork, job: CodeJob) -> bytes:
+    chart: dict[str, JsonValue] = {
+        "file_id": "file_chart",
+        "filename": "chart.png",
+        "mime_type": "image/png",
+    }
+
+    async def worker(_work: runs.StepWork, job: CodeJob) -> CodeResult:
         jobs.append(job)
         output = {"nonce": job.nonce, "exit_code": 0, "stdout": "ok", "output": {"total": 7}}
-        return json.dumps(output).encode()
+        return CodeResult(
+            json.dumps(output).encode(), (chart,), dropped=("`big.zip` was left out.",)
+        )
 
     executor = CodeStepExecutor(world.sm, worker, clock=lambda: NOW)
     claimed = await world.claim(run.id, "c")
     await runs.execute(world.sm, world.settings, {"code": executor}, claimed, clock=lambda: NOW)
     done = await world.get(run.id)
-    assert done.status == "succeeded" and (await world.steps(run.id))["f"].output == {"total": 7}
+    steps = await world.steps(run.id)
+    assert done.status == "succeeded" and steps["f"].output == {"total": 7}
+    assert steps["c"].files == [chart], "the script's other outputs are the step's files"
+    assert [w["message"] for w in await world.warnings()] == ["`big.zip` was left out."]
     [job] = jobs
     assert '"xs": [2, 5]' not in job.command, "inputs travel encoded, never as shell text"
     assert (job.run_id, job.step_id, job.network) == (run.id, claimed.step.id, False)
@@ -183,3 +251,31 @@ async def test_the_worker_is_stamped_for_the_run_step_and_person(
     assert meta["daimon_workflow_step"] == str(claimed.step.id), "and to the step"
     assert meta["daimon_account"] == str(world.owner), "metered to the run-as person"
     assert "daimon_budget_channel" not in meta, "no home channel, no channel budget"
+
+
+async def test_a_called_workers_budget_is_what_its_caller_has_left(
+    db_session: AsyncSession,
+) -> None:
+    """R1: the worker's cap reads the calling chain, so a spent caller leaves it nothing."""
+    nodes = {"c": {"kind": "code", "source": "print(1)", "next": "f"}, "f": {"kind": "finish"}}
+    world, parent, child = await spent_caller(db_session, nodes, "c", code_on)
+    await spend_caller(world, parent)
+    claimed = await world.claim(child, "c")
+    async with world.sm() as s:
+        spec = await runs.spec_of(s, await world.get(child))
+    work = runs.StepWork(await world.get(child), claimed.step, spec.nodes["c"], spec, 1, {})
+    job = CodeJob(child, claimed.step.id, uuid.uuid4(), "true", "n", 60, False)
+
+    async def targets(_work: runs.StepWork) -> tuple[str, str]:
+        return "agent_1", "env_1"
+
+    router = MARouter()
+    router.add_agent(ma_agent(id="agent_1", version=3))
+    router.add_environment(ma_environment(id="env_1"))
+    client = build_fake_anthropic(router.dispatch)
+    try:
+        worker = ManagedCodeWorker(client, world.sm, world.settings, targets, clock=lambda: NOW)
+        long_job = await worker.long_job(work, job)
+    finally:
+        await client.close()
+    assert long_job.max_usd == Decimal("0.01"), f"only the floor is left: {long_job.max_usd}"

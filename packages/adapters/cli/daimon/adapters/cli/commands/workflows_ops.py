@@ -20,12 +20,14 @@ from typing import Annotated, Any
 
 import typer
 from daimon.adapters.cli.commands.workflows import (
+    FILE_ARGUMENT,
     SET_HELP,
     Tenant,
     fill,
     in_runtime,
     operator_env,
     pairs,
+    read_file,
     said,
 )
 from daimon.adapters.cli.flags import JSON_OPTION
@@ -77,6 +79,7 @@ class _DeliveryLine(BaseModel):
     status: int
     verified: bool
     run: str
+    reason: str
 
 
 def _say_text(console: Console, text: str) -> None:
@@ -117,7 +120,7 @@ def _problems(console: Console, validation: Validation) -> None:
 
 def _spec_of(path: Path, values: Sequence[str]) -> dict[str, Any]:
     try:
-        return exchange.parse(fill(path.read_text(encoding="utf-8"), values))
+        return exchange.parse(fill(read_file(path), values))
     except exchange.NotAWorkflow as err:
         raise UserFacingError(str(err)) from err
 
@@ -170,6 +173,9 @@ async def validate_draft(
         _say_json(console, found)
     else:
         _problems(console, found)
+        if env.destinations is None:
+            # Only `--as` a member reads the platform; publish checks the same.
+            _say_text(console, "Places not checked with the chat platform; each run checks them.")
         _say_text(console, "It has no errors." if not found.errors else "It has errors.")
     return not found.errors
 
@@ -417,7 +423,13 @@ async def answer_item(
 ) -> None:
     """Answer one ask: approve (the default) or reject it, or send a form's values."""
     env = await operator_env(rt, tenant_id, owner=as_account)
-    detail = await said(inbox.item(env, item_id))
+    try:
+        detail = await said(inbox.item(env, item_id))
+    except UserFacingError as err:
+        if as_account is not None:
+            raise
+        # Asks are for members: the operator has none of their own.
+        raise UserFacingError(f"{err} To answer for a member, pass --as <person>.") from err
     body = inbox.Decide(
         route=_route(detail, route, reject),
         comment=comment,
@@ -490,6 +502,7 @@ def _delivery_line(d: webhooks.DeliveryRow) -> _DeliveryLine:
         status=d.status,
         verified=d.verified,
         run=str(d.run.number) if d.run else "",
+        reason=d.reason or "",
     )
 
 
@@ -544,7 +557,7 @@ def _ok(result: list[bool]) -> None:
 @ops_app.command("update")
 def update_command(
     workflow: Workflow,
-    path: Annotated[Path, typer.Argument(exists=True, dir_okay=False)],
+    path: Annotated[Path, FILE_ARGUMENT],
     tenant: Tenant,
     set_: SetOption = None,
     as_: As = None,
@@ -569,7 +582,10 @@ def validate_command(
     workflow: Workflow,
     tenant: Tenant,
     path: Annotated[
-        Path | None, typer.Option("--file", exists=True, dir_okay=False, help="Check a file.")
+        Path | None,
+        typer.Option(
+            "--file", exists=True, dir_okay=False, allow_dash=True, help="Check a file, or -."
+        ),
     ] = None,
     set_: SetOption = None,
     as_: As = None,
@@ -627,10 +643,12 @@ def approve_publish_command(
 def deny_publish_command(
     request: Annotated[uuid.UUID, typer.Argument(help="The request's id, from `inbox`.")],
     tenant: Tenant,
-    comment: Annotated[str, typer.Option("--comment", help="Why; the requester is told.")],
+    comment: Annotated[
+        str | None, typer.Option("--comment", help="Why, if you like; the requester is told.")
+    ] = None,
     as_json: Json = False,
 ) -> None:
-    """Reject a publish request."""
+    """Decline a publish request, with or without a comment."""
     in_runtime(
         lambda rt, c: decide_publish(
             rt, c, tenant, request, approve=False, comment=comment, as_json=as_json

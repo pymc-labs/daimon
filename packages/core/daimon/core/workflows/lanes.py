@@ -37,13 +37,20 @@ def lane_key(spec: Spec, node_id: str, node: AgentNode, visit: int) -> str:
     return f"{lane}:{agent_of(spec, node) or ''}{at}{memory}"
 
 
-def lane_skills(spec: Spec, node_id: str, node: AgentNode) -> list[str]:
-    """The skills a step's session is created with: its own, then (outside `fresh`) every
-    lane-mate's, since a reused session cannot add any."""
-    names = [*(node.skills or [])]
+def lane_nodes(spec: Spec, node_id: str, node: AgentNode) -> list[AgentNode]:
+    """The steps that may run in a step's session: itself, then (outside `fresh`) every
+    lane-mate."""
+    nodes = [node]
     lane = lane_key(spec, node_id, node, 0)
     if not lane.startswith(f"{FRESH}:"):
         for mate in (n.do if isinstance(n, ForEachNode) else n for n in spec.nodes.values()):
             if isinstance(mate, AgentNode) and lane_key(spec, "", mate, 0) == lane:
-                names += mate.skills or []
+                nodes.append(mate)
+    return nodes
+
+
+def lane_skills(spec: Spec, node_id: str, node: AgentNode) -> list[str]:
+    """The skills a step's session is created with: its own, then (outside `fresh`) every
+    lane-mate's, since a reused session cannot add any."""
+    names = [name for mate in lane_nodes(spec, node_id, node) for name in mate.skills or []]
     return list(dict.fromkeys(names))

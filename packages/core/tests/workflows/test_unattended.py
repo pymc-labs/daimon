@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
-from typing import Any
+import ast
+from pathlib import Path
+from typing import Any, get_args
 
 import pytest
 from daimon.core.tool_safety import ToolSafetyPolicy
-from daimon.core.workflows.spec import WriteScope
-from daimon.core.workflows.unattended import Call, decide_unattended_call, scope_allows
+from daimon.core.workflows.spec import Spec, Trigger, WriteScope, parse_spec
+from daimon.core.workflows.taint import untrusted
+from daimon.core.workflows.unattended import (
+    Call,
+    Writes,
+    decide_unattended_call,
+    exposed_at_run,
+    scope_allows,
+    waiver_at_run,
+    write_rule,
+)
+from daimon.core.workflows.validate import validate_spec
 from pydantic import JsonValue
 
 SEND = WriteScope.model_validate(
@@ -91,3 +103,127 @@ def test_a_matched_scope_writes_even_when_untrusted_data_steers_the_step() -> No
     assert verdict(args={**inside, "to": "e@evil.com"}, scopes=[SEND]) == ("propose", "untrusted")
     assert verdict(args=inside) == ("propose", "untrusted"), "no scopes while the feature is off"
     assert verdict(args=inside, scopes=[SEND], test=True)[1] == "test_run"
+
+
+def test_a_tool_takes_its_own_rule_else_the_star_rule_else_refuse() -> None:
+    rules: dict[str, Any] = {"gmail/send_message": "allow", "*": "ask"}
+    assert write_rule(rules, "gmail/send_message") == "allow"
+    assert write_rule(rules, "linear/create_issue") == "ask"
+    assert write_rule({"gmail/send_message": "allow"}, "linear/create_issue") == "refuse"
+    assert (write_rule("propose", "x/y"), write_rule(None, "x/y")) == ("propose", "refuse")
+
+
+@pytest.mark.parametrize(
+    ("writes", "test", "exposed", "verdict"),
+    [
+        ("ask", False, False, "propose"),
+        ("ask", True, False, "propose"),
+        ("allow", True, False, "refuse"),
+        ("allow", False, True, "propose"),
+        ("allow", False, False, "allow"),
+        ("refuse", False, False, "refuse"),
+    ],
+)
+def test_an_ask_waits_for_a_person_even_in_a_test_run(
+    writes: Writes, test: bool, exposed: bool, verdict: str
+) -> None:
+    call = Call("linear", "create_issue", writes, test=test, exposed=exposed)
+    assert decide_unattended_call(ToolSafetyPolicy(), call).verdict == verdict
+
+
+def _for_each_spec(waiver: str | None) -> Spec:
+    do: dict[str, Any] = {"kind": "agent", "agent": "w", "instructions": "x", "writes": "allow"}
+    if waiver:
+        do["untrusted_waiver"] = waiver
+    return parse_spec(
+        {
+            "schema": "daimon.workflow/v1",
+            "name": "T",
+            "start": "each",
+            "inputs": {"type": "object", "properties": {"rows": {"type": "array"}}},
+            "nodes": {
+                "each": {
+                    "kind": "for_each",
+                    "items": "${{ inputs.rows }}",
+                    "do": {**do, "output": {"r": {"type": "string"}}},
+                    "next": "done",
+                },
+                "done": {"kind": "finish"},
+            },
+        }
+    )
+
+
+def test_a_manual_run_and_a_for_each_waiver_read_alike_in_the_validator_and_at_run() -> None:
+    for waiver, exposed in ((None, True), ("reviewed", False)):
+        spec = _for_each_spec(waiver)
+        codes = {p.code for p in validate_spec(spec).errors}
+        assert ("rule_of_two" in codes) is exposed, f"the validator, waiver {waiver}"
+        assert exposed_at_run(spec, "each", untrusted_inputs=untrusted("manual")) is exposed, (
+            f"the run, waiver {waiver}"
+        )
+
+
+def _waived_spec(waiver: str | None) -> Spec:
+    """A manual run whose inputs reach an agent step that writes and then an Action."""
+    q = "${{ inputs.q }}"
+    agent: dict[str, JsonValue] = {"kind": "agent", "agent": "w", "instructions": "x"}
+    agent |= {"inputs": {"q": q}, "writes": "allow", "next": "b"}
+    action: dict[str, JsonValue] = {"kind": "action", "tool": "calendar/create_event"}
+    action |= {"args": {"t": q}, "next": "f"}
+    document: dict[str, JsonValue] = {
+        "schema": "daimon.workflow/v1",
+        "name": "T",
+        "start": "a",
+        "inputs": {"type": "object", "properties": {"q": {"type": "string"}}},
+        "nodes": {"a": agent, "b": action, "f": {"kind": "finish"}},
+    }
+    return parse_spec(document | ({"untrusted_waiver": waiver} if waiver else {}))
+
+
+def test_a_workflow_waiver_lifts_the_rule_of_two_for_every_step_but_not_its_write_grants() -> None:
+    """The validator and the run agree; the waiver is one grant with no step, every write
+    still needs its own grant, and a write it lets through says so (`waived`)."""
+    bare = _waived_spec(None)
+    assert {p.node for p in validate_spec(bare).errors if p.code == "rule_of_two"} == {"a", "b"}
+    spec = _waived_spec("Calendar invites only; reviewed weekly.")
+    checked = validate_spec(spec)
+    assert not [p for p in checked.errors if p.code == "rule_of_two"], checked.errors
+    grants = {(g.kind, g.node) for g in checked.grants}
+    assert ("untrusted_waiver", None) in grants, grants
+    assert {("unattended_write", "a"), ("unattended_write", "b")} <= grants, "writes need grants"
+    run = untrusted("manual")
+    for node in ("a", "b"):
+        assert not exposed_at_run(spec, node, untrusted_inputs=run), node
+        assert waiver_at_run(spec, node, untrusted_inputs=run) == spec.untrusted_waiver, node
+        assert waiver_at_run(bare, node, untrusted_inputs=run) is None, node
+    policy = ToolSafetyPolicy()
+    waived = decide_unattended_call(policy, Call("calendar", "create_event", "allow", waived=True))
+    assert (waived.verdict, waived.reason) == ("allow", "waived"), waived
+    for call, verdict in (
+        (Call("calendar", "create_event", "propose", waived=True), "propose"),
+        (Call("calendar", "create_event", "ask", waived=True), "propose"),
+        (Call("calendar", "create_event", "refuse", waived=True), "refuse"),
+    ):
+        assert decide_unattended_call(policy, call).verdict == verdict, f"{call.writes} stays"
+
+
+def test_every_start_path_counts_inputs_as_untrusted_as_the_taint_rule_does() -> None:
+    kinds = {get_args(t.model_fields["kind"].annotation)[0] for t in get_args(get_args(Trigger)[0])}
+    assert {k for k in kinds if untrusted(k)} == {"manual", "webhook", "event", "mention", "poll"}
+    root = Path(__file__).parents[2] / "daimon/core/workflows"
+    literal = {"service.py": "manual", "webhooks.py": "webhook"}
+    for name, kind in literal.items():
+        tree = ast.parse((root / name).read_text())
+        flags = [
+            kw.value
+            for call in ast.walk(tree)
+            if isinstance(call, ast.Call)
+            for kw in call.keywords
+            if kw.arg == "untrusted_inputs"
+        ]
+        assert flags, f"{name} starts runs with an untrusted_inputs flag"
+        assert all(isinstance(f, ast.Constant) and f.value is untrusted(kind) for f in flags), name
+    assert (
+        "untrusted_inputs=trigger.kind in UNTRUSTED_TRIGGERS" in (root / "triggers.py").read_text()
+    )

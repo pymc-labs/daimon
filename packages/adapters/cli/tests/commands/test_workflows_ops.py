@@ -8,18 +8,24 @@ from io import StringIO
 from pathlib import Path
 from typing import Any
 
+import click
 import pytest
+import typer
 from cryptography.fernet import Fernet
 from daimon.adapters.cli.commands import workflows as cli
 from daimon.adapters.cli.commands import workflows_ops as ops
-from daimon.core.config import Settings
+from daimon.core.config import Settings, TeamsSettings
 from daimon.core.errors import UserFacingError
-from daimon.core.stores import tenants, workflow_triggers, workflows
+from daimon.core.slack_destination import SlackRestDestinationResolver
+from daimon.core.stores import accounts, tenants, workflow_triggers, workflows
 from daimon.core.stores import workflow_publish_requests as publish_requests
+from daimon.core.stores.domain import Platform
+from daimon.core.teams_destination import TeamsRestDestinationResolver
 from daimon.core.workflows import engine, ingress, service
 from daimon.core.workflows.access import Who
-from daimon.testing.factories import make_account
+from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.workflows import NOW, World, make_world
+from pydantic import SecretStr
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -71,6 +77,7 @@ async def test_a_draft_is_filled_updated_validated_and_published_from_a_file(
         rt, console, world.tenant_id, world.workflow_id, flow, [], **kw
     ), "an error is reported"
     assert "error [a]" in out.getvalue(), out.getvalue()
+    assert "Places not checked" in out.getvalue(), "X22: no resolver, so it says so"
     with pytest.raises(UserFacingError, match="Fix 1 problem"):
         await ops.update_draft(rt, console, world.tenant_id, world.workflow_id, flow, [], **kw)
         await ops.publish_draft(
@@ -83,6 +90,27 @@ async def test_a_draft_is_filled_updated_validated_and_published_from_a_file(
         rt, console, world.tenant_id, world.workflow_id, "ship", request=False, **kw
     )
     assert "Published version 2." in out.getvalue(), out.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("platform", "resolver"),
+    [("slack", SlackRestDestinationResolver), ("teams", TeamsRestDestinationResolver)],
+)
+async def test_as_a_slack_or_teams_member_places_are_checked_with_the_platform(
+    db_session: AsyncSession, platform: Platform, resolver: type
+) -> None:
+    world = await make_world(db_session, {"f": {"kind": "finish"}}, "f", platform=platform)
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    assert tenant is not None and owner is not None
+    await make_platform_principal(
+        db_session, platform=platform, external_id="u1", tenant=tenant, account=owner
+    )
+    await db_session.commit()
+    teams = TeamsSettings(client_id="a", client_secret=SecretStr("s"), tenant_id=str(uuid.uuid4()))
+    rt, _, _ = _rig(world, world.settings.model_copy(update={"teams": teams}))
+    env = await cli.operator_env(rt, world.tenant_id, owner=world.owner)
+    assert isinstance(env.destinations, resolver), env.destinations
 
 
 async def test_a_publish_request_is_approved_or_denied_with_a_comment(
@@ -115,10 +143,6 @@ async def test_a_publish_request_is_approved_or_denied_with_a_comment(
         rt, console, world.tenant_id, include_decided=False, as_account=None, as_json=True
     )
     assert str(first) in out.getvalue(), "an admin sees the open request"
-    with pytest.raises(UserFacingError, match="Add a comment"):
-        await ops.decide_publish(
-            rt, console, world.tenant_id, first, approve=False, comment=None, as_json=False
-        )
     await ops.decide_publish(
         rt, console, world.tenant_id, first, approve=False, comment="No", as_json=False
     )
@@ -127,6 +151,15 @@ async def test_a_publish_request_is_approved_or_denied_with_a_comment(
     )
     assert "The request is rejected." in out.getvalue(), out.getvalue()
     assert "The request is approved." in out.getvalue(), out.getvalue()
+
+
+def test_deny_publish_takes_an_optional_comment() -> None:
+    """A decline needs no comment on any path (MCP, chat, web, CLI)."""
+    command = typer.main.get_command(ops.ops_app)
+    assert isinstance(command, click.Group), command
+    deny = command.commands["deny-publish"]
+    (comment,) = [p for p in deny.params if p.name == "comment"]
+    assert not comment.required, "--comment is optional"
 
 
 async def test_a_run_starts_with_typed_inputs_is_shown_followed_and_forked(
@@ -175,6 +208,13 @@ async def test_a_member_asks_an_admin_to_publish_what_needs_approval(
         "f",
         spec_fields={"triggers": [{"id": "hook", "kind": "webhook"}]},
     )
+    # Its trigger runs as the publisher, who needs a chat account.
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    await make_platform_principal(
+        db_session, platform="discord", external_id="u1", tenant=tenant, account=owner
+    )
+    await db_session.commit()
     rt, out, console = _rig(world)
     kw: dict[str, Any] = {"as_account": world.owner, "as_json": False}
     with pytest.raises(UserFacingError, match="Request approval"):
@@ -288,7 +328,7 @@ async def test_an_ask_is_answered_only_as_the_member_it_is_for(db_session: Async
         rt, console, world.tenant_id, include_decided=False, as_account=world.owner, as_json=True
     )
     assert str(first) in out.getvalue(), "the ask is in its member's inbox"
-    with pytest.raises(UserFacingError, match="nothing waiting"):
+    with pytest.raises(UserFacingError, match=r"nothing waiting.*--as <person>"):
         await ops.answer_item(
             rt, console, world.tenant_id, first, [], route=None, as_account=None, **kw
         )
@@ -369,6 +409,24 @@ async def test_a_webhook_shows_rotates_lists_deliveries_and_replays_one(
     )
     delivery = json.loads(out.getvalue().splitlines()[-1])[0]
     assert (delivery["outcome"], delivery["verified"]) == ("accepted", True), delivery
+    assert delivery["reason"] == "", "a delivery that started a run needs no reason"
+    wrong = await ingress.receive(
+        world.sm,
+        settings,
+        trigger_id=str(trigger.id),
+        test=False,
+        headers={"authorization": "Bearer wrong", "content-type": "application/json"},
+        body=b"{}",
+        now=NOW,
+    )
+    assert wrong.status == 401, wrong
+    await ops.webhook_deliveries(
+        rt, console, world.tenant_id, world.workflow_id, "hook", as_json=True
+    )
+    rejected = next(
+        d for d in json.loads(out.getvalue().splitlines()[-1]) if d["outcome"] == "rejected"
+    )
+    assert rejected["reason"] == "The signature did not match", rejected
     await ops.webhook_replay(
         rt,
         console,

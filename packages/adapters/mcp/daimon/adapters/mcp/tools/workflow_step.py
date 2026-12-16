@@ -14,6 +14,7 @@ from typing import Annotated
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.core.lead_intake_execution import DECIDE_ONLY, is_decide_step
 from daimon.core.workflows import step_tools, waits
 from daimon.core.workflows.step_tools import FailKind, Grant, StepRefused
 from daimon.core.workflows.waits import AskField
@@ -25,12 +26,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 Act = Callable[[AsyncSession, Grant], Awaitable[str]]
 
 
-async def _on_step(runtime: McpRuntime, auth: AuthIdentity, step: uuid.UUID, act: Act) -> str:
+async def _on_step(
+    runtime: McpRuntime, auth: AuthIdentity, step: uuid.UUID, act: Act, *, words: bool = False
+) -> str:
+    """Act on the running step; `words` marks a finish that carries the agent's own text,
+    which a lead intake decide step may not use (`is_decide_step`)."""
     try:
         async with runtime.session_factory.begin() as s:
             g = await step_tools.grant(
                 s, attempt_id=step, account_id=auth.account_id, tenant_id=auth.tenant_id, lock=True
             )
+            if words and is_decide_step(g.node):
+                raise StepRefused(DECIDE_ONLY)
             return await act(s, g)
     except StepRefused as err:
         raise ToolError(str(err)) from err
@@ -63,6 +70,7 @@ def register_workflow_step_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             lambda s, g: step_tools.complete(
                 s, g, output=output, summary=summary, route=route, reason=reason, now=_now()
             ),
+            words=True,
         )
 
     @mcp.tool
@@ -82,6 +90,7 @@ def register_workflow_step_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             await _auth(ctx),
             step,
             lambda s, g: step_tools.fail(s, g, reason=reason, kind=kind, now=_now()),
+            words=True,
         )
 
     @mcp.tool
@@ -100,6 +109,7 @@ def register_workflow_step_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             await _auth(ctx),
             step,
             lambda s, g: step_tools.finish_early(s, g, summary=summary, now=_now()),
+            words=True,
         )
 
     @mcp.tool

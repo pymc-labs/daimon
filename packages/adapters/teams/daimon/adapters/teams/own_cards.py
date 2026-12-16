@@ -20,6 +20,8 @@ from microsoft_teams.cards import AdaptiveCard
 
 if TYPE_CHECKING:
     from daimon.adapters.teams.card_actions import Actor
+    from daimon.adapters.teams.lifecycle import TeamsSender
+    from daimon.adapters.teams.output_delivery import Spawn
     from daimon.adapters.teams.runtime import TeamsRuntime
     from microsoft_teams.api import AdaptiveCardInvokeActivity, AdaptiveCardInvokeResponse
     from microsoft_teams.apps import ActivityContext
@@ -34,8 +36,10 @@ UNAVAILABLE = "This card is unavailable. Ask again to redo it."
 class TeamsOwnCards:
     """Answers presses on call, switch and workflow cards."""
 
-    def __init__(self, runtime: TeamsRuntime) -> None:
+    def __init__(self, runtime: TeamsRuntime, *, sender: TeamsSender, spawn: Spawn) -> None:
         self._runtime = runtime
+        self._sender = sender
+        self._spawn = spawn
 
     async def on_action(
         self, ctx: ActivityContext[AdaptiveCardInvokeActivity]
@@ -43,7 +47,9 @@ class TeamsOwnCards:
         activity = ctx.activity
         custom_id = str(submitted_fields(activity.value.action.data).get("custom_id") or "")
         if workflow_cards.is_workflow_press(custom_id):
-            return await workflow_cards.answer(self._runtime, activity)
+            return await workflow_cards.answer(
+                self._runtime, activity, sender=self._sender, spawn=self._spawn
+            )
         actor = await card_actor(self._runtime, activity)
         message_id = activity.reply_to_id
         if actor is None or not message_id:

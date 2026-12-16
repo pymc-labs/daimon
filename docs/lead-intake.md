@@ -1,253 +1,157 @@
 # Lead intake
 
-Daimon can durably register consulting and project enquiries from Gmail or an
-explicit Discord “register this lead” request. Enable the optional `lead-intake`
-skill for classification and dossier preparation. There is no public web form,
-historical import or email sending. The reply remains a labelled **DRAFT** inside
-the lead's Discord thread.
+Lead intake records project enquiries from Gmail or an explicit Discord request to register a lead. It is an optional workflow. The `lead-intake` skill helps classify messages and prepare a dossier. Daimon keeps reply text as a labelled draft in the lead's private Discord thread. It does not provide a public form or send email.
 
 ## Operator setup
 
-Apply database migrations and configure `DAIMON_CRYPTO__KEYS`. Lead evidence and
-integration credentials use the deployment's MultiFernet key ring. Keep retired
-keys available until their encrypted data has expired or been rotated.
+Apply database migrations and configure `DAIMON_CRYPTO__KEYS`. Lead evidence and integration credentials are encrypted with the deployment's MultiFernet key ring. Keep retired keys until encrypted data has expired or been rotated.
 
-Create two operator-owned, mode-0600 JSON files. Run:
+Create two operator-owned JSON files with file mode 0600, then configure the tenant:
 
 ```bash
 daimon leads configure TENANT_UUID intake-config.json intake-credentials.json
 ```
 
-Configuration contains the executing `agent_id` (the tenant-derived agent UUID),
-`guild_id`, restricted sales `channel_id`, `source_connection_id`, actual
-`gmail_mailbox`, `crm_connection_id`, HubSpot `portal_id`, recipient allowlist,
-optional `routine_id`, notifier and resolver **user** IDs, pipeline, stage and
-optional `deal_fields` mappings and `attribution_property`. Set `deal_fields` to
-the HubSpot property/value pairs required by your deployment, such as deal type
-and source channel.
+The configuration identifies the intake agent, Discord server and destination channel, Gmail connection and mailbox, CRM connection and portal, recipient allowlist, and the CRM pipeline and stage. It can also name a routine, notice owners, resolver users, field mappings and an attribution property. These values must match the configured accounts. `gmail_mailbox` is required because discoveries and scan coverage are tracked per mailbox.
 
-Set `attribution_property` to the HubSpot deal property that
-records how the enquirer heard about your organization. With this configured,
-attribution submissions need `attribution_value` and a verbatim
-`attribution_evidence` quote supporting it. Attribution without a verbatim
-supporting quote is dropped. Daimon checks the property's visible
-HubSpot options before recording a deal creation intent; a missing property,
-hidden option or invalid value requires review. An empty `attribution_property`
-disables attribution; supplied attribution is ignored.
+If attribution is enabled, configure the CRM property and accepted values first. Each attribution needs a value and a verbatim quote from the source message. Daimon checks the property's visible options before creating a deal. A missing property, hidden option or invalid value waits for review. Without an attribution property, supplied attribution is ignored.
 
-`reconciliation_start` is a timezone-aware cutover
-checkpoint; choose the current time to start without historical import. Names,
-addresses, portal IDs and CRM field mappings are deployment-specific.
-`gmail_mailbox` is required: unclassified discoveries and scan coverage are kept
-per mailbox, so renaming the connection keeps them, with their expiry unchanged.
+Set `reconciliation_start` to an explicit timestamp with a timezone. Use the current time to begin without historical import. Use `mode: "capture"` for the first configuration review. A mode-only change keeps the revision; changes to connections, destinations or other configuration need a higher `revision`.
 
-An example configuration using synthetic identifiers:
+The credentials file holds the Gmail and CRM credentials. Never paste them into chat or put them in the agent's vault. `daimon leads configure` stores the files locally without contacting the providers; the portal and CRM property checks happen before intake processes a lead.
 
-```json
-{
-  "agent_id": "00000000-0000-0000-0000-000000000001",
-  "guild_id": "100", "channel_id": "200",
-  "source_connection_id": "sales-gmail",
-  "gmail_mailbox": "mailbox@example.test",
-  "crm_connection_id": "sales-hubspot", "portal_id": "300",
-  "recipients": ["enquiries@example.test"],
-  "notifier_user_ids": ["400"], "resolver_user_ids": ["400"],
-  "reconciliation_start": "2026-10-19T00:00:00Z",
-  "mode": "capture", "revision": 1
-}
+Gmail needs access to profiles, messages and lists, plus modify permission to archive messages. It does not need permission to send email. The CRM needs company, contact and deal access. Create the required unique identity properties before enabling processing. Runtime refuses to write when it cannot verify uniqueness or the configured portal.
+
+The policy command can keep selected senders' mail in the inbox, indicate that another tool creates deals, or route a type of enquiry to a different private channel:
+
+```bash
+daimon leads policy TENANT_UUID --inbox-sender example.org --deals-from-posts --owner USER_ID
+daimon leads policy TENANT_UUID --route course=CHANNEL_ID:USER_ID
 ```
 
-The credential file contains `hubspot_access_token` and either a temporary
-`gmail_access_token`, or `gmail_refresh_token`, `gmail_client_id` and
-`gmail_client_secret`. Never paste these into chat or mount them in the agent's
-vault. The existing host Discord bot credential supplies Discord I/O.
-The configure command stores files locally without contacting providers; portal
-and unique-property validation happen before CRM processing.
-
-Gmail needs profile/message/list access and modify authority for archive, with
-no outbound email scope. HubSpot needs company/contact/deal data access and
-associations. Pre-provision the unique string properties
-`daimon_company_identity` (companies) and `daimon_intake_identity` (deals) with
-separate schema-write authority. Runtime fails closed if uniqueness or portal
-identity cannot be verified. Configure the pipeline/stage and optional fields
-for your portal; intake does not overwrite existing business fields.
+A routed enquiry is recorded with its route name and posted in that route's channel. Its email is archived; no CRM record is created. The owner and destination must be able to access the private thread.
 
 ## Modes and cutover
 
-The default mode is `capture`: verified submissions are stored, with no Discord,
-CRM or archive writes. After checking configuration and stopping any previous
-writer for the mailbox, re-run configure with `mode: active`. Keep the revision
-for a mode-only change. Increase `revision` for changes to connections,
-destinations or other configuration; records accepted under an earlier revision
-stop for operator review rather than being redirected silently.
+Intake starts in `capture` mode. It stores verified submissions without posting to Discord, changing CRM records or archiving email. Review the configuration, confirm that no other intake system is processing the same mailbox, then set the mode to `active`.
 
-`crm_paused` continues posting dossiers and archiving email, while stopping CRM
-processing. Use `capture` to stop every external effect. Changing the mode does
-not delete accepted work. Do not run two independent intake systems against the
-same mailbox and CRM.
+`crm_paused` continues posting dossiers and archiving email but stops CRM actions. Use `capture` to stop all external effects. A mode change does not delete accepted work. Do not run two independent intake systems against the same mailbox and CRM.
 
-After reviewing changed connection configuration, a deployment operator can
-explicitly rebind unfinished work with
-`daimon leads adopt-config TENANT_UUID INTAKE_UUID REVISION`. This records the
-old/new configuration in encrypted audit, performs no provider writes, and
-requires a separate authorized resume. Completed work cannot be rebound. A
-revision with a different guild or sales channel is refused: such records keep
-their original readers and expire there.
+If connections or destinations change while a record has no effects in progress, an operator can explicitly rebind unfinished work:
 
-Connection/destination changes are refused while unfinished records have effect
-intents. Finish or reconcile that work with its original configuration first.
-Configuration adoption applies only to work whose effects have not started.
+```bash
+daimon leads adopt-config TENANT_UUID INTAKE_UUID REVISION
+```
 
-## Qualification and delivery
+Adoption records the old and new configuration in encrypted audit, makes no provider writes, and requires a separate authorized resume. Completed work cannot be rebound. A change to the Discord server or destination channel is refused because existing records keep their original readers. Connection changes are refused while unfinished records have effect intents; finish or reconcile that work with its original configuration first.
 
-Run `lead_intake_resume` to discover messages, then `lead_intake_read_source`
-with each immutable message ID to obtain attachment-free original text. This
-read-only path uses configured service credentials without exposing them; it
-accepts only unexpired discoveries. Classify the returned source and submit the
-same source ID with literal evidence through `lead_intake_submit`.
+## Run intake as a workflow
 
-The model classifies each discovered message from its original source. The
-skill rejects cold sales pitches, SEO offers, newsletters, recruiting mail,
-invoices, automatic replies, bounces, phishing, calendar invites, partnership
-spam and course enquiries as `other`. Core rejects `other` deterministically
-before any delivery, CRM or archive effect; it also verifies source identity,
-actual mailbox, recipient match and literal original-enquirer/company evidence.
-Research never establishes source identity. Ambiguous identity waits for review
-before CRM processing, while the dossier can still be delivered.
+A routine can be converted to a workflow so each message is decided in its own step. The source routine must be paused and its last run complete.
 
-Each accepted lead gets a title-only post in the configured restricted sales
-channel and a thread holding the full dossier, research summary, useful
-translation and draft reply. Only configured user IDs may be pinged. Roles and
-`@everyone` cannot be pinged. Attachments are discarded. Gmail is archived only
-after all dossier chunks have posted, independently of CRM completion.
+1. Convert the routine:
 
-Company domains, contact email and exact project descriptions are matched
-conservatively. Duplicate or plausible conflicting records require a human
-selection. Creates carry scoped stable remote identities; association writes
-are read back. A timed-out write remains uncertain until recovery finds the
-remote result. An empty search alone never authorizes another create.
+   ```bash
+   daimon workflows from-routine --tenant TENANT_UUID \
+     --routine ROUTINE_UUID --apply
+   ```
 
-Recovery may replay only operations with native duplicate prevention after
-remote reconciliation: CRM unique-key creates, one thread per starter, label-set
-archive and association PUTs. Uncertain Discord message POSTs require history
-recovery or authorized starter resolution; they are never blindly reposted.
+2. Copy `defaults/workflows/lead_intake.yaml`. Set `<AGENT>` to the routine's agent and replace `<DECIDE>` with the recipients, routes and dossier requirements. Keep the template indentation, then update the workflow:
 
-Dossier thread rules apply independently of the sales channel. Revoking thread
-write permission stops further chunks and resume effects. Effects run only while
-the configured sales channel is still the one the record was captured for.
+   ```bash
+   daimon workflows update WORKFLOW_UUID lead_intake.yaml --tenant TENANT_UUID
+   ```
 
-## Tools and review
+3. Have the workflow owner publish it. The publish requests the three Daimon actions and two waivers needed for the message-read and web-research steps. An administrator approves if the owner is not an administrator.
 
-- `lead_intake_submit` verifies and records the immutable source. Replaying the
-  same source returns the original intake and never replaces its accepted text.
-- `lead_intake_resume` recovers pending effects. Without an ID it processes up to
-  25 pending records and reconciles Gmail, including archived mail. Failed pages
-  preserve discoveries without advancing the checkpoint. Repeated cursors fail
-  closed. Resume/classify until both coverage and discovered work are clear.
-- `lead_intake_resolve` records an authorized human's evidence and exact CRM
-  selections, then resumes. Completed identities cannot be changed. An uncertain
-  create must first be recovered; it cannot be replaced by selecting another ID.
-- `lead_intake_get`, `lead_intake_list` and `lead_intake_health` provide private
-  readback. List supports `after_id` pagination and omits leads the caller may
-  not read; health counts all records.
+   ```bash
+   daimon workflows publish WORKFLOW_UUID --tenant TENANT_UUID \
+     --request --as OWNER_UUID
+   ```
 
-Automatic resume batches select up to 25 readable records from the current
-destination and configuration revision, in one ordered pass. Old revisions
-and unreadable records do not fill the processing window; deferred records remain available
-for authorized review and explicit single-ID resume.
+4. Run a test, then resume the workflow:
+
+   ```bash
+   daimon workflows start WORKFLOW_UUID --tenant TENANT_UUID --test
+   daimon workflows resume WORKFLOW_UUID --tenant TENANT_UUID
+   ```
+
+To move back, pause the workflow and cancel any active run:
+
+```bash
+daimon workflows pause WORKFLOW_UUID --tenant TENANT_UUID
+daimon workflows cancel RUN_UUID --tenant TENANT_UUID
+```
+
+Export the version created by the conversion, restore it as the routine, and publish it as the routine's owner:
+
+```bash
+daimon workflows export WORKFLOW_UUID --tenant TENANT_UUID --version 1 --out routine.yaml
+daimon workflows update WORKFLOW_UUID routine.yaml --tenant TENANT_UUID
+daimon workflows publish WORKFLOW_UUID --tenant TENANT_UUID --as OWNER_UUID
+daimon workflows to-routine WORKFLOW_UUID --tenant TENANT_UUID
+```
+
+A routine can be restored only from its own published workflow shape. Resume delivers work the workflow already decided.
+
+## Review and delivery
+
+The workflow reads new messages with `lead_intake_resume`, then obtains attachment-free original text with `lead_intake_read_source`. It classifies that text and submits the same immutable source ID with literal evidence through `lead_intake_submit`.
+
+The intake skill rejects unrelated or unsafe mail as `other`, with a short reason. Core verifies the source identity, mailbox, and the cited enquirer and company evidence before recording work. Ambiguous identities wait for review. If the sender or company cannot be established from the message, the record waits for a person and is not posted or archived.
+
+Accepted leads are posted in a private channel thread. The dossier may include research, translation and a draft reply. Only configured user IDs can be pinged, and attachments are discarded. Daimon archives email after the dossier is posted. Non-lead messages are marked read and archived when recorded, unless the policy keeps the sender's mail in the inbox.
+
+A later message from an address already associated with a lead still on record joins that lead's thread and creates no CRM record. A manual registration or another team's enquiry starts a separate thread. Company domains, contact addresses and project descriptions are matched conservatively. Conflicting matches wait for a human selection.
+
+When `--deals-from-posts` is on, intake waits for the deal associated with the Discord post and does not create one itself. An uncertain CRM write remains pending until recovery finds the remote result. An uncertain Discord post is checked against channel history or resolved by a person; Daimon does not blindly post it again.
+
+The tools `lead_intake_submit` and `lead_intake_resume` record and recover work. `lead_intake_resolve` records an authorized person's evidence and exact CRM selections before resuming. `lead_intake_get`, `lead_intake_list` and `lead_intake_health` provide private readback. Lists paginate with `after_id` and omit records the caller cannot read; health reports aggregate counts. Every submission that stores nothing receives a reason code.
+
+`lead_intake_decide` decides one message in a workflow step and ends that step. It has no tools beyond those needed for that message, no browser access, no memory and no other skills. An administrator approves the workflow's external-mail access before it runs. The research step receives only the sender's company domain, looks it up online and stores up to five lines for the dossier.
+
+## When intake needs a person
+
+Intake sends notices by DM to configured owners. A notice contains no email text. Add or clear owners with the `daimon leads policy` command. If no owner is configured, notices go to the routine or workflow owner.
+
+| Notice | Action |
+| --- | --- |
+| A shared-inbox message needs review. | Review it in Gmail. Intake leaves it unread. |
+| A lead needs review. | Open its private thread from the notice and ask Daimon to review it. If there is no thread, use `/leads` in the configured channel. |
+| A routed enquiry needs review. | Review it in the route's private channel. Make sure Daimon can post there. |
+| Messages remain undecided or recent runs fail. | Check the routine or workflow run and the intake health report. The message remains in the inbox while it waits. |
+
+Owners receive a notice only if they can read the relevant channel. Notices wait while [Direct messages](direct-messages.md) is disabled for the workspace. A workflow sends one failure card for a failing streak; inspect the run and intake health before retrying:
+
+```bash
+daimon workflows runs --tenant TENANT_UUID --workflow WORKFLOW_UUID
+daimon workflows redrive RUN_UUID --tenant TENANT_UUID
+```
+
+Pause the routine or workflow to stop intake. An active routine run completes; cancel an active workflow run if needed. `capture` mode stops external effects. Undecided mail can be picked up by a later run until its record expires.
 
 ## Who can read a lead
 
-A lead's readers are fixed when it is captured. The record keeps the guild and
-sales channel configured at that moment, in plaintext that survives erasure and
-expiry. Every read of the record then needs, live:
+<a id="who-can-read-a-lead"></a>
 
-- ordinary intake admission: live membership, invoker admission and the
-  configured agent (for a resolution, also the resolver grant);
-- native **View Channel** and **Read Message History** on that sales channel,
-  which must still hide from the default role;
-- once a dossier thread exists, or may exist after an uncertain creation, the
-  same on the thread, plus membership (or Manage Threads) for a private thread;
-- the tenant's channel rules for the sales channel and the thread, judged for
-  the executing agent and where it runs. An agent kept to its own channel reads
-  no lead from anywhere else, including an admin's DM. There is no admin bypass.
+A lead's readers are fixed when it is captured: the people who can read the configured Discord channel and its thread. Every read checks current tenant admission, agent access, live membership, and native channel permissions. The default role must not have access to the private destination. Once a dossier thread exists, or may exist after an uncertain thread creation, the same checks apply to that thread. Private threads also require membership or Manage Threads.
 
-One rule decides every reader: `lead_intake_get`, `lead_intake_list`,
-`lead_intake_resume`, `lead_intake_resolve`, the `/leads` queue and an approval
-card's Details. Changing the sales channel later never moves past records: they
-stay readable only by people who can read the original channel's history, and
-the new channel's members cannot read them. Live permission changes can still
-narrow access, exactly as for the channel's own history.
+The rule covers `lead_intake_get`, `lead_intake_list`, `lead_intake_resume`, `lead_intake_resolve`, `/leads`, and approval-card details. An agent restricted to its own channel cannot read a lead from another channel, even in an administrator's DM. An administrator does not bypass the rule. Changing the configured channel later does not move earlier records; their original readers remain in force.
 
-An unclassified discovery stores no message content (only an encrypted message
-ID, a digest and timestamps), so `lead_intake_read_source` and
-`lead_intake_health` are read under the sales channel configured at the time of the read. Submitting
-a discovery fixes the readers of the new record to that channel.
+An unclassified discovery stores an encrypted message ID, digest and timestamps. Its source text and health are read under the channel configured at the time of the read. Submitting the discovery fixes the new record's readers to that channel. Manual sources must be explicitly registered by their authenticated author. Isolated sources cannot be exported. Intake rechecks the destination and agent policy before each effect.
 
-All tool access requires the configured agent, tenant and live Discord
-membership, ordinary tenant invoker admission and access to the sales channel.
-Manual sources must be the authenticated author's own explicit registration.
-Isolated sources cannot be exported. Destination/category and agent policy are
-rechecked before each effect, with no public fallback.
+Resolution requires a configured resolver or a current core-role member. Server-admin status alone is not enough. Only the named routine, with a live server-issued execution grant, can submit or resume on a schedule; routines cannot resolve records. A successful scheduled turn does not prove that the scan or lead completed. Check review and error state before notifying an owner, and use only opaque IDs and private links.
 
-Resolution additionally requires a configured sales-resolver user or a current
-core-role member. Server admin status alone does not grant resolution. With
-`invoker_admin_bypass` off, an admin still needs ordinary invoker admission.
-Only the named routine with a live server-issued execution grant can perform
-scheduled submit/resume; routines never resolve. A successful routine turn is
-not proof that a scan or lead completed. Inspect review/error state and alert
-only authorized owners with opaque IDs and private links.
+`/leads` privately lists records the member may read. Opening one shows its status and thread link. To resolve an uncertain starter post, an authorized resolver can select a verified Daimon message ID or confirm absence after ten minutes and a successful candidate scan. Remaining candidates prevent a repost.
 
-Discord's `/leads` command shows an ephemeral queue of the configured sales
-channel's pending records that the member may read, as above.
-`/leads intake_id:UUID` shows private status and the dossier thread link, or a
-generic refusal. Review decisions continue in an authorized conversation through
-the same core resolution contract.
+Human resolution requires an approval card even when third-party tool safety is disabled. The card displays the intake ID, selected CRM records and confirmations in every state. If the selection cannot fit on the card, the call is denied. Details are loaded from the live record after authorizing the clicker; the card does not cache evidence. The resolver must be able to read the lead, and the handler checks the live gated session before committing. A routine submit or resume cannot use the resolution grant.
 
-For an uncertain Discord starter, an authorized resolver can select a verified
-Daimon message ID, or confirm absence after at least ten minutes and a successful
-candidate scan. Absence with remaining candidates cannot authorize a repost.
-
-Human resolution requires the requester's approval card, even when third-party
-tool safety is disabled. The card shows the intake ID, each selected company,
-contact, deal and starter ID and both confirmations in every state, so the
-approved selections stay visible after the answer; a selection too long to show
-denies the call.
-
-Details loads the live record after authorizing the clicker on every click and
-sends it privately in pages. The card caches no evidence. Erased, expired or
-missing records show “not available”. Resolution evidence is supplied with
-the tool call; review the live record before approving the visible selections. The resolver must also be able to read the
-lead. The handler verifies the live gated session before committing the resolution.
-Routine submit/resume does not acquire a resolution grant through that card.
-
-Interactive intake calls require an attended origin bound to the calling
-provider session’s signed execution grant. Other concurrent conversations grant
-no read or resolution authority; missing or ambiguous bindings refuse the call.
-
-Lead lists apply live read authorization while traversing the store query, before
-counting the visible page limit. Hidden records do not consume a page or become
-pagination cursors. Batch resume also authorizes mailbox discovery readback under
-the current sales channel, including when no pending leads exist.
+Lead lists apply live authorization before counting the visible page limit. Hidden records do not consume a page or become cursors. Batch resume also authorizes discovery readback under the current channel, even when no pending leads exist.
 
 ## Retention and deletion
 
-Lead text, names, research, draft and resolution evidence are encrypted for at
-most 90 days. Reconstructed raw email excludes attachments and expires after
-seven days; operators can shorten both periods. The scheduler erases expired
-content independently of mailbox activity; reads hide expired evidence immediately and resume also enforces erasure.
-After expiry, only a tenant-scoped source digest and minimal ledger metadata
-remain. This tombstone prevents the same email being processed again. Effects,
-remote IDs and resolution audit are erased with the content.
+Lead text, names, research, draft and resolution evidence are encrypted for up to 90 days. Reconstructed raw email, without attachments, expires after seven days. Operators can shorten both periods. The scheduler erases expired content independently of mailbox activity. Reads hide expired evidence immediately, and resume also enforces erasure.
 
-Tenant deletion cascades through intake storage. Account privacy deletion erases
-that actor's submitted lead evidence and associated local audit/effects while
-keeping a replay tombstone. External enquirers can request deletion through the
-workspace operator; intake is tenant business data, not personal memory.
+After expiry, Daimon keeps a tenant-scoped source digest and minimal ledger metadata so the same email is not processed again. Effects, remote IDs and resolution audit are erased with the content. Tenant deletion removes intake storage. Account privacy deletion removes that actor's submitted evidence and local audit/effects while retaining a replay tombstone.
 
-Local erasure does not delete HubSpot or Discord copies, and database erasure
-cannot remove historical backups immediately. Operators must apply their backup
-expiry policy and separately authorize, perform and verify provider export or
-deletion using the recorded remote identities before erasing local content.
-Never claim provider copies were deleted based on a local purge. Lead content
-is not automatically ingested into memory, cards or public artifacts.
+Deleting a local record does not delete its Discord or CRM copy or historical backups. Apply the deployment's backup expiry policy and delete provider copies by their recorded remote IDs before erasing local content. Intake content is not put in memory, cards or public artifacts.

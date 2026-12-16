@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping
 from contextvars import ContextVar
-from typing import NamedTuple
+from typing import Final, NamedTuple, cast
 from uuid import UUID, uuid5
 
 
@@ -46,3 +46,68 @@ def execution_from_metadata(metadata: Mapping[str, str]) -> tuple[UUID, UUID] | 
     if run := metadata.get(_RUN_KEY):
         return WorkflowExecution(UUID(run), UUID(grant))
     return UUID(metadata[_ROUTINE_KEY]), UUID(grant)
+
+
+#: The two tools of a step that decides one lead intake mail, by `server/tool` key.
+READ_SOURCE_TOOL: Final = "daimon-mcp/lead_intake_read_source"
+DECIDE_TOOL: Final = "daimon-mcp/lead_intake_decide"
+#: All such a step may call: its own mail, and its decision, which finishes it.
+DECIDE_STEP_TOOLS: Final = frozenset({READ_SOURCE_TOOL, DECIDE_TOOL})
+#: The one library skill it loads, always: what counts as a lead and what a decision holds.
+DECIDE_STEP_SKILLS: Final = frozenset({"lead-intake"})
+#: Daimon's own tools whose result is outside content (mail), for the Rule of Two.
+OUTSIDE_CONTENT_TOOLS: Final = frozenset({READ_SOURCE_TOOL})
+#: Why a decide step's other calls and own-words finishes are refused.
+DECIDE_ONLY: Final = "This step only reads its mail and finishes with lead_intake_decide."
+
+
+#: The tools of a step that looks up one lead's company on the web, by `server/tool` key.
+RESEARCH_SUBJECT_TOOL: Final = "daimon-mcp/lead_intake_research_subject"
+SET_RESEARCH_TOOL: Final = "daimon-mcp/lead_intake_set_research"
+RESEARCH_STEP_TOOLS: Final = frozenset({RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL})
+#: Its built-ins: the web, which is all it searches. It never holds any mail text.
+RESEARCH_STEP_BUILTINS: Final = frozenset({"web_search", "web_fetch"})
+#: Why a research step's other calls and own-words finishes are refused.
+RESEARCH_ONLY: Final = (
+    "This step only looks up its lead's company on the web and finishes with"
+    " lead_intake_set_research."
+)
+
+
+#: Why a research step whose item names more than its lead never starts.
+RESEARCH_ITEM_REFUSED: Final = (
+    "A step that researches a lead takes only that lead: its item names nothing else."
+)
+
+
+def research_item(item: object) -> UUID | None:
+    """The lead a research step's item names when it names nothing else: exactly
+    `{"lead": id}`. Any other field could carry text to a step that has the web."""
+    if not isinstance(item, dict):
+        return None
+    fields = cast(dict[str, object], item)
+    if set(fields) != {"lead"}:
+        return None
+    raw = fields["lead"]
+    try:
+        return UUID(raw) if isinstance(raw, str) else None
+    except ValueError:
+        return None
+
+
+def is_research_step(node: object) -> bool:
+    """A step that looks up one lead's company: it lists the research subject tool. The
+    server holds it to `RESEARCH_STEP_TOOLS` and `RESEARCH_STEP_BUILTINS`, a fresh session
+    over one lead, and stored research as its only end; it sees a domain, never the mail."""
+    tools = getattr(node, "tools", None)
+    return isinstance(tools, list) and RESEARCH_SUBJECT_TOOL in tools
+
+
+def is_decide_step(node: object) -> bool:
+    """A step that decides one mail: it lists the decide tool. The server holds it to
+    `DECIDE_STEP_TOOLS` and `DECIDE_STEP_SKILLS`, a fresh session, no built-ins (the web
+    would let a mail's text leave), no memory,
+    and a decision as its only end, so one mail's text reaches nothing but that mail's
+    decision."""
+    tools = getattr(node, "tools", None)
+    return isinstance(tools, list) and DECIDE_TOOL in tools

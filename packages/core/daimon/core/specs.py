@@ -410,7 +410,7 @@ def load_agent_spec(path: Path) -> AgentSpec:
 
     Raises `SpecError` (preserving the underlying cause via `__cause__`) when
     the file is missing, contains malformed YAML, fails `AgentSpec`
-    validation, or names an MCP server with a `/`
+    validation, or names an MCP server with a `/` or the name reserved for Daimon actions
     (`get_mcp_server_name_rejection`). Never returns on failure.
     """
     try:

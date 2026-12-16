@@ -52,6 +52,11 @@ agent must have the tool.
 An agent step lists `skills` by name from the workspace library; an unknown name is an
 error. An `approval` with `otherwise` sends a reply that names no option to that step.
 
+A `for_each` can `do` an `approval` to ask each item's people (`approvers:
+["${{ item.a }}"]`); each item's output is its answer, a reject or timeout included. It
+takes no `routes`, `binds` or `otherwise`; a choice lists `options: [yes, no]`.
+Approval items allow `concurrency` up to 200, others 10.
+
 ## Expressions
 
 Values use `${{ }}` expressions: `${{ inputs.topic }}`, `${{ steps.draft.output.text }}`.
@@ -70,18 +75,28 @@ it sends exactly what was approved.
 
 Outside input is untrusted: a webhook body, a stranger's answer, a page from the web. A
 step that sees it and writes is refused unless an approval binds the write. With
-`writes: propose`, an agent proposes its writes and a person approves each one.
+`writes: propose`, an agent proposes its writes and a person approves each one. A
+spec-level `untrusted_waiver: <reason>` lifts this for every step; writes keep their grants.
+
+`writes` can instead map each write tool to `allow`, `ask` or `refuse`, with `*` for the
+rest; unlisted tools are refused. An `ask` waits mid-step for `review` (people, the owner
+by default) where `ask_in` says: `dm`, `thread` or `inbox`. Daimon's own writes cannot
+ask, and a step with personal memory asks only the person it runs as, by DM.
 
 Some settings need an admin's approval before the version goes live: writes without
 asking, built-in tools, code with network access, an unsigned webhook, a budget over the
-default, or a step that trusts outside input.
+default, or a step or workflow that trusts outside input.
 
 ## Posts, triggers and time
 
 A `post` step and `finish.deliver` take `to`, `thread`, `also`, `mention` and `message`.
 `to` is `home`, `owner`, `run_as`, `origin`, an id or a template. A templated `to` must
-be one of the spec's `destinations`, and `destinations` hold fixed ids. `thread` finds or
-creates the thread with that exact title.
+be one of the spec's `destinations`, a thread under a listed channel, the run's `origin` or a
+thread this run opened, and `destinations` hold fixed ids. A templated person in `to` or `also`
+may also be someone this run's asks DMed. `thread` finds or
+creates the thread with that exact title. People in `review`, `also` and `mention` are
+`person:<account id>` or `person:discord|slack|teams:<user id>`; unlinked ids are left out,
+and an approval left with too few people fails (`tolerate_failures` keeps a For each going).
 
 Triggers also include `mention` (`channels` or `match`) and `poll` (`agent`, a read
 `tool`, `every`, `key`, and `items`). A wait can `poll` too. A schedule takes a cron with

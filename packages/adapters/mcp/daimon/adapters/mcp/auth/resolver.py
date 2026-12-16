@@ -110,6 +110,9 @@ class AuthIdentity:
     # The daimon tools a chat agent enables by name (`stores.agent_daimon_tools`);
     # None when its toolset enables every tool.
     daimon_tools: frozenset[str] | None = None
+    # Whether the caller's agent has Daimon's reshaped own tools (`daimon.core.own_tools`):
+    # the agent of a chat or agent credential, read from its toolset; no agent, the older set.
+    new_own_tools: bool = False
 
     def admin_for(self, action: DelegatedAction | None = None) -> bool:
         return (
@@ -153,6 +156,13 @@ class AuthIdentity:
     def fire_bound(self) -> bool:
         """A routine's fire or a workflow run's step signed this credential."""
         return self.routine_id is not None or self.workflow_run_id is not None
+
+    @property
+    def server_decides_step(self) -> bool:
+        """A provider turn's or a self-hosted harness's credential: no Managed Agents session
+        decides its workflow step's calls, so Daimon's server does
+        (`capability_gate.step_refusal`)."""
+        return self.no_confirmation_surface or self.anthropic_disabled
 
     @property
     def is_external_agent(self) -> bool:

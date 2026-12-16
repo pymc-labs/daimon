@@ -317,10 +317,11 @@ def create_teams_http_service(
 
     files = ChannelFiles(SharePoint(graph), groups)
     reader = ThreadReader(graph, groups, bot_app_id=settings.client_id, files=files)
-    routines = RoutinesPanel(runtime)
 
     def spawn(coro: Coroutine[Any, Any, None], *, name: str) -> asyncio.Task[None]:
         return turns.spawn(coro, name=name)  # Built below; its drain waits for the task.
+
+    routines = RoutinesPanel(runtime, sender=TimedSender(teams_app), spawn=spawn)
 
     privacy = PrivacyPanel(runtime, spawn=spawn)
     billing = BillingPanel(
@@ -444,19 +445,24 @@ def create_teams_http_service(
         feed=feed,
         team_channels=billing_panel.sdk_team_channels(teams_app),
         routine_poster=routine_poster(runtime.sessionmaker, results, platform="teams"),
-        workflow_poster=make_teams_workflow_poster(
+        workflow_poster=lambda outputs: make_teams_workflow_poster(
             runtime.sessionmaker,
             direct,
             tenant_id=installs.tenant_id,
             settings=runtime.settings,
             links=workflow_cards.web_at(runtime),
+            outputs=outputs,
             client=runtime.anthropic,
             default_agent_name=runtime.deployment_default.agent_name,
         ),
         run_cards=chat_cards.follower(
             runtime.sessionmaker,
+            runtime.settings,
             platform="teams",
             links=workflow_cards.web_at(runtime),
+            send=workflow_cards.card_sender(
+                runtime.sessionmaker, direct, tenant_id=installs.tenant_id
+            ),
             edit=workflow_cards.card_editor(TimedSender(teams_app)),
         ),
         owner_dm=make_teams_owner_dm(
@@ -494,7 +500,10 @@ def create_teams_http_service(
     teams_app.on_card_action_execute(billing_panel.VERB, billing.on_action)
     teams_app.on_card_action_execute(tool_confirmation.VERB, turns.confirmations.on_action)
     teams_app.on_card_action_execute(provider_actions.VERB, turns.provider_actions.on_action)
-    teams_app.on_card_action_execute(own_cards.VERB, own_cards.TeamsOwnCards(runtime).on_action)
+    teams_app.on_card_action_execute(
+        own_cards.VERB,
+        own_cards.TeamsOwnCards(runtime, sender=TimedSender(teams_app), spawn=spawn).on_action,
+    )
     teams_app.on_card_action_execute(
         workflow_asks.VERB, workflow_asks.AskActions(runtime).on_action
     )

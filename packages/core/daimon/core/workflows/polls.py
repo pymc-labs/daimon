@@ -154,7 +154,7 @@ async def poll_triggers(
 async def _poll_trigger(
     sm: Sessions, settings: Settings, client: PollClient, trigger: TriggerRow, now: datetime
 ) -> int:
-    features = await gate.features_at(sm, settings, trigger.tenant_id)
+    features = await gate.home_features(sm, settings, trigger.tenant_id, trigger.workflow_id)
     if features is None or not (features.enabled and features.polls):
         return 0
     live = trigger.live
@@ -306,7 +306,7 @@ async def _check_wait(
             return 0
         context = await runs.context_of(session, settings, run, step.node_id, now)
     poll = node.poll
-    features = await gate.features_at(sm, settings, run.tenant_id)
+    features = await gate.home_features(sm, settings, run.tenant_id, run.workflow_id)
     if features is None or not (features.enabled and features.polls):
         return int(
             await waits.settle_poll(sm, settings, wait, failure="Polls are off here.", now=now)

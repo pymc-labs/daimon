@@ -57,10 +57,12 @@ from daimon.core.authz import (
 from daimon.core.channel_audience import (
     AudienceMode,
     ChannelAudience,
+    Standing,
     audience_mode,
     channel_has_outsiders,
     log_shadow,
     mode_of,
+    person_standing,
     requester_standing,
 )
 from daimon.core.channel_backend import (
@@ -113,7 +115,16 @@ from daimon.core.ma_resolver import (
     retrieve_environment_cached,
 )
 from daimon.core.mcp_identity import DmRoutineRelay
+from daimon.core.membership import MembershipResolver
 from daimon.core.membership_subject import resolve_subject, resolve_subject_authority
+from daimon.core.outside_access import (
+    KEEP_GITHUB,
+    GithubAccess,
+    RoomReaders,
+    log_github_answer,
+    outside_access,
+    room_cue,
+)
 from daimon.core.permissions import (
     agent_permissions,
     at_home,
@@ -141,7 +152,7 @@ from daimon.core.spend_gate import (
     spend_gate,
     spend_gate_in_new_session,
 )
-from daimon.core.stores import agent_backends, mux_state
+from daimon.core.stores import agent_backends, agent_helpers, mux_state
 from daimon.core.stores.access_policy import PolicyBusyError, load_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.audience_facts import FACTS_WAIT_S, wait_for_usable_facts
@@ -394,6 +405,9 @@ class HelperCall:
     # The asking turn is a relay agent's: its helper inherits the held, sealed,
     # memory-free turn whatever servers the helper itself has (`daimon.core.relay_scope`).
     relay_scoped: bool = False
+    # The standing of the person the asking turn is for, as it read it: the room rule
+    # judges the helper's session on the same person (`daimon.core.outside_access`).
+    person: Standing | None = None
 
 
 @dataclass(frozen=True)
@@ -423,6 +437,8 @@ class AdmitRequest:
     public_thread: bool = False
     # The turn was admitted as a relay agent's (`daimon.core.relay_scope`); its helpers inherit it.
     relay_scoped: bool = False
+    # The standing the turn read for its person (`Admission.person`); its helpers take it.
+    person: Standing | None = None
 
 
 @dataclass
@@ -544,6 +560,15 @@ class Admission:
     features: FeatureSnapshot | None = field(default=None, compare=False, repr=False)
     # A routine fire whose admin opt-in matched this run keeps its built-in tools.
     routine_sandbox_tools: bool = field(default=False, compare=False, repr=False)
+    # The GitHub answer of the room rule (`daimon.core.outside_access`), decided again by
+    # `reauthorize` when the session is built. Only mode `on` applies it.
+    github: GithubAccess = KEEP_GITHUB
+    # What the rule read it from: the person the turn is for, and the room as admitted
+    # (None for a DM or a turn with no room). `reauthorize` reads the room again.
+    person: Standing | None = field(default=None, compare=False, repr=False)
+    room: ChannelAudience | None = field(default=None, compare=False, repr=False)
+    # Who besides the team can read the room, for the turn controls (`room_cue`).
+    room_readers: RoomReaders | None = None
 
     @property
     def toolset(self) -> SessionToolset:
@@ -625,6 +650,48 @@ class Admission:
         ):
             _log_backend_unsupported("admission_origin")
             raise AdmissionDenied(reason="backend_unsupported")
+
+
+async def counterpart_pin(
+    deps: TurnDeps,
+    admission: Admission,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    external_user_id: str,
+    thread_id: str,
+    now: datetime,
+    source: BackendAgent | None = None,
+) -> AgentRevision | None:
+    """The native counterpart `admission`'s prepared target verifies to now: the pin its
+    turn's preparation must read back (`read_counterpart`). A caller that changes the
+    target after admission (a workflow step's tools, model, skills, hold or built-ins)
+    pins again with this, so the turn runs what was verified; any earlier pin is read anew."""
+    from daimon.core.session_compat import DEFAULT_MA_CAPABILITIES
+    from daimon.core.turn.ceiling import turn_deadline
+    from daimon.core.turn.prepare import ProviderPreparationRequest, admitted_session_scope
+    from daimon.core.turn.runtime_manifest import read_preparation_counterpart
+    from daimon.core.turn.runtimes import scope_channel_runtimes
+
+    admission = replace(admission, backend_counterpart=None)
+    request = ProviderPreparationRequest(
+        deps=deps,
+        admission=admission,
+        scope=admitted_session_scope(admission, tenant_id=tenant_id, session_id="preparation"),
+        tenant_id=tenant_id,
+        platform=platform,
+        external_user_id=external_user_id,
+        thread_id=thread_id,
+        session_account_id=admission.account_id,
+        reuse_existing=True,
+        capabilities=DEFAULT_MA_CAPABILITIES,
+        transfer=None,
+        deadline=turn_deadline(now=now),
+        now=lambda: now,
+        source=source,
+    )
+    request, _ = scope_channel_runtimes(request)
+    return (await read_preparation_counterpart(request)).counterpart
 
 
 def _backend_refusal(
@@ -871,6 +938,7 @@ async def admit(
         principal_platform=principal_platform,
         public_thread=public_thread,
         relay_scoped=result.relay_scoped,
+        person=result.person,
     )
     return replace(result, observation=observation, request=request)
 
@@ -908,7 +976,7 @@ async def admit_helper(
         surface=request.surface,
         principal_platform=request.principal_platform,
         public_thread=request.public_thread,
-        helper=replace(helper, relay_scoped=request.relay_scoped),
+        helper=replace(helper, relay_scoped=request.relay_scoped, person=request.person),
     )
 
 
@@ -1073,6 +1141,19 @@ async def _admit_gates(
             if platform == "discord"
             else "off"
         )
+        github_mode, person = await _turn_person(
+            session,
+            deps,
+            tenant_id=tenant_id,
+            platform=platform,
+            principal_platform=principal_platform,
+            external_user_id=external_user_id,
+            requester_org=requester_org,
+            foreign=principal.foreign_home_id is not None,
+            mode=mode,
+            event_role_ids=None if standing is None else standing.event_role_ids,
+            helper_person=None if helper is None else helper.person,
+        )
         if standing is not None and platform == "discord":
             requester_org = await requester_standing(
                 session,
@@ -1083,6 +1164,8 @@ async def _admit_gates(
                 event_role_ids=standing.event_role_ids,
                 resolver=deps.membership_resolver,
                 mode=mode,
+                # The same sources, already read; a helper's standing is its asker's.
+                known=person if helper is None and principal.foreign_home_id is None else None,
             )
         client = requester_org is not RequesterOrg.HOST or principal.foreign_home_id is not None
         await _record_requester(
@@ -1794,12 +1877,6 @@ async def _admit_gates(
         _require_backend_origin(selection, origin, agent_backends=deps.agent_backends)
         if revision is None or selection.profile == MANAGED_AGENTS.profile_id:
             return
-        from daimon.core.session_compat import DEFAULT_MA_CAPABILITIES
-        from daimon.core.turn.ceiling import turn_deadline
-        from daimon.core.turn.prepare import ProviderPreparationRequest, admitted_session_scope
-        from daimon.core.turn.runtime_manifest import read_preparation_counterpart
-        from daimon.core.turn.runtimes import scope_channel_runtimes
-
         provisional = Admission(
             is_platform_admin=platform_admin,
             effective_is_admin=effective_admin,
@@ -1827,27 +1904,17 @@ async def _admit_gates(
             backend_thread_id=_thread_of(agent_revision),
         )
         provisional = replace(provisional, features=await features_at(provisional))
-        request = ProviderPreparationRequest(
-            deps=deps,
-            admission=provisional,
-            scope=admitted_session_scope(
-                provisional, tenant_id=tenant_id, session_id="preparation"
-            ),
-            tenant_id=tenant_id,
-            platform=platform,
-            external_user_id=external_user_id,
-            thread_id=slot_thread_id or channel_id,
-            session_account_id=principal.account_id,
-            reuse_existing=True,
-            capabilities=DEFAULT_MA_CAPABILITIES,
-            transfer=None,
-            deadline=turn_deadline(now=now),
-            now=lambda: now,
-            source=source_agent,
-        )
-        request, _ = scope_channel_runtimes(request)
         try:
-            prepared = await read_preparation_counterpart(request)
+            pinned = await counterpart_pin(
+                deps,
+                provisional,
+                tenant_id=tenant_id,
+                platform=platform,
+                external_user_id=external_user_id,
+                thread_id=slot_thread_id or channel_id,
+                now=now,
+                source=source_agent,
+            )
         except AdmissionDenied as error:
             if error.reason == "backend_unsupported":
                 _log_backend_unsupported("preparation_counterpart", error)
@@ -1868,7 +1935,7 @@ async def _admit_gates(
                         provider=revision.backend,
                     ) from error
             raise
-        backend_counterpart = prepared.counterpart
+        backend_counterpart = pinned
         backend_agent_revision = agent_revision
 
     async def resolve_preference() -> None:
@@ -2206,6 +2273,7 @@ async def _admit_gates(
         model_effort=thread_model.model_effort,
         model_fell_back=thread_model.fell_back,
         web=await _web_links(deps, tenant_id, principal.account_id, chat_admin=effective_admin),
+        **_room_rule(github_mode, None if is_dm or platform != "discord" else audience, person),
     )
     result = replace(result, features=await features_at(result))
     await require_tool_limits_hold(deps, result)
@@ -2220,6 +2288,7 @@ async def _admit_gates(
             tenant_id=tenant_id,
             account_id=principal.account_id,
             now=now,
+            openai_project=deps.openai_project,
         )
     if released:
         # Admitted: now the release may consume its request (`daimon.core.thread_release`).
@@ -2230,6 +2299,7 @@ async def _admit_gates(
             tenant_id=tenant_id,
             account_id=principal.account_id,
             now=now,
+            openai_project=deps.openai_project,
         )
     mark("result")
     _log.info(
@@ -2318,6 +2388,71 @@ async def _record_shared_channel(
     )
 
 
+async def _turn_person(
+    session: AsyncSession,
+    deps: TurnDeps,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    principal_platform: str | None,
+    external_user_id: str,
+    requester_org: RequesterOrg,
+    foreign: bool,
+    mode: AudienceMode,
+    event_role_ids: tuple[str, ...] | None,
+    helper_person: Standing | None = None,
+) -> tuple[AudienceMode, Standing | None]:
+    """The mode the room rule reads a turn under, and the standing of the person it is for.
+
+    A Discord turn reads its server's mode; a web chat of a Discord server reads that
+    server's mode, with the linked Discord member as its person (an unlinked person or a
+    visitor is no member of it). Every other platform has no room rule. The standing is read in
+    Report only too, so its log sees what `on` would do (`daimon.core.outside_access`). A
+    helper's turn takes the standing its asking turn read (`helper_person`).
+    """
+    if platform == "web":
+        from daimon.core.stores.tenants import get_tenant
+
+        tenant = await get_tenant(session, tenant_id)
+        if tenant is None or tenant.platform != "discord":
+            return "off", None
+        mode = await audience_mode(session, FeaturePlace(tenant_id, "discord"))
+    elif platform != "discord":
+        return "off", None
+    if mode == "off":
+        return "off", None
+    if foreign:
+        return mode, "not_internal"
+    if platform == "web" and (
+        requester_org is RequesterOrg.OTHER or (principal_platform or platform) != "discord"
+    ):
+        # A visitor, or a person with no linked Discord account: no member of the server.
+        return mode, "not_internal"
+    if helper_person is not None:
+        return mode, helper_person
+    # Read from the person's own role sources, never from the organisation the caller
+    # passed in, so nobody the sources cannot place counts as "not internal".
+    return mode, await person_standing(
+        session,
+        tenant_id=tenant_id,
+        user_id=external_user_id,
+        event_role_ids=event_role_ids,
+        resolver=deps.membership_resolver,
+    )
+
+
+def _room_rule(
+    mode: AudienceMode, audience: ChannelAudience | None, person: Standing | None
+) -> dict[str, Any]:
+    """The room rule's fields of an `Admission`: its GitHub answer, inputs and room cue."""
+    return {
+        "github": outside_access(mode=mode, audience=audience, standing=person).github,
+        "person": person,
+        "room": audience,
+        "room_readers": room_cue(mode, audience),
+    }
+
+
 def _narrow_by_facts(audience: ChannelAudience | None, mode: AudienceMode) -> bool:
     """Whether the stored facts call the room narrow, in mode `on`."""
     return mode == "on" and audience is not None and audience.source == "facts" and audience.narrow
@@ -2340,7 +2475,7 @@ def _without_identity_servers(
     """
     if audience is None or not identity_relay_server_names(agent, public_url=deps.public_url):
         return agent
-    if mode == "on" and audience.source == "facts" and audience.contained:
+    if outside_access(mode=mode, audience=audience, standing=None).identity_servers_out:
         return without_identity_relays(agent, public_url=deps.public_url)[0]
     if mode == "shadow" and audience.shadow is not None and audience.shadow.contained:
         log_shadow(
@@ -2481,15 +2616,20 @@ def _is_own_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> bool:
 
 
 async def _tightened_hold(
-    session: AsyncSession, admission: Admission, grant: AdmissionGrant
+    session: AsyncSession,
+    admission: Admission,
+    grant: AdmissionGrant,
+    resolver: MembershipResolver | None = None,
 ) -> tuple[AdmissionGrant, bool, ChannelAudience | None]:
     """The grant, shared flag and the room's audience, with what was learned since admission;
     never relaxed.
 
     A requester marked foreign, or a channel recorded as shared, since the turn
     was admitted holds it to its channel now, drops its admin standing and makes
-    the subject a client. Whatever the admission already held stays held. The audience
-    is None for a DM and for a grant with no platform or requester.
+    the subject a client. So does a requester who lost their last internal role in a
+    team room, which is open for its internal people only. Whatever the admission
+    already held stays held. The audience is None for a DM and for a grant with no
+    platform or requester.
     """
     shared = admission.shared_channel
     external_id = grant.subject.platform_user_id
@@ -2538,6 +2678,20 @@ async def _tightened_hold(
     )
     shared = shared or audience.contained
     platform = grant.platform
+    if (
+        not client
+        and audience.team_by_mark
+        and await requester_standing(
+            session,
+            tenant_id=grant.tenant_id,
+            user_id=external_id,
+            channel_id=grant.channel_id,
+            resolver=resolver,
+            mode="on",
+        )
+        is not RequesterOrg.HOST
+    ):
+        client = True
     if _narrow_by_facts(audience, "on") and not grant.narrow_room:
         grant = replace(grant, narrow_room=True)
     if not (client or shared):
@@ -2608,7 +2762,18 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
                 or not await dm_enabled(session, tenant_id=grant.tenant_id)
             ):
                 raise AdmissionDenied(reason="invoker_not_allowed")
-        grant, shared_channel, audience = await _tightened_hold(session, admission, grant)
+        grant, shared_channel, audience = await _tightened_hold(
+            session, admission, grant, deps.membership_resolver
+        )
+    # The room rule again, on the room as it is now (`daimon.core.outside_access`), in the
+    # mode admission read: no second read while preparation holds its lock. The person's
+    # standing is admission's: a role lost since applies from their next turn.
+    rule_mode = admission.github.mode
+    room = None if grant.platform != "discord" or grant.is_dm else (audience or admission.room)
+    github = outside_access(mode=rule_mode, audience=room, standing=admission.person).github
+    log_github_answer(
+        github, tenant_id=grant.tenant_id, channel_id=grant.channel_id, agent=admission.agent.name
+    )
     if grant.subject.platform_user_id is not None and (
         policy.invoker_role_ids
         or agent_invoker_roles(policy, grant.agent.names)
@@ -2682,8 +2847,11 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
     agent = admission.agent
     if audience is not None and audience.source == "facts" and audience.contained:
         agent = without_identity_relays(agent, public_url=deps.public_url)[0]
+    room_readers = room_cue(rule_mode, room) if room is not None else admission.room_readers
     if (
         agent is admission.agent
+        and github == admission.github
+        and room_readers == admission.room_readers
         and grant == admission.grant
         and shared_channel == admission.shared_channel
         and seal_ids == admission.origin_seal_ids
@@ -2705,6 +2873,9 @@ async def reauthorize(deps: TurnDeps, admission: Admission) -> Admission:
         asks_before_publishing=asks_before_publishing,
         approval_gate=approval_gate,
         daimon_rule_tools=rule_tools,
+        github=github,
+        room=room,
+        room_readers=room_readers,
     )
 
 
@@ -2851,7 +3022,8 @@ async def _awaits_its_switch_here(
     """`source` is a copy fork_agent made of this place's responder, in this place, still
     on the responder's provider: its confirmed switch hands it this place (J1). The MCP
     tool decides the same (`copy_awaiting_its_switch`); a hand-off to it already made
-    reads it as this place's responder before this is asked."""
+    reads it as this place's responder before this is asked. A copy on the responder's
+    helper list works alongside it, so its switch never hands it this place."""
     from daimon.core.defaults.metadata import (
         MA_METADATA_KEY_FORKED_FROM,
         MA_METADATA_KEY_FORKED_IN,
@@ -2869,6 +3041,11 @@ async def _awaits_its_switch_here(
     ):
         return False
     async with deps.sessionmaker() as db:
+        helpers = await agent_helpers.list_helper_ids(
+            db, tenant_id=context.tenant_id, agent_id=responder_ma_agent_id
+        )
+        if source.source is not None and source.source.ref.id in helpers:
+            return False
         copy, responder = (
             (revision.backend if revision is not None else None) or DEFAULT_BACKEND
             for revision in [
@@ -3332,6 +3509,7 @@ def backend_facts(admission: Admission) -> dict[str, Any]:
         "features": admission.features,
         "daimon_tools": admission.toolset.daimon_tools,
         "running_on": running_on(admission),
+        "room_readers": admission.room_readers,
         # A later hand-off summary (#1434) slots in here beside the move.
         "moved": None
         if follow is None

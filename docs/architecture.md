@@ -7,30 +7,23 @@ is for contributors and for operators who want to know what runs where.
 ## What Daimon is made of
 
 ```mermaid
-flowchart TB
-    subgraph adapters["packages/adapters — one platform each"]
-        direction LR
-        Discord
-        Slack
-        Teams
-        MCP
-        Scheduler
-        Sidecar
-        CLI
-    end
-
-    subgraph core["packages/core — daimon.core"]
-        direction LR
-        turn["turn/<br>admit · bind_session · run_prepared_turn · driver"]
-        stores["stores/<br>Pydantic over the private ORM"]
-        defaults["defaults/<br>seed + reconcile"]
-    end
-
-    adapters --> core
-    core <--> ma["Anthropic Managed Agents<br>agents · environments · sessions · skills"]
-    core --> pg[("Postgres<br>tenants · identity · thread↔session<br>config · credentials · ledger")]
-    ma -. "tool calls back over HTTP" .-> MCP
+flowchart TD
+    A["Chat, CLI or scheduler"] --> B["Core checks identity,<br/>workspace and channel"]
+    B <--> C[("Postgres<br/>Policy and session state")]
+    B --> D["Provider driver<br/>or self-hosted harness"]
+    D --> E["Tool request"]
+    E --> F{"Policy decision"}
+    F -->|Deny| G["Stop"]
+    F -->|Ask| H["Requester reviews"]
+    H -->|Approved and allowed| I["Call tool"]
+    F -->|Allow| I
+    I --> J["Daimon tools"]
+    I --> K["Connected server<br/>applies its own rules"]
 ```
+
+The diagram follows one agent turn. Admission can refuse a request before a model runs.
+A tool call gets its own decision. A request that needs a person stops if nobody can respond.
+A connected server can still refuse an approved call.
 
 The MCP adapter is both an inbound adapter and the server the running agent
 calls its tools on, so a turn started from Discord still reaches it through an
@@ -49,7 +42,7 @@ authenticated call back from the agent's sandbox.
 | `daimon.adapters.sidecar` | `packages/adapters/sidecar/` | Signed watch callbacks and poll scheduling. Runs no turns and holds no provider key. |
 | `daimon.adapters.cli` | `packages/adapters/cli/` | The `daimon` admin binary. |
 | `daimon.testing` | `packages/testing/` | Shared fixtures. |
-| `mux` | `packages/mux/` | The provider-neutral managed-agent contract, a separate namespace. See [mux.md](mux.md). |
+| `mux` | `packages/mux/` | The provider-neutral managed-agent contract, a separate namespace. See [the package guide](https://github.com/pymc-labs/daimon/blob/main/packages/mux/README.md). |
 | `notebook_host`, `report_host` | `apps/*/src/` | Standalone services that reach Daimon over HTTP only. |
 
 <!-- knowledge: web -->
@@ -131,7 +124,7 @@ and
 
 `turn/driver.py` opens the event stream, posts the user message, and runs a
 consume loop and a render loop together until the session goes idle or fails.
-Every turn runs through the neutral ports of [mux](mux.md).
+Every turn runs through the neutral ports of mux.
 
 - **Adapter hooks.** Adapters plug in through the `TurnLifecycle` protocol.
   `on_render` delivers answer text on its own task and may use the network.
@@ -142,18 +135,14 @@ Every turn runs through the neutral ports of [mux](mux.md).
   and the tool lines. A tool line names the tool and nothing it was called
   with, except a search query, a fetched host name or a file's base name. A
   command or URL path never reaches the card.
-- **Reconnection.** The stream closes cleanly about every ten minutes. After a
-  silent end the driver asks the provider whether the session is still
-  running, so silence is never read as a truncated success. A dropped
-  connection gets a bounded two-attempt retry.
+- **Reconnection.** Silence is never read as a truncated success. The driver
+  checks status after a silent close and during quiet OpenAI and Gemini streams.
+  Losing access ends the turn. Dropped connections get two attempts.
 - **Billing posture.** Every call declares `Billed`, which meters each model
   request, or `BillingExempt`, which meters nothing and logs why.
-- **Tool confirmation.** Every call declares what happens when the provider
-  pauses a session for approval: refuse, auto-approve, or ask. With
-  [`DAIMON_TOOL_SAFETY__ENABLED`](configuration.md#daimon_tool_safety__enabled)
-  on, third-party writes wait for the requester on a confirmation card.
-  Stopping a turn cancels a pending card, so a late Approve runs nothing.
-  [Permissions](permissions.md) covers the rules.
+- **Tool confirmation.** The decision can allow, refuse or ask. A requester can
+  review a proposed change in supported chat sessions. Stopping a turn cancels a
+  pending card. See [Approvals](approvals.md) and [Unattended turns](unattended.md).
 
 ### How a turn ended
 
@@ -179,10 +168,9 @@ Anything Daimon quotes into a turn from someone other than the requester goes
 through one envelope, `core/untrusted.py`: an element marked
 `trust="untrusted"`, with every value escaped. Replayed history, channel
 backfill, quoted sessions and channel read tools use it. Only the
-`<user_query>` is the request. Third-party MCP tool results bypass Daimon, so
-the agent guidance covers them by name.
+`<user_query>` is the request. Treat external tool results as data even when the server signs its response.
 
-Before the message, a [context provider](context-providers.md) bound to the
+Before the message, a [context provider](context.md#bind-a-provider) bound to the
 channel or agent can add short cards. A failure or timeout runs the turn
 without them.
 
@@ -225,12 +213,8 @@ an admin. So an admin is exempt only where the output reaches no one else.
   calling session's own signed grant. See
   [unattended turns](unattended.md#origins).
 
-An MCP server listed in
-[`DAIMON_MCP_IDENTITY__SERVERS`](configuration.md#daimon_mcp_identity__servers)
-is reached through an MCP adapter relay that names the person in a signed
-token, only for a live chat session (routines and agent chat name nobody); the
-key stays in the MCP service. See
-[mcp-servers](mcp-servers.md).
+A [signed connection](mcp-servers.md) lets a server verify the caller context
+Daimon can establish. The signing key stays in the MCP service.
 
 Multi-token GitHub sessions use the `/github/mcp` router. See
 [GitHub](github.md#the-agents-github-mcp-tool).
@@ -275,9 +259,7 @@ in it uses one session with the agent's own credentials
 (`core/shared_threads.py`). That session mounts a vault of the thread's own,
 holding only the agent-wide MCP tokens, refreshed on each member's turn.
 
-The provider holds the agent, environment, skills and transcript. Postgres
-holds metadata: identity, the mapping above, the config cascade, credentials
-and billing. A session freezes its agent spec at creation, so the mapping row
+Storage depends on the [provider](providers.md). Postgres keeps identity, session mappings, settings, credentials and usage records. A session freezes its agent spec at creation, so the mapping row
 stores a `SessionSnapshot` of what it actually runs, and later turns compare
 and bill against that.
 
@@ -308,6 +290,7 @@ creation and driver.
   adapter polls for due wakes and dispatches them through the three stages,
   so every gate applies. A wake interrupted mid-run is never run twice.
 - **Watch polls** run in the `watch-executor` service and start no turn.
+- **The [away reaction](away.md)** is a Discord listener that starts no turn.
 
 Every entry point but a person's own message runs
 [unattended](unattended.md). A new entry point should reuse `admit()`, not
@@ -338,6 +321,7 @@ HTTP with capability tokens.
 | Why a turn ended | `turn/termination.py`, `turn/notices.py` |
 | Access decisions | `core/authz.py` |
 | Config cascade | `core/stores/scoped_config_read.py`, `core/scope.py` |
+| Away status and its reaction | `core/away.py`, `discord/away_reaction.py` |
 | Per-place settings: `/settings` and `get_settings`/`change_setting` read and write here | `core/features/service.py`, `core/settings_panel.py` |
 
 <!-- knowledge: web -->

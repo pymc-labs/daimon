@@ -15,7 +15,6 @@ from typing import Any
 import discord
 import pytest
 from daimon.adapters.discord.posted_controls import build_card_view
-from daimon.adapters.discord.theme import COLOR_AMBER
 from daimon.core.continuity.messages import ChangeAvailability, ConfigurationChange
 from daimon.core.posted_controls import CardButton, CardState, PostedCard, build_posted_card
 
@@ -185,12 +184,11 @@ def test_card_view_is_components_v2_and_never_times_out() -> None:
         pytest.param(_requested_card(state="superseded"), id="superseded"),
     ],
 )
-def test_every_card_state_wears_the_same_amber_accent(card: PostedCard) -> None:
+def test_no_card_state_wears_an_accent(card: PostedCard) -> None:
     accent = _container(build_card_view(card)).accent_colour
 
-    assert accent is not None and accent.value == COLOR_AMBER, (
-        f"state {card.state!r} must keep the single card accent — the headline emoji is the "
-        "state marker, so nothing ever turns green"
+    assert accent is None, (
+        f"state {card.state!r} must draw no stripe — the headline emoji is the state marker"
     )
 
 

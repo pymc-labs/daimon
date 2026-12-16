@@ -53,10 +53,11 @@ import functools
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+import anthropic
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSession
@@ -64,6 +65,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_ev
     BetaManagedAgentsSpanModelRequestEndEvent,
 )
 from cryptography.fernet import MultiFernet
+from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_skills import skill_room
 from daimon.core.config import (
     GithubAppSettings,
@@ -81,6 +83,8 @@ from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_
 from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import managed_agents, resource_ref, resource_scope
 from daimon.core.mux_compat import legacy_call, sdk_agent, sdk_environment
+from daimon.core.output_runtime import OutputRuntime
+from daimon.core.routine_files import file_key
 from daimon.core.routine_sandbox import RoutineSandbox, run_matches_pin
 from daimon.core.routine_sandbox import builtins_allowed as _routine_builtins_allowed
 from daimon.core.rule_views import RoutineOrigin
@@ -126,7 +130,7 @@ from daimon.core.turn_hold import TurnHold
 from daimon.core.usage_recording import WebSearchCall
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
-from mux.errors import ScopeViolation
+from mux.errors import MuxError, ScopeViolation
 from mux.profiles import MANAGED_AGENTS
 from mux.state.lease import Slot
 from mux.state.memory import MemoryStateStore
@@ -139,6 +143,30 @@ if TYPE_CHECKING:
     pass
 
 log = structlog.get_logger(__name__)
+
+
+@dataclass
+class LaneFiles:
+    """The `file_key`s of what a step's lane held before its first turn: earlier visits',
+    failed and parked steps' files alike. `take` saves them, once, as that turn lists them."""
+
+    keys: frozenset[str] = frozenset()
+    take: Callable[[frozenset[str]], Awaitable[None]] | None = None
+
+    async def snapshot(self, outputs: OutputRuntime | None) -> None:
+        """Before the step's first send: list the lane's session (None: a new one) and save
+        it. A failed listing saves what the step already knew: it may take an earlier
+        step's files, never drop its own on a retry."""
+        if self.take is None:
+            return
+        try:
+            listed = await outputs.list_outputs() if outputs is not None else ()
+        except (MuxError, anthropic.APIError) as error:
+            log.warning("workflow.lane_snapshot_failed", causes=backend_refusal_causes(error))
+            listed = ()
+        self.keys |= {file_key(meta.id) for meta in listed}
+        await self.take(self.keys)
+        self.take = None
 
 
 @dataclass(frozen=True)
@@ -158,6 +186,8 @@ class StepTurn:
     on_render: Callable[[TurnState], Awaitable[None]] | None = None
     #: Library skills the step pins; a new session adds those its agent lacks.
     skills: Sequence[MaSkill] = ()
+    #: What the step's lane held before its first turn, which the step never takes.
+    before: LaneFiles = field(default_factory=lambda: LaneFiles())
 
 
 def _step_skills(agent: BetaManagedAgentsAgent, pinned: Sequence[MaSkill]) -> list[MaSkill]:
@@ -828,9 +858,18 @@ async def run_turn_impl(
                 log.info("headless.sandbox_tools_off", session_id=session.id)
                 sandbox_tools = False
         step_tools = step.tools if step is not None else None
-        if step_tools is not None and sandbox is not None and not sandbox_tools:
-            # A step's built-ins hold only while the run matches its grant's pin.
-            step_tools = replace(step_tools, builtins=frozenset())
+        if step_tools is not None and step_tools.builtins:
+            # A step's built-ins hold only while the run matches its grant's pin; those a
+            # step gets with no grant (its memory's file tools) still need the guardrail.
+            keep = (
+                sandbox_tools
+                if sandbox is not None
+                else await _routine_builtins_allowed(
+                    session_factory, feature_settings, tenant_id, platform, session.agent.id
+                )
+            )
+            if not keep:
+                step_tools = replace(step_tools, builtins=frozenset())
 
         billing: BillingPosture
         if usage_record is not None:
@@ -893,6 +932,15 @@ async def run_turn_impl(
         # bespoke loop) is fully delegated below.
         # A routine turn runs on Managed Agents; its driver lines name it, as a
         # chat turn's do (`run_prepared_turn`).
+        # Imported here: at module level this would load `mcp_tool_annotations` before
+        # `daimon.core.turn`, which it needs loaded first.
+        from daimon.core.mcp_tool_annotations import (
+            relay_catalogues,
+            session_relay_token,
+            tenant_relay_catalogues,
+        )
+        from daimon.core.routine_approval import approval_for
+
         posture = unattended_posture(
             tool_safety,
             session=session,
@@ -905,6 +953,54 @@ async def run_turn_impl(
             entry_point=entry_point,
             routine_sandbox_tools=sandbox_tools,
             step_tools=step_tools,
+            # A routine's approved writes run, for the revision this fire started under;
+            # any other refuses as before.
+            routine_approval=approval_for(
+                session_factory,
+                tenant_id=tenant_id,
+                routine_id=routine_id,
+                execution_id=fire[1],
+            )
+            if entry_point == "routine"
+            and routine_id is not None
+            and session_factory is not None
+            and fire is not None
+            and not isinstance(fire, WorkflowExecution)
+            and fire[0] == routine_id
+            else None,
+            # A signed relay server is read as this run, with a twin of the relay
+            # credential its session mounts.
+            relays=None
+            # No settings: the relay's entries are unknown, so no server's hints are read
+            # and a listed server's tools are taken for writes.
+            if feature_settings is None
+            else await tenant_relay_catalogues(
+                feature_settings.mcp_identity,
+                public_url=public_url,
+                sessionmaker=session_factory,
+                tenant_id=tenant_id,
+                agent_name=session.agent.name,
+            )
+            if session_factory is not None
+            # No database to read the workspace from: only entries open to every one.
+            else relay_catalogues(
+                feature_settings.mcp_identity,
+                public_url=public_url,
+                workspace=None,
+                agent_name=session.agent.name,
+                own_reads=False,
+            ),
+            relay_token=session_relay_token(
+                anthropic,
+                vault_ids=session.vault_ids,
+                account_id=account_id,
+                agent_id=agent_uuid,
+                jwt_secret=mcp_settings.jwt_secret,
+                sessionmaker=session_factory,
+                scope=turn_scope,
+            )
+            if mcp_settings is not None and session_factory is not None and agent_uuid is not None
+            else None,
         )
         with (
             structlog.contextvars.bound_contextvars(

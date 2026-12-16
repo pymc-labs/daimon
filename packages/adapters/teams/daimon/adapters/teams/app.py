@@ -438,7 +438,7 @@ class TeamsApp:
         installs: TeamInstalls | None = None,
         direct: DirectChats | None = None,
         routine_poster: RoutinePoster | None = None,
-        workflow_poster: WorkflowPoster | None = None,
+        workflow_poster: Callable[[TeamsOutputDelivery], WorkflowPoster] | None = None,
         run_cards: Callable[[], Awaitable[int]] | None = None,
         owner_dm: OwnerDm | None = None,
         ask_human: bool = False,
@@ -479,7 +479,6 @@ class TeamsApp:
         # Posts routine results to their channels; None leaves them pending.
         self._routine_poster = routine_poster
         # Posts workflow results and notices beside them; None leaves them pending.
-        self._workflow_poster = workflow_poster
         self._run_cards = run_cards
         self._owner_dm = owner_dm
         # Support is on: answers carry an Ask a human button.
@@ -495,6 +494,8 @@ class TeamsApp:
         self.outputs = TeamsOutputDelivery(
             runtime=runtime, sender=self._sender, spawn=self.spawn, files=channel_files
         )
+        # Built over `outputs`: a workflow post's files go the way a session's output files do.
+        self._workflow_poster = None if workflow_poster is None else workflow_poster(self.outputs)
         self.credentials = TeamsCredentialRequests(
             runtime=runtime,
             sender=self._sender,

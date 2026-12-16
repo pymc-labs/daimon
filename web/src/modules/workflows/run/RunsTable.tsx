@@ -16,8 +16,9 @@ import { cn } from "@/lib/utils"
 import { useAllRuns, useAttention, useNow, useRuns } from "../api"
 import { RUN, TRIGGER } from "../kinds"
 import type { AttentionItem, AttentionKind, RunStatus, RunSummary, Workflow } from "../types"
+import { useWorkflowTabs } from "../tabs"
 import { RunBadge } from "../ui"
-import { monthOf, until } from "./lib"
+import { monthOf, until, waitingOn } from "./lib"
 import { BoardView, CalendarView } from "./RunsBoard"
 
 const live = (r: RunSummary) => r.status === "running" || r.status === "waiting" || r.status === "queued"
@@ -52,6 +53,7 @@ export function RunsTable({ runs, showWorkflow }: { runs: RunSummary[]; showWork
               {showWorkflow && <TableCell className="max-w-0 w-full"><span className="block truncate font-medium">{r.workflow.name}</span>{r.label && <span className="block truncate text-xs text-muted-foreground">{r.label}</span>}</TableCell>}
               <TableCell className={cn("max-md:hidden", !showWorkflow && "max-w-0 w-full")}>
                 <span className={cn("block truncate", r.status === "failed" ? "text-foreground" : "text-muted-foreground")}>{r.step_title ?? (r.status === "succeeded" ? "Done" : "–")}</span>
+                {!!r.waiting_on && <span className="block truncate text-xs text-warning tabular">{waitingOn(r.waiting_on)}</span>}
               </TableCell>
               <TableCell className="max-lg:hidden"><span className="flex items-center gap-1.5 whitespace-nowrap text-muted-foreground"><t.icon className="size-3.5" />{r.triggered_by?.name ?? t.label}</span></TableCell>
               <TableCell className="whitespace-nowrap max-sm:hidden"><Ago iso={r.started_at} /></TableCell>
@@ -95,14 +97,15 @@ export function RunsTab({ wf }: { wf: Workflow }) {
 
 const STATUSES: RunStatus[] = ["running", "waiting", "succeeded", "failed", "cancelled", "timed_out"]
 
-/** Every run the caller can see, and a Needs attention tab. */
+/** Every run the caller can see, as a tab of the Workflows page beside Needs attention. */
 export function RunsPage() {
   const { pathname } = useLocation()
-  const attention = useAttention()
-  const n = attention.data?.length ?? 0
+  const tabs = useWorkflowTabs()
+  const attention = pathname.endsWith("/attention")
+  const crumbs = [{ label: "Workflows", to: "/workflows" }, attention ? { label: "Runs", to: "/workflows/runs" } : { label: "Runs" }]
   return (
-    <Page crumbs={[{ label: "Runs" }]} flush tabs={[{ label: "All", to: "/runs", end: true }, { label: n ? `Needs attention ${n}` : "Needs attention", to: "/runs/attention" }]}>
-      {pathname.endsWith("/attention") ? <Attention /> : <AllRuns />}
+    <Page crumbs={attention ? [...crumbs, { label: "Needs attention" }] : crumbs} flush tabs={tabs}>
+      {attention ? <Attention /> : <AllRuns />}
     </Page>
   )
 }

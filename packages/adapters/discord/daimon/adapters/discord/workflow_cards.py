@@ -14,18 +14,22 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import structlog
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import notice_card
+from daimon.adapters.discord.checks import is_member_guild_admin
 from daimon.adapters.discord.posted_controls.view import build_card_view
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.config import Settings
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.posted_controls import PostedCard
+from daimon.core.stores import workflow_publish_requests as publish_requests
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.thread_naming import strip_mentions
 from daimon.core.web_links import Assignment, TenantLinks, WebAt, links_at, panel_links
 from daimon.core.workflows import chat_cards, mentions
 from daimon.core.workflows.chat_cards import ChatPlace, Presser, RunForm
 from daimon.core.workflows.mentions import Mention
+from daimon.core.workflows.runs import Sessions
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 import discord
@@ -42,18 +46,51 @@ _NONE = discord.AllowedMentions.none()
 ChannelFetcher = Callable[[int], Awaitable[object]]
 
 
-def _presser(interaction: discord.Interaction) -> Presser | None:
+async def _dm_presser(
+    interaction: discord.Interaction, sm: Sessions, custom_id: str, comment: str | None
+) -> Presser | None:
+    """A press in a private message: only a publish request card's, as its workspace's. A
+    decision is by a server member still there, with their admin standing read now (as a
+    GitHub request's); Decline's comment box opens without that read."""
+    parsed = chat_cards.parse_custom_id(custom_id)
+    if interaction.guild_id is not None or parsed is None or not chat_cards.decides(custom_id):
+        return None
+    async with sm() as session:
+        tenant_id = await publish_requests.tenant_of(session, parsed[0])
+        tenant = None if tenant_id is None else await get_tenant(session, tenant_id)
+    guild = None if tenant is None else interaction.client.get_guild(int(tenant.external_id))
+    if tenant is None or guild is None:
+        return None
+    if not chat_cards.decides(custom_id, comment=comment):
+        return Presser(tenant.id, "discord", str(interaction.user.id))
+    member = guild.get_member(interaction.user.id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(interaction.user.id)
+        except discord.HTTPException:
+            return None  # Left the server, or Discord would not say.
+    admin = is_member_guild_admin(member, guild_owner_id=guild.owner_id)
+    return Presser(tenant.id, "discord", str(interaction.user.id), admin=admin)
+
+
+def _presser(
+    interaction: discord.Interaction, custom_id: str = "", comment: str | None = None
+) -> Presser | None:
     if interaction.guild_id is None:
         return None
     tenant = derive_tenant_uuid(platform="discord", workspace_id=str(interaction.guild_id))
     channel = interaction.channel
     in_thread = isinstance(channel, discord.Thread)
+    member, admin = interaction.user, None
+    if isinstance(member, discord.Member) and chat_cards.decides(custom_id, comment=comment):
+        admin = is_member_guild_admin(member, guild_owner_id=member.guild.owner_id)
     return Presser(
         tenant,
         "discord",
         str(interaction.user.id),
         channel_id=str(channel.parent_id) if in_thread else str(interaction.channel_id),
         thread_id=str(channel.id) if in_thread else None,
+        admin=admin,
     )
 
 
@@ -101,12 +138,38 @@ async def card_editor(fetch_channel: ChannelFetcher, place: ChatPlace, card: Pos
     await message.edit(view=build_card_view(card), allowed_mentions=_NONE)
 
 
+def card_sender(
+    sm: Sessions, open_dm: Callable[[int, int], Awaitable[discord.abc.Messageable]]
+) -> chat_cards.CardSender:
+    """A publish request card to one admin, in a direct message, if still a server member."""
+
+    async def send(tenant_id: uuid.UUID, user: str, card: PostedCard) -> ChatPlace | None:
+        async with sm() as session:
+            tenant = await get_tenant(session, tenant_id)
+        if tenant is None:
+            return None
+        dm = await open_dm(int(tenant.external_id), int(user))
+        sent = await dm.send(view=build_card_view(card), allowed_mentions=_NONE)
+        return ChatPlace("discord", str(sent.channel.id), str(sent.id))
+
+    return send
+
+
+def _expired(custom_id: str) -> None:
+    log.info(
+        "workflow_card.press_expired",
+        custom_id=custom_id,
+        reason="interaction_gone",
+        rule="discord_interaction_window",
+    )
+
+
 async def _say(interaction: discord.Interaction, text: str, link: str | None = None) -> None:
     body = f"{text}\n{link}" if link else text
     if interaction.response.is_done():
-        await interaction.followup.send(embed=build_notice_embed(body), ephemeral=True)
+        await interaction.followup.send(view=notice_card(body), ephemeral=True)
     else:
-        await interaction.response.send_message(embed=build_notice_embed(body), ephemeral=True)
+        await interaction.response.send_message(view=notice_card(body), ephemeral=True)
 
 
 async def _open(
@@ -133,7 +196,8 @@ async def _open(
 
 
 class RunFormModal(discord.ui.Modal):
-    """A workflow's inputs, typed in; submitting posts a run card and starts the run."""
+    """A workflow's inputs, typed in; submitting posts a run card and starts the run. Decline's
+    comment box (`chat_cards.decline_form`) sends its press again with what was typed."""
 
     def __init__(self, form: RunForm) -> None:
         super().__init__(title=form.title, custom_id=form.submit_id, timeout=600)
@@ -153,6 +217,10 @@ class RunFormModal(discord.ui.Modal):
             self.add_item(box)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        if chat_cards.parse_custom_id(self.form.submit_id) is not None:
+            comment = self.inputs[chat_cards.COMMENT_KEY].value
+            await press_card(interaction, self.form.submit_id, comment=comment)
+            return
         bot = cast("DaimonBot", interaction.client)
         presser = _presser(interaction)
         if presser is None:
@@ -208,56 +276,89 @@ class WorkflowCardControl(
         return cls(discord.ui.Button(label=getattr(item, "label", None), custom_id=match[0]))
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        bot = cast("DaimonBot", interaction.client)
-        presser = _presser(interaction)
-        message = interaction.message
-        if presser is None or message is None:
-            await _say(interaction, chat_cards.UNAVAILABLE)
-            return
-        runtime = bot.runtime
+        await press_card(interaction, self.item.custom_id or "")
+
+
+async def press_card(
+    interaction: discord.Interaction, custom_id: str, *, comment: str | None = None
+) -> None:
+    """A press on a workflow card, or Decline's comment box sent (`comment`), answered on
+    the card."""
+    bot = cast("DaimonBot", interaction.client)
+    parsed = chat_cards.parse_custom_id(custom_id)
+    # A form must be a press's first answer; any other is deferred before its checks
+    # (a publish's, or a member lookup, take seconds), past Discord's three-second window.
+    if parsed is not None and (parsed[1] not in chat_cards.FORM_ACTIONS or comment is not None):
         try:
-            # No defer: a form must be the press's first answer.
-            pressed = await chat_cards.press(
+            await interaction.response.defer()
+        except discord.NotFound:
+            _expired(custom_id)
+            return
+    presser = _presser(interaction, custom_id, comment) or await _dm_presser(
+        interaction, bot.runtime.sessionmaker, custom_id, comment
+    )
+    message = interaction.message
+    if presser is None or message is None:
+        await _say(interaction, chat_cards.UNAVAILABLE)
+        return
+    runtime = bot.runtime
+    try:
+        pressed = await chat_cards.press(
+            runtime.sessionmaker,
+            runtime.settings,
+            presser=presser,
+            custom_id=custom_id,
+            place=ChatPlace("discord", str(message.channel.id), str(message.id)),
+            links=web_at(runtime, bot._channel_by_id),  # pyright: ignore[reportPrivateUsage]
+            card_text=card_text(message.components),
+            form_limit=FORM_LIMIT,
+            client=runtime.anthropic,
+            comment=comment,
+        )
+    except Exception:
+        # Boundary: a failed press must answer the presser, not leave the click hanging.
+        log.exception("workflow_card.press_failed", custom_id=custom_id)
+        await _say(interaction, chat_cards.UNAVAILABLE)
+        return
+    try:
+        await _answer(interaction, pressed, presser)
+    except discord.NotFound:
+        _expired(custom_id)
+
+
+async def _answer(
+    interaction: discord.Interaction, pressed: chat_cards.Pressed, presser: Presser
+) -> None:
+    bot = cast("DaimonBot", interaction.client)
+    runtime = bot.runtime
+    if pressed.form is not None:
+        await interaction.response.send_modal(RunFormModal(pressed.form))
+    elif pressed.card is not None:
+        view = build_card_view(pressed.card)
+        if interaction.response.is_done():
+            await interaction.edit_original_response(view=view, allowed_mentions=_NONE)
+        else:
+            await interaction.response.edit_message(view=view, allowed_mentions=_NONE)
+    elif pressed.start is not None:
+        if not interaction.response.is_done():
+            await interaction.response.defer()
+        workflow_id, test = pressed.start
+
+        async def run(**io: Any) -> str | None:  # noqa: ANN401 - post and edit
+            return await chat_cards.open_pressed(
                 runtime.sessionmaker,
                 runtime.settings,
-                presser=presser,
-                custom_id=self.item.custom_id or "",
-                place=ChatPlace("discord", str(message.channel.id), str(message.id)),
+                presser,
+                workflow_id,
+                test=test,
                 links=web_at(runtime, bot._channel_by_id),  # pyright: ignore[reportPrivateUsage]
-                card_text=card_text(message.components),
-                form_limit=FORM_LIMIT,
                 client=runtime.anthropic,
+                **io,
             )
-        except Exception:
-            # Boundary: a failed press must answer the presser, not leave the click hanging.
-            log.exception("workflow_card.press_failed", custom_id=self.item.custom_id)
-            await _say(interaction, chat_cards.UNAVAILABLE)
-            return
-        if pressed.form is not None:
-            await interaction.response.send_modal(RunFormModal(pressed.form))
-        elif pressed.card is not None:
-            await interaction.response.edit_message(
-                view=build_card_view(pressed.card), allowed_mentions=_NONE
-            )
-        elif pressed.start is not None:
-            await interaction.response.defer()
-            workflow_id, test = pressed.start
 
-            async def run(**io: Any) -> str | None:  # noqa: ANN401 - post and edit
-                return await chat_cards.open_pressed(
-                    runtime.sessionmaker,
-                    runtime.settings,
-                    presser,
-                    workflow_id,
-                    test=test,
-                    links=web_at(runtime, bot._channel_by_id),  # pyright: ignore[reportPrivateUsage]
-                    client=runtime.anthropic,
-                    **io,
-                )
-
-            await _open(interaction, run)
-        else:
-            await _say(interaction, pressed.say or chat_cards.UNAVAILABLE, pressed.link)
+        await _open(interaction, run)
+    else:
+        await _say(interaction, pressed.say or chat_cards.UNAVAILABLE, pressed.link)
 
 
 class WorkflowPicker(discord.ui.Select[discord.ui.LayoutView]):
@@ -311,6 +412,7 @@ __all__ = [
     "WorkflowCardControl",
     "card_editor",
     "card_text",
+    "press_card",
     "web_at",
     "workflows_panel",
 ]

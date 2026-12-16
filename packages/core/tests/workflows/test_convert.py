@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
@@ -17,11 +19,12 @@ from daimon.core._models import (
     WorkflowTriggerEvent,
     WorkflowVersion,
 )
+from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.cron import next_slot_at_or_after
 from daimon.core.errors import StoreError
 from daimon.core.posted_controls.routines import apply_routine_action
 from daimon.core.routine_move import RoutineSeedEntry, routine_rollback_document
-from daimon.core.stores import routines, workflows
+from daimon.core.stores import platform_names, routines, workflows
 from daimon.core.stores.routine_move import (
     moved_routines,
     pause_for_handback,
@@ -32,11 +35,12 @@ from daimon.core.workflows import convert, service, triggers
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.catalog import AgentLister
 from daimon.core.workflows.routine_translation import STEP
-from daimon.core.workflows.service import Env, Forbidden, Refused
+from daimon.core.workflows.service import Env, Forbidden, Invalid, Refused
 from daimon.core.workflows.spec import AgentNode, parse_spec
 from daimon.testing.builders import new_routine
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.workflows import NOW, agents_with, make_settings
+from mux.contracts.config import BackendConfig
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -58,7 +62,7 @@ async def _routine(db: AsyncSession, env: Env, **fields: Any) -> uuid.UUID:
     defaults: dict[str, Any] = {
         "next_fire_at": SLOT,
         "created_by_user_id": "owner-1",
-        "channel_id": "c1",
+        "channel_id": "111",
     }
     row = await new_routine(db, env.who.tenant_id, cron_expr="0 * * * *", **(defaults | fields))
     await db.commit()
@@ -284,6 +288,10 @@ async def test_converted_step_writes_as_the_server_allows(db_session: AsyncSessi
     the routine did, so the preview has nothing for the admin to approve."""
     env = await _env(db_session, agents=agents_with({"daimon": ["crm/search"]}))
     routine_id = await _routine(db_session, env, trigger_message="Sum up ${{ the deals }}")
+    await platform_names.upsert_channel_names(
+        db_session, tenant_id=env.who.tenant_id, platform="discord", names={"111": "deals"}
+    )
+    await db_session.commit()
     plan = await convert.preview(env, routine_id)
     node = parse_spec(plan.spec).nodes[STEP]
     assert isinstance(node, AgentNode)
@@ -400,3 +408,72 @@ async def test_a_moved_personal_routines_last_result_is_its_owners_alone(
             migration = (await service.get(reader, flow)).migration
             assert migration is not None, f"{reader.who}"
             assert migration["last"]["text"] == shown, f"{reader.who}, edited {edited}"
+
+
+async def test_a_move_is_refused_by_what_publish_would_refuse(db_session: AsyncSession) -> None:
+    """X14: from-routine publishes through `publish_checks`: a channel on a harness that runs
+    no workflow steps keeps its routine."""
+    env = await _env(db_session)
+    routine_id = await _routine(db_session, env)
+    tenant = await db_session.get(Tenant, env.who.tenant_id)
+    assert tenant is not None
+    selfhosted = BackendConfig(backend="selfhosted", profile="selfhosted.loop", model="gpt-6-luna")
+    await set_channel_backend(
+        db_session, channel_ref(tenant.id, tenant.platform, "111"), selfhosted
+    )
+    await db_session.commit()
+    plan = await convert.preview(env, routine_id)
+    assert "routines_unsupported" in [p.code for p in plan.validation.errors], plan.validation
+    with pytest.raises(Invalid):
+        await convert.from_routine(env, routine_id)
+    assert await db_session.scalar(select(Routine.id).where(Routine.id == routine_id)), "kept"
+
+
+async def test_a_routine_edited_while_its_move_is_checked_stays(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R5: the plan moved under the lock is the one publish's checks saw, or it is refused."""
+    env = await _env(db_session)
+    routine_id = await _routine(db_session, env)
+    checks = convert._checks  # pyright: ignore[reportPrivateUsage]
+
+    async def edited(*args: Any, **kwargs: Any) -> Any:
+        found = await checks(*args, **kwargs)
+        async with env.sm.begin() as s:
+            changed = update(Routine).where(Routine.id == routine_id)
+            await s.execute(changed.values(trigger_message="something else"))
+        return found
+
+    monkeypatch.setattr(convert, "_checks", edited)
+    with pytest.raises(Refused, match="changed this routine"):
+        await convert.from_routine(env, routine_id)
+    assert await db_session.scalar(select(Routine.id).where(Routine.id == routine_id)), "kept"
+
+
+async def test_a_move_pressed_twice_at_once_moves_once(
+    db_session: AsyncSession,
+    apart_sm: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two service processes take the same Move press: the routine's row lock lets one move
+    it, and the other is told it already runs as a workflow."""
+    env = await _env(db_session)
+    routine_id = await _routine(db_session, env)
+    apart = dataclasses.replace(env, sm=apart_sm)
+    both_checked, checks = asyncio.Barrier(2), convert._checks  # pyright: ignore[reportPrivateUsage]
+
+    async def checked_together(*args: Any, **kwargs: Any) -> Any:
+        found = await checks(*args, **kwargs)
+        await both_checked.wait()  # both pass the unlocked checks before either moves
+        return found
+
+    monkeypatch.setattr(convert, "_checks", checked_together)
+    moved = await asyncio.gather(
+        *(convert.from_routine(apart, routine_id) for _ in range(2)), return_exceptions=True
+    )
+    (refused,) = [m for m in moved if isinstance(m, BaseException)]
+    assert isinstance(refused, Refused) and str(refused) == convert.MOVED, moved
+    made = await db_session.scalars(
+        select(Workflow.id).where(Workflow.tenant_id == env.who.tenant_id)
+    )
+    assert list(made) == [m for m in moved if isinstance(m, uuid.UUID)], "one workflow"

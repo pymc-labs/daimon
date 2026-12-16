@@ -4,7 +4,7 @@ import { start, visible, type Run } from "@/mock/workflows-runs"
 import { SPECS } from "@/mock/workflows-specs"
 import { edgeStates, nodeRuns, project } from "../runs"
 import type { RunDetail } from "../types"
-import { listeningAt, monthWeeks, nodeOf, pendingNodes, shiftMonth, until } from "./lib"
+import { listeningAt, monthWeeks, nodeOf, pendingNodes, rowDetail, shiftMonth, until } from "./lib"
 import { answerRows } from "./rows"
 
 const T = Date.parse("2026-11-13T09:00:00Z")
@@ -82,5 +82,15 @@ describe("month grid", () => {
   it("moves across year ends", () => {
     expect(shiftMonth("2026-12", 1)).toBe("2027-01")
     expect(shiftMonth("2026-01", -1)).toBe("2025-12")
+  })
+})
+
+describe("rowDetail", () => {
+  it("reads an answered item's closing row as its answer, any other row as its detail", () => {
+    const done = { type: "step.succeeded", detail: "Succeeded" } as const
+    expect(rowDetail({ answer: { kind: "timed_out", label: "Timed out" } }, done)).toBe("Timed out")
+    expect(rowDetail({ answer: { kind: "approved", label: "Approved" } }, { type: "wait.answered", detail: "Approved by Ana" })).toBe("Approved by Ana")
+    expect(rowDetail({ answer: null }, done)).toBe("Succeeded")
+    expect(rowDetail(undefined, done)).toBe("Succeeded")
   })
 })

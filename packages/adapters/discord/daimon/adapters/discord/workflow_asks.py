@@ -13,7 +13,8 @@ import re
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import structlog
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import notice_card
+from daimon.core.delivery import PLATFORM_LIMITS, fit
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.thread_naming import strip_mentions
 from daimon.core.workflows import answers
@@ -29,12 +30,13 @@ __all__ = ["AskButton", "ask_view", "claim_message"]
 
 log = structlog.get_logger(__name__)
 _FAILED = "That didn't work. Try again."
+LIMITS = PLATFORM_LIMITS["discord"]
 
 
-def _card(claimed: Claimed) -> discord.Embed | None:
+def _card(claimed: Claimed) -> discord.ui.LayoutView | None:
     if claimed.text is None:
         return None
-    return build_notice_embed(claimed.text, neutral=claimed.status != "refused")
+    return notice_card(claimed.text)
 
 
 def _runtime(interaction: discord.Interaction) -> DiscordRuntime:
@@ -42,15 +44,15 @@ def _runtime(interaction: discord.Interaction) -> DiscordRuntime:
 
 
 async def _tell(interaction: discord.Interaction, claimed: Claimed) -> None:
-    embed = _card(claimed) or build_notice_embed("Your answer is in.", neutral=True)
+    card = _card(claimed) or notice_card("Your answer is in.")
     if interaction.response.is_done():
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        await interaction.followup.send(view=card, ephemeral=True)
     else:
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        await interaction.response.send_message(view=card, ephemeral=True)
 
 
 class AskModal(discord.ui.Modal):
-    """An ask's answer: one text box, a form's fields (at most five), or a reject's reason."""
+    """An ask's answer: one text box, a form's fields, or a reject's reason."""
 
     def __init__(self, form: answers.AskForm, *, route: str, at: answers.Pressed) -> None:
         super().__init__(title=form.title or "Answer")
@@ -58,10 +60,11 @@ class AskModal(discord.ui.Modal):
         self._at = at
         self._inputs: dict[str, discord.ui.TextInput[AskModal]] = {}
         self._picks: dict[str, discord.ui.Select[AskModal]] = {}
-        for box in form.fields[:5]:
+        for box in fit(form.fields, LIMITS.fields, what="fields", platform="discord"):
             if box.choices:
+                choices = fit(box.choices, LIMITS.choices, what="choices", platform="discord")
                 pick: discord.ui.Select[AskModal] = discord.ui.Select(
-                    options=[discord.SelectOption(label=c[:100]) for c in box.choices[:25]],
+                    options=[discord.SelectOption(label=c[:100]) for c in choices],
                     min_values=1 if box.required else 0,
                     required=box.required,
                 )
@@ -71,7 +74,7 @@ class AskModal(discord.ui.Modal):
             text: discord.ui.TextInput[AskModal] = discord.ui.TextInput(
                 label=box.title[:45] or box.name,
                 style=discord.TextStyle.paragraph,
-                max_length=2000,
+                max_length=min(box.max_length or 4000, LIMITS.text, 4000),
                 required=box.required,
             )
             self._inputs[box.name] = text
@@ -160,7 +163,11 @@ class AskButton(
 
 def ask_view(ask: dict[str, Any]) -> discord.ui.View:
     view = discord.ui.View(timeout=None)
-    for button in answers.buttons(ask)[:5]:
+    # The primary button is the last, and a cut keeps it.
+    buttons = fit(
+        answers.buttons(ask), LIMITS.routes, what="routes", platform="discord", keep_last=True
+    )
+    for button in buttons:
         view.add_item(AskButton(button))
     return view
 
@@ -215,6 +222,6 @@ async def claim_message(
     )
     if claimed is None:
         return False
-    if (embed := _card(claimed)) is not None:
-        await message.reply(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+    if (card := _card(claimed)) is not None:
+        await message.reply(view=card, allowed_mentions=discord.AllowedMentions.none())
     return True

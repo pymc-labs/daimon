@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 
 from daimon.core._models import WorkflowThread
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -51,3 +51,17 @@ async def record_thread(
     )
     assert found is not None
     return found
+
+
+async def forget_thread(
+    session: AsyncSession, *, workflow_id: uuid.UUID, platform: str, channel_id: str, title: str
+) -> None:
+    """Drop a record whose thread is gone, so the next titled post makes a new one."""
+    await session.execute(
+        delete(WorkflowThread).where(
+            WorkflowThread.workflow_id == workflow_id,
+            WorkflowThread.platform == platform,
+            WorkflowThread.channel_id == channel_id,
+            WorkflowThread.title == title,
+        )
+    )

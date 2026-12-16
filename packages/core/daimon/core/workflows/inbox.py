@@ -20,9 +20,10 @@ from daimon.core.stores.workflow_run_events import list_events
 from daimon.core.stores.workflow_runs import RunRow
 from daimon.core.stores.workflow_waits import Wait
 from daimon.core.stores.workflows import WorkflowRow
-from daimon.core.workflows import catalog, lanes, run_views, runs, service, views, waits
+from daimon.core.workflows import asks, lanes, run_views, runs, service, views, waits
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import ActionNode, AgentNode, AnyNode, ApprovalNode, Spec
+from daimon.core.workflows.taint import tool_label
 from daimon.core.workflows.views import Person, iso
 from pydantic import BaseModel, JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -69,6 +70,8 @@ class Route(BaseModel):
     label: str
     primary: bool
     comment: bool
+    #: The comment may be left empty: a publish request's Decline.
+    comment_optional: bool = False
 
 
 class InboxDetail(InboxItem):
@@ -95,7 +98,7 @@ class Decide(BaseModel):
 
 
 def _label(route: str) -> str:
-    return _VERB.get(route, route[:1].upper() + route[1:])
+    return _VERB.get(route) or asks.route_label(route)
 
 
 def routes(node: AnyNode | None, kind: str) -> list[Route]:
@@ -107,7 +110,7 @@ def routes(node: AnyNode | None, kind: str) -> list[Route]:
             if n == waits.ANSWER
             else _PROPOSAL_ROUTES[n]
             if kind == waits.PROPOSALS
-            else n[:1].upper() + n[1:],
+            else asks.route_label(n),
             primary=i == len(names) - 1,
             comment=waits.needs_comment(node, kind, n),
         )
@@ -124,7 +127,7 @@ def _typed(node: AnyNode | None, wait: Wait) -> bool:
 def _question(node: AnyNode | None, wait: Wait, key: str) -> str:
     if wait.kind == "question":
         return str((wait.shown or {}).get("question", ""))
-    return waits.step_title(node, key)
+    return str((wait.shown or {}).get("title") or waits.step_title(node, key))
 
 
 def _asker(spec: Spec, node: AnyNode | None) -> str | None:
@@ -166,7 +169,7 @@ def _bound(preview: dict[str, Any], approved: dict[str, Any], spec: Spec) -> dic
     order = (node.args or {}) if isinstance(node, ActionNode) else {}
     return {
         "tool": call["tool"],
-        "label": catalog.tool_label(call["tool"]),
+        "label": tool_label(call["tool"]),
         "step": waits.step_title(node, preview["node"]),
         "args": {k: args[k] for k in order if k in args} | args,
     }
@@ -185,16 +188,19 @@ def _in_words(arguments: dict[str, Any]) -> str:
     )[:2000]
 
 
-async def _proposals(session: AsyncSession, step_id: uuid.UUID) -> list[dict[str, Any]]:
-    """Each proposal: the agent's reason as its title, then its arguments and `server/tool`."""
+async def _proposals(session: AsyncSession, wait: Wait) -> list[dict[str, Any]]:
+    """Each proposal this review shows: the agent's reason as its title, then its arguments
+    and `server/tool`. A step that asks again shows only its new calls."""
+    shown = {str(i) for i in (wait.shown or {}).get("proposals", [])}
     return [
         {
             "id": str(p.id),
             "tool": p.tool,
-            "title": p.reason or catalog.tool_label(p.tool),
+            "title": p.reason or tool_label(p.tool),
             "detail": _in_words(p.arguments),
         }
-        for p in await proposals_store.proposals_of(session, step_id)
+        for p in await proposals_store.proposals_of(session, wait.step_id)
+        if str(p.id) in shown
     ]
 
 
@@ -248,12 +254,16 @@ async def _wait_detail(
         return None
     workflow = await seen.workflow(run.tenant_id, run.workflow_id)
     spec = await seen.spec(run)
-    node = spec.nodes.get(step.node_id)
+    node = runs.node_of(spec, step)
     key = runs.key_of(step)
     kind = waits.kind_of(wait)
     typed = kind != waits.PROPOSALS and _typed(node, wait)
     decision = None
     shown = wait.shown or {}
+    # A For each item's ask is titled by its For each, never by its key (`releases[0]`).
+    step_title = waits.step_title(spec.nodes.get(step.node_id), step.node_id)
+    if step.item_index is None:
+        step_title = waits.step_title(node, key)
     if wait.status == "completed" and wait.decision and wait.decided_by_account_id:
         decision = Decision(
             route=wait.decision,
@@ -266,18 +276,18 @@ async def _wait_detail(
     return InboxDetail(
         id=str(wait.id),
         kind="question" if typed else "proposals" if kind == waits.PROPOSALS else "approval",
-        title=_question(node, wait, key)[:120] if typed else waits.step_title(node, key),
+        title=_question(node, wait, key if step.item_index is None else step.node_id)[:120],
         workflow={"id": str(run.workflow_id), "name": workflow.name if workflow else ""},
         run={"id": str(run.id), "number": run.number},
         step=key,
-        step_title=waits.step_title(node, key),
+        step_title=step_title,
         asked_by=_asker(spec, node) or ASKED_BY,
         since=iso(wait.opened_at) or "",
         expires_at=iso(wait.expires_at),
         decision=decision,
         show=shown.get("show"),
         bound=[_bound(b, shown.get("binds") or {}, spec) for b in _previews(shown)],
-        proposals=await _proposals(seen.session, step.id) if kind == waits.PROPOSALS else [],
+        proposals=await _proposals(seen.session, wait) if kind == waits.PROPOSALS else [],
         question=_question(node, wait, key) if typed else None,
         form=_form(node, wait),
         values=dict(shown.get("values") or {})
@@ -305,7 +315,7 @@ async def _request_detail(
         route = "approve" if request.status == "approved" else "reject"
         decision = Decision(
             route=route,
-            label=_label(route),
+            label=_label(route) if route == "approve" else "Declined",
             by=view.decided_by,
             at=view.decided_at or "",
             comment=request.comment,
@@ -323,7 +333,9 @@ async def _request_detail(
         expires_at=None,
         decision=decision,
         routes=[
-            Route(name="reject", label="Reject", primary=False, comment=True),
+            Route(
+                name="reject", label="Decline", primary=False, comment=True, comment_optional=True
+            ),
             Route(name="approve", label=approve, primary=True, comment=False),
         ],
         publish=view,

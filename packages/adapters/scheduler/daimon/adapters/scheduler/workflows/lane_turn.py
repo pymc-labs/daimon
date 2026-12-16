@@ -1,6 +1,6 @@
 """An agent step's turn in its lane: a headless turn as the run's run-as person, metered.
 
-`admit` decides the step's place as a routine fire's (`fire.admit.admit_place`); a place on
+`admit` decides the step's place as a routine fire's (`workflows.place.admit_step`); a place on
 OpenAI or Gemini runs its turns through `ProviderLaneTurn`. The spend
 is that person's, as for any turn of theirs: usage rows carry their id, so their allowance
 counts it, and preflight gates each step on that same allowance.
@@ -12,6 +12,7 @@ import functools
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Final
 
 import structlog
@@ -27,7 +28,6 @@ from daimon.core.fire.admit import (
     AdmitReads,
     Refused,
     Waiting,
-    admit_place,
     checks_ran_agent,
     ran_agent_refusal,
 )
@@ -38,13 +38,13 @@ from daimon.core.ma_resolver import ResolverCache, resolve_agent, resolve_enviro
 from daimon.core.membership import MembershipResolver
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
+from daimon.core.output_runtime import AnthropicOutputRuntime
 from daimon.core.pricing import MODEL_PRICING
 from daimon.core.provider_routine import (
     STEP_SHELL_NEEDS_GRANT,
     TEST_SHELL_NEEDS_GRANT,
     ProviderRoutineRun,
     admit_provider_routine,
-    refusal_text,
     run_provider_routine,
     workflow_scope_thread,
 )
@@ -62,12 +62,19 @@ from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.admission import Admission, AdmissionDenied
 from daimon.core.turn.deps import TurnDeps
+from daimon.core.turn.notices import provider_name
 from daimon.core.turn.state import TurnState
 from daimon.core.usage_recording import record_turn_usage
 from daimon.core.workflows import engine
 from daimon.core.workflows.agent_step import LaneReply
 from daimon.core.workflows.lanes import agent_of
-from daimon.core.workflows.place import StepPlace, step_place, workflow_subject
+from daimon.core.workflows.place import (
+    StepPlace,
+    admit_step,
+    notify_builtins_revoked,
+    step_place,
+    workflow_subject,
+)
 from daimon.core.workflows.preflight import builtins_grant, spend_user_id
 from daimon.core.workflows.runs import StepWork, lane_of
 from daimon.core.workflows.spec import (
@@ -79,7 +86,10 @@ from daimon.core.workflows.spec import (
     parse_spec,
     slug,
 )
-from mux.contracts.config import DEFAULT_BACKEND, ConfigRevision, ResolvedBackend
+from daimon.core.workflows.step_errors import Restart, classify_step_error
+from daimon.core.workflows.waits import step_title
+from mux.contracts.config import DEFAULT_BACKEND
+from mux.contracts.ids import Scope
 from pydantic import TypeAdapter
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -93,6 +103,11 @@ _NO_TURN: Final = "The step's agent can't start a turn on its model provider her
 #: reattached, so its attempt fails `retryable` and the next one starts afresh.
 NO_REATTACH: Final = (
     "This step can't pick up where it was after Daimon restarted, so it starts again."
+)
+#: A step's own `model:` would be a second revision of its place's at the same number.
+MODEL_HELD: Final = (
+    "This step's agent runs on {}, where a step can't pick its own model yet."
+    " Remove the step's model, or change the agent's."
 )
 
 
@@ -121,39 +136,44 @@ class ProviderLaneTurn:
         assert isinstance(node, AgentNode) and subject is not None and admitted is not None
         assert subject.created_by_user_id is not None, "admission refused an unlinked run-as"
         if step.resume:
-            raise RuntimeError(NO_REATTACH)
+            raise Restart(NO_REATTACH)
         owner = subject.created_by_user_id
-        try:
-            admission = await self.admit(
-                self.deps,
-                # A private step is configured by its workflow's home.
-                replace(subject, channel_id=subject.channel_id or subject.home_channel_id),
-                platform=admitted.platform,
-                owner=owner,
-                subject=admitted.invoker,
-                sandbox=place.sandbox,
-                hold=admitted.hold,
-                origin_place=admitted.origin_place,
-                refusal=TEST_SHELL_NEEDS_GRANT
-                if run.mode == "test" and node.builtins not in (None, "none")
-                else STEP_SHELL_NEEDS_GRANT,
-            )
-        except AdmissionDenied as error:
-            return engine.Failed("gate", refusal_text(error) or _NO_TURN, error.reason)
-        ran = admission.agent
-        if checks_ran_agent(admitted) and (
-            refused := ran_agent_refusal(
-                admitted, subject, build_agent_ref(ran.name, ran.metadata, subject.agent_name)
-            )
-        ):
-            return engine.Failed("gate", refused.error or refused.reason, refused.reason)
-        # Billed to the workflow's home, as a Managed Agents step is (`budget_channel_id`).
-        admission = replace(
-            _with_step(admission, node.model, step), budget_channel_id=subject.home_channel_id
-        )
         lane = lane_of(work)
         lifetime = DispatchTimeoutSettings().dispatch_timeout_s
+        # Admitted inside the step's execution, with its skills: the target admission
+        # pins then carries the step tools the turn's target carries (A1).
         async with workflow_execution(sm, run.tenant_id, run.id, lane=lane, lifetime_s=lifetime):
+            try:
+                admission = await self.admit(
+                    self.deps,
+                    # A private step is configured by its workflow's home.
+                    replace(subject, channel_id=subject.channel_id or subject.home_channel_id),
+                    platform=admitted.platform,
+                    owner=owner,
+                    subject=admitted.invoker,
+                    sandbox=place.sandbox,
+                    hold=admitted.hold,
+                    origin_place=admitted.origin_place,
+                    refusal=TEST_SHELL_NEEDS_GRANT
+                    if run.mode == "test" and node.builtins not in (None, "none")
+                    else STEP_SHELL_NEEDS_GRANT,
+                    step=functools.partial(_with_step, step=step),
+                )
+            except AdmissionDenied as error:
+                return classify_step_error(error, site="workflow.lane_turn.admit")
+            revision = admission.backend_revision
+            if node.model and revision is not None and node.model != revision.model:
+                text = MODEL_HELD.format(provider_name(revision.backend))
+                return engine.Failed("gate", text, "step_model")
+            ran = admission.agent
+            if checks_ran_agent(admitted) and (
+                refused := ran_agent_refusal(
+                    admitted, subject, build_agent_ref(ran.name, ran.metadata, subject.agent_name)
+                )
+            ):
+                return engine.Failed("gate", refused.error or refused.reason, refused.reason)
+            # Billed to the workflow's home, as a Managed Agents step is (`budget_channel_id`).
+            admission = replace(admission, budget_channel_id=subject.home_channel_id)
             ran_turn = await self.run(
                 self.deps,
                 admission,
@@ -166,9 +186,15 @@ class ProviderLaneTurn:
                 reuse_existing=session_id is not None,
                 on_session=step.on_session,
                 on_render=step.on_render,
+                on_outputs=step.before.snapshot if step.before.take is not None else None,
             )
-        files, _ = await stage_files(
-            sm, ran_turn.outputs, tenant_id=run.tenant_id, title=workflow_output_title(run.id)
+        files, notices = await stage_files(
+            sm,
+            ran_turn.outputs,
+            tenant_id=run.tenant_id,
+            title=workflow_output_title(run.id),
+            step=True,
+            earlier=step.before.keys,
         )
         posted = await posted_places(
             sm,
@@ -177,29 +203,14 @@ class ProviderLaneTurn:
             home=subject.home_channel_id,
             run_as=owner,
         )
-        return LaneReply(ran_turn.text, posted, tuple(f.model_dump() for f in files))
+        return LaneReply(
+            ran_turn.text, posted, tuple(f.model_dump() for f in files), tuple(notices)
+        )
 
 
-def _with_step(admission: Admission, model: str | None, step: StepTurn) -> Admission:
-    """The admission with the step's model (preflight checked it is the provider's) and its
-    pinned skills."""
-    skills = (*admission.channel_skills, *step.skills)
-    revision = admission.backend_revision
-    if model is None or revision is None or model == revision.model:
-        return replace(admission, channel_skills=skills)
-    fields = revision.model_dump(include=set(ResolvedBackend.model_fields)) | {"model": model}
-    picked = ConfigRevision.create(
-        revision.channel, revision.local, ResolvedBackend.model_validate(fields)
-    )
-    backend = admission.backend
-    return replace(
-        admission,
-        channel_skills=skills,
-        backend_revision=picked,
-        backend=backend.model_copy(update={"model": model, "config_digest": picked.digest})
-        if backend is not None
-        else None,
-    )
+def _with_step(admission: Admission, *, step: StepTurn) -> Admission:
+    """The admission with the step's pinned skills."""
+    return replace(admission, channel_skills=(*admission.channel_skills, *step.skills))
 
 
 @dataclass(frozen=True)
@@ -246,7 +257,7 @@ class HeadlessLaneTurn:
             origin=run.origin,
         )
         reads = AdmitReads(self.sm, self.settings, self.membership_resolver)
-        verdict = await admit_place(subject, reads)
+        verdict = await admit_step(node, subject, reads)
         if not isinstance(verdict, Refused | Waiting) and checks_ran_agent(verdict):
             scope = resource_scope(tenant_id=str(run.tenant_id))
             ran = await retrieve_agent(self.client, agent_id, scope=scope, records=self.sm)
@@ -313,8 +324,9 @@ class HeadlessLaneTurn:
         """A step's built-ins hold while the run matches what their grant pinned: what the
         agent and the place's environment were at the grant's first run. A test run uses the
         live version's grant for a step whose agent and home are as published too (else the
-        step gets none), and changes neither it nor its pin; its writes stay refused
-        (`writes_of`). Raises `ChannelChangeRefused` when that first pin can't be read."""
+        step gets none), and changes neither it nor its pin; its writes stay refused but
+        its asks (`step_policy`). Raises `ChannelChangeRefused` when that first pin can't
+        be read."""
         node, run = work.node, work.run
         if not isinstance(node, AgentNode) or node.builtins in (None, "none"):
             return None
@@ -362,6 +374,14 @@ class HeadlessLaneTurn:
                 return
             async with self.sm.begin() as s:
                 await workflow_runs.revoke_grant(s, grant.id, "sandbox_drift")
+                await notify_builtins_revoked(
+                    s,
+                    tenant_id=run.tenant_id,
+                    workflow_id=run.workflow_id,
+                    step_name=step_title(node, work.step.node_id),
+                    node_id=work.step.node_id,
+                    now=datetime.now(UTC),
+                )
 
         return RoutineSandbox(pin, on_drift=drifted)
 
@@ -408,6 +428,11 @@ class HeadlessLaneTurn:
                 workflow_run_id=run.id,
             )
 
+        if step.before.take is not None:
+            scope = Scope.legacy_host_authorized(call_site="workflow:lane_snapshot")
+            await step.before.snapshot(
+                AnthropicOutputRuntime(self.client, session_id, scope=scope) if session_id else None
+            )
         keys = tuple(k.get_secret_value() for k in settings.crypto.keys)
         key = settings.github_app.private_key
         subject, admitted = place.subject, place.admitted

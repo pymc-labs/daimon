@@ -168,10 +168,13 @@ uv run python scripts/sync_workflow_runtime.py --check
 
 ## Add invocation context fragments
 
-Core adds a `turn_context` block before the user message, chosen by the
-trusted caller origin: `chat`, `routine`, `relay`, `handoff` or `helper`. Default
-chat adds nothing. An agent's YAML accepts `context_fragments`, keyed by origin, with
-`text` and an optional `mode` (`replace`, the default, or `extend`).
+Core adds a `turn_context` block for the turn, chosen by the trusted caller
+origin: `chat`, `routine`, `relay`, `handoff` or `helper`. Non-chat origins
+prepend the block before the user message; `chat` appends it after the user
+message. Core's built-in `chat` default is empty, while the shipped default
+agent defines a `chat` reply contract in `defaults/agents/default.yaml`. An
+agent's YAML accepts `context_fragments`, keyed by origin, with `text` and an
+optional `mode` (`replace`, the default, or `extend`).
 
 ```yaml
 context_fragments:

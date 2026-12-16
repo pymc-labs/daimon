@@ -1,5 +1,5 @@
-import { History, Inbox, Plus, Workflow } from "lucide-react"
-import { Route } from "react-router"
+import { Inbox, Plus, Workflow } from "lucide-react"
+import { Navigate, Route } from "react-router"
 
 import { lazyPage } from "../lazy"
 import type { ModuleDef } from "../types"
@@ -17,14 +17,15 @@ export const workflows: ModuleDef = {
   nav: [
     { to: "/workflows", label: "Workflows", icon: Workflow, cap: "workflows.view", g: "w" },
     { to: "/inbox", label: "Inbox", icon: Inbox, cap: "workflows.view", g: "n", badge: InboxBadge },
-    { to: "/runs", label: "Runs", icon: History, cap: "workflows.view", g: "u" },
   ],
   routes: (
     <>
       <Route path="/workflows" element={<WorkflowList />} />
       <Route path="/inbox" element={<InboxPage />} />
-      <Route path="/runs" element={<RunsPage />} />
-      <Route path="/runs/attention" element={<RunsPage />} />
+      <Route path="/runs" element={<Navigate to="/workflows/runs" replace />} />
+      <Route path="/runs/attention" element={<Navigate to="/workflows/runs/attention" replace />} />
+      <Route path="/workflows/runs" element={<RunsPage />} />
+      <Route path="/workflows/runs/attention" element={<RunsPage />} />
       <Route path="/workflows/new" element={<NewWorkflow />} />
       <Route path="/workflows/:id/runs/:n" element={<RunPage />} />
       <Route path="/workflows/:id/*" element={<WorkflowPage />} />

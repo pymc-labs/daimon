@@ -458,6 +458,90 @@ async def test_discord_list_threads_withholds_an_individually_sealed_thread(
     )
 
 
+def _sibling_handler(history_hits: list[str]) -> Any:
+    """A Discord guild where 901 (listed by the room facts) and 903 (archived, not listed)
+    are public threads of the limited channel _OTHER."""
+    threads = {"901", "903"}
+
+    async def handler(route: discord.http.Route, _kwargs: dict[str, Any]) -> Any:
+        if route.path == "/guilds/{guild_id}":
+            return {
+                **_payloads._guild_payload(guild_id=_GUILD),  # pyright: ignore[reportPrivateUsage]
+                "roles": [_payloads._everyone_role(_GUILD, _VIEW_SEND_AND_HISTORY)],  # pyright: ignore[reportPrivateUsage]
+            }
+        if route.path == "/guilds/{guild_id}/members/{member_id}":
+            return _payloads._member_payload(_CALLER)  # pyright: ignore[reportPrivateUsage]
+        if route.method == "GET" and route.path == "/channels/{channel_id}":
+            channel_id = str(route.channel_id)
+            if channel_id in threads:
+                return _payloads._thread_payload(thread_id=channel_id, parent_id=_OTHER)  # pyright: ignore[reportPrivateUsage]
+            return _payloads._text_channel_payload(  # pyright: ignore[reportPrivateUsage]
+                channel_id=channel_id, guild_id=_GUILD
+            )
+        if route.method == "GET" and route.path == "/channels/{channel_id}/messages":
+            history_hits.append(str(route.channel_id))
+            return []
+        raise AssertionError(f"unexpected route {route.method} {route.path}")
+
+    return handler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("origin_channel", "allowed"),
+    [(_OTHER, True), (_SEALED, False)],
+    ids=["from-a-sibling-thread", "from-another-room"],
+)
+async def test_discord_read_thread_reads_a_sibling_public_thread_of_a_limited_channel(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session: AsyncSession,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    origin_channel: str,
+    allowed: bool,
+) -> None:
+    """A channel read only from inside it, whose room facts list each public thread: a turn
+    in one of its threads reads the others, listed (901) or archived (903); a turn in
+    another room reads neither."""
+    from daimon.adapters.mcp.tools import _channel_policy
+    from daimon.core.access_policy import ChannelRule, attach_automatic_rules
+
+    token, origin_id = await _caller(
+        db_session,
+        platform="discord",
+        workspace_id=_GUILD,
+        user_id=_CALLER,
+        policy=TenantAccessPolicy(sealed_channel_ids=(_OTHER,)),
+        origin_channel_id=origin_channel,
+        origin_thread_id="900",
+    )
+    stored_load = _channel_policy.load_access_policy
+
+    async def load_with_facts(session: AsyncSession, *, tenant_id: uuid.UUID) -> Any:
+        return attach_automatic_rules(
+            await stored_load(session, tenant_id=tenant_id),
+            {_OTHER: ChannelRule(readers="inside"), _SEALED: ChannelRule(readers="inside")},
+            unknown_narrow=True,
+            public_threads={"901": _OTHER, "900": _OTHER},
+        )
+
+    monkeypatch.setattr(_channel_policy, "load_access_policy", load_with_facts)
+    history_hits: list[str] = []
+    patch_discord_http(monkeypatch, _sibling_handler(history_hits))
+    app = _app(sessionmaker)
+
+    for thread_id in ("901", "903"):
+        payload = await _call(
+            app, token, "read_thread", {"thread_id": thread_id, "origin_context_id": origin_id}
+        )
+        if allowed:
+            assert not payload.get("isError"), f"{thread_id}: got {payload!r}"
+        else:
+            assert payload.get("isError") and "limited to conversations inside it" in _text(
+                payload
+            ), f"{thread_id}: got {payload!r}"
+    assert history_hits == (["901", "903"] if allowed else [])
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("origin_thread", "allowed"),

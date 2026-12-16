@@ -1114,7 +1114,7 @@ async def test_an_openai_agent_without_the_sandbox_opt_in_is_refused_before_any_
     assert not harness.upstream.state.sessions, "no session was created"
     after = await harness.reload(row)
     assert after is not None
-    assert after.last_error == f"backend_unsupported: {SHELL_NEEDS_SANDBOX}"
+    assert after.last_error == SHELL_NEEDS_SANDBOX
     assert after.delivery_status is None
 
 
@@ -2115,7 +2115,9 @@ async def test_dm_routine_disables_sandbox_and_gates_all_mcp_calls(harness: Harn
         body = tool.model_dump(mode="json")
         if tool.type == "agent_toolset_20260401":
             assert body["default_config"]["enabled"] is False
-            assert all(config["enabled"] is False for config in body["configs"])
+            # Skills need read, so only read stays on (Managed Agents refuses otherwise).
+            enabled = {config["name"] for config in body["configs"] if config["enabled"]}
+            assert enabled == {"read"}, body["configs"]
         elif tool.type == "mcp_toolset":
             assert body["default_config"]["permission_policy"] == {"type": "always_ask"}
             assert all(

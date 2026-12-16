@@ -11,12 +11,21 @@ from typing import Any
 
 import pytest
 from daimon.core._models import Account
+from daimon.core.stores import (
+    workflow_deliveries,
+    workflow_proposals,
+    workflow_run_events,
+    workflow_runs,
+    workflow_waits,
+    workflows,
+)
 from daimon.core.stores import workflow_publish_requests as publish_requests
-from daimon.core.stores import workflow_runs, workflow_waits, workflows
-from daimon.core.workflows import inbox, runs, service, waits
+from daimon.core.stores.tenants import get_tenant
+from daimon.core.workflows import engine, inbox, runs, service, waits
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import ApprovalNode, parse_spec
+from daimon.testing.factories import make_platform_principal
 from daimon.testing.workflows import NOW, World, make_world
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -115,6 +124,26 @@ async def test_reject_says_why_and_fails_without_a_reject_route(db_session: Asyn
     assert (failed.status, failed.failure_message) == ("failed", "Rejected"), failed
 
 
+async def test_a_comment_reaches_the_step_only_from_the_owner_or_an_editor(
+    db_session: AsyncSession,
+) -> None:
+    """Another person's comment is outside input: it never steers the step's later writes."""
+    world = await make_world(db_session, {"ok": {"kind": "approval", "next": "f"}, **FINISH}, "ok")
+    other = await _person(db_session, world)
+    run = await world.run()
+    wait_id = await _park(world, run.id, "ok")
+    async with world.sm() as s:
+        wait = await workflow_waits.get_wait(s, wait_id, tenant_id=world.tenant_id)
+        assert wait is not None
+        got = [
+            await waits.trusted_comment(
+                s, wait.model_copy(update={"comment": "Go", "decided_by_account_id": by}), run
+            )
+            for by in (world.owner, other)
+        ]
+    assert got == ["Go", None], "only the owner's or an editor's comment reaches the step"
+
+
 async def test_text_answers_become_the_output(db_session: AsyncSession) -> None:
     nodes = {"ok": {"kind": "approval", "answer": "text", "next": "f"}, **FINISH}
     world = await make_world(db_session, nodes, "ok")
@@ -151,11 +180,14 @@ async def test_a_chat_form_answer_takes_the_forms_number_and_yes_no_types(
     world = await make_world(db_session, nodes, "ok")
     run = await world.run()
     wait_id = await _park(world, run.id, "ok")
-    for bad, reason in [({"n": "2.5"}, "whole number"), ({"x": "lots"}, "a number")]:
+    fine = {"n": "1", "x": "1", "ok": "no"}
+    for bad, reason in [
+        ({"n": "2.5"}, "whole number"),
+        ({"x": "lots"}, "a number"),
+        ({"ok": "maybe"}, "yes or no"),
+    ]:
         with pytest.raises(waits.BadAnswer, match=reason):
-            await _decide(world, world.owner, wait_id, "answer", values=bad)
-    with pytest.raises(waits.BadAnswer, match="yes or no"):
-        await _decide(world, world.owner, wait_id, "answer", values={"ok": "maybe"})
+            await _decide(world, world.owner, wait_id, "answer", values=fine | bad)
     await _decide(
         world,
         world.owner,
@@ -223,16 +255,44 @@ async def test_an_event_wait_takes_the_first_matching_buffered_event(
     assert (await world.steps(run.id))["f"].output == {"status": "done"}, "the match arrived"
 
 
-async def test_a_chat_ask_names_an_untitled_step_in_words(db_session: AsyncSession) -> None:
-    spec = {"review_lead": {"kind": "approval", "next": "f"}, **FINISH}
+async def test_a_chat_ask_heads_its_post_with_the_untitled_step_in_words(
+    db_session: AsyncSession,
+) -> None:
+    spec = {"review_lead": {"kind": "approval", "show": "${{ inputs }}", "next": "f"}, **FINISH}
     world = await make_world(db_session, spec, "review_lead")
-    run = await world.run()
+    run = await world.run(inputs={"n": 1})
     wait_id = await _park(world, run.id, "review_lead")
     async with world.sm() as s:
         wait = await workflow_waits.get_wait(s, wait_id)
+        [ask] = await workflow_deliveries.deliveries_of_wait(s, wait_id)
     assert wait is not None and (wait.shown or {}).get("title") == "Review lead", (
         "the ask carries the step's key in words, as the web inbox shows it, not the raw id"
     )
+    text = str(ask.payload["text"])
+    assert text.startswith('## Review lead\n\n```json\n{\n  "n": 1\n}\n```\n\n'), (
+        f"the chat ask is headed by its title once, and shown data is a code block: {text}"
+    )
+    assert text.count("Review lead") == 1, text
+
+
+async def test_an_approval_attaching_too_many_files_keeps_the_most_and_says_so(
+    db_session: AsyncSession,
+) -> None:
+    spec = {
+        "a": {"kind": "agent", "instructions": "Make files", "next": "ok"},
+        "ok": {"kind": "approval", "attach": "${{ steps.a.files }}", "next": "f"},
+        **FINISH,
+    }
+    world = await make_world(db_session, spec, "a")
+    run = await world.run()
+    files: tuple[dict[str, Any], ...] = tuple({"file_id": f"f{n}"} for n in range(12))
+    await world.execute(await world.claim(run.id, "a"), engine.Succeeded(files=files))
+    wait_id = await _park(world, run.id, "ok")
+    async with world.sm() as s:
+        wait = await workflow_waits.get_wait(s, wait_id)
+        events = await workflow_run_events.list_events(s, run.id, types=[engine.STEP_WARNING])
+    assert wait is not None and len((wait.shown or {})["attachments"]) == engine.MAX_FILE_REFS
+    assert [(e.step_key, e.data["warning"]) for e in events] == [("ok", "files_dropped")], events
 
 
 async def test_the_inbox_lists_and_decides_for_the_addressee(db_session: AsyncSession) -> None:
@@ -257,6 +317,71 @@ async def test_the_inbox_lists_and_decides_for_the_addressee(db_session: AsyncSe
     assert decided.decision is not None and decided.decision.label == "Approved", decided
     with pytest.raises(service.Refused, match="Already decided"):
         await inbox.decide(env(world.owner), wait_id, inbox.Decide(route="approve"))
+
+
+async def test_a_test_run_asks_only_its_tester_who_answers_alone(db_session: AsyncSession) -> None:
+    """A test run's asks go to its tester (`asks._targets`), so the tester answers them, even
+    an editor the approvers leave out, alone, and for a run they started."""
+    nodes = {"ok": {"kind": "approval", "min_approvals": 2, "next": "f"}, **FINISH}
+    world = await make_world(db_session, nodes, "ok")
+    tester = await _person(db_session, world)
+    async with world.sm.begin() as s:
+        await workflows.set_access(
+            s,
+            tenant_id=world.tenant_id,
+            workflow_id=world.workflow_id,
+            role="editor",
+            granted_by=world.owner,
+            account_id=tester,
+        )
+    run = await world.run(
+        mode="test",
+        run_as_account_id=tester,
+        triggered_by={"kind": "person", "account_id": str(tester)},
+    )
+    wait_id = await _park(world, run.id, "ok")
+    with pytest.raises(waits.NotYours):
+        await _decide(world, world.owner, wait_id, "approve")
+    assert (await _decide(world, tester, wait_id, "approve")).status == "decided"
+
+
+def test_a_call_still_being_sent_reads_as_maybe_sent() -> None:
+    """Another worker claimed the send (`NotClaimed`): the step hears it may have gone out."""
+    ids = {k: uuid.uuid4() for k in ("proposal", "tenant", "run", "step")}
+    proposal = workflow_proposals.Proposal(
+        id=ids["proposal"],
+        step_id=ids["step"],
+        server_url="https://crm.example.com/mcp",
+        tool="crm/create_deal",
+        arguments={},
+        arguments_hash="h",
+        reason=None,
+        status="approved",
+        result=None,
+        decided_by_account_id=None,
+        sent_at=NOW,
+        created_at=NOW,
+    )
+    nothing = dict.fromkeys(
+        ("deliver", "event_source", "event_key", "expires_at", "remind_at", "decision")
+        + ("decided_by_account_id", "decided_via", "comment", "answer_text", "answer_values")
+        + ("answer_files", "closed_at")
+    )
+    wait = workflow_waits.Wait(
+        id=uuid.uuid4(),
+        tenant_id=ids["tenant"],
+        run_id=ids["run"],
+        step_id=ids["step"],
+        kind="approval",
+        status="decided",
+        addressees=[],
+        min_approvals=1,
+        shown={"proposals": [str(ids["proposal"])]},
+        opened_at=NOW,
+        **nothing,
+    )
+    text = waits.calls_message(wait, [proposal], uuid.uuid4())
+    assert '<call tool="crm/create_deal">Maybe sent: it was still being sent.' in text, text
 
 
 def test_proposal_reviews_reject_all_or_send_the_selected() -> None:
@@ -287,8 +412,6 @@ async def test_an_admin_approves_a_publish_request_from_the_inbox(
     env = Env(world.sm, world.settings, Who(world.tenant_id, admin, admin=True), NOW)
     items = await inbox.list_items(env)
     assert [(i.kind, i.title) for i in items] == [("publish", "Publish v2 of T")], items
-    with pytest.raises(service.Invalid, match="Add a comment"):
-        await inbox.decide(env, request.id, inbox.Decide(route="reject"))
     decided = await inbox.decide(env, request.id, inbox.Decide(route="approve"))
     assert decided.decision is not None and decided.decision.route == "approve", decided
     async with world.sm() as s:
@@ -296,6 +419,33 @@ async def test_an_admin_approves_a_publish_request_from_the_inbox(
             s, tenant_id=world.tenant_id, workflow_id=world.workflow_id
         )
     assert (versions[0].number, versions[0].published_by_account_id) == (2, world.owner)
+
+
+async def test_an_admin_declines_a_publish_request_without_a_comment(
+    db_session: AsyncSession,
+) -> None:
+    """Decline, its comment optional, on the web as on every other path."""
+    world = await make_world(db_session, {"ok": {"kind": "approval", "next": "f"}, **FINISH}, "ok")
+    admin = await _person(db_session, world)
+    async with world.sm.begin() as s:
+        request = await publish_requests.open_request(
+            s,
+            tenant_id=world.tenant_id,
+            workflow_id=world.workflow_id,
+            revision=1,
+            spec={"name": "T"},
+            note="",
+            grants=[],
+            requested_by=world.owner,
+        )
+    env = Env(world.sm, world.settings, Who(world.tenant_id, admin, admin=True), NOW)
+    detail = await inbox.item(env, request.id)
+    assert [(r.label, r.comment_optional) for r in detail.routes] == [
+        ("Decline", True),
+        ("Approve", False),
+    ], detail.routes
+    decided = await inbox.decide(env, request.id, inbox.Decide(route="reject", comment=""))
+    assert decided.decision is not None and decided.decision.label == "Declined", decided
 
 
 # Every surface that decides a wait calls `waits.decide_wait`; step tools and agents never do.
@@ -343,3 +493,101 @@ def test_the_approval_preview_shows_each_argument_it_can_render_now() -> None:
     ], "the answer's own fields wait for the answer"
     drafted = waits.bound_preview(spec, node, {"steps": {}}, NOW, {"body": "Hi"}, "review")
     assert drafted[0]["args"] == {"to": None, "body": "Hi"}, "the form's draft fills them"
+
+
+async def test_a_chat_form_checks_required_length_and_keeps_whole_numbers_whole(
+    db_session: AsyncSession,
+) -> None:
+    form = {
+        "note": {"type": "string", "maxLength": 5},
+        "n": {"type": "number"},
+    }
+    nodes = {"ok": {"kind": "approval", "answer": "form", "form": form, "next": "f"}, **FINISH}
+    world = await make_world(db_session, nodes, "ok")
+    run = await world.run()
+    wait_id = await _park(world, run.id, "ok")
+    for bad, reason in [
+        ({"n": "1"}, "Fill in note"),
+        ({"note": "toolong", "n": "1"}, "at most 5 characters"),
+    ]:
+        with pytest.raises(waits.BadAnswer, match=reason):
+            await _decide(world, world.owner, wait_id, "answer", values=bad)
+    await _decide(world, world.owner, wait_id, "answer", values={"note": "ok", "n": "3"})
+    output = (await world.steps(run.id))["f"].output
+    assert isinstance(output, dict) and output["n"] == 3, output
+    assert isinstance(output["n"], int), "a whole number is not a float"
+
+
+async def test_an_approval_whose_approvers_are_unreachable_fails_with_the_reason(
+    db_session: AsyncSession,
+) -> None:
+    nodes = {
+        "ok": {"kind": "approval", "approvers": ["person:not-an-id"], "next": "f"},
+        **FINISH,
+    }
+    world = await make_world(db_session, nodes, "ok")
+    run = await world.run()
+    claimed = await world.claim(run.id, "ok")
+    executors = {"approval": waits.ApprovalExecutor(world.sm, clock=lambda: NOW)}
+    await runs.execute(world.sm, world.settings, executors, claimed, clock=lambda: NOW)
+    step = (await world.steps(run.id))["ok"]
+    assert step.status == "failed", step
+    assert "No one can answer this approval" in (step.error_message or ""), step.error_message
+    assert "`person:not-an-id` is not a person" in (step.error_message or ""), "names why"
+
+
+async def test_an_approval_names_people_by_chat_user_id_and_its_thread_ask_tags_them(
+    db_session: AsyncSession,
+) -> None:
+    """A static `person:discord:<id>` and a rendered `discord:<id>` name the linked accounts,
+    the thread ask tags exactly them, and an id linked to no one is a warning on the run."""
+    nodes = {
+        "ok": {
+            "kind": "approval",
+            "approvers": ["person:discord:111", "${{ inputs.people }}", "admins"],
+            "deliver": "thread",
+            "next": "f",
+        },
+        **FINISH,
+    }
+    world = await make_world(db_session, nodes, "ok", home="100")
+    tenant = await get_tenant(db_session, world.tenant_id)
+    linked = [
+        (
+            await make_platform_principal(
+                db_session, platform="discord", external_id=e, tenant=tenant
+            )
+        ).account_id
+        for e in ("111", "222")
+    ]
+    await db_session.commit()
+    run = await world.run(inputs={"people": ["discord:222", "discord:999"]})
+    wait_id = await _park(world, run.id, "ok")
+    async with world.sm() as s:
+        wait = await workflow_waits.get_wait(s, wait_id)
+        [ask] = await workflow_deliveries.deliveries_of_wait(s, wait_id)
+        events = await workflow_run_events.list_events(s, run.id, types=[engine.STEP_WARNING])
+    assert wait is not None and wait.addressees == [str(a) for a in linked], wait
+    assert ask.target["kind"] == "channel", ask.target
+    assert ask.payload["mention"] == [f"person:{a}" for a in linked], (
+        "the thread ask tags the people it asks; admins add no tag"
+    )
+    assert [e.data["warning"] for e in events] == ["people_dropped"], events
+    assert "`discord:999` has no linked Daimon account" in str(events[0].data["message"])
+
+
+async def test_an_approval_that_needs_more_approvals_than_there_are_approvers_fails(
+    db_session: AsyncSession,
+) -> None:
+    """An approver left out does not count as agreeing: the step fails and names them."""
+    ask = {"kind": "approval", "approvers": ["owner", "person:discord:999"], "min_approvals": 2}
+    nodes = {"ok": ask | {"next": "f"}, **FINISH}
+    world = await make_world(db_session, nodes, "ok")
+    run = await world.run()
+    claimed = await world.claim(run.id, "ok")
+    executors = {"approval": waits.ApprovalExecutor(world.sm, clock=lambda: NOW)}
+    await runs.execute(world.sm, world.settings, executors, claimed, clock=lambda: NOW)
+    step = (await world.steps(run.id))["ok"]
+    assert step.status == "failed", step
+    assert "needs 2 approvals but only 1 person" in (step.error_message or ""), step.error_message
+    assert "`discord:999` has no linked Daimon account" in (step.error_message or ""), "who"

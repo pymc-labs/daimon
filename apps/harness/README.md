@@ -645,7 +645,7 @@ The build-host probe scopes credential-file scanning to its private scratch
 root to avoid traversing unrelated Docker overlays. It retains real UID
 separation, environment scrubbing and non-dumpability. This does not validate
 the production image's mount layout; run the existing image probes in CI.
-The comparison and measured results are in `CODEX-SPIKE.md`.
+Keep the probe output with the image version, model and test conditions to compare runs.
 
 
 The long-turn compaction probe adds `--backend codex --scenario compaction` to

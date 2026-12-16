@@ -1,13 +1,26 @@
 # Operations
 
-Run a Daimon deployment day to day: upgrade it, back it up, deploy without
-dropping turns, and read its logs, audit trail and operator tokens. For
-installation, see [self-hosting](self-hosting.md).
+[Back up](#create-a-backup) before upgrading. For installation, see [Self-hosting](self-hosting.md).
 
 ## Upgrade an installation
 
-Check out the new release, pull or build the image, apply migrations, then
-restart the services. Read the notes below for the releases they apply to.
+[Back up](#create-a-backup), review [routine migrations](self-hosting.md#upgrade-with-private-routine-data)
+and the notes below, then check out the release. Keep your Compose project and
+Postgres volume. `init` migrates the database before workers start.
+
+| Installation | Upgrade |
+| --- | --- |
+| [Published images](self-hosting.md#run-a-published-image) | Update the override. Use the same profiles when pulling and starting the stack. |
+| Source build without profiles | Run the first command below. |
+| Source build with profiles | The second command includes Slack. Repeat `--profile` for each profile you use. Omitting a profile leaves its old containers running. |
+
+```bash
+docker compose up --build -d --timeout 95
+```
+
+```bash
+docker compose --profile slack up --build -d --timeout 95
+```
 
 `daimon smoke` verifies an Anthropic deployment: it provisions a dedicated
 smoke tenant, runs one billed turn and exits non-zero unless it was metered.
@@ -75,14 +88,10 @@ those tables.
 
 ## Deploy without dropping turns
 
-When a worker stops, it refuses new mentions and waits up to 60 seconds for
-turns in progress. After that it cancels what is left and allows five seconds
-for cleanup. Cancelling ends only this process's delivery. The provider
-session stays recoverable, not abandoned: the next process delivers the answer
-if the session finished, or marks the card interrupted and stops the session.
-
-In your Compose files, set `stop_grace_period: 90s` on Discord, Slack, Teams
-and the scheduler. Recreate with a CLI timeout above that:
+Compose gives workers 90 seconds to stop. They refuse new mentions, wait up
+to 60 seconds for active turns, then cancel remaining deliveries. On restart
+Daimon recovers finished answers or marks interrupted cards. Allow extra
+time when recreating services.
 
 ```bash
 docker compose up -d --remove-orphans --timeout 95
@@ -98,16 +107,21 @@ avoid the gap, start the new container beside the old one:
 docker compose up -d --no-deps --no-recreate --scale discord=2 discord
 ```
 
-Wait until the new container answers its liveness port, then stop and remove
-the old one with a 95-second timeout, and recreate the other services. Compose
-numbers the new container one higher than the highest existing one, so do not
-assume the name `daimon-discord-1`.
+Wait for the replacement's liveness port, then stop and remove the old
+container with a 95-second timeout. Check container names before stopping
+one. Both must share a database. The replacement waits for the old process
+to release its gateway lease after draining, or for its heartbeat to expire.
 
-Only one process holds the Discord gateway. The new process starts fully, then
-waits on a database lease. The old process keeps handling buttons for its
-in-flight turns while it drains, then releases the lease, and the new process
-connects at once. If the old process dies, the new one waits until its
-heartbeat expires. Both processes must share the same database.
+To catch missed mentions and replies, first run with replay off (the default)
+for a full replay window to record handled messages. For example, after
+five minutes set [`DAIMON_DISCORD__STARTUP_REPLAY_MINUTES=5`](configuration.md#daimon_discord__startup_replay_minutes)
+and recreate Discord. Repeat the warm-up after running a version without
+message receipts.
+
+At startup, Daimon scans only channels and threads where it recorded activity
+within that same window. With a five-minute window, it skips a channel last
+used six minutes earlier. To cover more channels, choose a longer window
+(up to 60 minutes) and warm up for the same length of time.
 
 ## Back up and recover
 
@@ -193,6 +207,37 @@ Run `sh scripts/backup/drill.sh` to rehearse the commands against a disposable
 Postgres container. It does not prove your own recovery time or that your
 external stores and keys are complete, so also rehearse a real recovery set.
 
+### Move to another Anthropic workspace
+
+Managed Agents resources belong to one Anthropic workspace and cannot be
+transferred. `daimon deployment move-workspace` copies the deployment's
+agents, environments, skills and memory stores into the target workspace,
+keeping each agent's version number, then rewrites the IDs the database
+stores. Sessions stay behind; a thread's next message starts a successor. Set
+`DAIMON_ANTHROPIC__LEGACY_API_KEY` to the old key so successors can read old
+transcripts and privacy deletions still reach old sessions.
+
+```bash
+uv run daimon deployment move-workspace plan       # read-only
+export DAIMON_MOVE_TARGET_ANTHROPIC_KEY=...        # a key of the target workspace
+uv run daimon deployment move-workspace copy       # re-runnable while serving traffic
+# stop every writer, then:
+uv run daimon deployment move-workspace copy
+uv run daimon deployment move-workspace rewrite --dry-run
+uv run daimon deployment move-workspace rewrite
+uv run daimon deployment move-workspace check
+uv run daimon deployment move-workspace external-ids --output ids.json  # read-only
+# a server in DAIMON_MCP_IDENTITY__SERVERS knows agents by their old UUIDs:
+# re-point each with ids.json (`external-ids --undo` after `rewrite --undo`)
+# switch DAIMON_ANTHROPIC__API_KEY to the target key and start the release
+```
+
+`rewrite` runs in one transaction and commits only when no old ID is left.
+`rewrite --undo` restores the old IDs while the old key is still in use;
+after people use the new workspace, fix forward. `copy` refuses coordinator
+agents and stops on any copy that misses its version. The old workspace is
+never changed.
+
 ### Encrypt agent environment values
 
 Agent environment values are encrypted with `DAIMON_CRYPTO__KEYS`. Without
@@ -221,6 +266,21 @@ window if a busy database fails it. To roll back, stop all processes and run
 `alembic downgrade -1` with the original keys available.
 
 ## Read the logs
+
+Replace `discord` with the affected service.
+
+```bash
+docker compose ps --all
+docker compose logs init
+docker compose logs --tail 100 discord
+```
+
+| Status | What to check |
+| --- | --- |
+| `init` exited with code 0 | Setup finished. Other exit codes block startup. Read its log, fix the error and rerun the upgrade. |
+| Starting | Wait for the first successful health check. |
+| Unhealthy | Repeated probes failed. Check the service log and configured port. |
+| Healthy | The probe succeeded. Check the log for connection or sign-in errors if replies still fail. |
 
 Discord, Slack, Teams, the scheduler and MCP write one JSON line per record,
 including records from libraries. `event` is the message. Each line has
@@ -295,8 +355,10 @@ without one. An operator token never changes issues.
 
 ## Audit security events
 
-Each authenticated MCP `tools/call` and `tools/list` request writes one
-tenant-scoped audit row: tenant, account, platform user and agent identifiers,
+Daimon queues events for authenticated MCP `tools/call` and `tools/list` requests.
+Queue overflow or a failed write can leave gaps.
+
+The event records tenant, account, platform user and agent identifiers,
 tool name, time, outcome and a reason code. A registered token adds its kind
 and `jti`. Arguments, messages, credentials, response bodies and error text
 are never stored. Refusals from access rules record `authz:<reason>`.
@@ -330,40 +392,9 @@ the shortest age you promise users.
 
 ## Manage operator tokens
 
-An operator token lets an external integration call a few MCP tools over
-`/mcp` for one server admin. Mint one with one or more `--scope` flags:
-
-```bash
-daimon mcp mint-operator-token --tenant <tenant-uuid> --account <admin-account-or-user-id> --scope tenant:read [--ttl-days 30] [--label <note>]
-daimon mcp list-tokens [--tenant <tenant-uuid>] [--kind operator] [--all]
-daimon mcp revoke-token <jti>
-daimon mcp set-token-scopes --jti <jti> --scope <scope-to-keep>
-```
-
-The default lifetime is 30 days and the maximum 90. With `promo:create`, an
-optional `--max-issued-usd` sets a ceiling in whole cents. Server admins can
-also mint, list and revoke tenant-scope tokens from **Who answers where** in
-the setup panels. Those tokens last 30 days, are shown once and never carry
-`promo:create`. `set-token-scopes` only removes scopes. To add one, mint a new
-token.
-
-| Scope | Tools |
-| --- | --- |
-| `tenant:read` | `get_tenant_summary`, `list_channel_budgets`, `get_channel_budget`, `list_channel_skills`, `list_agent_tool_rules`, `list_environments` |
-| `channels:write` | `set_channel_budget`, `clear_channel_budget`, `set_agent_default` and `clear_agent_default` (channel defaults only), `set_channel_rule`, `set_agent_rule`, `set_channel_environment` and `clear_channel_environment` (channels only), `add_channel_skill`, `remove_channel_skill`, `set_agent_tool_rule`, `clear_agent_tool_rule` |
-| `agents:archive` | `archive_channel_copy` |
-| `promo:redeem` | `redeem_promo_code` |
-| `issues:read` | `get_ops_overview`, `list_issues`, `get_issue` |
-| `artifacts:data` | `artifact_list`, `artifact_db_query`, `artifact_db_write` |
-| `promo:create` | `create_promo_code`, `list_promo_codes`, `revoke_promo_code` (deployment-wide) |
-
-On each request the token must be unrevoked and unexpired, and its account must
-still be a server admin. The stored admin role updates on that account's next
-platform turn, so a demoted admin's token keeps working until then or until it
-expires. `revoke-token` stops it on its next request. An operator token cannot
-open a billing checkout. It is rate limited by
-[`DAIMON_MCP__OPERATOR_CALLS_PER_MINUTE`](configuration.md#daimon_mcp__operator_calls_per_minute).
-Tool details are in [mcp-tools](mcp-tools.md).
+An operator token lets an external integration call a few MCP tools over `/mcp`
+for one server admin. [Operator tokens](operator-tokens.md) covers minting,
+scopes, renewal and revoking.
 
 `daimon channels list <platform> <workspace-id> [--json]` prints the same
 channel summary as `get_tenant_summary`, plus each channel's readers and

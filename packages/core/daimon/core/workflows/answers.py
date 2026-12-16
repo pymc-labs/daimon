@@ -222,6 +222,8 @@ async def _refused(sm: Sessions, wait: Wait, why: str, *, now: datetime) -> Clai
             if e.type == "wait.answer_refused" and e.data.get("id") == str(wait.id)
         ]
         if len(earlier) >= REFUSALS_PER_WAIT:
+            # The person hears nothing more; the log keeps what was refused.
+            log.info("workflow_ask.refusal_suppressed", wait_id=str(wait.id), why=why)
             return Claimed("refused", None)
         helper = await _helper(session, wait)
         await append_events(
@@ -399,16 +401,19 @@ async def claim_reply(
     if not reply.tenant_ids or (reply.thread_id is None and reply.reply_to is None):
         return None
     async with sm() as session:
-        found = await workflow_waits.open_post_for(
+        found = await workflow_waits.list_open_posts_for(
             session,
             tenant_ids=reply.tenant_ids,
             platform=reply.platform,
             thread_id=reply.thread_id,
             reply_to=reply.reply_to,
         )
-        if found is None:
+        if not found:
             return None
-        post, wait = found
+        if len(found) > 1:
+            # Slack and Teams send no reply_to, so the newest ask would take any answer.
+            return Claimed("hint", "Several requests are open here. Use a button, or reply to one.")
+        ((post, wait),) = found
         ask = await _ask(session, wait)
     answer = _from_text(ask, reply.text)
     if answer is None:

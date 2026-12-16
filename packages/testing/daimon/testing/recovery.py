@@ -50,6 +50,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_text_block import (
     BetaManagedAgentsTextBlock,
 )
 from daimon.core.config import McpSettings
+from daimon.core.context_prompt import strip_turn_context
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scope import DeploymentDefault
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
@@ -246,9 +247,9 @@ class ProviderWorld:
                     self.interrupts.append(session_id)
                 if event.get("type") == "user.message":
                     text = "".join(block.get("text", "") for block in event.get("content", []))
-                    # Daimon frames a routine's input and a chat turn's progress plans; the
+                    # Daimon frames a turn's origin context and a chat turn's progress plans; the
                     # matrix names inputs by their payload.
-                    text = text.split("</turn_context>\n\n", 1)[-1]
+                    text = strip_turn_context(text)
                     text = text.split("</progress_plans>", 1)[-1].lstrip("\n")
                     self.accepted_inputs.append((session_id, text))
                     self._answer(session_id, text)

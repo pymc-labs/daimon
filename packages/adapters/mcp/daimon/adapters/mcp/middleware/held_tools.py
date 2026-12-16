@@ -15,11 +15,25 @@ only the ones that either do that or touch nothing outside the conversation.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
+import structlog
+from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.core.mcp_hold import HELD_PROXY_TOOLS, HELD_TOOL_ALLOWLIST
+from daimon.core.workflows.step_tools import warn_held_tool_refused
 from fastmcp.server.context import Context
 from fastmcp.server.transforms.visibility import disable_components, enable_components
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-__all__ = ["HELD_PROXY_TOOLS", "HELD_TOOL_ALLOWLIST", "held_tool_refusal", "narrow_to_held_tools"]
+__all__ = [
+    "HELD_PROXY_TOOLS",
+    "HELD_TOOL_ALLOWLIST",
+    "held_tool_refusal",
+    "narrow_to_held_tools",
+    "report_held_refusal",
+]
+
+log = structlog.get_logger(__name__)
 
 
 def held_tool_refusal(tool_name: str) -> str | None:
@@ -30,6 +44,27 @@ def held_tool_refusal(tool_name: str) -> str | None:
         "This conversation is limited to its own channel, so that tool isn't "
         "available here. Tell the person it can't be done from this conversation."
     )
+
+
+async def report_held_refusal(
+    sessionmaker: async_sessionmaker[AsyncSession], identity: AuthIdentity, tool_name: str
+) -> None:
+    """Log a refused held call, and tell the run's ledger when a workflow step made it."""
+    log.warning(
+        "mcp.held_tool_refused",
+        tool=tool_name,
+        run_id=str(identity.workflow_run_id) if identity.workflow_run_id else None,
+    )
+    if identity.workflow_run_id is None:
+        return
+    async with sessionmaker.begin() as session:
+        await warn_held_tool_refused(
+            session,
+            tenant_id=identity.tenant_id,
+            run_id=identity.workflow_run_id,
+            tool=tool_name,
+            now=datetime.now(UTC),
+        )
 
 
 async def narrow_to_held_tools(ctx: Context) -> None:

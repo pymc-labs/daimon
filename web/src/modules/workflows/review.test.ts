@@ -38,12 +38,21 @@ describe("reviewDiff", () => {
 
   it("words agent and post fields as the inspector does", () => {
     const s = clone(live)
-    s.nodes.research = { ...s.nodes.research!, agent: "mmm", at: "C0SALES", writes: "policy", memory: "personal", session: "fresh", builtins: "read", timeout: "15m", retry: { attempts: 3 } }
+    s.nodes.research = { ...s.nodes.research!, agent: "mmm", at: "C0SALES", writes: "policy", memory: "personal", session: "fresh", builtins: "read", timeout: "15m", retry: { attempts: 3 }, budget_usd: 0.004 }
+    s.limits = { ...s.limits, budget_usd: 2.5 }
     s.nodes.send = { kind: "post", to: "owner", as_agent: "sales", message: "Hi" }
     const r = reviewDiff(live, s, { catalog: CATALOG })
     const at = (id: string) => Object.fromEntries(r.nodes.find((n) => n.id === id)!.changes.map((c) => [c.label, c.to]))
-    expect(at("research")).toMatchObject({ Agent: "MMM Analyst", "Works in": "#sales", Writes: "As the server allows", "Personal memory": "On", Session: "Fresh", "Built-ins": "Read", Timeout: "15m", Tries: "3" })
+    expect(at("research")).toMatchObject({ Agent: "MMM Analyst", "Works in": "#sales", Writes: "As the server allows", "Personal memory": "On", Session: "Fresh", "Built-ins": "Read", Timeout: "15m", Tries: "3", Budget: "<$0.01" })
+    expect(r.access.find((c) => c.label === "Run budget")?.to).toBe("$2.50")
     expect(at("send")).toMatchObject({ "Post to": "Owner", "Post as": "Sales Desk" })
+  })
+
+  it("words a rule per write tool, who answers and where", () => {
+    const s = clone(live)
+    s.nodes.research = { ...s.nodes.research!, writes: { "gmail/send_message": "allow", "*": "ask" }, review: ["owner"], ask_in: "thread" }
+    const at = Object.fromEntries(reviewDiff(live, s, { catalog: CATALOG }).nodes.find((n) => n.id === "research")!.changes.map((c) => [c.label, c.to]))
+    expect(at).toMatchObject({ "Writes Send email": "Allow", "Writes other tools": "Ask", Approvers: "Owner", "Ask in": "Thread" })
   })
 
   it("reports removed nodes and trigger and access changes", () => {

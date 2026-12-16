@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Final, Literal, cast
 
-from daimon.core.routines import PRIVATE_FAILED
+from daimon.core.delivery import not_posted, note_words
 from daimon.core.stores import workflow_reads as reads
 from daimon.core.stores import workflow_runs as runs_store
 from daimon.core.stores import workflow_waits as waits_store
@@ -23,6 +23,7 @@ from daimon.core.stores.workflow_run_events import EventRow, list_events
 from daimon.core.stores.workflow_runs import RunRow, StepRow
 from daimon.core.stores.workflow_waits import Wait
 from daimon.core.workflows import board, ledger
+from daimon.core.workflows.asks import route_label
 from daimon.core.workflows.engine import (
     RunFacts,
     StepView,
@@ -37,6 +38,8 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 ACTIVE = ("queued", "running", "waiting")
+#: A workflow run's failure, where its output is private to someone else.
+PRIVATE_FAILED: Final = "Private workflow run failed."
 _KEY = re.compile(r"^([^#\[]+)")
 ENDED_STEP = ("succeeded", "failed", "skipped", "cancelled")
 
@@ -66,6 +69,8 @@ class RunSummary(BaseModel):
     waiting_reason: str | None
     triggered_by: Person | None
     redriven: bool
+    #: People asked by an open approval or question who have not answered; None unless waiting.
+    waiting_on: int | None = None
 
 
 class RunCard(BaseModel):
@@ -104,6 +109,12 @@ class Attempt(BaseModel):
     error: dict[str, str] | None = None
 
 
+class WaitAnswer(BaseModel):
+    by: Person | None
+    decision: str | None
+    at: str
+
+
 class RunWait(BaseModel):
     id: str
     kind: str
@@ -117,6 +128,15 @@ class RunWait(BaseModel):
     sent: list[dict[str, Any]] = []
     attachments: list[dict[str, Any]] = []
     answer: dict[str, Any] | None = None
+    #: Each person's answer so far: an approval that needs several waits on the rest.
+    answers: list[WaitAnswer] = []
+
+
+class StepAnswer(BaseModel):
+    """What a For each item's ask came to; `label` is how every path words it."""
+
+    kind: Literal["approved", "declined", "timed_out", "chose", "answered"]
+    label: str
 
 
 class StepRun(BaseModel):
@@ -132,10 +152,14 @@ class StepRun(BaseModel):
     attempts: list[Attempt] = []
     wait: RunWait | None = None
     lane: str | None = None
+    #: For each: `done` of `total` items; asking items add `answered`, `waiting`,
+    #: `timed_out`, and `people` still to answer (`ask_progress`).
     progress: dict[str, int] | None = None
     reason: str | None = None
     via: list[str] = []
     reused: Literal["fork", "pinned"] | None = None
+    #: A For each item's ask settled: its answer is the item's output (`item_answer`).
+    answer: StepAnswer | None = None
 
 
 class Lane(BaseModel):
@@ -218,6 +242,7 @@ _DETAIL: dict[str, str] = {
     "step.failed": "Failed",
     "step.cancelled": "Cancelled",
     "write.created": "Made",
+    "write.waived": "Sent without review under the untrusted input waiver",
     "step.unknown": "Outcome unknown",
     "step.resolved_by": "Settled by its owner",
     "step.retry_scheduled": "Will retry",
@@ -226,6 +251,7 @@ _DETAIL: dict[str, str] = {
     "step.contract_rejected": "Output rejected",
     "step.question_asked": "Asked a question",
     "step.nudged": "Nudged to finish",
+    "step.warning": "Warning",
     "wait.opened": "Waiting",
     "wait.posted": "Posted",
     "wait.reminded": "Reminder sent",
@@ -236,6 +262,7 @@ _DETAIL: dict[str, str] = {
     "delivery.sent": "Posted",
     "delivery.refused": "Not posted: not allowed there",
     "delivery.skipped": "Not posted",
+    "delivery.finish_not_posted": "Result not posted: its message could not be written",
 }
 _TRIGGER = {
     "schedule": "Schedule",
@@ -268,7 +295,7 @@ def _detail(e: EventRow, data: Mapping[str, Any], actor: str, run: RunRow | None
     text = data.get("message") or data.get("reason")
     by = _name(data.get("by")) or (actor if _account_of(e.actor) else None)
     match e.type:
-        case "run.failed" | "step.failed" if isinstance(text, str):
+        case "run.failed" | "step.failed" | "step.warning" if isinstance(text, str):
             return text
         case "run.queued":
             trigger = obj(data.get("trigger")).get("kind") or data.get("trigger") or "manual"
@@ -300,7 +327,7 @@ def _detail(e: EventRow, data: Mapping[str, Any], actor: str, run: RunRow | None
             return f"{text.rstrip('.')}, retrying in {data.get('after_s', 0)}s"
         case "step.resolved_by":
             return f"Settled by {by or 'its owner'}: {data.get('decision', '')}".strip(": ")
-        case "wait.decided":
+        case "wait.decided" | "wait.answered":
             if data.get("answer"):
                 return f"Answered by {by}" if by else "Answered"
             words = _DECIDED.get(str(data.get("decision")), str(data.get("decision") or "Decided"))
@@ -313,8 +340,12 @@ def _detail(e: EventRow, data: Mapping[str, Any], actor: str, run: RunRow | None
             return _WAITING.get(str(kind), "Waiting")
         case "wait.posted":
             return f"Posted: {obj(data.get('sent')).get('where') or 'in chat'}"
+        case "write.waived" if data.get("maybe_sent"):
+            return "May have been sent without review under the untrusted input waiver"
         case "delivery.queued":
             return _DELIVERY.get(str(data.get("kind")), "Delivery queued")
+        case "delivery.refused" | "delivery.skipped" if words := note_words(data.get("note")):
+            return f"Not posted: {words}"
         case _:
             pass
     return _DETAIL.get(e.type, e.type)
@@ -359,8 +390,9 @@ async def event_views(
     session: AsyncSession, run: RunRow, *, after_seq: int = 0, private: bool = False
 ) -> list[RunEvent]:
     """Ledger rows for the page, with names, and answers read from their waits (the ledger
-    holds only the answer's hash); `private` hides a private step's failures (`hides_output`)."""
+    holds only the answer's hash); `private` hides a secret step's failures (`hides_output`)."""
     events = await list_events(session, run.id, after_seq=after_seq)
+    secret = await _secrets(session, run) if private else frozenset[str]()
     names = await people_of(session, run.tenant_id, _wanted_accounts(events))
     answered = [
         uuid.UUID(str(e.data["id"]))
@@ -368,7 +400,7 @@ async def event_views(
         if e.type == "wait.decided" and isinstance(e.data.get("answer"), dict)
     ]
     found = await waits_store.waits_by_id(session, answered)
-    views = [event_view(e, names, found, run, private=private) for e in events]
+    views = [event_view(e, names, found, run, secret=secret) for e in events]
     await _add_costs(session, run, views)
     return views
 
@@ -383,6 +415,15 @@ _FAILURES: Final = {
 }
 
 
+#: Warnings that name a step's files, hidden as the step view hides the files themselves.
+_FILE_WARNINGS: Final = {"files_dropped", "post_cut"}
+PRIVATE_FILE_CUT: Final = "A private file was left out."
+
+
+def _names_files(e: EventRow) -> bool:
+    return e.type == "step.warning" and e.data.get("warning") in _FILE_WARNINGS
+
+
 def secret_steps(spec: Spec) -> frozenset[str]:
     """The steps whose result, input and files `hides_output` hides: the private steps and the
     posts to the run-as person that read them (`reads_private`)."""
@@ -392,6 +433,19 @@ def secret_steps(spec: Spec) -> frozenset[str]:
         if reads_private(node.do if isinstance(node, ForEachNode) else node)
     }
     return private_steps(spec) | readers
+
+
+async def _secrets(session: AsyncSession, run: RunRow) -> frozenset[str]:
+    return secret_steps(parse_spec(await _spec_of(session, run, {})))
+
+
+async def failure_hidden(session: AsyncSession, run: RunRow, reader: uuid.UUID | None) -> bool:
+    """Whether `reader` misses why the run failed: a secret step's failure, to anyone but the
+    person it runs as. Any other failure is Daimon's or a shared step's, so it shows."""
+    step = run.failure_step
+    if step is None or not await hides_output(session, run, reader):
+        return False
+    return node_of(step) in await _secrets(session, run)
 
 
 async def hides_output(session: AsyncSession, run: RunRow, reader: uuid.UUID | None) -> bool:
@@ -464,11 +518,13 @@ def event_view(
     waits: Mapping[uuid.UUID, Wait] | None = None,
     run: RunRow | None = None,
     *,
-    private: bool = False,
+    secret: Collection[str] = (),
 ) -> RunEvent:
     data = dict(e.data)
-    if private and e.type in _FAILURES and "message" in data:
+    if e.type in _FAILURES and "message" in data and node_of(e.step_key or "") in secret:
         data["message"] = PRIVATE_FAILED
+    if _names_files(e) and node_of(e.step_key or "") in secret:
+        data["message"] = PRIVATE_FILE_CUT
     answer = data.get("answer")
     if e.type == "wait.decided" and isinstance(answer, dict):
         wait = (waits or {}).get(uuid.UUID(str(data["id"])))
@@ -524,8 +580,89 @@ def _settle(st: StepRun | None, e: RunEvent, status: str) -> None:
         st.status, st.ended_at = status, e.at
 
 
-def project(events: Sequence[RunEvent]) -> RunState:
-    """Fold ledger rows, oldest first, into the run's state (`runs.ts` `project`)."""
+def _answer_of(e: RunEvent) -> WaitAnswer:
+    by_ = e.data.get("by")
+    return WaitAnswer(
+        by=Person.model_validate(by_) if isinstance(by_, dict) else None,
+        decision=_str(e.data.get("decision")),
+        at=e.at,
+    )
+
+
+def ask_progress(waits: Sequence[RunWait]) -> dict[str, int]:
+    """For each items' asks: answered, waiting and timed out, and the people still to
+    answer one (`runs.ts` `askProgress`). Empty when no item asks anyone."""
+    asks = [w for w in waits if w.kind in ("approval", "question")]
+    if not asks:
+        return {}
+    pending = {
+        a.id
+        for w in asks
+        if w.status == "waiting"
+        for a in w.addressees
+        if a.id not in {x.by.id for x in w.answers if x.by}
+    }
+    return {
+        "answered": sum(1 for w in asks if w.status == "completed"),
+        "waiting": sum(1 for w in asks if w.status == "waiting"),
+        "timed_out": sum(1 for w in asks if w.status == "timed_out"),
+        "people": len(pending),
+    }
+
+
+def progress_words(progress: Mapping[str, int]) -> str:
+    """A For each's count: "8 of 12 done" where items ask people, else "5 of 12"
+    (`runs.ts` `progressWords`)."""
+    return f"{progress['done']} of {progress['total']}" + (
+        " done" if "answered" in progress else ""
+    )
+
+
+def item_answer(step: StepRun, spec: Mapping[str, Any]) -> StepAnswer | None:
+    """What a For each item's ask came to, once the item succeeded (`runs.ts` `itemAnswer`).
+
+    An answer, a decline or a timeout is the item's output, so the item reads as that and
+    not as a plain success. Only an item that is an approval has one: an agent's question
+    or review is part of its work. None for any other step."""
+    wait = step.wait
+    if step.item is None or step.status != "succeeded" or wait is None:
+        return None
+    each = obj(obj(spec.get("nodes")).get(step.node))
+    if obj(each.get("do")).get("kind") != "approval":
+        return None
+    if wait.kind not in ("approval", "question") or wait.status not in ("completed", "timed_out"):
+        return None
+    if wait.status == "timed_out":
+        return StepAnswer(kind="timed_out", label="Timed out")
+    match wait.decision:
+        case "approve":
+            return StepAnswer(kind="approved", label="Approved")
+        case "reject":
+            return StepAnswer(kind="declined", label="Declined")
+        case None | "answer":
+            return StepAnswer(kind="answered", label="Answered")
+        case "otherwise":
+            return StepAnswer(kind="answered", label="Replied")
+        case choice:
+            return StepAnswer(kind="chose", label=route_label(choice))
+
+
+def answer_tally(steps: Sequence[StepRun], key: str) -> list[str]:
+    """How a For each's items answered: "2 approved", "1 timed out", "3 chose Friday"."""
+    counts: dict[tuple[str, str], int] = {}
+    for x in steps:
+        if x.item and x.key.startswith(f"{key}[") and x.answer:
+            at = (x.answer.kind, x.answer.label)
+            counts[at] = counts.get(at, 0) + 1
+    return [
+        f"{n} chose {label}" if kind == "chose" else f"{n} {label.lower()}"
+        for (kind, label), n in counts.items()
+    ]
+
+
+def project(events: Sequence[RunEvent], spec: Mapping[str, Any] | None = None) -> RunState:
+    """Fold ledger rows, oldest first, into the run's state (`runs.ts` `project`). The
+    run's `spec` says which items are approvals, whose answers read as their output."""
     s = RunState()
     by: dict[str, StepRun] = {}
 
@@ -657,17 +794,23 @@ def project(events: Sequence[RunEvent]) -> RunState:
                 )
             case "wait.posted" if st and st.wait and isinstance(d.get("sent"), dict):
                 st.wait.sent = [*st.wait.sent, d["sent"]]
+            case "wait.answered" if st and st.wait:
+                st.wait.answers = [*st.wait.answers, _answer_of(e)]
             case "wait.decided" if st and st.wait:
                 by_ = d.get("by")
                 st.wait.status, st.wait.closed_at = "completed", e.at
                 st.wait.decision = _str(d.get("decision"))
                 st.wait.decider = Person.model_validate(by_) if isinstance(by_, dict) else None
                 st.wait.answer = d.get("answer") if isinstance(d.get("answer"), dict) else None
+                if st.wait.decider is not None:
+                    st.wait.answers = [*st.wait.answers, _answer_of(e)]
             case "wait.timed_out" if st and st.wait:
                 st.wait.status, st.wait.closed_at = "timed_out", e.at
                 st.wait.decision = _str(d.get("route"))
             case _:
                 pass
+    for p in s.steps:
+        p.answer = item_answer(p, spec or {})
     for p in s.steps:
         if p.progress is None:
             continue
@@ -675,7 +818,10 @@ def project(events: Sequence[RunEvent]) -> RunState:
         p.progress = {
             "total": p.progress["total"],
             "done": sum(1 for x in items if x.status in ENDED_STEP),
-        }
+        } | ask_progress([x.wait for x in items if x.wait])
+        statuses = {x.status for x in items}
+        if p.status == "running" and "waiting" in statuses and not statuses & {"ready", "running"}:
+            p.status = "waiting"  # as `items.items_waiting` reads the run
     live = [x for x in s.steps if not x.item and x.status in ("running", "waiting", "unknown")]
     current = next((x for x in live if x.status == "unknown"), live[-1] if live else None)
     s.current_step = current.key if current else None
@@ -731,6 +877,9 @@ async def summaries(
     current = await reads.current_steps(session, [r.id for r in runs])
     cache: dict[tuple[uuid.UUID, int], dict[str, Any]] = {}
     people = await people_of(session, runs[0].tenant_id, [_triggered_by(r) for r in runs])
+    pending = await waits_store.pending_people(
+        session, [r.id for r in runs if r.status == "waiting"]
+    )
     out: list[RunSummary] = []
     for run in runs:
         steps = current.get(run.id, [])
@@ -761,6 +910,7 @@ async def summaries(
                 if run.trigger_kind == "manual" and _triggered_by(run)
                 else None,
                 redriven=run.redrive_count > 0,
+                waiting_on=len(pending[run.id]) if pending.get(run.id) else None,
             )
         )
     return out
@@ -807,7 +957,7 @@ def board_of(cards: Sequence[RunCard], stages: Sequence[str]) -> Board:
     return Board(columns=[Column(stage=n, cards=[c for c in cards if c.stage == n]) for n in names])
 
 
-def _overlay(state: RunState, run: RunRow, *, private: bool) -> RunState:
+def _overlay(state: RunState, run: RunRow, *, secret: Collection[str]) -> RunState:
     """The run row is the truth for status and cost; the ledger fills in the steps."""
     state.status = run.status
     state.waiting_reason = run.waiting_reason
@@ -817,7 +967,9 @@ def _overlay(state: RunState, run: RunRow, *, private: bool) -> RunState:
     state.failure = (
         RunFailure(
             reason=run.failure_reason or "step_failed",
-            message=PRIVATE_FAILED if private else run.failure_message or "",
+            message=PRIVATE_FAILED
+            if node_of(run.failure_step or "") in secret
+            else run.failure_message or "",
             step=run.failure_step,
         )
         if run.status in ("failed", "timed_out") and run.failure_reason
@@ -826,13 +978,25 @@ def _overlay(state: RunState, run: RunRow, *, private: bool) -> RunState:
     return state
 
 
+def _delivery_line(events: Sequence[RunEvent]) -> str | None:
+    """How the run's result post ended, in words: where the Finish's post went or why not."""
+    ended = [
+        e for e in events if e.type in ("delivery.sent", "delivery.refused", "delivery.skipped")
+    ]
+    last = next((e for e in reversed(ended) if e.data.get("kind") == "finish"), None)
+    if last is None:
+        return None
+    return "Posted" if last.type == "delivery.sent" else not_posted(last.data.get("note"))
+
+
 async def detail(
     session: AsyncSession, run: RunRow, workflow_name: str, *, private: bool = False
 ) -> RunDetail:
     events = await event_views(session, run, private=private)
-    state = _overlay(project(events), run, private=private)
-    (summary,) = await summaries(session, [run], {run.workflow_id: workflow_name})
+    secret = await _secrets(session, run) if private else frozenset[str]()
     spec = await _spec_of(session, run, {})
+    state = _overlay(project(events, spec), run, secret=secret)
+    (summary,) = await summaries(session, [run], {run.workflow_id: workflow_name})
     parent_id = run.forked_from_run_id or run.parent_run_id
     parent = (
         await runs_store.get_run(session, parent_id, tenant_id=run.tenant_id) if parent_id else None
@@ -849,7 +1013,7 @@ async def detail(
         inputs=run.inputs,
         untrusted_inputs=run.untrusted_inputs,
         parent={"id": str(parent.id), "number": parent.number} if parent else None,
-        delivery=None,
+        delivery=_delivery_line(events),
         test_options=RunTest(
             live_writes=bool(options.get("live_writes")),
             pinned=list(options.get("pinned") or {}),
@@ -907,6 +1071,8 @@ def _view(s: StepRow) -> StepView:
 
 def _inputs_of(node: Mapping[str, Any]) -> dict[str, Any]:
     body = node.get("do") or node
+    if body.get("kind") == "approval":  # what an ask said is its input
+        return {"show": body["show"]} if body.get("show") else {}
     return dict(body.get("inputs") or body.get("args") or {})
 
 
@@ -966,6 +1132,10 @@ async def step_detail(
             shown[name] = render(text, context, now=now) if context is not None else text
         except ExpressionError:
             shown[name] = None
+    asked = obj(node.get("do") or node).get("kind") == "approval" and "show" in exprs
+    if asked and (sent := await waits_store.waits_of_step(session, step.id)):
+        # What the ask said when it was sent, not the template rendered again now.
+        shown["show"] = (sent[-1].shown or {}).get("show", shown["show"])
     untrusted: list[str] = []
     for name, text in exprs.items():
         paths = [r.path for r in _refs(text)] if isinstance(text, str) else []

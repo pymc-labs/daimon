@@ -4,23 +4,42 @@ the publish it blocks."""
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+from daimon.core.authz import Subject
+from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.constants import AGENT_SKILL_CAP
+from daimon.core.lead_intake_execution import (
+    DECIDE_TOOL,
+    READ_SOURCE_TOOL,
+    RESEARCH_SUBJECT_TOOL,
+    SET_RESEARCH_TOOL,
+)
+from daimon.core.stores import agent_tool_rules
+from daimon.core.stores.agent_tool_rules import Rule
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolSafetyPolicy
 from daimon.core.workflows import service
 from daimon.core.workflows.access import Who
 from daimon.core.workflows.catalog import spec_agent_tools, tool_catalog
 from daimon.core.workflows.service import Env
 from daimon.core.workflows.spec import parse_spec
-from daimon.core.workflows.taint import Catalog, SkillPin, catalog_of, tainted_steps, tool_facts
+from daimon.core.workflows.taint import (
+    NOT_CONNECTED,
+    Catalog,
+    SkillPin,
+    catalog_of,
+    tainted_steps,
+    tool_facts,
+)
 from daimon.core.workflows.unattended import exposed_at_run
 from daimon.core.workflows.validate import validate_document, validate_spec
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.workflows import NOW, agents_with, make_world
+from mux.contracts.config import BackendConfig
 from sqlalchemy.ext.asyncio import AsyncSession
 
 FIXTURES = Path(__file__).parents[4] / "web/src/modules/workflows/fixtures/validation.json"
@@ -62,6 +81,60 @@ def test_an_action_is_classified_as_tool_safety_classifies_it() -> None:
     assert grants("github/get_pull_request") == [], "a get_ name reads"
     marked = ToolSafetyPolicy(effects={"github/get_pull_request": "write"})
     assert tool_facts(marked, "github/get_pull_request").writes, "the operator's effect wins"
+    # Daimon serves lead intake mail itself, but the mail is its sender's text.
+    assert tool_facts(OPEN_TOOL_SAFETY, READ_SOURCE_TOOL).untrusted
+    assert not tool_facts(OPEN_TOOL_SAFETY, DECIDE_TOOL).untrusted
+
+
+def test_a_step_that_decides_lead_mail_has_only_its_mail_and_an_admins_reason() -> None:
+    """Checked at publish, so no run has more: one mail of a For each, a fresh session, its
+    two tools and nothing else, and an admin's waiver for the outside mail it reads."""
+    decides: dict[str, Any] = {
+        "kind": "agent",
+        "agent": "a",
+        "instructions": "Decide this mail.",
+        "tools": [READ_SOURCE_TOOL, DECIDE_TOOL],
+        "session": "fresh",
+        "skills": ["lead-intake"],
+        "untrusted_waiver": "Each mail is decided alone.",
+    }
+
+    def codes(step: dict[str, Any], *, item: bool = True) -> list[str]:
+        node: dict[str, Any] = (
+            {"kind": "for_each", "items": "${{ inputs.mails }}", "as": "mail", "do": step}
+            if item
+            else step
+        )
+        spec = {
+            "schema": "daimon.workflow/v1",
+            "name": "Lead intake",
+            "inputs": {
+                "type": "object",
+                "required": ["mails"],
+                "properties": {"mails": {"type": "array"}},
+            },
+            "start": "each",
+            "nodes": {"each": {**node, "next": "done"}, "done": {"kind": "finish"}},
+        }
+        return sorted(p.code for p in validate_document(spec, None).errors)
+
+    assert codes(decides) == [], "it publishes, with no output of its own"
+    assert codes({**decides, "skills": None}) == ["decide_profile"], "it needs the skill"
+    assert codes(decides, item=False) == ["decide_item"]
+    assert codes({**decides, "untrusted_waiver": None}) == ["decide_waiver"]
+    for extra in (
+        {"tools": [READ_SOURCE_TOOL, DECIDE_TOOL, "crm/search"]},
+        {"builtins": "read"},
+        {"memory": "personal"},
+        {"skills": ["lead-intake", "research"]},
+        {"skills": ["research"]},
+        {"can_ask": True},
+        {"can_finish_early": True},
+        {"output": {"x": {"type": "string"}}},
+        {"session": "shared"},
+        {"session": None},
+    ):
+        assert codes({**decides, **extra}) == ["decide_profile"], extra
 
 
 def test_a_one_time_schedule_must_be_in_the_future() -> None:
@@ -87,6 +160,20 @@ async def test_a_draft_with_errors_cannot_be_published(db_session: AsyncSession)
     broken = draft.spec | {"start": "missing"}
     await service.save_draft(env, world.workflow_id, base_revision=draft.revision, spec=broken)
     with pytest.raises(service.Invalid, match="before publishing"):
+        await service.publish(env, world.workflow_id, "")
+
+
+async def test_a_step_its_channels_provider_cannot_run_is_refused_at_publish(
+    db_session: AsyncSession,
+) -> None:
+    step = {"kind": "agent", "agent": "helper", "instructions": "Do", "next": "f"}
+    world = await make_world(db_session, {"a": step, "f": {"kind": "finish"}}, "a", home="111")
+    openai = BackendConfig(backend="openai", profile="openai.persistent_workspace", model="gpt-5")
+    await set_channel_backend(db_session, channel_ref(world.tenant_id, "discord", "111"), openai)
+    await db_session.commit()
+    who = Who(world.tenant_id, world.owner, admin=True)
+    env = Env(world.sm, world.settings, who, NOW, agents_with({"helper": []}))
+    with pytest.raises(service.Invalid, match="always gives its agent a shell"):
         await service.publish(env, world.workflow_id, "")
 
 
@@ -120,6 +207,83 @@ async def test_every_validation_classes_the_agents_tools(db_session: AsyncSessio
     spec = parse_spec(draft.spec)
     run_catalog = catalog_of(OPEN_TOOL_SAFETY, tools)
     assert exposed_at_run(spec, "read", untrusted_inputs=False, catalog=run_catalog), "at run"
+
+
+async def test_a_step_warns_of_agent_tool_rules_on_the_tools_it_names(
+    db_session: AsyncSession,
+) -> None:
+    """Validation reads the agent's stored rules as its runs do and warns on each step that
+    names a tool they refuse or ask about (a tool the step refuses is not warned); an Action
+    cannot ask, so an unbound one is an error, and an approval that binds it answers the ask."""
+    crm = "https://crm.example.com/mcp"
+    on = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+    toolset: dict[str, Any] = {"type": "mcp_toolset", "mcp_server_name": "crm", "configs": []}
+    toolset["default_config"] = on
+
+    async def agents() -> list[Any]:
+        servers = [{"type": "url", "name": "crm", "url": crm}]
+        return [ma_agent(id="agent_crm", name="crm", tools=[toolset], mcp_servers=servers)]
+
+    nodes: dict[str, Any] = {
+        "work": {
+            "kind": "agent",
+            "agent": "crm",
+            "instructions": "x",
+            "tools": ["crm/search", "crm/create_deal", "crm/delete_deal"],
+            "writes": {"crm/create_deal": "ask", "crm/delete_deal": "refuse"},
+            "next": "add",
+        },
+        "add": {"kind": "action", "tool": "crm/create_deal", "next": "ok"},
+        "ok": {
+            "kind": "approval",
+            "approvers": ["owner"],
+            "binds": "bound",
+            "routes": {"approve": "bound", "reject": "f"},
+        },
+        "bound": {"kind": "action", "tool": "crm/create_deal", "next": "f"},
+        "f": {"kind": "finish"},
+    }
+    defaults = {"defaults": {"agent": "crm"}}
+    world = await make_world(db_session, nodes, "work", spec_fields=defaults)
+    ruled: list[tuple[str, Rule]] = [
+        ("search", "deny"),
+        ("create_deal", "ask"),
+        ("delete_deal", "deny"),
+    ]
+    async with world.sm.begin() as s:
+        for tool, rule in ruled:
+            await agent_tool_rules.set_rule(
+                s,
+                tenant_id=world.tenant_id,
+                agent_id="agent_crm",
+                agent_name="crm",
+                tool_key=f"crm/{tool}",
+                server_url=crm,
+                rule=rule,
+                set_by="admin",
+                actor=Subject(is_admin=True),
+            )
+    who = Who(world.tenant_id, world.owner, admin=True)
+    policy = ToolSafetyPolicy(enabled=True, agent_rules=True)
+
+    async def warned(
+        policy: ToolSafetyPolicy, *, errors: bool = False
+    ) -> list[tuple[str | None, str]]:
+        settings = world.settings.model_copy(update={"tool_safety": policy})
+        env = Env(world.sm, settings, who, NOW, agents)
+        draft = await service.get_draft(env, world.workflow_id)
+        result = await service.validate(env, world.workflow_id, draft.spec)
+        found = result.errors if errors else result.warnings
+        return [(w.node, w.message) for w in found if w.code == "agent_rule"]
+
+    assert await warned(policy) == [
+        ("work", "The agent's tool rules refuse Search"),
+        ("work", "The agent's tool rules ask before Create deal runs"),
+    ]
+    assert await warned(policy, errors=True) == [
+        ("add", "The agent's tool rules ask before Create deal runs, so bind it to an approval")
+    ], "an Action cannot ask, so an unbound one is an error"
+    assert await warned(OPEN_TOOL_SAFETY) == [], "rules that are off are not read"
 
 
 async def test_a_toolset_on_by_default_offers_its_unlisted_tools() -> None:
@@ -175,6 +339,22 @@ def test_an_agent_reading_what_earlier_runs_saved_is_exposed(root: str) -> None:
     assert tainted_steps(spec, untrusted_inputs=False) == {"a"}, f"only the reader of {root}"
 
 
+@pytest.mark.parametrize(
+    ("approvers", "tainted"), [(["${{ item }}"], {"use"}), (["editors"], set[str]())]
+)
+def test_an_item_approval_answered_by_others_taints_its_readers(
+    approvers: list[str], tainted: set[str]
+) -> None:
+    """Text from people other than the owner and editors is outside input, item by item too."""
+    ask = {"kind": "approval", "approvers": approvers, "answer": "text"}
+    nodes: dict[str, Any] = {
+        "ask": {"kind": "for_each", "items": "${{ [] }}", "do": ask, "next": "use"},
+        "use": {"kind": "agent", "instructions": "x", "inputs": {"a": "${{ steps.ask.output }}"}},
+    }
+    spec = parse_spec({"schema": "daimon.workflow/v1", "name": "T", "start": "ask", "nodes": nodes})
+    assert tainted_steps(spec, untrusted_inputs=False) == tainted, "the answers' readers"
+
+
 def test_skills_past_the_sessions_room_are_a_warning() -> None:
     """A lane's session holds every lane step's skills; past the cap the rest would drop."""
 
@@ -214,9 +394,33 @@ def test_an_action_calls_its_tool_through_the_default_agent() -> None:
     tools = {"mailer": ["web/fetch"], "reader": ["mail/list_threads"]}
     catalog = catalog_of(OPEN_TOOL_SAFETY, tools, {}, {})
     errors = [p.message for p in validate_document(spec, catalog).errors]
-    assert errors == ["mailer cannot call mail/list_threads"], f"another agent's tool: {errors}"
+    assert errors == [NOT_CONNECTED.format(server="mail")], f"another agent's tool: {errors}"
     spec["defaults"] = {"agent": "reader"}
     assert validate_document(spec, catalog).errors == [], "the default agent connects it"
+    del spec["defaults"]
+    catalog = catalog_of(OPEN_TOOL_SAFETY, tools, {}, {}, default_agent="mailer")
+    codes = [p.code for p in validate_document(spec, catalog).errors]
+    assert codes == ["not_connected"], "the workspace's default agent lacks the server"
+
+
+def test_channels_and_called_workflows_must_exist_on_the_workspace() -> None:
+    """A placeholder channel id or a called workflow that is no id here fails publish."""
+    known = "0b6e3b9e-6c8e-4a43-9a43-7f1f6f2b2a10"
+    spec: dict[str, Any] = {
+        "schema": "daimon.workflow/v1",
+        "name": "calls",
+        "home": {"channel": "<CHANNEL_ID>"},
+        "start": "a",
+        "nodes": {
+            "a": {"kind": "workflow", "workflow": "digest", "next": "b"},
+            "b": {"kind": "workflow", "workflow": str(uuid.uuid4()), "next": "c"},
+            "c": {"kind": "workflow", "workflow": known, "next": "done"},
+            "done": {"kind": "finish", "deliver": {"to": "123456789012345678"}},
+        },
+    }
+    result = validate_document(spec, None, platform="discord", workflows={known})
+    codes = sorted(f"{p.code}:{p.node or ''}" for p in result.errors)
+    assert codes == ["bad_channel:", "bad_workflow:a", "unknown_workflow:b"], codes
 
 
 def _scoped(scope: dict[str, Any]) -> dict[str, Any]:
@@ -307,6 +511,26 @@ def test_an_approval_that_times_out_back_into_the_loop_is_no_person_gate(
     assert ("loop_limit" in codes) is limited, f"{timeout}: {codes}"
 
 
+def test_a_for_each_that_asks_each_item_gates_its_loop_as_an_approval_does() -> None:
+    """A lap waits for each item's people, so the loop needs no max visits."""
+    ask = {"kind": "approval", "approvers": ["${{ item }}"]}
+    each = {"kind": "for_each", "items": "${{ ['person:a'] }}", "do": ask, "next": "more"}
+    more = {"kind": "branch", "cases": [{"when": "${{ true }}", "to": "work"}], "else": "done"}
+    spec: dict[str, Any] = {
+        "schema": "daimon.workflow/v1",
+        "name": "loop",
+        "start": "work",
+        "nodes": {
+            "work": {"kind": "agent", "agent": "a", "instructions": "Go", "next": "ask"},
+            "ask": each,
+            "more": more,
+            "done": {"kind": "finish"},
+        },
+    }
+    codes = [p.code for p in validate_document(spec, None).errors]
+    assert "loop_limit" not in codes, codes
+
+
 def _codes(run: dict[str, Any], after: dict[str, Any], home: bool = True) -> list[str]:
     raw: dict[str, Any] = {
         "schema": "daimon.workflow/v1",
@@ -356,3 +580,74 @@ def test_only_a_post_to_the_person_reads_a_personal_steps_result(
 ) -> None:
     after = {"post": {"kind": "post", "next": "done", **post}, **_DONE}
     assert _codes({"memory": "personal", "next": "post"}, after) == codes
+
+
+def test_a_budget_under_a_steps_usual_cost_and_a_short_message_input_warn() -> None:
+    """Live: a $0.03 cap stopped an agent item; a Code step's sandbox costs about $0.10."""
+    spec: dict[str, Any] = {
+        "schema": "daimon.workflow/v1",
+        "name": "cheap",
+        "inputs": {"type": "object", "properties": {"ask": {"type": "string", "maxLength": 200}}},
+        "triggers": [{"id": "m", "kind": "mention", "inputs": {"ask": "${{ message.text }}"}}],
+        "start": "each",
+        "nodes": {
+            "each": {
+                "kind": "for_each",
+                "items": "${{ [1, 2] }}",
+                "do": {"kind": "agent", "instructions": "Do", "budget_usd": 0.03},
+                "next": "code",
+            },
+            "code": {"kind": "code", "source": "print(1)", "budget_usd": 0.05, "next": "done"},
+            "done": {"kind": "finish"},
+        },
+    }
+    result = validate_document(spec, None)
+    warned = {(p.code, p.node) for p in result.warnings}
+    assert {("low_budget", "each"), ("low_budget", "code"), ("short_input", None)} <= warned
+
+
+def test_a_step_that_researches_a_lead_has_only_a_domain_and_the_web() -> None:
+    """Checked at publish, so no run has more: one lead of a For each, a fresh session, no
+    inputs, its two tools and no skills or memory, and an admin's waiver for the web."""
+    researches: dict[str, Any] = {
+        "kind": "agent",
+        "agent": "a",
+        "instructions": "Look up the company.",
+        "tools": [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL],
+        "session": "fresh",
+        "untrusted_waiver": "Each lead's company is looked up alone, by its domain only.",
+    }
+
+    def codes(step: dict[str, Any], *, item: bool = True) -> list[str]:
+        node: dict[str, Any] = (
+            {"kind": "for_each", "items": "${{ inputs.leads }}", "as": "lead", "do": step}
+            if item
+            else step
+        )
+        spec = {
+            "schema": "daimon.workflow/v1",
+            "name": "Lead research",
+            "inputs": {
+                "type": "object",
+                "required": ["leads"],
+                "properties": {"leads": {"type": "array"}},
+            },
+            "start": "each",
+            "nodes": {"each": {**node, "next": "done"}, "done": {"kind": "finish"}},
+        }
+        return sorted(p.code for p in validate_document(spec, None).errors)
+
+    assert codes(researches) == [], "it publishes, with no output of its own"
+    assert codes(researches, item=False) == ["research_item"]
+    assert codes({**researches, "untrusted_waiver": None}) == ["research_waiver"]
+    for extra in (
+        {"tools": [RESEARCH_SUBJECT_TOOL, SET_RESEARCH_TOOL, DECIDE_TOOL]},
+        {"builtins": "read"},
+        {"memory": "personal"},
+        {"skills": ["lead-intake"]},
+        {"inputs": {"mail": "${{ item }}"}},
+        {"can_ask": True},
+        {"output": {"x": {"type": "string"}}},
+        {"session": "shared"},
+    ):
+        assert "research_profile" in codes({**researches, **extra}), extra

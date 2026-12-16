@@ -74,7 +74,8 @@ from daimon.core.defaults.metadata import (
 from daimon.core.errors import TurnError
 from daimon.core.lead_intake_execution import current_intake_execution
 from daimon.core.rule_views import RoutineOrigin
-from daimon.core.tool_safety import OPEN_TOOL_SAFETY
+from daimon.core.tool_safety import OPEN_TOOL_SAFETY, ToolCall
+from daimon.core.turn.posture import PolicyApproval
 from daimon.core.turn.unattended_capabilities import StepTools
 from daimon.testing.builders import new_agent_file
 from daimon.testing.factories import make_account, make_tenant
@@ -2140,6 +2141,42 @@ async def test_a_held_fire_mounts_no_identity_server_only_in_mode_on(
     names = {server.name for server in seen["agent"].mcp_servers}
     assert ("grove" in names) is kept
     assert "daimon-mcp" in names
+
+
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_a_steps_memory_file_tools_follow_the_built_ins_guardrail(
+    run_turn: RunTurn,
+    headless_identity: HeadlessIdentity,
+    monkeypatch: pytest.MonkeyPatch,
+    allowed: bool,
+) -> None:
+    """A step's memory file tools come with no sandbox grant, yet the guardrail still decides."""
+
+    async def guardrail(*_: object) -> bool:
+        return allowed
+
+    monkeypatch.setattr("daimon.core.headless_runner._routine_builtins_allowed", guardrail)
+    postures: list[PolicyApproval] = []
+
+    def decide(base: PolicyApproval) -> PolicyApproval:
+        postures.append(base)
+        return base
+
+    await run_turn(
+        anthropic=_build_client(_idle_events()),
+        agent_id="agent_x",
+        environment_id="env_x",
+        trigger_message="brief",
+        step=headless_runner.StepTurn(
+            tools=StepTools(frozenset({"read"})),
+            decide=decide,
+            workflow_run_id=uuid.uuid4(),
+            workflow_step_id=uuid.uuid4(),
+            on_session=AsyncMock(return_value=None),
+        ),
+    )
+    read = await postures[0].decide(ToolCall(tool_use_id="t", server_name=None, tool_name="read"))
+    assert read.allow is allowed, "the memory's file tools run only where built-ins are allowed"
 
 
 async def test_a_workflow_step_session_is_stamped_and_settles_through_usage_recording(

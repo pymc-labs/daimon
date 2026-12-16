@@ -28,7 +28,7 @@ import signal
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -38,8 +38,9 @@ import httpx
 import structlog
 from anthropic import AsyncAnthropic, DefaultAsyncHttpxClient
 from cryptography.fernet import MultiFernet
-from daimon.adapters.scheduler import workflows
+from daimon.adapters.scheduler import staged, workflows
 from daimon.adapters.scheduler.boundary import scheduler_step
+from daimon.adapters.scheduler.daimon_actions import DaimonActionsClient, daimon_action_handlers
 from daimon.adapters.scheduler.settings import SchedulerSettings
 from daimon.core import tenant_retirement
 from daimon.core.billing import BillingConfig, load_billing_config
@@ -81,6 +82,7 @@ from daimon.core.github_issued_token_sweep import sweep_closed_github_issued_tok
 from daimon.core.headless_runner import run_turn
 from daimon.core.health import start_liveness_responder
 from daimon.core.hub_oauth_kv_sweep import sweep_expired_hub_oauth_kv
+from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.logging_setup import configure_logging, mark_shutting_down
 from daimon.core.long_jobs import LongJobExecutor
 from daimon.core.long_jobs_ma import ManagedLongJobPort
@@ -96,7 +98,13 @@ from daimon.core.membership import MembershipResolver
 from daimon.core.mux_compat import archive_session, retrieve_agent
 from daimon.core.observability import init_sentry
 from daimon.core.ops_events import drain_ops_events
-from daimon.core.owner_notices import build_owner_notifier, discord_owner_dm
+from daimon.core.owner_notices import (
+    OwnerDm,
+    build_owner_notifier,
+    discord_owner_dm,
+    held_discord_dm,
+    poll_owner_notices_once,
+)
 from daimon.core.pending_carry_over_sweep import sweep_stale_pending_carry_overs
 from daimon.core.pending_file_sweeper import sweep_pending_file_deletes
 from daimon.core.promo_settlement import settle_promo_credit
@@ -158,7 +166,7 @@ from daimon.core.usage_sweep import sweep_headless_usage
 from daimon.core.wizard_sweep import sweep_expired_wizard_sessions
 from daimon.core.workflows import waits as workflow_waits
 from daimon.core.workflows.action_step import ActionStepExecutor
-from daimon.core.workflows.agent_step import AgentStepExecutor, session_files
+from daimon.core.workflows.agent_step import AgentStepExecutor, session_files, skill_text
 from daimon.core.workflows.call_step import WorkflowStepExecutor
 from daimon.core.workflows.code_step import CodeStepExecutor
 from daimon.core.workflows.code_worker import ManagedCodeWorker
@@ -401,7 +409,9 @@ async def _build_fire(
 
 
 @scheduler_step
-async def _drain_pending_usage(sm: async_sessionmaker[AsyncSession], *, markup: Decimal) -> None:
+async def _drain_pending_usage(
+    sm: async_sessionmaker[AsyncSession], *, markup: Decimal, openai_project: str | None
+) -> None:
     """Re-read late OpenAI usage, then settle pending usage of profiles with no
     infrastructure charge; failures retry on the next scheduler tick (an applied row
     is never applied twice)."""
@@ -409,7 +419,9 @@ async def _drain_pending_usage(sm: async_sessionmaker[AsyncSession], *, markup: 
     from daimon.core.usage_outbox_drain import drain_pending_usage
 
     try:
-        await DURABLE_REREADS.run(sm, markup=markup, now=datetime.now(UTC))
+        await DURABLE_REREADS.run(
+            sm, markup=markup, now=datetime.now(UTC), openai_project=openai_project
+        )
     except Exception:
         log.exception("scheduler.late_usage_reread.failed")
     try:
@@ -420,7 +432,9 @@ async def _drain_pending_usage(sm: async_sessionmaker[AsyncSession], *, markup: 
 
 @scheduler_step
 async def _sweep_pending_files(
-    client: AsyncAnthropic, sm: async_sessionmaker[AsyncSession]
+    client: AsyncAnthropic,
+    sm: async_sessionmaker[AsyncSession],
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> None:
     """Drain the Files-API TTL queue once. Boundary catch: a sweep failure must
     not kill the scheduler loop — the failing rows stay queued for the next tick.
@@ -428,22 +442,27 @@ async def _sweep_pending_files(
     Running every tick is fine: the sweeper no-ops when nothing is due.
     """
     try:
-        await sweep_pending_file_deletes(client, sm, now=datetime.now(UTC))
+        await sweep_pending_file_deletes(
+            client, sm, now=datetime.now(UTC), legacy_anthropic=legacy_anthropic
+        )
     except anthropic.APIError as error:
         log.exception("scheduler.sweep.failed", causes=backend_refusal_causes(error))
 
 
 @scheduler_step
 async def _sweep_privacy_deletes(
-    client: AsyncAnthropic, sm: async_sessionmaker[AsyncSession], settings: Settings
+    client: AsyncAnthropic,
+    sm: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> None:
     """Retry failed account erasures and retired tenants' upstream cleanup."""
     try:
-        await sweep_privacy_session_deletes(client, sm)
+        await sweep_privacy_session_deletes(client, sm, legacy_anthropic=legacy_anthropic)
     except Exception:
         log.exception("scheduler.privacy_delete_sweep.failed")
     try:
-        await tenant_retirement.sweep(client, sm, settings)
+        await tenant_retirement.sweep(client, sm, settings, legacy_anthropic=legacy_anthropic)
     except Exception:
         log.exception("scheduler.tenant_retirement_sweep.failed")
 
@@ -454,18 +473,30 @@ async def _sweep_headless_usage(
     sm: async_sessionmaker[AsyncSession],
     *,
     markup: Decimal,
+    legacy_anthropic: AsyncAnthropic | None = None,
 ) -> None:
     """Settle the headless sends nobody polled to the end, once. Boundary catch:
     a failure must not kill the scheduler — idempotent recording means the next
     pass re-reads and records anything missed.
     """
     try:
-        await sweep_headless_usage(client, sm, markup=markup)
+        await sweep_headless_usage(client, sm, markup=markup, legacy_anthropic=legacy_anthropic)
     except (anthropic.APIError, SQLAlchemyError) as error:
         # Named boundary: a sweep failure (upstream MA error OR a DB write that
         # trips a constraint, e.g. a stray foreign-tenant session) must not kill
         # the sweep loop. Idempotent recording means the next pass retries.
         log.exception("scheduler.usage_sweep.failed", causes=backend_refusal_causes(error))
+
+
+@scheduler_step
+async def _send_held_owner_notices(
+    sm: async_sessionmaker[AsyncSession], discord_dm: OwnerDm | None
+) -> None:
+    """Tell the Discord owners of runs an update cut short, held while the last scheduler
+    stopped; Slack and Teams adapters send their own (`owner_notices._HELD`). `discord_dm`
+    asks again whether Daimon may DM the owner (`held_discord_dm`)."""
+    if discord_dm is not None:
+        await poll_owner_notices_once(sm, platform="discord", send=discord_dm)
 
 
 @scheduler_step
@@ -1404,6 +1435,7 @@ async def _run_loops(
     stop_event: asyncio.Event,
     workflow_loops: Callable[[], Awaitable[None]] | None = None,
     retention_sweep: Callable[[], Awaitable[None]] | None = None,
+    staged_loops: Sequence[Callable[[], Awaitable[None]]] = (),
 ) -> None:
     """Run routine dispatch, housekeeping and upstream sweeps on separate loops until stopped.
 
@@ -1428,7 +1460,8 @@ async def _run_loops(
     unfinished session keeps its settle request. Dispatch, housekeeping and GitHub
     sessions finish their pass, and a GitHub pass ends at the next session. An
     uncaught error in any loop ends all loops.
-    `workflow_loops` runs until `stop_event` on its own intervals.
+    `workflow_loops` runs until `stop_event` on its own intervals. Each of `staged_loops`
+    (`staged.LOOPS`) runs on its own loop and is cancelled on stop.
     """
     async with asyncio.TaskGroup() as loops:
         # Not cancelled on stop: each ends after the pass in flight.
@@ -1469,6 +1502,12 @@ async def _run_loops(
                     )
                 )
             )
+        background.extend(
+            loops.create_task(
+                _repeat_until_stopped(step, interval_s=interval_s, stop_event=stop_event)
+            )
+            for step in staged_loops
+        )
         if usage_sweep is not None:
             background.append(
                 loops.create_task(
@@ -1564,6 +1603,11 @@ async def run(
     # platform's health check restarts the process. Started after the lock so
     # only the active scheduler serves the check; closed in the finally below.
     health_server = await start_liveness_responder(scheduler_settings.health_port)
+    # Sessions left in the previous Anthropic workspace: read, settled and deleted there.
+    legacy_clients = contextlib.AsyncExitStack()
+    legacy_anthropic = await legacy_clients.enter_async_context(
+        open_legacy_client(settings.anthropic)
+    )
 
     deployment_default = parse_deployment_default(settings.defaults_root)
     resolver_cache = new_resolver_cache()
@@ -1575,18 +1619,23 @@ async def run(
         deployment_default=deployment_default,
         resolver_cache=resolver_cache,
         billing_config=billing_config,
+        legacy_anthropic=legacy_anthropic,
+    )
+    discord_dm = (
+        discord_owner_dm(settings.discord.bot_token.get_secret_value())
+        if settings.discord is not None
+        else None
     )
     notify_owner = build_owner_notifier(
         sm=sm,
         settings=settings,
         anthropic=client,
-        discord_dm=discord_owner_dm(settings.discord.bot_token.get_secret_value())
-        if settings.discord is not None
-        else None,
+        discord_dm=discord_dm,
         membership=DiscordRestMembershipResolver(settings.discord.bot_token.get_secret_value())
         if settings.discord is not None
         else None,
     )
+    held_dm = held_discord_dm(sm, settings, discord_dm) if discord_dm is not None else None
     fire = await _build_fire(
         client=client,
         sm=sm,
@@ -1629,8 +1678,19 @@ async def run(
                 lane_turn,
                 tool_client,
                 collect_files=functools.partial(session_files, client),
+                skill_text=functools.partial(skill_text, client),
             ),
-            "action": ActionStepExecutor(sm, settings, tool_client),
+            "action": ActionStepExecutor(
+                sm,
+                settings,
+                DaimonActionsClient(
+                    tool_client,
+                    # Lead intake's actions need the deployment's keys; without them none runs.
+                    daimon_action_handlers(sm, settings, push_resync_fernet, client, resolver_cache)
+                    if push_resync_fernet is not None
+                    else {},
+                ),
+            ),
             "workflow": WorkflowStepExecutor(sm, settings),
             "post": PostStepExecutor(sm),
             "code": CodeStepExecutor(
@@ -1669,15 +1729,22 @@ async def run(
                 wait_for_completion=True,
                 notify_owner=notify_owner,
             )
+            await _send_held_owner_notices(sm, held_dm)
             await _sweep_long_jobs(long_jobs)
             await _sweep_compute(compute)
             await _poll_compute_tasks(compute)
-            await _drain_pending_usage(sm, markup=settings.billing.markup)
-            await _sweep_pending_files(client, sm)
-            await _sweep_privacy_deletes(client, sm, settings)
+            await _drain_pending_usage(
+                sm,
+                markup=settings.billing.markup,
+                openai_project=settings.channel_openai_project,
+            )
+            await _sweep_pending_files(client, sm, legacy_anthropic)
+            await _sweep_privacy_deletes(client, sm, settings, legacy_anthropic)
             await _usage_sweep_once(
                 enabled=scheduler_settings.usage_sweep_enabled,
-                sweep=lambda: _sweep_headless_usage(client, sm, markup=settings.billing.markup),
+                sweep=lambda: _sweep_headless_usage(
+                    client, sm, markup=settings.billing.markup, legacy_anthropic=legacy_anthropic
+                ),
             )
             await _sweep_wizard_sessions(sm)
             await _sweep_secret_shares(sm)
@@ -1722,9 +1789,14 @@ async def run(
             )
 
         async def housekeeping() -> None:
+            await _send_held_owner_notices(sm, held_dm)
             await _sweep_long_jobs(long_jobs)
-            await _drain_pending_usage(sm, markup=settings.billing.markup)
-            await _sweep_pending_files(client, sm)
+            await _drain_pending_usage(
+                sm,
+                markup=settings.billing.markup,
+                openai_project=settings.channel_openai_project,
+            )
+            await _sweep_pending_files(client, sm, legacy_anthropic)
             await _sweep_wizard_sessions(sm)
             await _sweep_secret_shares(sm)
             await _sweep_slack_event_dedup(sm)
@@ -1763,10 +1835,12 @@ async def run(
             )
 
         async def usage_sweep() -> None:
-            await _sweep_headless_usage(client, sm, markup=settings.billing.markup)
+            await _sweep_headless_usage(
+                client, sm, markup=settings.billing.markup, legacy_anthropic=legacy_anthropic
+            )
 
         async def privacy_sweep() -> None:
-            await _sweep_privacy_deletes(client, sm, settings)
+            await _sweep_privacy_deletes(client, sm, settings, legacy_anthropic)
 
         async def retention_sweep_loop() -> None:
             await _sweep_retention(sm, settings)
@@ -1790,6 +1864,10 @@ async def run(
                 workflow_loops=lambda: _workflow_loops(
                     workflow_engine, stop_event=stop_event, db=engine
                 ),
+                staged_loops=[
+                    functools.partial(staged.run_staged_loop, loop, sm, settings)
+                    for loop in staged.LOOPS
+                ],
             )
 
         return 0
@@ -1815,6 +1893,7 @@ async def run(
         except Exception:
             log.exception("advisory unlock failed")
         await lock_conn.close()
+        await legacy_clients.aclose()
         await client.close()
         await drain_outcomes()
         await drain_ops_events()

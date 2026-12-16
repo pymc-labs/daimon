@@ -7,7 +7,6 @@ from collections.abc import Mapping
 from typing import Any
 
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.monitoring import MonitoringNotice
 from daimon.core.stores.domain import WebMessageRow, WebThreadRow
 from pydantic import BaseModel
 
@@ -84,10 +83,6 @@ def session_json(
         "running": running,
         "artifact": None if title is None else {"id": str(page), "title": title},
     }
-
-
-def notice_json(notice: MonitoringNotice) -> dict[str, str]:
-    return {"line": notice.line, "help": notice.help}
 
 
 def message_json(row: WebMessageRow) -> dict[str, Any]:

@@ -8,10 +8,12 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import structlog
+from daimon.core._models import DiscordChannelAudience
 from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
 from daimon.core.stores import audience_facts as store
 from daimon.core.stores.audience_facts import StoredRoom
 from daimon.testing.factories import make_tenant
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 NOW = datetime(2026, 5, 1, tzinfo=UTC)
@@ -19,6 +21,7 @@ LATER = NOW + timedelta(seconds=30)
 OPEN = RoomFacts(False, False, 0, 0)
 CONTAINED = RoomFacts(True, False, 2, 0)
 NARROW = RoomFacts(False, True, 0, 4)
+MARKED = RoomFacts(False, False, 2, 0, team_by_mark=True)
 
 
 async def _publish(session: AsyncSession, tenant_id: uuid.UUID, *, at: datetime = NOW) -> int:
@@ -29,6 +32,7 @@ async def _publish(session: AsyncSession, tenant_id: uuid.UUID, *, at: datetime 
             "1": StoredRoom(OPEN),
             "2": StoredRoom(CONTAINED),
             "3": StoredRoom(NARROW),
+            "4": StoredRoom(MARKED),
             "9": StoredRoom(UNKNOWN_FACTS),
         },
         now=at,
@@ -65,13 +69,19 @@ async def test_a_published_set_is_read_per_room_and_unknown_rooms_are_not_writte
     assert await _read(db_session, tenant.id, "3") == RoomFacts(False, True)
     assert await _read(db_session, tenant.id, "9") == UNKNOWN_FACTS
     assert await _read(db_session, tenant.id, "404") == UNKNOWN_FACTS, "no row is unknown"
-    assert [
-        r.channel_id for r in await store.list_channel_facts(db_session, tenant_id=tenant.id)
-    ] == [
-        "1",
-        "2",
-        "3",
-    ]
+    assert await _read(db_session, tenant.id, "4") == RoomFacts(False, False, team_by_mark=True)
+    listed = await store.list_channel_facts(db_session, tenant_id=tenant.id)
+    assert [r.channel_id for r in listed] == ["1", "2", "3", "4"]
+    assert [r.team_by_mark for r in listed] == [False, False, False, True]
+    rows = await store.read_channel_rows(
+        db_session, tenant_id=tenant.id, channel_ids=["1", "2", "3", "4"], now=LATER
+    )
+    assert rows == {
+        "1": (False, False, False),
+        "2": (True, False, False),
+        "3": (False, True, False),
+        "4": (False, False, True),
+    }
 
 
 async def test_a_server_with_no_state_is_unknown(db_session: AsyncSession) -> None:
@@ -148,6 +158,85 @@ async def test_renewal_extends_only_its_own_fresh_set_and_never_revives_a_lapsed
     assert await _read(db_session, replaced.id, "1", later) == UNKNOWN_FACTS, "not its own set"
 
 
+async def _rows(
+    session: AsyncSession, tenant_id: uuid.UUID
+) -> dict[tuple[str, int], tuple[bool, bool, bool, datetime]]:
+    """Every room row of the server, of any generation: what a write left behind."""
+    rows = await session.execute(
+        select(DiscordChannelAudience).where(DiscordChannelAudience.tenant_id == tenant_id)
+    )
+    return {
+        (r.channel_id, r.generation): (r.contained, r.narrow, r.team_by_mark, r.computed_at)
+        for r in rows.scalars()
+    }
+
+
+async def test_closing_rooms_in_place_keeps_the_set_and_only_ever_closes(
+    db_session: AsyncSession,
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="3014")
+    generation = await _publish(db_session, tenant.id)
+
+    assert await store.close_rooms(
+        db_session,
+        tenant_id=tenant.id,
+        generation=generation,
+        rows={
+            "1": (True, False, False),  # closes
+            "2": (False, False, False),  # asks to open: stays contained
+            "4": (False, False, False),  # loses its mark
+            "77": (True, True, False),  # no row: none is added
+        },
+        removed=["3"],
+        now=LATER,
+    )
+    status = await store.read_status(db_session, tenant_id=tenant.id, now=LATER)
+    assert status is not None and status.usable
+    assert status.generation == generation, "the same set"
+    assert status.fresh_until == NOW + timedelta(seconds=180)
+    assert await _read(db_session, tenant.id, "1") == RoomFacts(True, False)
+    assert await _read(db_session, tenant.id, "2") == RoomFacts(True, False)
+    assert await _read(db_session, tenant.id, "3") == UNKNOWN_FACTS, "removed: unknown"
+    assert await _read(db_session, tenant.id, "4") == RoomFacts(False, False)
+    assert await _read(db_session, tenant.id, "77") == UNKNOWN_FACTS
+    rows = await _rows(db_session, tenant.id)
+    assert sorted(rows) == [("1", generation), ("2", generation), ("4", generation)]
+    assert rows[("1", generation)][3] == LATER, "computed_at moves with the close"
+
+    later = LATER + timedelta(seconds=180)
+    assert await store.renew_fresh_until(
+        db_session, tenant_id=tenant.id, generation=generation, fresh_until=later, now=LATER
+    ), "renewal carries on with the same set"
+    assert await _read(db_session, tenant.id, "1", NOW + timedelta(seconds=200)) == RoomFacts(
+        True, False
+    )
+
+
+@pytest.mark.parametrize("after", ["retired", "replaced", "never_published"])
+async def test_closing_rooms_writes_nothing_unless_its_set_still_stands(
+    db_session: AsyncSession, after: str
+) -> None:
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="3015")
+    generation = 1
+    if after != "never_published":
+        generation = await _publish(db_session, tenant.id)
+    if after == "retired":
+        await store.retire_facts(db_session, tenant_id=tenant.id, now=NOW)
+    elif after == "replaced":
+        await _publish(db_session, tenant.id, at=LATER)
+    before = await _rows(db_session, tenant.id)
+
+    assert not await store.close_rooms(
+        db_session,
+        tenant_id=tenant.id,
+        generation=generation,
+        rows={"1": (True, True, False)},
+        removed=["2"],
+        now=LATER,
+    )
+    assert await _rows(db_session, tenant.id) == before, "nothing written"
+
+
 async def test_an_uncached_thread_takes_contained_from_its_parent_and_is_narrow(
     db_session: AsyncSession,
 ) -> None:
@@ -157,6 +246,8 @@ async def test_an_uncached_thread_takes_contained_from_its_parent_and_is_narrow(
     assert await _read(db_session, tenant.id, "70", parent_id="2") == RoomFacts(True, True)
     assert await _read(db_session, tenant.id, "70", parent_id="1") == RoomFacts(False, True)
     assert await _read(db_session, tenant.id, "70", parent_id="404") == UNKNOWN_FACTS
+    # A thread of a marked room is not team by mark: it is narrow, and the parent is not contained.
+    assert await _read(db_session, tenant.id, "70", parent_id="4") == RoomFacts(False, True)
 
 
 async def test_a_public_thread_with_no_row_takes_both_facts_from_its_parent(
@@ -172,18 +263,44 @@ async def test_a_public_thread_with_no_row_takes_both_facts_from_its_parent(
     assert await public("1") == RoomFacts(False, False)
     assert await public("2") == RoomFacts(True, False)
     assert await public("3") == RoomFacts(False, True)
+    assert await public("4") == RoomFacts(False, False, team_by_mark=True), "the mark follows"
     assert await public("404") == UNKNOWN_FACTS, "a parent with no row stays unknown"
     # Private (public_thread False): contained from the parent, always narrow.
     assert await _read(db_session, tenant.id, "70", parent_id="1") == RoomFacts(False, True)
+
+
+async def test_a_place_and_the_mark_that_keeps_it_from_contained_come_from_one_read(
+    db_session: AsyncSession,
+) -> None:
+    """A thread never takes its room's mark, but the mark is why it is not contained. The
+    signed room needs both, of one generation."""
+    tenant = await make_tenant(db_session, platform="discord", workspace_id="3010")
+    await _publish(db_session, tenant.id)
+
+    async def marked(channel: str, parent: str | None = None, public: bool = False) -> bool:
+        _, by_mark = await store.read_place_facts(
+            db_session, tenant_id=tenant.id, channel_id=channel, now=NOW,
+            parent_id=parent, public_thread=public,
+        )  # fmt: skip
+        return by_mark
+
+    assert await marked("4"), "the room itself"
+    assert await marked("70", "4"), "a thread with no row, private or of unknown kind"
+    assert await marked("70", "4", public=True), "a public thread with no row"
+    assert await marked("1", "4"), "a stored place under the marked room"
+    assert not await marked("1") and not await marked("70", "1") and not await marked("70", "404")
 
 
 async def test_retiring_writes_nothing_for_a_server_without_facts(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session, platform="discord", workspace_id="3009")
-    await store.retire_facts(db_session, tenant_id=tenant.id, now=NOW)
+    assert not await store.retire_facts(db_session, tenant_id=tenant.id, now=NOW)
 
     assert await store.read_status(db_session, tenant_id=tenant.id, now=NOW) is None
+    await _publish(db_session, tenant.id)
+    assert await store.retire_facts(db_session, tenant_id=tenant.id, now=NOW), "withdrawn"
+    assert not await store.retire_facts(db_session, tenant_id=tenant.id, now=NOW), "once"
     await _publish(db_session, tenant.id)
     await store.mark_all_unknown(db_session, now=LATER)
     assert await _read(db_session, tenant.id, "1") == UNKNOWN_FACTS

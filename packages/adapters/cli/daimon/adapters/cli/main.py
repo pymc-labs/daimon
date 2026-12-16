@@ -18,6 +18,7 @@ from daimon.adapters.cli.commands.channels import channels_app
 from daimon.adapters.cli.commands.config import config_app
 from daimon.adapters.cli.commands.context_provider import context_provider_app
 from daimon.adapters.cli.commands.crypto import crypto_app
+from daimon.adapters.cli.commands.cutover import cutover_app
 from daimon.adapters.cli.commands.defaults import defaults_app
 from daimon.adapters.cli.commands.deployment import deployment_app
 from daimon.adapters.cli.commands.dm import dm_app
@@ -38,6 +39,7 @@ from daimon.adapters.cli.commands.selfhosted import selfhosted_app
 from daimon.adapters.cli.commands.sessions import sessions_app
 from daimon.adapters.cli.commands.skills import skills_app
 from daimon.adapters.cli.commands.smoke import smoke_command
+from daimon.adapters.cli.commands.spaces import spaces_app
 from daimon.adapters.cli.commands.support import support_app
 from daimon.adapters.cli.commands.tags import tags_app
 from daimon.adapters.cli.commands.tenants import tenants_app
@@ -87,6 +89,9 @@ app.add_typer(tags_app, name="tags")
 app.add_typer(features_app, name="features")
 app.add_typer(dm_app, name="dm")
 app.add_typer(support_app, name="support")
+# Filled by their own modules, hidden until they have commands.
+app.add_typer(spaces_app, name="spaces")
+app.add_typer(cutover_app, name="cutover")
 app.command("run")(run_command)
 app.command("smoke")(smoke_command)
 

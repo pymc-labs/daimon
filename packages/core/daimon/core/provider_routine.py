@@ -24,13 +24,13 @@ from daimon.core.routine_provider import routine_thread_id
 from daimon.core.routine_sandbox import RoutineSandbox, builtins_allowed, provider_run_matches_pin
 from daimon.core.rule_views import RoutineOrigin, routine_destination_channel
 from daimon.core.stores.domain import Role
-from daimon.core.turn.admission import Admission, admit
+from daimon.core.turn.admission import Admission, admit, counterpart_pin
 from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.prepare import bind_session
-from daimon.core.turn.run import run_prepared_turn
+from daimon.core.turn.run import run_prepared_turn, turn_output_runtime
 from daimon.core.turn.state import TurnState, extract_final_response
 from daimon.core.turn.unattended import is_provider_turn
 from daimon.core.turn_hold import RequesterOrg, TurnHold
@@ -65,7 +65,7 @@ _PERSON_FACING: frozenset[str] = frozenset(
 
 def refusal_text(error: AdmissionDenied) -> str | None:
     """What a refused routine shows its owner: a person-facing detail, else None (its reason)."""
-    return str(error) if error.detail in _PERSON_FACING else None
+    return error.detail if error.detail in _PERSON_FACING else None
 
 
 _ROUTINE_SCOPE = f"{CHANNEL_SCOPE_PREFIX}routine:"
@@ -147,6 +147,7 @@ async def admit_provider_routine(
     hold: TurnHold | None = None,
     origin_place: RoutineOrigin | None = None,
     refusal: str = SHELL_NEEDS_SANDBOX,
+    step: Callable[[Admission], Admission] | None = None,
 ) -> Admission:
     """Admit the fire as its owner, for the routine's agent, on the place's provider:
     a thread destination's kept one, else its channel's or agent's.
@@ -154,7 +155,9 @@ async def admit_provider_routine(
     Refused unless it runs on another provider: a place that now answers on Claude
     takes its routine through Managed Agents on the next fire, never through here.
     `sandbox` is read by `with_routine_sandbox`; `hold` and `origin_place` place it
-    as `headless_runner` places a Claude fire (`at_fire_place`).
+    as `headless_runner` places a Claude fire (`at_fire_place`). `step` applies a workflow
+    step's skills. Each of these changes the prepared target, so the native
+    counterpart admission pinned is read again for the fire as it runs (`counterpart_pin`).
     """
     admission = await admit(
         deps,
@@ -177,9 +180,23 @@ async def admit_provider_routine(
     if not is_provider_turn(admission):
         raise AdmissionDenied(reason="backend_unsupported")
     admission = at_fire_place(admission, hold=hold, origin_place=origin_place)
-    return await with_routine_sandbox(
+    admission = await with_routine_sandbox(
         deps, admission, sandbox, tenant_id=row.tenant_id, platform=platform, refusal=refusal
     )
+    if step is not None:
+        admission = step(admission)
+    if admission.backend_counterpart is None:
+        return admission
+    pinned = await counterpart_pin(
+        deps,
+        admission,
+        tenant_id=row.tenant_id,
+        platform=platform,
+        external_user_id=owner,
+        thread_id=routine_scope_channel(row),
+        now=datetime.now(UTC),
+    )
+    return replace(admission, backend_counterpart=pinned)
 
 
 def at_fire_place(
@@ -247,13 +264,15 @@ async def run_provider_routine(
     reuse_existing: bool = False,
     on_session: Callable[[str], Awaitable[None]] | None = None,
     on_render: Callable[[TurnState], Awaitable[None]] | None = None,
+    on_outputs: Callable[[OutputRuntime | None], Awaitable[None]] | None = None,
 ) -> ProviderRoutineRun:
     """Run the admitted fire once, unattended, in the routine's own scope.
 
     Each fire replaces that scope's session, so a run starts fresh, as a Managed
     Agents fire does, and a routine keeps one binding. A failed turn raises its error.
     A workflow step runs in its lane's scope (`scope_id`), continued with
-    `reuse_existing`; `on_session` gets the provider session before the turn sends.
+    `reuse_existing`; `on_session` gets the provider session before the turn sends, then
+    `on_outputs` its outputs as they stand.
     """
     scope_id = scope_id or routine_scope_thread(routine_id)
     deadline = turn_deadline(now=datetime.now(UTC), ceiling_s=admission.turn_ceiling_s)
@@ -268,6 +287,10 @@ async def run_provider_routine(
         reuse_existing=reuse_existing,
         deadline=deadline,
     )
+    # The snapshot first: a successor that finds the session id resumes with it saved.
+    if on_outputs is not None:
+        sid = prepared.ma_session_id
+        await on_outputs(turn_output_runtime(deps, admission, sid, prepared, tenant_id=tenant_id))
     if on_session is not None:
         ref = prepared.session_ref
         await on_session(ref.id if ref is not None else prepared.ma_session_id)

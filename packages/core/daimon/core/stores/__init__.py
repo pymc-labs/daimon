@@ -8,6 +8,7 @@ callers own the transaction boundary.
 from __future__ import annotations
 
 from typing import Any
+from uuid import UUID
 
 from daimon.core.errors import StoreError
 from daimon.core.stores import (
@@ -19,13 +20,14 @@ from daimon.core.stores import (
     thread_sessions,
     turn_card_intents,
 )
-from sqlalchemy import Result, Select, inspect
+from sqlalchemy import Result, Select, inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.util import find_tables
 
 __all__ = [
     "domain",
     "identity",
+    "locked_batch_ids",
     "check_persisted_read",
     "read_persisted_columns",
     "UnflushedReadState",
@@ -35,6 +37,19 @@ __all__ = [
     "thread_sessions",
     "turn_card_intents",
 ]
+
+
+def locked_batch_ids(due: Select[tuple[UUID]], limit: int) -> Select[tuple[UUID]]:
+    """Lock one batch for an UPDATE from an ordered SELECT of ids.
+
+    A nested loop can rerun a locking subquery for each target row, skipping
+    rows the UPDATE already changed and picking up more. Materialize the ids
+    so the limit applies to the whole statement.
+    """
+    batch = (
+        due.limit(limit).with_for_update(skip_locked=True).cte("batch").prefix_with("MATERIALIZED")
+    )
+    return select(batch.c.id)
 
 
 class UnflushedReadState(StoreError):

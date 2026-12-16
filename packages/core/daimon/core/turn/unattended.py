@@ -45,9 +45,11 @@ from daimon.core.defaults.metadata import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_tool_annotations import (
     RelayCatalogues,
+    RelayToken,
     agent_mcp_token_for,
     mcp_annotation_lookup,
     no_mcp_token,
+    session_relay_token,
     tenant_relay_catalogues,
 )
 from daimon.core.membership_subject import resolve_subject
@@ -85,6 +87,7 @@ if TYPE_CHECKING:
     from daimon.core.access_policy import TenantAccessPolicy
     from daimon.core.authz import AgentRef, Subject
     from daimon.core.membership import MembershipResolver
+    from daimon.core.routine_approval import ApprovalCheck
     from daimon.core.routine_sandbox import RoutineSandbox
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.core.turn.admission import Admission
@@ -342,14 +345,14 @@ def session_annotations(
     fernet: MultiFernet | None = None,
     agent_id: uuid.UUID | None = None,
     relays: RelayCatalogues | None = None,
+    relay_token: RelayToken | None = None,
 ) -> AnnotationLookup | None:
     """Bind trusted catalogues and credentials to the session being executed."""
     if not policy.enabled or not policy.trusted_annotations:
         return None
     return mcp_annotation_lookup(
-        server_urls={
-            s.name: s.url for s in session.agent.mcp_servers if s.name in policy.trusted_annotations
-        },
+        server_urls={s.name: s.url for s in session.agent.mcp_servers},
+        trusted=policy.trusted_annotations,
         token_for=agent_mcp_token_for(
             session_factory,
             fernet=fernet,
@@ -360,6 +363,7 @@ def session_annotations(
         if session_factory is not None and tenant_id is not None
         else no_mcp_token,
         relays=relays,
+        relay_token=relay_token,
     )
 
 
@@ -377,8 +381,10 @@ def unattended_posture(
     entry_point: UnattendedEntryPoint | None = None,
     routine_sandbox_tools: bool = False,
     relays: RelayCatalogues | None = None,
+    relay_token: RelayToken | None = None,
     step_tools: StepTools | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    routine_approval: ApprovalCheck | None = None,
 ) -> PolicyApproval:
     """How an unattended turn on `session` answers its pauses.
 
@@ -393,6 +399,7 @@ def unattended_posture(
     can be opted in. `owner_tools` are protected tools whose owner a verified rule counts
     as present (`compute_sessions.agent_chat_owner`); every deny and ask still decides
     them, and the session keeps asking on each, so this posture sees every call.
+    `routine_approval` is a routine fire's approved writes (`daimon.core.routine_approval`).
     """
     posture = PolicyApproval(
         decide=unattended_decider(
@@ -413,6 +420,7 @@ def unattended_posture(
             else None,
             daimon_rules=True,
             owner_tools=owner_tools,
+            routine_approval=routine_approval,
             annotations_for=annotations_for
             or session_annotations(
                 policy,
@@ -422,6 +430,7 @@ def unattended_posture(
                 fernet=fernet,
                 agent_id=agent_id,
                 relays=relays,
+                relay_token=relay_token,
             ),
         )
     )
@@ -620,6 +629,15 @@ async def dm_session_authority(
         )
         if deps.settings is not None
         else None,
+        relay_token=session_relay_token(
+            deps.anthropic,
+            vault_ids=actual.vault_ids,
+            account_id=admission.account_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=actual.agent.id),
+            jwt_secret=deps.mcp.jwt_secret,
+            sessionmaker=deps.sessionmaker,
+            scope=scope,
+        ),
     )
 
     async def gate() -> None:

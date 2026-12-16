@@ -14,6 +14,7 @@ from uuid import UUID
 import discord
 import pytest
 from daimon.core.confirmation import ApprovedConfirmation, ConfirmationPrompt
+from daimon.core.discord_card import component_text
 from daimon.core.posted_controls import lifecycle
 from daimon.testing.recorded_effects import Recording
 from slack_sdk.errors import SlackApiError
@@ -59,8 +60,8 @@ def _json(value):
 def _refusal(*args, **kwargs):
     """A refusal's words and delivery; its words moved from plain text into a card."""
     words = [*args, *(kwargs.pop(key) for key in ("text", "content") if key in kwargs)]
-    embed = kwargs.pop("embed", None)
-    words += [embed.description] if embed is not None else []
+    if isinstance(kwargs.get("view"), discord.ui.LayoutView):
+        words += component_text(kwargs.pop("view").to_components())
     words += [card["fallback"] for card in kwargs.pop("attachments", None) or []]
     for styling in ("mrkdwn", "parse"):
         kwargs.pop(styling, None)

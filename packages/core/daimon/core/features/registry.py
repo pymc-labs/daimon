@@ -235,6 +235,7 @@ _BUILTIN_WORDS: Final[Mapping[str, tuple[str, str]]] = {
 """Each built-in tool's name and what it lets the agent do."""
 
 
+_READ_KEPT: Final = " A conversation with skills keeps it until /new, as skills need it."
 _SEARCH_BILLING: Final = (
     " Each search is billed at the provider's list price, past any free allowance."
 )
@@ -252,8 +253,9 @@ def _builtin(tool: str) -> FeatureSpec:
         tiers=("deployment", "workspace", "agent", "channel", "thread"),
         binds="session_mutable",
         doc=(
-            f"The agent can {does}. Off removes it here; On never gives more than the "
-            "agent's own tool settings allow. Applies from the next message."
+            f"The agent can {does}. Off removes it here; On never exceeds the agent's own "
+            "tool settings. Applies from the next message."
+            + (_READ_KEPT if tool == "read" else "")
             + (_SEARCH_BILLING if tool == "web_search" else "")
         ),
         page="features.md#" + name.lower().replace(" ", "-"),
@@ -273,9 +275,9 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment", "workspace", "agent"),
         binds="provision",
         doc=(
-            "Instructions at the top of the agent's prompt on where its keys, repo, memory and "
-            "files are and what it may share. Off leaves the agent's own prompt and the safety "
-            "rules. Applies the next time the agent is saved."
+            "Instructions atop the agent's prompt: where its keys, repo, memory and files are"
+            " and what it may share. Off leaves its own prompt and the safety rules. Applies "
+            "when the agent is next saved."
         ),
         platforms=EVERY_PLATFORM,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
@@ -292,9 +294,9 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment", "workspace", "agent", "channel", "thread"),
         binds="turn",
         doc=(
-            "The agent knows about the web app: messages, routine runs and tool results carry "
-            "its address and the pages it may link to, its invite and access tools are offered, "
-            "and Daimon's cards show buttons into it. Off leaves it out."
+            "The agent knows the web app: messages, routine runs and tool results carry its "
+            "address and linkable pages, it gets the invite and access tools, and cards show "
+            "buttons into it. Off leaves it out."
         ),
         platforms=EVERY_PLATFORM,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
@@ -562,6 +564,32 @@ def _shown(
     )
 
 
+_STAGED: Final[Mapping[str, str]] = {"on": "On", "shadow": "Report only", "off": "Off"}
+
+
+def _staged(
+    key: str, name: str, doc: str, *, page: str, category: Category = "capabilities"
+) -> FeatureSpec:
+    """A staged switch: Off, then Report only, then On, for the whole server or one workspace.
+    Off by default and a server admin's call. Its tools (`daimon.core.staged_tools`) are offered
+    only at On (`hides_tools`); Report only works out what On would do and changes nothing.
+    `doc` stays a few words: the generated `docs/features.md` has a word budget."""
+    return FeatureSpec(
+        key=key,
+        name=name,
+        category=category,
+        effect="capability",
+        values=_STAGED,
+        default="off",
+        tiers=("deployment", "workspace"),
+        binds="session_mutable",
+        doc=doc,
+        page=page,
+        platforms=EVERY_PLATFORM,
+        authority=_SERVER_ADMIN,
+    )
+
+
 _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
     FeatureSpec(
         key="thread_naming",
@@ -626,6 +654,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         "⏳ while the agent works, then ✅ first however it ended, and 📨 instead of a notice on a "
         "queued message. Off shows 👀, and ✅ only with Completion pings.",
         page="features.md#status-reactions",
+        default="on",
         tiers=_AGENT_CHANNELS,
         platforms=_DISCORD,
         authority=_ADMIN,
@@ -637,6 +666,16 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         page="features.md#lock-reaction",
         tiers=_AGENT_CHANNELS,
         default="on",
+        platforms=_DISCORD,
+        authority=_ADMIN,
+    ),
+    _shown(
+        "away_reaction",
+        "Away reactions",
+        "A message in an internal room that mentions someone who is away gets a 🏖️, or a "
+        "🐢 for limited availability. Other rooms get none.",
+        page="away.md#the-reaction",
+        tiers=_CHANNELS,
         platforms=_DISCORD,
         authority=_ADMIN,
     ),
@@ -654,6 +693,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         "Working card timer",
         "The card shows Working or Thinking with the time, and the model in its footer.",
         page="features.md#working-card-timer",
+        default="on",
         platforms=_DISCORD,
     ),
     _shown(
@@ -681,6 +721,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         legacy_env=("DAIMON_COMPLETION_PINGS",),
         env_map="completion_pings",
         page="features.md#completion-pings",
+        default="on",
     ),
     _shown(
         "dm_completion_pings",
@@ -754,9 +795,9 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment",),
         binds="restart",
         doc=(
-            "Every message in private and shared channels is read through Microsoft Graph, not "
-            "only the ones that mention the agent. Needs the public address the bot is reached "
-            "at. Whoever runs Daimon sets it, and it applies after a restart."
+            "Every message in private and shared channels is read through Microsoft Graph, "
+            "not only mentions of the agent. Needs the bot's public address. Whoever runs "
+            "Daimon sets it; it applies after a restart."
         ),
         platforms=frozenset({"teams"}),
         requires=("teams_public_url",),
@@ -770,18 +811,16 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         category="capabilities",
         effect="capability",
         values=_ON_OFF,
-        default="off",
+        default="on",
         tiers=("deployment", "workspace", "agent"),
         binds="turn",
         doc=(
             "People may message the agent directly; on for the team, every agent takes part "
             "unless it opts out. Who may message which agent is set apart from this."
         ),
-        # Teams personal chats always reached an agent, so they stay on unless turned off.
         platforms=_DM_PLATFORMS | {"teams"},
-        platform_defaults={"teams": "on"},
         authority=_ADMIN,
-        page="direct-messages.md#turn-on-cold-dms",
+        page="direct-messages.md#set-up-cold-dms",
     ),
     FeatureSpec(
         key="dm_debounce_seconds",
@@ -794,12 +833,12 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
             "3": "3 seconds",
             "5": "5 seconds",
         },
-        default="0",
+        default="3",
         tiers=("deployment", "workspace"),
         binds="turn",
         doc=(
-            "Holds a direct message for more, so a burst gets one reply; at most five seconds, "
-            "and never an approval reply."
+            "Holds a direct message for more, so a burst gets one reply; ten seconds at most, "
+            "never an approval reply."
         ),
         platforms=_DM_PLATFORMS | {"teams"},
         authority=_ADMIN,
@@ -839,7 +878,7 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         category="chat",
         effect="capability",
         values=_ON_OFF,
-        default="off",
+        default="on",
         tiers=("deployment", "workspace"),
         binds="turn",
         doc="/new works in threads Daimon started.",
@@ -860,6 +899,13 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         platforms=frozenset({"discord"}),
         authority=_SERVER_ADMIN,
         page="permissions.md#warn-about-outsiders",
+    ),
+    _staged(
+        "spaces",
+        "Spaces",
+        "Sets which chats, files and tools each group can use. Not in use yet.",
+        page="features.md#spaces",
+        category="guardrails",
     ),
 )
 
@@ -1017,10 +1063,9 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         tiers=("workspace", "agent"),
         binds="turn",
         doc=(
-            "Ask shows a card with the destination and duration before a watch is made "
-            "or resumed. Skip makes it without the card, in the same thread for the "
-            "default duration. Editing a watch, long jobs and key rotation keep asking. "
-            "Only a server admin sets it."
+            "Ask shows the destination and duration on a card before a watch is made or "
+            "resumed; Skip makes it in the same thread for the default duration. Edits, long "
+            "jobs and key rotation still ask. Only a server admin sets it."
         ),
         platforms=EVERY_PLATFORM,
         authority=_SERVER_ADMIN,
@@ -1129,17 +1174,21 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
             (
                 "monitor_direct_messages",
                 "Monitor direct messages",
-                "Keeps what people ask this agent in direct messages and private chats, and "
-                "what it answers, for admins to read. People are told in the conversation. "
-                "Kept from when it is turned on, for the retention period.",
+                (
+                    "Keeps questions to this agent in direct messages and private chats, and its "
+                    "answers, for admins to read. Daimon does not tell people; tell them yourself. "
+                    "Kept from when it is on, for the retention period."
+                ),
             ),
             (
                 "monitor_mcp",
                 "Monitor coding tools",
-                "Keeps what people ask this agent from their coding tools and what it answers, "
-                "plus the name, time and outcome of their other tool calls, never what they "
-                "sent or returned. People are told in the conversation or their first "
-                "tool result. Kept from when it is turned on, for the retention period.",
+                (
+                    "Keeps questions to this agent from coding tools, its answers, and the "
+                    "name, time and outcome of other tool calls, never their content. Daimon "
+                    "does not tell people; tell them yourself. Kept from when it is on, for the "
+                    "retention period."
+                ),
             ),
         )
     ),
@@ -1243,8 +1292,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "Watches",
         (
             "The agent can watch a page or feed and start a conversation when it changes. Off"
-            " removes the watch tools here and stops the watches made here. Watches only run "
-            "once whoever runs Daimon allows them, whatever this says."
+            " removes its tools and stops watches made here. Watches only run once whoever "
+            "runs Daimon allows them."
         ),
         legacy_env=("DAIMON_WATCHES__ENABLED",),
         page="watches.md#how-a-watch-works",
@@ -1291,7 +1340,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         category="capabilities",
         effect="capability",
         values=_ON_OFF,
-        default="off",
+        default="on",
         tiers=("workspace",),
         binds="turn",
         doc=(
@@ -1350,6 +1399,15 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         requires=("microsoft_accounts",),
         page="teams.md#microsoft-account-optional",
     ),
+    _staged(
+        "builtin_integrations",
+        "Built-in integrations",
+        (
+            "Lets Daimon use the team's accounts, such as HubSpot, Google and Notion. Not"
+            " in use yet."
+        ),
+        page="features.md#built-in-integrations",
+    ),
     FeatureSpec(
         key="thread_providers",
         name="Other providers per conversation",
@@ -1395,9 +1453,9 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment", "workspace", "agent", "channel"),
         binds="turn",
         doc=(
-            "A submitted thumbs-down form (reasons, text, person, agent and a "
-            "link to the answer) is also posted where Ask a person requests go, and the form "
-            "says so first. It spends no credits. Off keeps the form in the database only."
+            "A submitted thumbs-down form (reasons, text, person, agent and answer link) is "
+            "also posted where Ask a person requests go, and the form says so first. It spends no "
+            "credits. Off keeps it in the database only."
         ),
         requires=("support_channel",),
         authority=_SETTINGS,
@@ -1430,6 +1488,13 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "its working repository. Off removes those tools here.",
         page="github.md#connect-github",
     ),
+    _staged(
+        "github_user_access",
+        "Personal GitHub access",
+        "In private chats, Daimon uses each person's own GitHub access. Not in use yet.",
+        page="features.md#personal-github-access",
+        category="guardrails",
+    ),
     _capability(
         "lead_intake",
         "Lead intake",
@@ -1451,7 +1516,6 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         page="workflows.md#triggers",
         tiers=("deployment", "workspace"),
         binds="turn",
-        default="off",
         authority=_SERVER_ADMIN,
     ),
     _capability(
@@ -1461,7 +1525,6 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         page="workflows.md#steps",
         tiers=("deployment", "workspace"),
         binds="turn",
-        default="off",
         authority=_SERVER_ADMIN,
     ),
     _capability(
@@ -1489,7 +1552,6 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         page="workflows-advanced.md#writes-inside-a-scope",
         tiers=("deployment", "workspace"),
         binds="turn",
-        default="off",
         authority=_SERVER_ADMIN,
     ),
     _limit(
@@ -1540,10 +1602,12 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _limit(
         "conversation_retention",
         "Conversation history kept",
-        "How long Daimon keeps a conversation after its last message, in channel "
-        "threads, private chats and web threads. An older conversation starts over at "
-        "its next message. 1 year by default; 0 for the whole server keeps conversations "
-        "until deleted. The smallest setting wins.",
+        (
+            "How long Daimon keeps a conversation after its last message, in channel threads, "
+            "private chats and web threads; an older one starts over at its next message. "
+            "1 year by default; 0 for the whole server keeps them until deleted. The smallest "
+            "setting wins."
+        ),
         {"365": "1 year", "180": "180 days", "90": "90 days", "30": "30 days"},
         tiers=("deployment", "workspace"),
         authority=_SERVER_ADMIN,
@@ -1567,9 +1631,9 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "turn_time_limit",
         "Answer time limit",
         (
-            "The longest an answer may take before it is stopped when someone is talking to "
-            "the agent: the standard 45 minutes, or shorter. The smallest setting wins. "
-            "Routines and watches use the unattended run limit."
+            "How long an answer to a person may take before it is stopped: 45 minutes, or "
+            "shorter. The smallest setting wins. Routines and watches use the unattended run "
+            "limit."
         ),
         _TIME_LIMITS,
         default="45",
@@ -1582,10 +1646,9 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "unattended_time_limit",
         "Unattended run time limit",
         (
-            "The longest a run nobody is watching may take before it is stopped: a routine, a "
-            "watch wake-up, an agent-to-agent chat or a command-line run. The standard 45 "
-            "minutes, or shorter. The smallest setting wins. Chats use the "
-            "answer time limit."
+            "How long a run nobody watches may take before it is stopped: a routine, a watch "
+            "wake-up, an agent-to-agent chat or a command-line run. 45 minutes, or shorter. The "
+            "smallest setting wins. Chats use the answer time limit."
         ),
         _TIME_LIMITS,
         default="45",
@@ -1597,16 +1660,16 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _capability(
         "outbound_reach",
         "Posting to others",
-        "The agent can post where other people are: other channels, new threads and "
-        "direct messages. Off keeps it to the conversation it is in.",
+        "The agent can post in other channels, new threads and direct messages. Off keeps "
+        "it to its own conversation.",
         binds="turn",
         page="features.md#posting-to-others",
     ),
     _limit(
         "outbound_threads",
         "New threads per reply",
-        "How many new threads or forum posts outside its own channel, or tagging someone "
-        "else, one reply may open without approval. The smallest setting wins.",
+        "How many new threads or forum posts, outside its channel or tagging others, one "
+        "reply may open without approval. The smallest setting wins.",
         {"2": "2 threads", "1": "1 thread", "0": "None"},
         tiers=TIERS,
         depends_on=("reach_budget",),
@@ -1616,8 +1679,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _limit(
         "outbound_places",
         "Places per reply",
-        "How many channels, threads and direct-message recipients outside its own "
-        "conversation one reply may post into without approval. The smallest setting wins.",
+        "How many channels, threads and direct-message recipients outside its conversation "
+        "one reply may post into without approval. The smallest setting wins.",
         {"2": "2 places", "1": "1 place", "0": "None"},
         tiers=TIERS,
         depends_on=("reach_budget",),
@@ -1637,7 +1700,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _limit(
         "outbound_length",
         "Post length elsewhere",
-        "The longest post, in characters, a reply may send outside its own conversation. "
+        "The longest post, in characters, a reply may send outside its conversation. "
         "The smallest setting wins.",
         {
             "1500": "1500 characters",
@@ -1650,13 +1713,22 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         legacy_env=("DAIMON_OUTBOUND__MAX_LENGTH",),
         page="features.md#post-length-elsewhere",
     ),
+    _shown(
+        "document_versions",
+        "Newest copy only",
+        "A newer version of a file in a thread replaces the older copy, which a button "
+        "sends privately.",
+        tiers=("deployment", "workspace"),
+        platforms=_DISCORD,
+        page="features.md#newest-copy-only",
+    ),
     _limit(
         "daily_model_cap",
         "Daily spend per model",
         (
-            "The most the team may spend on one OpenAI or Gemini model in a day, at list "
-            "price. The smallest setting wins, and the provider cap set by whoever runs "
-            "Daimon still applies."
+            "The most the team may spend on one OpenAI or Gemini model a day, at list price. "
+            "The smallest setting wins, and the provider cap whoever runs Daimon sets still "
+            "applies."
         ),
         {"20": "$20", "10": "$10", "5": "$5", "2": "$2", "1": "$1"},
         tiers=("deployment", "workspace", "agent"),
@@ -1754,7 +1826,7 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         platforms=EVERY_PLATFORM,
         requires=("repo_memory_setup",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
-        page="repo-memory.md#what-it-holds",
+        page="context.md#what-it-holds",
     ),
     FeatureSpec(
         key="context_provider",
@@ -1771,7 +1843,13 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         ),
         backend_tiers=_MANAGED_AGENTS_ONLY,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
-        page="context-providers.md#bind-a-provider",
+        page="context.md#bind-a-provider",
+    ),
+    _staged(
+        "history_search",
+        "History search",
+        "Lets Daimon search the team's past chat, meetings and files. Not in use yet.",
+        page="features.md#history-search",
     ),
     FeatureSpec(
         key="history_depth",

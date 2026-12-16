@@ -36,6 +36,7 @@ from daimon.core.continuity.messages import (
     render_responder_changed_without_handoff,
 )
 from daimon.core.defaults.provisioning import provision_tenant
+from daimon.core.features.service import set_workspace_feature
 from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import new_resolver_cache
@@ -73,6 +74,21 @@ from .conftest import shown_text
 
 _AGENT_ID = "agent_continuity_test"
 _ENV_ID = "env_continuity_test"
+
+
+async def _pings_off(factory: async_sessionmaker[AsyncSession], team_id: str) -> None:
+    """The answer replacing the status card is the older mode; pings now default on."""
+    async with factory.begin() as session:
+        await set_workspace_feature(
+            session,
+            None,
+            tenant_id=derive_tenant_uuid(platform="slack", workspace_id=team_id),
+            platform="slack",
+            key="completion_pings",
+            value="off",
+            account_id=None,
+            surface="cli",
+        )
 
 
 def _make_app(sessionmaker: async_sessionmaker[AsyncSession], *, tenant_id_str: str) -> SlackApp:
@@ -452,6 +468,7 @@ async def test_replaced_leaves_the_reply_as_the_agents_text(
     fernet_key = Fernet.generate_key().decode()
 
     await provision_tenant(db_session_factory, platform="slack", workspace_id=team_id)
+    await _pings_off(db_session_factory, team_id)
     await upsert_slack_bot_token(
         db_session,
         team_id=team_id,
@@ -594,6 +611,7 @@ async def test_outcome_replaced_after_loss_leaves_the_reply_as_the_agents_text(
     fernet_key = Fernet.generate_key().decode()
 
     await provision_tenant(db_session_factory, platform="slack", workspace_id=team_id)
+    await _pings_off(db_session_factory, team_id)
     await upsert_slack_bot_token(
         db_session,
         team_id=team_id,

@@ -477,3 +477,35 @@ def test_a_refused_submit_to_a_sealed_conversation_shows_the_same_words() -> Non
     error = TurnError(kind="upstream", message=str(caught.value), cause=caught.value)
     notice = render_termination_notice(termination_reason(error), state=TurnState(error=error))
     assert notice is not None and notice.next_step == "Start a new conversation to carry on."
+
+
+def test_a_failed_preparation_names_an_unnamed_agent_in_lower_case():
+    """The agent sits mid-sentence: "couldn't get this agent ready", never "This agent"."""
+    for cause in ("preparation_busy", "preparation_failed"):
+        title = admission_refusal_text(
+            "backend_unsupported", _NOUNS, cause=cause, provider="openai"
+        ).split("\n\n")[0]
+        assert title.startswith("Daimon couldn't get this agent ready on OpenAI"), title
+
+
+def test_a_failed_preparation_shows_the_reference_it_asks_for():
+    """The next step asks for the reference only when a Ref line is shown with it."""
+    rid = "01AAAAAAAAAAAAAAAAAA44T1WX"
+    shown = admission_refusal_text(
+        "backend_unsupported",
+        _NOUNS,
+        agent_name="helper",
+        cause="preparation_failed",
+        provider="openai",
+        request_id=rid,
+    )
+    assert shown == (
+        "Daimon couldn't get helper ready on OpenAI.\n\n"
+        "Try again; if it keeps happening, give an admin the reference below.\n\n"
+        f"Ref {short_ref(rid)}"
+    )
+    unreferenced = admission_refusal_text(
+        "backend_unsupported", _NOUNS, cause="preparation_failed", provider="openai"
+    )
+    assert "reference" not in unreferenced and "Ref " not in unreferenced
+    assert unreferenced.endswith("Try again; if it keeps happening, tell an admin.")

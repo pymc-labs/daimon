@@ -9,7 +9,7 @@ import type {
 } from "@/modules/workflows/types"
 import { fromYaml, toYaml } from "@/modules/workflows/yaml"
 import { notFound, sleep, unauthorized, wait } from "./util"
-import { pendingOf } from "./workflows-store"
+import { decidedOf, pendingOf } from "./workflows-store"
 import { me } from "./world"
 import {
   cancel, chain, decideUnknown, detailOf, redrive, start, stepDetail, summaryOf, verify, visible as released, type Decision, type Run, type Script,
@@ -23,19 +23,20 @@ export const P: Record<string, Person> = {
   priya: { id: "p_priya", name: "Priya Raman" }, alex: { id: "p_alex", name: "Alex Morgan" },
 }
 
+const TOOLS = [
+  ["gmail/send_message", "Send email", true], ["hubspot/search_crm", "Search CRM", false], ["hubspot/get_object", "Get record", false],
+  ["hubspot/create_note", "Create note", true], ["hubspot/tag_contact", "Tag contact", true], ["linear/create_issue", "Create issue", true],
+  ["linear/query_issues", "Query issues", false], ["linear/create_project", "Create project", true], ["notion/create_page", "Create page", true],
+  ["gdrive/create_folder", "Create folder", true], ["github/create_comment", "Comment on issue", true], ["slack/post_message", "Post message", true],
+  ["toggl/project_profitability", "Project profitability", false], ["bluedot/get_transcript", "Meeting transcript", false],
+].map(([id, label, writes]) => ({ id: id as string, label: label as string, writes: writes as boolean }))
+
 export const CATALOG: Catalog = {
   agents: [
-    { key: "daimon", id: "ag_daimon", name: "Daimon", tools: 12 }, { key: "mmm", id: "ag_mmm", name: "MMM Analyst", tools: 8 },
-    { key: "pricing", id: "ag_pricing", name: "Pricing Analyst", tools: 6 }, { key: "reviewer", id: "ag_review", name: "Code Reviewer", tools: 9 },
-    { key: "sales", id: "ag_sales", name: "Sales Desk", tools: 14 },
-  ],
-  tools: [
-    ["gmail/send_message", "Send email", true], ["hubspot/search_crm", "Search CRM", false], ["hubspot/get_object", "Get record", false],
-    ["hubspot/create_note", "Create note", true], ["hubspot/tag_contact", "Tag contact", true], ["linear/create_issue", "Create issue", true],
-    ["linear/query_issues", "Query issues", false], ["linear/create_project", "Create project", true], ["notion/create_page", "Create page", true],
-    ["gdrive/create_folder", "Create folder", true], ["github/create_comment", "Comment on issue", true], ["slack/post_message", "Post message", true],
-    ["toggl/project_profitability", "Project profitability", false], ["bluedot/get_transcript", "Meeting transcript", false],
-  ].map(([id, label, writes]) => ({ id: id as string, label: label as string, writes: writes as boolean })),
+    ["daimon", "ag_daimon", "Daimon"], ["mmm", "ag_mmm", "MMM Analyst"], ["pricing", "ag_pricing", "Pricing Analyst"],
+    ["reviewer", "ag_review", "Code Reviewer"], ["sales", "ag_sales", "Sales Desk"],
+  ].map(([key, id, name]) => ({ key: key!, id: id!, name: name!, tool_ids: TOOLS.map((t) => t.id) })),
+  tools: TOOLS,
   people: Object.values(P).slice(0, 3).map((p) => ({ ...p, platforms: ["discord", "slack"] as Platform[] })),
   channels: [
     ["C0SALES", "sales"], ["C0DELIVERY", "delivery"], ["C0LEADS", "leads"], ["C0TRIAGE", "triage"], ["C0ONCALL", "oncall"],
@@ -92,6 +93,7 @@ export const W: Stored[] = [
     source_routine: { id: "r3", name: "Stale pull requests" },
     before: { at: ago(24 * 11), status: "succeeded", text: "3 pull requests open more than a week. Posted to #eng-review." } },
   { id: "wf_board", status: "draft", owner: P.maya!, live: null, version: null, draft: null, ticks: "", spend: 0, next_h: null, editors: [], runners: [] },
+  { id: "wf_access", status: "live", owner: P.priya!, live: SPECS.access, version: 2, draft: null, ticks: "ssss", spend: 0.4, next_h: 118, editors: [], runners: [] },
   { id: "wf_renewal", status: "needs_owner", owner: P.alex!, live: SPECS.renewal, version: 3, draft: null, ticks: "ssssssssss", spend: 3.1, next_h: 20, editors: [], runners: [] },
 ]
 
@@ -139,6 +141,8 @@ export const mkDraft = (w: Stored, spec: Spec, revision: number, by: Person = w.
   s.nodes.file!.writes = "allow"
   s.nodes.file!.untrusted_waiver = "Transcripts come from our own recorder"
   w.draft = mkDraft(w, s, 2, P.maya!, 3)
+  // The agent's own tool rules ask before it files an issue; only the server reads them.
+  w.draft.validation.warnings.push({ severity: "warning", code: "agent_rule", message: "The agent's tool rules ask before Create issue runs", node: "file" })
 }
 
 const NOTES = ["Tighter research instructions", "Approval times out after two days", "Reply drafts propose a call", "Adds HubSpot reads", "First version"]
@@ -203,7 +207,7 @@ export function runsOf(w: Stored): Run[] {
       delivery: trig.kind === "webhook" && code !== "T" ? `dlv_${chain("", w.id + number).slice(0, 10)}` : null, by: code === "T" ? P.maya! : null, owner: w.owner,
       test: code === "T" ? { live_writes: false, pinned: [], pinned_from: null } : null, parent: null, script: scriptFor(w, spec, code, i), events: [],
     }
-    const at = code === "r" ? T0 - (w.id === "wf_research" ? 75_000 : 25_000) : T0 - (i * 19 + 1.5) * 3_600_000
+    const at = w.id === "wf_access" ? T0 - (i * 168 + 50) * 3_600_000 : code === "r" ? T0 - (w.id === "wf_research" ? 75_000 : 25_000) : T0 - (i * 19 + 1.5) * 3_600_000
     start(run, at)
     return run
   })
@@ -284,7 +288,7 @@ export function detail(w: Stored): Workflow {
     editors: w.editors, runners: w.runners, viewers: spec.visibility === "shared" ? CATALOG.people.filter((p) => p.id !== w.owner.id && !w.editors.includes(p)) : [],
     monthly_cap_usd: w.cap ?? 50, can_edit: admin || w.owner.id === m.id || w.editors.some((e) => e.id === m.id),
     can_run: admin || w.owner.id === m.id || [...w.editors, ...w.runners].some((e) => e.id === m.id), updated_at: w.draft?.updated_at ?? ago(30),
-    is_admin: m.role === "admin", pending_request: pendingOf(w.id), published: w.published ?? null, run_budget_usd: spec.limits?.budget_usd ?? null,
+    is_admin: m.role === "admin", pending_request: pendingOf(w.id), decided_request: decidedOf(w.id), published: w.published ?? null, run_budget_usd: spec.limits?.budget_usd ?? null,
     migration: w.source_routine ? { routine: w.source_routine, migrated_at: ago(24 * 9), last: w.before ?? null } : null,
   }
 }

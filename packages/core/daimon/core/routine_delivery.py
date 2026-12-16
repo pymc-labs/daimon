@@ -79,6 +79,7 @@ from daimon.core.outbound.opt_out import opt_out_names
 from daimon.core.permissions import any_writers_none, limiting_ids_at
 from daimon.core.platform_words import turn_words
 from daimon.core.routine_files import decode_payload, payload_for
+from daimon.core.routine_owner_notice import REPORT_PROBLEM_TOOL, ROUTINE_PROBLEMS, RoutineProblem
 from daimon.core.self_knowledge import controls_hint
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.accounts import get_account
@@ -146,6 +147,9 @@ log = structlog.get_logger(__name__)
 _POST_TOOL: Final[str] = "send_message"
 _THREAD_TOOL: Final[str] = "create_thread"
 _DM_TOOL: Final[str] = "send_direct_message"
+#: The reshaped posting tool. It takes a place by name, so where it landed comes from
+#: its answer (`place`, as `send_message` takes it; `parent` for a new thread).
+_NEW_POST_TOOL: Final[str] = "post"
 
 _SLACK_CHANNEL: Final[re.Pattern[str]] = re.compile(r"[CG][A-Z0-9]{2,}")
 _SLACK_THREAD: Final[re.Pattern[str]] = re.compile(r"[CG][A-Z0-9]{2,}:[0-9]+\.[0-9]+")
@@ -257,9 +261,7 @@ QUIET_RUN_SENTENCE = (
     "silent or post nothing for what you found, or you have already posted everything they "
     f"ask for, your whole final reply must be one line: {NO_POST_MARKER}: and a short reason. "
     "daimon keeps that line in the run's record and posts no reply; only files you made still "
-    "go out. Do this even if other guidance asks for a closing line. Never use "
-    f"{NO_POST_MARKER} because the task could not be done or checked: say what stopped you. "
-    "If unsure, write the reply."
+    "go out. Do this even if other guidance asks for a closing line. If unsure, write the reply."
 )
 
 
@@ -353,8 +355,8 @@ def render_routine_controls(
         )
     elif direct_post == "allowed":
         delivery = (
-            "If you do not post it to the destination yourself with send_message, daimon "
-            "posts your full final reply there for you."
+            "If you do not post it to the destination yourself, daimon posts your full final "
+            "reply there for you."
         )
     elif direct_post == "protected":
         # Writers none since the routine was made: never invite a write there.
@@ -420,7 +422,46 @@ def _own_posts(state: TurnState) -> _OwnPosts:
             recipient = arguments.get("recipient_id")
             if isinstance(recipient, str):
                 messaged.add(recipient)
+        elif daimon_tool_arguments(block, _NEW_POST_TOOL) is not None:
+            place, parent = _post_landed(block)
+            if parent is not None:
+                opened_in.add(parent)
+            elif place is not None:
+                sent.add(place)
     return _OwnPosts(frozenset(sent), frozenset(opened_in), frozenset(messaged))
+
+
+def reported_problem(state: TurnState | None) -> RoutineProblem | None:
+    """What the run said kept it from its task, from its own accepted `report_routine_problem`
+    call (the last, if it called more than once); None when it reported nothing."""
+    found: RoutineProblem | None = None
+    for block in state.content if state is not None else ():
+        if not isinstance(block, ToolUseBlock):
+            continue
+        if (arguments := daimon_tool_arguments(block, REPORT_PROBLEM_TOOL)) is not None:
+            category = arguments.get("category")
+            found = category if category in ROUTINE_PROBLEMS else "other"
+    return found
+
+
+def _post_landed(block: ToolUseBlock) -> tuple[str | None, str | None]:
+    """Where a completed `post` landed, read from its answer: (`place`, `parent`)."""
+    for content in block.result_content or ():
+        text = getattr(content, "text", None)
+        if not isinstance(text, str):
+            continue
+        try:
+            answer: object = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(answer, Mapping):
+            fields = cast("Mapping[str, object]", answer)
+            place, parent = fields.get("place"), fields.get("parent")
+            return (
+                place if isinstance(place, str) else None,
+                parent if isinstance(parent, str) else None,
+            )
+    return None, None
 
 
 def _composite_parent(place: str) -> str | None:
@@ -597,6 +638,13 @@ def failure_notice_text(reason: TerminationReason, *, platform: str) -> str:
     return "\n\n".join(_ROUTINE_FAILURES.get(reason, _OTHER_FAILURE))
 
 
+#: Failures the room is not told of, each with why. Its owner still is, and admins see it on
+#: Issues; it starts no failing streak, so the next failure is still the room's first.
+NO_ROOM_NOTICE: Final[Mapping[TerminationReason, str]] = {
+    TerminationReason.INTERRUPTED: "an update cut it short; nobody in the room can act on that",
+}
+
+
 async def record_failure(
     session: AsyncSession,
     routine_id: uuid.UUID,
@@ -608,14 +656,15 @@ async def record_failure(
     """Record a failed run and, for the first failure in a row, queue a notice.
 
     `reason` is why the run ended, classified where it was caught; `None`
-    says nothing to the destination (a deploy cutting the run short). The
+    (a fire that did not run on purpose) and a reason in `NO_ROOM_NOTICE` say
+    nothing to the destination. The
     notice goes through the same outbox as a result, so the chat adapter
     posts it with every check a result gets. One per failing streak: a routine
     that keeps failing stays quiet until a run succeeds (`queue_failure_notice`).
     Returns whether a notice was queued.
     """
     queued = False
-    if reason is not None:
+    if reason is not None and reason not in NO_ROOM_NOTICE:
         notice = failure_notice_text(
             reason, platform=await routine_platform(session, routine_id) or ""
         )
@@ -687,7 +736,7 @@ def render_fallback_post(
 async def routine_requester_name(
     sessionmaker: async_sessionmaker[AsyncSession] | None, row: RoutineFacts, platform: str
 ) -> str | None:
-    """The routine creator's stored display name, for platforms whose tag would ping."""
+    """The routine creator's stored display name, which names them in its posts' last line."""
     if sessionmaker is None or row.created_by_user_id is None:
         return None
     names = await opt_out_names(
@@ -708,9 +757,9 @@ def _attributed(
         return text
     line = attribution_line(
         platform,
-        # Discord's routine posts never ping, so the creator's tag only names them.
+        # On Discord a creator with no stored name is tagged, which pings nobody.
         requester_id=row.created_by_user_id if platform == "discord" else None,
-        requester_name=requester_name if platform != "discord" else None,
+        requester_name=requester_name,
         routine_name=row.name or agent_name or row.agent_name,
     )
     return render_post(text, platform, do_not_tag=frozenset(), attribution=line).text

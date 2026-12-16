@@ -11,8 +11,10 @@ earlier. Taint follows references until nothing changes.
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from typing import Final
+from typing import Final, Literal
 
+from daimon.core.daimon_actions import daimon_action
+from daimon.core.lead_intake_execution import OUTSIDE_CONTENT_TOOLS
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     OPEN_TOOL_SAFETY,
@@ -32,14 +34,29 @@ from daimon.core.workflows.spec import (
     WaitNode,
     WriteScope,
 )
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 _TRUSTED_ANSWERERS: Final = frozenset({"owner", "editors"})
 #: The tool name for every tool of a server whose toolset is on by default (`server/*`):
 #: its tools are not listed, so it counts as unknown, a write and an untrusted read.
 ANY_TOOL: Final = "*"
-#: Triggers whose runs start from outside data.
-UNTRUSTED_TRIGGERS: Final = frozenset({"webhook", "event", "mention", "poll"})
+#: Triggers whose runs start from outside data. A manual run counts: anyone with access
+#: may start one with inputs of their own, and any workflow can be run by hand.
+UNTRUSTED_TRIGGERS: Final = frozenset({"manual", "webhook", "event", "mention", "poll"})
+
+
+def untrusted(trigger_kind: str) -> bool:
+    """A run started this way takes its inputs from outside; every start path asks this."""
+    return trigger_kind in UNTRUSTED_TRIGGERS
+
+
+def waiver_of(node: AnyNode) -> str | None:
+    """The admin's reason for letting untrusted data reach the agent step, which a For each
+    carries on the step it runs for each item."""
+    inner = node.do if isinstance(node, ForEachNode) else node
+    return inner.untrusted_waiver if isinstance(inner, AgentNode) else None
+
+
 #: `workflow.*` fields earlier runs wrote.
 _UNTRUSTED_WORKFLOW: Final = frozenset({"state", "last_run"})
 
@@ -76,6 +93,25 @@ class Catalog(BaseModel):
     skill_pins: dict[str, SkillPin] = Field(default_factory=dict[str, SkillPin])
     #: The skill ids each listed agent already holds, against the session's skill cap.
     agent_skills: dict[str, frozenset[str]] = Field(default_factory=dict[str, frozenset[str]])
+    #: The `server/tool` ids the connected servers list now; None skips the check.
+    live_tools: frozenset[str] | None = None
+    #: Each listed tool's JSON input schema, by `server/tool`; a tool absent here is not checked.
+    tool_inputs: dict[str, dict[str, JsonValue]] = Field(
+        default_factory=dict[str, dict[str, JsonValue]]
+    )
+    #: The servers the run's identity has no credential for.
+    needs_sign_in: frozenset[str] = frozenset()
+    #: Each agent's own agent-wide tool rules that refuse or ask about a tool a step names
+    #: (`named_tools`), read as a run reads them.
+    rules: dict[str, dict[str, Literal["ask", "deny"]]] = Field(
+        default_factory=dict[str, dict[str, Literal["ask", "deny"]]]
+    )
+    #: The agent a step that names none runs on (`lane_turn.agent_id`), by key.
+    default_agent: str | None = None
+    #: Each agent's own model, by key; an agent absent here has the deployment's default.
+    models: dict[str, str] = Field(default_factory=dict[str, str])
+    #: The MCP server names an agent attaches more than once; a run finds none of them.
+    duplicate_servers: dict[str, frozenset[str]] = Field(default_factory=dict[str, frozenset[str]])
 
 
 def catalog_of(
@@ -83,6 +119,9 @@ def catalog_of(
     agent_tools: Mapping[str, Sequence[str]],
     skills: Mapping[str, SkillPin] | None = None,
     agent_skills: Mapping[str, frozenset[str]] | None = None,
+    rules: Mapping[str, dict[str, Literal["ask", "deny"]]] | None = None,
+    default_agent: str | None = None,
+    duplicate_servers: Mapping[str, frozenset[str]] | None = None,
 ) -> Catalog:
     """Agents' tools, each classed by the operator's policy as the run-time calls are."""
     return Catalog(
@@ -92,6 +131,9 @@ def catalog_of(
         skills=frozenset(skills) if skills is not None else None,
         skill_pins=dict(skills or {}),
         agent_skills=dict(agent_skills or {}),
+        rules=dict(rules or {}),
+        default_agent=default_agent,
+        duplicate_servers=dict(duplicate_servers or {}),
     )
 
 
@@ -102,7 +144,18 @@ def tool_facts(policy: ToolSafetyPolicy, tool: str) -> ToolFacts:
     writes = classify_tool(policy, server_name=server, tool_name=name) == "write"
     # A third-party read returns outside content (mail, tickets, chat, web); Daimon's own do not.
     reads = not writes or name == ANY_TOOL
-    return ToolFacts(writes=writes, untrusted=reads and server != DAIMON_SERVER_NAME)
+    action = daimon_action(server, name)
+    own = server == DAIMON_SERVER_NAME or (action is not None and action.trusted_output)
+    # Daimon serves some outside content itself: a lead intake mail is the sender's text.
+    # Only a step that lists it by name ever gets a mail (`admit_workflow_step`), so a
+    # `daimon-mcp/*` toolset stays Daimon's own.
+    return ToolFacts(writes=writes, untrusted=(reads and not own) or tool in OUTSIDE_CONTENT_TOOLS)
+
+
+#: An Action's tool on a server its agent does not connect (`ActionStepExecutor`).
+NOT_CONNECTED: Final = (
+    "The agent does not connect {server}. Ask an admin to connect it to the agent."
+)
 
 
 def offers(tools: Collection[str], tool: str) -> bool:
@@ -119,21 +172,47 @@ def tool_writes(tool: str, catalog: Catalog | None) -> bool:
 
 def node_writes(node: AnyNode, catalog: Catalog | None) -> bool:
     """An outside effect at run time beyond its `writes_to` scopes: a write Action whose
-    tool no scope names, or an agent allowed to write. A post is not one: its targets are
-    the spec's own, as a Finish's are. Nor is `writes: policy`: it writes only what the
-    operator lets every unattended run write, and proposes when untrusted data steers it."""
+    tool no scope names, or an agent allowed to write some tool. A post is not one: its
+    targets are the spec's own, as a Finish's are. Nor is `writes: policy`: it writes only
+    what the operator lets every unattended run write, and proposes when untrusted data
+    steers it. Nor is `ask`: a person approves each call."""
     match node:
         case ActionNode():
             scoped = any(s.tool == node.tool for s in node.writes_to or [])
             return tool_writes(node.tool, catalog) and not scoped
         case AgentNode():
-            return node.writes == "allow" or node.review == "auto"
+            rules = node.writes.values() if isinstance(node.writes, dict) else [node.writes]
+            return "allow" in rules or node.review == "auto"
         case CodeNode():
             return node.network == "on"
         case ForEachNode():
             return node_writes(node.do, catalog)
         case _:
             return False
+
+
+def tool_label(tool_id: str) -> str:
+    """A `server/tool` id in words, as the editor names it: `Send message`; a Daimon action
+    by its own title."""
+    server, _, name = tool_id.rpartition("/")
+    if (action := daimon_action(server, name)) is not None:
+        return action.title
+    return name.replace("_", " ").capitalize()
+
+
+def named_tools(node: AgentNode | ActionNode) -> list[str]:
+    """The tools a step counts on by name: an Action's, and an agent step's listed, scoped
+    and ruled ones, less those it refuses and `server/*`."""
+    if isinstance(node, ActionNode):
+        return [node.tool]
+    rules = node.writes if isinstance(node.writes, dict) else {}
+    listed = node.tools if isinstance(node.tools, list) else []
+    named = [*listed, *(s.tool for s in node.writes_to or []), *rules]
+    return [
+        t
+        for t in dict.fromkeys(named)
+        if rules.get(t) != "refuse" and t.rpartition("/")[2] not in ("", ANY_TOOL)
+    ]
 
 
 def node_scopes(node: AnyNode) -> list[WriteScope]:
@@ -149,10 +228,16 @@ def human_answer(node: ApprovalNode) -> bool:
 
 
 def untrusted_output(node: AnyNode) -> bool:
-    """Steps whose output is outside data whatever they read."""
-    if isinstance(node, ApprovalNode):
-        return human_answer(node)
-    return isinstance(node, ActionNode | WaitNode)
+    """Steps whose output is outside data whatever they read; a Daimon action's is not when
+    it says so (`trusted_output`). A For each's output is its items' outputs."""
+    inner = node.do if isinstance(node, ForEachNode) else node
+    if isinstance(inner, ApprovalNode):
+        return human_answer(inner)
+    if isinstance(inner, ActionNode):
+        server, _, name = inner.tool.rpartition("/")
+        action = daimon_action(server, name)
+        return action is None or not action.trusted_output
+    return isinstance(inner, WaitNode)
 
 
 def _agent_tools(node: AgentNode, spec: Spec, catalog: Catalog) -> frozenset[str]:
@@ -196,9 +281,10 @@ def lane_of(node: AnyNode) -> str | None:
 def tainted_steps(
     spec: Spec, catalog: Catalog | None = None, *, untrusted_inputs: bool | None = None
 ) -> set[str]:
-    """Node ids that read or are exposed to untrusted data (class U)."""
+    """Node ids that read or are exposed to untrusted data (class U). Unless told, inputs
+    count as untrusted: any workflow can be run by hand with inputs of the runner's own."""
     if untrusted_inputs is None:
-        untrusted_inputs = any(t.kind in UNTRUSTED_TRIGGERS for t in spec.triggers or [])
+        untrusted_inputs = untrusted("manual")
     refs = {node_id: _refs(node) for node_id, node in spec.nodes.items()}
     tainted: set[str] = set()
     changed = True

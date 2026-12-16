@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import Any, Self
 
-from daimon.adapters.discord.notice_card import build_notice_embed
+from daimon.adapters.discord.card import notice_card
 from daimon.core.agent_identity import CUSTOM_PICTURES_OFF
 
 import discord
@@ -42,5 +42,5 @@ class StalePictureChangeButton(
         self, interaction: discord.Interaction[commands.Bot]
     ) -> None:
         await interaction.response.send_message(
-            embed=build_notice_embed(CUSTOM_PICTURES_OFF), ephemeral=True
+            view=notice_card(CUSTOM_PICTURES_OFF), ephemeral=True
         )

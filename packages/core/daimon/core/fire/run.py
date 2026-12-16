@@ -39,7 +39,7 @@ from daimon.core.fire.admit import (
     owner_dm_open,
     ran_agent_refusal,
 )
-from daimon.core.fire.failure import record_fire_error
+from daimon.core.fire.failure import record_fire_error, report_failure
 from daimon.core.fire.store import FireGuardStore, FireResult, FireStatus, FireStore
 from daimon.core.fire.subject import Subject
 from daimon.core.github_credentials import build_multifernet
@@ -68,6 +68,7 @@ from daimon.core.routine_delivery import (
     DirectPost,
     agent_delivered_itself,
     render_routine_controls,
+    reported_problem,
     routine_knows,
     routine_links,
     split_run_text,
@@ -82,6 +83,7 @@ from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.spend_gate import SpendBlock, SpendCheck, SpendRequest, spend_gate_in_new_session
 from daimon.core.stores.domain import PlatformPrincipalRow
 from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.routines import INTERRUPTED_ERROR
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.turn.admission import Admission, DmSource
 from daimon.core.turn.deps import TurnDeps
@@ -119,7 +121,9 @@ async def fire(
 
     It reads the `routines` feature first; `intake_bound` (bound as lead intake) reads
     `lead_intake` too. A failure is recorded through `store`; `settle` runs
-    last, with the status, even when the fire is cancelled.
+    last, with the status, even when the fire is cancelled. A cancel before the turn
+    bound a session ends `unstarted`, whose slot goes back; after, it is an `INTERRUPTED`
+    failure and never runs again.
     """
     sm = dispatch.sm
     timeout_s = dispatch.timeout_s
@@ -185,10 +189,27 @@ async def fire(
                     error_class=type(err).__name__,
                 )
     except asyncio.CancelledError as err:
-        outcome = "failed"
-        observation.finish(error=err)
-        # Includes cancellation while waiting for a dispatch slot.
-        await record_fire_error(sm, subject, store, "scheduler_shutdown", None)
+        # A shutdown, including while waiting for a dispatch slot.
+        observation.finish(error=err, reason=TerminationReason.INTERRUPTED)
+        if observation.session_id is None:
+            # Its agent received nothing: every way a fire runs sends its input only after
+            # it binds a session. The slot goes back and no error is kept, so the restarted
+            # scheduler runs it and the next real failure still starts a streak.
+            outcome, skip_reason = "unstarted", "scheduler_shutdown"
+            report_failure(
+                sm,
+                subject.tenant_id,
+                "scheduler_shutdown",
+                agent_id=subject.agent_id,
+                routine_id=subject.id,
+            )
+        else:
+            # Its agent may have acted, so it never runs again: a failure its owner hears of,
+            # and its room does not (`routine_delivery.NO_ROOM_NOTICE`).
+            outcome = "failed"
+            await record_fire_error(
+                sm, subject, store, INTERRUPTED_ERROR, TerminationReason.INTERRUPTED
+            )
         raise
     finally:
         observation.finish(reason=TerminationReason.UNKNOWN, fallback=True)
@@ -478,6 +499,7 @@ async def _fire_dm(
             payload=payload,
             delivery="pending",
             producing_agent_id=reply.producing_agent_id,
+            problem=reported_problem(reply.state),
         )
     )
 
@@ -780,10 +802,12 @@ async def _record_run(
 ) -> None:
     """Record a finished fire and queue its delivery, on every provider alike.
 
-    `files` turns the text to post into the outbox payload with the fire's files.
+    `files` turns the text to post into the outbox payload with the fire's files. A problem
+    the run reported changes nothing here: what it wrote still goes where it goes.
     """
+    problem = reported_problem(state)
     if subject.destination_kind is None:
-        await store.finish(FireResult(tail=result))
+        await store.finish(FireResult(tail=result, problem=problem))
         return
     # Fallback post: only when the agent did not deliver to the
     # destination itself. The chat adapter for `platform` posts it.
@@ -804,6 +828,7 @@ async def _record_run(
             hold=delivery_hold_value(hold),
             delivery="pending" if needs_delivery else "skipped",
             note=None if needs_delivery else "agent_posted",
+            problem=problem,
         )
     )
 

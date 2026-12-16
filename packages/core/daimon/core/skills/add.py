@@ -9,7 +9,8 @@ identity, so a later skill-repo sync never replaces or re-attaches it.
 A fork uploads the source's own skills again under its own name
 (`copy_agent`), but one attached by id, or kept by an older fork, may still be
 held by another agent, so a skill id another agent also holds is never given a
-new version: that would change the other agent too.
+new version: that would change the other agent too. The exception is the
+agent's own reader variant (`refuse_shared_skill`), which is made to carry its skills.
 
 Who may add a skill is the caller's decision (`operation_policy`'s
 `skill_add` and the pin rule); the caller passes it as `recheck`, which runs
@@ -27,7 +28,7 @@ import re
 import shutil
 import tarfile
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -51,6 +52,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import create_skill, publish_skill_version, retrieve_agent, update_agent
 from daimon.core.neutral_resources import AgentGate, NeutralResourceHost
+from daimon.core.reader_agent import daimon_made_readers
 from daimon.core.skill_zip import MAX_FILES, MAX_UNCOMPRESSED_BYTES
 from daimon.core.skills.fetch import fetch_repo
 from daimon.core.skills.ingest import (
@@ -60,7 +62,13 @@ from daimon.core.skills.ingest import (
     bundle_from_upload,
     require_upload_suffix,
 )
-from daimon.core.skills.service import StoredSkillUpload, UploadedSkill, add_skill
+from daimon.core.skills.service import (
+    SkillHolder,
+    StoredSkillUpload,
+    UploadedSkill,
+    add_skill,
+    refuse_shared_skill,
+)
 from daimon.core.specs import merge_default_agent_toolset
 from daimon.core.stores.user_skills import load_user_skill, upsert_user_skill
 from daimon.core.teams_graph import is_graph_url, is_sharepoint_host
@@ -398,6 +406,7 @@ class _AnthropicSkillAddHost:
     async def refuse_shared(self, agent: BetaManagedAgentsAgent, name: str, skill_id: str) -> None:
         await _refuse_shared(
             self.client,
+            self.sessionmaker,
             tenant_id=self.tenant_id,
             agent=agent,
             agent_name=self.agent_name,
@@ -490,6 +499,7 @@ async def _find_own_skill(
 
 async def _refuse_shared(
     client: AsyncAnthropic,
+    sessionmaker: async_sessionmaker[AsyncSession],
     *,
     tenant_id: uuid.UUID,
     agent: BetaManagedAgentsAgent,
@@ -497,18 +507,25 @@ async def _refuse_shared(
     name: str,
     skill_id: str,
 ) -> None:
-    """Refuse a new version of `skill_id` while any other agent in the tenant has it.
+    """Refuse a new version of `skill_id` while another agent in the tenant has it.
 
-    The other agent stays unnamed: it may be an isolated channel's, hidden from the caller.
+    `refuse_shared_skill` decides, so the agent's own reader variant does not refuse.
     """
-    if any(
-        other.id != agent.id and any(skill.skill_id == skill_id for skill in other.skills)
-        for other in await list_agents_by_tenant(client, tenant_id=tenant_id)
-    ):
-        raise SkillIngestError(
-            f"'{name}' on {agent_name} is also attached to another agent, which would get "
-            f"the new version too. Add this under a new name (e.g. {name}-2)."
-        )
+
+    async def readers(agents: Sequence[tuple[str, Mapping[str, str]]]) -> frozenset[str]:
+        return await daimon_made_readers(client, sessionmaker, tenant_id=tenant_id, agents=agents)
+
+    await refuse_shared_skill(
+        agent=SkillHolder(agent.id, agent.name, agent.metadata),
+        agent_name=agent_name,
+        name=name,
+        others=[
+            SkillHolder(other.id, other.name, other.metadata)
+            for other in await list_agents_by_tenant(client, tenant_id=tenant_id)
+            if other.id != agent.id and any(skill.skill_id == skill_id for skill in other.skills)
+        ],
+        readers=readers,
+    )
 
 
 async def _refuse_mount_clash(

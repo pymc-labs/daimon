@@ -1,12 +1,8 @@
 # Permissions
 
-What each channel rule, agent rule and tool rule limits, who can change them,
-and which turns are held to one channel. Read it before you restrict a channel,
-pin an agent to one, or let clients into a shared channel.
-
 Two rules say what reaches whom. A **channel rule** says whose turns may read a
 channel and who may write in it. An **agent rule** says where an agent may run.
-Every limit below follows from these two. Who owns what is on
+Who owns what is on
 [isolation.md](isolation.md), and who counts as an admin on
 [admins.md](admins.md).
 
@@ -35,7 +31,7 @@ thread takes the strictest of its own, its channel's and its category's rule.
 On Discord, a direct @mention in a `writers: none` channel gets a lock
 reaction and a DM naming the rule, so "not allowed here" does not look like
 "Daimon is down". It sends at most one per person per channel within
-[the cooldown](configuration.md#daimon_discord__protected_channel_notice_cooldown_min).
+[the cooldown](https://pymc-labs.github.io/daimon/configuration/#daimon_discord__protected_channel_notice_cooldown_min).
 
 ## What a channel rule limits
 
@@ -102,26 +98,26 @@ The MCP tool `set_agent_tool_rule` does the same. The key is exactly
 A server name never contains `/`, and attaching one is refused.
 Changing either makes the rule stop matching. Only a person can edit rules: an
 agent key, or an agent acting for an admin, is refused. Every edit is audited.
-Rules are inactive until both `DAIMON_TOOL_SAFETY__ENABLED`
-([configuration.md](configuration.md#daimon_tool_safety__enabled)) and
-`DAIMON_TOOL_SAFETY__AGENT_RULES`
-([configuration.md](configuration.md#daimon_tool_safety__agent_rules)) are true.
+Use [Tool safety](https://pymc-labs.github.io/daimon/features/) and enable
+[`DAIMON_TOOL_SAFETY__AGENT_RULES`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__agent_rules).
+Tool safety defaults on. Agent rules default off.
 
 - **Scope.** An agent-wide rule applies wherever the agent runs. A channel rule
-  applies in its channel and its threads. `deny` wins over `ask`, which wins
-  over `allow`, and the operator's deny list wins over all.
+  applies in its channel and its threads. `deny` beats `ask`, which beats
+  `allow`; the operator's deny list beats all.
 - **Chat versus routines.** `chat` is the default scope. An `allow` reaches
   unattended routines only with `chat_and_routines`. `ask` asks in chat even
-  for a read and refuses unattended. `deny` always refuses.
+  for a read and refuses unattended outside
+  [workflows](workflows.md#grants-and-the-rule-of-two). `deny` always refuses.
 - **Always allow.** With both settings on, a card for a third-party write also
   shows **Always allow**. A current admin, who may be someone other than the
   requester, can press it to save an agent-wide `allow` for chat. A non-admin's
   click leaves the card pending.
 
-Daimon's own tools take rules under the key `daimon-mcp/<tool>`. An agent-wide
-`deny` on `daimon-mcp/*` denies every Daimon tool for that agent, including
-tools added later. Wildcards work only there, and only as an agent-wide
-`deny`. Operator tokens and agent keys are not affected.
+Daimon's tools take rules under `daimon-mcp/<tool>`. An older tool's rule binds any
+newer tool's call that could do its job. An agent-wide `deny` on `daimon-mcp/*`,
+the one wildcard, denies the agent every Daimon tool, including tools added later.
+Operator tokens and agent keys are exempt.
 
 The rule must name the agent's own Daimon endpoint. If the server cannot read
 the rules, it refuses the call. The tool part of the key allows letters,
@@ -130,9 +126,9 @@ save, and stored ones are ignored and logged. An agent whose Daimon toolset
 enables tools by name sees exactly those tools, listed under their own names.
 
 A third-party tool is a read or a write by its name, unless
-[`DAIMON_TOOL_SAFETY__EFFECTS`](configuration.md#daimon_tool_safety__effects)
+[`DAIMON_TOOL_SAFETY__EFFECTS`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__effects)
 pins it. For a server listed in
-[`DAIMON_TOOL_SAFETY__TRUSTED_ANNOTATIONS`](configuration.md#daimon_tool_safety__trusted_annotations),
+[`DAIMON_TOOL_SAFETY__TRUSTED_ANNOTATIONS`](https://pymc-labs.github.io/daimon/configuration/#daimon_tool_safety__trusted_annotations),
 the server's own read-only and destructive hints decide instead.
 
 A rule on a publish tool makes it ask in every channel and refuse in routines,
@@ -148,14 +144,15 @@ even where the rule does not name the channel.
 Admins choose whether attended chat asks before a third-party MCP write, for the
 workspace, an agent, a channel or a thread. The most specific choice wins, and an
 inherited default asks. [Approvals](approvals.md) covers the values, per-agent
-settings, direct messages and who may change them. They apply while `DAIMON_TOOL_SAFETY__ENABLED` is on.
+settings, direct messages and who may change them. They apply while tool safety is on.
 
 An override relaxes only a third-party write. Deny and `ask` rules still apply,
-and Daimon's own confirmed actions, publishing and permission changes always ask.
+and Daimon's own confirmed actions and permission changes always ask.
+[Publishing](#publishing) still asks in restricted sessions.
 Allow writes covers chat replies only. A DM ignores it unless
 [`dm_approvals`](approvals.md#approvals-in-direct-messages) is on, and routines and
 watches follow the
-[unattended rule](configuration.md#daimon_tool_safety__unattended_writes). An
+[unattended rule](unattended.md#how-tool-calls-are-decided). An
 unreadable setting asks.
 
 > **Warning:** Older builds cannot read a policy with saved overrides and
@@ -267,12 +264,13 @@ has the full table.
 
 On Discord and Slack, `/here` and a channel's Permissions screen warn when
 people outside the organisation can view a channel whose readers are not
-`own`. Admins can press **Make confidential** to set readers to `own`.
+`own`. Admins can press **Make confidential** to set readers to `own`, or on
+Discord make it a [team room](outside-people.md#team-rooms).
 
 On Discord, admins name the organisation's internal roles with **Name your
 internal roles** on the Permissions screen. The warning shows when a person
 with none of them can view the channel; without them it is not made. **Name
-your team roles** picks the team. Operators can set them:
+your team roles** picks the team. Operators set them:
 
 ```bash
 daimon tenants access-policy set discord GUILD_ID --internal-role ROLE_ID
@@ -281,12 +279,12 @@ daimon tenants access-policy set discord GUILD_ID --clear-internal-roles
 ```
 
 **Rooms with outside people** (`audience_hold`, Discord only) decides what Daimon
-does about such a room. Off changes nothing. Report only logs what On would do. On
+does there. Off changes nothing. Report only logs what On would do. On
 holds turns in a room that outsiders can read, and offers an internal asker a
 private answer in a DM. A room is held when an outsider can see it or Daimon cannot
 tell, and it opens again when the outsider leaves. Set it with
-`daimon features set audience_hold on --tier workspace`. To see the stored facts
-for a server:
+`daimon features set audience_hold on --tier workspace`. To see a server's stored
+facts:
 
 ```bash
 daimon tenants audience-report discord GUILD_ID
@@ -300,7 +298,7 @@ are not `own`. If Slack cannot answer, it says **Outsider check skipped**.
 
 Channel and agent rules are admins' calls. Set them from:
 
-- chat: `set_channel_rule` and `set_agent_rule` ([MCP tools](mcp-tools.md));
+- chat: `set_channel_rule` and `set_agent_rule` ([MCP tools](https://pymc-labs.github.io/daimon/mcp-tools/));
 - panels: a channel's **Permissions** screen, from Who answers where in the
   Discord and Slack setup panels, and the Channel settings dialog on Teams;
 - the CLI.

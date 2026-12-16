@@ -7,39 +7,52 @@ validation reads the caller's agents as a `taint.Catalog` through `tool_catalog`
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from typing import cast
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from typing import Literal, cast
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.defaults.ma_index import list_agents_by_tenant, list_skills_strict
+from daimon.core.config import Settings
+from daimon.core.defaults.loader import load_environment_specs
+from daimon.core.defaults.ma_index import (
+    list_agents_by_tenant,
+    list_environments_by_tenant,
+    list_skills_strict,
+)
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, strip_tenant_prefix
 from daimon.core.stores import web_people
 from daimon.core.stores import workflow_reads as reads
-from daimon.core.tool_safety import ToolSafetyPolicy
+from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy, is_daimon_server
+from daimon.core.turn.approvals import RuleLookup, rule_for
 from daimon.core.workflows.lanes import agent_of
-from daimon.core.workflows.spec import ActionNode, AgentNode, ForEachNode, Spec, slug
-from daimon.core.workflows.taint import ANY_TOOL, Catalog, SkillPin, catalog_of
+from daimon.core.workflows.spec import ActionNode, AgentNode, ForEachNode, Spec, parse_spec, slug
+from daimon.core.workflows.taint import (
+    ANY_TOOL,
+    Catalog,
+    SkillPin,
+    catalog_of,
+    named_tools,
+)
 from daimon.core.workflows.views import Person
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 #: The agents a caller may build with; every validation reads them through `tool_catalog`.
 AgentLister = Callable[[], Awaitable[Sequence[BetaManagedAgentsAgent]]]
 #: The workspace library's skills by name, at their latest versions.
 SkillLister = Callable[[], Awaitable[Mapping[str, SkillPin]]]
-
-
-def tool_label(tool_id: str) -> str:
-    """A `server/tool` id in words, as the editor names it: `Send message`."""
-    return tool_id.rsplit("/", 1)[-1].replace("_", " ").capitalize()
+#: The names of the workspace's environments (cloud computers), as a step resolves them.
+EnvironmentLister = Callable[[], Awaitable[Collection[str]]]
+#: An agent's tool rules, as its runs read them (`agent_rule_lookup`).
+RulesOf = Callable[[BetaManagedAgentsAgent], RuleLookup]
 
 
 class AgentOption(BaseModel):
     key: str
     id: str
     name: str
-    tools: int
+    #: The tools it may call, as `server/tool`.
+    tool_ids: list[str]
 
 
 class ToolOption(BaseModel):
@@ -103,6 +116,8 @@ async def tool_catalog(
     skills: SkillLister | None,
     *,
     spec: object,
+    rules_of: RulesOf | None = None,
+    default_agent: str | None = None,
 ) -> Catalog:
     """The catalog validating `spec` reads; no lister means no agents or skills (fails
     closed). The skills are listed only when the spec names some, so a skills outage never
@@ -111,7 +126,50 @@ async def tool_catalog(
     wanted = skills is not None and names_skills(spec)
     pins: Mapping[str, SkillPin] = await skills() if wanted and skills is not None else {}
     held = {agent_key(a): frozenset(s.skill_id for s in a.skills) for a in listed}
-    return catalog_of(policy, {agent_key(a): agent_tool_ids(a) for a in listed}, pins, held)
+    tools = {agent_key(a): agent_tool_ids(a) for a in listed}
+    rules = await _rules(policy, listed, spec, rules_of) if rules_of is not None else {}
+    return catalog_of(
+        policy,
+        tools,
+        pins,
+        held,
+        rules,
+        default_agent=default_agent,
+        duplicate_servers={agent_key(a): d for a in listed if (d := _duplicates(a))},
+    )
+
+
+def _duplicates(agent: BetaManagedAgentsAgent) -> frozenset[str]:
+    """The server names the agent attaches twice, which `ToolClient.server_url` cannot pick."""
+    names = [s.name for s in agent.mcp_servers]
+    return frozenset(n for n in names if names.count(n) > 1)
+
+
+async def _rules(
+    policy: ToolSafetyPolicy, listed: Sequence[BetaManagedAgentsAgent], spec: object, of: RulesOf
+) -> dict[str, dict[str, Literal["ask", "deny"]]]:
+    """The agent-wide rules that refuse or ask about a tool a step names, read as its run
+    reads them (`rule_for`); a spec that does not parse names none."""
+    try:
+        parsed = parse_spec(cast("JsonValue", spec))
+    except ValidationError:
+        return {}
+    agents = {agent_key(a): a for a in listed}
+    named: dict[str, set[str]] = {}
+    for node in parsed.nodes.values():
+        step = node.do if isinstance(node, ForEachNode) else node
+        if isinstance(step, AgentNode | ActionNode) and (key := agent_of(parsed, step)) in agents:
+            named.setdefault(key, set()).update(named_tools(step))
+    found: dict[str, dict[str, Literal["ask", "deny"]]] = {}
+    for key, tools in named.items():
+        lookup = of(agents[key])
+        for tool in sorted(tools):
+            server, _, name = tool.rpartition("/")
+            call = ToolCall(tool_use_id="", server_name=server, tool_name=name)
+            rule, _ = await rule_for(policy, call, lookup)
+            if rule is not None and rule.rule != "allow":
+                found.setdefault(key, {})[tool] = rule.rule
+    return found
 
 
 def tenant_skills(client: AsyncAnthropic | None, tenant_id: uuid.UUID) -> SkillLister | None:
@@ -149,6 +207,29 @@ def tenant_agents(
     return listed
 
 
+def tenant_environments(
+    client: AsyncAnthropic | None,
+    tenant_id: uuid.UUID,
+    records: async_sessionmaker[AsyncSession] | None = None,
+) -> EnvironmentLister | None:
+    """The workspace's environment names, by the tag a step's `environment` resolves
+    (`ma_resolver.resolve_environment`)."""
+    if client is None:
+        return None
+
+    async def listed() -> Collection[str]:
+        found = await list_environments_by_tenant(client, tenant_id=tenant_id, records=records)
+        return {str(name) for e in found if (name := e.metadata.get(MA_METADATA_KEY_NAME))}
+
+    return listed
+
+
+def seeded_environments(settings: Settings) -> set[str]:
+    """The environments Daimon seeds, which a step resolving one that is missing creates."""
+    root = settings.defaults_root / "environments"
+    return {e.name for e in load_environment_specs(root)} if root.exists() else set()
+
+
 def spec_skills(spec: Spec, catalog: Catalog) -> dict[str, dict[str, str]]:
     """The library skills `spec`'s steps load, pinned as a published version keeps them."""
     nodes = [n.do if isinstance(n, ForEachNode) else n for n in spec.nodes.values()]
@@ -174,3 +255,58 @@ async def people(session: AsyncSession, tenant_id: uuid.UUID) -> list[PersonOpti
         )
         for r in rows
     ]
+
+
+async def live_listing(
+    sm: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    tenant_id: uuid.UUID,
+    agents: Sequence[BetaManagedAgentsAgent],
+    spec: Spec,
+    default_agent: str | None,
+) -> tuple[frozenset[str], dict[str, dict[str, JsonValue]], frozenset[str]]:
+    """The live tools, their input schemas and the servers needing a sign-in, for the
+    `Catalog`: each server an Action calls, listed with its agent's credential as the call
+    sends it (`tool_client.agent_token`). A server that can't be listed now leaves its
+    Actions unchecked; one that refuses the credential needs a sign-in."""
+    from daimon.core.mcp_server_url import ascii_mcp_url
+    from daimon.core.mcp_tool_call import McpCallError, mcp_tool_session
+    from daimon.core.workflows.action_step import ToolFailed
+    from daimon.core.workflows.tool_client import agent_token
+
+    by_key = {agent_key(a): a for a in agents}
+    listings: dict[tuple[str, str], tuple[dict[str, JsonValue], ...] | None] = {}
+    live: set[str] = set()
+    inputs: dict[str, dict[str, JsonValue]] = {}
+    sign_in: set[str] = set()
+    for node in spec.nodes.values():
+        step = node.do if isinstance(node, ForEachNode) else node
+        if not isinstance(step, ActionNode):
+            continue
+        server = step.tool.rpartition("/")[0]
+        agent = by_key.get(agent_of(spec, step) or default_agent or "")
+        urls = [str(s.url) for s in agent.mcp_servers if s.name == server] if agent else []
+        if agent is None or len(urls) != 1 or is_daimon_server(server):
+            live.add(step.tool)  # the validator names a tool the agent lacks
+            continue
+        if (agent.id, server) not in listings:
+            listing: tuple[dict[str, JsonValue], ...] | None = None
+            try:
+                token = await agent_token(sm, settings, tenant_id, agent.id, urls[0])
+                async with mcp_tool_session(ascii_mcp_url(urls[0]), token) as session:
+                    listing = await session.list_tools()
+            except McpCallError as err:
+                if err.kind == "refused" and err.status in (401, 403):
+                    sign_in.add(server)
+            except (ToolFailed, ValueError):
+                pass  # unreadable now: the call says so at run time
+            listings[agent.id, server] = listing
+        if (listing := listings[agent.id, server]) is None:
+            live.add(step.tool)
+            continue
+        for entry in listing:
+            if isinstance(name := entry.get("name"), str):
+                live.add(f"{server}/{name}")
+                if isinstance(schema := entry.get("inputSchema"), dict):
+                    inputs[f"{server}/{name}"] = schema
+    return frozenset(live), inputs, frozenset(sign_in)

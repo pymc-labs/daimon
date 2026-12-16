@@ -9,10 +9,11 @@ the workflow as it is now. Both stay in the caller's workspace.
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Final
 
+import structlog
 from daimon.core.cron import InvalidScheduleError, validated_next_slot
 from daimon.core.dispatch_timeout import DispatchTimeoutSettings
 from daimon.core.routine_sandbox import pinned_opt_in
@@ -24,6 +25,7 @@ from daimon.core.stores import workflow_triggers as triggers_store
 from daimon.core.stores import workflows as store
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.workflows import WorkflowRow
 from daimon.core.workflows.routine_translation import (
     TRIGGER,
     Delivery,
@@ -36,9 +38,19 @@ from daimon.core.workflows.routine_translation import (
     translate,
     untranslate,
 )
-from daimon.core.workflows.service import Env, Forbidden, Invalid, NotFound, Refused, ensure_on
+from daimon.core.workflows.service import (
+    Env,
+    Forbidden,
+    Invalid,
+    NotFound,
+    Refused,
+    ensure_on,
+    publish_checks,
+)
 from daimon.core.workflows.validate import Validation, validate_document
 from sqlalchemy.ext.asyncio import AsyncSession
+
+log = structlog.get_logger(__name__)
 
 GONE: Final = "This routine isn't here."
 ADMINS: Final = "Only an admin can move routines to Workflows and back."
@@ -54,6 +66,7 @@ REFUSALS: Final[dict[Reason, str]] = {
         " with built-ins off, first."
     ),
 }
+CHANGED: Final = "Someone changed this routine while Daimon checked it. Move it again."
 BUSY_WORKFLOW: Final = "This workflow has a run or a post in progress. Try again once it finishes."
 
 
@@ -145,11 +158,19 @@ async def apply(session: AsyncSession, move: Move) -> None:
 
 
 async def move_routine(
-    session: AsyncSession, tenant_id: uuid.UUID, routine_id: uuid.UUID, now: datetime
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    routine_id: uuid.UUID,
+    now: datetime,
+    *,
+    checked: Plan | None = None,
 ) -> Plan:
     """Translate one routine and write its move in the session's transaction; Refused or
-    Invalid when it stays."""
+    Invalid when it stays, and Refused when it is no longer the `checked` plan."""
     plan = await _plan(session, tenant_id, routine_id, now)
+    if checked is not None and (plan.spec, _made(plan)) != (checked.spec, _made(checked)):
+        log.info("workflow_convert.refused", routine_id=str(routine_id), reason="stale")
+        raise Refused(CHANGED)
     if plan.validation.errors:
         raise Invalid(plan.validation.errors[0].message)
     await apply(session, plan.move)
@@ -161,23 +182,48 @@ def _admin(env: Env) -> None:
         raise Forbidden(ADMINS)
 
 
+async def _planned(env: Env, routine_id: uuid.UUID) -> Plan:
+    """The move, unwritten; it keeps only the owner's principal the move would make, so its
+    checks read the person it runs as."""
+    async with env.sm.begin() as session:
+        return await _plan(session, env.who.tenant_id, routine_id, env.now)
+
+
+def _made(plan: Plan) -> dict[str, Any]:
+    """The workflow row the move inserts."""
+    return dict(
+        next(w.values for w in plan.move.writes if w.table == "workflows" and w.op == "insert")
+    )
+
+
+async def _checks(env: Env, plan: Plan, *, probe: bool) -> Validation:
+    """The move's workflow as publish checks it (`publish_checks`), its owner publishing."""
+    row = WorkflowRow.model_validate(
+        {"run_counter": 0, "monthly_cap_usd": None, "state": {}, "state_updated_at": None}
+        | _made(plan)
+    )
+    return await publish_checks(env, row, plan.spec, probe=probe, publisher=row.owner_account_id)
+
+
 async def preview(env: Env, routine_id: uuid.UUID) -> Plan:
-    """The conversion `from_routine` would make, changing nothing."""
+    """The conversion `from_routine` would make, and what publish would say of it."""
     _admin(env)
     await ensure_on(env)
-    async with env.sm() as session:
-        try:
-            return await _plan(session, env.who.tenant_id, routine_id, env.now)
-        finally:
-            await session.rollback()  # the owner's principal it may have made
+    plan = await _planned(env, routine_id)
+    return replace(plan, validation=await _checks(env, plan, probe=False))
 
 
 async def from_routine(env: Env, routine_id: uuid.UUID) -> uuid.UUID:
-    """Move one routine onto an agent-step workflow; returns the workflow's id."""
+    """Move one routine onto an agent-step workflow; returns the workflow's id. Checked as
+    publish checks, its probes before the routine is locked; rechecked statically under it."""
     _admin(env)
     await ensure_on(env)
+    probed = await _planned(env, routine_id)
+    found = await _checks(env, probed, probe=True)
+    if found.errors:
+        raise Invalid(found.errors[0].message)
     async with env.sm.begin() as session:
-        plan = await move_routine(session, env.who.tenant_id, routine_id, env.now)
+        plan = await move_routine(session, env.who.tenant_id, routine_id, env.now, checked=probed)
         return plan.move.id
 
 

@@ -25,6 +25,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsUserToolConfirmationEventParams
@@ -41,20 +42,24 @@ from daimon.core.confirmation import (
     prompt_for_tool_call,
 )
 from daimon.core.defaults.metadata import is_private_routine_stamp
+from daimon.core.own_tools import candidate_old_names
 from daimon.core.stores import agent_tool_rules, server_skills
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     WILDCARD_TOOL,
+    WITHHELD_ANNOTATIONS,
     ResolvedAgentToolRule,
+    SessionAnnotationLookup,
     ToolAnnotations,
     ToolCall,
     ToolSafetyPolicy,
     ToolVerdict,
+    annotation_use,
     classify_tool,
     decide_tool_call,
     gate_protected_tool,
     is_publish_call,
-    needs_annotations,
+    operator_refusal,
     proxy_refusal,
     stricter_agent_tool_rule,
     unwrap_daimon_call,
@@ -68,6 +73,9 @@ from daimon.core.turn.posture import (
 )
 from daimon.core.turn.state import ToolUseBlock, TurnState
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.stores.domain import TurnOriginRow
 
 log = structlog.get_logger(__name__)
 RuleLookup = Callable[[ToolCall], Awaitable[ResolvedAgentToolRule | None]]
@@ -157,6 +165,20 @@ def agent_rule_lookup(
                         channel_id=channel_id,
                     ),
                 )
+                if name == DAIMON_SERVER_NAME:
+                    # A new own tool keeps the rules of the older tools the call stands for.
+                    for old in candidate_old_names(call.tool_name, call.input):
+                        resolved = stricter_agent_tool_rule(
+                            resolved,
+                            await agent_tool_rules.get_for_call(
+                                session,
+                                tenant_id=tenant_id,
+                                agent_id=agent_id,
+                                tool_key=f"{name}/{old}",
+                                server_url=url,
+                                channel_id=channel_id,
+                            ),
+                        )
                 if wildcard:
                     # `daimon-mcp/*`: only an agent-wide deny means anything.
                     sweeping = await agent_tool_rules.get_for_call(
@@ -171,6 +193,31 @@ def agent_rule_lookup(
         return resolved
 
     return _lookup
+
+
+def origin_rule_lookup(
+    factory: async_sessionmaker[AsyncSession],
+    origin: TurnOriginRow,
+    server_urls: Mapping[str, str],
+    *,
+    also_urls: Mapping[str, str] | None = None,
+) -> RuleLookup:
+    """The rules a call relayed for `origin`'s turn reads: its agent's, and its channel's as a
+    chat turn's (`channel_for_tool_rules`), never a DM's."""
+    from daimon.core.turn_origin import origin_place
+
+    return agent_rule_lookup(
+        factory,
+        tenant_id=origin.tenant_id,
+        agent_id=origin.responder_ma_agent_id,
+        server_urls=server_urls,
+        also_urls=also_urls,
+        channel_id=None
+        if origin_place(origin) == "dm"
+        else channel_for_tool_rules(
+            platform=origin.platform, channel_id=origin.parent_channel_id, private_dm_id=None
+        ),
+    )
 
 
 async def daimon_rule_tools_for(
@@ -229,19 +276,50 @@ async def _annotations(
     trusted_servers: frozenset[str],
     annotations_for: AnnotationLookup | None,
 ) -> ToolAnnotations | None:
-    """The call's own MCP hints, only when they could change the verdict.
+    """The call's own MCP hints, only when they could change the verdict
+    (`annotation_use`).
 
-    A lookup that raises answers `None`: the name decides, as without hints.
+    With no lookup there are no hints and the name decides. A lookup that raises answers
+    `None` likewise. Only a session lookup says which servers are trusted: any other
+    callable is not asked, and a server the operator listed whose hints this session does
+    not trust has its tools taken for writes, since the hint not read might have said so.
     """
-    if annotations_for is None or not needs_annotations(
-        policy, call, trusted_servers=trusted_servers
-    ):
+    if annotations_for is None:
         return None
+    use = annotation_use(
+        policy,
+        call,
+        trusted_servers=trusted_servers,
+        lookup=annotations_for if isinstance(annotations_for, SessionAnnotationLookup) else None,
+    )
+    if use == "none":
+        return None
+    if use == "withheld":
+        return WITHHELD_ANNOTATIONS
+    if use == "unread":
+        # A listed server this session does not read: a write where a hint could have
+        # been read from it before, judged by name where none could.
+        assert isinstance(annotations_for, SessionAnnotationLookup)
+        stored = await annotations_for.could_have_read(call.server_name or "")
+        return WITHHELD_ANNOTATIONS if stored else None
     try:
-        return await annotations_for(call)
+        hints = await annotations_for(call)
     except Exception as err:
         log.warning("tool_safety.annotations_unavailable", tool=call.key, error=str(err))
         return None
+    if use == "tighten" and not (
+        hints is not None and (hints.destructive_hint is True or hints.read_only_hint is False)
+    ):
+        # A pin or a denial under the relay entry's name: the hint may call the tool a
+        # write, never a read. Set aside, it leaves a server the operator listed by its
+        # attached name where no hint would: a write if a hint could have been read from
+        # it before, else judged by name. An attached name not listed was never read.
+        assert isinstance(annotations_for, SessionAnnotationLookup)
+        name = call.server_name or ""
+        if name in policy.trusted_annotations and await annotations_for.could_have_read(name):
+            return WITHHELD_ANNOTATIONS
+        return None
+    return hints
 
 
 def _log_annotation_allow(
@@ -438,7 +516,7 @@ def build_decision_events(
 def refusal_message(call: ToolCall, verdict: ToolVerdict) -> str:
     """What the model is told when `call` is refused without a person."""
     if verdict.reason == "denied_by_operator":
-        return f"Refused: an admin does not allow {call.key}. Do not retry it."
+        return operator_refusal(call.key)
     if verdict.reason == "agent_rule_deny":
         return f"Refused: this agent's tool rule denies {call.key}. Do not retry it."
     if verdict.reason == "agent_rule_ask":
@@ -493,12 +571,17 @@ async def tool_call_verdict(
     agent_rule: ResolvedAgentToolRule | None,
     annotations_for: AnnotationLookup | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    routine_approved: bool = False,
 ) -> ToolVerdict:
     """Decide one attended or unattended call; both deciders come through here.
 
-    `needs_annotations` checks operator trust before invoking the callback,
-    even if that callback was built for an untrusted server. A missing or
-    failed catalogue leaves the name to decide.
+    `annotation_use` checks operator trust before invoking the callback,
+    even if that callback was built for an untrusted server; a callback that is
+    not a `SessionAnnotationLookup` is never invoked. Where a trusted or listed
+    server gives no usable hint for the tool (no list, a list silent on the tool, a hint
+    set aside for a pin under its relay entry's name), `_annotations` says whether the
+    name decides or the tool is taken for a write (`mcp_annotation_lookup` states the
+    rule).
     """
     hints = await _annotations(policy, call, trusted_servers, annotations_for)
     verdict = decide_tool_call(
@@ -510,6 +593,7 @@ async def tool_call_verdict(
         agent_rule=agent_rule,
         annotations=hints,
         owner_tools=owner_tools,
+        routine_approved=routine_approved,
     )
     _log_annotation_allow(policy, call, verdict, hints, attended=attended)
     return verdict
@@ -524,10 +608,12 @@ def unattended_decider(
     daimon_rules: bool = False,
     annotations_for: AnnotationLookup | None = None,
     owner_tools: frozenset[str] = frozenset(),
+    routine_approval: Callable[[ToolCall], Awaitable[bool]] | None = None,
 ) -> ToolCallDecider:
     """Decider for runs nobody is watching: reads run, writes are refused
     unless the operator allowed them there. `owner_tools` run as their owner's
-    (`tool_safety._decide_tool_call`)."""
+    (`tool_safety._decide_tool_call`), and a routine's approved writes as approved
+    (`routine_approval`, `daimon.core.routine_approval.approval_for`)."""
 
     async def _decide(call: ToolCall) -> ToolConfirmationResult:
         if _is_unseen(call):
@@ -552,6 +638,7 @@ def unattended_decider(
             agent_rule=rule,
             annotations_for=annotations_for,
             owner_tools=owner_tools,
+            routine_approved=routine_approval is not None and await routine_approval(call),
         )
         if read_error:
             verdict = read_error_verdict(verdict, attended=False)
@@ -565,8 +652,10 @@ def unattended_decider(
             **({"via": sent_as} if sent_as != call.tool_name else {}),
         )
         if verdict.outcome == "allow":
-            return ToolConfirmationResult(allow=True)
-        return ToolConfirmationResult(allow=False, deny_message=refusal_message(call, verdict))
+            return ToolConfirmationResult(allow=True, verdict=verdict)
+        return ToolConfirmationResult(
+            allow=False, deny_message=refusal_message(call, verdict), verdict=verdict
+        )
 
     return _decide
 

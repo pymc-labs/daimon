@@ -29,6 +29,7 @@ from daimon.core.workflows.spec import (
     ApprovalNode,
     BranchNode,
     FinishNode,
+    SchemaField,
     Spec,
     TransformNode,
     WaitNode,
@@ -58,6 +59,10 @@ INLINE: Final = (BranchNode, TransformNode, FinishNode)
 _FLOW_KINDS: Final = frozenset({"next", "route", "case", "else", "otherwise"})
 _DEFAULT_ATTEMPTS: Final = {"agent": 2, "code": 2}
 _BACKOFF_S: Final = 20
+#: A run event naming what a step left out or could not show, without failing it.
+STEP_WARNING: Final = "step.warning"
+#: The files a step passes on or attaches at most (`routine_files.MAX_FILES`).
+MAX_FILE_REFS: Final = 10
 
 
 def step_key(node_id: str, visit: int) -> str:
@@ -137,6 +142,8 @@ class Succeeded:
     early: bool = False
     #: A Finish's rendered `state`.
     state: Mapping[str, JsonValue] | None = None
+    #: Why files the step made were left out (`files_warning`): one run warning each.
+    dropped: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -167,6 +174,8 @@ class RunFacts:
     trigger: Mapping[str, JsonValue]
     now: datetime
     max_steps: int = DEFAULT_MAX_STEPS
+    #: Most items one For each takes (`workflows.max_items`).
+    max_items: int = 200
     #: Test runs: outputs reused for these nodes instead of running them.
     pinned: Mapping[str, StepView] = field(default_factory=dict[str, StepView])
     #: Steps with personal memory (`spec.private_steps`): only a post to the run-as person
@@ -190,16 +199,19 @@ def project_status(steps: Sequence[StepView]) -> tuple[RunStatus, WaitingReason 
     return None
 
 
-def retry_delay_s(node: AnyNode, attempt: int, outcome: Outcome) -> int | None:
+def retry_delay_s(
+    node: AnyNode, attempt: int, outcome: Outcome, *, safe_to_rerun: bool = False
+) -> int | None:
     """Seconds until the next attempt, or None when this outcome is final.
 
     Only `retryable` errors retry, up to `retry.attempts` (agent and code steps default to
-    2, others 1); the wait doubles from 20 seconds.
+    2, an Action that is `safe_to_rerun` too, others 1); the wait doubles from 20 seconds.
     """
     if not isinstance(outcome, Failed) or outcome.error_class != "retryable":
         return None
     retry = getattr(node, "retry", None)
-    attempts = retry.attempts if retry is not None else _DEFAULT_ATTEMPTS.get(node.kind, 1)
+    default = 2 if node.kind == "action" and safe_to_rerun else _DEFAULT_ATTEMPTS.get(node.kind, 1)
+    attempts = retry.attempts if retry is not None else default
     return _BACKOFF_S * 2 ** (attempt - 1) if attempt < attempts else None
 
 
@@ -212,27 +224,42 @@ def resolve_inputs(
         return dict(given), []
     out: dict[str, JsonValue] = {}
     problems = [f"Unknown input: {k}" for k in given if k not in schema.properties]
-    types: dict[str, tuple[type, ...]] = {
-        "string": (str,),
-        "number": (int, float),
-        "integer": (int,),
-        "boolean": (bool,),
-        "object": (dict,),
-        "array": (list,),
-    }
     for name, prop in schema.properties.items():
         value = given.get(name, prop.default)
         if value is None:
             if name in (schema.required or []):
                 problems.append(f"Missing input: {name}")
             continue
-        wanted = types.get(prop.type or "", (object,))
-        if not isinstance(value, wanted) or (prop.type != "boolean" and isinstance(value, bool)):
-            problems.append(f"Input {name} must be a {prop.type}")
-        elif prop.enum and value not in prop.enum:
-            problems.append(f"Input {name} must be one of {', '.join(prop.enum)}")
+        if (problem := _input_problem(f"Input {name}", prop, value)) is not None:
+            problems.append(problem)
         out[name] = value
     return out, problems
+
+
+_TYPES: Final[dict[str, tuple[type, ...]]] = {
+    "string": (str,),
+    "number": (int, float),
+    "integer": (int,),
+    "boolean": (bool,),
+    "object": (dict,),
+    "array": (list,),
+}
+
+
+def _input_problem(label: str, prop: SchemaField, value: JsonValue) -> str | None:
+    """What is wrong with one input value: its type, choices, length or list items."""
+    wanted = _TYPES.get(prop.type or "", (object,))
+    if not isinstance(value, wanted) or (prop.type != "boolean" and isinstance(value, bool)):
+        return f"{label} must be a {prop.type}"
+    if prop.enum and value not in prop.enum:
+        return f"{label} must be one of {', '.join(prop.enum)}"
+    if prop.max_length and isinstance(value, str) and len(value) > prop.max_length:
+        return f"{label} is {len(value)} characters, over its {prop.max_length}"
+    if prop.items is not None and isinstance(value, list):
+        return next(
+            (p for v in value if (p := _input_problem(f"{label} items", prop.items, v))), None
+        )
+    return None
 
 
 def expression_context(
@@ -317,7 +344,34 @@ def file_refs(value: JsonValue, held: set[str]) -> tuple[dict[str, JsonValue], .
     run's steps, so a webhook-mapped `{"file_id": ...}` names nothing; anything else is dropped."""
     items = value if isinstance(value, list) else [value]
     refs = [i for i in items if isinstance(i, dict) and i.get("file_id") in held]
-    return tuple(refs[:10])
+    return tuple(refs[:MAX_FILE_REFS])
+
+
+def files_warning(message: str) -> dict[str, JsonValue]:
+    """The `step.warning` data for files a step made or listed that the run left out."""
+    return {"warning": "files_dropped", "message": message}
+
+
+def card_warning(field: str, why: str) -> dict[str, JsonValue]:
+    """The `step.warning` data for a card field that failed to render."""
+    return {
+        "warning": "card_field_failed",
+        "field": field,
+        "message": f"The card's {field} field failed: {why}",
+    }
+
+
+def dropped_listed_files(value: JsonValue, kept: int) -> str | None:
+    """Why a step's `files` kept fewer refs than it named (`file_refs`), if it did."""
+    listed = value if isinstance(value, list) else [value]
+    if len(listed) <= kept:
+        return None
+    if not isinstance(value, list | dict):
+        return "The files to attach are not a list of this run's files, so none were attached."
+    return (
+        f"Kept {kept} of the {len(listed)} files listed: only files this run's steps made "
+        f"count, {MAX_FILE_REFS} at most."
+    )
 
 
 def _state_patch(
@@ -328,10 +382,10 @@ def _state_patch(
         return None
     patch: dict[str, JsonValue] = {}
     for key, value in node.state.items():
-        name = render(key, context, now=now)
+        name = render(key, context, now=now, field="state")
         if not isinstance(name, str) or not name or len(name) > MAX_TITLE:
             raise ExpressionError(f"A state key must be 1 to {MAX_TITLE} characters of text")
-        patch[name] = render(value, context, now=now)
+        patch[name] = render(value, context, now=now, field=f"state.{key}")
     return patch
 
 
@@ -443,23 +497,26 @@ class _Walk:
                 case BranchNode():
                     outcome = Succeeded(route=_branch_slot(node, context, now))
                 case TransformNode():
-                    outcome = Succeeded(output=render(dict(node.set), context, now=now))
+                    outcome = Succeeded(
+                        output=render(dict(node.set), context, now=now, field="set")
+                    )
                 case FinishNode():
-                    output = render(node.output, context, now=now)
+                    output = render(node.output, context, now=now, field="output")
                     deliver: JsonValue = None
                     if node.deliver is not None:
                         # A delivery whose templates fail fails the Finish, before any post.
-                        deliver = render(node.deliver.model_dump(), context, now=now)
+                        deliver = render(
+                            node.deliver.model_dump(), context, now=now, field="deliver"
+                        )
                     # The files it posts are the run's files, which a parent's step takes.
-                    files = (
-                        file_refs(deliver.get("files"), earlier_file_ids(context))
-                        if isinstance(deliver, dict)
-                        else ()
-                    )
+                    listed = deliver.get("files") if isinstance(deliver, dict) else None
+                    files = file_refs(listed, earlier_file_ids(context)) if listed else ()
+                    if listed and (note := dropped_listed_files(listed, len(files))):
+                        self.emit(STEP_WARNING, step, **files_warning(note))
                     state = _state_patch(node, context, now)
                     outcome = Succeeded(output=output, files=files, state=state)
         except ExpressionError as err:
-            outcome = Failed("fatal", str(err))
+            outcome = Failed("fatal", f"{_title(step.node_id, node)}: {err}")
         self.complete(step, outcome)
 
     def complete(
@@ -485,8 +542,13 @@ class _Walk:
                     error_message=outcome.message,
                 )
             )
+            reason = {"reason": outcome.reason} if outcome.reason else {}
             self.emit(
-                "step.failed", failed, error_class=outcome.error_class, message=outcome.message
+                "step.failed",
+                failed,
+                error_class=outcome.error_class,
+                message=outcome.message,
+                **reason,
             )
             handler = [e for e in edges_of(step.node_id, node) if e.kind == "error"]
             if handler:
@@ -508,6 +570,8 @@ class _Walk:
                 error_message=None,
             )
         )
+        for note in outcome.dropped:
+            self.emit(STEP_WARNING, done, **files_warning(note))
         taken = self.taken(done)
         if outcome.route is not None:
             self.emit(
@@ -660,9 +724,12 @@ def _title(node_id: str, node: AnyNode) -> str:
 def _branch_slot(node: BranchNode, context: dict[str, JsonValue], now: datetime) -> str:
     for i, case in enumerate(node.cases):
         sources = expressions_in(case.when)
-        value = evaluate(sources[0], context, now=now) if len(sources) == 1 else None
+        try:
+            value = evaluate(sources[0], context, now=now) if len(sources) == 1 else None
+        except ExpressionError as err:
+            raise ExpressionError(f"cases.{i}.when: {err}") from err
         if not isinstance(value, bool):
-            raise ExpressionError(f"cases.{i}.when is not true or false")
+            raise ExpressionError(f"cases.{i}.when is not true or false (it gave {value!r})")
         if value:
             return f"cases.{i}"
     if node.else_ is None:
