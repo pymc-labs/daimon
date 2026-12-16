@@ -14,7 +14,7 @@ import { cn } from "@/lib/utils"
 import { badgesOf, type BadgeKind, type CardBadge, cardHeight, MAX_BADGES } from "./cards"
 import { layout, NODE_W, pathOf, TRIGGERS, type LaidEdge, type Layout } from "./layout"
 import { titleOf, type Preset } from "./spec"
-import type { EdgeState, NodeRun } from "./runs"
+import { progressWords, type EdgeState, type NodeRun } from "./runs"
 import { Dot } from "./ui"
 import { KINDS, type Catalog, type Kind, type Spec, type Validation } from "./types"
 import { factsOf, KIND, STEP, TRIGGER, triggerText } from "./kinds"
@@ -129,7 +129,7 @@ function RunLine({ st, r }: { st: NodeRun["status"]; r?: NodeRun }) {
   return (
     <span className="mt-0.5 flex h-4 min-w-0 shrink-0 items-center gap-2.5 pl-6 text-xs text-muted-foreground">
       <span className={cn("flex items-center gap-1", S.cls)}><S.icon className="size-3" /><span className="text-foreground">{S.label}</span></span>
-      {r?.progress && <span className="tabular">{r.progress.done} of {r.progress.total}</span>}
+      {r?.progress && <span className="shrink-0 whitespace-nowrap tabular">{progressWords(r.progress)}</span>}
       {r && r.visits > 1 && <span className="tabular" title={`${r.visits} visits`}>×{r.visits}</span>}
       {r?.reused && <span className="text-faint">{r.reused === "pinned" ? "Pinned" : "Reused"}</span>}
       {r?.ms != null && !r.reused && <span className="ml-auto shrink-0 pr-1 text-faint tabular">{duration(r.ms)}</span>}

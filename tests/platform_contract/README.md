@@ -29,25 +29,14 @@ Do not use xdist for these: the calls are paced to each platform's rate limit in
 | --- | --- |
 | `SLACK_QA_BOT_TOKEN` | Slack `blocks.validate` (the QA workspace bot; needs no scopes) |
 | `DISCORD_QA_BOT_TOKEN` | Discord bot that posts to the scratch channel |
-| `DISCORD_PLATFORM_CONTRACT_CHANNEL_ID` | id of the scratch channel; the run fails if it is not in the Daimon QA guild (`DISCORD_PLATFORM_CONTRACT_GUILD_ID` overrides the expected guild id) |
+| `DISCORD_PLATFORM_CONTRACT_CHANNEL_ID` | id of the scratch channel; the run fails if it is not in the configured QA guild (`DISCORD_PLATFORM_CONTRACT_GUILD_ID` overrides the expected guild id) |
 
-Both tokens are in staging Secret Manager. Read them into the test process only, and never
-print them:
-
-```bash
-SLACK_QA_BOT_TOKEN="$(gcloud secrets versions access latest --secret=SLACK_QA_BOT_TOKEN --project=pymc-daimon-staging)" \
-  uv run pytest -m platform_contract tests/platform_contract -k slack
-```
-
-For Discord, use a channel in the Daimon QA guild made by the QA driver (the `daimon-qa` skill's
-`qa.py new <name> --guild <guild> --parent <category> --unique`, and `qa.py rm <id>` afterwards).
-The check posts each message body to that channel, so keep the channel private to the QA bot and
-delete it when done:
+Use an isolated test workspace and a private, disposable Discord channel.
+Supply the variables above to the test process without printing their values.
+Set the expected guild ID to the test guild. The Discord check posts real messages.
 
 ```bash
-SLACK_QA_BOT_TOKEN=... DISCORD_QA_BOT_TOKEN="$(gcloud secrets versions access latest --secret=DISCORD_QA_BOT_TOKEN --project=pymc-daimon-staging)" \
-DISCORD_PLATFORM_CONTRACT_CHANNEL_ID=<channel id> \
-  uv run pytest -m platform_contract tests/platform_contract
+uv run pytest -m platform_contract tests/platform_contract
 ```
 
 ### What it does to the platforms

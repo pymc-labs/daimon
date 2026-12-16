@@ -643,10 +643,12 @@ def approve_publish_command(
 def deny_publish_command(
     request: Annotated[uuid.UUID, typer.Argument(help="The request's id, from `inbox`.")],
     tenant: Tenant,
-    comment: Annotated[str, typer.Option("--comment", help="Why; the requester is told.")],
+    comment: Annotated[
+        str | None, typer.Option("--comment", help="Why, if you like; the requester is told.")
+    ] = None,
     as_json: Json = False,
 ) -> None:
-    """Reject a publish request."""
+    """Decline a publish request, with or without a comment."""
     in_runtime(
         lambda rt, c: decide_publish(
             rt, c, tenant, request, approve=False, comment=comment, as_json=as_json
