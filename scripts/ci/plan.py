@@ -263,6 +263,8 @@ COMPONENTS: dict[str, tuple[str, ...]] = {
     "web": ("daimon", "workers:web"),
     "spa": ("daimon", "workers:web"),
     "mcp": ("daimon", "mcp"),
+    # The workers launch the pod runtimes, so they restart on a change.
+    "eval-sandbox-runtime": ("daimon", "workers:all"),
     "notebook-host": ("notebook",),
     "report-host": ("report",),
 }
