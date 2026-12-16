@@ -7093,7 +7093,9 @@ class WorkflowPublishRequest(Base):
             postgresql_where=text("status = 'pending'"),
         ),
         Index("ix_workflow_publish_requests_workflow", "workflow_id"),
-        _one_of("status", ("pending", "approved", "rejected"), "workflow_publish_requests"),
+        _one_of(
+            "status", ("pending", "approved", "rejected", "replaced"), "workflow_publish_requests"
+        ),
     )
 
     id: Mapped[UuidPk]
@@ -7110,6 +7112,11 @@ class WorkflowPublishRequest(Base):
     decided_by_account_id: Mapped[AccountSetNull]
     decided_at: Mapped[datetime | None]
     comment: Mapped[str | None]
+    #: The member's card where they asked, each admin's request card, and when the
+    #: decision reached them (`publish_cards`).
+    origin: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+    cards: Mapped[list[Any] | None] = mapped_column(JSONB(none_as_null=True))
+    told_at: Mapped[datetime | None]
 
 
 class WorkflowTrigger(Base):

@@ -18,10 +18,11 @@ from daimon.core.stores import accounts, tenants
 from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.workflow_deliveries import DeliveryRow
 from daimon.core.stores.workflow_run_events import list_events
-from daimon.core.workflows import delivery, runs
+from daimon.core.workflows import delivery, runs, waits
+from daimon.core.workflows.access import Who
 from daimon.core.workflows.delivery import NOT_A_DESTINATION, Reach, WorkflowPost, address
 from daimon.core.workflows.post_step import PostStepExecutor
-from daimon.testing.factories import make_platform_principal
+from daimon.testing.factories import make_account, make_platform_principal
 from daimon.testing.workflows import NOW, World, make_world
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -29,7 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 RUN_AS = uuid.uuid4()
 LIVE: dict[str, Any] = {"home": "C0HOME", "mode": "live", "run_as": RUN_AS, "owner": None}
 ORIGIN = {"platform": "slack", "channel": "C0ORIG", "message": "1.5"}
-REACH = Reach(("C0LIST", "person:p1"), ORIGIN, frozenset({"C0OPEN:2.5"}))
+REACH = Reach(("C0LIST", "person:p1"), ORIGIN, frozenset({"C0OPEN:2.5"}), frozenset({"person:p3"}))
 
 
 @pytest.mark.parametrize(
@@ -44,6 +45,7 @@ REACH = Reach(("C0LIST", "person:p1"), ORIGIN, frozenset({"C0OPEN:2.5"}))
         ("C0ELSE", True, {"channel_id": "C0ELSE", "within": ["C0LIST"]}),
         ("person:p1", True, {"kind": "dm", "account_id": "p1"}),
         ("person:p2", True, {"kind": "dm", "refused": NOT_A_DESTINATION}),
+        ("person:p3", True, {"kind": "dm", "account_id": "p3"}),
         ("person:p2", False, {"kind": "dm", "account_id": "p2"}),
     ],
 )
@@ -61,6 +63,8 @@ def test_an_unlisted_address_with_no_channels_listed_is_refused_and_tests_dm_the
     assert bare["refused"] == NOT_A_DESTINATION, bare
     tested = address("C0ELSE", templated=False, reach=REACH, **LIVE | {"mode": "test"})
     assert tested == {"kind": "dm", "account_id": str(RUN_AS), "via": "C0HOME"}, tested
+    asked = address("person:p3", templated=True, reach=REACH, **LIVE | {"mode": "test"})
+    assert asked == tested, "a test run DMs the tester, not a person it asked"
     home = address("origin", templated=False, reach=Reach(), title="Week", **LIVE)
     assert (home["channel_id"], home["title"]) == ("C0HOME", "Week"), "no origin: home"
 
@@ -146,6 +150,159 @@ async def test_a_post_that_names_more_people_than_it_may_says_so_in_the_ledger(
     cap = delivery.MENTION_CAP
     assert [e.data["warning"] for e in warned] == ["post_cut"], "one warning, for the mentions"
     assert warned[0].data["message"] == f"Only the first {cap} of the {cap + 2} mentions were kept."
+
+
+async def test_a_post_names_people_by_chat_user_id_and_leaves_out_unlinked_ones(
+    db_session: AsyncSession,
+) -> None:
+    """`also` and `mention` take `slack:<id>` as the linked account, a destination too, and an
+    id linked to no one is left out with a warning instead of refusing the post."""
+    post = {
+        "kind": "post",
+        "to": "home",
+        "message": "Hi",
+        "also": ["person:slack:U1"],
+        "mention": ["${{ inputs.people }}"],
+        "next": "f",
+    }
+    nodes = {"p": post, "f": {"kind": "finish"}}
+    world = await make_world(
+        db_session,
+        nodes,
+        "p",
+        platform="slack",
+        home="C0HOME",
+        spec_fields={"destinations": ["person:slack:U1"]},
+    )
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    await make_platform_principal(
+        db_session, platform="slack", external_id="U1", tenant=tenant, account=owner
+    )
+    await db_session.commit()
+    run = await world.run(inputs={"people": ["slack:U1", "slack:U9"]})
+    await _post_step(world, run.id, "p")
+    rows = await _deliver(world)
+    [home] = [r for r in rows if r.target["kind"] != "dm"]
+    [dm] = [r for r in rows if r.target["kind"] == "dm"]
+    assert "refused" not in home.target, home.target
+    assert home.payload["mention"] == [f"person:{world.owner}"], home.payload
+    assert dm.target["kind"] == "dm" and dm.target["account_id"] == str(world.owner), dm.target
+    async with world.sm() as s:
+        warned = await list_events(s, run.id, types=["step.warning"])
+    assert [e.data["warning"] for e in warned] == ["people_dropped"], warned
+    assert "`slack:U9` has no linked Daimon account" in str(warned[0].data["message"])
+
+
+@pytest.mark.parametrize("to", ["person:slack:U1", "${{ inputs.who }}"])
+async def test_a_post_to_a_chat_user_id_goes_to_their_linked_account(
+    db_session: AsyncSession, to: str
+) -> None:
+    """`to: person:slack:<id>`, static or rendered from a listed destination, is a DM to the
+    account linked to that id."""
+    post = {"kind": "post", "to": to, "message": "Hi", "next": "f"}
+    world = await make_world(
+        db_session,
+        {"p": post, "f": {"kind": "finish"}},
+        "p",
+        platform="slack",
+        home="C0HOME",
+        spec_fields={"destinations": ["person:slack:U1"]},
+    )
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    owner = await accounts.get_account(db_session, world.owner)
+    await make_platform_principal(
+        db_session, platform="slack", external_id="U1", tenant=tenant, account=owner
+    )
+    await db_session.commit()
+    run = await world.run(inputs={"who": "person:slack:U1"})
+    await _post_step(world, run.id, "p")
+    [dm] = await _deliver(world)
+    assert dm.target["kind"] == "dm" and dm.target["account_id"] == str(world.owner), dm.target
+    assert "refused" not in dm.target, dm.target
+
+
+@pytest.mark.parametrize(("to", "sent"), [("slack:U2", True), ("slack:U3", False)])
+async def test_a_templated_post_dms_a_person_the_run_asked_and_refuses_anyone_else(
+    db_session: AsyncSession, to: str, sent: bool
+) -> None:
+    """With no destinations listed, a templated `to` may DM a person an ask of this run DMed;
+    a person it never asked is still refused."""
+    ask = {"kind": "approval", "approvers": ["${{ inputs.who }}"], "next": "p"}
+    post = {"kind": "post", "to": "person:${{ inputs.to }}", "message": "Hi", "next": "f"}
+    world = await _world(db_session, {"ask": ask, "p": post, "f": {"kind": "finish"}}, "ask")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    linked: dict[str, uuid.UUID] = {}
+    for user in ("U2", "U3"):
+        account = await make_account(db_session, tenant=tenant)
+        await make_platform_principal(
+            db_session, platform="slack", external_id=user, tenant=tenant, account=account
+        )
+        linked[f"slack:{user}"] = account.id
+    await db_session.commit()
+    run = await world.run(inputs={"who": "slack:U2", "to": to})
+    wait_id = await world.park(run.id, "ask")
+    who = Who(world.tenant_id, linked["slack:U2"])
+    await waits.decide_wait(
+        world.sm, world.settings, who, wait_id, waits.Answer(route="approve"), via="web", now=NOW
+    )
+    await _post_step(world, run.id, "p")
+    [dm] = [r for r in await _deliver(world) if r.kind == "post"]
+    assert dm.target["account_id"] == str(linked[to]), dm.target
+    assert ("refused" not in dm.target) is sent, f"sent only to an asked person: {dm.target}"
+
+
+async def _asked_world(
+    db_session: AsyncSession, nodes: dict[str, Any], start: str, users: tuple[str, ...]
+) -> tuple[World, dict[str, uuid.UUID]]:
+    """A world with a Slack-linked account for each of `users`, keyed `slack:<id>`."""
+    world = await _world(db_session, nodes, start)
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    linked: dict[str, uuid.UUID] = {}
+    for user in users:
+        account = await make_account(db_session, tenant=tenant)
+        await make_platform_principal(
+            db_session, platform="slack", external_id=user, tenant=tenant, account=account
+        )
+        linked[f"slack:{user}"] = account.id
+    await db_session.commit()
+    return world, linked
+
+
+async def _approve(world: World, who: uuid.UUID, wait_id: uuid.UUID) -> None:
+    await waits.decide_wait(
+        world.sm,
+        world.settings,
+        Who(world.tenant_id, who),
+        wait_id,
+        waits.Answer(route="approve"),
+        via="web",
+        now=NOW,
+    )
+
+
+@pytest.mark.parametrize(("field", "sent"), [("also", True), ("mention", False)])
+async def test_a_templated_also_may_dm_an_asked_person_but_a_mention_may_not(
+    db_session: AsyncSession, field: str, sent: bool
+) -> None:
+    """A bare `<platform>:<id>` in `also` reaches a person this run asked. A mention tags
+    people in a channel, where only `destinations` may be named, asked or not."""
+    ask = {"kind": "approval", "approvers": ["${{ inputs.who }}"], "next": "p"}
+    post = {"kind": "post", "to": "home", "message": "Hi", field: ["${{ inputs.who }}"]}
+    nodes = {"ask": ask, "p": post | {"next": "f"}, "f": {"kind": "finish"}}
+    world, linked = await _asked_world(db_session, nodes, "ask", ("U2",))
+    run = await world.run(inputs={"who": "slack:U2"})
+    await _approve(world, linked["slack:U2"], await world.park(run.id, "ask"))
+    await _post_step(world, run.id, "p")
+    rows = [r for r in await _deliver(world) if r.kind == "post"]
+    dms = [r for r in rows if r.target["kind"] == "dm"]
+    if sent:
+        [dm] = dms
+        assert dm.target["account_id"] == str(linked["slack:U2"]), dm.target
+        assert "refused" not in dm.target, dm.target
+    else:
+        [home] = rows
+        assert home.target.get("refused") == NOT_A_DESTINATION, home.target
 
 
 async def test_a_refused_post_fails_its_step(db_session: AsyncSession) -> None:

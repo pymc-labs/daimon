@@ -36,6 +36,14 @@ NO_ENV_CHECK: dict[str, str] = {
         )
         for platform in ("discord", "slack", "teams")
     },
+    **{
+        f"adapters/{platform}/daimon/adapters/{platform}/workflow_cards.py": (
+            "a publish request card goes only to the admins core `publish_asks.reviewers` "
+            "picked, and its answer only to a requester `views.requester_dm` admits; both "
+            "apply it (`env_admits`), given the settings' policies"
+        )
+        for platform in ("discord", "teams")
+    },
 }
 # Decisions made without settings, and why.
 NO_SETTINGS: dict[str, str] = {

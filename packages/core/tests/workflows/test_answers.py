@@ -77,6 +77,42 @@ async def test_a_thread_answer_keeps_its_files_on_the_wait_and_the_step(
     )
 
 
+async def test_a_reply_in_a_thread_of_item_asks_answers_the_ask_it_replies_to(
+    db_session: AsyncSession,
+) -> None:
+    """Items' asks can share a thread: a reply finds its own item; a message that replies to
+    none gets a hint while several are open, and answers the last one left."""
+    ask = {k: v for k, v in ASK.items() if k not in ("answer", "next")}
+    each = {"kind": "for_each", "items": "${{ [1, 2] }}", "do": ask, "concurrency": 2}
+    nodes = {"ask": each | {"next": "f"}, "f": {"kind": "finish", "output": "${{ steps.ask }}"}}
+    world = await make_world(db_session, nodes, "ask", home="C1")
+    tenant = await tenants.get_tenant(db_session, world.tenant_id)
+    assert tenant is not None
+    await make_platform_principal(db_session, platform="discord", external_id="7", tenant=tenant)
+    run = await world.run()
+    for index in (0, 1):
+        wait_id = await world.park(run.id, f"ask[{index}]")
+        async with world.sm.begin() as s:
+            await workflow_waits.record_post(
+                s, tenant_id=world.tenant_id, wait_id=wait_id, platform="discord",
+                channel_id="C1", thread_id="T1", message_id=f"M{index}", addressee_account_id=None,
+            )  # fmt: skip
+
+    async def reply(message_id: str, reply_to: str | None) -> tuple[str | None, list[str]]:
+        said = answers.Reply(
+            platform="discord", tenant_ids=(world.tenant_id,), author="7",
+            message_id=message_id, text="approve", thread_id="T1", reply_to=reply_to,
+        )  # fmt: skip
+        claimed = await answers.claim_reply(world.sm, world.settings, said, now=NOW)
+        assert claimed is not None, "every message here answers or is told how"
+        items = await world.items(run.id)
+        return claimed.status, [items[f"ask[{i}]"].status for i in (0, 1)]
+
+    assert await reply("R0", None) == ("hint", ["waiting", "waiting"]), "no ask is guessed"
+    assert await reply("R1", "M0") == ("answered", ["succeeded", "waiting"]), "its own item"
+    assert await reply("R2", None) == ("answered", ["succeeded", "succeeded"]), "the last one"
+
+
 async def test_a_role_approver_answers_by_the_groups_of_their_sign_ins(
     db_session: AsyncSession,
 ) -> None:

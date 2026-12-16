@@ -21,10 +21,9 @@ from daimon.core.workflows.engine import (
     StepStatus,
     Succeeded,
 )
-from daimon.core.workflows.spec import ForEachNode
+from daimon.core.workflows.spec import MAX_ITEMS, ForEachNode
 from pydantic import JsonValue
 
-MAX_ITEMS: Final = 200
 DEFAULT_CONCURRENCY: Final = 1
 _LABEL_LIMIT: Final = 80
 
@@ -67,6 +66,15 @@ def item_label(value: JsonValue) -> str:
     else:
         text = str(value)
     return text[:_LABEL_LIMIT]
+
+
+def items_waiting(items: Sequence[tuple[StepStatus, str | None]]) -> str | None:
+    """Why a running For each waits, from its items' (status, waiting reason): an item waits
+    and none is ready or running. None while any item works."""
+    statuses = {status for status, _ in items}
+    if "waiting" not in statuses or statuses & {"ready", "running"}:
+        return None
+    return next((r for s, r in items if s == "waiting" and r), "unknown")
 
 
 def items_next(node: ForEachNode, items: Sequence[ItemState]) -> ItemsNext:
