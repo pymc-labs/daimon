@@ -1,5 +1,4 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import { Flag } from "lucide-react"
 import { useEffect, useState } from "react"
 import { useNavigate, useParams } from "react-router"
 
@@ -62,27 +61,6 @@ function JsonEditor({ suite, c, editable }: { suite: string; c: Case; editable: 
   )
 }
 
-function Flags({ suite, c, editable }: { suite: string; c: Case; editable: boolean }) {
-  const qc = useQueryClient()
-  const open = c.review_flags?.filter((f) => !f.cleared_at) ?? []
-  const clear = useMutation({
-    mutationFn: (reason: string) => api.put(`${E}/suites/${suite}/cases/${c.id}`, { ...c, review_flags: c.review_flags?.map((f) => (f.reason === reason ? { ...f, cleared_at: new Date().toISOString() } : f)) }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["evals"] }),
-  })
-  if (!open.length) return null
-  return (
-    <ul className="mx-auto mb-4 max-w-[1040px] space-y-1">
-      {open.map((f) => (
-        <li key={f.reason} className="flex min-h-9 items-center gap-2 rounded-lg border border-warning/40 bg-warning/5 px-3 py-1 text-sm">
-          <Flag className="size-4 shrink-0 text-warning" /><span className="min-w-0 flex-1">{f.reason.replace(/_/g, " ").replace(/^./, (x) => x.toUpperCase())}{f.detail && <span className="text-muted-foreground">, {f.detail}</span>}</span>
-          {clear.error && <span className="text-xs text-destructive">{clear.error.message}</span>}
-          {editable && <Button variant="outline" size="sm" disabled={clear.isPending} onClick={() => clear.mutate(f.reason)}>Clear</Button>}
-        </li>
-      ))}
-    </ul>
-  )
-}
-
 export function CasePage() {
   const { suite = "", case: id = "" } = useParams()
   const [tab] = useParam("tab")
@@ -111,7 +89,7 @@ export function CasePage() {
       tabs={TABS.map(([key, label]) => ({ label, to: `?tab=${key}`, active: active === key }))}
     >
       <QueryState query={query}>
-        {(c) => isCase(c) ? <><Flags suite={suite} c={c} editable={canEdit(role)} />{body(c)}</> : null}
+        {(c) => isCase(c) ? body(c) : null}
       </QueryState>
     </Page>
   )
