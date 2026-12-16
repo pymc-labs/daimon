@@ -14,7 +14,7 @@ import { api } from "@/lib/api"
 import { rowProps } from "@/lib/filters"
 import { E, useQueues, useRuns, useSuites } from "./api"
 import { ImportBundle } from "./Bundles"
-import { ROLE, RunPill, ScrubPill } from "./bits"
+import { ROLE, RunPill } from "./bits"
 import type { Suite } from "./types"
 
 const slug = (s: string) => s.toLowerCase().trim().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")
@@ -63,14 +63,13 @@ export function Evals() {
           <QueryState query={suites} empty="No suites">
             {(rows) => (
               <Table>
-                <TableHeader><TableRow className="hover:bg-transparent"><TableHead>Name</TableHead><TableHead className="max-sm:hidden">Version</TableHead><TableHead className="max-sm:hidden">Access</TableHead><TableHead>Scrub</TableHead></TableRow></TableHeader>
+                <TableHeader><TableRow className="hover:bg-transparent"><TableHead>Name</TableHead><TableHead className="max-sm:hidden">Version</TableHead><TableHead className="max-sm:hidden">Access</TableHead></TableRow></TableHeader>
                 <TableBody>
                   {rows.map((s) => (
                     <TableRow key={s.id} {...rowProps(() => go(`/evals/suites/${s.id}`))}>
                       <TableCell className="font-medium">{s.name}</TableCell>
                       <TableCell className="tabular max-sm:hidden">v{s.version}</TableCell>
                       <TableCell className="text-muted-foreground max-sm:hidden">{ROLE[s.role]}</TableCell>
-                      <TableCell><ScrubPill status={s.scrub_status} /></TableCell>
                     </TableRow>
                   ))}
                 </TableBody>

@@ -17,7 +17,7 @@ import { api } from "@/lib/api"
 import { rowProps, useListParam, useParam } from "@/lib/filters"
 import { plural } from "@/lib/format"
 import { E, useCases, useIsAdmin, useLogins, useSuite, useSuites } from "./api"
-import { canEdit, canShare, ScrubPill } from "./bits"
+import { canEdit, canShare } from "./bits"
 import { ExportBundle, ImportBundle } from "./Bundles"
 import { PLATFORMS } from "./previews"
 import type { Platform, Share, ShareRole, TargetLogin } from "./types"
@@ -27,14 +27,13 @@ const FIDELITY = { full: "Full", tools: "Tools", text: "Text", authored: "Author
 const RESULT = { pass: "text-success", fail: "text-destructive", error: "text-warning" } as const
 const cap = (s: string) => s[0]!.toUpperCase() + s.slice(1)
 
-function SharePanel({ suite, scrub, flags }: { suite: string; scrub: "scrubbed" | "partial" | "unscrubbed"; flags: number }) {
+function SharePanel({ suite, flags }: { suite: string; flags: number }) {
   const qc = useQueryClient()
   const data = useSuite(suite).data
   const [rows, setRows] = useState<Share[] | null>(null)
   const [who, setWho] = useState("")
   const [kind, setKind] = useState<Share["kind"]>("person")
   const list = rows ?? data?.shares ?? []
-  const locked = scrub === "unscrubbed"
   const save = useMutation({
     mutationFn: () => api.put(`${E}/suites/${suite}/shares`, list),
     onSuccess: () => { setRows(null); void qc.invalidateQueries({ queryKey: ["evals", "suite", suite] }) },
@@ -42,10 +41,10 @@ function SharePanel({ suite, scrub, flags }: { suite: string; scrub: "scrubbed" 
   const set = (r: Share[]) => setRows(r)
   return (
     <div className="flex flex-1 flex-col">
-      <PanelHead icon={<Share2 className="size-5" />} title="Share" subtitle={data?.name} tags={<ScrubPill status={scrub} />} />
-      {(locked || flags > 0) && (
+      <PanelHead icon={<Share2 className="size-5" />} title="Share" subtitle={data?.name} />
+      {flags > 0 && (
         <PanelSection>
-          <p className="text-sm text-warning">{locked ? "Unscrubbed. Only owners and admins can see it; ask an admin." : `${plural(flags, "case")} with open checks`}</p>
+          <p className="text-sm text-warning">{`${plural(flags, "case")} with open checks`}</p>
         </PanelSection>
       )}
       <PanelSection title="People and groups">
@@ -61,19 +60,17 @@ function SharePanel({ suite, scrub, flags }: { suite: string; scrub: "scrubbed" 
             </li>
           ))}
         </ul>
-        {!locked && (
-          <form className="mt-3 flex items-center gap-2" onSubmit={(e) => { e.preventDefault(); if (who.trim()) { set([...list, { kind, id: who.trim(), role: "viewer" }]); setWho("") } }}>
-            <Input value={who} onChange={(e) => setWho(e.target.value)} placeholder="Person or group" aria-label="Person or group" className="h-8" />
-            <Select value={kind} onValueChange={(k) => setKind(k as Share["kind"])}>
-              <SelectTrigger aria-label="Kind" className="h-8 w-28"><SelectValue /></SelectTrigger>
-              <SelectContent><SelectItem value="person">Person</SelectItem><SelectItem value="group">Group</SelectItem></SelectContent>
-            </Select>
-            <Button type="submit" variant="outline" size="icon-sm" aria-label="Add"><Plus /></Button>
-          </form>
-        )}
+        <form className="mt-3 flex items-center gap-2" onSubmit={(e) => { e.preventDefault(); if (who.trim()) { set([...list, { kind, id: who.trim(), role: "viewer" }]); setWho("") } }}>
+          <Input value={who} onChange={(e) => setWho(e.target.value)} placeholder="Person or group" aria-label="Person or group" className="h-8" />
+          <Select value={kind} onValueChange={(k) => setKind(k as Share["kind"])}>
+            <SelectTrigger aria-label="Kind" className="h-8 w-28"><SelectValue /></SelectTrigger>
+            <SelectContent><SelectItem value="person">Person</SelectItem><SelectItem value="group">Group</SelectItem></SelectContent>
+          </Select>
+          <Button type="submit" variant="outline" size="icon-sm" aria-label="Add"><Plus /></Button>
+        </form>
         {save.error && <p role="alert" className="mt-2 text-sm text-destructive">{save.error.message}</p>}
       </PanelSection>
-      <div className="mt-auto flex justify-end border-t px-5 py-3"><Button size="sm" disabled={rows === null || save.isPending || locked} onClick={() => save.mutate()}>Save</Button></div>
+      <div className="mt-auto flex justify-end border-t px-5 py-3"><Button size="sm" disabled={rows === null || save.isPending} onClick={() => save.mutate()}>Save</Button></div>
     </div>
   )
 }
@@ -206,7 +203,7 @@ export function Suite() {
           </>
         )}
       </QueryState>
-      <Drawer param="share" title="Share">{() => <SharePanel suite={suite} scrub={summary?.scrub_status ?? "unscrubbed"} flags={flaggedCount} />}</Drawer>
+      <Drawer param="share" title="Share">{() => <SharePanel suite={suite} flags={flaggedCount} />}</Drawer>
       <Drawer param="logins" title="Logins">{() => <LoginsPanel suite={suite} />}</Drawer>
       <ExportBundle open={exporting} onOpenChange={setExporting} suite={suite} version={shown} />
       <ImportBundle open={importing} onOpenChange={setImporting} />

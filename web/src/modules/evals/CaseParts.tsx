@@ -130,7 +130,6 @@ export function Provenance({ c }: { c: Case }) {
       <Facts rows={[
         ["Origin", p.kind.replace(/^./, (x) => x.toUpperCase())], ["Source", p.source_system], ["Source thread", c.source_thread], ["Recorded", p.recorded_at && absolute(p.recorded_at)],
         ["Fidelity", c.fidelity.level.replace(/^./, (x) => x.toUpperCase())], ["Missing", c.fidelity.missing?.join(", ")], ["Note", c.fidelity.note],
-        ["Scrub", p.scrub && `${p.scrub.status.replace(/^./, (x) => x.toUpperCase())}${p.scrub.entities ? `, ${p.scrub.entities} replaced` : ""}`], ["Checked by a person", p.scrub && (p.scrub.human_checked ? "Yes" : "No")],
       ]} />
       {!!p.expectations_by?.length && (
         <Group title="Expectations">
