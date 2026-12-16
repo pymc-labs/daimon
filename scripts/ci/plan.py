@@ -60,6 +60,8 @@ _PROSE = re.compile(r"^(?!defaults/|docs/|packages/|tests/|qa/)\S*\.md$")
 _LINTED_PROSE = re.compile(r"^(?:apps|scripts|\.github)/\S*\.md$")
 #: First match wins, so narrower prefixes come first.
 RULES: tuple[tuple[str, str], ...] = (
+    # The example servers, which the mcp suite replays the recorded examples through.
+    ("docs/examples/", "door"),
     ("docs/", "docs"),
     ("mkdocs.yml", "docs"),
     (".github/ISSUE_TEMPLATE/", "tooling"),
@@ -81,12 +83,15 @@ RULES: tuple[tuple[str, str], ...] = (
     ("tests/", "tests"),
     ("qa/", "tests"),
     ("packages/mux/", "mux"),
+    ("packages/door/", "door"),
     ("packages/adapters/web/", "web"),
     ("packages/adapters/discord/", "discord"),
     ("packages/adapters/slack/", "slack"),
     ("packages/adapters/teams/", "teams"),
     ("packages/adapters/mcp/", "mcp"),
     ("packages/adapters/scheduler/", "scheduler"),
+    # The frozen contract and its recorded examples, read by path by the door and mcp suites.
+    ("packages/testing/daimon/testing/door_fixtures/", "door"),
     ("packages/testing/", "testing"),
     # Only a migration or a change to the table models needs the migrate job; any other
     # core change skips it.
@@ -151,6 +156,8 @@ SUITES: dict[str, tuple[str, ...]] = {
         "report-host",
         "notebook-host",
         "compute-session",
+        # Every pytest run loads daimon.testing.pytest_plugin (a pytest11 entry point).
+        "door",
     ),
     # The compute-session tests drive the server with core's own caller and task scripts.
     "core": (*_HOSTS, "mux", "compute-session"),
@@ -171,7 +178,13 @@ SUITES: dict[str, tuple[str, ...]] = {
     "notebook-host": (*DAIMON, "notebook-host", "image-notebook-host"),
     "report-host": (*DAIMON, "report-host", "image-report-host"),
     "compute-session": ("compute-session", "image-compute-session", "lint"),
+    # The package, its frozen contract and the example servers built on it.
+    "door": ("door", "mcp", "lint"),
 }
+#: Suites every change runs, whatever its paths. Servers outside this repository are built against
+#: the door's frozen contract and recorded examples, so their hash test and replay run on every
+#: pull request and no route to changing them goes unseen. They take seconds.
+ALWAYS = ("door",)
 
 Leg = dict[str, str | int]
 
@@ -215,6 +228,7 @@ MATRICES: dict[str, list[Leg]] = {
         {"suite": "compute-session", "paths": "apps/compute-session"},
         {"suite": "mux", "paths": "packages/mux"},
         {"suite": "harness-conformance", "paths": "tests/harness_conformance"},
+        {"suite": "door", "paths": "packages/door"},
     ],
 }
 
@@ -301,6 +315,7 @@ def plan_tests(paths: Iterable[str] | None) -> dict[str, str]:
             suites.add("journeys")
     if paths is None:
         suites.update(ALL_SUITES)
+    suites.update(ALWAYS)
     jobs = sorted(job for job, owned in JOBS.items() if suites & set(owned))
     matrices = {
         job: json.dumps({"include": [leg for leg in legs if leg["suite"] in suites]})
