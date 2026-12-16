@@ -10,7 +10,6 @@ CHAT = ("discord", "slack", "teams")
 
 NO_POLLER = {
     "cli": "no platform client; the budget's chat adapter posts its alerts",
-    "history_sync": "no platform client and no model call; it copies chat history and spends nothing",
     "mcp": "no platform client; the budget's chat adapter posts its alerts",
     "scheduler": "no platform client; the budget's chat adapter posts its alerts",
     "sidecar": "no platform client; its watch reads spend through the ledger too",

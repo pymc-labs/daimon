@@ -1,4 +1,4 @@
-"""Whether a routine nobody watches may make a built-in integration's confirmed write.
+"""Whether a routine nobody watches may make a confirmed write it was approved for.
 
 In a run nobody watches, a write that waits for a person's press is refused
 (`tool_safety._decide_tool_call`). A routine may carry an admin's approval for such a write
@@ -8,10 +8,9 @@ started under (kept on its grant, `stores.lead_intake.fire_revision`), and only 
 is still the routine's revision.
 
 The approvals themselves are read by `stores.routine_approvals.fire_approval`, which counts an
-approval only while its approver is known. Only a built-in integration's confirmed write
-(`integration_registry.CONFIRMED`) on Daimon's own server can be approved, only while the
-workspace's `builtin_integrations` switch is On, and never past an operator's or an agent
-rule's deny. Everything else decides as before.
+approval only while its approver is known. Only a confirmed write named in
+`tool_safety.ROUTINE_APPROVABLE_TOOLS` on Daimon's own server can be approved, and never
+past an operator's or an agent rule's deny. Everything else decides as before.
 """
 
 from __future__ import annotations
@@ -21,12 +20,10 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
 import structlog
-from daimon.core.features.staged import switch_on
-from daimon.core.integration_registry import CONFIRMED
 from daimon.core.mcp_identity import routine_revision
 from daimon.core.stores import routine_approvals
 from daimon.core.stores.tenants import get_tenant
-from daimon.core.tool_safety import ToolCall
+from daimon.core.tool_safety import ROUTINE_APPROVABLE_TOOLS, ToolCall
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -56,21 +53,18 @@ def approval_for(
     routine_id: uuid.UUID,
     execution_id: uuid.UUID,
 ) -> ApprovalCheck:
-    """The per-call question for one fire of a routine. Only a built-in integration's
-    confirmed write is asked about, and only while the workspace's `builtin_integrations`
-    switch is On: nothing else is read before both hold. Then one decision under the
-    routine's row lock (`routine_approvals.fire_approval`): the approval must be for the
-    revision the fire started under, and that must still be the routine's revision. Each
-    call reads again, so an edit or a withdrawn approval counts at once. A failed read
-    approves nothing. The decision still requires Daimon's own server."""
+    """The per-call question for one fire of a routine. Only a confirmed write in
+    `ROUTINE_APPROVABLE_TOOLS` is asked about: nothing else is read before that holds. Then
+    one decision under the routine's row lock (`routine_approvals.fire_approval`): the
+    approval must be for the revision the fire started under, and that must still be the
+    routine's revision. Each call reads again, so an edit or a withdrawn approval counts at
+    once. A failed read approves nothing. The decision still requires Daimon's own server."""
 
     async def ask(call: ToolCall) -> bool:
-        if call.tool_name not in CONFIRMED:
+        if call.tool_name not in ROUTINE_APPROVABLE_TOOLS:
             return False
         try:
             async with sessions() as session, session.begin():
-                if not await switch_on(session, tenant_id, "builtin_integrations"):
-                    return False
                 workspace = await _workspace(session, tenant_id)
                 approval = await routine_approvals.fire_approval(
                     session,

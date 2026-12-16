@@ -17,17 +17,9 @@ spaces:
     meetings:
     - 5f0000000000000000000001
     - 5f0000000000000000000002
-    - 5f0000000000000000000003
     drive:
       personal_access: true
     integrations:
-    - hubspot
-    - google
-    - toggl
-    - notion
-    - mailchimp
-    - dub
-    - linkedin
     - site_stats
     - spend
     repos_write:

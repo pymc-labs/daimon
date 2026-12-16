@@ -12,7 +12,6 @@ from daimon.core.capability_tools import CAPABILITY_KEYS
 from daimon.core.features.registry import BUILTIN_TOOLS, limit_int
 from daimon.core.features.snapshot import FeatureSnapshot
 from daimon.core.features.tool_gate import gated_tools, hides_tools
-from daimon.core.integration_registry import keyless_tools
 
 TOOL_KEYS: Final[tuple[str, ...]] = tuple(f"tool.{tool}" for tool in BUILTIN_TOOLS)
 SESSION_KEYS: Final[tuple[str, ...]] = (
@@ -155,9 +154,6 @@ class SessionToolset:
     off_capabilities: frozenset[str] = frozenset()
     """Capabilities that are Off (a tier or their default) or whose setup is missing: their tools
     are not offered. Platform, backend and dependency gaps at the default tier hide nothing."""
-    keyless_tools: frozenset[str] = frozenset()
-    """Where `builtin_integrations` is On, the tools of each integration with no shared key in
-    reach of the place (`FeatureSnapshot.integrations_saved`, `keyless_tools`): not offered."""
 
     @classmethod
     def of(
@@ -196,11 +192,6 @@ class SessionToolset:
                 for key in CAPABILITY_KEYS
                 if (cap := features.features.get(key)) is not None and hides_tools(cap)
             ),
-            keyless_tools=(
-                frozenset()
-                if features.integrations_saved is None
-                else keyless_tools(features.integrations_saved)
-            ),
         )
 
     @property
@@ -213,7 +204,6 @@ class SessionToolset:
             or not self.web_app
             or not self.self_knowledge
             or bool(self.off_capabilities)
-            or bool(self.keyless_tools)
         )
 
     def legacy_memory_servers(self, names: tuple[str, ...]) -> tuple[str, ...]:
@@ -226,7 +216,7 @@ class SessionToolset:
         memory = () if self.repo_memory else ("repo_memory",)
         web = () if self.web_app else ("web_awareness",)
         knows = () if self.self_knowledge else ("self_knowledge",)
-        return gated_tools((*self.off_capabilities, *memory, *web, *knows)) | self.keyless_tools
+        return gated_tools((*self.off_capabilities, *memory, *web, *knows))
 
     def apply_builtins(self, tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """`tools` with the overrides applied; turning off a tool the agent lacks adds nothing."""

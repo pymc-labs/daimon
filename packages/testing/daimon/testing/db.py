@@ -4,6 +4,7 @@ Import these into a package conftest to make them discoverable by pytest:
 
     # tests/conftest.py
     from daimon.testing.db import (  # noqa: F401
+        committing_sessionmaker,
         db_clean,
         db_committing_engine,
         db_committing_pool,
@@ -1267,3 +1268,18 @@ async def db_session_factory(
     commits are visible to subsequent factory sessions within the same test.
     """
     return async_sessionmaker(bind=db_session.bind, expire_on_commit=False)
+
+
+@pytest_asyncio.fixture
+async def committing_sessionmaker(
+    db_engine: AsyncEngine,
+    db_clean: None,  # orders this factory after the per-test wipe
+) -> async_sessionmaker[AsyncSession]:
+    """Session factory on its own pool connection, apart from ``db_session``.
+
+    What it writes is seen from ``db_session`` only after a real COMMIT, so a
+    write path that forgets ``.begin()`` fails here where the shared-connection
+    ``db_session_factory`` would hide it. Every ``db_engine`` connection is
+    already pinned to the worker schema.
+    """
+    return async_sessionmaker(bind=db_engine, expire_on_commit=False)
