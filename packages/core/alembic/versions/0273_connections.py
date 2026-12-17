@@ -108,7 +108,7 @@ def upgrade() -> None:
         sa.Column("agent_id", _UUID, nullable=True),
         sa.Column("audience", sa.Text(), nullable=False),
         sa.Column("person_id", _UUID, nullable=True),
-        sa.Column("space_id", _UUID, nullable=True),
+        sa.Column("audience_space_id", _UUID, nullable=True),
         sa.Column("state", sa.Text(), server_default="pending", nullable=False),
         sa.Column("requested_by", _UUID, nullable=True),
         sa.Column("decided_by", _UUID, nullable=True),
@@ -118,12 +118,6 @@ def upgrade() -> None:
         tenant_key,
         _connection("connection_shares"),
         _account("connection_shares", "person_id", "CASCADE"),
-        sa.ForeignKeyConstraint(
-            ["space_id"],
-            ["spaces.id"],
-            ondelete="CASCADE",
-            name="fk_connection_shares_spaces",
-        ),
         _account("connection_shares", "requested_by"),
         _account("connection_shares", "decided_by"),
         sa.UniqueConstraint(
@@ -131,7 +125,7 @@ def upgrade() -> None:
             "agent_id",
             "audience",
             "person_id",
-            "space_id",
+            "audience_space_id",
             name="uq_connection_shares_target",
             postgresql_nulls_not_distinct=True,
         ),
@@ -142,7 +136,7 @@ def upgrade() -> None:
         _one_of("connection_shares", "state", "'pending', 'approved'"),
         sa.CheckConstraint(
             "(audience = 'person') = (person_id IS NOT NULL)"
-            " AND (audience = 'space') = (space_id IS NOT NULL)",
+            " AND (audience = 'space') = (audience_space_id IS NOT NULL)",
             name="ck_connection_shares_audience_ids",
         ),
     )

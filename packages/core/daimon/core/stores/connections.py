@@ -568,3 +568,17 @@ async def list_agents(
         .order_by(ConnectionAgent.agent_id)
     )
     return [ConnectionAgentRow.model_validate(r) for r in rows]
+
+
+async def agent_holds_connection(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str
+) -> bool:
+    return bool(
+        await session.scalar(
+            select(
+                select(ConnectionAgent.agent_id)
+                .where(ConnectionAgent.tenant_id == tenant_id, ConnectionAgent.agent_id == agent_id)
+                .exists()
+            )
+        )
+    )

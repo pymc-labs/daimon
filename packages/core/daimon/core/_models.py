@@ -8318,7 +8318,8 @@ class Connection(Base):
 class ConnectionShare(Base):
     """Who may reach a connection, or an agent: everyone, one person or a Space. A share
     waits (`pending`) until an admin approves it. `agent_id` is the hub's derived id for an
-    agent, not a column of any table. Erasure deletes the shares made to a person."""
+    agent, not a column of any table. A share to a Space that no longer exists grants
+    nothing. Erasure deletes the shares made to a person."""
 
     __tablename__ = "connection_shares"
     __table_args__ = (
@@ -8327,7 +8328,7 @@ class ConnectionShare(Base):
             "agent_id",
             "audience",
             "person_id",
-            "space_id",
+            "audience_space_id",
             name="uq_connection_shares_target",
             postgresql_nulls_not_distinct=True,
         ),
@@ -8339,7 +8340,7 @@ class ConnectionShare(Base):
         _one_of("state", ("pending", "approved"), "connection_shares"),
         CheckConstraint(
             "(audience = 'person') = (person_id IS NOT NULL)"
-            " AND (audience = 'space') = (space_id IS NOT NULL)",
+            " AND (audience = 'space') = (audience_space_id IS NOT NULL)",
             name="ck_connection_shares_audience_ids",
         ),
     )
@@ -8354,7 +8355,8 @@ class ConnectionShare(Base):
     person_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("accounts.id", ondelete="CASCADE")
     )
-    space_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+    # Named apart from `space_id` so the Spaces migration's agent-and-Space keying skips it.
+    space_id: Mapped[uuid.UUID | None] = mapped_column("audience_space_id")
     state: Mapped[str] = mapped_column(server_default="pending")
     requested_by: Mapped[AccountSetNull]
     decided_by: Mapped[AccountSetNull]

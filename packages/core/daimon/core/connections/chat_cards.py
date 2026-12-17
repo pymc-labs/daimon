@@ -39,7 +39,7 @@ _CUSTOM_ID = re.compile(CUSTOM_ID_PATTERN)
 Action = Literal["approve", "review", "free", "decline"]
 _SKILLS: Final[dict[Action, SkillsMode]] = {"review": "review", "free": "free"}
 
-OFF: Final = "Connections are off in this workspace. An admin can turn them on."
+OFF: Final = "Connections are off here. An admin can turn them on."
 UNAVAILABLE: Final = "This card is unavailable. Open the connection requests in the web app."
 GONE: Final = "This request is gone. Nothing changed."
 
