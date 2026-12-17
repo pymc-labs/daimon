@@ -66,7 +66,7 @@ def b64(raw: bytes) -> str:
 
 
 def digest(text: str) -> str:
-    """base64url, no padding, of the SHA-256 of `text`'s UTF-8 bytes (CONTRACT section 4)."""
+    """base64url, no padding, of the SHA-256 of `text`'s UTF-8 bytes (CONTRACT sections 2 and 5)."""
     return b64(hashlib.sha256(text.encode("utf-8")).digest())
 
 

@@ -48,7 +48,7 @@ KEY = Ed25519PrivateKey.generate()
 OTHER = Ed25519PrivateKey.generate()
 NOW = 1_800_000_000
 LEEWAY = 5
-"""The seconds of leeway the door documents (section 4: "a few seconds")."""
+"""The seconds of leeway the contract states (section 2)."""
 READS = {"records_search"}
 WRITES = {"records_add"}
 ACCOUNT = "00000000-0000-4000-8000-0000000000a2"
@@ -272,7 +272,7 @@ def test_a_token_lives_at_most_the_120_seconds_daimon_signs() -> None:
 
 
 def test_a_verified_token_is_a_typed_identity_that_names_nobody() -> None:
-    """Who is calling comes from the document (section 4): the identity carries none of it."""
+    """Who is calling comes from the document (section 3): the identity carries none of it."""
     text = text_of(wire())
     identity = identity_of(f"bearer {sign(text, jti='call-1')}")
     assert identity == Identity("call-1", "daimon", NOW + 120, digest(text)), "the token's own"
@@ -368,7 +368,7 @@ class Kept:
 def test_a_spent_id_is_kept_until_the_last_second_its_token_is_accepted_and_no_longer(
     lifetime: int, at: int
 ) -> None:
-    """Oracle: section 4 with the door's leeway. A token is accepted from `LEEWAY` seconds before
+    """Oracle: section 2, with its leeway. A token is accepted from `LEEWAY` seconds before
     its `iat` to `LEEWAY` seconds after its `exp`, and refused as expired outside. Its id is kept
     until exactly the last second it is accepted: accepted then, refused one second later."""
     token = sign(iat=NOW, exp=NOW + lifetime, jti="t")

@@ -133,7 +133,7 @@ def test_every_example_call_ends_where_the_example_says(path: Path) -> None:
     ids=lambda path: path.stem,
 )
 def test_any_example_that_runs_is_refused_when_its_token_is_sent_again(path: Path) -> None:
-    """CONTRACT section 4: a token's id is used once, on either route."""
+    """CONTRACT section 2: a token's id is used once, on either route."""
     example = _load(path)
     door, ran = _door(example), []
     asyncio.run(_send(example, door, ran))
