@@ -95,6 +95,22 @@ async def replace_models(
         await session.execute(insert(SelfHostedModel), [row.model_dump() for row in rows])
 
 
+async def drop_other_environments(
+    session: AsyncSession, *, tenant_id: uuid.UUID, environment_id: str
+) -> None:
+    """Delete the tenant's catalog rows of every environment but `environment_id`.
+
+    A setup that moved to another environment leaves the old one's rows nothing reads.
+    Call inside a transaction.
+    """
+    await session.execute(
+        delete(SelfHostedModel).where(
+            SelfHostedModel.tenant_id == tenant_id,
+            SelfHostedModel.environment_id != environment_id,
+        )
+    )
+
+
 async def load_models(
     session: AsyncSession, *, tenant_id: uuid.UUID, environment_id: str
 ) -> list[SelfHostedModelRow]:

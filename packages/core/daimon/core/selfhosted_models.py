@@ -35,7 +35,7 @@ from daimon.core.turn.errors import AdmissionDenied
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
 from mux.drivers.selfhosted import DirectTransport, HarnessConfig
-from mux.drivers.selfhosted.wire import ModelEntry, ModelsResponse
+from mux.drivers.selfhosted.wire import HealthResponse, ModelEntry, ModelsResponse
 from mux.errors import ProviderError
 from mux.profiles import selectable_models, valid_model_id
 from mux.profiles.selfhosted import LOOP
@@ -192,6 +192,18 @@ async def _harness(
         )
     except ValueError:
         raise CatalogRefreshFailed("harness_auth_refused") from None
+
+
+async def read_health(transport: DirectTransport) -> HealthResponse:
+    """The harness's health answer; `CatalogRefreshFailed` when it is not a harness we can use."""
+    try:
+        return HealthResponse.model_validate(
+            await transport.request_sessionless("GET", "/v0/healthz")
+        )
+    except ProviderError as error:
+        raise CatalogRefreshFailed(f"harness_{error.category}") from error
+    except ValidationError:
+        raise CatalogRefreshFailed("health_malformed") from None
 
 
 async def read_models(transport: DirectTransport) -> ModelsResponse:
