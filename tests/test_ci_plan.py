@@ -144,6 +144,8 @@ def test_test_helpers_run_every_pytest_job() -> None:
         "harness-image",
         "eval-sandbox-image",
         "migration-upgrade",
+        # It installs the door's wheel alone: no test helper is there.
+        "door-standalone",
     }
 
 
@@ -173,7 +175,7 @@ def test_a_door_change_runs_the_door_and_the_examples_replay() -> None:
         "docs/examples/fastmcp_server.py",
     ):
         suites, _ = _tests([path])
-        assert suites == {"door", "mcp", "lint"}, path
+        assert suites == {"door", "door-standalone", "mcp", "lint"}, path
 
 
 def test_a_journey_file_runs_the_journeys() -> None:

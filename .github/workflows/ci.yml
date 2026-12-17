@@ -488,6 +488,46 @@ jobs:
           path: mux-standalone.xml
           if-no-files-found: ignore
 
+  door-standalone:
+    needs: changes
+    if: contains(fromJSON(needs.changes.outputs.jobs), 'door-standalone')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          enable-cache: false
+      - name: build the door-only environment
+        run: |
+          uv venv "$RUNNER_TEMP/door-venv" --python 3.12
+          uv export --quiet --frozen --no-hashes --no-emit-workspace --package daimon-door \
+            --no-header -o "$RUNNER_TEMP/door-requirements.txt"
+          uv export --quiet --frozen --no-hashes --no-emit-workspace --all-packages --all-extras --all-groups \
+            --no-header -o "$RUNNER_TEMP/lock-pins.txt"
+          uv build --package daimon-door --wheel --out-dir "$RUNNER_TEMP/door-wheel"
+          uv pip install --python "$RUNNER_TEMP/door-venv/bin/python" \
+            -r "$RUNNER_TEMP/door-requirements.txt" -c "$RUNNER_TEMP/lock-pins.txt" \
+            hypothesis pytest-xdist pytest-timeout
+          uv pip install --python "$RUNNER_TEMP/door-venv/bin/python" --no-deps \
+            "$RUNNER_TEMP"/door-wheel/daimon_door-*.whl
+      - name: daimon is not importable and daimon_door is the installed wheel
+        run: |
+          py="$RUNNER_TEMP/door-venv/bin/python"
+          if "$py" -c "import daimon"; then echo "daimon is importable"; exit 1; fi
+          "$py" -c "import daimon_door; assert 'site-packages' in daimon_door.__file__, daimon_door.__file__"
+      - name: pytest (door only, its public names included)
+        run: >-
+          "$RUNNER_TEMP/door-venv/bin/python" -m pytest
+          -c packages/door/pytest-standalone.ini --rootdir . packages/door/tests
+          -n 2 --timeout=120 --durations=50 --junitxml=door-standalone.xml
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: always()
+        with:
+          name: door-standalone-junit
+          path: door-standalone.xml
+          if-no-files-found: ignore
+
   pytest-notebook-host:
     needs: changes
     if: contains(fromJSON(needs.changes.outputs.jobs), 'pytest-notebook-host')

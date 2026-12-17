@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import ast
 import sys
-from importlib.metadata import requires
+from importlib.metadata import requires, version
 from pathlib import Path
 
 import daimon_door
@@ -64,6 +64,27 @@ def test_the_scan_flags_daimon_and_passes_the_token_library() -> None:
     assert outside("import jwt\nfrom cryptography.x import y\nimport json\n", allowed) == set(), (
         "the token library and the standard library pass"
     )
-    assert outside("from . import _door\nfrom ._audience import Space\n", allowed) == set(), (
+    assert outside("from . import _door\nfrom ._document import Space\n", allowed) == set(), (
         "the package's own modules pass"
     )
+
+
+PUBLIC = {
+    # The receiver.
+    "Door", "Identity", "Call", "Erasure", "SpentIds", "MemorySpentIds", "key_id",
+    "write_result", "UNCONFIRMED", "Refused", "Code", "Stage",
+    # The one model of audience document version 2, for Daimon's signer and a server's tests.
+    "VERSION", "Document", "Caller", "LiveCaller", "Person", "Operation", "Read", "CardWrite",
+    "Place", "Off", "Unreadable", "Unplaced", "Placed", "PlaceKind", "Evidence", "Space",
+    "History", "read_document", "document_text", "JsonValue", "__version__",
+}  # fmt: skip
+"""Every public name of the package, written out: one added or removed is a release decision."""
+
+
+def test_the_public_names_are_the_version_2_api_and_each_one_is_there() -> None:
+    assert set(daimon_door.__all__) == PUBLIC, "the public names, and no other"
+    assert len(daimon_door.__all__) == len(PUBLIC), "each listed once"
+    missing = [name for name in PUBLIC if not hasattr(daimon_door, name)]
+    assert missing == [], "every listed name imports"
+    assert daimon_door.VERSION == 2, "the document version it reads"
+    assert daimon_door.__version__ == version("daimon-door"), "the installed release"
