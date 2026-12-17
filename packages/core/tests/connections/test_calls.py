@@ -28,6 +28,7 @@ from daimon.core.connections.calls import (
     read_skill,
     recent,
     record,
+    sign_in_refusal,
     start_sign_in,
 )
 from daimon.core.connections.model import Actor, Deps, Person
@@ -331,6 +332,8 @@ async def test_a_sign_in_starts_only_for_who_sees_a_connection_people_sign_in_to
     assert unseen == Refused(agents.GONE), "a connection they do not see reads as gone"
     assert isinstance(admin, str), "an admin manages every connection"
     assert no_sign_in == Refused(NO_OWN_SIGN_IN)
+    assert await sign_in_refusal(scene.deps, adder, keyed.id) == no_sign_in, "asked first"
+    assert await sign_in_refusal(scene.deps, adder, scene.conn.id) is None
     assert not await end_sign_in(scene.deps, scene.adder, scene.conn.id), "never signed in"
 
 

@@ -224,9 +224,12 @@ async def sign_in_link(deps: CallDeps, person: Person, conn: ConnectionRow) -> s
         return await sign_in.begin(session, person, conn, deps.app_root_url, deps.upstream.clock())
 
 
-async def start_sign_in(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> str | Refused:
-    """A sign-in link for the asker alone, by the one rule every place that offers one follows:
-    they reach or manage the connection, and it is one each person signs in to."""
+async def _signs_in_to(
+    deps: CallDeps, actor: Actor, connection_id: uuid.UUID
+) -> ConnectionRow | Refused:
+    """The connection, where the asker may sign in to it, by the one rule every place that
+    offers a sign-in follows: they reach or manage it, each person signs in to it, and this
+    Daimon has an address to sign in at."""
     person = actor.person
     async with deps.upstream.sessions() as session:
         conn = await store.get_connection(
@@ -242,7 +245,22 @@ async def start_sign_in(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) 
         return Refused(agents.GONE)
     if conn.sign_in != "person":
         return Refused(NO_OWN_SIGN_IN)
-    link = await sign_in_link(deps, person, conn)
+    return Refused(SIGN_IN_NOT_SET_UP) if deps.app_root_url is None else conn
+
+
+async def sign_in_refusal(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> Refused | None:
+    """Why the asker cannot sign in to this connection, asked before a link is made; None
+    where they can."""
+    found = await _signs_in_to(deps, actor, connection_id)
+    return found if isinstance(found, Refused) else None
+
+
+async def start_sign_in(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> str | Refused:
+    """A sign-in link for the asker alone, good for ten minutes."""
+    found = await _signs_in_to(deps, actor, connection_id)
+    if isinstance(found, Refused):
+        return found
+    link = await sign_in_link(deps, actor.person, found)
     return Refused(SIGN_IN_NOT_SET_UP) if link is None else link
 
 
@@ -591,5 +609,6 @@ __all__ = [
     "recent",
     "record",
     "sign_in_link",
+    "sign_in_refusal",
     "start_sign_in",
 ]
