@@ -17,6 +17,9 @@ from daimon.core.connections.model import Person
 from daimon.core.mcp_tool_call import McpToolSession
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+#: What a door connection is refused with while personal sign-in is not set up.
+NOT_SET_UP_TEXT = "Door sign-in is not set up yet."
+
 
 class NotSetUp(Exception):
     """`str(err)` is the plain refusal."""
@@ -40,7 +43,7 @@ class NotYetRoute:
     def door_session(
         self, server: SignedIdentityServer, person: Person, *, now: datetime
     ) -> AbstractAsyncContextManager[McpToolSession]:
-        raise NotSetUp("Door sign-in is not set up yet.")
+        raise NotSetUp(NOT_SET_UP_TEXT)
 
     async def spaces_servers(
         self, sessions: async_sessionmaker[AsyncSession], person: Person, *, now: datetime

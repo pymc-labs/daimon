@@ -1,0 +1,328 @@
+"""Give a connection to a Daimon agent, take it back, and keep what the agent holds in step.
+
+An agent calls the connection's server itself, so the agent's own setup is the only thing that
+limits what it can do there. `sync` writes that setup from the connection's review: an unreviewed
+tool stays off, a read tool is always allowed, a change tool follows the connection's changes
+setting, and a paused connection has every tool off. The decisions that change it call `sync`.
+
+| Sign-in | What the agent is given |
+| --- | --- |
+| none, person | the connection's address (a person signs the agent in as for any server) |
+| key | the connection's address, and its saved key, copied to the agent |
+| signed | the operator entry's address for agents, only when the entry already allows the agent |
+| door | nothing: refused until personal sign-in is set up |
+
+An agent kept by Daimon's own harness is refused: its relay reads only one setting for a whole
+server, so it would let the tools that are off run.
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Final
+
+import anthropic
+import structlog
+from anthropic.types.beta import BetaManagedAgentsAgent
+from anthropic.types.beta.beta_managed_agents_mcp_tool_config_params import (
+    BetaManagedAgentsMCPToolConfigParams,
+)
+from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
+    BetaManagedAgentsURLMCPServerParams,
+)
+from daimon.core.agent_mcp_credentials import (
+    agent_mcp_write_lock,
+    forget_mirrored_mcp_token,
+    store_agent_mcp_token,
+)
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
+from daimon.core.connections.access import reachable
+from daimon.core.connections.model import Actor, Deps, Done, Outcome, Refused, tool_permission
+from daimon.core.connections.personal_route import NOT_SET_UP_TEXT
+from daimon.core.github_credentials import decrypt_token
+from daimon.core.ma import update_agent_with_version_retry
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_attach import (
+    McpServerReplaceRefusedError,
+    McpToolsetConfig,
+    attach_mcp_server_to_agent,
+)
+from daimon.core.mcp_identity import relay_url
+from daimon.core.mcp_server_url import canonical_mcp_url
+from daimon.core.mcp_tool_annotations import tenant_relay_catalogues
+from daimon.core.mux_backend import resource_scope
+from daimon.core.mux_compat import retrieve_agent, update_agent
+from daimon.core.stores import agent_mcp_credentials as credentials
+from daimon.core.stores import connections as store
+from daimon.core.stores.connections import ConnectionRow, ConnectionToolRow
+from mux.contracts.errors import ProviderError
+
+log = structlog.get_logger(__name__)
+
+GONE: Final = "This connection is gone. Ask an admin."
+_ONE_AT_A_TIME: Final = "The agent was being changed at the same time. Try again."
+_HARNESS: Final = (
+    "This agent runs on a setup that cannot keep a connection's unreviewed tools off yet, so it "
+    "cannot be given this connection. Ask an admin."
+)
+_NOT_ALLOWED: Final = (
+    "This agent is not allowed to use this connection's server. An operator has to allow it. "
+    "Ask an admin."
+)
+_NAME_TAKEN: Final = (
+    "This agent already has a different server under this connection's name. Ask an admin."
+)
+
+
+def toolset_config(conn: ConnectionRow, tools: list[ConnectionToolRow]) -> McpToolsetConfig:
+    """What an agent's setup says about each tool of the connection. Everything is off by
+    default; only a reviewed tool the changes setting allows is on, and it asks first when
+    that setting says so. A paused connection turns on nothing."""
+    configs: list[BetaManagedAgentsMCPToolConfigParams] = []
+    for tool in tools if not conn.paused else ():
+        if tool.state != "approved" or tool.kind is None:
+            continue
+        permission = tool_permission(conn.changes, tool.kind)
+        if permission == "auto":
+            configs.append(
+                {"name": tool.name, "enabled": True, "permission_policy": {"type": "always_allow"}}
+            )
+        elif permission == "ask":
+            configs.append(
+                {"name": tool.name, "enabled": True, "permission_policy": {"type": "always_ask"}}
+            )
+    return {
+        "default_config": {"enabled": False, "permission_policy": {"type": "always_ask"}},
+        "configs": configs,
+    }
+
+
+def _gone(err: Exception) -> bool:
+    return isinstance(err, anthropic.NotFoundError) or (
+        isinstance(err, ProviderError) and err.category == "not_found"
+    )
+
+
+async def _address(deps: Deps, conn: ConnectionRow, agent_id: str) -> str | Refused:
+    """The address the agent is given, or why it gets none."""
+    match conn.sign_in:
+        case "none" | "key" | "person":
+            return conn.url
+        case "door":
+            return Refused(NOT_SET_UP_TEXT)
+        case "signed":
+            agent = await retrieve_agent(
+                deps.client,
+                agent_id,
+                scope=resource_scope(tenant_id=str(conn.tenant_id)),
+                records=deps.sessions,
+            )
+            if deps.public_url is None or conn.signed_server is None:
+                return Refused(_NOT_ALLOWED)
+            allowed = await tenant_relay_catalogues(
+                deps.identity,
+                public_url=deps.public_url,
+                sessionmaker=deps.sessions,
+                tenant_id=conn.tenant_id,
+                agent_name=agent.name,
+            )
+            entry = allowed.entries.get(
+                canonical_mcp_url(relay_url(deps.public_url, conn.signed_server))
+            )
+            return Refused(_NOT_ALLOWED) if entry is None else entry.url
+
+
+async def _attach(
+    deps: Deps, conn: ConnectionRow, agent_id: str, *, replace_allowed: bool
+) -> Refused | None:
+    """Write the connection into one agent's setup, with its saved key where it has one."""
+    address = await _address(deps, conn, agent_id)
+    if isinstance(address, Refused):
+        return address
+    async with deps.sessions() as session:
+        tools = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    agent_uuid = derive_agent_uuid(tenant_id=conn.tenant_id, ma_agent_id=agent_id)
+    try:
+        async with agent_mcp_write_lock(
+            deps.sessions, tenant_id=conn.tenant_id, agent_id=agent_uuid
+        ) as session:
+            await attach_mcp_server_to_agent(
+                deps.client,
+                agent_id,
+                server_name=conn.key,
+                url=address,
+                replace_allowed=replace_allowed,
+                scope=resource_scope(tenant_id=str(conn.tenant_id)),
+                records=deps.sessions,
+                config=toolset_config(conn, tools),
+            )
+            if conn.sign_in == "key" and conn.key_ciphertext is not None:
+                await store_agent_mcp_token(
+                    session,
+                    fernet=deps.fernet,
+                    tenant_id=conn.tenant_id,
+                    agent_id=agent_uuid,
+                    mcp_server_url=address,
+                    plaintext_token=decrypt_token(deps.fernet, conn.key_ciphertext),
+                    replace_allowed=replace_allowed,
+                )
+    except McpServerReplaceRefusedError:
+        return Refused(_NAME_TAKEN)
+    except anthropic.ConflictError:
+        return Refused(_ONE_AT_A_TIME)
+    return None
+
+
+async def give(deps: Deps, actor: Actor, connection_id: uuid.UUID, agent_id: str) -> Outcome:
+    """Give the connection to an agent (its Managed Agents id). The caller has already checked
+    that the actor may change that agent. An admin may replace a server the agent holds under
+    the connection's name; anyone else is refused."""
+    async with deps.sessions() as session:
+        conn = await store.get_connection(
+            session, tenant_id=actor.person.tenant_id, connection_id=connection_id
+        )
+    if conn is None:
+        return Refused(GONE)
+    if not actor.admin and not any(
+        r.connection.id == conn.id
+        for r in await reachable(deps.sessions, actor.person, now=deps.clock())
+    ):
+        return Refused("You cannot use this connection. Ask an admin to share it with you.")
+    if conn.paused:
+        return Refused("This connection is paused. Resume it first, or ask an admin.")
+    if agent_id.startswith(DAIMON_ID_PREFIXES):
+        return Refused(_HARNESS)
+    if conn.sign_in == "key" and conn.key_ciphertext is None:
+        return Refused("This connection has no saved key yet. Save its key first.")
+    async with deps.sessions.begin() as session:
+        await store.give_agent(
+            session,
+            tenant_id=conn.tenant_id,
+            connection_id=conn.id,
+            agent_id=agent_id,
+            given_by=actor.person.account_id,
+        )
+    try:
+        refused = await _attach(deps, conn, agent_id, replace_allowed=actor.admin)
+    except BaseException:
+        await _forget(deps, conn, agent_id)
+        raise
+    if refused is not None:
+        await _forget(deps, conn, agent_id)
+        return refused
+    return Done(f"{conn.name} is given to the agent.", connection=conn)
+
+
+async def _forget(deps: Deps, conn: ConnectionRow, agent_id: str) -> None:
+    async with deps.sessions.begin() as session:
+        await store.ungive_agent(
+            session, tenant_id=conn.tenant_id, connection_id=conn.id, agent_id=agent_id
+        )
+
+
+async def detach(deps: Deps, conn: ConnectionRow, agent_id: str) -> bool:
+    """Take the connection out of an agent's setup, with its saved key and the copies of it.
+    False when copies of the key could not all be deleted. An agent that is gone is done."""
+    scope = resource_scope(tenant_id=str(conn.tenant_id))
+    agent_uuid = derive_agent_uuid(tenant_id=conn.tenant_id, ma_agent_id=agent_id)
+
+    async def apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
+        servers: list[BetaManagedAgentsURLMCPServerParams] = [
+            {"name": s.name, "type": "url", "url": s.url}
+            for s in fresh.mcp_servers or []
+            if s.name != conn.key
+        ]
+        tools = [
+            t.model_dump(mode="json", exclude_none=True)
+            for t in fresh.tools
+            if not (t.type == "mcp_toolset" and t.mcp_server_name == conn.key)
+        ]
+        return await update_agent(
+            deps.client,
+            fresh.id,
+            version=fresh.version,
+            payload={"mcp_servers": servers, "tools": tools},
+            scope=scope,
+            records=deps.sessions,
+        )
+
+    try:
+        async with agent_mcp_write_lock(
+            deps.sessions, tenant_id=conn.tenant_id, agent_id=agent_uuid
+        ) as session:
+            await update_agent_with_version_retry(
+                deps.client, agent_id, apply, scope=scope, records=deps.sessions
+            )
+            if conn.sign_in == "key":
+                await credentials.delete_credential(
+                    session,
+                    tenant_id=conn.tenant_id,
+                    agent_id=agent_uuid,
+                    mcp_server_url=conn.url,
+                )
+    except (anthropic.NotFoundError, ProviderError) as err:
+        if not _gone(err):
+            raise
+        return True
+    if conn.sign_in != "key":
+        return True
+    failed = await forget_mirrored_mcp_token(
+        deps.client,
+        sessionmaker=deps.sessions,
+        tenant_id=conn.tenant_id,
+        agent_id=agent_uuid,
+        mcp_server_url=conn.url,
+    )
+    return not failed
+
+
+async def take(deps: Deps, actor: Actor, connection_id: uuid.UUID, agent_id: str) -> Outcome:
+    """Take the connection from an agent. The caller has already checked that the actor may
+    change that agent."""
+    async with deps.sessions() as session:
+        conn = await store.get_connection(
+            session, tenant_id=actor.person.tenant_id, connection_id=connection_id
+        )
+    if conn is None:
+        return Refused(GONE)
+    clean = await detach(deps, conn, agent_id)
+    await _forget(deps, conn, agent_id)
+    return Done(
+        f"{conn.name} is taken from the agent.",
+        connection=conn,
+        unsynced=() if clean else (agent_id,),
+    )
+
+
+async def sync(deps: Deps, tenant_id: uuid.UUID, connection_id: uuid.UUID) -> tuple[str, ...]:
+    """Bring every agent that holds the connection in line with its review, changes setting,
+    key and pause. Returns the agents that could not be updated, after trying all of them."""
+    async with deps.sessions() as session:
+        conn = await store.get_connection(session, tenant_id=tenant_id, connection_id=connection_id)
+        held = (
+            await store.list_agents(session, tenant_id=tenant_id, connection_id=connection_id)
+            if conn
+            else []
+        )
+    if conn is None:
+        return ()
+    failed: list[str] = []
+    for row in held:
+        try:
+            refused = await _attach(deps, conn, row.agent_id, replace_allowed=True)
+        except Exception as err:
+            if _gone(err):
+                await _forget(deps, conn, row.agent_id)
+                continue
+            log.warning(
+                "connection_agent.sync_failed", agent_id=row.agent_id, error=type(err).__name__
+            )
+            failed.append(row.agent_id)
+        else:
+            if refused is not None:
+                log.warning("connection_agent.sync_refused", agent_id=row.agent_id)
+                failed.append(row.agent_id)
+    return tuple(failed)
+
+
+__all__ = ["GONE", "detach", "give", "sync", "take", "toolset_config"]

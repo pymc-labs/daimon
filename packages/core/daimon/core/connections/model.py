@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Final, Literal
 
+from anthropic import AsyncAnthropic
+from cryptography.fernet import MultiFernet
+from daimon.core.config import McpIdentitySettings
 from daimon.core.connector_relay import Permission
+from daimon.core.stores.connection_requests import ConnectionRequestRow
 from daimon.core.stores.connections import (
     Audience,
     Changes,
     ConnectionRow,
+    ShareRow,
     ShareState,
     SignIn,
     SkillsMode,
@@ -19,6 +26,7 @@ from daimon.core.stores.connections import (
     ToolState,
 )
 from pydantic import JsonValue
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 #: Sign-in kinds only an admin may add: they reach servers an operator named.
 ADMIN_ONLY_SIGN_IN: Final[frozenset[SignIn]] = frozenset({"signed", "door"})
@@ -39,6 +47,70 @@ class Person:
     platform: str
     platform_user_id: str
     workspace_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Actor:
+    """Who changes a connection. `admin` is worked out fresh by the caller for this call
+    only; the rules trust it for this call and keep nothing."""
+
+    person: Person
+    admin: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Deps:
+    """What the rules that change a connection use: the database, the model client that
+    holds agents, the key that seals saved keys, the operator's servers and the clock."""
+
+    sessions: async_sessionmaker[AsyncSession]
+    client: AsyncAnthropic
+    fernet: MultiFernet
+    identity: McpIdentitySettings
+    public_url: str | None
+    clock: Callable[[], datetime]
+
+
+@dataclass(frozen=True, slots=True)
+class Done:
+    """The change was made. `unsynced` names agents that could not be updated yet."""
+
+    text: str = ""
+    connection: ConnectionRow | None = None
+    share: ShareRow | None = None
+    unsynced: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Waiting:
+    """An admin has to decide; `request` is theirs to find."""
+
+    request: ConnectionRequestRow
+    text: str = "Waiting for an admin."
+
+
+@dataclass(frozen=True, slots=True)
+class Refused:
+    """Nothing changed. `text` is plain words and ends with a next step."""
+
+    text: str
+
+
+Outcome = Done | Waiting | Refused
+
+
+@dataclass(frozen=True, slots=True)
+class Decided:
+    """An admin decided a request. `told` is what the requester is to be told."""
+
+    request: ConnectionRequestRow
+    told: str
+    unsynced: tuple[str, ...] = ()
+
+
+def manages(actor: Actor, conn: ConnectionRow) -> bool:
+    """The person who added the connection, and admins, manage it."""
+    return actor.admin or conn.added_by == actor.person.account_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,17 +151,25 @@ def tool_permission(changes: Changes, kind: ToolKind) -> Permission:
 
 __all__ = [
     "ADMIN_ONLY_SIGN_IN",
+    "Actor",
     "Audience",
     "Changes",
+    "Decided",
+    "Deps",
+    "Done",
     "Held",
     "Offered",
+    "Outcome",
     "Person",
     "Reach",
+    "Refused",
     "ShareState",
     "SignIn",
     "SkillState",
     "SkillsMode",
     "ToolKind",
     "ToolState",
+    "Waiting",
+    "manages",
     "tool_permission",
 ]
