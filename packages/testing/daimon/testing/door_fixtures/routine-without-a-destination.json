@@ -1,29 +1,20 @@
 {
   "claims": {
     "aud": "acme-records",
-    "aud_sha": "zMK0Jm_TbcCxyAtGH3baFuAEfSeSmT9aQjMb0dU-JPs",
+    "aud_sha": "W6lQ4iM89rm2iLBcvo_SzGxU9wGzha0eTVyyyIEp-O0",
     "exp": 1797206520,
     "iat": 1797206400,
     "iss": "daimon-examples",
-    "jti": "example-v2-007",
+    "jti": "example-v2-030",
     "ws": "chat:workspace-1"
   },
-  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\"}},\"operation\":{\"kind\":\"read\"},\"place\":{\"evidence\":\"missing\",\"outcome\":\"unplaced\"},\"server\":\"acme-records\",\"v\":2}",
+  "document": "{\"caller\":{\"kind\":\"routine\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\"}},\"operation\":{\"kind\":\"read\"},\"place\":{\"evidence\":\"established\",\"outcome\":\"unplaced\"},\"server\":\"acme-records\",\"v\":2}",
   "expected": {
-    "arguments": {
-      "query": "launch"
-    },
-    "outcome": "ran",
-    "reading": {
-      "account": "00000000-0000-4000-8000-0000000000a2",
-      "card": null,
-      "evidence": "missing",
-      "operation": "read",
-      "place": "unplaced",
-      "server": "acme-records"
-    },
-    "tool": "records_search",
-    "tools_run": 1
+    "code": "document_unreadable",
+    "outcome": "refused",
+    "retryable": false,
+    "stage": "document",
+    "tools_run": 0
   },
   "issuer": "daimon-examples",
   "name": "routine-without-a-destination",
@@ -32,11 +23,11 @@
   "reads": [
     "records_search"
   ],
-  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"live\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\"}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"evidence\\\":\\\"missing\\\",\\\"outcome\\\":\\\"unplaced\\\"},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"routine\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\"}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"evidence\\\":\\\"established\\\",\\\"outcome\\\":\\\"unplaced\\\"},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
   "server_name": "acme-records",
-  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiek1LMEptX1RiY0N4eUF0R0gzYmFGdUFFZlNlU21UOWFRak1iMGRVLUpQcyIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAwNyIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.zuvprIItrQAhE3HNdaXz8Mrkiw3cs2FxHeo1o-0FSBjK0bDLLL80Nz3XAii2DUTSOYdzWqqWSYiL14DFGBviCg",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiVzZsUTRpTTg5cm0yaUxCY3ZvX1N6R3hVOXdHemhhMGVUVnl5eUlFcC1PMCIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAzMCIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.qyccfmN4rEAyIOs-m83CZxYIhPw5WjInPCxgHZTgbAtEtie6U0A4_474mGmZM6xz__ROXlVJ03qSYDSC91U6Bg",
   "verify_at": 1797206401,
-  "why": "a routine with no destination: unplaced, never private",
+  "why": "a routine with no destination: version 2 has no routine caller, so it is refused, never read as a person or as private",
   "workspace": "chat:workspace-1",
   "writes": [
     "records_add"

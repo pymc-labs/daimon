@@ -580,7 +580,8 @@ def test_a_tool_call_needs_the_signed_version_2_document_for_this_server(
 
 PLACES: dict[str, dict[str, Any]] = {
     "off": {"outcome": "off"},
-    "unplaced": {"outcome": "unplaced", "evidence": "established"},
+    "unplaced, no place": {"outcome": "unplaced", "evidence": "established"},
+    "unplaced, facts missing": {"outcome": "unplaced", "evidence": "missing"},
     "unreadable, retryable": {"outcome": "unreadable", "retryable": True},
     "unreadable, final": {"outcome": "unreadable", "retryable": False},
     "placed": wire()["place"],

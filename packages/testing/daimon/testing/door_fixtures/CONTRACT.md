@@ -129,7 +129,7 @@ card's and `op` binds it to exactly this call (section 5).
 |---|---|---|
 | `off` | Spaces are off for this workspace. | Runs the call with no Space and no history. The account is for attribution only. |
 | `placed` | Daimon decided where the answer goes: a `private` conversation with the caller, a room of a Space (`space`), or a room `outside` every Space. | Runs the call with exactly the `spaces` and `history` listed. A `space` place may list no Space. |
-| `unplaced` | Daimon could not tie the call to a place: it `established` that there is none, or the evidence is `missing`. A routine with no destination is unplaced, never private. | Runs the call with nothing that depends on a place: no Space and no history. |
+| `unplaced` | Daimon could not tie the call to a place: it `established` that there is none, or the facts that would place it are `missing` for now. | Runs the call with nothing that depends on a place: no Space and no history. |
 | `unreadable` | Daimon could not read the facts it decides with. | Never runs the tool (`place_unreadable`); `retryable` says whether trying again may help. |
 
 **History.** `rooms` lists the whole rooms whose history may show, and `open_threads` every
@@ -287,7 +287,8 @@ None of this is in Daimon yet. Each item lands with a written change to this fil
 - **Answers.** Reading `daimon/outcome` and `daimon/link` on a write's answer; a check before a
   read's answer is released; a signal for an answer that left something out.
 - **More callers and operations.** Routines, workflows, watches and continuations, a person's
-  own client, writes that run without a card, and whether some writes need a person.
+  own client, writes that run without a card, and whether some writes need a person. A routine
+  with no destination will be unplaced (`established`), never private.
 - **More of the document.** The caller's own grants (`own`), who will read the answer
   (`readers`), private coverage and email, each an open decision.
 - **Sending erasure requests**, their retries, and binding them to a workspace.

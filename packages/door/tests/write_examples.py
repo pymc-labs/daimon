@@ -223,7 +223,10 @@ OUTSIDE = {
     "history": {"rooms": ["chat:workspace-1:room-3"], "closed_threads": [], "open_threads": []},
 }
 OFF = {"outcome": "off"}
-UNPLACED = {"outcome": "unplaced", "evidence": "missing"}
+FACTS_MISSING = {"outcome": "unplaced", "evidence": "missing"}
+NO_PLACE = {"outcome": "unplaced", "evidence": "established"}
+ROUTINE = {"kind": "routine", "person": {"account": ACCOUNT}}
+"""A routine as the caller: not a caller of version 2."""
 UNREADABLE = {"outcome": "unreadable", "retryable": True}
 OTHER_ARGUMENTS = '{"table":"launches","values":[{"column":"Name","new":"Gamma"}]}'
 VERSION_1 = {
@@ -249,9 +252,10 @@ EXAMPLES = [
         ran("records_search", SEARCH, reading(OUTSIDE)), signed=document(place=OUTSIDE)),
     example(6, "spaces-off", "Spaces are off: the call runs and nothing is granted",
         ran("records_search", SEARCH, reading(OFF)), signed=document(place=OFF)),
-    example(7, "routine-without-a-destination", "a routine with no destination: unplaced, "
-        "never private", ran("records_search", SEARCH, reading(UNPLACED)),
-        signed=document(place=UNPLACED)),
+    example(7, "live-caller-facts-missing", "a person asking now, where the facts that would "
+        "place the call are missing for now: unplaced, nothing that depends on a place",
+        ran("records_search", SEARCH, reading(FACTS_MISSING)),
+        signed=document(place=FACTS_MISSING)),
     example(8, "write-card", "a write a person approved on a card: it runs on the approved "
         "arguments string, never on the call's own arguments",
         ran("records_add", json.loads(APPROVED), reading(ROOM, card())),
@@ -308,6 +312,13 @@ EXAMPLES = [
     example(28, "grants-when-off", "Spaces off, yet the place lists a Space: impossible",
         refused("document", "document_unreadable"), signed=document(place={**OFF,
         "spaces": [ALPHA]})),
+    example(29, "live-caller-no-place", "a person asking now, where Daimon established that "
+        "the call has no place: unplaced, nothing that depends on a place",
+        ran("records_search", SEARCH, reading(NO_PLACE)), signed=document(place=NO_PLACE)),
+    example(30, "routine-without-a-destination", "a routine with no destination: version 2 has "
+        "no routine caller, so it is refused, never read as a person or as private",
+        refused("document", "document_unreadable"),
+        signed=document(caller=ROUTINE, place=NO_PLACE)),
 ]  # fmt: skip
 
 
