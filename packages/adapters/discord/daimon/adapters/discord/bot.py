@@ -179,6 +179,7 @@ from daimon.core.participation_gates import BATCH_MAX_MESSAGES, BATCH_MAX_QUIET_
 from daimon.core.platform_words import words_for
 from daimon.core.posted_controls.lifecycle import drain_card_edits
 from daimon.core.routine_delivery import resolve_routine_identity, run_delivery_poller
+from daimon.core.selfhosted_models import open_side_calls
 from daimon.core.stores.agent_posts import get_post
 from daimon.core.stores.discord_message_admissions import (
     claim_message,
@@ -6036,19 +6037,28 @@ class DaimonBot(commands.Bot):
                     max_chars=TITLE_MAX_CHARS[style],
                 )
                 try:
+                    backend = (
+                        admission.backend_revision.backend
+                        if admission.backend_revision is not None
+                        else None
+                    )
                     if (
                         await self._feature_on("thread_naming", tenant_id, parent_channel_id)
                         and opening_text
-                        and not (
-                            admission.backend_revision is not None
-                            and admission.backend_revision.backend == "selfhosted"
-                        )
                     ):
                         async with contextlib.AsyncExitStack() as typing:
                             try:
                                 await typing.enter_async_context(message.channel.typing())
                             except Exception as exc:  # best effort: typing never stops the open
                                 log.warning("discord.thread_open_typing_failed", error=str(exc))
+                            selfhosted = await typing.enter_async_context(
+                                open_side_calls(
+                                    self.runtime.sessionmaker,
+                                    tenant_id,
+                                    backend,
+                                    settings=self.runtime.settings,
+                                )
+                            )
                             thread_name = await generate_thread_name(
                                 fallback=thread_name,
                                 message_text=opening_text,
@@ -6063,12 +6073,9 @@ class DaimonBot(commands.Bot):
                                 channel_id=admission.budget_channel_id,
                                 agent_id=agent.id,
                                 style=style,
-                                provider=(
-                                    admission.backend_revision.backend
-                                    if admission.backend_revision is not None
-                                    else None
-                                ),
+                                provider=backend,
                                 openai_project=self.runtime.turn_deps.openai_project,
+                                selfhosted=selfhosted,
                             )
                     opened = await message.create_thread(
                         name=thread_name,
