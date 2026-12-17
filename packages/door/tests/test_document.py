@@ -643,6 +643,14 @@ def test_who_may_be_authorized_for_what_and_where_is_the_contracts_matrix() -> N
     assert wrong == []
 
 
+def test_a_room_observer_names_nobody_and_has_no_private_place() -> None:
+    with pytest.raises(ValueError):
+        ObserverCaller("handle", Person(ACCOUNT))
+    wire = {**_valid(), "caller": {"kind": "observer", "entry": "handle", "person": None}}
+    wire["place"] = MATRIX_PLACES["private"] | {"private_coverage": "checked"}
+    assert refusal(text_of(wire)) == "document_unreadable"
+
+
 DERIVED: dict[str, tuple[Any, str, bool]] = {
     "live": (LiveCaller(Person(ACCOUNT)), "turn", True),
     "personal": (PersonalCaller(Person(ACCOUNT)), "handle", False),
