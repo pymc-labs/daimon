@@ -877,6 +877,7 @@ NOT_A_DOOR: dict[str, tuple[dict[str, Any], type[Exception]]] = {
     "reads-bytes": ({"reads": b"records_search"}, ValueError),
     "read-and-write": ({"reads": {"records_add"}, "writes": {"records_add"}}, ValueError),
     "tool-name-number": ({"reads": {7}}, ValueError),
+    "unhashable-tool-name": ({"writes": [["records_add"]]}, ValueError),
     "empty-tool-name": ({"writes": [""]}, ValueError),
     "name-number": ({"name": 7}, ValueError),
     "empty-name": ({"name": ""}, ValueError),

@@ -245,12 +245,12 @@ class Door:
                 raise ValueError(f"{named} takes tool names") from error
             if names is given:
                 raise ValueError(f"{named} takes a reusable collection of tool names")
-            snapshot = frozenset(names)
-            if not all(isinstance(cast("object", tool), str) for tool in snapshot):
+            checked = tuple(names)
+            if not all(isinstance(cast("object", tool), str) for tool in checked):
                 raise ValueError(f"{named} takes tool names, each a string")
-            if not all(snapshot):
+            if not all(checked):
                 raise ValueError(f"{named} names a tool by an empty name")
-            snapshots.append(snapshot)
+            snapshots.append(frozenset(checked))
         read_names, write_names, person_names = snapshots
         loaded = _public_keys(keys) if isinstance(keys, str) else list[object](keys)
         held = [key for key in loaded if isinstance(key, Ed25519PublicKey)]
