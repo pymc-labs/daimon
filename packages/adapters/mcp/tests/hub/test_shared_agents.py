@@ -137,7 +137,7 @@ class _Member:
                     tenant_id=self.tenant_id,
                     account_id=self.account_id,
                     workspace_id="g1",
-                    workspace_name="PyMC",
+                    workspace_name="Example",
                 )
             ],
         )
