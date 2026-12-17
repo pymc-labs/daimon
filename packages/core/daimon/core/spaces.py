@@ -39,7 +39,8 @@ what the Spaces open. Four outcomes:
 Chat follows Discord's own read rule. A room of a Space without rooms reads every room
 outside pinned Spaces that the asker and all its viewers read whole, even a room with outside
 viewers of its own. Pinned Spaces are fenced both ways: their rooms read only their own Space's
-rooms, and no other room or Space reads them.
+rooms, and no other room or Space reads them. A thread is read only as a public thread under a
+room that is read; a private thread never is.
 
 The facts snapshot is a JSON object, read in one database snapshot:
 
@@ -592,10 +593,9 @@ class Audience:
     reason: str
     shares: tuple[Share, ...] = ()
     closed_threads: tuple[str, ...] = ()
-    """Threads (keys) under a room in `chat_rooms` that the room rule leaves out here."""
+    """Threads (keys) the room rule judged and leaves out here."""
     open_threads: tuple[str, ...] = ()
-    """With the rule an allow-list: these threads, and no other, are read here; empty for
-    none."""
+    """The only threads (keys) read here: public threads under a room in `chat_rooms`."""
     narrow: bool = False
     """A room a Space is open in that is narrow: a private thread, or a room some of the
     Space's members cannot view while every viewer is a member. Judged on the room the call
@@ -865,42 +865,56 @@ def _ruled(
     asker: str | None = None,
     reach: bool = False,
 ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    """The policy's room rule on top of Discord's: the rooms left, the threads under them
-    left out here, and the only threads let through (the rule is always an allow-list).
+    """The policy's room rule on top of Discord's: the rooms left, the threads left out
+    here, and the only threads let through (the rule is always an allow-list).
 
     A room whose readers are limited is read only from inside it, and so are its threads; a
-    thread whose own readers are limited is read only from inside that thread. A public
-    thread is judged as its parent. `reads` is the entry point's own answer: a channel is
-    read only where both allow it. Excluded rooms are never read."""
+    thread whose own readers are limited is read only from inside that thread. `reads` is
+    the entry point's own answer: a channel is read only where both allow it. Excluded rooms
+    and threads are never read.
+
+    A thread is let through only as a public thread whose parent the facts record and is a
+    room left here, judged as that parent. The facts cannot show who reads a private thread
+    (they give it its parent's permissions, leave bots out and do not record who was added),
+    so a private thread stays shut everywhere, a person's own place included, and so does a
+    thread whose kind or parent the facts lack."""
     prefix = f"discord:{f.guild_id}:"
-    rooms = tuple(rooms)
-    mine = {_room_of(r) for r in rooms}
 
     def ok(c: str, p: str | None) -> bool:
-        public = p is not None and c in f.meta and f.meta[c][0] in PUBLIC_THREAD_TYPES
+        """A room (`p` None), or a public thread under the room `p` that is read here."""
         judged = (
-            with_public_thread_room(pol.rules, channel_id=p, thread_id=c)
-            if public and p is not None
-            else pol.rules
+            pol.rules
+            if p is None
+            else with_public_thread_room(pol.rules, channel_id=p, thread_id=c)
         )
-        checked = c in mine if p is None else public and p in mine
-        return _policy_reads(
-            judged, origin, c, p, public=public, asker=asker, reach=reach and checked
-        ) and (reads is None or reads(c, p, caller_checked=checked, public_thread=public))
+        public = p is not None
+        return _policy_reads(judged, origin, c, p, public=public, asker=asker, reach=reach) and (
+            reads is None or reads(c, p, caller_checked=True, public_thread=public)
+        )
 
     kept = tuple(r for r in rooms if _room_of(r) not in pol.excluded and ok(_room_of(r), None))
-    known = {c for c, m in f.meta.items() if m[0] in _THREADS}
+    left = {_room_of(r) for r in kept}
+
+    def opens(t: str) -> bool:
+        kind, parent = f.meta.get(t, (None, None))
+        return (
+            kind in PUBLIC_THREAD_TYPES
+            and parent in left
+            and t not in pol.excluded
+            and ok(t, parent)
+        )
+
     judged = {
         t
-        for t in set(limited_ids(pol.rules)) | known | origin
+        for t in set(limited_ids(pol.rules)) | set(f.meta) | origin
         if t not in f.meta or f.meta[t][0] in _THREADS
     }
-    closed = tuple(
-        sorted(prefix + t for t in judged if not ok(t, f.meta[t][1] if t in f.meta else None))
+    through = {t for t in judged if opens(t)}
+    return (
+        kept,
+        tuple(sorted(prefix + t for t in judged - through)),
+        tuple(sorted(prefix + t for t in through)),
     )
-    # A thread the facts lack is let through only where it is judged (the call's own thread):
-    # its kind is unknown, so it is shut everywhere else until its row arrives.
-    return kept, closed, tuple(sorted(prefix + t for t in judged if prefix + t not in closed))
 
 
 # ---- The decision ---------------------------------------------------------------------------

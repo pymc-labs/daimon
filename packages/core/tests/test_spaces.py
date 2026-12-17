@@ -70,7 +70,7 @@ def world(
     policy: Mapping[str, Any],
     *,
     fresh: bool = True,
-    threads: Mapping[str, tuple[str, int]] | None = None,
+    threads: Mapping[str, tuple[str | None, int]] | None = None,
     hold: str = "off",
     room_facts: Mapping[str, bool] | None = None,
 ) -> dict[str, Any]:
@@ -360,9 +360,20 @@ def test_a_space_room_reads_rooms_its_viewers_read_whole_but_never_another_pinne
     assert ask(facts, "alice", ACME_ROOM).chat_rooms == (key(ACME_ROOM),), "fenced both ways"
 
 
-def test_threads_follow_their_parent_room() -> None:
+HOLDS = ("off", "shadow", "on")
+
+
+@pytest.mark.parametrize("hold", HOLDS)
+def test_threads_follow_their_parent_room(hold: str) -> None:
     public, private = "730000000000000001", "730000000000000002"
-    facts = world(PEOPLE, ROOMS, TEAM_POLICY, threads={public: (SMALL, 11), private: (SMALL, 12)})
+    facts = world(
+        PEOPLE,
+        ROOMS,
+        TEAM_POLICY,
+        threads={public: (SMALL, 11), private: (SMALL, 12)},
+        hold=hold,
+        room_facts=dict.fromkeys(ROOMS, False),
+    )
     in_thread = ask(facts, "alice", public)
     assert (in_thread.spaces, in_thread.readers) == (("team",), ("alice", "bob"))
     unseen = "730000000000000003"
@@ -374,6 +385,77 @@ def test_threads_follow_their_parent_room() -> None:
     assert signed_room_of(decide(facts, in_general)) == "team"
     assert decide(facts, Call(ROOM, "alice", unseen, parent=SMALL)).reason == spaces.UNKNOWN_ROOM
     assert signed_room_of(decide(facts, Call(ROOM, "alice", private))) == "narrow"
+
+
+PUB, ANNOUNCED, PRIV = "730000000000000011", "730000000000000012", "730000000000000013"
+PUB_EXCLUDED, PUB_ACME = "730000000000000014", "730000000000000015"
+ORPHAN, NO_PARENT, UNSEEN = "730000000000000016", "730000000000000017", "730000000000000018"
+THREADS = {
+    PUB: (SMALL, 11),
+    ANNOUNCED: (GENERAL, 10),
+    PRIV: (SMALL, 12),
+    PUB_EXCLUDED: (EXCLUDED, 11),
+    PUB_ACME: (ACME_ROOM, 11),
+    ORPHAN: ("799999999999999999", 11),  # a parent the facts lack
+    NO_PARENT: (None, 11),
+}
+
+
+def _reads_all(channel: str, parent: str | None, **_: bool) -> bool:
+    """An entry point that lets every read through."""
+    return True
+
+
+def _threads_read(got: Audience) -> set[str]:
+    assert not set(got.open_threads) & set(got.closed_threads), "a shut thread is also open"
+    assert {key(t) for t in (PRIV, PUB_EXCLUDED, ORPHAN, NO_PARENT)} <= set(got.closed_threads)
+    return {k.rpartition(":")[2] for k in got.open_threads}
+
+
+@pytest.mark.parametrize("hold", HOLDS)
+def test_a_thread_is_read_only_as_a_public_thread_under_a_room_read_here(hold: str) -> None:
+    """In every hold state a private thread, a thread under a room not read here and a
+    thread the facts do not place stay shut, on every path and with every grant: Off and
+    Report only add no automatic limit that would shut them otherwise."""
+    facts = world(
+        PEOPLE,
+        ROOMS,
+        TEAM_POLICY,
+        threads=THREADS,
+        hold=hold,
+        room_facts=dict.fromkeys(ROOMS, False),
+    )
+    # A DM, and the private comparison a room makes (the asker's DM with own-DM reach).
+    for reach in (False, True):
+        assert _threads_read(ask(facts, "alice", reach=reach)) == {PUB, ANNOUNCED}
+    # A room reads the public threads of the rooms it reads; SMALL is not one of GENERAL's.
+    assert _threads_read(ask(facts, "alice", GENERAL)) == {ANNOUNCED}
+    assert _threads_read(ask(facts, "alice", GENERAL, reach=True, reads=_reads_all)) == {ANNOUNCED}
+    assert _threads_read(ask(facts, "alice", ACME_ROOM, reads=_reads_all)) == {PUB_ACME}
+    for inside in (SMALL, PUB, PRIV):
+        assert _threads_read(ask(facts, "alice", inside)) == {PUB, ANNOUNCED}, inside
+    # The call's own thread the facts lack stays shut, though its parent is read here.
+    unseen = decide(facts, Call(ROOM, "alice", UNSEEN, parent=SMALL, public_thread=True))
+    assert _threads_read(unseen) == {PUB, ANNOUNCED}
+    assert key(UNSEEN) in unseen.closed_threads
+    # An excluded thread stays shut under a room that is read.
+    excluding = {**facts, "policy": {**TEAM_POLICY, "excluded_room_ids": [EXCLUDED, PUB]}}
+    assert _threads_read(ask(excluding, "alice", SMALL)) == {ANNOUNCED}
+
+
+def test_a_thread_under_a_room_the_hold_limits_is_read_only_from_that_room() -> None:
+    facts = world(
+        PEOPLE,
+        ROOMS,
+        TEAM_POLICY,
+        threads=THREADS,
+        hold="on",
+        room_facts={**dict.fromkeys(ROOMS, False), SMALL: True},
+    )
+    assert _threads_read(ask(facts, "alice")) == {ANNOUNCED}
+    assert _threads_read(ask(facts, "alice", reach=True)) == {PUB, ANNOUNCED}
+    assert _threads_read(ask(facts, "alice", GENERAL)) == {ANNOUNCED}
+    assert _threads_read(ask(facts, "alice", PUB)) == {PUB, ANNOUNCED}
 
 
 def test_a_place_with_nothing_open_lists_no_thread() -> None:
