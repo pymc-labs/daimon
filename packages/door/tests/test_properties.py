@@ -933,7 +933,10 @@ def test_each_registration_is_read_once_and_kept(registry: str) -> None:
     }
     declarations[registry] = iter(declarations[registry])
     built = Door(
-        NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(),
+        NAME,
+        [KEY.public_key()],
+        workspace=WORKSPACE,
+        spent=MemorySpentIds(),
         **declarations,
     )
     assert built.reads == READS
@@ -1806,7 +1809,9 @@ def test_a_hosts_second_check_is_the_door_s_own_check_of_the_operation(
     if code is None:
         checked = checking.recheck(call, tool)  # pyright: ignore[reportArgumentType]
         assert (checked.tool, checked.document, checked.arguments) == (
-            call.tool, call.document, call.arguments
+            call.tool,
+            call.document,
+            call.arguments,
         )
         return
     with pytest.raises(Refused) as caught:
@@ -1816,9 +1821,13 @@ def test_a_hosts_second_check_is_the_door_s_own_check_of_the_operation(
 
 @pytest.mark.parametrize("proof", ["card", "routine"])
 def test_second_check_returns_fresh_signed_write_arguments(proof: str) -> None:
-    call = _verified(card('{"nested":{"n":1}}', proof=proof), "records_add", **{
-        "daimon/arguments": '{"nested":{"n":1}}',
-    })
+    call = _verified(
+        card('{"nested":{"n":1}}', proof=proof),
+        "records_add",
+        **{
+            "daimon/arguments": '{"nested":{"n":1}}',
+        },
+    )
     nested = call.arguments["nested"]
     assert isinstance(nested, dict)
     nested["n"] = 2

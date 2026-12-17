@@ -144,9 +144,7 @@ def test_populated_private_comparison_examples_use_member_standing(name: str) ->
     example = _load(FOLDER / f"{name}.json")
     request = json.loads(example["request_body"])
     signed = json.loads(request["params"]["_meta"]["daimon/audience"])
-    assert [space["standing"] for space in signed["place"]["own"]["spaces"]] == [
-        "member", "member"
-    ]
+    assert [space["standing"] for space in signed["place"]["own"]["spaces"]] == ["member", "member"]
 
 
 def test_personal_write_example_is_refused_for_its_caller_alone() -> None:
@@ -154,9 +152,7 @@ def test_personal_write_example_is_refused_for_its_caller_alone() -> None:
     request = json.loads(example["request_body"])
     signed = json.loads(request["params"]["_meta"]["daimon/audience"])
     assert signed["place"]["private_coverage"] is None
-    assert (signed["caller"]["kind"], signed["operation"]["kind"]) == (
-        "personal", "card_write"
-    )
+    assert (signed["caller"]["kind"], signed["operation"]["kind"]) == ("personal", "card_write")
 
 
 def test_every_refusal_code_has_an_example() -> None:
