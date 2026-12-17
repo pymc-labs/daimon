@@ -82,7 +82,6 @@ from daimon.core.skills.unresolved import SkillUnavailable
 from daimon.core.stores import mux_state
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.agent_memory_stores import get_personal_memory_store_id
-from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.stores.domain import BackendAgent, SessionPlace, TransferKind
 from daimon.core.stores.thread_sessions import (
     create_thread_session,
@@ -92,7 +91,7 @@ from daimon.core.stores.thread_sessions import (
     record_session_seals,
 )
 from daimon.core.turn.admission import Admission, reauthorize, restrict_inherited_memory
-from daimon.core.turn.agent_notices import loadable_skills_notice
+from daimon.core.turn.agent_notices import loadable_skills_notice, render_agent_notices
 from daimon.core.turn.ceiling import ceiling_error, remaining_s, turn_deadline
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
@@ -291,6 +290,8 @@ class FreshSession:
     # The admission as decided again right before the session was created
     # (`reauthorize`), so the turn runs under what the session was built with.
     admission: Admission | None = None
+    # Told with this session's first send (`CreatedSession.skill_notice`).
+    skill_notice: str | None = None
 
 
 __all__ = [
@@ -337,19 +338,20 @@ class CreatedSession:
     # The id its mapping row is written under, chosen before the session exists
     # so the session's signed-identity relay credential can name it.
     mapping_id: uuid.UUID = field(default_factory=uuid.uuid4)
-    # What the agent is told of the skills it loads instead (`loadable_skills_notice`).
+    # The `<daimon_notices>` block naming the skills it loads instead, for its first send.
     skill_notice: str | None = None
 
 
 async def _loadable_notice(
     deps: TurnDeps, admission: Admission, tenant_id: uuid.UUID, loadable: Sequence[MaSkill]
 ) -> str | None:
-    """The notice naming the skills a new session loads on demand; None when it has none."""
+    """The block naming the skills a new session loads on demand; None when it has none."""
     if not loadable:
         return None
     scope = resource_scope(tenant_id=str(tenant_id), account_id=str(admission.account_id))
     found = await fetch_loadable_skills(deps.anthropic, scope, skill_versions(loadable))
-    return loadable_skills_notice([(skill.name, skill.description) for skill in found])
+    notice = loadable_skills_notice([(skill.name, skill.description) for skill in found])
+    return render_agent_notices([notice])
 
 
 async def create_ma_session(
@@ -688,20 +690,12 @@ async def insert_mapping(
             admission.grant is not None and admission.grant.public_thread,
         ),
     )
-    if created.skill_notice is not None:
-        await record_agent_notices(
-            db,
-            tenant_id=tenant_id,
-            platform=platform,
-            thread_id=thread_id,
-            agent_id=admission.agent.id,
-            texts=[created.skill_notice],
-        )
     return FreshSession(
         ma_session_id=created.ma_session_id,
         mapping_id=row.id,
         snapshot=snapshot,
         admission=created.admission,
+        skill_notice=created.skill_notice,
     )
 
 

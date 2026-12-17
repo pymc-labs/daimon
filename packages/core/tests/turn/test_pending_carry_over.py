@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 from anthropic.types.beta import BetaManagedAgentsSystemContentBlockParam
 from daimon.core.pending_carry_over_sweep import sweep_stale_pending_carry_overs
+from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.pending_carry_overs import (
     delete_pending_carry_over,
     get_pending_carry_over,
@@ -35,6 +36,12 @@ from .conftest import make_end_turn, make_status_idle
 SYSTEM: tuple[BetaManagedAgentsSystemContentBlockParam, ...] = (
     {"type": "text", "text": "You took over this conversation."},
 )
+_SNAPSHOT: dict[str, Any] = {
+    **dict.fromkeys(("ma_agent_id", "model_id", "system_sha256", "skills_sha256"), "x"),
+    **dict.fromkeys(("environment_id", "tools_sha256", "mcp_servers_sha256", "agent_name"), "x"),
+    **dict.fromkeys(("repo_url", "repo_branch", "memory_store_id", "vault_id", "env_sha256")),
+    "agent_version": 1,
+}
 REPLACED = ContinuityOutcome(
     state="replaced", user_prefix="EARLIER CONVERSATION\n\n", system_blocks=SYSTEM
 )
@@ -50,7 +57,7 @@ class _Prepared:
     watermark: str | None = None
     reused: bool = True
     mapping_id: uuid.UUID | None = None
-    snapshot: None = None
+    snapshot: SessionSnapshot | None = None
     _finalize: None = None
 
 
@@ -65,6 +72,8 @@ async def _turn(
     sends: bool,
     session_id: str = "sess_new",
     fails_after_send: bool = False,
+    reused: bool = True,
+    snapshot: SessionSnapshot | None = None,
 ) -> ContinuityOutcome:
     """Run one turn; return the continuity the driver was handed."""
     handed: list[ContinuityOutcome] = []
@@ -123,6 +132,8 @@ async def _turn(
         ),
         continuity=continuity,
         ma_session_id=session_id,
+        reused=reused,
+        snapshot=snapshot,
     )
     deps = SimpleNamespace(
         sessionmaker=sessions,
@@ -179,6 +190,49 @@ async def test_a_retry_after_an_unsent_first_message_gets_the_original_framing(
 
     later = await _turn(monkeypatch, db_session_factory, continuity=CONTINUED, sends=True, **common)
     assert later == CONTINUED, "the turn after that is an ordinary one"
+
+
+async def test_a_new_sessions_skill_notice_reaches_it_exactly_once(
+    monkeypatch: pytest.MonkeyPatch, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A new session with loadable skills keeps its notice for its own first send, so a
+    retry after an unsent first try still tells it, and nothing after that repeats it."""
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        account = await make_account(db, tenant=tenant)
+    common: dict[str, Any] = {"tenant_id": tenant.id, "account_id": account.id, "origin": "chat"}
+    notice = replace(CONTINUED, user_prefix="<daimon_notices>skills</daimon_notices>")
+    loads = SessionSnapshot.model_validate(
+        {**_SNAPSHOT, "loadable_skills": [["skill_a", "latest"]]}
+    )
+    first = await _turn(
+        monkeypatch,
+        db_session_factory,
+        continuity=notice,
+        sends=False,
+        reused=False,
+        snapshot=loads,
+        **common,
+    )
+    assert first.user_prefix == notice.user_prefix, "the creating turn carries it"
+    retry = await _turn(monkeypatch, db_session_factory, continuity=CONTINUED, sends=True, **common)
+    assert retry.user_prefix == notice.user_prefix, "an unsent notice reaches the retry"
+    later = await _turn(monkeypatch, db_session_factory, continuity=CONTINUED, sends=True, **common)
+    assert later == CONTINUED, "and never again"
+    plain = SessionSnapshot.model_validate(_SNAPSHOT)
+    await _turn(
+        monkeypatch,
+        db_session_factory,
+        continuity=notice,
+        sends=False,
+        reused=False,
+        snapshot=plain,
+        session_id="sess_plain",
+        **common,
+    )
+    async with db_session_factory() as db:
+        kept = await get_pending_carry_over(db, tenant_id=tenant.id, session_id="sess_plain")
+    assert kept is None, "a new session with nothing to load keeps nothing, as before"
 
 
 async def test_a_framing_older_than_a_week_is_swept(

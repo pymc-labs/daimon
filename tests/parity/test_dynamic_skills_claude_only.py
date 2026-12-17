@@ -3,28 +3,88 @@
 The skill loader reads the calling session's own record (`SessionSnapshot.loadable_skills`),
 which only a chat turn's Managed Agents session keeps, under a Daimon credential that names
 it. Gemini and OpenAI resolve Dynamic as On, and a session with no loader (a routine, agent
-chat, the CLI, a shared thread, an agent whose Daimon tools are picked one by one) attaches
-the skills as On, so no skill is ever left out.
+chat, the CLI, a shared thread, an agent whose Daimon tools are picked one by one or ruled)
+attaches the skills as On, so no skill is ever left out.
 """
 
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 
-from daimon.core.features.registry import DYNAMIC, DYNAMIC_KEYS, loads_skills_on
+from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.config import McpSettings
+from daimon.core.features.model_input import SessionToolset
+from daimon.core.features.registry import BACKEND_NAMES, DYNAMIC, DYNAMIC_KEYS, FEATURES
 from daimon.core.features.session_identity import SessionIdentity
+from daimon.core.features.snapshot import FeaturePlace, resolve_one
+from daimon.core.skill_loading import loader_reaches
+from daimon.core.stores.domain import FeatureValueRow
+from daimon.core.tool_safety import DAIMON_SERVER_NAME
+from daimon.testing.ma_models import ma_agent
+from pydantic import HttpUrl, SecretStr
 
+_ACCOUNT, _TOOLSET = uuid.uuid4(), SessionToolset()
 NO_LOADER_BACKENDS = ("gemini", "openai")
-"""Backends where Dynamic runs as On (`loads_skills_on`)."""
+"""Backends where Dynamic runs as On (`registry.loads_skills_on`)."""
 
 
-def test_dynamic_runs_as_on_on_backends_without_the_loader() -> None:
-    assert loads_skills_on("anthropic") and loads_skills_on(None)
-    assert not any(loads_skills_on(backend) for backend in NO_LOADER_BACKENDS)
+def _resolved(key: str, backend: str, value: str) -> str:
+    place = FeaturePlace(uuid.uuid4(), "discord", "c1", agent_id="a", backend=backend)
+    row = FeatureValueRow(
+        tenant_id=place.tenant_id,
+        tier="workspace",
+        agent_id="",
+        channel_id="",
+        thread_key="",
+        key=key,
+        value=value,
+        locked=False,
+        set_by=None,
+        surface="web",
+        set_at=datetime.now(UTC),
+        revision=1,
+    )
+    return resolve_one(FEATURES[key], None, place, [row]).value
+
+
+def test_dynamic_is_kept_only_on_the_backend_with_the_loader() -> None:
+    """Every backend, through the resolver: only Claude keeps Dynamic; the rest run it as On."""
+    assert set(NO_LOADER_BACKENDS) < set(BACKEND_NAMES), "every listed backend exists"
+    for backend in BACKEND_NAMES:
+        for key in DYNAMIC_KEYS:
+            got = _resolved(key, backend, DYNAMIC)
+            want = _resolved(key, backend, "on") if backend in NO_LOADER_BACKENDS else DYNAMIC
+            assert got == want, f"{key} on {backend}: {got}"
 
 
 def test_a_session_without_the_loader_attaches_dynamic_skills_as_on() -> None:
+    """Each thing that keeps the loader out makes the session attach its skills as On."""
+    mcp = McpSettings(public_url=HttpUrl("https://daimon.example"), jwt_secret=SecretStr("s"))
+    server = {"type": "url", "name": DAIMON_SERVER_NAME, "url": "https://daimon.example"}
+    agent = ma_agent(id="a", mcp_servers=[server])
+
+    def reaches(
+        found: BetaManagedAgentsAgent = agent,
+        settings: McpSettings | None = mcp,
+        account: uuid.UUID | None = _ACCOUNT,
+        toolset: SessionToolset = _TOOLSET,
+        rules: frozenset[str] = frozenset(),
+    ) -> bool:
+        return loader_reaches(
+            found, settings, account_id=account, toolset=toolset, rule_tools=rules
+        )
+
+    assert reaches(), "a chat session with Daimon's tools loads"
+    without = {
+        "no MCP server": reaches(settings=None),
+        "a shared thread": reaches(account=None),
+        "an isolated agent": reaches(toolset=SessionToolset(daimon_tools=False)),
+        "no Daimon server": reaches(found=ma_agent(id="a")),
+        "a rule on a Daimon tool": reaches(rules=frozenset({"load_skill"})),
+    }
+    assert not any(without.values()), without
     values = {key: DYNAMIC for key in DYNAMIC_KEYS if key.endswith("_skills")}
-    identity = SessionIdentity(values, dynamic_skills=frozenset({str(uuid.uuid4())}))
+    identity = SessionIdentity(values, dynamic_skills=frozenset({"skill_x"}))
     assert identity.agent_skills == "all", "no loader: the agent's own attach"
     assert not identity.loadable_skills((), (), frozenset()), "and nothing is loadable"

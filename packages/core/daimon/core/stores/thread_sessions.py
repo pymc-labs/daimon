@@ -96,6 +96,26 @@ async def get_live_thread_session(
     return ThreadSessionRow.model_validate(orm)
 
 
+async def get_live_session_by_grant(
+    session: AsyncSession, *, tenant_id: _uuid.UUID, account_id: _uuid.UUID, chat_session_id: str
+) -> ThreadSessionRow | None:
+    """The caller's live row whose session holds `chat_session_id`, its signed grant."""
+    orm = (
+        await session.execute(
+            select(ThreadSession)
+            .where(
+                ThreadSession.tenant_id == tenant_id,
+                ThreadSession.account_id == account_id,
+                ThreadSession.status == "live",
+                ThreadSession.effective_config["chat_session_id"].astext == chat_session_id,
+            )
+            .order_by(ThreadSession.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return None if orm is None else ThreadSessionRow.model_validate(orm)
+
+
 async def list_live_thread_sessions(
     session: AsyncSession,
     *,

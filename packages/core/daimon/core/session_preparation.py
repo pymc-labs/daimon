@@ -835,6 +835,12 @@ async def _prepare_session_for_turn_locked(
             dict.fromkeys((*prior_pending, *(url for url in refused if url not in prior_sent)))
         )
         continuity = _with_unavailable_notice(continuity, pending)
+        if fresh.skill_notice is not None:
+            # Kept for the session's first send, so a turn that never sent still tells it.
+            prefix = "\n\n".join(
+                text for text in (continuity.user_prefix, fresh.skill_notice) if text
+            )
+            continuity = replace(continuity, user_prefix=prefix)
         snapshot = fresh.snapshot.model_copy(
             update={
                 "unavailable_notice_pending": (),

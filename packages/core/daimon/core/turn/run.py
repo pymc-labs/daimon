@@ -746,6 +746,8 @@ class _Replacement:
     """True when another turn had already replaced the dead session."""
     admission: Admission | None = None
     """The admission as decided again for the replacement (`reauthorize`)."""
+    skill_notice: str | None = None
+    """The block naming the skills it loads instead (`CreatedSession.skill_notice`)."""
 
 
 _ORPHAN_ARCHIVE_TIMEOUT_S = 5.0
@@ -1075,6 +1077,7 @@ async def _replace_dead_session_locked(
         previous_session=previous_session,
         adopted=False,
         admission=created.admission or admission,
+        skill_notice=created.skill_notice,
     )
 
 
@@ -1134,8 +1137,14 @@ async def _with_pending_carry_over(
     """
     continuity = prepared.continuity
     replaced = continuity.state in ("replaced", "replaced_after_loss")
-    # Only a replacement's session not yet sent to can hold one.
-    if not replaced and (prepared.watermark is not None or not prepared.reused):
+    # A new session with loadable skills keeps its notice the same way (`skill_notice`).
+    framed = replaced or (
+        not prepared.reused
+        and prepared.snapshot is not None
+        and bool(prepared.snapshot.loadable_skills)
+    )
+    # Only a replacement's, or such a new, session not yet sent to can hold one.
+    if not framed and (prepared.watermark is not None or not prepared.reused):
         return prepared, False
     session_id = prepared.ma_session_id
     try:
@@ -1156,11 +1165,11 @@ async def _with_pending_carry_over(
                     system_blocks=(*kept.system_blocks, *continuity.system_blocks),
                 )
             waits = kept is not None or (
-                replaced and bool(merged.user_prefix or merged.system_blocks)
+                framed and bool(merged.user_prefix or merged.system_blocks)
             )
             if replaced and kept is not None and held is not None:
                 await delete_pending_carry_over(db, tenant_id=tenant_id, session_id=held)
-            if replaced and waits:
+            if framed and waits:
                 await record_pending_carry_over(
                     db,
                     tenant_id=tenant_id,
@@ -2643,6 +2652,10 @@ async def run_prepared_turn_impl(
                     previous_session=previous_session,
                 )
                 loss_user_prefix = loss_framing.user_prefix
+                if recovery.skill_notice is not None:
+                    loss_user_prefix = "\n\n".join(
+                        text for text in (loss_user_prefix, recovery.skill_notice) if text
+                    )
                 loss_system_blocks = (
                     loss_framing.system.blocks if loss_framing.system is not None else ()
                 )

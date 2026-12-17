@@ -425,6 +425,19 @@ def test_decision_replaces_session_when_one_identity_field_differs(
     )
 
 
+def test_a_changed_loadable_skill_replaces_the_session_and_the_same_set_does_not() -> None:
+    """Dynamic: adding, removing or re-pinning a skill left to load replaces the session, as
+    a change to attached skills does; the same set keeps it."""
+    held = make_snapshot(loadable_skills=(("skill_a", "1"),))
+    for changed in ((("skill_a", "2"),), (("skill_a", "1"), ("skill_b", "1")), ()):
+        decision = _decide_session_compatibility(
+            recorded=held, desired=make_snapshot(loadable_skills=changed)
+        )
+        assert decision == ReplaceSession(reasons=("skills",)), f"{changed} replaces it"
+    same = make_snapshot(loadable_skills=(("skill_a", "1"),))
+    assert _decide_session_compatibility(recorded=held, desired=same) == ReuseAsIs(), "kept"
+
+
 def test_identity_reasons_are_in_fixed_order_when_several_fields_differ() -> None:
     reasons = identity_change_reasons(
         make_snapshot(),

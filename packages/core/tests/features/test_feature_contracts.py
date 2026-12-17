@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 import uuid
 from dataclasses import replace
-from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import get_args
@@ -43,7 +42,6 @@ from daimon.core.features.session_identity import IDENTITY_KEYS
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot, may_turn_on, resolve_one
 from daimon.core.features.tool_gate import WEB_APP_TOOLS, server_gate_key
 from daimon.core.long_job_models import LongJobPolicy
-from daimon.core.stores.domain import FeatureValueRow
 from pydantic import PostgresDsn, SecretStr
 
 _ROOT = Path(__file__).resolve().parents[4]
@@ -201,7 +199,7 @@ def test_a_capability_off_above_is_a_ceiling() -> None:
 def test_dynamic_is_offered_exactly_where_on_attaches_skill_files() -> None:
     """Dynamic is for the skill features and the capabilities that seed a skill, nothing else."""
     takes = {key for key, spec in FEATURES.items() if DYNAMIC in spec.values}
-    assert takes == {*SKILL_FEATURES, *WORKSPACE_SKILLS.values()}, takes
+    assert takes == {*SKILL_FEATURES, *WORKSPACE_SKILLS.values()}, f"offered at: {takes}"
     assert set(DYNAMIC_KEYS) == takes, "the gate reads every one"
 
 
@@ -217,30 +215,6 @@ def test_dynamic_combines_as_a_third_value() -> None:
     assert resolve_feature(artifacts, narrower).value == "on", "a narrower On under Dynamic"
     skills = [TierValue("workspace", "off"), TierValue("channel", DYNAMIC)]
     assert resolve_feature(FEATURES["channel_skills"], skills).value == DYNAMIC, "most specific"
-
-
-def test_dynamic_runs_as_on_where_nothing_can_load() -> None:
-    """Gemini and OpenAI sessions have no loader, so Dynamic attaches their skills as On."""
-
-    def at(backend: str) -> str:
-        place = FeaturePlace(uuid.uuid4(), "discord", "c1", agent_id="a", backend=backend)
-        row = FeatureValueRow(
-            tenant_id=place.tenant_id,
-            tier="workspace",
-            agent_id="",
-            channel_id="",
-            thread_key="",
-            key="channel_skills",
-            value=DYNAMIC,
-            locked=False,
-            set_by=None,
-            surface="web",
-            set_at=datetime.now(UTC),
-            revision=1,
-        )
-        return resolve_one(FEATURES["channel_skills"], None, place, [row]).value
-
-    assert (at("gemini"), at("openai"), at("anthropic")) == ("on", "on", DYNAMIC)
 
 
 def test_a_lock_is_final_below() -> None:
@@ -775,7 +749,7 @@ def test_repo_memory_needs_the_setup_and_the_setting_does_not_read_the_feature()
     import uuid
 
     from daimon.core.config import RepoMemorySettings, get_repo_memory_settings
-    from daimon.core.features.snapshot import FeaturePlace, resolve_one
+    from daimon.core.features.snapshot import FeaturePlace
 
     place = FeaturePlace(uuid.UUID(int=0), "discord")
     spec = FEATURES["repo_memory"]
@@ -830,7 +804,7 @@ def test_a_limit_below_its_minimum_is_refused_naming_the_minimum(
 def test_a_reach_limit_applies_only_while_the_reach_check_is_on(key: str) -> None:
     """The limits are read only by the reach check, so with it Off they are unavailable."""
     from daimon.core.features.resolver import ResolvedFeature
-    from daimon.core.features.snapshot import FeaturePlace, resolve_one
+    from daimon.core.features.snapshot import FeaturePlace
 
     place = FeaturePlace(uuid.UUID(int=0), "discord")
     spec = FEATURES[key]

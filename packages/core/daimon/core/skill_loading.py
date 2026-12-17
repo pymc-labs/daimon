@@ -18,6 +18,7 @@ import structlog
 from daimon.core.mux_compat import download_skill_version, list_skill_versions
 from daimon.core.skills.ingest import SkillIngestError, retained_archive_files
 from daimon.core.stores.agent_daimon_tools import enabled_daimon_tools
+from daimon.core.stores.thread_sessions import get_live_session_by_grant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from mux.contracts.errors import ScopeViolation
 from mux.errors import ProviderError
@@ -27,15 +28,18 @@ if TYPE_CHECKING:
 
     from anthropic import AsyncAnthropic
     from anthropic.types.beta import BetaManagedAgentsAgent
+    from anthropic.types.beta.skills import VersionListResponse
     from daimon.core.config import McpSettings
     from daimon.core.features.model_input import SessionToolset
     from daimon.core.features.session_identity import SessionIdentity
     from daimon.core.turn.admission import Admission
     from mux.contracts.ids import Scope
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
 SKILL_LOADER_TOOLS: Final = frozenset({"list_loadable_skills", "load_skill"})
+_LANES: Final = 4  # skill reads in flight at once
 _UNREADABLE = (anthropic.APIError, ProviderError, ScopeViolation, SkillIngestError)
 
 
@@ -58,12 +62,17 @@ def loader_reaches(
     *,
     account_id: uuid.UUID | None,
     toolset: SessionToolset,
+    rule_tools: frozenset[str] = frozenset(),
 ) -> bool:
     """Whether a session created now can call the loader: it mounts Daimon's tools under the
-    caller's own credential, which names the session (`chat_session_id`), and its agent does
-    not pick those tools one by one (`enabled_daimon_tools`), which would leave the loader out."""
+    caller's own credential, which names the session (`chat_session_id`), and its agent neither
+    picks those tools one by one (`enabled_daimon_tools`) nor has a rule that asks or denies on
+    one (`rule_tools`, `daimon_rule_tools_for`), either of which could keep the loader out.
+    Each input is the agent's, the place's or the session's own account, so it holds across
+    a session's turns; a change to one replaces the session, as any skill change does."""
     return (
-        mcp is not None
+        not rule_tools
+        and mcp is not None
         and mcp.public_url is not None
         and mcp.jwt_secret is not None
         and account_id is not None
@@ -76,21 +85,56 @@ def loader_reaches(
 def session_identity(admission: Admission, mcp: McpSettings | None) -> SessionIdentity:
     """What a chat session created now for `admission` is built with, the loader included."""
     account = None if admission.shared_owner is not None else admission.account_id
-    reaches = loader_reaches(admission.agent, mcp, account_id=account, toolset=admission.toolset)
+    reaches = loader_reaches(
+        admission.agent,
+        mcp,
+        account_id=account,
+        toolset=admission.toolset,
+        rule_tools=admission.daimon_rule_tools,
+    )
     return replace(admission.identity, loads_skills=reaches)
+
+
+async def recorded_loadable_skills(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID | None,
+    chat_session_id: str | None,
+) -> tuple[tuple[str, str], ...]:
+    """The loadable skills recorded on the caller's live session that `chat_session_id` names;
+    empty for any other caller. What the loader serves and shows itself for."""
+    if account_id is None or chat_session_id is None:
+        return ()
+    async with factory() as session:
+        row = await get_live_session_by_grant(
+            session, tenant_id=tenant_id, account_id=account_id, chat_session_id=chat_session_id
+        )
+    config = None if row is None else row.effective_config
+    return () if config is None else config.loadable_skills
 
 
 async def fetch_loadable_skill(
     client: AsyncAnthropic, scope: Scope, skill_id: str, version: str
 ) -> LoadableSkill:
-    """Name, description and concrete version of one skill; raises `SkillUnreadable`."""
-    try:
-        rows = [row async for row in list_skill_versions(client, skill_id, limit=100, scope=scope)]
-    except _UNREADABLE as exc:
-        raise SkillUnreadable(skill_id) from exc
+    """Name, description and concrete version of one skill; raises `SkillUnreadable`.
+
+    A pinned version is read until it is found; `latest` is the newest of the first page,
+    as the agent editor reads it (`agent_skill_files.concrete_version`)."""
     from daimon.core.agent_skill_files import version_order  # it imports the agent editor
 
-    held = [row for row in rows if version in ("latest", row.version)]
+    latest = version == "latest"
+    held: list[VersionListResponse] = []
+    try:
+        async for row in list_skill_versions(
+            client, skill_id, limit=100 if latest else None, scope=scope
+        ):
+            if latest or row.version == version:
+                held.append(row)
+            if held and not latest:
+                break
+    except _UNREADABLE as exc:
+        raise SkillUnreadable(skill_id) from exc
     if not held:
         raise SkillUnreadable(skill_id)
     row = max(held, key=lambda r: version_order(r.version))
@@ -102,9 +146,12 @@ async def fetch_loadable_skills(
 ) -> tuple[LoadableSkill, ...]:
     """`fetch_loadable_skill` for each; one that cannot be read keeps its id as its name."""
 
+    lanes = asyncio.Semaphore(_LANES)
+
     async def one(skill_id: str, version: str) -> LoadableSkill:
         try:
-            return await fetch_loadable_skill(client, scope, skill_id, version)
+            async with lanes:
+                return await fetch_loadable_skill(client, scope, skill_id, version)
         except SkillUnreadable:
             log.warning("skill_loading.describe_failed", skill_id=skill_id)
             return LoadableSkill(skill_id, version, skill_id, "")
