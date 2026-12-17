@@ -951,6 +951,28 @@ async def test_a_read_the_database_stops_answering_frees_its_connection_and_noth
             await engine.dispose()
 
 
+async def test_a_failed_cleanup_after_the_answer_is_logged_and_never_raised(
+    world: World, committing_sessionmaker: Sessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The read's session fails as it closes, after the switch was read: the caller has its
+    answer, and the failure is logged by its type."""
+    close = AsyncSession.close
+
+    async def failing(self: AsyncSession) -> None:
+        await close(self)
+        raise OSError("the connection went away as it was handed back")
+
+    monkeypatch.setattr(AsyncSession, "close", failing)
+    with capture_logs() as logs:
+        found = await _decide(committing_sessionmaker, world.turn)
+        await _settled()
+    monkeypatch.undo()
+    assert found == Off(world.turn, OPERATION)
+    assert [e.get("error_type") for e in logs if e["event"].startswith("place_decision.")] == [
+        "OSError"
+    ]
+
+
 async def test_a_failed_switch_read_leaves_the_caller_s_open_write_to_commit(
     world: World,
     committing_sessionmaker: Sessions,
