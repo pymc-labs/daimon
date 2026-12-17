@@ -305,7 +305,10 @@ The signing key is FOR TESTS ONLY: it is derived from a public phrase in `write_
 so anyone can sign with it.
 
 The four files in `card/` are examples of Daimon's planned approval cards and refusals
-(section 10), frozen by `SHA256SUMS` until they are replaced by tests of the cards themselves.
+(section 10), frozen until they are replaced by tests of the cards themselves.
+
+`SHA256SUMS` freezes this file, the two kept erasure requests and the four cards: each changes
+only with a written revision of this contract, its checksum updated in the same change.
 
 ## 10. Planned: Daimon's side
 

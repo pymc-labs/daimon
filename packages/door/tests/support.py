@@ -28,7 +28,6 @@ from hypothesis import strategies as st
 
 FOLDER = Path(__file__).parents[2] / "testing" / "daimon" / "testing" / "door_fixtures"
 """The contract (`CONTRACT.md`) and its examples."""
-CONTRACT = FOLDER / "CONTRACT.md"
 
 NAME = "acme-records"
 """The made-up server the tests and the examples are for."""
