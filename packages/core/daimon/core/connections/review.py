@@ -1,0 +1,261 @@
+"""What a person is offered of a connection: its tools and skills after an admin's review.
+
+Pure, but for the two writers that record what a server lists now. A tool or skill is
+named by a digest of what the server says it is, so one that changes after review waits
+for review again and a changed description never runs on an old approval.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping, Sequence
+from typing import Final
+
+from daimon.core.connections.decide import decide_call, decide_read
+from daimon.core.connections.model import Held, Offered, Reach, ToolKind
+from daimon.core.mcp_skills.manifest import SkillEntry
+from daimon.core.stores import connection_requests as requests
+from daimon.core.stores import connections as store
+from daimon.core.stores.connections import (
+    ConnectionRow,
+    ConnectionSkillRow,
+    ConnectionToolRow,
+    SkillNote,
+    ToolNote,
+)
+from daimon.core.tool_safety import ToolAnnotations, ToolSafetyPolicy, classify_tool
+from pydantic import JsonValue
+from sqlalchemy.ext.asyncio import AsyncSession
+
+ASK_FIRST: Final = "Changes something: get the person's explicit OK first."
+"""Put before a change tool's description under `ask`: nothing else enforces it."""
+
+#: A stand-in server name, so the shared name rules in `classify_tool` never see a
+#: connection's own key (which could be the name of one of Daimon's own servers).
+_SERVER: Final = "connection"
+_NO_POLICY: Final = ToolSafetyPolicy()
+
+Listed = Mapping[str, JsonValue]
+"""One entry of the server's `tools/list`, as sent."""
+
+
+def _name(tool: Listed) -> str | None:
+    name = tool.get("name")
+    return name if isinstance(name, str) and name else None
+
+
+def digest(tool: Listed) -> str:
+    """Names the tool by what the person's client is told of it: name, description and
+    input schema. A changed hint or title alone is not a change a person acts on."""
+    canonical = json.dumps(
+        {
+            "name": tool.get("name"),
+            "description": tool.get("description"),
+            "inputSchema": tool.get("inputSchema"),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _hints(tool: Listed) -> ToolAnnotations | None:
+    """The two hints `classify_tool` reads. Read here, not through `mcp_tool_annotations`,
+    which imports the turn pipeline and that imports it back."""
+    raw = tool.get("annotations")
+    if not isinstance(raw, dict):
+        return None
+    read_only, destructive = raw.get("readOnlyHint"), raw.get("destructiveHint")
+    return ToolAnnotations(
+        read_only_hint=read_only if isinstance(read_only, bool) else None,
+        destructive_hint=destructive if isinstance(destructive, bool) else None,
+    )
+
+
+def suggested_kind(tool: Listed) -> ToolKind:
+    """What the server's own hints say, else what its name says; anything unclear is a
+    change. Only a suggestion: an admin decides each tool's kind."""
+    name = _name(tool) or ""
+    effect = classify_tool(
+        _NO_POLICY,
+        server_name=_SERVER,
+        tool_name=name,
+        annotations=_hints(tool),
+    )
+    return "read" if effect == "read" else "change"
+
+
+def tool_notes(listed: Sequence[Listed]) -> list[ToolNote]:
+    """The listing as `note_tools` stores it; an entry with no usable name is left out."""
+    return [
+        ToolNote(
+            name=name,
+            digest=digest(tool),
+            suggested=suggested_kind(tool),
+            snapshot={
+                key: tool[key]
+                for key in ("name", "description", "inputSchema", "annotations")
+                if key in tool
+            },
+        )
+        for tool in listed
+        if (name := _name(tool)) is not None
+    ]
+
+
+def _standing(reach: Reach, tool: Listed, row: ConnectionToolRow | None) -> Offered | Held:
+    """One listed tool as `reach` finds it. An admin's `off` holds for everyone. Otherwise
+    only a tool approved as it is now (same digest) is offered, as the admin typed it; the
+    tester, who is trying the connection out alone, gets the rest typed by the suggestion."""
+    name = _name(tool)
+    assert name is not None, "callers pass only named tools"
+    if row is not None and row.state == "off":
+        return Held(name, "off")
+    schema = tool.get("inputSchema")
+    description = tool.get("description")
+
+    def of_kind(kind: ToolKind) -> Offered:
+        return Offered(
+            name,
+            description if isinstance(description, str) else "",
+            schema if isinstance(schema, dict) else {"type": "object", "properties": {}},
+            kind,
+        )
+
+    if row is not None and row.state == "approved" and row.kind and row.digest == digest(tool):
+        return of_kind(row.kind)
+    if reach.tester:
+        return of_kind(suggested_kind(tool))
+    return Held(name, "waiting")
+
+
+def tool_standing(
+    reach: Reach, listed: Sequence[Listed], rows: Sequence[ConnectionToolRow], name: str
+) -> Offered | Held | None:
+    """The tool the server lists under `name`, as `reach` finds it, for `decide_call`;
+    None when the server lists none. A hidden tool is found too, so a guessed name is
+    refused by the gate and not only left out of a list."""
+    by_name = {row.name: row for row in rows}
+    for tool in listed:
+        if _name(tool) == name:
+            return _standing(reach, tool, by_name.get(name))
+    return None
+
+
+def offered(
+    reach: Reach, listed: Sequence[Listed], rows: Sequence[ConnectionToolRow]
+) -> list[Offered]:
+    """The tools `reach` may call now: exactly those `decide_call` lets run. Under `ask` a
+    change tool says so in its description."""
+    by_name = {row.name: row for row in rows}
+    found: list[Offered] = []
+    for tool in listed:
+        name = _name(tool)
+        if name is None:
+            continue
+        standing = _standing(reach, tool, by_name.get(name))
+        if not isinstance(standing, Offered) or decide_call(reach, standing).verdict != "run":
+            continue
+        if standing.kind == "change" and reach.connection.changes == "ask":
+            standing = Offered(
+                standing.name,
+                f"{ASK_FIRST} {standing.description}",
+                standing.schema,
+                standing.kind,
+            )
+        found.append(standing)
+    return found
+
+
+async def _shared(session: AsyncSession, conn: ConnectionRow) -> bool:
+    return any(
+        share.connection_id == conn.id and share.state == "approved"
+        for share in await store.list_shares(session, tenant_id=conn.tenant_id)
+    )
+
+
+async def note_listing(
+    session: AsyncSession, conn: ConnectionRow, listed: Sequence[Listed]
+) -> None:
+    """Record what the server lists now. When that brings a new or changed tool on a shared
+    connection, every tool waiting for an admin's check goes into one open request, which
+    Daimon raises itself. An unchanged listing raises nothing, so a declined request is
+    not asked again."""
+    changed = await store.note_tools(
+        session, tenant_id=conn.tenant_id, connection_id=conn.id, listed=tool_notes(listed)
+    )
+    if not changed or not await _shared(session, conn):
+        return
+    waiting = sorted(
+        row.name
+        for row in await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+        if row.state == "waiting"
+    )
+    await requests.open_request(
+        session,
+        tenant_id=conn.tenant_id,
+        kind="tools",
+        connection_id=conn.id,
+        payload={"tools": waiting},
+        requested_by=None,
+    )
+
+
+def skill_notes(entries: Sequence[SkillEntry]) -> list[SkillNote]:
+    return [SkillNote(e.uri, e.name, e.manifest_digest) for e in entries]
+
+
+def skills_visible(
+    reach: Reach, entries: Sequence[SkillEntry], rows: Sequence[ConnectionSkillRow]
+) -> list[SkillEntry]:
+    """The skills `reach` may read: none where `decide_read` refuses the connection; all
+    of them where it lets skills in without review, and for the tester; otherwise those
+    approved as they are now."""
+    if decide_read(reach).verdict != "run":
+        return []
+    if reach.connection.skills == "free" or reach.tester:
+        return list(entries)
+    approved = {row.uri: row.digest for row in rows if row.state == "approved"}
+    return [e for e in entries if approved.get(e.uri) == e.manifest_digest]
+
+
+async def note_skills(
+    session: AsyncSession, conn: ConnectionRow, entries: Sequence[SkillEntry]
+) -> None:
+    """`note_listing` for skills, where the connection reviews them."""
+    changed = await store.note_skills(
+        session, tenant_id=conn.tenant_id, connection_id=conn.id, listed=skill_notes(entries)
+    )
+    if not changed or conn.skills != "review" or not await _shared(session, conn):
+        return
+    waiting = sorted(
+        row.uri
+        for row in await store.list_skills(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+        if row.state == "waiting"
+    )
+    await requests.open_request(
+        session,
+        tenant_id=conn.tenant_id,
+        kind="skills",
+        connection_id=conn.id,
+        payload={"skills": waiting},
+        requested_by=None,
+    )
+
+
+__all__ = [
+    "ASK_FIRST",
+    "Listed",
+    "digest",
+    "note_listing",
+    "note_skills",
+    "offered",
+    "skill_notes",
+    "skills_visible",
+    "suggested_kind",
+    "tool_notes",
+    "tool_standing",
+]
