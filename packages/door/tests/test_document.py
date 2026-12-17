@@ -33,6 +33,7 @@ from hypothesis import strategies as st
 
 from .support import (
     DIGESTS,
+    EMAILS,
     JSON,
     KEYS,
     NAME,
@@ -46,6 +47,9 @@ from .support import (
 )
 
 ACCOUNT = "00000000-0000-4000-8000-0000000000a2"
+NULL_PAIR = {"account": ACCOUNT, "email": None, "email_how": None}
+ABSENT = object()
+"""A key left out."""
 DIGEST = "A" * 43
 UUIDS = st.uuids().map(str)
 LIMIT = sys.get_int_max_str_digits()
@@ -113,7 +117,7 @@ def _valid(**place: Any) -> dict[str, Any]:
     return {
         "v": 2,
         "server": NAME,
-        "caller": {"kind": "live", "person": {"account": ACCOUNT}},
+        "caller": {"kind": "live", "person": dict(NULL_PAIR)},
         "operation": {"kind": "read"},
         "place": place
         or {
@@ -123,12 +127,20 @@ def _valid(**place: Any) -> dict[str, Any]:
             "thread": None,
             "spaces": [{"name": "alpha", "settings": {"folders": ["a"]}}],
             "history": {"rooms": ["chat:w:room-1"], "closed_threads": [], "open_threads": []},
+            "all_readers_internal": False,
+            "reader_emails": None,
         },
     }
 
 
 def _placed(**change: Any) -> dict[str, Any]:
     return _valid(**{**_valid()["place"], **change})
+
+
+def _person(**change: Any) -> dict[str, Any]:
+    """A valid document whose caller's person has `change` (`ABSENT` leaves a key out)."""
+    person = {key: value for key, value in {**NULL_PAIR, **change}.items() if value is not ABSENT}
+    return {**_valid(), "caller": {"kind": "live", "person": person}}
 
 
 def _history(**change: Any) -> dict[str, Any]:
@@ -157,20 +169,11 @@ IMPOSSIBLE: dict[str, dict[str, Any]] = {
     "thread-closed-and-open": _history(closed_threads=["chat:w:t"], open_threads=["chat:w:t"]),
     "unknown-place-kind": _placed(kind="team"),
     "server-empty": {**_valid(), "server": ""},
-    "routine-caller": {**_valid(), "caller": {"kind": "routine", "person": {"account": ACCOUNT}}},
-    "account-upper-case": {
-        **_valid(),
-        "caller": {"kind": "live", "person": {"account": ACCOUNT.upper()}},
-    },
-    "account-in-braces": {
-        **_valid(),
-        "caller": {"kind": "live", "person": {"account": "{" + ACCOUNT + "}"}},
-    },
-    "account-without-dashes": {
-        **_valid(),
-        "caller": {"kind": "live", "person": {"account": ACCOUNT.replace("-", "")}},
-    },
-    "account-not-a-uuid": {**_valid(), "caller": {"kind": "live", "person": {"account": "chat:1"}}},
+    "routine-caller": {**_valid(), "caller": {"kind": "routine", "person": NULL_PAIR}},
+    "account-upper-case": _person(account=ACCOUNT.upper()),
+    "account-in-braces": _person(account="{" + ACCOUNT + "}"),
+    "account-without-dashes": _person(account=ACCOUNT.replace("-", "")),
+    "account-not-a-uuid": _person(account="chat:1"),
     "unknown-operation": {
         **_valid(),
         "operation": {"kind": "authorized_write", "id": "p", "op": DIGEST},
@@ -189,6 +192,9 @@ IMPOSSIBLE: dict[str, dict[str, Any]] = {
     "unplaced-unknown-evidence": _valid(outcome="unplaced", evidence="later"),
     "unreadable-retryable-number": _valid(outcome="unreadable", retryable=0),
     "unknown-outcome": _valid(outcome="closed"),
+    "staff-fact-at-the-root": {**_valid(), "all_readers_internal": False},
+    "reader-emails-at-the-root": {**_valid(), "reader_emails": None},
+    "email-at-the-root": {**_valid(), "email": None, "email_how": None},
 }
 """Section 3's impossible combinations and malformed identifiers, one document each."""
 
@@ -268,6 +274,152 @@ def test_each_kind_of_document_is_read_whole() -> None:
     ]
     for wire, operation, place in cases:
         assert read_document(text_of(wire)) == Document(NAME, person, operation, place), wire
+
+
+@pytest.mark.parametrize(
+    ("email", "how"),
+    [(None, None), ("ana@example.test", "imported")],
+    ids=["two-nulls", "imported"],
+)
+def test_person_email_is_an_imported_pair_or_two_nulls(email: Any, how: Any) -> None:
+    """Section 3: the caller's email comes with its `imported` evidence, or both are null. Each
+    form is read as the person it means and written back as the same exact string, both keys
+    written even when null."""
+    text = text_of(_person(email=email, email_how=how))
+    read = read_document(text)
+    assert read.caller.person == Person(ACCOUNT, email, how), "read as the person it means"
+    assert document_text(read) == text, "written back as its exact string"
+    assert Person(ACCOUNT) == Person(ACCOUNT, None, None), "built without an email, it has neither"
+
+
+def _place_without(key: str, value: object, place: dict[str, Any]) -> dict[str, Any]:
+    """`place` with `key` set to `value`, or left out when it is `ABSENT`."""
+    changed = {k: v for k, v in place.items() if k != key}
+    return changed if value is ABSENT else {**changed, key: value}
+
+
+def _built(place: dict[str, Any]) -> str:
+    """Whether a `Placed` made from the wire place `place` builds ("read") or not ("refused")."""
+    emails = place["reader_emails"]
+    history = place["history"]
+    try:
+        Placed(
+            place["kind"],
+            place["room"],
+            place["thread"],
+            tuple(Space(space["name"], space["settings"]) for space in place["spaces"]),
+            History(*(tuple(history[k]) for k in ("rooms", "closed_threads", "open_threads"))),
+            place["all_readers_internal"],
+            tuple(emails) if isinstance(emails, list) else emails,
+        )
+    except ValueError:
+        return "refused"
+    return "read"
+
+
+def _read(place: dict[str, Any]) -> str:
+    """Whether a document in `place` is read ("read", and written back as itself) or refused."""
+    text = text_of(_valid(**place))
+    try:
+        read = read_document(text)
+    except Refused as refused:
+        assert (refused.stage, refused.code) == ("document", "document_unreadable"), place
+        return "refused"
+    assert document_text(read) == text, "written back as its exact string"
+    return "read"
+
+
+ROOM = _valid()["place"]
+PLACES: dict[str, dict[str, Any]] = {
+    "off": {"outcome": "off"},
+    "unreadable": {"outcome": "unreadable", "retryable": True},
+    "unplaced": {"outcome": "unplaced", "evidence": "established"},
+    "private": {**ROOM, "kind": "private", "room": None, "spaces": []},
+    "outside": {**ROOM, "kind": "outside", "spaces": []},
+    "space-room-without-a-space": {**ROOM, "spaces": []},
+    "space-room-with-a-space": ROOM,
+}
+INTERNAL: dict[str, tuple[str, str, str]] = {
+    # The place: what a document there gets with `all_readers_internal` absent, false, true.
+    "off": ("read", "refused", "refused"),
+    "unreadable": ("read", "refused", "refused"),
+    "unplaced": ("read", "refused", "refused"),
+    "private": ("refused", "read", "refused"),
+    "outside": ("refused", "read", "refused"),
+    "space-room-without-a-space": ("refused", "read", "refused"),
+    "space-room-with-a-space": ("refused", "read", "read"),
+}
+
+
+@pytest.mark.parametrize("place", PLACES)
+def test_only_an_attached_space_room_can_assert_internal_readers(place: str) -> None:
+    """Section 3: only a placed place carries `all_readers_internal`, and it may be true only
+    in a `space` room with at least one Space (a Space list emptied by filtering keeps it
+    false). Each place is read with the key left out, false and true; a `Placed` built with
+    each value refuses exactly what reading refuses."""
+    for value, expected in zip((ABSENT, False, True), INTERNAL[place], strict=True):
+        wire = _place_without("all_readers_internal", value, PLACES[place])
+        assert _read(wire) == expected, (place, value)
+        if wire["outcome"] == "placed" and value is not ABSENT:
+            assert _built(wire) == expected, ("built", place, value)
+
+
+NOT_BOOLEANS = {"absent": ABSENT, "null": None, "0": 0, "1": 1, "1.0": 1.0, "text": "true"}
+
+
+@pytest.mark.parametrize("value", NOT_BOOLEANS.values(), ids=NOT_BOOLEANS.keys())
+def test_internal_readers_requires_a_boolean(value: object) -> None:
+    """Section 3: `all_readers_internal` is true or false, never missing, null, a number or a
+    string, in reading and in building."""
+    wire = _place_without("all_readers_internal", value, ROOM)
+    assert _read(wire) == "refused", "read"
+    if value is not ABSENT:
+        assert _built(wire) == "refused", "built"
+
+
+ANA, BEN = "ana@example.test", "ben@example.test"
+WIDE = ["\uff5a@example.test", "\U0001d44e@example.test"]
+"""Two addresses sorted by Unicode code point (U+FF5A before U+1D44E); UTF-16 sorts them the
+other way round."""
+READER_EMAILS: dict[str, tuple[str, object, str]] = {
+    # name: (the place, its `reader_emails`, what a document there gets)
+    "null": ("space-room-with-a-space", None, "read"),
+    "one": ("space-room-with-a-space", [ANA], "read"),
+    "two": ("space-room-with-a-space", [ANA, BEN], "read"),
+    "by-code-point": ("space-room-with-a-space", WIDE, "read"),
+    "absent": ("space-room-with-a-space", ABSENT, "refused"),
+    "empty": ("space-room-with-a-space", [], "refused"),
+    "unsorted": ("space-room-with-a-space", [BEN, ANA], "refused"),
+    "by-utf-16": ("space-room-with-a-space", WIDE[::-1], "refused"),
+    "twice": ("space-room-with-a-space", [ANA, ANA], "refused"),
+    "upper-case": ("space-room-with-a-space", ["Ana@example.test"], "refused"),
+    "not-an-address": ("space-room-with-a-space", ["ana"], "refused"),
+    "a-number": ("space-room-with-a-space", [7], "refused"),
+    "a-null": ("space-room-with-a-space", [None], "refused"),
+    "one-string": ("space-room-with-a-space", ANA, "refused"),
+    "an-object": ("space-room-with-a-space", {}, "refused"),
+    "in-private": ("private", [ANA], "refused"),
+    "in-outside": ("outside", [ANA], "refused"),
+    "in-a-room-without-a-space": ("space-room-without-a-space", [ANA], "refused"),
+    "null-in-private": ("private", None, "read"),
+    "null-when-off": ("off", None, "refused"),
+    "null-when-unplaced": ("unplaced", None, "refused"),
+    "null-when-unreadable": ("unreadable", None, "refused"),
+}
+
+
+@pytest.mark.parametrize(
+    ("place", "emails", "expected"), READER_EMAILS.values(), ids=READER_EMAILS.keys()
+)
+def test_reader_emails_are_complete_or_unknown(place: str, emails: object, expected: str) -> None:
+    """Section 3: `reader_emails` is null, or a nonempty list of addresses sorted by code point,
+    each once, in a `space` room with at least one Space; only a placed place has the key.
+    Null and a valid made-up list are read and written back exactly; a `Placed` built with each
+    value refuses exactly what reading refuses."""
+    wire = _place_without("reader_emails", emails, PLACES[place])
+    assert _read(wire) == expected, "read"
+    if wire["outcome"] == "placed" and emails is not ABSENT:
+        assert _built(wire) == expected, "built"
 
 
 PERSON = LiveCaller(Person(ACCOUNT))
@@ -362,9 +514,27 @@ def test_every_document_daimon_can_build_is_read_back_as_itself(data: st.DataObj
             )
             history = History(draw(keys), draw(keys), draw(keys))
             kind = draw(st.sampled_from(["private", "space", "outside"]) | ANY)
-            made = Placed(kind, draw(st.none() | words), draw(st.none() | words), spaces, history)
+            readers = draw(
+                st.lists(EMAILS, min_size=1, max_size=3).map(lambda found: tuple(sorted(found)))
+                | st.lists(EMAILS | words, max_size=3).map(tuple)
+                | ANY
+            )
+            made = Placed(
+                kind,
+                draw(st.none() | words),
+                draw(st.none() | words),
+                spaces,
+                history,
+                draw(st.booleans() | ANY),
+                readers,
+            )
         operation = Read() if draw(st.booleans()) else CardWrite(draw(words), draw(DIGESTS | ANY))
-        document = Document(draw(words), LiveCaller(Person(draw(UUIDS | ANY))), operation, made)
+        email = draw(
+            st.none() | EMAILS | words | st.sampled_from(["Ana@example.test", "a\u200b@b"])
+        )
+        how = draw(st.none() | st.just("imported") | ANY)
+        person = Person(draw(UUIDS | ANY), email, how)
+        document = Document(draw(words), LiveCaller(person), operation, made)
     except ValueError:
         return
     assert read_document(document_text(document)) == document, "read back as itself"

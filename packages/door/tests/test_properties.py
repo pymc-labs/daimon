@@ -42,6 +42,7 @@ from daimon_door import (
     Erasure,
     Identity,
     MemorySpentIds,
+    Person,
     Refused,
     SpentIds,
     Stage,
@@ -280,7 +281,10 @@ def wire(**change: Any) -> dict[str, Any]:
     return {
         "v": 2,
         "server": NAME,
-        "caller": {"kind": "live", "person": {"account": ACCOUNT}},
+        "caller": {
+            "kind": "live",
+            "person": {"account": ACCOUNT, "email": None, "email_how": None},
+        },
         "operation": {"kind": "read"},
         "place": {
             "outcome": "placed",
@@ -289,6 +293,8 @@ def wire(**change: Any) -> dict[str, Any]:
             "thread": None,
             "spaces": [{"name": "alpha", "settings": {"folders": ["a"]}}],
             "history": {"rooms": ["chat:w:room-1"], "closed_threads": [], "open_threads": []},
+            "all_readers_internal": False,
+            "reader_emails": None,
         },
         **change,
     }
@@ -1294,6 +1300,99 @@ def test_a_tool_call_needs_the_signed_version_2_document_for_this_server(
     """Section 4: a tool call without a signed document is refused, never read as anything."""
     params = {"name": "records_search", "arguments": {}, "_meta": meta}
     assert sent(on_call(token(), params)) == refused(code, spent=1)
+
+
+# --- the caller's email and the place's readers at the call -----------------------------------
+
+ANA = "ana@example.test"
+NOT_AN_EMAIL_PAIR: dict[str, tuple[object, object]] = {
+    # The person's (`email`, `email_how`); `ABSENT` leaves the key out.
+    "email-without-its-evidence": (ANA, None),
+    "evidence-without-an-email": (None, "imported"),
+    "no-email-key": (ABSENT, None),
+    "no-email-how-key": (None, ABSENT),
+    "no-email-how-key-with-an-email": (ANA, ABSENT),
+    "signed-in-with-google": (ANA, "google_sign_in"),
+    "made-by-an-admin": (ANA, "admin"),
+    "imported-in-capitals": (ANA, "Imported"),
+    "imported-with-a-space": (ANA, "imported "),
+    "evidence-empty": (ANA, ""),
+    "evidence-a-number": (ANA, 7),
+    "evidence-true": (ANA, True),
+    "upper-case": ("Ana@example.test", "imported"),
+    "untrimmed": (" ana@example.test", "imported"),
+    "trailing-newline": ("ana@example.test\n", "imported"),
+    "no-at": ("ana", "imported"),
+    "no-local-part": ("@example.test", "imported"),
+    "no-domain": ("ana@", "imported"),
+    "two-ats": ("ana@@example.test", "imported"),
+    "a-space-inside": ("an a@example.test", "imported"),
+    "a-hidden-character": ("ana\u200b@example.test", "imported"),
+    "a-control-character": ("ana\x00@example.test", "imported"),
+    "local-part-too-long": ("a" * 65 + "@example.test", "imported"),
+    "domain-too-long": ("ana@" + "e" * 256, "imported"),
+    "empty": ("", "imported"),
+    "a-number": (7, "imported"),
+    "a-list": ([ANA], "imported"),
+}
+"""Partial, mistyped, malformed and untrusted email pairs: section 3 reads only an `imported`
+address in its stored spelling, or two nulls."""
+
+
+@pytest.mark.parametrize(("email", "how"), NOT_AN_EMAIL_PAIR.values(), ids=NOT_AN_EMAIL_PAIR.keys())
+def test_an_invalid_email_pair_is_refused_before_dispatch(email: object, how: object) -> None:
+    """Section 3 and 4: a signed document whose caller's email pair breaks the rules is refused
+    at the document stage, its token spent, and no tool runs; a `Person` with the same pair
+    cannot be built, so Daimon can never write one."""
+    given = {"account": ACCOUNT, "email": email, "email_how": how}
+    person = {key: value for key, value in given.items() if value is not ABSENT}
+    ran: list[str] = []
+    send = dispatching(calling(text_of(wire(caller={"kind": "live", "person": person}))), ran)
+    assert sent(send) == refused("document_unreadable", spent=1), "refused, its token spent"
+    assert ran == [], "no tool ran"
+    if ABSENT not in (email, how):
+        with pytest.raises(ValueError):
+            Person(ACCOUNT, email, how)  # pyright: ignore[reportArgumentType]
+
+
+FACTS = wire(
+    caller={"kind": "live", "person": {"account": ACCOUNT, "email": ANA, "email_how": "imported"}},
+    place={**wire()["place"], "all_readers_internal": True, "reader_emails": [ANA]},
+)
+"""A document with every identity and reader fact set: an imported email, every reader staff,
+and a reserved reader list."""
+CHANGED_FACTS: dict[str, tuple[tuple[str, ...], object]] = {
+    # A path in the document, and the value that replaces the signed one: still version 2.
+    "another-email": (("caller", "person", "email"), "ben@example.test"),
+    "no-email": (("caller", "person"), {"account": ACCOUNT, "email": None, "email_how": None}),
+    "another-account": (("caller", "person", "account"), "00000000-0000-4000-8000-0000000000b3"),
+    "not-every-reader-staff": (("place", "all_readers_internal"), False),
+    "another-reader": (("place", "reader_emails"), ["ben@example.test"]),
+    "a-reader-added": (("place", "reader_emails"), [ANA, "ben@example.test"]),
+    "no-reader-list": (("place", "reader_emails"), None),
+}
+
+
+@pytest.mark.parametrize(("path", "value"), CHANGED_FACTS.values(), ids=CHANGED_FACTS.keys())
+def test_changed_identity_or_reader_facts_break_the_signature(
+    path: tuple[str, ...], value: object
+) -> None:
+    """Section 4: the token signs the exact document. Another valid document, with one identity
+    or reader fact changed, sent with the original document's token is `document_not_signed`,
+    and nothing runs."""
+    changed = json.loads(json.dumps(FACTS))
+    *parents, last = path
+    target = changed
+    for part in parents:
+        target = target[part]
+    target[last] = value
+    params = {"name": "records_search", "_meta": {"daimon/audience": text_of(changed)}}
+    ran: list[str] = []
+    assert sent(dispatching(on_call(sign(text_of(FACTS)), params), ran)) == refused(
+        "document_not_signed", spent=1
+    ), "refused, its token spent"
+    assert ran == [], "no tool ran"
+    assert run_tool(text_of(changed))[1] == ["records_search"], "signed as sent, it runs"
 
 
 # --- the operation and the place at the call ---------------------------------------------------

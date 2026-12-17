@@ -35,6 +35,10 @@ for now (trying later may place it)."""
 
 _DIGEST: Final = re.compile(r"[A-Za-z0-9_-]{43}")
 """base64url without padding of a SHA-256: 43 characters."""
+_EMAIL: Final = re.compile(r"[^@\s]{1,64}@[^@\s]{1,255}")
+"""An email address as Daimon's identity import stores one, whole."""
+_EMAIL_HOW: Final[tuple[Literal["imported"]]] = ("imported",)
+"""The one evidence that ties an email to an account: Daimon's identity import made the tie."""
 
 
 # ---- the checks a record and the reader share -------------------------------------------------
@@ -57,6 +61,15 @@ def _identifier(value: object, where: str) -> str:
     text = _text(value, where)
     if not _is_identifier(text):
         raise ValueError(f"{where} must be one word of printable characters")
+    return text
+
+
+def _email(value: object, where: str) -> str:
+    """An email address in its one stored spelling: lowercase, one printable word, never
+    repaired here."""
+    text = _text(value, where)
+    if not (_is_identifier(text) and _EMAIL.fullmatch(text) and text == text.lower()):
+        raise ValueError(f"{where} must be a lowercase email address, as Daimon stores one")
     return text
 
 
@@ -91,13 +104,25 @@ def _is_uuid(value: str) -> bool:
 @dataclass(frozen=True, slots=True)
 class Person:
     """A person Daimon verified: `account` is their account id, a canonical lowercase UUID, the
-    one id a server keys their saved data, receipts and erasure by."""
+    one id a server keys their saved data, receipts and erasure by.
+
+    `email` is their verified company address and `email_how` the evidence that ties it to this
+    account: `imported` when Daimon's identity import made the tie, the only evidence on which a
+    server may act as this person in another service. Both are null when Daimon has no such
+    evidence; one is never set without the other."""
 
     account: str
+    email: str | None = None
+    email_how: Literal["imported"] | None = None
 
     def __post_init__(self) -> None:
         if not _is_uuid(_text(self.account, "caller.person.account")):
             raise ValueError("a person's account must be a canonical lowercase UUID")
+        if (self.email is None) != (self.email_how is None):
+            raise ValueError("a person's email and email_how are both given or both null")
+        if self.email is not None:
+            _email(self.email, "caller.person.email")
+            _choice(self.email_how, "caller.person.email_how", _EMAIL_HOW)
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,13 +245,24 @@ class Placed:
     """A known place, with exactly what it opens. `room` is the effective room (a thread's
     parent, or the room a call is held to) and `thread` the thread the answer is posted in;
     both are null in a person's own place. `spaces` are only the Spaces that attach this server,
-    possibly none; a room outside every Space has none."""
+    possibly none; a room outside every Space has none.
+
+    `all_readers_internal` is true only in a room of a Space that attaches this server, when
+    Daimon has fresh, complete evidence of a nonempty set of human readers and every one holds
+    an organization-internal role; otherwise it is false.
+
+    `reader_emails` is reserved: Daimon sends null, which grants nothing. A list would be the
+    complete set of verified email addresses of everyone who can read the answer, sorted, each
+    once, only in a room of a Space that attaches this server. It would grant no right to act as
+    any of them, and say nothing about who is staff."""
 
     kind: PlaceKind
     room: str | None
     thread: str | None
     spaces: tuple[Space, ...] = ()
     history: History = History()
+    all_readers_internal: bool = False
+    reader_emails: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         _choice(self.kind, "place.kind", get_args(PlaceKind))
@@ -248,6 +284,19 @@ class Placed:
         names = [space.name for space in self.spaces]
         if len(set(names)) != len(names):
             raise ValueError("a Space is named twice")
+        attached = self.kind == "space" and bool(self.spaces)
+        if _flag(self.all_readers_internal, "place.all_readers_internal") and not attached:
+            raise ValueError("only a room of an attached Space can have every reader internal")
+        if self.reader_emails is not None:
+            _instance(self.reader_emails, tuple, "place.reader_emails")
+            emails = [
+                _email(email, "place.reader_emails")
+                for email in cast("tuple[object, ...]", self.reader_emails)
+            ]
+            if not emails or emails != sorted(set(emails)):
+                raise ValueError("reader_emails must be sorted, each address once, or null")
+            if not attached:
+                raise ValueError("only a room of an attached Space can list its readers' emails")
 
 
 Place = Off | Unreadable | Unplaced | Placed
@@ -314,8 +363,15 @@ def _document(value: JsonValue) -> Document:
 def _caller(value: JsonValue) -> Caller:
     kind = _tag(value, "caller", "kind", ("live",))
     fields = _exactly(value, f"a {kind} caller", "kind", "person")
-    person = _exactly(fields["person"], "caller.person", "account")
-    return LiveCaller(Person(_text(person["account"], "caller.person.account")))
+    person = _exactly(fields["person"], "caller.person", "account", "email", "email_how")
+    how = person["email_how"]
+    return LiveCaller(
+        Person(
+            _text(person["account"], "caller.person.account"),
+            _optional_text(person["email"], "caller.person.email"),
+            None if how is None else _choice(how, "caller.person.email_how", _EMAIL_HOW),
+        )
+    )
 
 
 def _operation(value: JsonValue) -> Operation:
@@ -341,14 +397,28 @@ def _place(value: JsonValue) -> Place:
             return Unplaced(_choice(fields["evidence"], "place.evidence", get_args(Evidence)))
         case _:
             fields = _exactly(
-                value, "a placed place", "outcome", "kind", "room", "thread", "spaces", "history"
+                value,
+                "a placed place",
+                "outcome",
+                "kind",
+                "room",
+                "thread",
+                "spaces",
+                "history",
+                "all_readers_internal",
+                "reader_emails",
             )
+            readers = fields["reader_emails"]
             return Placed(
                 kind=_choice(fields["kind"], "place.kind", get_args(PlaceKind)),
                 room=_optional_text(fields["room"], "place.room"),
                 thread=_optional_text(fields["thread"], "place.thread"),
                 spaces=tuple(_space(item) for item in _list(fields["spaces"], "place.spaces")),
                 history=_history(fields["history"]),
+                all_readers_internal=_flag(
+                    fields["all_readers_internal"], "place.all_readers_internal"
+                ),
+                reader_emails=None if readers is None else _texts(readers, "place.reader_emails"),
             )
 
 
@@ -403,10 +473,19 @@ def _texts(value: JsonValue, where: str) -> tuple[str, ...]:
 
 
 def _wire(document: Document) -> dict[str, JsonValue]:
+    """Every key written, a null or false one included: the reader supplies none."""
+    person = document.caller.person
     return {
         "v": VERSION,
         "server": document.server,
-        "caller": {"kind": "live", "person": {"account": document.caller.person.account}},
+        "caller": {
+            "kind": "live",
+            "person": {
+                "account": person.account,
+                "email": person.email,
+                "email_how": person.email_how,
+            },
+        },
         "operation": _wire_operation(document.operation),
         "place": _wire_place(document.place),
     }
@@ -443,4 +522,6 @@ def _wire_place(place: Place) -> dict[str, JsonValue]:
                     "closed_threads": list(history.closed_threads),
                     "open_threads": list(history.open_threads),
                 },
+                "all_readers_internal": place.all_readers_internal,
+                "reader_emails": None if place.reader_emails is None else list(place.reader_emails),
             }

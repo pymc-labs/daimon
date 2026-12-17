@@ -79,10 +79,12 @@ def _replay(example: dict[str, Any], ran: list[Call], times: int = 1) -> Call | 
 
 def reading(document: Document) -> dict[str, Any]:
     """The typed document, flat, in the examples' words."""
-    operation, place = document.operation, document.place
+    operation, place, person = document.operation, document.place, document.caller.person
     read: dict[str, Any] = {
         "server": document.server,
-        "account": document.caller.person.account,
+        "account": person.account,
+        "email": person.email,
+        "email_how": person.email_how,
         "operation": "card_write" if isinstance(operation, CardWrite) else "read",
         "card": {"id": operation.id, "op": operation.op}
         if isinstance(operation, CardWrite)
@@ -98,6 +100,8 @@ def reading(document: Document) -> dict[str, Any]:
             "rooms": list(place.history.rooms),
             "closed_threads": list(place.history.closed_threads),
             "open_threads": list(place.history.open_threads),
+            "all_readers_internal": place.all_readers_internal,
+            "reader_emails": None if place.reader_emails is None else list(place.reader_emails),
         }
     elif isinstance(place, Unplaced):
         read["evidence"] = place.evidence

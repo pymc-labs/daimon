@@ -47,6 +47,11 @@ WORDS = st.text(st.characters(categories=("L", "N")), min_size=1, max_size=6)
 """Identifiers: one word of letters and digits, never `*` and never a colon."""
 KEYS = st.builds(lambda *parts: ":".join(parts), WORDS, WORDS, WORDS)
 """History keys, `<platform>:<workspace>:<id>`."""
+LOWERCASE = st.text(
+    st.characters(categories=("Ll", "Nd"), include_characters="._+-"), min_size=1, max_size=8
+).filter(lambda text: text == text.lower())
+EMAILS = st.builds(lambda local, domain: f"{local}@{domain}", LOWERCASE, LOWERCASE)
+"""Email addresses in the one spelling Daimon stores: lowercase, one printable word."""
 DIGESTS = st.text(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", min_size=43, max_size=43
 )
@@ -80,6 +85,12 @@ def _placed(draw: st.DrawFn) -> Drawn:
     names = [] if kind == "outside" else draw(st.lists(WORDS, unique=True, max_size=3))
     settings = [draw(st.dictionaries(WORDS, JSON, max_size=3)) for _ in names]
     history_wire, history = draw(_history())
+    # Only a room of a Space that attaches the server may say every reader is staff, or list
+    # every reader's email (sorted, each once).
+    attached = kind == "space" and bool(names)
+    internal = draw(st.booleans()) if attached else False
+    readers = st.lists(EMAILS, min_size=1, max_size=3, unique=True).map(sorted)
+    emails = draw(st.none() | readers) if attached else None
     wire = {
         "outcome": "placed",
         "kind": kind,
@@ -87,9 +98,12 @@ def _placed(draw: st.DrawFn) -> Drawn:
         "thread": thread,
         "spaces": [{"name": n, "settings": s} for n, s in zip(names, settings, strict=True)],
         "history": history_wire,
+        "all_readers_internal": internal,
+        "reader_emails": emails,
     }
     spaces = tuple(Space(n, s) for n, s in zip(names, settings, strict=True))
-    return wire, Placed(kind, room, thread, spaces, history)
+    typed = None if emails is None else tuple(emails)
+    return wire, Placed(kind, room, thread, spaces, history, internal, typed)
 
 
 @st.composite
@@ -121,6 +135,8 @@ def documents(draw: st.DrawFn, *, server: str = NAME, readable: bool = False) ->
     """A valid version-2 document for `server` (with a readable place when `readable`): its wire
     JSON and the `Document` it means."""
     account = str(draw(st.uuids()))
+    email = draw(st.none() | EMAILS)  # an email comes with its evidence, or neither does
+    how = None if email is None else "imported"
     operation_wire, operation = draw(_operation())
     place_wire, place = draw(
         _place().filter(lambda p: not readable or not isinstance(p[1], Unreadable))
@@ -128,11 +144,14 @@ def documents(draw: st.DrawFn, *, server: str = NAME, readable: bool = False) ->
     wire = {
         "v": 2,
         "server": server,
-        "caller": {"kind": "live", "person": {"account": account}},
+        "caller": {
+            "kind": "live",
+            "person": {"account": account, "email": email, "email_how": how},
+        },
         "operation": operation_wire,
         "place": place_wire,
     }
-    return wire, Document(server, LiveCaller(Person(account)), operation, place)
+    return wire, Document(server, LiveCaller(Person(account, email, how)), operation, place)
 
 
 # ---- breaking a document by rule ------------------------------------------------------------
@@ -206,8 +225,10 @@ def _json_type(value: Any) -> str:
 def retype_a_value(wire: dict[str, Any], data: st.DataObject) -> str:
     """Section 3's types, never coerced: a value is replaced with one of another JSON type that
     its field can never hold. A string or null field never takes a list, an object, a number or a
-    boolean, and a null `room` or `thread` never becomes a number. (Null is never drawn: a
-    `thread` may be null.)"""
+    boolean, and a null `room` or `thread` never becomes a number. A nullable `email` or
+    `reader_emails` list is replaced with a value that is no address and no list of addresses
+    (`[]`, `["x"]`), refused wherever it stands. (Null is never drawn: a `thread`, an `email`
+    or a `reader_emails` may be null.)"""
     path = data.draw(st.sampled_from(_values(wire)))
     *parents, last = path
     current = _at(wire, path)

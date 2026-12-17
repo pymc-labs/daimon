@@ -140,7 +140,9 @@ anything else, or no `v`, is refused as an unknown version.
 ```
 Document  = {"v": 2, "server": Identifier, "caller": Caller, "operation": Operation,
              "place": Place}
-Caller    = {"kind": "live", "person": {"account": <canonical lowercase UUID>}}
+Caller    = {"kind": "live", "person": Person}
+Person    = {"account": <canonical lowercase UUID>, "email": Email | null,
+             "email_how": "imported" | null}
 Operation = {"kind": "read"}
           | {"kind": "card_write", "id": Identifier, "op": <43-character base64url SHA-256>}
 Place     = {"outcome": "off"}
@@ -149,19 +151,36 @@ Place     = {"outcome": "off"}
           | {"outcome": "placed", "kind": "private" | "space" | "outside",
              "room": Identifier | null, "thread": Identifier | null,
              "spaces": [{"name": Identifier, "settings": {...}}],
-             "history": {"rooms": [Key], "closed_threads": [Key], "open_threads": [Key]}}
+             "history": {"rooms": [Key], "closed_threads": [Key], "open_threads": [Key]},
+             "all_readers_internal": true | false, "reader_emails": [Email] | null}
 Key        = "<platform>:<workspace>:<id>", three non-empty parts
 Identifier = a nonempty string of printable characters without whitespace
+Email      = an Identifier that lowercasing leaves unchanged and that matches
+             [^@\s]{1,64}@[^@\s]{1,255} whole: the spelling Daimon's identity import stores,
+             never repaired when read
 ```
 
 **Impossible combinations are refused.** A `private` place with a room or a thread; a `space`
 or `outside` place without a room; a thread equal to its room; an `outside` place with a Space;
 two Spaces of one name; a Space named `*` (the whole workspace is never sent as a Space); a key
-twice in a history list; a thread both closed and open. A history list is a list, never null.
-Only a `placed` place carries Spaces or history.
+twice in a history list; a thread both closed and open; an `email` without its `email_how`, or
+an `email_how` without its `email`; `all_readers_internal` true, or `reader_emails` a list,
+anywhere but a `space` place with at least one Space; a `reader_emails` list that is empty, is
+not sorted or names an address twice. A history list is a list, never null. Only a `placed`
+place carries Spaces, history, `all_readers_internal` and `reader_emails`. A list is sorted by
+Unicode code point, which is the order of the addresses' UTF-8 bytes.
 
 **The caller.** `live` is a person in a live chat turn; `person.account` is Daimon's id for the
-person, the one id to key the person's saved data by. Version 2 has no other caller.
+person, the one id to key the person's saved data, receipts and erasure by. Version 2 has no
+other caller.
+
+`person.email` is the person's verified company email address, and `person.email_how` the
+evidence that ties it to this account. Version 2 has one kind of evidence, `imported`: Daimon's
+identity import made the tie. It is the only evidence on which a server may act as this person
+in another service. When Daimon has no such evidence it sends both as null, and it never sends
+an address it did not verify. The package checks the address's spelling and its evidence; the
+server must keep its own checks of the other service, such as the domains it serves and the
+delegation and permissions it uses there.
 
 **The operation.** `read` authorizes a tool the server lists as a read. `card_write`
 authorizes a tool the server lists as a write, approved by a person on a card: `id` is the
@@ -185,9 +204,22 @@ closed, whatever the server's own copy of the chat says about it (public, under 
 or unknown). `closed_threads` names threads Daimon looked at and shut; it is never the only
 thing that keeps a thread closed.
 
-**Not in version 2.** Version 2 carries no list of who will read the answer (`readers`), no
-grants of the caller's own beyond the place (`own`), no private coverage, no email, no caller
-but a live person, and no write without a card. The absence of `readers` grants no one
+**Readers**, the server's to apply. `all_readers_internal` is true only in a named Space room
+attached to this server, when Daimon has fresh, complete evidence of a nonempty set of human
+viewers and every viewer holds an organization-internal role. Otherwise it is false. A server
+may keep some of its data for rooms where every reader is staff: false closes only that data,
+never the room's other shares, and true opens nothing by itself.
+
+`reader_emails` is reserved. Daimon's sender at this version always sends null, which means it
+has no evidence about individual readers' addresses, and grants nothing. A list would be the
+complete set of verified addresses of everyone who can read the answer, in a `space` place with
+at least one Space: Daimon would never send a partial list, and one reader it cannot verify
+would make the whole value null. Even then it would grant no right to act as any listed person,
+and it would say nothing about who is staff. A server opens nothing because of it.
+
+**Not in version 2.** Version 2 carries no list of the accounts that will read the answer
+(`readers`), no grants of the caller's own beyond the place (`own`), no private coverage, no
+caller but a live person, and no write without a card. The absence of `readers` grants no one
 anything, and it does not say whether an answer is private to its caller: version 2 does not
 specify that yet. Each of these is added, if at all, by a written change to this file.
 
@@ -275,6 +307,12 @@ Each of these is the server's to keep; the package's checks are those of section
 - That a tool may run because the token verified. The document, the place and the operation are
   checked on every call (section 4).
 - That a missing `readers` means anything. Version 2 has none (section 3).
+- That the email is a key. The account is the key for saved data, receipts and erasure.
+- That a call without an email is refused. Null means Daimon could not verify an address: a
+  tool that acts as the person in another service refuses, and the other tools run.
+- That `all_readers_internal` false closes the room, or that true opens anything. False
+  closes only what the server keeps for rooms where every reader is staff.
+- That `reader_emails` grants anything. It is reserved, and Daimon sends null (section 3).
 - That an unknown `v` or an unknown field may be guessed at: both are refused.
 
 ## 8. The erasure request
@@ -325,10 +363,19 @@ They are for a made-up server `acme-records`, whose read is `records_search` and
 gives the workspace (`chat:workspace-1`) and the tools:
 
 - a call that runs: `"outcome": "ran"`, the `tool`, the `arguments` it runs on, and the
-  `reading`, the whole document as the receiver reads it, flat;
+  `reading`, the whole document as the receiver reads it, flat: the caller's `email` and
+  `email_how` included, and for a `placed` place `all_readers_internal` and `reader_emails`;
 - a refused request: `"outcome": "refused"`, its `stage`, `code` and `retryable`; it runs
   nothing (`"tools_run": 0`). `sent_twice` means the same request is sent twice and the second
   is refused.
+
+`room-search`, `staff-room-search` and `write-card` come from a person whose company email
+Daimon imported; in the other calls that run, Daimon has no verified address, so both email
+fields are null. `staff-room-search` is a room where every reader is staff, `room-search` a room
+where they are not all staff, and `space-room-without-a-space` a room of a Space that attaches
+no server, where `all_readers_internal` is false whoever reads it. `reader-emails-reserved` is a
+reserved reader list read as given, which Daimon's sender at this version never sends. Every
+address is at `example.test`, a name reserved for tests.
 
 Every example that runs is also refused when its token is sent again. `erasure-preview.json`
 and `erasure-erase.json`, the two accepted erasure requests, are kept from the earlier examples
@@ -350,7 +397,9 @@ None of this is in Daimon yet. Each item lands with a written change to this fil
 
 - **Signing version 2.** Daimon builds the document from its own decision about the call, signs
   it with a `kid`, `ws` and `aud_sha`, and sends `daimon/audience` and, for a write,
-  `daimon/arguments`. The examples are then regenerated from Daimon's own sender as well.
+  `daimon/arguments`. It sends the caller's email only with imported evidence, and works out
+  `all_readers_internal` from the room's readers and their roles. The examples are then
+  regenerated from Daimon's own sender as well.
 - **The entry.** Daimon's settings for a door server: its registered name, its one workspace,
   its tools as reads and writes (checked against the server's `readOnlyHint`), and whether it
   takes erasure requests. Operator commands to prepare, check and list them.
@@ -361,6 +410,9 @@ None of this is in Daimon yet. Each item lands with a written change to this fil
 - **More callers and operations.** Routines, workflows, watches and continuations, a person's
   own client, writes that run without a card, and whether some writes need a person. A routine
   with no destination will be unplaced (`established`), never private.
-- **More of the document.** The caller's own grants (`own`), who will read the answer
-  (`readers`), private coverage and email, none of them specified yet.
+- **More of the document.** The caller's own grants (`own`), the accounts that will read the
+  answer (`readers`) and private coverage, none of them specified yet.
+- **Every reader's email.** Whether Daimon collects and sends the verified addresses of everyone
+  who can read an answer is not decided. Its form is reserved as `reader_emails` (section 3);
+  until then Daimon sends null.
 - **Sending erasure requests**, their retries, and binding them to a workspace.

@@ -106,7 +106,14 @@ the tool middleware checks every call before the tool runs.
   history may show (`open_threads`). Read no other thread, even one your own copy of the chat
   says is public under a listed room: a thread Daimon does not list stays closed.
 - **Who asked.** `call.document.caller.person.account` is the one id to key a person's saved
-  data by.
+  data by. `person.email` is their company email address, only when Daimon's identity import
+  tied it to the account (`person.email_how` is then `"imported"`). Only then may a tool act as
+  this person in another service, and your own checks of that service still apply. When both
+  are `None`, refuse what needs the person's own account elsewhere and run the rest.
+- **What only staff may see.** `place.all_readers_internal` is `True` only in a room of a Space
+  attached to your server where Daimon found that every reader is staff. Keep data meant only
+  for staff behind it. `False` closes only that data, and `True` opens nothing by itself.
+  `place.reader_emails` is reserved: Daimon sends `None`, and it grants nothing.
 - **What a write answers.** A receipt only, built with `write_result`. When you cannot tell
   whether a write went through, answer `outcome="unconfirmed"`.
 

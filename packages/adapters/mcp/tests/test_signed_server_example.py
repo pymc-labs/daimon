@@ -252,10 +252,12 @@ def _own_call(tool: str, arguments: dict[str, Any], *, approved: bool) -> tuple[
         operation = {"kind": "card_write", "id": "p-1", "op": op}
     document = {
         "v": 2, "server": OWN_NAME, "operation": operation,
-        "caller": {"kind": "live", "person": {"account": "00000000-0000-4000-8000-000000000001"}},
+        "caller": {"kind": "live", "person": {"account": "00000000-0000-4000-8000-000000000001",
+                                               "email": None, "email_how": None}},
         "place": {"outcome": "placed", "kind": "space", "room": "room-1", "thread": None,
                   "spaces": [{"name": "support", "settings": {}}],
-                  "history": {"rooms": [], "closed_threads": [], "open_threads": []}},
+                  "history": {"rooms": [], "closed_threads": [], "open_threads": []},
+                  "all_readers_internal": False, "reader_emails": None},
     }  # fmt: skip
     signed = json.dumps(document, sort_keys=True, separators=(",", ":"))
     meta = {"daimon/audience": signed, "daimon/arguments": text}

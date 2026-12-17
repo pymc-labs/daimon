@@ -50,6 +50,10 @@ WRITES = ["records_add"]
 ISSUED_AT = 1797206400
 VERIFY_AT = ISSUED_AT + 1
 ACCOUNT = "00000000-0000-4000-8000-0000000000a2"
+NO_EMAIL = {"account": ACCOUNT, "email": None, "email_how": None}
+"""A person Daimon has no verified company email for: both email fields null."""
+IMPORTED = {"account": ACCOUNT, "email": "ana@example.test", "email_how": "imported"}
+"""A person whose company email Daimon's identity import tied to their account."""
 ALPHA = {"name": "alpha", "settings": {"folders": ["folder-a"]}}
 BETA = {"name": "beta", "settings": {"folders": ["folder-b"], "label": "Beta"}}
 ROOM = {
@@ -59,8 +63,11 @@ ROOM = {
     "thread": None,
     "spaces": [ALPHA],
     "history": {"rooms": ["chat:workspace-1:room-1"], "closed_threads": [], "open_threads": []},
+    "all_readers_internal": False,
+    "reader_emails": None,
 }
-"""A room of the Space `alpha`, which opens `alpha` and the room's own history."""
+"""A room of the Space `alpha`, which opens `alpha` and the room's own history. Not every reader
+is staff, and Daimon sends no reader's email."""
 SEARCH = {"query": "launch"}
 APPROVED = '{"table":"launches","values":[{"column":"Name","new":"Beta"}]}'
 """The arguments a person approved on a card, as the string Daimon signs."""
@@ -85,12 +92,12 @@ def text(document: dict[str, Any]) -> str:
     return json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def document(**change: Any) -> dict[str, Any]:
-    """A version-2 read in `ROOM` by a person in a live chat; `change` replaces members."""
+def document(person: dict[str, Any] = NO_EMAIL, **change: Any) -> dict[str, Any]:
+    """A version-2 read in `ROOM` by `person` in a live chat; `change` replaces members."""
     return {
         "v": 2,
         "server": SERVER,
-        "caller": {"kind": "live", "person": {"account": ACCOUNT}},
+        "caller": {"kind": "live", "person": person},
         "operation": {"kind": "read"},
         "place": ROOM,
         **change,
@@ -102,12 +109,18 @@ def card(arguments: str = APPROVED, tool: str = "records_add") -> dict[str, Any]
     return {"kind": "card_write", "id": "card-1", "op": digest(f"{SERVER}\n{tool}\n{arguments}")}
 
 
-def reading(place: dict[str, Any], operation: dict[str, Any] | None = None) -> dict[str, Any]:
+def reading(
+    place: dict[str, Any],
+    operation: dict[str, Any] | None = None,
+    person: dict[str, Any] = NO_EMAIL,
+) -> dict[str, Any]:
     """What a receiver reads from a document, flat: the expectation of a call that runs."""
     operation = operation or {"kind": "read"}
     read: dict[str, Any] = {
         "server": SERVER,
-        "account": ACCOUNT,
+        "account": person["account"],
+        "email": person["email"],
+        "email_how": person["email_how"],
         "operation": operation["kind"],
         "card": {"id": operation["id"], "op": operation["op"]} if "id" in operation else None,
         "place": place["outcome"],
@@ -119,6 +132,8 @@ def reading(place: dict[str, Any], operation: dict[str, Any] | None = None) -> d
             "thread": place["thread"],
             "spaces": {space["name"]: space["settings"] for space in place["spaces"]},
             **place["history"],
+            "all_readers_internal": place["all_readers_internal"],
+            "reader_emails": place["reader_emails"],
         }
     elif place["outcome"] == "unplaced":
         read["evidence"] = place["evidence"]
@@ -245,6 +260,8 @@ THREAD = {
         "closed_threads": ["chat:workspace-1:thread-0"],
         "open_threads": ["chat:workspace-1:thread-1"],
     },
+    "all_readers_internal": False,
+    "reader_emails": None,
 }
 DM = {
     "outcome": "placed",
@@ -253,6 +270,8 @@ DM = {
     "thread": None,
     "spaces": [],
     "history": {"rooms": [], "closed_threads": [], "open_threads": []},
+    "all_readers_internal": False,
+    "reader_emails": None,
 }
 NO_SPACE = {**ROOM, "room": "room-2", "spaces": [], "history": {**ROOM["history"], "rooms": []}}
 OUTSIDE = {
@@ -265,7 +284,7 @@ OUTSIDE = {
 OFF = {"outcome": "off"}
 FACTS_MISSING = {"outcome": "unplaced", "evidence": "missing"}
 NO_PLACE = {"outcome": "unplaced", "evidence": "established"}
-ROUTINE = {"kind": "routine", "person": {"account": ACCOUNT}}
+ROUTINE = {"kind": "routine", "person": NO_EMAIL}
 """A routine as the caller: not a caller of version 2."""
 UNREADABLE = {"outcome": "unreadable", "retryable": True}
 OTHER_ARGUMENTS = '{"table":"launches","values":[{"column":"Name","new":"Gamma"}]}'
@@ -288,13 +307,20 @@ ERASE = (
 )
 """A valid erasure request body."""
 REPEATED_ROOM = text(document()).replace('"room":"room-1"', '"room":"room-1","room":"room-9"')
+STAFF_ROOM = {**ROOM, "all_readers_internal": True}
+"""A room of the Space `alpha` where Daimon established that every reader is staff."""
+READERS = {**ROOM, "reader_emails": ["ana@example.test", "ben@example.test"]}
+"""A room of the Space `alpha` with the reserved list of every reader's email: Daimon's sender
+at this version never sends one, so this example is made up."""
 
 EXAMPLES = [
-    example(1, "room-search", "a read in a room of a Space", ran("records_search", SEARCH,
-        reading(ROOM)), signed=document()),
+    example(1, "room-search", "a read in a room of a Space where not every reader is staff, by "
+        "a person whose company email Daimon imported", ran("records_search", SEARCH,
+        reading(ROOM, person=IMPORTED)), signed=document(IMPORTED)),
     example(2, "thread-search", "a read in a thread, with the thread history Daimon opened",
         ran("records_search", SEARCH, reading(THREAD)), signed=document(place=THREAD)),
-    example(3, "dm-search", "a read in a direct message: private, no room and no Space",
+    example(3, "dm-search", "a read in a direct message: private, no room and no Space. Daimon "
+        "has no verified email for the person, so both email fields are null",
         ran("records_search", SEARCH, reading(DM)), signed=document(place=DM)),
     example(4, "space-room-without-a-space", "a Space's room that opens no Space to this caller",
         ran("records_search", SEARCH, reading(NO_SPACE)), signed=document(place=NO_SPACE)),
@@ -307,9 +333,9 @@ EXAMPLES = [
         ran("records_search", SEARCH, reading(FACTS_MISSING)),
         signed=document(place=FACTS_MISSING)),
     example(8, "write-card", "a write a person approved on a card: it runs on the approved "
-        "arguments string, never on the call's own arguments",
-        ran("records_add", json.loads(APPROVED), reading(ROOM, card())),
-        signed=document(operation=card()), tool="records_add",
+        "arguments string, never on the call's own arguments. The person's company email was "
+        "imported", ran("records_add", json.loads(APPROVED), reading(ROOM, card(), IMPORTED)),
+        signed=document(IMPORTED, operation=card()), tool="records_add",
         arguments=json.loads(OTHER_ARGUMENTS), approved=APPROVED),
     example(9, "place-unreadable", "Daimon could not read where the answer goes: refused, and "
         "worth trying again", refused("document", "place_unreadable", retryable=True),
@@ -385,6 +411,36 @@ EXAMPLES = [
         refused("door", "erasure_malformed"),
         body=ERASE.replace(',"request_id":"d5b0ce24-cade-5be5-affc-3214b68d4473"', ""),
         signed_body=ERASE.replace(',"request_id":"d5b0ce24-cade-5be5-affc-3214b68d4473"', "")),
+    example(37, "staff-room-search", "a read in a room of a Space where every reader is staff, by "
+        "a person whose company email Daimon imported", ran("records_search", SEARCH,
+        reading(STAFF_ROOM, person=IMPORTED)), signed=document(IMPORTED, place=STAFF_ROOM)),
+    example(38, "reader-emails-reserved", "the reserved list of every reader's verified email, "
+        "read as given: it grants nothing, and Daimon's sender at this version always sends null",
+        ran("records_search", SEARCH, reading(READERS)), signed=document(place=READERS)),
+    example(39, "email-without-its-evidence", "an email with no evidence that ties it to the "
+        "account: both email fields are given or both are null", refused("document",
+        "document_unreadable"), signed=document({**IMPORTED, "email_how": None})),
+    example(40, "email-not-imported", "an email tied by something other than Daimon's identity "
+        "import", refused("document", "document_unreadable"),
+        signed=document({**IMPORTED, "email_how": "google_sign_in"})),
+    example(41, "email-not-as-stored", "an email not in the one lowercase spelling Daimon stores: "
+        "it is never repaired", refused("document", "document_unreadable"),
+        signed=document({**IMPORTED, "email": "Ana@Example.test"})),
+    example(42, "staff-room-without-a-space", "every reader called staff in a room of a Space "
+        "that attaches no server: impossible", refused("document", "document_unreadable"),
+        signed=document(place={**NO_SPACE, "all_readers_internal": True})),
+    example(43, "staff-in-a-direct-message", "every reader called staff in a direct message: "
+        "impossible", refused("document", "document_unreadable"),
+        signed=document(place={**DM, "all_readers_internal": True})),
+    example(44, "staff-fact-missing", "a placed place without all_readers_internal: a missing key "
+        "is never read as false", refused("document", "document_unreadable"),
+        signed=document(place={k: v for k, v in ROOM.items() if k != "all_readers_internal"})),
+    example(45, "reader-emails-unsorted", "a reader list out of order: the one list is sorted",
+        refused("document", "document_unreadable"), signed=document(place={**READERS,
+        "reader_emails": ["ben@example.test", "ana@example.test"]})),
+    example(46, "reader-fields-when-off", "Spaces off, yet the place carries reader facts: only "
+        "a placed place has them", refused("document", "document_unreadable"),
+        signed=document(place={**OFF, "all_readers_internal": False, "reader_emails": None})),
 ]  # fmt: skip
 
 
