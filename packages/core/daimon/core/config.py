@@ -2637,6 +2637,9 @@ class SignedIdentityServer(BaseModel):
     # requester kind `agent_chat`. Off by default: a server that does not know the kind
     # may refuse every call that carries it.
     agent_chat_requester: bool = False
+    # True: people's coding tools may call this server through Daimon, each call signed for
+    # that person (`daimon.core.connections.signing`). Off by default; a signed server only.
+    direct_calls: bool = False
 
     @model_validator(mode="after")
     def _wake_needs_requester(self) -> SignedIdentityServer:
@@ -2644,6 +2647,8 @@ class SignedIdentityServer(BaseModel):
             raise ValueError("wake_tools needs requester_meta")
         if self.agent_chat_requester and not self.requester_meta:
             raise ValueError("agent_chat_requester needs requester_meta")
+        if self.direct_calls and self.auth != "signed":
+            raise ValueError("direct_calls needs a signed server")
         return self
 
     @model_validator(mode="after")
@@ -2740,6 +2745,8 @@ class McpIdentitySettings(BaseModel):
             "each POST of the work's outcome to it wakes the conversation once. Each call "
             "gets its own link to one watch per conversation, which lasts a day after the "
             "latest call. Needs the watches feature and DAIMON_WATCHES__CALLBACK_BASE_URL. "
+            "Set direct_calls to true on a signed server so people's coding tools may call it "
+            "through Daimon, each call signed for that person with no agent. "
             "The MCP service requires DAIMON_MCP_IDENTITY__SIGNING_KEY when any server is "
             "signed; chat workers use the same server policy without the signing key. "
             "Default: [] (off)."
