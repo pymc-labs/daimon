@@ -19,6 +19,7 @@ import asyncio
 import base64
 import hashlib
 import importlib.util
+import io
 import json
 import sys
 import uuid
@@ -32,10 +33,12 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from daimon_door import MemorySpentIds, key_id, write_result
+from daimon_door import Door, MemorySpentIds, Refused, key_id, write_result
 from fastmcp import FastMCP
+from fastmcp.server.middleware import Middleware
 from fastmcp.tools import Tool
 from mcp.types import ToolAnnotations
+from starlette.types import Message
 
 ROOT = Path(__file__).parents[4]
 EXAMPLES = ROOT / "docs" / "examples"
@@ -451,3 +454,354 @@ def test_the_plain_example_will_not_start_without_its_name_and_workspace(
     monkeypatch.delenv(unset)
     with pytest.raises(SystemExit, match=unset):
         _load("signed_server").main()
+
+
+# --- the HTTP boundary of each example ---------------------------------------------------------
+
+
+class Recorded(MemorySpentIds):
+    """Spent ids in memory, with every id the door asked to spend."""
+
+    def __init__(self) -> None:
+        super().__init__(lambda: NOW)
+        self.asked: list[str] = []
+
+    async def spend(self, token_id: str, retain_until: int) -> bool:
+        self.asked.append(token_id)
+        return await super().spend(token_id, retain_until)
+
+
+LIMIT = 1_000_000
+"""The examples' upload limit, in bytes, inclusive."""
+LISTING = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode()
+
+
+def _sized(size: int) -> bytes:
+    """A `tools/list` request of exactly `size` bytes, padded with JSON whitespace."""
+    return LISTING + b" " * (size - len(LISTING))
+
+
+def _fastmcp_own(spent: Recorded) -> tuple[ModuleType, FastMCP]:
+    module = _load("fastmcp_server")
+    server = module.behind_the_door(
+        OWN_NAME, PUBLIC_KEY, spent, module.TOOLS, workspace=OWN_WORKSPACE, clock=lambda: NOW
+    )
+    return module, server
+
+
+def _http(token: str, *extra: tuple[bytes, bytes]) -> list[tuple[bytes, bytes]]:
+    return [
+        (b"host", b"tools"),
+        (b"authorization", f"Bearer {token}".encode()),
+        (b"accept", b"application/json, text/event-stream"),
+        (b"content-type", b"application/json"),
+        *extra,
+    ]
+
+
+def _drive(
+    server: FastMCP, headers: list[tuple[bytes, bytes]], events: list[Message]
+) -> tuple[list[Message], int]:
+    """One request through the FastMCP example's real app, in process: the ASGI messages it
+    sent, and how many times it asked to receive. `events` are given in turn; after them the
+    client has gone (`http.disconnect`), so nothing waits."""
+    app = server.http_app(path="/mcp", stateless_http=True, json_response=True)
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+        "scheme": "http", "path": "/mcp", "raw_path": b"/mcp", "root_path": "",
+        "query_string": b"", "headers": headers, "client": ("test", 1), "server": ("tools", 80),
+    }  # fmt: skip
+    sent: list[Message] = []
+    asked = 0
+
+    async def receive() -> Message:
+        nonlocal asked
+        asked += 1
+        return events[asked - 1] if asked <= len(events) else {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    async def run() -> None:
+        async with app.router.lifespan_context(app):
+            await app(scope, receive, send)
+
+    asyncio.run(run())
+    return sent, asked
+
+
+def _chunks(body: bytes, parts: int) -> list[Message]:
+    step = -(-len(body) // parts)
+    pieces = [body[at : at + step] for at in range(0, len(body), step)]
+    return [
+        {"type": "http.request", "body": piece, "more_body": at < len(pieces) - 1}
+        for at, piece in enumerate(pieces)
+    ]
+
+
+def _status(sent: list[Message]) -> int | None:
+    return next((m["status"] for m in sent if m["type"] == "http.response.start"), None)
+
+
+@pytest.mark.parametrize("parts", [1, 3])
+@pytest.mark.parametrize(("size", "status"), [(LIMIT - 1, 200), (LIMIT, 200), (LIMIT + 1, 413)])
+def test_fastmcp_bounds_the_body_before_authentication(size: int, status: int, parts: int) -> None:
+    """At most 1,000,000 bytes are read before the token is checked, counted as they arrive in
+    one chunk or several, with no length or a misleading one. One byte more is a 413: nothing
+    is verified or spent, and nothing more is asked of the client."""
+    events = _chunks(_sized(size), parts)
+    if status == 413:  # the client has more to send after the chunk that goes over
+        events[-1]["more_body"] = True
+        events.append({"type": "http.request", "body": b" ", "more_body": False})
+    for declared in ([], [(b"content-length", b"10")], [(b"content-length", b"999999999")]):
+        spent = Recorded()
+        _, server = _fastmcp_own(spent)
+        sent, asked = _drive(server, _http(_lifecycle_token(), *declared), events)
+        assert _status(sent) == status, (size, parts, declared)
+        if status == 413:
+            assert spent.asked == [], "nothing verified or spent"
+            assert asked == parts, "no chunk asked for after the one that went over"
+        else:
+            assert len(spent.asked) == 1, "verified once"
+
+
+def test_fastmcp_handles_a_disconnect_during_upload() -> None:
+    """A client that leaves mid-upload ends the request quietly: no answer is attempted, no
+    token is verified or spent and no tool runs."""
+    token, call = _own_call("add_note", {"space": "support", "text": "x"}, approved=True)
+    spent = Recorded()
+    module, server = _fastmcp_own(spent)
+    notes = list(module.NOTES)
+    events = [_chunks(call.encode(), 2)[0], {"type": "http.disconnect"}]
+    sent, _ = _drive(server, _http(token), events)
+    assert (sent, spent.asked, module.NOTES) == ([], [], notes)
+
+
+def test_fastmcp_replays_the_accepted_body_once_unchanged() -> None:
+    """The framework receives exactly the accepted bytes, once, as one message, with the method
+    they name set; anything it asks for after that comes from the client itself. Through the
+    real app, a tool call sent in pieces runs."""
+    module = _load("fastmcp_server")
+    seen: list[Message] = []
+    methods: list[str] = []
+
+    async def framework(scope: Any, receive: Any, send: Any) -> None:
+        methods.append(module.METHOD.get())
+        seen.extend([await receive(), await receive()])
+
+    later: Message = {"type": "http.disconnect"}
+    events = [*_chunks(LISTING, 3), later]
+
+    async def receive() -> Message:
+        return events.pop(0)
+
+    async def send(message: Message) -> None:
+        raise AssertionError(message)
+
+    asyncio.run(module.RequestMethod(framework)({"type": "http"}, receive, send))
+    assert seen == [{"type": "http.request", "body": LISTING, "more_body": False}, later]
+    assert methods == ["tools/list"]
+    token, call = _own_call("search_notes", {}, approved=False)
+    sent, _ = _drive(_fastmcp_own(Recorded())[1], _http(token), _chunks(call.encode(), 4))
+    body = json.loads(
+        b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    )
+    assert "Refunds over 100" in body["result"]["content"][0]["text"], "the call ran"
+
+
+class Watch(Middleware):
+    """Around every other tool middleware: the document left set once a call is over."""
+
+    def __init__(self, module: ModuleType) -> None:
+        self.module, self.after = module, []
+
+    async def on_call_tool(self, context: Any, call_next: Any) -> Any:
+        try:
+            return await call_next(context)
+        finally:
+            self.after.append(self.module.DOCUMENT.get(None))
+
+
+def test_fastmcp_clears_request_state_after_success_and_failure() -> None:
+    """The method and the checked document belong to one request: both are unset when it ends,
+    whether the tool answered or failed, and when the framework itself failed."""
+    module = _load("fastmcp_server")
+
+    def broken() -> str:
+        """Fails."""
+        raise RuntimeError("the tool failed")
+
+    tools = [
+        *module.TOOLS,
+        Tool.from_function(broken, annotations=ToolAnnotations(readOnlyHint=True)),
+    ]
+    server = module.behind_the_door(
+        OWN_NAME, PUBLIC_KEY, Recorded(), tools, workspace=OWN_WORKSPACE, clock=lambda: NOW
+    )
+    watch = Watch(module)
+    server.middleware.insert(0, watch)
+    for tool in ("search_notes", "broken"):
+        token, call = _own_call(tool, {}, approved=False)
+        _drive(server, _http(token), _chunks(call.encode(), 1))
+    assert watch.after == [None, None], "no document left after a call, answered or failed"
+
+    async def failing(scope: Any, receive: Any, send: Any) -> None:
+        raise RuntimeError("the framework failed")
+
+    async def after_failure() -> str:
+        events = _chunks(LISTING, 1)
+        with pytest.raises(RuntimeError):
+            await module.RequestMethod(failing)({"type": "http"}, lambda: _pop(events), None)
+        return module.METHOD.get()
+
+    assert asyncio.run(after_failure()) == "", "the method unset after a failure"
+    sent: list[Message] = []
+
+    async def after_success() -> str:
+        events = _chunks(LISTING, 1)
+
+        async def answered(scope: Any, receive: Any, send: Any) -> None:
+            await receive()
+
+        await module.RequestMethod(answered)({"type": "http"}, lambda: _pop(events), sent.append)
+        return module.METHOD.get()
+
+    assert asyncio.run(after_success()) == "", "and after success"
+
+
+async def _pop(events: list[Message]) -> Message:
+    return events.pop(0)
+
+
+def _handle(module: ModuleType, raw: bytes, *, reset: bool = False) -> tuple[bytes, list[int]]:
+    """`raw` sent to the plain example's own `Handler`, in process: what it wrote back, and the
+    size of every body read it made. `reset`: the connection breaks on the first body read."""
+    reads: list[int] = []
+
+    class Reads(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            reads.append(-1 if size is None else size)
+            if reset:
+                raise ConnectionResetError
+            return super().read(size)
+
+    class Handler(module.Handler):
+        def setup(self) -> None:
+            self.rfile, self.wfile = Reads(raw), io.BytesIO()
+
+        def finish(self) -> None:
+            pass
+
+        def log_message(self, *_: object) -> None:
+            pass
+
+    handler = Handler(None, ("test", 1), None)
+    return handler.wfile.getvalue(), reads
+
+
+def _request(body: bytes, *headers: str, token: str | None = None) -> bytes:
+    lines = ["POST /mcp HTTP/1.1", "Host: tools"]
+    lines += [f"Authorization: Bearer {token or _lifecycle_token()}", *headers]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
+
+
+def test_the_plain_handler_bounds_and_completes_the_upload_before_authentication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The plain example reads one bounded `Content-Length` of body, whole, before it checks
+    the token. It answers 413 for more than 1,000,000 bytes and 400 for framing it does not
+    read (a transfer coding, several or malformed lengths), each without reading the body; and it stops without an answer when the body ends early or
+    the connection breaks. None of these verifies or spends a token."""
+    module = _plain_own(monkeypatch)
+
+    def sent(raw: bytes, *, reset: bool = False) -> tuple[int | None, list[int], list[str]]:
+        spent = Recorded()
+        module.Handler.door = module.make_door(PUBLIC_KEY, spent, clock=lambda: NOW)
+        out, reads = _handle(module, raw, reset=reset)
+        return (int(out.split(b" ", 2)[1]) if out else None), reads, spent.asked
+
+    for size, status in ((LIMIT - 1, 200), (LIMIT, 200)):
+        answered, reads, spent = sent(_request(_sized(size), f"Content-Length: {size}"))
+        assert (answered, reads, len(spent)) == (status, [size], 1), size
+    for length in (str(LIMIT + 1), "9" * 5000, "0" * 5000 + str(LIMIT + 1)):
+        assert sent(_request(b"", f"Content-Length: {length}")) == (413, [], []), length[:9]
+    for headers in (
+        ["Content-Length: abc"],
+        ["Content-Length: -1"],
+        ["Content-Length: \u00b2"],
+        ["Content-Length: 1e3"],
+        ["Content-Length: 4, 4"],
+        ["Content-Length: 4", "Content-Length: 4"],
+        ["Transfer-Encoding: chunked"],
+        ["Content-Length: 4", "Transfer-Encoding: chunked"],
+    ):
+        assert sent(_request(b"null", *headers)) == (400, [], []), headers
+    assert sent(_request(LISTING[:10], f"Content-Length: {len(LISTING)}"))[::2] == (None, [])
+    assert sent(_request(LISTING, f"Content-Length: {len(LISTING)}"), reset=True)[::2] == (None, [])
+    status, _, spent = sent(_request(b""))
+    assert (status, len(spent)) == (400, 1), "no length is an empty body, then checked"
+
+
+def _plain_answer(module: ModuleType, door: Door) -> Callable[[str, str], int]:
+    return lambda token, body: asyncio.run(module.respond(door, f"Bearer {token}", body.encode()))[
+        0
+    ]
+
+
+def _fastmcp_answer(server: FastMCP) -> Callable[[str, str], int]:
+    return lambda token, body: _post(server, [(token, body)])[0][0]
+
+
+def _both(monkeypatch: pytest.MonkeyPatch, spent: Recorded) -> list[Callable[[str, str], int]]:
+    """Each example on one store, as a function from (token, body) to the HTTP status."""
+    plain = _plain_own(monkeypatch)
+    _, server = _fastmcp_own(spent)
+    return [
+        _plain_answer(plain, plain.make_door(PUBLIC_KEY, spent, clock=lambda: NOW)),
+        _fastmcp_answer(server),
+    ]
+
+
+def test_both_examples_check_the_actual_method_before_spending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tool call's token is checked against the method the body actually names, exactly as
+    written: on any other method, an unreadable body or a batch it is refused (401) before its
+    id is spent, so its own tool call then runs, once."""
+    for answer in _both(monkeypatch, spent := Recorded()):
+        token, call = _own_call("search_notes", {}, approved=False)
+        message = json.loads(call)
+        for method in ("tools/list", "Tools/call", "tools/call ", "initialize"):
+            assert answer(token, json.dumps({**message, "method": method})) == 401, method
+        no_method = {key: value for key, value in message.items() if key != "method"}
+        for body in (json.dumps(no_method), json.dumps([message]), "{", ""):
+            assert answer(token, body) == 401, body[:20]
+        assert spent.asked == [], "nothing spent"
+        assert answer(token, call) == 200, "its own call runs"
+        assert answer(token, call) == 401, "once"
+        spent.asked.clear()
+
+
+def test_both_examples_refuse_an_explicit_null_meta_as_bad_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tool call whose `_meta` is null is refused by `Door.call` as `bad_call`, in both
+    examples, before any tool runs: FastMCP reads a null `_meta` as none, so the FastMCP example
+    keeps what the request sent."""
+    codes: list[str] = []
+    check = Door.call
+
+    def recorded(door: Door, identity: Any, params: Any) -> Any:
+        try:
+            return check(door, identity, params)
+        except Refused as refused:
+            codes.append(refused.code)
+            raise
+
+    monkeypatch.setattr(Door, "call", recorded)
+    for answer in _both(monkeypatch, Recorded()):
+        token, call = _own_call("add_note", {"space": "support", "text": "x"}, approved=True)
+        message = json.loads(call)
+        message["params"]["_meta"] = None
+        assert answer(token, json.dumps(message)) == 200, "an error result"
+    assert codes == ["bad_call", "bad_call"]
