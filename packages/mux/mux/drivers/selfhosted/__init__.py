@@ -38,6 +38,7 @@ from mux.drivers.selfhosted.transport import (
     FoundryInvocationsTransport,
     TokenProvider,
     Transport,
+    carries_mcp_authorization,
 )
 from mux.drivers.selfhosted.usage import SelfHostedUsage
 from mux.errors import UnsupportedCapability
@@ -66,6 +67,7 @@ __all__ = [
     "TurnOptions",
     "TurnTools",
     "agent_tool_policy",
+    "carries_mcp_authorization",
     "validate_resource_spec",
 ]
 

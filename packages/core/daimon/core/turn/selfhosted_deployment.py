@@ -20,7 +20,7 @@ from daimon.core.turn.selfhosted_host import HOST, SelfHostedHostRuntime
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ResourceRef, Scope, SkillRef
 from mux.contracts.resources import Agent, AgentSpec, SessionSpec
-from mux.drivers.selfhosted import DirectTransport
+from mux.drivers.selfhosted import DirectTransport, carries_mcp_authorization
 from mux.errors import ScopeViolation
 from mux.profiles.anthropic import MANAGED_AGENTS
 from pydantic import (
@@ -343,6 +343,43 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             config_revision=revision.local,
         )
 
+    def session_ref(session_id: str) -> ResourceRef:
+        return ResourceRef(
+            id=session_id,
+            kind="session",
+            provider="selfhosted",
+            account_scope_id=scope.tenant_id,
+            tenant_id=scope.tenant_id,
+            account_id=turn_scope.account_id,
+        )
+
+    def left_s() -> float:
+        return min(token_deadline_s, (request.deadline - request.now()).total_seconds())
+
+    async def mint_reply_credential() -> MintedMcpAuthorization:
+        """This reply's MCP credential: its limits, valid to its deadline at most."""
+        from daimon.core.turn.selfhosted_tools import mint_turn_mcp_authorization
+        from daimon.core.turn.template_mcp import origin_read_only
+
+        signing_secret = request.deps.mcp.jwt_secret
+        if signing_secret is None:
+            raise AdmissionDenied(reason="backend_unsupported")
+        return await mint_turn_mcp_authorization(
+            request.deps.sessionmaker,
+            scope=scope,
+            agent=agent_ref,
+            agents=agents,
+            secret=signing_secret.get_secret_value().encode(),
+            now=request.now(),
+            deadline_s=left_s(),
+            slack_turn_context_id=request.admission.slack_turn_context_id,
+            hold=request.admission.hold,
+            seal_ids=request.admission.origin_seal_ids,
+            memory_read_only=origin_read_only(request.admission),
+            requester_account_id=request.admission.account_id if shared is not None else None,
+            answering_agent_id=request.admission.agent.id if agent_origin else None,
+        )
+
     class ConfiguredTransport:
         async def request(
             self,
@@ -365,8 +402,9 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 )
             if not harness_matches(config, setup):
                 raise AdmissionDenied(reason="backend_unsupported")
+            route = urlsplit(path).path
             # The paid send commits the turn's tariff under its durable wire turn id.
-            if method == "POST" and urlsplit(path).path == "/v0/turns":
+            if method == "POST" and route == "/v0/turns":
                 if body is not None:
                     body = dict(body)
                     original_policy = body.get("tool_policy", {})
@@ -384,21 +422,11 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                             effective_host_policy.setdefault(name, "ask")
                     body["tool_policy"] = merge_tool_policy(original_policy, effective_host_policy)
                 from daimon.core.turn.persistence import current_persistence
-                from daimon.core.turn.selfhosted_tools import mint_turn_mcp_authorization
-                from daimon.core.turn.template_mcp import origin_read_only
-                from mux.contracts.ids import ResourceRef
 
                 active = current_persistence.get()
                 if active is None or body is None or not isinstance(body.get("turn_id"), str):
                     raise AdmissionDenied(reason="backend_unsupported")
-                ref = ResourceRef(
-                    id=session_id,
-                    kind="session",
-                    provider="selfhosted",
-                    account_scope_id=scope.tenant_id,
-                    tenant_id=scope.tenant_id,
-                    account_id=turn_scope.account_id,
-                )
+                ref = session_ref(session_id)
                 active.check_session(turn_scope, ref)
                 await admit_selfhosted_usage(
                     sessionmaker=request.deps.sessionmaker,
@@ -411,26 +439,17 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 active_turn = session_id, str(body["turn_id"])
                 session_bindings[session_id] = active.binding.id
                 if minted is None:
-                    signing_secret = request.deps.mcp.jwt_secret
-                    if signing_secret is None:
-                        raise AdmissionDenied(reason="backend_unsupported")
-                    minted = await mint_turn_mcp_authorization(
-                        request.deps.sessionmaker,
-                        scope=scope,
-                        agent=agent_ref,
-                        agents=agents,
-                        secret=signing_secret.get_secret_value().encode(),
-                        now=request.now(),
-                        deadline_s=token_deadline_s,
-                        slack_turn_context_id=request.admission.slack_turn_context_id,
-                        hold=request.admission.hold,
-                        seal_ids=request.admission.origin_seal_ids,
-                        memory_read_only=origin_read_only(request.admission),
-                        requester_account_id=request.admission.account_id
-                        if shared is not None
-                        else None,
-                        answering_agent_id=request.admission.agent.id if agent_origin else None,
-                    )
+                    minted = await mint_reply_credential()
+            elif carries_mcp_authorization(method, route) and minted is None and left_s() > 0:
+                # A decision sent by a host request that did not start the turn (one run
+                # again after a restart) continues it with this reply's own credential.
+                from daimon.core.turn.persistence import current_persistence
+
+                active = current_persistence.get()
+                if active is None:
+                    raise AdmissionDenied(reason="backend_unsupported")
+                active.check_session(turn_scope, session_ref(session_id))
+                minted = await mint_reply_credential()
 
             if transport_impl is None:
                 token = os.environ.get(setup.auth_ref, "")
@@ -473,7 +492,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 body=body,
                 deadline=min(limit, deadline) if deadline is not None else limit,
                 mcp_authorization=minted.header.get_secret_value()
-                if method == "POST" and urlsplit(path).path == "/v0/turns" and minted is not None
+                if carries_mcp_authorization(method, route) and minted is not None
                 else None,
             )
             if method == "GET" and "/events?" in path:

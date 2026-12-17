@@ -622,6 +622,7 @@ async def test_turn_finalizer_runs_when_the_turn_raises(composed, monkeypatch, f
         (False, False, "harness_off"),
         (False, False, "catalog_change"),
         (False, False, "ask_accept"),
+        (False, False, "restarted_decision"),
         (False, False, "ask_deny"),
         (False, False, "ask_disabled"),
         (False, False, "mcp_ask_accept"),
@@ -896,6 +897,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         )
     approval_case = scenario in (
         "ask_accept",
+        "restarted_decision",
         "ask_deny",
         "ask_disabled",
         "mcp_ask_accept",
@@ -933,7 +935,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 set_by="admin",
                 actor=Subject(is_admin=True),
             )
-    cards, actions, executions = [], [], []
+    cards, actions, executions, action_headers, turn_headers = [], [], [], [], []
 
     async def confirm(prompt):
         cards.append(prompt)
@@ -953,6 +955,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         if call.url.path.endswith("/actions"):
             body = json.loads(call.content)
             actions.append(body)
+            action_headers.append(call.headers.get("X-Daimon-MCP-Authorization"))
             if body["decision"] == "allow":
                 executions.append(body["action_id"])
             pending = deferred[:]
@@ -988,6 +991,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             if scenario == "catalog_change":
                 # The price changes after admission, before the paid request runs.
                 await store_catalog({"input": "20", "output": "100"})
+            turn_headers.append(call.headers["X-Daimon-MCP-Authorization"])
             token = call.headers["X-Daimon-MCP-Authorization"].removeprefix("Bearer ")
             claims = jwt.decode(
                 token,
@@ -1259,6 +1263,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         assert bool(executions) == (
             scenario not in ("ask_deny", "stored_deny", "builtin_auto_unattended")
         )
+        assert action_headers == turn_headers, "a decision carries the reply's own credential"
     if scenario == "proxy_default":
         assert executions == ["neutral"] and cards == [] and actions == []
     assert requests and wire.posts == 1 and len(admitted_keys) == 1
@@ -1343,6 +1348,9 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             )
         finally:
             await store.release_lease(lease)
+
+    if scenario == "restarted_decision":
+        await decide_after_restart(request, admitted, binding, wire, requests, turn_headers[0])
 
     if scenario == "receipt_restart":
         from mux.contracts.ids import PageRequest
@@ -1481,6 +1489,91 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         await drain_outcomes()
         assert recovered.state.error is None and "answer 2" in str(recovered.state.content)
         assert wire.posts == 2
+
+
+async def decide_after_restart(request, admitted, binding, wire, requests, reply_header):
+    """A host request that did not start the turn (one run again after a restart) sends the
+    decision: it mints the reply's credential the same way, sends it only to the reply's own
+    harness on the decision route, and ends it with the request."""
+    import jwt
+    from daimon.core.stores import mux_state
+    from daimon.core.stores.mcp_tokens import get_mcp_token
+    from daimon.core.turn import selfhosted_tools
+    from daimon.core.turn.persistence import TurnPersistence, current_persistence
+    from mux.drivers.selfhosted.events import segment
+
+    def claims(header):
+        return jwt.decode(
+            header.removeprefix("Bearer "),
+            "offline-test-signing-material-32-bytes",
+            algorithms=["HS256"],
+            options={"verify_aud": False, "verify_exp": False},
+        )
+
+    mints = []
+    mint = selfhosted_tools.mint_turn_mcp_authorization
+
+    async def counted(*args, **kwargs):
+        mints.append(kwargs)
+        return await mint(*args, **kwargs)
+
+    deadline = datetime.now(UTC) + timedelta(seconds=30)
+    fresh = await bind_session_impl(
+        request.deps,
+        admitted,
+        tenant_id=TENANT,
+        platform="slack",
+        external_user_id="caller",
+        thread_id=request.thread_id,
+        session_account_id=ACCOUNT,
+        reuse_existing=True,
+        deadline=deadline,
+    )
+    runtime = fresh.runtime
+    assert isinstance(runtime, SelfHostedHostRuntime) and runtime.finalize is not None
+    stranger = SCOPE.model_copy(update={"account_id": str(BOB), "principal_id": "stranger"})
+    with pytest.raises(ScopeViolation):
+        runtime.transport_factory(REVISION, stranger)
+    transport = runtime.transport_factory(REVISION, SCOPE)
+    turn = segment(wire.events[0]["turn_id"])
+    session_id = fresh.session_ref.id
+    body = {"action_id": "approval", "decision": "allow"}
+    persistence = TurnPersistence(
+        mux_state.PostgresStateStore(request.deps.sessionmaker),
+        binding,
+        SCOPE,
+        operation_key="restarted-decision",
+    )
+    reset = current_persistence.set(persistence)
+    selfhosted_tools.mint_turn_mcp_authorization = counted
+    try:
+        requests.clear()
+        with pytest.raises(ScopeViolation):
+            await transport.request(
+                "POST", f"/v0/turns/{turn}/actions", session_id="foreign", after_seq=0, body=body
+            )
+        await transport.request(
+            "POST", f"/v0/turns/{turn}/cancel", session_id=session_id, after_seq=0
+        )
+        assert mints == [] and requests[-1].headers.get("X-Daimon-MCP-Authorization") is None
+        await transport.request(
+            "POST", f"/v0/turns/{turn}/actions", session_id=session_id, after_seq=0, body=body
+        )
+    finally:
+        selfhosted_tools.mint_turn_mcp_authorization = mint
+        current_persistence.reset(reset)
+    header = requests[-1].headers["X-Daimon-MCP-Authorization"]
+    sent, reply = claims(header), claims(reply_header)
+    assert len(mints) == 1 and header != reply_header
+    times = ("jti", "iat", "exp", "nbf")
+    assert {k: v for k, v in sent.items() if k not in times} == {
+        k: v for k, v in reply.items() if k not in times
+    }, "the same tenant, agent, conversation and origin limits as the reply's"
+    assert sent["exp"] <= deadline.timestamp() + 60, "valid no longer than the reply's deadline"
+    await runtime.finalize()
+    async with request.deps.sessionmaker() as db:
+        token = await get_mcp_token(db, jti=uuid.UUID(sent["jti"]))
+    assert token is not None and token.revoked_at is not None, "ended as the reply's is"
 
 
 async def test_batched_host_approvals_submit_independent_idempotent_actions(composed, monkeypatch):
