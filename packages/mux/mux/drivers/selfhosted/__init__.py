@@ -16,6 +16,7 @@ from mux.contracts.config import ConfigRevision
 from mux.contracts.ports import Agents, Artifacts, Environments, ManagedAgents, Skills
 from mux.contracts.profile import Profile
 from mux.drivers.selfhosted.artifacts import SelfHostedArtifacts
+from mux.drivers.selfhosted.completions import SelfHostedCompletions
 from mux.drivers.selfhosted.config import (
     SESSION_POOL_AUDIENCE,
     HarnessConfig,
@@ -55,6 +56,7 @@ __all__ = [
     "HighWater",
     "RepositoryCheckout",
     "SelfHostedArtifacts",
+    "SelfHostedCompletions",
     "SelfHostedDriver",
     "SelfHostedEvents",
     "SelfHostedModels",
