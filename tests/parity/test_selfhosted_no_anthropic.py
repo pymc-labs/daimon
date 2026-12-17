@@ -1,8 +1,9 @@
-"""Self-hosted Discord and Teams participation never consults an Anthropic client."""
+"""Self-hosted threads never consult an Anthropic client: participation, side calls, timers."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Coroutine
 from decimal import Decimal
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import discord
+import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.discord.thread_participation import ThreadParticipant
@@ -24,6 +26,7 @@ from daimon.core.participation_gates import ParticipationGates
 from daimon.core.scope import DeploymentDefault
 from daimon.core.scope_cascade import CascadeMode
 from daimon.core.stores import mux_state
+from daimon.core.thread_participation import ClassifierMessage
 from daimon.testing.db import (  # noqa: F401
     db_clean,
     db_engine,
@@ -343,3 +346,290 @@ async def test_selfhosted_adapter_turn_enters_guard_before_dispatch(
         )
         app._run_turn_observed_guarded.assert_awaited_once()
     require_anthropic_allowed()
+
+
+TOKEN_VAR = "DAIMON_SELFHOSTED__HARNESS_TOKEN_SIDE"
+FLASH: dict[str, Any] = {
+    "id": "openrouter/mistralai/mistral-5-flash",
+    "provider": "openrouter",
+    "name": "Flash",
+    "supports": ["tools"],
+    "price": {
+        "input": "0.105",
+        "output": "0.3",
+        "source": "reported",
+        "as_of": "2026-12-01T00:00:00Z",
+    },
+}
+
+
+class SideHarness:
+    """A tenant's harness: `complete` listed or not, answering or failing."""
+
+    def __init__(self, mode: str, text: str) -> None:
+        self.mode, self.text, self.paths = mode, text, list[str]()
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.paths.append(request.url.path)
+        assert request.headers["Authorization"] == "Bearer side-token", "its own token only"
+        if request.url.path == "/v0/healthz":
+            listed = [] if self.mode == "no_complete" else ["complete", "providers"]
+            body = {"protocol": "daimon-harness/0", "version": "t", "capabilities": listed}
+            return httpx.Response(200, json=body)
+        if self.mode == "down":
+            return httpx.Response(500, json={"detail": "down"})
+        body = json.loads(request.content)
+        usage = {
+            "request_id": f"gen-{len(self.paths)}",
+            "model": body["model"],
+            "input_tokens": 1000,
+            "cached_input_tokens": 0,
+            "output_tokens": 100,
+            "reasoning_tokens": 0,
+            "cost_usd": "0.0001",
+        }
+        answer = {"request_id": body["request_id"], "state": "completed", "text": self.text}
+        return httpx.Response(200, json=answer | {"usage": usage})
+
+
+async def _selfhosted_tenant(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, harness: SideHarness, *, funded: bool
+) -> Any:
+    """A tenant whose channel 4200 is self-hosted on a setup with a fresh price for FLASH."""
+    from datetime import UTC, datetime
+
+    from daimon.core import selfhosted_models
+    from daimon.core._models import SelfHostedEnvironmentRecord
+    from daimon.core.access_policy import TenantAccessPolicy
+    from daimon.core.stores import selfhosted_catalog, tenant_ledger
+    from daimon.core.stores.access_policy import set_access_policy
+    from daimon.core.stores.domain import SelfHostedSetupRow
+    from mux.drivers.selfhosted.wire import ModelEntry
+
+    tenant = await make_tenant(session)
+    if funded:
+        await tenant_ledger.insert_entry(
+            session, tenant_id=tenant.id, delta_usd=Decimal(10), reason="trial", idempotency_key="t"
+        )
+    environment_id = f"sh_env_{tenant.id.hex[:8]}"
+    native = {"harness_url": "https://harness.example/", "auth_ref": TOKEN_VAR}
+    session.add(
+        SelfHostedEnvironmentRecord(
+            id=environment_id,
+            tenant_id=tenant.id,
+            name="default",
+            spec={
+                "name": "default",
+                "execution": "self_hosted",
+                "native_config": {
+                    "namespace": "selfhosted.environment",
+                    "version": 1,
+                    "value": native,
+                },
+            },
+        )
+    )
+    await set_access_policy(
+        session,
+        tenant_id=tenant.id,
+        policy=TenantAccessPolicy(enabled_backends=("anthropic", "selfhosted")),
+    )
+    setup = SelfHostedSetupRow(
+        tenant_id=tenant.id,
+        environment_id=environment_id,
+        agent_id="sh_agent_a",
+        harness_origin="https://harness.example",
+        auth_ref=TOKEN_VAR,
+        default_model=FLASH["id"],
+    )
+    await selfhosted_catalog.upsert_setup(session, setup)
+    row = selfhosted_models.catalog_row(
+        ModelEntry.model_validate(FLASH),
+        tenant_id=tenant.id,
+        environment_id=environment_id,
+        now=datetime.now(UTC),
+    )
+    await selfhosted_catalog.replace_models(
+        session, tenant_id=tenant.id, environment_id=environment_id, rows=[row]
+    )
+    await set_channel_backend(
+        session,
+        channel_ref(tenant.id, "discord", "4200"),
+        BackendConfig(backend="selfhosted", profile="selfhosted.loop", model=FLASH["id"]),
+    )
+    await session.commit()
+    monkeypatch.setenv(TOKEN_VAR, "side-token")
+    monkeypatch.setattr(
+        selfhosted_models,
+        "_side_call_http",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(harness.handle)),
+    )
+    return tenant
+
+
+async def _billed(sm: async_sessionmaker[AsyncSession], tenant_id: Any) -> list[Any]:
+    from daimon.core._models import UsageEvent
+    from sqlalchemy import select
+
+    async with sm() as session:
+        rows = await session.execute(
+            select(UsageEvent.model, UsageEvent.settled_usd).where(
+                UsageEvent.tenant_id == tenant_id
+            )
+        )
+    return list(rows.tuples())
+
+
+MODES = ["served", "no_complete", "down"]
+
+
+@pytest.mark.parametrize("mode", [*MODES, "unfunded"])
+async def test_selfhosted_classifier_runs_on_the_tenants_harness_only(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """Billed once at the frozen price, capped by the reported cost; silent when the harness
+    cannot answer; no harness call at all on an empty balance."""
+    harness = SideHarness(mode, '{"decision": "respond", "reason": "asked"}')
+    tenant = await _selfhosted_tenant(db_session, monkeypatch, harness, funded=mode != "unfunded")
+    gates = ParticipationGates(
+        platform="discord",
+        settings=ThreadParticipationSettings(mode=CascadeMode.ON),
+        sessionmaker=db_session_factory,
+        anthropic=cast(AsyncAnthropic, NoAnthropic()),
+        bot_display_name="Daimon",
+        markup=Decimal(2),
+        deployment_default=DeploymentDefault(),
+    )
+    message = ClassifierMessage("user-2", "what do you think?", is_bot=False)
+
+    async def recent() -> list[ClassifierMessage]:
+        return [message]
+
+    responded = await gates.should_respond(
+        tenant_id=tenant.id,
+        channel_id="4200",
+        thread_id="4242",
+        caller_id="2",
+        candidates=[message],
+        recent=recent,
+        resolved=ResolvedFeature("participation", "on", "deployment"),
+    )
+    assert responded == (mode == "served")
+    if mode == "unfunded":
+        assert harness.paths == [], "an empty balance never reaches the harness"
+    else:
+        assert harness.paths[-1] == ("/v0/healthz" if mode == "no_complete" else "/v0/complete")
+    expected = [(FLASH["id"], Decimal("0.0001"))] if mode == "served" else []
+    assert await _billed(db_session_factory, tenant.id) == expected, (
+        "the lower of the reported and the frozen-price cost, on the row caps count"
+    )
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_selfhosted_thread_title_runs_on_the_tenants_harness_only(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """An empty answer is a failed call that is still billed; the fallback title is kept."""
+    from daimon.adapters.discord.thread_naming import generate_thread_name
+    from daimon.core.selfhosted_models import open_side_calls
+
+    harness = SideHarness(mode, "")
+    tenant = await _selfhosted_tenant(db_session, monkeypatch, harness, funded=True)
+    async with open_side_calls(db_session_factory, tenant.id, "selfhosted", settings=None) as calls:
+        title = await generate_thread_name(
+            fallback="Opening words",
+            message_text="please look at the build",
+            message_id=77,
+            anthropic=cast(AsyncAnthropic, NoAnthropic()),
+            sessionmaker=db_session_factory,
+            tenant_id=tenant.id,
+            platform_user_id="2",
+            markup=Decimal(1),
+            max_input_chars=500,
+            timeout_seconds=5,
+            provider="selfhosted",
+            selfhosted=calls,
+        )
+    assert title == "Opening words"
+    billed = await _billed(db_session_factory, tenant.id)
+    assert billed == ([(FLASH["id"], Decimal("0.0001"))] if mode == "served" else [])
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_selfhosted_owner_notice_runs_on_the_tenants_harness_only(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    from datetime import UTC, datetime
+
+    from daimon.core import owner_notices
+    from daimon.core.auxiliary_calls import AuxiliaryUnavailable
+    from daimon.core.config import Settings
+    from daimon.core.routine_owner_notice import OwnerNoticeFacts
+    from daimon.core.stores.routines import create_routine
+    from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+    from daimon.testing.factories import make_account
+    from mux.contracts.ids import ModelRef, Scope
+    from mux.contracts.resources import AgentSpec
+    from mux.errors import ProviderError
+
+    harness = SideHarness(mode, "Your routine failed.")
+    tenant = await _selfhosted_tenant(db_session, monkeypatch, harness, funded=True)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    scope = Scope(
+        tenant_id=str(tenant.id), account_id=str(account.id), principal_id="t", authorization_id="t"
+    )
+    agent = await SelfHostedAgents(db_session_factory).create(
+        scope,
+        AgentSpec(
+            name="analyst",
+            system="You are Analyst.",
+            model=ModelRef(provider="selfhosted", id=FLASH["id"]),
+        ),
+        key="notice-agent",
+    )
+    row = await create_routine(
+        db_session,
+        tenant_id=tenant.id,
+        created_by_user_id="2",
+        agent_id=agent.ref.id,
+        agent_name="analyst",
+        name="Weekly readout",
+        cron_expr="0 9 * * 1",
+        timezone_="UTC",
+        trigger_message="summarise",
+        next_fire_at=datetime.now(UTC),
+        destination_kind="channel",
+        destination_id="4200",
+    )
+    await db_session.commit()
+    settings = Settings(database={"url": "postgresql+asyncpg://localhost/unused"})
+    facts = OwnerNoticeFacts(
+        routine="Weekly readout",
+        agent="analyst",
+        what_failed="the run failed",
+        failed_at="now",
+        channel_told=True,
+        next_run=None,
+        pause="pause it",
+        link=None,
+    )
+    call = owner_notices._agent_text(  # pyright: ignore[reportPrivateUsage]
+        db_session_factory, settings, cast(AsyncAnthropic, NoAnthropic()), row, facts, "discord"
+    )
+    if mode == "served":
+        assert await call == "Your routine failed."
+    else:
+        with pytest.raises((AuxiliaryUnavailable, ProviderError)):  # the card is sent instead
+            await call
+    billed = await _billed(db_session_factory, tenant.id)
+    assert billed == ([(FLASH["id"], Decimal("0.0001"))] if mode == "served" else [])
