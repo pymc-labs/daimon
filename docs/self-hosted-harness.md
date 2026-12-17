@@ -34,7 +34,9 @@ settings to add to the environment: the admission flag, the harness auth
 binding for the tenant and the model's rates. It writes one row per `--channel`
 into the runtime file. Repeating it with the same configuration reuses the
 resources and replaces the same rows, and a changed configuration is refused.
-HTTPS is required outside loopback.
+HTTPS is required outside loopback. On a tenant with no provider key it also
+seeds the default agents, so the first message is answered. It ends with one
+line for each thing still left to do.
 
 | Flag | Meaning |
 | --- | --- |
@@ -42,16 +44,14 @@ HTTPS is required outside loopback.
 | `--database-url` | Required unless `DAIMON_DATABASE__URL` is set. |
 | `--channel platform:channel-id` | Repeatable. Each channel gets a runtime file row. |
 | `--account-id` | Required with `--channel`. The account the rows cover. |
-| `--agent <agent-id>` | Repeatable. That agent may pick the model itself, in any channel. Pass it or `--channel`. |
+| `--agent <name>` | Repeatable. Moves that agent to the self-hosted backend on the default model, as an admin's change does, with the same offer check and audit entry. |
 | `--input-usd`, `--output-usd` | Required. Verified prices in USD per million tokens, with no defaults. |
 | `--cache-read-usd` | Follows the input price when unset. |
 | `--infrastructure-usd` | Your audited cost per request. Default `0`. |
 | `--model` | The deployment name. Default `gpt-6.1-sol`. |
 | `--name`, `--environment-name` | Both default to `default`. |
 | `--system-file` | Read the system prompt from a file. |
-| `--auth-mode` | `bearer_env` (default) or `entra`. |
 | `--auth-ref` | A variable name, never its value. Default `DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY`. |
-| `--transport` | `direct` (default) or `foundry_invocations`. The latter takes `--agent-name` (the Foundry hosted agent) and `--project-endpoint`. |
 | `--allow-insecure-http` | Permit HTTP on internal names and private addresses. Those origins get no auth binding line. |
 | `--packages-note` | A free-text packages note kept with the environment. |
 | `--manifest` | The runtime file. Defaults to `DAIMON_TURN__PROVIDER_RUNTIME_FILE`. |
