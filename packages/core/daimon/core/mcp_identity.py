@@ -463,10 +463,12 @@ class IdentityClaims:
     room: str | None = None
     #: `mark` when `room` is `team` because an admin marked the room, not by its roles.
     room_by: str | None = None
-    #: The routine a run posts for, with its `channel` and `room` and never a `sub` or `msg`.
+    #: The routine a run posts for, with its `channel` and `room` and never a `msg`; with
+    #: `sub` only when it posts to its owner's DM (`room` `dm`), naming that owner.
     routine: str | None = None
     #: Why the call runs (`WakeReason`): `turn` with `sub` and `msg`, any other reason with
-    #: `channel` and `room` and no `sub` or `msg`. Never with `routine`.
+    #: `channel` and `room` and no `msg`, and with `sub` only for a watch report in its
+    #: owner's DM (`room` `dm`), naming that owner. Never with `routine`.
     wake: str | None = None
     #: With `routine` only: what a server's approval of the routine is bound to
     #: (`routine_revision`), and its name, for the server's own pages.
@@ -555,22 +557,26 @@ def caller_claims(
     | another queued turn in its own thread | `wake: <reason>`, `channel`, `room` |
     | an agent chat a signed-in person drives, with no channel | `sub`, `chat: agent` |
     | any other turn the session runs, with a message (fallback) | `sub`, `channel`, `msg`, `room` |
-    | the same, with no message, in a channel or thread (fallback) | `sub`, `channel`, `room` |
-    | the same, with no message, in a DM (fallback) | `sub` |
+    | the same, with no message, with a recorded channel (fallback) | `sub`, `channel`, `room` |
+    | the same, with no message and no recorded channel (fallback) | `sub` |
     | anything else | nothing more |
 
-    A person's live turn is one their own message started, still running; with the
-    session's grant it signs `wake: turn` from its first call, and without the grant it is
-    a fallback row. The fallback rows sign a turn the session is found running from that
-    turn's own record when no row above passes: a helper's turn, or a run, report or
-    queued turn whose fire, lease or check ended or failed while its turn runs. A DM turn
-    records no channel, so a DM routine or DM watch report that fails its checks names
-    only the owner as `sub`. Anything else is a routine's run whose fire ended, a sender
-    from another organisation, an agent chat with a channel or driven by a key, or a
-    session whose turn is not found.
+    The table is Discord's. Elsewhere no call signs `room`, and only a person's live turn
+    and the fallback rows apply. A person's live turn is one their own message started,
+    still running; with the session's grant it signs `wake: turn` from its first call, and
+    without the grant it is a fallback row. The fallback rows sign a turn the session is
+    found running from that turn's own record when no row above passes: a helper's turn,
+    or a run, report or queued turn whose fire, lease or check ended or failed while its
+    turn runs. A helper's turn records the asking turn's channel without its message, so a
+    helper answering in a DM signs `sub`, `channel` and `room: dm`. A routine or watch
+    report that Daimon runs in its owner's DM records no channel, so one that fails its
+    checks names only the owner as `sub`. Anything else is a routine's run whose fire
+    ended, a sender from another organisation, an agent chat with a channel or driven by a
+    key, or a session whose turn is not found.
 
-    `routine` comes with its `routine_name`, and its `rev` while enabled
-    (`routine_revision`); `workflow` with `workflow_name` and `workflow_rev`. `place` is
+    `routine` comes with its `routine_name` when it has one, and its `rev` while enabled
+    (`routine_revision`); `workflow` with `workflow_name`, and `workflow_rev` while the
+    workflow is active and the run is not a test run. `place` is
     the turn the calling session runs, the room a run posts to or the DM it opened; None
     when nobody can be named without a guess. `room` is that place's kind
     (`daimon.core.signed_room`), signed only with its channel; a room that is team by an

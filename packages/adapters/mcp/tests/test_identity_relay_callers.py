@@ -117,6 +117,8 @@ _SERVERS: dict[str, SignedIdentityServer] = {
 }
 #: The timer's thread under `chan-1`.
 TIMER_THREAD = "chan-1-thr"
+#: A person's DM channel with Daimon, as Discord names it.
+DM_CHANNEL = "777"
 
 
 @pytest.fixture(autouse=True)
@@ -147,26 +149,37 @@ async def _grantless_turn(factory: Sessions) -> _Journey:
     return _Journey(person, token)
 
 
-async def _helper_turn(factory: Sessions) -> _Journey:
-    """A turn another agent asked for in `chan-1`, holding its own session's grant."""
+async def _helper(factory: Sessions, *, thread: str, channel: str) -> _Journey:
+    """A turn another agent asked for in `thread`, holding its own session's grant. Like
+    the asking turn's, its record names `channel`, without the asking message."""
     person = await _person(factory)
     token, _ = await _chat_session(
-        factory, person, helper_thread_key("chan-1", "agent_a"), turn=False, grant="g-help"
+        factory, person, helper_thread_key(thread, "agent_a"), turn=False, grant="g-help"
     )
     now = dt.datetime.now(dt.UTC)
     async with factory() as db, db.begin():
         origin = await create_origin(
             db, tenant_id=person.tenant_id, account_id=person.account_id, platform="discord",
-            parent_channel_id="chan-1", thread_id="chan-1", responder_ma_agent_id="agent_a",
+            parent_channel_id=channel, thread_id=thread, responder_ma_agent_id="agent_a",
             responder_name="Helper", configuration_target_ma_agent_id=None,
             configuration_target_name=None, role=Role.USER,
             expires_at=now + dt.timedelta(hours=1), now=now, sender_foreign=False,
-            shared_channel=False, platform_channel_id="chan-1", helper_of=uuid.uuid4(),
+            shared_channel=False, platform_channel_id=channel, helper_of=uuid.uuid4(),
         )  # fmt: skip
         await bind_origin_session(
             db, origin_id=origin.id, chat_session_id="g-help", human_invocation=False
         )
     return _Journey(person, token)
+
+
+async def _helper_turn(factory: Sessions) -> _Journey:
+    """A helper answering in `chan-1`."""
+    return await _helper(factory, thread="chan-1", channel="chan-1")
+
+
+async def _dm_helper_turn(factory: Sessions) -> _Journey:
+    """A helper answering a person's ordinary DM, in its scope, with the DM's channel."""
+    return await _helper(factory, thread="dm:asked", channel=DM_CHANNEL)
 
 
 async def _timer(factory: Sessions) -> _Journey:
@@ -237,6 +250,7 @@ _JOURNEYS: dict[str, Callable[[Sessions], Awaitable[_Journey]]] = {
     "person's turn": _persons_turn,
     "turn with no grant": _grantless_turn,
     "helper's turn": _helper_turn,
+    "helper's turn in a DM": _dm_helper_turn,
     "timer": _timer,
     "watch firing in its own thread": _watch_firing,
     "watch report in its new thread": _report_in_new_thread,
@@ -402,6 +416,12 @@ _EXPECTED: dict[str, tuple[dict[str, object], dict[str, object], bool]] = {
         {"sub": "discord:user-1", "channel": "chan-1", "room": "team"},
         {"requester_platform_user_id": "user-1", "requester_kind": "routine",
          "requester_conversation": _CHANNEL_1},
+        False,
+    ),
+    "helper's turn in a DM": (
+        {"sub": "discord:user-1", "channel": DM_CHANNEL, "room": "dm"},
+        {"requester_platform_user_id": "user-1", "requester_kind": "routine",
+         "requester_conversation": {**_UNOPENED_DM, "channel_id": DM_CHANNEL}},
         False,
     ),
     "timer": (
@@ -598,7 +618,8 @@ def _signing_table() -> dict[str, dict[str, str | None]]:
 _ROWS = {
     "person's turn": "a person's live turn, with its grant",
     "turn with no grant": "any other turn the session runs, with a message (fallback)",
-    "helper's turn": "the same, with no message, in a channel or thread (fallback)",
+    "helper's turn": "the same, with no message, with a recorded channel (fallback)",
+    "helper's turn in a DM": "the same, with no message, with a recorded channel (fallback)",
     "timer": "another queued turn in its own thread",
     "watch firing in its own thread": "a watch firing in the watch's own thread",
     "watch report in its new thread": "a watch report in the new thread its firing opened",
@@ -610,10 +631,10 @@ _ROWS = {
 }
 _ENDED_ROWS = {
     "person's turn": "any other turn the session runs, with a message (fallback)",
-    "timer": "the same, with no message, in a channel or thread (fallback)",
-    "watch report in its owner's DM": "the same, with no message, in a DM (fallback)",
+    "timer": "the same, with no message, with a recorded channel (fallback)",
+    "watch report in its owner's DM": "the same, with no message and no recorded channel (fallback)",
     "channel routine": "anything else",
-    "DM routine": "the same, with no message, in a DM (fallback)",
+    "DM routine": "the same, with no message and no recorded channel (fallback)",
 }
 #: The rows no journey here takes, and the tests that send them through the relay.
 _ROWS_ELSEWHERE = {
