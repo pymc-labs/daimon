@@ -875,7 +875,7 @@ ENTRY: dict[str, tuple[Send, Code]] = {
     "credential-bytes": (on_mcp(b"x"), "bad_token"),
     "credential-number": (on_mcp(7), "bad_token"),
     "credential-list": (on_mcp(["x"]), "bad_token"),
-    "credential-str-subclass": (on_mcp(_Text("x")), "bad_token"),
+    "credential-str-subclass": (on_mcp(_Text(sign())), "bad_token"),
     "method-number": (on_mcp(sign(), 7), "bad_token"),
     "method-list": (on_mcp(sign(), [TOOL_CALL]), "bad_token"),
     "method-object": (on_mcp(sign(), {"method": TOOL_CALL}), "bad_token"),
