@@ -919,8 +919,13 @@ def build_identity_relay_route(
                 and platform in REQUESTER_PLATFORMS
                 and FOREIGN_HOME_CLAIM not in claims
             ):
-                async with sessionmaker() as db:
-                    routine = await routine_run(db, evidence, now=now, live=False)
+                # A routine run the relay verified is stamped from the row it verified, as
+                # its token is, whatever the routine was changed to since.
+                if caller is not None and caller.kind == "routine":
+                    routine = caller.routine
+                else:
+                    async with sessionmaker() as db:
+                        routine = await routine_run(db, evidence, now=now, live=False)
                 if routine is not None:
                     named, conversation, kind = (
                         routine.created_by_user_id,

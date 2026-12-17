@@ -23,7 +23,12 @@ import pytest
 from daimon.adapters.mcp import identity_relay
 from daimon.core import place_decision
 from daimon.core.errors import WatchFeatureUnreadable
-from daimon.core.mcp_identity import RelayBinding, generate_signing_key, routine_destination_key
+from daimon.core.mcp_identity import (
+    RelayBinding,
+    generate_signing_key,
+    routine_conversation,
+    routine_destination_key,
+)
 from daimon.core.stores import watches
 from daimon.core.stores.discord_raw_facts import Channel
 from daimon.core.stores.domain import FeatureTarget, Role, helper_thread_key
@@ -47,7 +52,9 @@ from .test_identity_relay import (
     _post,
     _relay,
     _routine,
+    _sent_meta,
     _token,
+    _tool_call,
     _Upstream,
 )
 from .test_identity_relay_room import GUILD, _routine_token, _spaces
@@ -524,3 +531,37 @@ async def test_a_routine_run_is_placed_only_under_the_revision_its_fire_began_wi
     assert (claims["channel"], claims["owner"], claims["room"]) == (
         "chan-1", "discord:user-1", "contained" if on else "team",
     ), claims  # fmt: skip
+
+
+async def test_a_routine_moved_during_the_decision_is_stamped_for_the_room_it_was_verified_in(
+    db_session_factory: Sessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A channel routine moved to another room while the switch is read, on a server that
+    takes the requester stamp: the token is `contained` and names the room the relay
+    verified, and the stamp names that room too, never the one the routine moved to."""
+    factory = db_session_factory
+    person, journey = await _world(factory, "channel routine", "on")
+    async with factory() as db:
+        (routine_id,) = (await db.execute(text("SELECT id FROM routines"))).scalars().all()
+        verified = await get_routine(db, routine_id, tenant_id=person.tenant_id)
+
+    async def then() -> None:
+        await _sql(factory, "UPDATE routines SET destination_id = 'chan-2'")
+
+    _after_the_switch(monkeypatch, then)
+    clock = lambda: dt.datetime.now(dt.UTC)  # noqa: E731
+    stamped = ALL.model_copy(update={"requester_meta": True})
+    claims, made, sent = await _signed(
+        factory, journey, clock=clock, monkeypatch=monkeypatch, server=stamped, body=_tool_call()
+    )
+    assert verified is not None
+    meta = _sent_meta(sent)
+    assert [type(d) for d in made] == [place_decision.Unplaced]
+    assert (claims["routine"], claims["channel"], claims["room"]) == (
+        str(routine_id), "chan-1", "contained",
+    ), claims  # fmt: skip
+    assert (meta["requester_kind"], meta["requester_platform_user_id"]) == ("routine", "user-1")
+    assert meta["requester_conversation"] == routine_conversation(verified)
+    assert meta["requester_conversation"] == {
+        "channel_id": "chan-1", "parent_channel_id": None, "place_type": "channel",
+    }  # fmt: skip
