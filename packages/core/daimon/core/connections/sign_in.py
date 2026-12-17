@@ -1,0 +1,128 @@
+"""A person signs in to a connection with their own account.
+
+The sign-in reuses the agent OAuth handshake (`daimon.core.mcp_oauth`). The connection stands
+where the agent would: its id is the flow's holder, so the grant lands in `connector_tokens`
+under this person, this connection and its address, and under nobody else.
+
+Unlike an agent's sign-in, nothing is attached to an agent and no pin applies: the grant is
+only stored. A flow is finished only while the connection still exists at the address it
+began with.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import uuid
+
+import httpx
+from cryptography.fernet import MultiFernet
+from daimon.core.connections.model import Person
+from daimon.core.credential_requests import mint_request_token
+from daimon.core.errors import DaimonError
+from daimon.core.mcp_oauth import begin_mcp_oauth_flow, exchange_authorization_code, start_url
+from daimon.core.mcp_oauth.complete import registered_client
+from daimon.core.mcp_oauth.connector_tokens import store_connector_grant
+from daimon.core.mcp_oauth.flow import refresh_scope
+from daimon.core.mcp_oauth.handshake import FLOW_TTL
+from daimon.core.stores import connections as connections_store
+from daimon.core.stores import credential_requests as requests_store
+from daimon.core.stores.connections import ConnectionRow
+from daimon.core.stores.domain import CredentialRequestRow, McpOAuthFlowRow
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+
+class ConnectionSignInRefusedError(DaimonError):
+    """The connection is gone or its address changed since the sign-in began; nothing is stored."""
+
+
+async def begin(
+    session: AsyncSession,
+    person: Person,
+    conn: ConnectionRow,
+    app_root_url: str,
+    now: dt.datetime,
+) -> str:
+    """The sign-in link for this person, valid ten minutes. Show it to them alone.
+
+    The caller has already decided that the person reaches `conn`.
+    """
+    if conn.tenant_id != person.tenant_id or conn.sign_in != "person":
+        raise ValueError("only a person's own sign-in to a connection of their workspace begins")
+    request = await requests_store.create_credential_request(
+        session,
+        token=mint_request_token(),
+        kind="mcp_oauth",
+        tenant_id=conn.tenant_id,
+        agent_id=conn.id,
+        account_id=person.account_id,
+        target=conn.name,
+        mcp_server_url=conn.url,
+        requester_platform_user_id=person.platform_user_id,
+        channel_id="",
+        expires_at=now + FLOW_TTL,
+        idempotency_key=uuid.uuid4(),
+        target_ma_agent_id=str(conn.id),
+        target_name=conn.name,
+        requested_work=None,
+        platform=person.platform,
+    )
+    spent = await requests_store.consume_credential_request(session, token=request.token, now=now)
+    assert spent is not None  # minted a line above, in this transaction
+    flow = await begin_mcp_oauth_flow(session, request=spent, app_root_url=app_root_url, now=now)
+    return start_url(app_root_url, state=flow.state)
+
+
+def is_connection_flow(request: CredentialRequestRow | None, flow: McpOAuthFlowRow) -> bool:
+    """Whether the flow is a connection's, from the request that began it: `begin` records the
+    connection's id where an agent's request records its agent's name."""
+    return request is not None and request.target_ma_agent_id == str(flow.agent_id)
+
+
+async def _connection_of(session: AsyncSession, flow: McpOAuthFlowRow) -> ConnectionRow | None:
+    """The connection the flow signs in to, if it still exists at the flow's address."""
+    conn = await connections_store.get_connection(
+        session, tenant_id=flow.tenant_id, connection_id=flow.agent_id
+    )
+    return (
+        conn
+        if conn is not None and conn.sign_in == "person" and conn.url == flow.mcp_server_url
+        else None
+    )
+
+
+async def complete(
+    http: httpx.AsyncClient,
+    *,
+    flow: McpOAuthFlowRow,
+    code: str,
+    fernet: MultiFernet,
+    now: dt.datetime,
+    session_factory: async_sessionmaker[AsyncSession],
+    configured_client: bool = False,
+) -> ConnectionRow:
+    """Exchange the code and store the person's grant; the flow row is already spent.
+
+    Raises `ConnectionSignInRefusedError`, storing nothing, if the connection changed or went
+    while the person was signing in.
+    """
+    client = registered_client(flow, fernet=fernet)
+    assert flow.token_endpoint is not None  # narrowed by registered_client
+    tokens = await exchange_authorization_code(
+        http,
+        token_endpoint=flow.token_endpoint,
+        code=code,
+        code_verifier=flow.code_verifier,
+        client=client,
+        redirect_uri=flow.redirect_uri,
+        resource=flow.resource,
+    )
+    if configured_client:
+        tokens = tokens.model_copy(update={"scope": refresh_scope(tokens.scope, flow.scope)})
+    async with session_factory() as session, session.begin():
+        conn = await _connection_of(session, flow)
+        if conn is None:
+            raise ConnectionSignInRefusedError("the connection changed during sign-in")
+        await store_connector_grant(
+            session, flow=flow, tokens=tokens, client=client, fernet=fernet, now=now
+        )
+    return conn

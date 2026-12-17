@@ -31,11 +31,14 @@ from daimon.core.config import (
     McpSettings,
     Settings,
 )
+from daimon.core.connections import sign_in as connection_sign_in
+from daimon.core.connections.model import Person
 from daimon.core.continuity.messages import ConfigurationChange
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_oauth import begin_mcp_oauth_flow
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores import connections as connections_store
 from daimon.core.stores import connector_tokens as connector_tokens_store
 from daimon.core.stores import credential_requests as requests_store
 from daimon.core.stores import mcp_oauth_flows as flows_store
@@ -786,3 +789,80 @@ async def test_start_names_the_configuration_when_a_configured_client_does_not_f
         "a token endpoint off the configured host is the operator's to fix, not a server "
         f"that cannot do sign-in; got {r.text}"
     )
+
+
+async def _seed_connection_flow(session: AsyncSession) -> tuple[McpOAuthFlowRow, uuid.UUID]:
+    tenant = await make_tenant(session)
+    account = await make_account(session, tenant=tenant)
+    conn = await connections_store.create_connection(
+        session,
+        tenant_id=tenant.id,
+        key="docs",
+        name="Docs",
+        url=_MCP_URL,
+        sign_in="person",
+        signed_server=None,
+        added_by=None,
+    )
+    link = await connection_sign_in.begin(
+        session, Person(tenant.id, account.id, "discord", "requester-1", "g-1"), conn, _ROOT, _NOW
+    )
+    flow = await flows_store.get_flow(session, state=parse_qs(urlparse(link).query)["state"][0])
+    assert flow is not None
+    return flow, conn.id
+
+
+async def test_a_connection_sign_in_finishes_under_an_agent_pin_and_touches_no_agent(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A pin rule has no agent to judge here (it would refuse every member), and a connection
+    attaches nothing: the grant is stored for the person and Managed Agents is never called."""
+    from daimon.core.access_policy import TenantAccessPolicy
+    from daimon.core.stores.access_policy import set_access_policy
+
+    flow, _ = await _seed_connection_flow(db_session)
+    await set_access_policy(
+        db_session,
+        tenant_id=flow.tenant_id,
+        policy=TenantAccessPolicy(agent_channel_pins={"daimon": ("C_PINNED",)}),
+    )
+    await db_session.commit()
+    app = _app(
+        db_session_factory,
+        anthropic=build_fake_anthropic(MARouter().dispatch),
+        transport=_notion([]),
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.get(f"/oauth/mcp/start?state={flow.state}")
+        done = await client.get(f"/oauth/mcp/callback?code=code123&state={flow.state}")
+
+    assert done.status_code == 200 and "Signed in to Docs" in done.text, done.text
+    (grant,) = await _grants(db_session_factory, flow)
+    assert grant.server_url == _MCP_URL and grant.agent_id == flow.agent_id
+
+
+async def test_a_connection_removed_while_signing_in_stores_no_grant(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    flow, connection_id = await _seed_connection_flow(db_session)
+    await connections_store.delete_connection(
+        db_session, tenant_id=flow.tenant_id, connection_id=connection_id
+    )
+    await db_session.commit()
+    app = _app(
+        db_session_factory,
+        anthropic=build_fake_anthropic(MARouter().dispatch),
+        transport=_notion([]),
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.get(f"/oauth/mcp/start?state={flow.state}")
+        done = await client.get(f"/oauth/mcp/callback?code=code123&state={flow.state}")
+
+    assert "Nothing was signed in" in done.text, done.text
+    assert not await _grants(db_session_factory, flow), "no grant is stored"
