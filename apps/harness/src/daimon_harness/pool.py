@@ -671,19 +671,34 @@ def create_pool_apps(
     return host, conversations
 
 
+def socket_groups(docker_socket: Path | None) -> list[int]:
+    """The one group the manager keeps: the Docker socket's. Group 0 is refused, because the
+    manager would stay in group root after dropping root."""
+    if docker_socket is None:
+        return []
+    gid = docker_socket.stat().st_gid
+    if gid == 0:
+        raise RuntimeError(
+            f"the Docker socket {docker_socket} belongs to group 0 (root), which would leave the "
+            "pool manager in group root; give the socket its own group, such as docker"
+        )
+    return [gid]
+
+
 def become_service(config: PoolConfig, home: Path, docker_socket: Path | None) -> bytes:
     """Root's part of start-up, then the drop. Makes the manager's directories (service UID,
     0700), loads the pool secret, and switches to the service UID with the Docker socket's group
     as its only group. Changing every UID away from 0 clears all capabilities."""
     if os.geteuid() != 0:
         raise RuntimeError("the pool manager starts as root")
+    groups = socket_groups(docker_socket)
     secret = load_secret(home / "pool" / "secret")
     shared, conv = config.run_root / "shared", config.run_root / "conv"
     for directory in (home, shared, conv, config.checkpoint_root):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chown(directory, SERVICE_UID, SERVICE_UID)
         directory.chmod(0o700)
-    os.setgroups([docker_socket.stat().st_gid] if docker_socket else [])
+    os.setgroups(groups)
     os.setresgid(SERVICE_UID, SERVICE_UID, SERVICE_UID)
     os.setresuid(SERVICE_UID, SERVICE_UID, SERVICE_UID)
     if can_switch_uid():

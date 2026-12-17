@@ -34,6 +34,7 @@ from daimon_harness.pool import (
     container_env,
     create_pool_apps,
     passed_environment,
+    socket_groups,
 )
 from daimon_harness.pool_keys import derive, load_secret
 from daimon_harness.pool_runtime import CONV_TARGET, FakeRuntime, Limits
@@ -772,6 +773,24 @@ def test_the_pool_secret_is_made_once_and_tokens_are_scoped(root: Path) -> None:
         derive(secret, "harness", KEY, "n2"),
     }
     assert len(tokens) == 4, "purpose, key and nonce each change the token"
+
+
+class _Socket(type(Path())):  # pyright: ignore[reportUntypedBaseClass]
+    """A Docker socket path whose group is `gid`."""
+
+    gid = 0
+
+    def stat(self, **_: bool) -> os.stat_result:  # pyright: ignore[reportIncompatibleMethodOverride]
+        return os.stat_result((0o140660, 1, 1, 1, 0, self.gid, 0, 0, 0, 0))
+
+
+def test_the_manager_keeps_the_docker_sockets_group_unless_it_is_root() -> None:
+    socket = _Socket("/var/run/docker.sock")
+    socket.gid = 998
+    assert socket_groups(socket) == [998] and socket_groups(None) == []
+    socket.gid = 0
+    with pytest.raises(RuntimeError, match="group 0"):
+        socket_groups(socket)
 
 
 def test_pool_settings_come_from_the_environment() -> None:
