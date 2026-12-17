@@ -48,7 +48,7 @@ accepted, whatever the header names. To rotate without downtime the server holds
 the new public key at once, then drops the old one; its tokens are then refused.
 
 **Claims.** The claims are an exact set for each route: a claim missing, or one outside the
-set, refuses the token. Claims are read as strict JSON (no repeated key, no `NaN`).
+set, refuses the token. Claims are read as strict JSON (section 3).
 
 | Route | Claims |
 |---|---|
@@ -82,8 +82,9 @@ spaces, UTF-8, no `NaN` or `Infinity`.
 
 **Strict.** The document is one JSON object. Every key below is required, and no other key is
 read anywhere: an unknown key is refused, not ignored. The one exception is a Space's
-`settings`, an object whose contents are the server's own. A repeated key, `NaN`, a value of
-the wrong JSON type and a malformed identifier are refused. `v` must be exactly the integer 2;
+`settings`, an object whose contents are the server's own. A repeated key, `NaN`, `Infinity`,
+a number too large to be finite (`1e400`), a value of the wrong JSON type and a malformed
+identifier are refused, inside `settings` too. `v` must be exactly the integer 2;
 anything else, or no `v`, is refused as an unknown version.
 
 ```
@@ -176,7 +177,8 @@ op = base64url_no_padding( SHA-256( UTF-8 of "<server>\n<tool>\n<arguments strin
 `daimon/arguments` string exactly as received. The server:
 
 1. requires the string, hashes it as above and compares the result with `op` in constant time;
-2. parses it as strict JSON (no repeated key, no `NaN` or `Infinity`) and requires one object;
+2. parses it as strict JSON (section 3: no repeated key, no `NaN`, `Infinity` or number too
+   large to be finite) and requires one object;
 3. RUNS THE TOOL ON THE PARSED STRING. Whatever `params.arguments` held is replaced by it before
    the tool's schema is checked. Nothing is compared between two copies of the arguments, so
    no language's number rules can disagree. A server whose parser loses big integers parses

@@ -168,13 +168,16 @@ def test_an_impossible_or_malformed_document_is_refused(wire: dict[str, Any]) ->
 
 
 def test_the_document_text_has_one_meaning() -> None:
-    """Section 3: no repeated key, no NaN or Infinity, even inside settings."""
+    """Section 3: no repeated key, no NaN or Infinity, even inside settings, nor a number too
+    large to be finite."""
     text = text_of(_valid())
     for changed in (
         text.replace('"v":2', '"v":2,"v":2'),
         text.replace('"folders":["a"]', '"folders":["a"],"folders":[]'),
         text.replace('["a"]', "[NaN]"),
         text.replace('["a"]', "[Infinity]"),
+        text.replace('["a"]', "[1e400]"),
+        text.replace('["a"]', "[-1e400]"),
         "[" * 5000 + "]" * 5000,
     ):
         assert refusal(changed) == "document_unreadable", changed[:60]

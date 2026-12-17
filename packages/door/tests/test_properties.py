@@ -605,8 +605,30 @@ def test_a_card_write_runs_only_for_exactly_this_call_and_only_on_the_signed_arg
 
 @pytest.mark.parametrize(
     "text",
-    ['{"a":1,"a":2}', '{"n":NaN}', '{"n":Infinity}', "[1]", "1", "not json", "[" * 5000, "\ud800"],
-    ids=["repeated-key", "nan", "infinity", "list", "number", "not-json", "unclosed", "surrogate"],
+    [
+        '{"a":1,"a":2}',
+        '{"n":NaN}',
+        '{"n":Infinity}',
+        '{"n":1e400}',
+        '{"n":-1e400}',
+        "[1]",
+        "1",
+        "not json",
+        "[" * 5000,
+        "\ud800",
+    ],
+    ids=[
+        "repeated-key",
+        "nan",
+        "infinity",
+        "overflow",
+        "negative-overflow",
+        "list",
+        "number",
+        "not-json",
+        "unclosed",
+        "surrogate",
+    ],
 )
 def test_a_signed_arguments_string_that_is_not_one_plain_object_never_runs(text: str) -> None:
     try:

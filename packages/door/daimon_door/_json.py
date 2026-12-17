@@ -11,10 +11,16 @@ type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, J
 
 
 def strict_json(text: str) -> JsonValue:
-    """`text` as JSON with no repeated key and no NaN or Infinity. Raises `ValueError`
-    otherwise, and for a nesting deeper than this machine's reader goes."""
+    """`text` as JSON with no repeated key, no NaN or Infinity, and no number too large to be
+    finite (`1e400`). Raises `ValueError` otherwise, and for a nesting deeper than this
+    machine's reader goes."""
     try:
-        return json.loads(text, object_pairs_hook=_no_repeats, parse_constant=_no_constant)
+        return json.loads(
+            text,
+            object_pairs_hook=_no_repeats,
+            parse_constant=_no_constant,
+            parse_float=_finite,
+        )
     except RecursionError:
         raise ValueError("nested too deep") from None
 
@@ -50,6 +56,13 @@ def _no_repeats(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
     if len(found) != len(pairs):
         raise ValueError("a repeated key")
     return found
+
+
+def _finite(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"{text} is too large to be a finite number")
+    return value
 
 
 def _no_constant(name: str) -> NoReturn:
