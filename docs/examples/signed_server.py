@@ -37,6 +37,7 @@ from daimon_door import (
     Placed,
     Refused,
     SpentIds,
+    request_method,
     write_result,
 )
 
@@ -148,20 +149,20 @@ def call(door: Door, identity: Identity, params: dict[str, JsonValue]) -> Result
 
 async def respond(door: Door, authorization: str, body: bytes) -> tuple[int, Result | None]:
     """One request to the server: its HTTP status and answer."""
+    method, _ = request_method(body)  # as written; "" when the body names none
+    try:  # every request, not only tool calls; a body with no method is checked as no tool call
+        identity = await door.token(authorization, method)
+    except Refused:
+        return 401, {"error": "The signed identity was not accepted."}
     try:
         message: JsonValue = json.loads(body)
     except (ValueError, RecursionError):  # not JSON, or deeper than this machine's reader goes
         message = None
-    method = message.get("method") if isinstance(message, dict) else None
-    try:  # every request, not only tool calls; a body with no method is checked as no tool call
-        identity = await door.token(authorization, method if isinstance(method, str) else "")
-    except Refused:
-        return 401, {"error": "The signed identity was not accepted."}
-    if not isinstance(message, dict) or not isinstance(params := message.get("params", {}), dict):
+    if not method or not isinstance(message, dict):
+        return 400, {"error": "The request is not JSON-RPC."}
+    if not isinstance(params := message.get("params", {}), dict):
         return 400, {"error": "The request is not JSON-RPC."}
     request_id = message.get("id")
-    if not isinstance(method, str):
-        return 400, {"error": "The request is not JSON-RPC."}
     result: Result
     if method == "tools/call":
         result = call(door, identity, params)

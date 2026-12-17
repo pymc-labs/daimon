@@ -17,8 +17,9 @@ It makes the checks that are the same for every server, and nothing that is a se
     erasure = await door.erasure(authorization, body)
 
 The HTTP route decides the check. `door.token` runs on every MCP request, with the request's
-JSON-RPC method as a plain string (`""` when the body names none); `door.call` takes the identity
-it returned for that same request. `door.erasure` runs alone on an erasure request.
+JSON-RPC method as a plain string (`""` when the body names none; `request_method` reads it from
+the body); `door.call` takes the identity it returned for that same request. `door.erasure` runs
+alone on an erasure request.
 
 Each raises `Refused`, whose `code` says why and whose `stage` says how to answer. The contract is
 `CONTRACT.md` beside its examples (`daimon/testing/door_fixtures/` in the Daimon repository).
@@ -56,6 +57,7 @@ from daimon_door._door import (
     MemorySpentIds,
     SpentIds,
     key_id,
+    request_method,
     write_result,
 )
 from daimon_door._json import JsonValue
@@ -96,5 +98,6 @@ __all__ = [
     "document_text",
     "key_id",
     "read_document",
+    "request_method",
     "write_result",
 ]

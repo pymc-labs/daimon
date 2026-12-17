@@ -25,7 +25,6 @@ in one table every process shares (`daimon_door.SpentIds`).
 
 from __future__ import annotations
 
-import json
 import os
 import time
 from collections.abc import Callable, Sequence
@@ -40,6 +39,7 @@ from daimon_door import (
     Placed,
     Refused,
     SpentIds,
+    request_method,
     write_result,
 )
 from fastmcp import FastMCP
@@ -120,7 +120,7 @@ class RequestMethod:
         except ClientDisconnect:
             return
         body = bytes(data)
-        method, null_meta = _request_method(body)
+        method, null_meta = request_method(body)
         # FastMCP reads a null `_meta` as none; `DoorMiddleware` hands `Door.call` what was sent.
         Request(scope).state.null_meta = null_meta
         sent = False
@@ -137,20 +137,6 @@ class RequestMethod:
             await self.app(scope, replay, send)
         finally:
             METHOD.reset(reset)
-
-
-def _request_method(body: bytes) -> tuple[str, bool]:
-    """The JSON-RPC method `body` names, as written (`""` for none, a batch or unreadable JSON),
-    and whether its `params._meta` is an explicit null."""
-    try:
-        message = json.loads(body)
-    except (ValueError, RecursionError):
-        return "", False
-    if not isinstance(message, dict):
-        return "", False
-    method, params = message.get("method"), message.get("params")
-    null_meta = isinstance(params, dict) and "_meta" in params and params["_meta"] is None
-    return (method if isinstance(method, str) else ""), null_meta
 
 
 class DoorMiddleware(Middleware):

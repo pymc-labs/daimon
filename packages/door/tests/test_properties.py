@@ -49,6 +49,7 @@ from daimon_door import (
     _door,
     _json,
     key_id,
+    request_method,
     write_result,
 )
 from hypothesis import assume, example, given
@@ -1183,6 +1184,50 @@ def test_invalid_entry_values_are_refused_without_another_exception(send: Send, 
     anything is verified or spent: a credential or method that is not a plain string, an
     erasure body that is not bytes, and a call without an identity and a params mapping."""
     assert sent(send) == refused(code)
+
+
+# --- the request's method ---------------------------------------------------------------------
+
+CALL = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"x"'
+BODIES: dict[str, tuple[bytes, tuple[str, bool]]] = {
+    # A request body, and its method and whether its `_meta` is an explicit null.
+    "a-tool-call": (CALL + b"}}", ("tools/call", False)),
+    "initialize": (b'{"jsonrpc":"2.0","id":1,"method":"initialize"}', ("initialize", False)),
+    "spaces-kept": (b'{"method":" tools/call "}', (" tools/call ", False)),
+    "case-kept": (b'{"method":"Tools/Call"}', ("Tools/Call", False)),
+    "non-ascii-kept": ('{"method":"tools/c\u00e4ll"}'.encode(), ("tools/c\u00e4ll", False)),
+    "an-empty-method": (b'{"method":""}', ("", False)),
+    "no-method": (b'{"params":{}}', ("", False)),
+    "a-null-method": (b'{"method":null}', ("", False)),
+    "a-number-method": (b'{"method":7}', ("", False)),
+    "a-batch": (b"[" + CALL + b"}}]", ("", False)),
+    "not-an-object": (b'"tools/call"', ("", False)),
+    "not-json": (b"{", ("", False)),
+    "empty": (b"", ("", False)),
+    "not-utf-8": (b'{"method":"tools/call\xff"}', ("", False)),
+    "utf-16": ('{"method":"tools/call"}'.encode("utf-16"), ("", False)),
+    "a-repeated-key": (b'{"method":"tools/list","method":"tools/call"}', ("", False)),
+    "nan": (CALL + b',"arguments":{"n":NaN}}}', ("", False)),
+    "too-deep": (CALL + b',"arguments":' + b"[" * DEEP + b"]" * DEEP + b"}}", ("", False)),
+    "null-meta": (CALL + b',"_meta":null}}', ("tools/call", True)),
+    "an-empty-meta": (CALL + b',"_meta":{}}}', ("tools/call", False)),
+    "null-params": (b'{"method":"tools/call","params":null}', ("tools/call", False)),
+    "null-meta-without-a-method": (b'{"params":{"_meta":null}}', ("", True)),
+}
+"""What a request body names, read by the package's one JSON rule: the method exactly as
+written or `""`, and an explicit null `_meta` kept apart from an absent one."""
+
+
+@pytest.mark.parametrize(("body", "expected"), BODIES.values(), ids=BODIES.keys())
+def test_request_method_preserves_the_method_and_explicit_null_meta(
+    body: bytes, expected: tuple[str, bool]
+) -> None:
+    """Section 2: the method `Door.token` checks is the one the body names, never trimmed or
+    changed; a body that names none readably gives `""`, so a tool call's token is refused on
+    it. Section 4: an explicit null `_meta` is told apart from an absent one."""
+    method, null_meta = request_method(body)
+    assert (method, null_meta) == expected, "the method as written, and null kept apart"
+    assert type(method) is str, "a plain string, as Door.token takes"
 
 
 # --- the document at the call ------------------------------------------------------------------

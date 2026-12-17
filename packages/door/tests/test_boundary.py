@@ -72,7 +72,7 @@ def test_the_scan_flags_daimon_and_passes_the_token_library() -> None:
 PUBLIC = {
     # The receiver.
     "Door", "Identity", "Call", "Erasure", "SpentIds", "MemorySpentIds", "key_id",
-    "write_result", "UNCONFIRMED", "Refused", "Code", "Stage",
+    "write_result", "UNCONFIRMED", "Refused", "Code", "Stage", "request_method",
     # The one model of audience document version 2, for Daimon's signer and a server's tests.
     "VERSION", "Document", "Caller", "LiveCaller", "Person", "Operation", "Read", "CardWrite",
     "Place", "Off", "Unreadable", "Unplaced", "Placed", "PlaceKind", "Evidence", "Space",

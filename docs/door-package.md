@@ -92,9 +92,28 @@ oversized chunk is received before it is refused. They stop on an oversized uplo
 disconnect. If your framework needs the body to find the method, bound the read,
 check the token before dispatch and pass the accepted bytes to the framework unchanged.
 
+`request_method(body)` reads the method from the body bytes exactly as written (`""` when the
+body names none), and whether its `params._meta` is an explicit null.
+
 For FastMCP, copy `behind_the_door` together with its HTTP middleware, bearer verifier and tool
-middleware. The HTTP middleware reads the method, the bearer verifier checks every request, and
-the tool middleware checks every call before the tool runs.
+middleware. They work in this order:
+
+1. Your `TokenVerifier`'s `get_middleware()` returns the body limit and the method reader (one
+   middleware in the example, `RequestMethod`), then `*super().get_middleware()`.
+2. The body limit counts the bytes as they arrive. Past the limit it answers HTTP 413, before
+   any token is checked.
+3. The method reader passes the bounded body to `request_method` and keeps the method and the
+   null `_meta` fact for this request only, clearing the method in `finally`.
+4. FastMCP takes one `Bearer ` off the header before your verifier sees it, so the verifier puts
+   one back. It calls `door.token` with the method on every request.
+5. FastMCP is handed the accepted body bytes once, unchanged, and then whatever the client sends
+   next. A client that leaves during the upload gets no answer.
+6. The tool middleware calls `door.call` before the tool runs, with `"_meta": None` when the
+   request sent a null `_meta`. The tool runs on `call.arguments`, and the checked document is
+   cleared in `finally`.
+
+A body limit passed only to `http_app` comes too late for this read: FastMCP adds that
+middleware after its bearer check.
 
 ## What your server decides
 

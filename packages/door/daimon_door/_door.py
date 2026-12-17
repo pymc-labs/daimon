@@ -179,6 +179,27 @@ def write_result(
     return result
 
 
+def request_method(body: bytes) -> tuple[str, bool]:
+    """The JSON-RPC method of an MCP request's `body`, and whether its `params._meta` is
+    explicitly null.
+
+    The method is returned exactly as written, never trimmed: pass it to `Door.token`. It is
+    `""` when the body names no method that can be read: the body is not strict UTF-8 JSON (the
+    package's one JSON rule), is a batch or not an object, or its `method` is not a string. The
+    second value is true only when `params` holds `_meta` and it is null, never when `_meta` is
+    absent: a framework that reads both as none can then pass `"_meta": None` to `Door.call`,
+    which refuses it (`bad_call`)."""
+    try:
+        message = strict_json(body.decode("utf-8"))
+    except ValueError:  # not UTF-8, not strict JSON, or nested deeper than the reader goes
+        return "", False
+    if not isinstance(message, dict):
+        return "", False
+    method, params = message.get("method"), message.get("params")
+    null_meta = isinstance(params, dict) and "_meta" in params and params["_meta"] is None
+    return (method if isinstance(method, str) else ""), null_meta
+
+
 class Door:
     """The receiving side of Daimon's door for one server.
 
