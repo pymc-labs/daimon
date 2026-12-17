@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 import httpx
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections.model import Person
-from daimon.core.connections.personal_route import NotYetRoute, PersonalRoute
+from daimon.core.connections.personal_route import NOT_SET_UP_TEXT, NotYetRoute, PersonalRoute
 from daimon.core.connections.upstream import Refused, UpstreamDeps, open_upstream
 from daimon.core.mcp_identity import encode_seed, generate_signing_key
 from daimon.core.mcp_tool_call import McpToolSession
@@ -57,7 +57,7 @@ def _deps(route: PersonalRoute) -> UpstreamDeps:
 async def test_a_door_connection_is_refused_until_personal_sign_in_exists() -> None:
     async with AsyncExitStack() as stack:
         refused = await open_upstream(_deps(NotYetRoute()), PERSON, DOOR, stack=stack)
-    assert refused == Refused("Door sign-in is not set up yet.")
+    assert refused == Refused(NOT_SET_UP_TEXT)
     assert (
         await NotYetRoute().spaces_servers(async_sessionmaker[AsyncSession](), PERSON, now=NOW)
         is None

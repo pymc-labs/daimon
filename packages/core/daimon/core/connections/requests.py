@@ -130,7 +130,7 @@ async def add(
             return Refused("Only an admin can add this kind of connection. Ask an admin.")
         entry = next((s for s in deps.identity.servers if s.name == signed_server), None)
         if entry is None:
-            return Refused("This server is not set up for connections. Ask an operator.")
+            return Refused("This server is not set up for connections. Ask whoever runs Daimon.")
         if sign_in == "signed":
             try:
                 direct_claims(entry, actor.person)

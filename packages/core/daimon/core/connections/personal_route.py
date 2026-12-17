@@ -18,7 +18,7 @@ from daimon.core.mcp_tool_call import McpToolSession
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 #: What a door connection is refused with while personal sign-in is not set up.
-NOT_SET_UP_TEXT = "Door sign-in is not set up yet."
+NOT_SET_UP_TEXT = "This connection's sign-in is not set up yet. Ask whoever runs Daimon."
 
 
 class NotSetUp(Exception):

@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 NIL_AGENT: Final = str(uuid.UUID(int=0))
 
-NO_DIRECT_CALLS: Final = "This server does not take direct calls. Ask an operator."
+NO_DIRECT_CALLS: Final = "This server is not open to coding tools here. Ask whoever runs Daimon."
 
 Clock = Callable[[], datetime]
 
