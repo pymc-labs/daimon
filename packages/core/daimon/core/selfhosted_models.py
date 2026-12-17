@@ -47,7 +47,7 @@ CATALOG_TTL = timedelta(hours=6)
 """A row older than this is not offered: its price may no longer hold."""
 
 _SELFHOSTED: Provider = LOOP.provider
-_TOKEN_PREFIX = "DAIMON_SELFHOSTED__HARNESS_TOKEN_"
+TOKEN_PREFIX = "DAIMON_SELFHOSTED__HARNESS_TOKEN_"
 _MODEL_ID = re.compile(r"[a-z0-9-]+/[^\s\x00-\x1f\x7f]+|[^\s\x00-\x1f\x7f/]+")
 _INPUT_KINDS = frozenset({"text", "image", "file", "audio", "video"})
 _INT_MAX = 2**31 - 1
@@ -172,7 +172,7 @@ async def _harness(
         or config.session_pool
         or harness_origin(config.harness_url) != setup.harness_origin
         or config.auth_ref != setup.auth_ref
-        or not setup.auth_ref.startswith(_TOKEN_PREFIX)
+        or not setup.auth_ref.startswith(TOKEN_PREFIX)
     ):
         raise CatalogRefreshFailed("harness_auth_refused")
     token = environ.get(setup.auth_ref, "")
@@ -184,6 +184,43 @@ async def _harness(
         )
     except ValueError:
         raise CatalogRefreshFailed("harness_auth_refused") from None
+
+
+async def read_models(transport: DirectTransport) -> ModelsResponse:
+    """The harness's current model list; `CatalogRefreshFailed` when it cannot serve a fresh one."""
+    try:
+        listed = ModelsResponse.model_validate(
+            await transport.request_sessionless("GET", "/v0/models")
+        )
+    except ProviderError as error:
+        raise CatalogRefreshFailed(f"harness_{error.category}") from error
+    except ValidationError:
+        raise CatalogRefreshFailed("models_malformed") from None
+    if listed.stale:
+        raise CatalogRefreshFailed("models_stale")
+    return listed
+
+
+def catalog_rows(
+    listed: ModelsResponse, *, tenant_id: uuid.UUID, environment_id: str, now: datetime
+) -> dict[str, SelfHostedModelRow]:
+    """The rows to store for a model list, by id; an entry that cannot be offered is logged."""
+    rows: dict[str, SelfHostedModelRow] = {}
+    for entry in listed.models:
+        try:
+            if entry.id in rows:
+                raise ValueError("id_repeated")
+            rows[entry.id] = catalog_row(
+                entry, tenant_id=tenant_id, environment_id=environment_id, now=now
+            )
+        except ValueError as skipped:
+            log.info(
+                "selfhosted.catalog_item_skipped",
+                tenant_id=str(tenant_id),
+                model_id=entry.id[:200],
+                reason=str(skipped),
+            )
+    return rows
 
 
 async def refresh_catalog(
@@ -200,31 +237,12 @@ async def refresh_catalog(
     reached safely, fails, or serves a list it could not refresh itself.
     """
     transport = await _harness(sessions, setup, http, environ)
-    try:
-        listed = ModelsResponse.model_validate(
-            await transport.request_sessionless("GET", "/v0/models")
-        )
-    except ProviderError as error:
-        raise CatalogRefreshFailed(f"harness_{error.category}") from error
-    except ValidationError:
-        raise CatalogRefreshFailed("models_malformed") from None
-    if listed.stale:
-        raise CatalogRefreshFailed("models_stale")
-    rows: dict[str, SelfHostedModelRow] = {}
-    for entry in listed.models:
-        try:
-            if entry.id in rows:
-                raise ValueError("id_repeated")
-            rows[entry.id] = catalog_row(
-                entry, tenant_id=setup.tenant_id, environment_id=setup.environment_id, now=now
-            )
-        except ValueError as skipped:
-            log.info(
-                "selfhosted.catalog_item_skipped",
-                tenant_id=str(setup.tenant_id),
-                model_id=entry.id[:200],
-                reason=str(skipped),
-            )
+    rows = catalog_rows(
+        await read_models(transport),
+        tenant_id=setup.tenant_id,
+        environment_id=setup.environment_id,
+        now=now,
+    )
     async with sessions() as session, session.begin():
         await selfhosted_catalog.replace_models(
             session,
