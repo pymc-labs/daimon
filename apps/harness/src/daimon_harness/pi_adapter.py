@@ -26,7 +26,7 @@ from mux.drivers.selfhosted.wire import ImagePart, ModelEntry, Part, TextPart, T
 from pydantic import JsonValue
 
 from .catalog import DEFAULT_CONTEXT_WINDOW, Catalog, ModelsUnavailableError
-from .errors import HarnessError
+from .errors import HarnessError, ToolErrorResult
 from .model_adapter import placeholder
 from .outputs import outputs_note
 from .pi_history import (
@@ -46,8 +46,8 @@ from .providers import (
     upstream_model,
 )
 from .relay import ModelRelay, settle, upstream_transport
-from .runtime import PendingInput, TurnContext
-from .tools import HarnessTool, harness_tools
+from .runtime import PendingInput, TurnContext, thread_emit
+from .tools import HarnessTool, delegate_tool, harness_tools
 
 PI_VERSION = "1.10.0"
 # Outside the tool range (10001-60000), next to the export UID and the proc GID.
@@ -487,63 +487,96 @@ class PiModelAdapter:
             )
             relay = ModelRelay(client, self.auth)
             await stack.enter_async_context(relay.serve())
-            # One grant per turn: the capability pi holds is good for this model only.
-            capability = relay.grant(
-                provider,
-                upstream,
-                context.emit,
-                request.model,
-                routing=request.routing,
-                web_search=request.web_search,
-            )
             system = "\n\n".join(
                 (request.instructions, outputs_note(context.work), await context.skills())
             )
-            files = pi_files(
-                pi_models(provider, entry, relay.base_url(provider), capability),
-                bridge_manifest(context.work, tools.values()),
-                system,
-            )
-            with process_directory(self.root, files, self.uid, history) as directory:
-                argv = pi_argv(directory, provider.id, upstream, request.effort)
-                pi = await PiProcess.start(self.binary, directory, argv, self.uid)
-                try:
-                    last = await self.converse(context, pi, tools)
-                except asyncio.CancelledError:
-                    # Cancel or deadline: the turn ends interrupted, whatever the relay saw.
-                    await settle(self.abort(pi))
-                    raise
-                finally:
-                    await settle(self.close(pi))
-                if relay.failure is not None:
-                    raise relay.failure
-                if last.get("stopReason") == "error":
-                    raise HarnessError("model_failed", "The model answered with an error")
-                if last.get("stopReason") == "aborted":
-                    raise HarnessError("pi_protocol", "pi aborted a turn nobody stopped")
-                session = directory / "session.jsonl"
-                if not session.is_file():
-                    raise HarnessError("pi_history", "pi wrote no session file")
-                return from_jsonl(session.read_bytes())
+
+            async def launch(
+                thread_id: str | None,
+                prompt: Message,
+                granted: Mapping[str, HarnessTool],
+                history: list[JsonValue],
+            ) -> tuple[Message, list[JsonValue]]:
+                """One pi process on the turn's model and prompt with its own grant, good for
+                this model and thread only: its last message and, for the main thread, its
+                session."""
+                capability = relay.grant(
+                    provider,
+                    upstream,
+                    thread_emit(context.emit, thread_id),  # the relay runs in its own tasks
+                    request.model,
+                    routing=request.routing,
+                    web_search=request.web_search,
+                )
+                files = pi_files(
+                    pi_models(provider, entry, relay.base_url(provider), capability),
+                    bridge_manifest(context.work, granted.values()),
+                    system,
+                )
+                with process_directory(self.root, files, self.uid, history) as directory:
+                    argv = pi_argv(directory, provider.id, upstream, request.effort)
+                    pi = await PiProcess.start(self.binary, directory, argv, self.uid)
+                    try:
+                        last = await self.converse(context, pi, granted, prompt, thread_id)
+                    except asyncio.CancelledError:
+                        # Cancel or deadline: the turn ends interrupted, whatever the relay saw.
+                        await settle(self.abort(pi))
+                        raise
+                    finally:
+                        await settle(self.close(pi))
+                    if relay.failure is not None:
+                        raise relay.failure
+                    if last.get("stopReason") == "error":
+                        raise HarnessError("model_failed", "The model answered with an error")
+                    if last.get("stopReason") == "aborted":
+                        raise HarnessError("pi_protocol", "pi aborted a turn nobody stopped")
+                    if thread_id is not None:
+                        return last, []  # a worker's session is discarded
+                    session = directory / "session.jsonl"
+                    if not session.is_file():
+                        raise HarnessError("pi_history", "pi wrote no session file")
+                    return last, from_jsonl(session.read_bytes())
+
+            if request.workers is not None and context.permission("delegate") != "deny":
+                helpers = dict(tools)  # a worker gets every tool but `delegate`
+
+                async def worker(thread_id: str, task: str) -> str:
+                    try:
+                        last, _ = await launch(thread_id, {"message": task}, helpers, [])
+                    except HarnessError as error:
+                        if relay.failure is not None:
+                            raise  # an unmetered request fails the turn: stop every worker
+                        raise ToolErrorResult(str(error)) from None
+                    return message_text(last)
+
+                tools["delegate"] = delegate_tool(context, request.workers.max_parallel, worker)
+            _, entries = await launch(None, pi_message(request.input), tools, history)
+            return entries
         raise AssertionError("unreachable")
 
     async def converse(
-        self, context: TurnContext, pi: PiProcess, tools: Mapping[str, HarnessTool]
+        self,
+        context: TurnContext,
+        pi: PiProcess,
+        tools: Mapping[str, HarnessTool],
+        initial: Message,
+        thread_id: str | None = None,
     ) -> Message:
         """Prompt pi, map its events to harness events and answer its tool calls until it
         settles with no steer input left. Returns the last assistant message.
 
-        Steer inputs reach pi as they arrive; one is delivered when pi starts its user message.
-        pi keeps a steer that came as it settled for a later prompt, so it is cleared and
-        prompted again here; an input pi never took stays undelivered.
+        Steer inputs reach the main thread's pi as they arrive; one is delivered when pi starts
+        its user message. pi keeps a steer that came as it settled for a later prompt, so it is
+        cleared and prompted again here; an input pi never took stays undelivered. A worker
+        (`thread_id`) takes no steer input.
         """
         request = context.request
-        initial = pi_message(request.input)
+        steers = context.inputs if thread_id is None else asyncio.Queue[PendingInput]()
         await pi.command({"type": "prompt", **initial})
         # Each prompt sent and not yet started: its text and the inputs it delivers.
         prompts: list[tuple[JsonValue, list[PendingInput]]] = [(initial["message"], [])]
         sent: list[PendingInput] = []  # steers pi holds and has not started
-        forwarder = asyncio.create_task(self.forward(context, pi, sent))
+        forwarder = asyncio.create_task(self.forward(steers, pi, sent))
         count, message_id, last = 0, "", cast(Message, {})
         calls: set[str] = set()
         try:
@@ -558,7 +591,7 @@ class PiModelAdapter:
                     retry = pi_message([part for item in again for part in item.parts])
                     prompts.append((retry["message"], again))
                     await pi.command({"type": "prompt", **retry})
-                    forwarder = asyncio.create_task(self.forward(context, pi, sent))
+                    forwarder = asyncio.create_task(self.forward(steers, pi, sent))
                 elif kind == "message_start" and message.get("role") == "user":
                     text = message_text(message)
                     match = next((i for i, (t, _) in enumerate(prompts) if t == text), None)
@@ -567,7 +600,7 @@ class PiModelAdapter:
                         await context.deliver(item.input_id)
                 elif kind == "message_start" and message.get("role") == "assistant":
                     count += 1
-                    message_id = f"{request.turn_id}:main:{count}"
+                    message_id = f"{request.turn_id}:{thread_id or 'main'}:{count}"
                 elif kind == "message_update":
                     # Thinking deltas are dropped: the wire has no reasoning events.
                     update = event.get("assistantMessageEvent")
@@ -593,10 +626,12 @@ class PiModelAdapter:
             await stop(forwarder)
         raise HarnessError("pi_exit", "pi stopped before the turn settled")
 
-    async def forward(self, context: TurnContext, pi: PiProcess, sent: list[PendingInput]) -> None:
+    async def forward(
+        self, steers: asyncio.Queue[PendingInput], pi: PiProcess, sent: list[PendingInput]
+    ) -> None:
         """Send each steer input to pi as it arrives; a refused one stays undelivered."""
         while True:
-            item = await context.inputs.get()
+            item = await steers.get()
             sent.append(item)
             try:
                 await pi.command({"type": "steer", **pi_message(item.parts)})

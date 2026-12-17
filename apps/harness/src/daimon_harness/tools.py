@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from itertools import count
 from typing import cast
 
 import httpx
@@ -14,7 +16,8 @@ from pydantic import JsonValue, TypeAdapter
 
 from .credentials import mcp_headers
 from .errors import HarnessError, ToolErrorResult
-from .runtime import TurnContext
+from .relay import settle
+from .runtime import TurnContext, current_thread
 
 JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 # Names a host tool may not take; `delegate` is reserved for the workers capability.
@@ -188,6 +191,80 @@ def builtin_tools(context: TurnContext) -> list[HarnessTool]:
             grep,
         ),
     ]
+
+
+def delegate_tool(
+    context: TurnContext, max_parallel: int, run: Callable[[str, str], Awaitable[str]]
+) -> HarnessTool:
+    """`delegate`: each task runs as a worker thread (`w1`, `w2`, ... per turn), at most
+    `max_parallel` at once; the result is each worker's last answer.
+
+    `run(thread_id, task)` runs one worker with `current_thread` set, so its events carry the
+    thread id. It raises `ToolErrorResult` when that task failed; any other exception stops
+    every worker of the call."""
+    numbers = count(1)
+    limit = asyncio.Semaphore(max_parallel)
+
+    async def worker(thread_id: str, task: str) -> tuple[str, bool]:
+        async with limit:
+            current_thread.set(thread_id)  # this task's own copy of the context
+            title = task.strip().splitlines()[0][:80] if task.strip() else thread_id
+            started: dict[str, JsonValue] = {"thread_id": thread_id, "title": title}
+            outcome, answer, failed = "errored", "", True
+            try:
+                await context.emit("thread_started", started)
+                answer, outcome, failed = await run(thread_id, task), "completed", False
+            except ToolErrorResult as error:
+                answer = str(error.output)
+            except asyncio.CancelledError:
+                outcome = "interrupted"
+                raise
+            finally:
+                ended: dict[str, JsonValue] = {"thread_id": thread_id, "outcome": outcome}
+                await settle(context.emit("thread_ended", ended))
+            return answer, failed
+
+    async def execute(tasks: list[str]) -> JsonValue:
+        try:
+            async with asyncio.TaskGroup() as group:
+                jobs = [group.create_task(worker(f"w{next(numbers)}", task)) for task in tasks]
+        except BaseExceptionGroup as error:
+            raise error.exceptions[0] from None
+        results = [job.result() for job in jobs]
+        text = "\n\n".join(
+            f"Task {index} {'failed' if failed else 'answer'}:\n{answer}"
+            for index, (answer, failed) in enumerate(results, 1)
+        )
+        if any(failed for _, failed in results):
+            raise ToolErrorResult(text)  # a failed worker never reads as success
+        return text
+
+    async def invoke(call_id: str, args: Args) -> ToolOutput:
+        tasks = args.get("tasks")
+        texts = [str(task) for task in tasks] if isinstance(tasks, list) else []
+
+        async def checked() -> JsonValue:
+            if not texts:
+                raise ToolErrorResult("Give at least one task.")
+            return await execute(texts)
+
+        return await gated(context, call_id, "delegate", args, checked)
+
+    return HarnessTool(
+        name="delegate",
+        policy_name="delegate",
+        description=(
+            "Hand tasks to helpers that work in parallel, each from an empty conversation with "
+            "the same tools. Write each task so it stands alone. Returns each helper's answer."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {"tasks": {"type": "array", "items": {"type": "string"}, "minItems": 1}},
+            "required": ["tasks"],
+            "additionalProperties": False,
+        },
+        invoke=invoke,
+    )
 
 
 async def harness_tools(

@@ -54,8 +54,9 @@ async def discard_input(input_id: str) -> None:
     """No-op delivery sink for contexts that take no steer inputs."""
 
 
-def thread_emit(emit: Emit, thread_id: str) -> Emit:
-    """`emit` for one thread: its events (and the relay's usage through it) carry `thread_id`."""
+def thread_emit(emit: Emit, thread_id: str | None) -> Emit:
+    """`emit` for one thread (None: the main one): its events, and the relay's usage through
+    it, carry `thread_id`."""
 
     async def scoped(kind: EventType, data: dict[str, JsonValue]) -> None:
         token = current_thread.set(thread_id)

@@ -1,8 +1,9 @@
 """A stand-in for `pi --mode rpc` that speaks the subset the harness uses. Standard library only.
 
 pi gets no environment to carry a script in, so this reads `fake_pi.json` next to itself, a
-JSON list of steps. It appends to `fake_pi.log` there, one JSON line each: how it was started
-(`{"start": ...}`, with the session, models and bridge files as it found them) and each
+JSON list of steps, or `{"main": [...], "worker": [...]}`: a process given the `delegate` tool
+runs `main`, any other `worker`. `{prompt}` in a step reads as the last prompt's text. It appends to `fake_pi.log` there, one JSON line each: how it was started
+(`{"start": ...}`, with the session, models, bridge and system files as it found them) and each
 command it reads. An `abort` is answered after an `agent_settled` event, as pi does.
 
 - `{"expect": T, "defer": false, "success": true, "data": ...}`: read commands until one of
@@ -107,6 +108,7 @@ def main():
         "session": option("--session"),
         "models": os.path.join(os.environ["PI_CODING_AGENT_DIR"], "models.json"),
         "bridge": os.environ["DAIMON_BRIDGE_MANIFEST"],
+        "system": option("--system-prompt"),
     }
     for name, path in files.items():
         if os.path.exists(path):
@@ -115,12 +117,19 @@ def main():
     log({"start": start})
     with open(os.path.join(HERE, "fake_pi.json")) as file:
         steps = json.load(file)
+    if isinstance(steps, dict):
+        tools = {tool["name"] for tool in json.loads(start["bridge"])["tools"]}
+        steps = steps["main" if "delegate" in tools else "worker"]
     deferred = []
     dialogs = 0
+    prompt = ""
     for step in steps:
+        step = json.loads(json.dumps(step).replace("{prompt}", json.dumps(prompt)[1:-1]))
         if "expect" in step:
             while (command := read_command()).get("type") != step["expect"]:
                 answer(command)
+            if command["type"] == "prompt":
+                prompt = command.get("message", "")
             if step.get("defer"):
                 deferred.append(command)
             else:

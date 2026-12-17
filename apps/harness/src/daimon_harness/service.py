@@ -81,7 +81,7 @@ from .outputs import operate as output_operation
 from .pi_adapter import PiModelAdapter, check_pi_version
 from .providers import ProviderRegistry, UnknownModelError, load_registry
 from .relay import check_extras, provider_auth
-from .runtime import PendingInput, TurnContext, current_thread
+from .runtime import PendingInput, TurnContext, current_thread, thread_emit
 from .storage_worker import StorageWorker
 from .workspace_setup import prepare_workspace, save_input_files, secret_values
 
@@ -119,7 +119,7 @@ def capabilities(loop: str, registry: ProviderRegistry) -> frozenset[str]:
     named for a loop only once it works there."""
     names = set(CAPABILITIES)
     if loop == "pi":
-        names |= {"effort", "routing", "steer", "web_search"}
+        names |= {"effort", "routing", "steer", "web_search", "workers"}
     if served_registry(loop, registry).providers:
         # `/v0/complete` calls the relay directly, whatever the loop.
         names |= {"providers", "complete"}
@@ -591,7 +591,7 @@ class Supervisor:
                 return
 
     def finish_exhausted(self, request: TurnRequest) -> None:
-        for request_id in self.journal.pending_requests(request):
+        for request_id, thread_id in self.journal.pending_requests(request).items():
             self.journal.append(
                 request,
                 "error",
@@ -601,6 +601,7 @@ class Supervisor:
                     "retryable": False,
                     "request_id": request_id,
                 },
+                thread_id,
             )
         self.journal.append(
             request, "turn_ended", {"outcome": "errored", "error": self.cleanup_error()}
@@ -773,7 +774,7 @@ class Supervisor:
                             "retryable": False,
                         },
                     )
-                for request_id in self.journal.pending_requests(request):
+                for request_id, thread_id in self.journal.pending_requests(request).items():
                     self.journal.append(
                         request,
                         "error",
@@ -783,6 +784,7 @@ class Supervisor:
                             "retryable": False,
                             "request_id": request_id,
                         },
+                        thread_id,
                     )
                 self.journal.append(
                     request,
@@ -921,8 +923,9 @@ class Supervisor:
                     await context.join_verifiers()
                     workers_stopped = True
                 original_failure = failure
-                for request_id in await self.io(self.journal.pending_requests, request):
-                    await emit(
+                pending = await self.io(self.journal.pending_requests, request)
+                for request_id, thread_id in pending.items():
+                    await thread_emit(emit, thread_id)(
                         "error",
                         {
                             "kind": "usage_unavailable",

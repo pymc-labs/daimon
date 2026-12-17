@@ -713,8 +713,9 @@ class Journal:
         with self.connection(session_id) as db:
             db.execute("INSERT OR REPLACE INTO history VALUES (1, ?)", (json.dumps(history),))
 
-    def pending_requests(self, request: TurnRequest) -> dict[str, str]:
-        pending: dict[str, str] = {}
+    def pending_requests(self, request: TurnRequest) -> dict[str, str | None]:
+        """Model requests of the turn without a usage outcome, by request id: their thread."""
+        pending: dict[str, str | None] = {}
         rows = self.connection(request.session_id).execute(
             "SELECT body FROM events WHERE turn_id=? AND type IN "
             "('model_request_started', 'usage', 'error') ORDER BY seq",
@@ -726,7 +727,7 @@ class Journal:
             if not isinstance(request_id, str):
                 continue
             if event.type == "model_request_started":
-                pending[request_id] = str(event.data["model"])
+                pending[request_id] = event.thread_id
             elif event.type == "usage" or event.data.get("kind") == "usage_unavailable":
                 pending.pop(request_id, None)
         for (request_id,) in self.connection(request.session_id).execute(
