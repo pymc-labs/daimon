@@ -33,10 +33,11 @@ _HEADER_SAFE = frozenset(chr(c) for c in range(0x20, 0x7F))
 
 @dataclass(frozen=True, slots=True)
 class Endpoint:
-    """One server as Daimon reaches it: its URL and the bearer token to send."""
+    """One server as Daimon reaches it: its URL and the bearer token to send, if any (a
+    client that signs each request sets its own)."""
 
     url: str
-    bearer: str
+    bearer: str | None = None
 
 
 def _header_value(value: str) -> str:
@@ -72,10 +73,11 @@ def request_headers(endpoint: Endpoint, method: str, uri: str | None = None) -> 
         "Accept": "application/json, text/event-stream",
         # Decoded size is what the byte caps count; a compressed body could blow past them.
         "Accept-Encoding": "identity",
-        "Authorization": f"Bearer {endpoint.bearer}",
         "MCP-Protocol-Version": PROTOCOL_VERSION,
         "Mcp-Method": method,
     }
+    if endpoint.bearer is not None:
+        headers["Authorization"] = f"Bearer {endpoint.bearer}"
     if uri is not None:
         headers["Mcp-Name"] = _header_value(uri)
     return headers
@@ -177,6 +179,41 @@ async def fetch_skill_listing(
         seen.add(following)
         cursor = following
     raise ValueError("skills/list has too many pages")
+
+
+async def fetch_resource_listing(
+    http: httpx.AsyncClient, endpoint: Endpoint
+) -> tuple[tuple[str, str], ...]:
+    """Every (name, URI) `resources/list` names, to its last page (at most `MAX_PAGES`).
+
+    A server with no resources answers 400, 404 or 405: that is an empty list.
+    """
+    found: list[tuple[str, str]] = []
+    budget = MAX_LISTING_BYTES
+    cursor: str | None = None
+    seen: set[str] = set()
+    for _ in range(MAX_PAGES):
+        params: dict[str, JsonValue] = {"cursor": cursor} if cursor else {}
+        try:
+            result, size = await _post(http, endpoint, "resources/list", params, max_bytes=budget)
+        except McpStatusError as err:
+            if err.status_code in (400, 404, 405):
+                return tuple(found)
+            raise
+        budget -= size
+        page = result.get("resources")
+        if not isinstance(page, list):
+            raise ValueError("invalid resources/list result")
+        for item in page:
+            if isinstance(item, dict) and isinstance(uri := item.get("uri"), str):
+                name = item.get("name")
+                found.append((name if isinstance(name, str) and name else uri, uri))
+        following = result.get("nextCursor")
+        if not isinstance(following, str) or not following or following in seen:
+            return tuple(found)
+        seen.add(following)
+        cursor = following
+    raise ValueError("resources/list has too many pages")
 
 
 async def fetch_resource(

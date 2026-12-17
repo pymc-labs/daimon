@@ -114,7 +114,7 @@ def _trust(server: SignedIdentityServer) -> bool | ssl.SSLContext:
 
 
 @asynccontextmanager
-async def signed_session(
+async def signed_client(
     identity: McpIdentitySettings,
     server: SignedIdentityServer,
     person: Person,
@@ -122,8 +122,8 @@ async def signed_session(
     limits: Limits,
     clock: Clock = lambda: datetime.now(UTC),
     wire: httpx.AsyncBaseTransport | None = None,
-) -> AsyncIterator[McpToolSession]:
-    """An initialised session with an operator's server, signed for `person` on every request.
+) -> AsyncIterator[httpx.AsyncClient]:
+    """An http client for an operator's server that signs every request for `person`.
 
     Raises `DirectCallRefused` when the entry or the key does not allow a direct call. The
     address is not pinned (it is the operator's), and no redirect is followed. `wire` is the
@@ -136,16 +136,32 @@ async def signed_session(
         key = load_signing_key(identity.signing_key.get_secret_value())
     except SigningKeyError:
         raise DirectCallRefused(NO_DIRECT_CALLS) from None
-    url = httpx.URL(server.url)
     transport = SignedTransport(
         wire if wire is not None else httpx.AsyncHTTPTransport(verify=_trust(server)),
-        origin=url,
+        origin=httpx.URL(server.url),
         signer=IdentitySigner(key),
         claims=claims,
         clock=clock,
     )
     async with httpx.AsyncClient(
         transport=transport, trust_env=False, follow_redirects=False, timeout=limits.timeout_s
+    ) as http:
+        yield http
+
+
+@asynccontextmanager
+async def signed_session(
+    identity: McpIdentitySettings,
+    server: SignedIdentityServer,
+    person: Person,
+    *,
+    limits: Limits,
+    clock: Clock = lambda: datetime.now(UTC),
+    wire: httpx.AsyncBaseTransport | None = None,
+) -> AsyncIterator[McpToolSession]:
+    """An initialised session with an operator's server, signed for `person` on every request."""
+    async with signed_client(
+        identity, server, person, limits=limits, clock=clock, wire=wire
     ) as http:
         session = McpToolSession(
             http, target=server.url, token=None, max_response_bytes=limits.max_response_bytes

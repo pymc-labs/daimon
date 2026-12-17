@@ -46,6 +46,7 @@ __all__ = [
     "PinnedTransport",
     "mcp_tool_session",
     "pinned_http_client",
+    "check_public_target",
     "resolve_public_address",
 ]
 
@@ -405,6 +406,19 @@ class McpToolSession:
             return text
 
 
+def check_public_target(url: str) -> None:
+    """Raise `McpCallError("address")` unless `url` is canonical, public https and plain."""
+    try:
+        assert_public_https_url(url, what="watch source")
+        parts = urlsplit(url)
+        host = parts.hostname
+        _ = parts.port  # A malformed port raises ValueError here, not mid-request.
+    except (McpUrlError, ValueError):
+        raise McpCallError("address") from None
+    if not host or not host.isascii() or parts.username or parts.password:
+        raise McpCallError("address")
+
+
 @asynccontextmanager
 async def mcp_tool_session(
     url: str,
@@ -419,15 +433,7 @@ async def mcp_tool_session(
     `url` must already be the canonical ASCII form the registry stores
     (`ascii_mcp_url`). `transport` and `resolve` exist for tests.
     """
-    try:
-        assert_public_https_url(url, what="watch source")
-        parts = urlsplit(url)
-        host = parts.hostname
-        _ = parts.port  # A malformed port raises ValueError here, not mid-request.
-    except (McpUrlError, ValueError):
-        raise McpCallError("address") from None
-    if not host or not host.isascii() or parts.username or parts.password:
-        raise McpCallError("address")
+    check_public_target(url)
     async with pinned_http_client(
         resolve=resolve, transport=transport, timeout=limits.timeout_s
     ) as http:
