@@ -80,8 +80,8 @@ HELD_TOOL_ALLOWLIST: Final[Mapping[str, str]] = MappingProxyType(
         # A report is refused inside `publish`, as `publish_report` is held out above.
         "publish": "a scratch notebook or attachment upload, after the requester approves",
         # Dynamic skills: only this session's recorded skills, the text On attaches.
-        "list_loadable_skills": "lists only this session's own recorded skills",
-        "load_skill": "reads only this session's own recorded skills, as On attaches them",
+        "list_loadable_skills": "lists only this conversation's own recorded skills",
+        "load_skill": "reads only this conversation's own recorded skills, as On attaches them",
         # Pure utilities.
         "now": "wall-clock time; reads nothing",
         "convert": "time-zone conversion; reads nothing",
