@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import uuid
+from pathlib import Path
 from typing import Any
 
 import jwt as pyjwt
@@ -1008,3 +1010,48 @@ def test_a_continuation_never_carries_the_old_tokens_person(reason: str) -> None
     if reason != "watch_report":
         with pytest.raises(ValueError, match="continuation wake"):
             caller_claims(**base, place=TurnPlace("77", None), room="dm")
+
+
+_DOCS = Path(__file__).resolve().parents[3] / "docs"
+#: The one docs table that lists every reason; the pages' other tables link to it.
+_REASON_LIST = "mcp-servers.md#let-a-server-verify-who-is-calling"
+#: The reasons a queued turn signs: every `wake` the signer accepts but a person's `turn`.
+_REASONS = WAKE_REASONS - {"turn"}
+
+
+def _table_rows(page: str, heading: str) -> list[list[str]]:
+    """The cells of each table row in `heading`'s section of a docs page."""
+    lines = (_DOCS / page).read_text().splitlines()
+    rows: list[list[str]] = []
+    for line in lines[lines.index(heading) + 1 :]:
+        if line.startswith("#"):
+            break
+        if line.startswith("|") and not line.startswith("| ---"):
+            rows.append([cell.strip() for cell in line.strip("|").split("|")])
+    return rows
+
+
+def _named(text: str) -> set[str]:
+    return set(re.findall(r"`([^`]+)`", text)) & _REASONS
+
+
+def test_the_docs_list_every_continuation_reason_in_one_place() -> None:
+    """The `wake` table lists exactly the reasons the signer accepts for a queued turn. The
+    tables of queued turns on the unattended page link to it and name no reason in their
+    callers, so a reason added or removed changes one list."""
+    (listed,) = [
+        re.findall(r"`([^`]+)`", cell)
+        for row in _table_rows("mcp-servers.md", "## Let a server verify who is calling")
+        for cell in row
+        if cell.startswith("its reason:")
+    ]
+    assert sorted(listed) == sorted(_REASONS), "docs/mcp-servers.md lists each reason once"
+    for heading in ("## Reads from a signed server", "### Upgrade a signed server"):
+        callers = [row[0] for row in _table_rows("unattended.md", heading)]
+        linked = [caller for caller in callers if f"]({_REASON_LIST})" in caller]
+        queued = [caller for caller in callers if "queued turn" in caller]
+        assert (len(queued), linked, [c for c in callers if _named(c)]) == (1, queued, []), (
+            f"{heading}: the queued-turn row links to the list"
+        )
+    upgrade = _table_rows("unattended.md", "### Upgrade a signed server")
+    assert [cell for row in upgrade for cell in row if _named(cell)] == [], "no reason named"
