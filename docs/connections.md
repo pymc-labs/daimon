@@ -84,7 +84,7 @@ Daimon updates the agent after each review and each change of settings. When an 
 
 Daimon notices a changed tool the next time a person lists the connection's tools. Until then, an agent keeps that tool.
 
-An agent on the [self-hosted harness](self-hosted-harness.md) cannot be given a connection.
+An agent on the [self-hosted harness](self-hosted-harness.md) cannot be given a connection. An agent that holds a connection cannot be [moved to OpenAI or Gemini](providers.md#convert-an-agent-in-either-direction). Take the connection from the agent first.
 
 ## Share an agent
 

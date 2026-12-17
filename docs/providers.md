@@ -127,9 +127,6 @@ agent again with the same owner, threads, routines, memory, settings and grants.
 Both are safe to re-run after a failure. They are refused while the agent has
 queued wakes, pending approvals or running jobs.
 
-Moving to OpenAI or Gemini is also refused while the agent holds a
-[connection](connections.md). Take the connection from the agent first.
-
 ## Run without an Anthropic key
 
 Set only an OpenAI or Gemini key. `init` seeds the default agents on the first
