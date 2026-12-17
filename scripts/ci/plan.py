@@ -30,7 +30,8 @@ FILES: dict[str, str] = {
     "docs/artifacts.md": "parity",
     "docs/slack-app-manifest.yaml": "slack-manifest",
     "docs/teams-app-manifest.yaml": "teams-manifest",
-    "docker-compose.yml": "docs",
+    # Read like a docs page, and the harness service in it is what the harness-pool job runs.
+    "docker-compose.yml": "compose",
     "LICENSE": "prose",
     # Ruff and the wheel builds lint runs honour it.
     ".gitignore": "tooling",
@@ -130,6 +131,7 @@ SUITES: dict[str, tuple[str, ...]] = {
     # tests/test_docs_knowledge.py reads docs/, docker-compose.yml and .env.example; some
     # parity tests read the pages whose claims they hold.
     "docs": ("core", "parity"),
+    "compose": ("core", "parity", "image-harness-pool"),
     "prose": (),
     "generated": ("lint", "core"),
     "tooling": ("lint",),
@@ -177,7 +179,14 @@ SUITES: dict[str, tuple[str, ...]] = {
     "scheduler": _HOSTS,
     "mux": (*_HOSTS, "mux", "harness", "harness-conformance", "image-harness"),
     # The mux tests drive the harness service.
-    "harness": ("harness", "harness-conformance", "mux", "image-harness", "lint"),
+    "harness": (
+        "harness",
+        "harness-conformance",
+        "mux",
+        "image-harness",
+        "image-harness-pool",
+        "lint",
+    ),
     "eval-sandbox": ("eval-sandbox", "image-eval-sandbox", "lint"),
     # The pod runtimes, whose end-to-end test runs against the built image.
     "eval-sandbox-runtime": (*_HOSTS, "mux", "image-eval-sandbox"),
@@ -266,6 +275,7 @@ JOBS: dict[str, tuple[str, ...]] = {
     "image-smoke": ("image-daimon", "simulated"),
     "migration-upgrade": ("migration-upgrade",),
     "harness-image": ("image-harness",),
+    "harness-pool": ("image-harness-pool",),
     "eval-sandbox-image": ("image-eval-sandbox",),
 }
 ALL_SUITES = tuple(sorted({s for suites in (*SUITES.values(), *JOBS.values()) for s in suites}))
