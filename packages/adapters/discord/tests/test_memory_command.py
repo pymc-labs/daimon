@@ -6,10 +6,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 from daimon.adapters.discord.commands.memory import MemoryCog
 from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.stores.agent_memory_stores import insert_memory_store
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_selfhosted_channel_memory, make_tenant
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
@@ -326,3 +327,32 @@ async def test_personal_memory_commands_say_it_is_not_used_in_a_shared_channel(
         interaction = _interaction(runtime)
         await cog.memory.callback(cog, interaction, path=path)
         assert "Personal memory isn't used in this channel." in _sent_text(interaction)
+
+
+async def test_memory_in_a_self_hosted_channel_shows_daimons_own_store(
+    db_session, db_session_factory
+) -> None:
+    """A channel whose turns run self-hosted shows the memory those turns keep."""
+    runtime = await _setup(db_session, db_session_factory, seed={"/claude.md": "other"})
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(GUILD_ID))
+    agent = await find_agent_by_daimon_tag(
+        runtime.anthropic, tenant_id=tenant_id, name="daimon", records=db_session_factory
+    )
+    assert agent is not None, "the deployment default agent exists"
+    await make_selfhosted_channel_memory(
+        db_session,
+        tenant_id=tenant_id,
+        platform="discord",
+        channel_id="42",
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
+        files={"/kept.md": "self-hosted"},
+    )
+    await db_session.commit()
+    cog = MemoryCog(MagicMock())
+    interaction = _interaction(runtime)
+
+    await cog.memory.callback(cog, interaction, path=None)
+
+    sent = interaction.followup.send.call_args
+    text = sent.args[0] if sent.args else sent.kwargs.get("content", "")
+    assert "/kept.md" in text and "/claude.md" not in text, "Daimon's own store, not Anthropic's"
