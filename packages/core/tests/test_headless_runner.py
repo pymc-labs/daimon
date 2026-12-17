@@ -23,7 +23,7 @@ import datetime as dt
 import json
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock
 
 import anthropic
@@ -1995,15 +1995,16 @@ async def test_routine_receives_shared_repo_memory_only(
 
 
 @pytest.mark.parametrize(
-    ("requester_meta", "routine_claims"), [(True, False), (False, False), (False, True)]
+    ("auth", "requester_meta"), [("bearer", True), ("bearer", False), ("signed", False)]
 )
 async def test_routine_relay_claim_only_when_a_server_names_the_requester_or_the_routine(
+    auth: Literal["signed", "bearer"],
     requester_meta: bool,
-    routine_claims: bool,
     run_turn: RunTurn,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An older MCP image rejects the routine claim keys, so they wait for the opt-in."""
+    """An older MCP image rejects the routine claim keys, so only a deployment with a server
+    that reads them sends them."""
     from daimon.core.config import (
         AnthropicSettings,
         DatabaseSettings,
@@ -2017,18 +2018,19 @@ async def test_routine_relay_claim_only_when_a_server_names_the_requester_or_the
         database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
         anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
     )
-    settings.mcp_identity = McpIdentitySettings(
-        servers=[
-            SignedIdentityServer(
-                name="source",
-                url="https://source.example.test/mcp",
-                issuer="daimon-test",
-                audience="https://source.example.test",
-                requester_meta=requester_meta,
-                routine_claims=routine_claims,
-            )
-        ]
-    )
+    url = "https://source.example.test/mcp"
+    server = (
+        SignedIdentityServer(
+            name="source", url=url, requester_meta=requester_meta,
+            issuer="daimon-test", audience="https://source.example.test",
+        )
+        if auth == "signed"
+        else SignedIdentityServer(
+            name="source", url=url, requester_meta=requester_meta, auth="bearer",
+            workspaces=frozenset({"discord:1"}), agents=("agent_x",),
+        )
+    )  # fmt: skip
+    settings.mcp_identity = McpIdentitySettings(servers=[server])
     seen: dict[str, Any] = {}
 
     class _Stop(Exception):
@@ -2057,13 +2059,14 @@ async def test_routine_relay_claim_only_when_a_server_names_the_requester_or_the
             )
     finally:
         current_intake_execution.reset(fire)
-    named = requester_meta or routine_claims
+    signed = auth == "signed"
+    named = requester_meta or signed
     assert seen["relay_routine_id"] == (routine_id if named else None)
     assert seen["relay_owner"] == ("42" if named else None)
-    assert seen["relay_destination"] == ("channel:9:" if routine_claims else None), (
-        "only a routine-claims deployment adds the destination an older image would refuse"
+    assert seen["relay_destination"] == ("channel:9:" if signed else None), (
+        "only a signed deployment adds the destination an older image would refuse"
     )
-    assert seen["relay_execution"] == (execution if routine_claims else None), (
+    assert seen["relay_execution"] == (execution if signed else None), (
         "the fire the run is in, beside its destination: the relay signs only while it runs"
     )
 

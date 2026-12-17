@@ -28,6 +28,7 @@ from daimon.core.features.removed import (
     without_removed_blocks,
     without_removed_features,
     without_removed_fields,
+    without_removed_server_fields,
 )
 from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url
 from daimon.core.outbound.reach import DEFAULT_MAX_PEOPLE
@@ -2636,26 +2637,6 @@ class SignedIdentityServer(BaseModel):
     # requester kind `agent_chat`. Off by default: a server that does not know the kind
     # may refuse every call that carries it.
     agent_chat_requester: bool = False
-    # Sign a routine run that posts to a Discord room with its routine, that room and the
-    # room's kind (`daimon.core.signed_room.routine_room`). Off by default: a server that
-    # does not know the `routine` claim would read such a call as a person's.
-    routine_claims: bool = False
-    # Sign a call with no fresh message with why it runs (`wake`): a person's turn still
-    # running, or a queued continuation posting to its own thread, as a routine there would
-    # (`daimon.adapters.mcp.identity_relay`). Off by default, independent of routine_claims.
-    wake_claims: bool = False
-    # Also sign a routine posting to its owner's DM: its routine, the owner as the
-    # person, the owner's DM and room `dm`, only for a live fire of that routine,
-    # enabled and unedited since the fire began (`caller.dm_routine_run`). The
-    # server then reads for the owner with nobody watching, from a stored prompt the
-    # model or an admin may have written. Off by default; needs routine_claims.
-    dm_routine_claims: bool = False
-    # Sign an agent-chat turn a person drives signed in to the hub with that person and
-    # `chat: agent`, with no channel or message, only on a session with no channel stamp
-    # (`daimon.adapters.mcp.identity_relay`). The server then reads as that person on
-    # Daimon's word, with no message to check. Off by default: a server that does not know
-    # the claim reads such a call as an unverified person's.
-    agent_chat_claims: bool = False
 
     @model_validator(mode="after")
     def _wake_needs_requester(self) -> SignedIdentityServer:
@@ -2663,14 +2644,6 @@ class SignedIdentityServer(BaseModel):
             raise ValueError("wake_tools needs requester_meta")
         if self.agent_chat_requester and not self.requester_meta:
             raise ValueError("agent_chat_requester needs requester_meta")
-        if self.routine_claims and self.auth != "signed":
-            raise ValueError("routine_claims needs a signed server")
-        if self.wake_claims and self.auth != "signed":
-            raise ValueError("wake_claims needs a signed server")
-        if self.agent_chat_claims and self.auth != "signed":
-            raise ValueError("agent_chat_claims needs a signed server")
-        if self.dm_routine_claims and not self.routine_claims:
-            raise ValueError("dm_routine_claims needs routine_claims")
         return self
 
     @model_validator(mode="after")
@@ -2754,18 +2727,9 @@ class McpIdentitySettings(BaseModel):
             'requester_kind "agent_chat": a turn a person started through the MCP hub, '
             "signed in with their platform login, then names that person with no place. "
             "Turns started with an agent, coding or CLI key name nobody. "
-            "Set agent_chat_claims to true for a signed server that accepts the chat claim: "
-            'such a turn is then signed with that person and chat "agent", with no channel '
-            "or message, unless its conversation carries a channel. The server reads as that "
-            "person on Daimon's sign-in alone. "
-            "Set routine_claims to true for a signed server that accepts the routine claim: "
-            "a routine run that posts to a Discord room then names its routine, that room "
-            "and the room's kind, and no person. "
-            "Set wake_claims to true for a signed server that accepts the wake claim: a "
-            "person's turn still running signs wake turn, and a continuation that runs in its "
-            "own Discord thread signs its reason, that thread and its kind, and no person. "
-            "The two settings are independent: with wake_claims on, the server can answer a "
-            "call that has no fresh message even with routine_claims off. "
+            "A signed server is also told why a call with no new message runs: a routine "
+            "run, a queued turn, a watch report, a person's turn still running, or an agent "
+            "chat a signed-in person drives. "
             "An agent using a server stays in its channel with no long-term memory, a fresh "
             "session per channel turn and no handoffs, because the server answers with what "
             "the channel's readers can read. Set channel_scoped to false for a server that "
@@ -2804,17 +2768,17 @@ class McpIdentitySettings(BaseModel):
     @field_validator("servers", "bearers", mode="before")
     @classmethod
     def _parse_json(cls, value: object, info: ValidationInfo) -> object:
-        if not isinstance(value, str):
-            return value
-        if not value.strip():
-            return [] if info.field_name == "servers" else {}
-        try:
-            return json.loads(value)
-        except json.JSONDecodeError as err:
-            raise ValueError(
-                f"DAIMON_MCP_IDENTITY__{(info.field_name or '').upper()} is not valid JSON "
-                f"(line {err.lineno}, column {err.colno})"
-            ) from None
+        if isinstance(value, str):
+            if not value.strip():
+                return [] if info.field_name == "servers" else {}
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError as err:
+                raise ValueError(
+                    f"DAIMON_MCP_IDENTITY__{(info.field_name or '').upper()} is not valid JSON "
+                    f"(line {err.lineno}, column {err.colno})"
+                ) from None
+        return without_removed_server_fields(value) if info.field_name == "servers" else value
 
     @field_validator("servers")
     @classmethod
@@ -2852,33 +2816,12 @@ class McpIdentitySettings(BaseModel):
         return any(server.requester_meta for server in self.servers)
 
     @property
-    def names_routine(self) -> bool:
-        """Whether any server is sent routine claims (`routine_claims`)."""
-        return any(server.routine_claims for server in self.servers)
-
-    @property
-    def names_dm_routine(self) -> bool:
-        """Whether any server is sent a DM routine's claims (`dm_routine_claims`)."""
-        return any(server.dm_routine_claims for server in self.servers)
-
-    @property
-    def names_dm_watch_report(self) -> bool:
-        """Whether any server is sent a DM watch report's claims: one with both
-        `dm_routine_claims` and `wake_claims`."""
-        return any(server.dm_routine_claims and server.wake_claims for server in self.servers)
-
-    @property
     def names_agent_chat_requester(self) -> bool:
-        """Whether any server is sent the person behind an agent-chat turn, stamped
-        (`agent_chat_requester`) or signed (`agent_chat_claims`)."""
+        """Whether any server is sent the person behind an agent-chat turn: stamped
+        (`agent_chat_requester`) or signed (every signed server)."""
         return any(
-            server.agent_chat_requester or server.agent_chat_claims for server in self.servers
+            server.agent_chat_requester or server.auth == "signed" for server in self.servers
         )
-
-    @property
-    def signs_agent_chats(self) -> bool:
-        """Whether any server is signed the person behind an agent-chat turn."""
-        return any(server.agent_chat_claims for server in self.servers)
 
     @property
     def needs_signing_key(self) -> bool:

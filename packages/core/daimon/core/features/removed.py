@@ -45,6 +45,14 @@ vanishing without a trace.
 """
 
 
+REMOVED_SERVER_FIELDS: Final[frozenset[str]] = frozenset(
+    {"routine_claims", "wake_claims", "dm_routine_claims", "agent_chat_claims"}
+)
+"""Fields dropped from a `DAIMON_MCP_IDENTITY__SERVERS` entry: every signed server gets the
+claims they switched on. Accepted in 0.4.0 only: delete them and this reader in 0.5.0, where
+they are unknown fields again."""
+
+
 REMOVED_BLOCKS: Final[frozenset[str]] = frozenset({"history_sync"})
 """Settings blocks dropped whole; every `DAIMON_<BLOCK>__*` variable of one is ignored.
 
@@ -91,6 +99,31 @@ def without_removed_fields(values: Mapping[str, object]) -> dict[str, object]:
             )
         cleaned[block] = {key: v for key, v in fields.items() if key.lower() not in names}
     return cleaned
+
+
+def without_removed_server_fields(servers: object) -> object:
+    """A server list minus removed entry fields, logged once for the list by server name.
+
+    Their values are never read: true and false behave the same."""
+    if not isinstance(servers, list):
+        return servers
+    kept: list[object] = []
+    found: dict[str, list[str]] = {}
+    for entry in cast("list[object]", servers):
+        fields = cast("dict[str, object]", entry) if isinstance(entry, dict) else {}
+        if names := sorted(REMOVED_SERVER_FIELDS.intersection(fields)):
+            found[str(fields.get("name"))] = names
+            entry = {key: v for key, v in fields.items() if key not in REMOVED_SERVER_FIELDS}
+        kept.append(entry)
+    if found:
+        log.warning(
+            "settings.removed_variable_ignored",
+            variable="DAIMON_MCP_IDENTITY__SERVERS",
+            fields=found,
+            hint="These keys have no effect: every signed server gets these claims. "
+            "Delete them; Daimon 0.5.0 refuses them.",
+        )
+    return kept
 
 
 def without_removed_blocks(

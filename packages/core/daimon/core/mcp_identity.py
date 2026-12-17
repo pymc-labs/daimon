@@ -536,37 +536,33 @@ def caller_claims(
     routine_owner: str | None = None,
     agent_chat: bool = False,
 ) -> IdentityClaims:
-    """Claims for one relayed request.
+    """Claims for one relayed request: the one place a caller becomes its claims.
 
-    `place` is the turn the calling session itself is running, or None: a
-    routine or other headless session, a session no longer the thread's live
-    one, two turns at once in that session, or a sender from another
-    organisation. The token then names no person and no message rather than
-    guess; it still names the agent. `room` is the kind of place the turn's answer
-    goes to (`daimon.core.signed_room.turn_room`), sent only with the place's channel.
-    A room that is team by an admin's mark is signed as `team` with `room_by` `mark`.
+    Every token names the agent, and its name and workspace where known. The rest depends
+    on the caller alone, the same for every signed server:
 
-    `routine` names the routine a run posts for; `place` is then the room it posts to
-    (`daimon.core.signed_room.routine_room`) and `room` its kind. Such a token names no
-    person and no message, and is never signed without the room and its kind. A routine
-    posting to its owner's DM (room `dm`) names the owner as the person, with the DM
-    and no message.
+    | Caller | Also signed |
+    | --- | --- |
+    | a person's running turn | `sub`, `channel`, `msg`, `room` |
+    | the same turn, holding its grant | those and `wake: turn` |
+    | a person's turn with no fresh message, such as a helper's | `sub`, `channel`, `room` |
+    | a continuation or watch report in its own thread | `wake: <reason>`, `channel`, `room` |
+    | a watch report in its owner's DM | `wake: watch_report`, `sub`, `channel`, `room: dm` |
+    | a routine posting to a room | `routine`, `channel`, `room`, `owner` |
+    | a routine posting to its owner's DM | `routine`, `sub`, `channel`, `room: dm` |
+    | a workflow's agent step | a routine's claims, with `workflow` for `routine` |
+    | an agent chat a signed-in person drives | `sub`, `chat: agent` |
+    | anything else | nothing more |
 
-    `wake` says why a call with no fresh message runs: `turn` is the person's live turn
-    and keeps its `sub` and `msg`; any other reason is a continuation posting to `place`,
-    signed like a routine with that room's kind and no person or message. A watch report
-    posting to its owner's DM (room `dm`) names the owner, as a DM routine does.
-
-    `rev` and `routine_name` come only with `routine` (`routine_revision`). `workflow`,
-    `workflow_rev` and `workflow_name` name an agent step's workflow by the same rules.
-    `routine_owner`, a channel or thread routine's owner (a step's run-as person), is
-    signed as `owner`: who
-    receives a file the run makes for its owner. It never makes the owner the person
-    asking; a DM routine's owner is already `sub`.
-
-    `agent_chat` signs an agent-chat turn its signed-in person drives: that person as
-    `sub`, `chat: agent`, and no place, room, routine or wake. The server has no message
-    to check, so the caller passes it only for a driver Daimon itself established.
+    `routine` comes with its `routine_name`, and its `rev` while enabled
+    (`routine_revision`); `workflow` with `workflow_name` and `workflow_rev`. `place` is
+    the turn the calling session runs, the room a run posts to or the DM it opened; None
+    when nobody can be named without a guess. `room` is that place's kind
+    (`daimon.core.signed_room`), signed only with its channel; a room that is team by an
+    admin's mark is `team` with `room_by` `mark`. `owner` receives what a run makes for its
+    owner and is never the person asking. The caller passes `agent_chat` only for a driver
+    Daimon established itself. Any other mix is refused or left out: no token carries a
+    person's `sub` or `msg` beside a routine or a continuation's reason.
     """
     if agent_chat and not (
         platform_user_id

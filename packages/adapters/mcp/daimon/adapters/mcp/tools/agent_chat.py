@@ -1079,7 +1079,7 @@ async def _start_turn_impl(
             github_mcp_router=runtime.settings.github.mcp_router,
             billing_exempt=billing_exempt,
             agent_chat=True,
-            relay_chat_grant=runtime.settings.mcp_identity.signs_agent_chats,
+            relay_chat_grant=runtime.settings.mcp_identity.needs_signing_key,
             memory_read_only=memory_read_only,
             budget_channel_id=budget_channel_id,
             origin_channel_id=channel_id,

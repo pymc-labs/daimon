@@ -13,6 +13,7 @@ from cryptography.hazmat.primitives import serialization
 from daimon.core.config import McpIdentitySettings
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import (
+    WAKE_REASONS,
     IdentityClaims,
     IdentitySigner,
     RelayBinding,
@@ -330,8 +331,6 @@ def test_bearer_server_needs_workspaces_agents_and_a_matching_key() -> None:
         {k: v for k, v in _BEARER.items() if k != "agents"},
         {**_BEARER, "agents": []},
         {**_BEARER, "issuer": "x", "audience": "https://tools.example.com"},
-        {**_BEARER, "routine_claims": True},
-        {**_BEARER, "wake_claims": True},
     ):
         with pytest.raises(ValidationError):
             _settings([weaker], bearers={"internal": "k-1"})
@@ -756,18 +755,6 @@ def test_a_dm_routine_claim_is_refused_with_a_message_without_a_person_or_with_a
         _dm_routine_claims(place, user=user, wake=wake)
 
 
-def test_dm_routine_claims_are_off_by_default_and_need_routine_claims() -> None:
-    signed = {**_SERVER, "issuer": "i", "audience": "https://tools.example.com"}
-    plain = _settings([signed])
-    assert plain.servers[0].dm_routine_claims is False and not plain.names_dm_routine
-    routine = _settings([{**signed, "routine_claims": True}])
-    assert not routine.names_dm_routine, "routine claims alone sign no DM routine"
-    both = _settings([{**signed, "routine_claims": True, "dm_routine_claims": True}])
-    assert both.names_dm_routine, "an operator turns it on per server"
-    with pytest.raises(ValidationError, match="dm_routine_claims needs routine_claims"):
-        _settings([{**signed, "dm_routine_claims": True}])
-
-
 def test_agent_chat_requester_is_off_by_default_and_needs_requester_meta() -> None:
     (plain,) = _settings([_BEARER], bearers=json.dumps({"internal": "k-1"})).servers
     assert plain.agent_chat_requester is False, "a configured server sends no agent-chat person"
@@ -775,22 +762,16 @@ def test_agent_chat_requester_is_off_by_default_and_needs_requester_meta() -> No
         [{**_BEARER, "agent_chat_requester": True}], bearers=json.dumps({"internal": "k-1"})
     )
     assert on.names_agent_chat_requester, "an operator turns it on per server"
+    assert not _settings(
+        [_BEARER], bearers=json.dumps({"internal": "k-1"})
+    ).names_agent_chat_requester
+    signed = {**_SERVER, "issuer": "i", "audience": "https://tools.example.com"}
+    assert _settings([signed]).names_agent_chat_requester, "a signed server is sent the driver"
     with pytest.raises(ValidationError):
         _settings(
             [{**_BEARER, "requester_meta": False, "agent_chat_requester": True}],
             bearers=json.dumps({"internal": "k-1"}),
         )
-
-
-def test_agent_chat_claims_are_off_by_default_and_need_a_signed_server() -> None:
-    signed = {**_SERVER, "issuer": "i", "audience": "https://tools.example.com"}
-    plain = _settings([signed])
-    assert plain.servers[0].agent_chat_claims is False and not plain.names_agent_chat_requester
-    assert _settings([{**signed, "agent_chat_claims": True}]).names_agent_chat_requester, (
-        "the driver is recorded once a server is signed it"
-    )
-    with pytest.raises(ValidationError, match="agent_chat_claims needs a signed server"):
-        _settings([{**_BEARER, "agent_chat_claims": True}], bearers=json.dumps({"internal": "k-1"}))
 
 
 def test_an_agent_chat_is_signed_with_its_person_and_nothing_else() -> None:
@@ -1002,3 +983,28 @@ def test_a_dm_watch_report_signs_its_owner_and_dm_with_its_wake() -> None:
             **base, platform_user_id=None, place=TurnPlace("77", None), room="dm",
             wake="watch_report",
         )  # fmt: skip
+
+
+@pytest.mark.parametrize("reason", sorted(WAKE_REASONS - {"turn"}))
+def test_a_continuation_never_carries_the_old_tokens_person(reason: str) -> None:
+    """A receiver refuses a continuation's reason beside the `sub` or `msg` an old token
+    named: given the person, the token still names nobody, and a message is refused."""
+    base: dict[str, Any] = {
+        "issuer": "i", "audience": "a", "agent_id": "ag", "platform": "discord",
+        "workspace_id": "1", "agent_name": "Agent", "platform_user_id": "42",
+        "wake": reason,
+    }  # fmt: skip
+    payload = caller_claims(**base, place=TurnPlace("thr", None), room="narrow").payload(
+        now=dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+    )
+    assert {k: payload[k] for k in ("channel", "room", "wake")} == {
+        "channel": "thr",
+        "room": "narrow",
+        "wake": reason,
+    }
+    assert not {"sub", "msg", "owner", "routine"} & set(payload), "nobody, no message"
+    with pytest.raises(ValueError, match="continuation wake"):
+        caller_claims(**base, place=TurnPlace("thr", "m-1"), room="narrow")
+    if reason != "watch_report":
+        with pytest.raises(ValueError, match="continuation wake"):
+            caller_claims(**base, place=TurnPlace("77", None), room="dm")

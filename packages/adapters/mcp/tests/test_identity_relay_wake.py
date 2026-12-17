@@ -36,10 +36,8 @@ from .test_identity_relay import (
     _token,
     _Upstream,
 )
-from .test_identity_relay_room import NARROW, ROUTINE_SERVER, TEAM, _facts, _routine_claims
+from .test_identity_relay_room import NARROW, TEAM, _facts, _routine_claims
 
-WAKE_SERVER = SERVER.model_copy(update={"wake_claims": True})
-BOTH_SERVER = SERVER.model_copy(update={"wake_claims": True, "routine_claims": True})
 REASONS: tuple[str, ...] = get_args(ContinuationReason)
 #: Claims that differ on every token.
 _PER_TOKEN = {"iat", "exp", "jti"}
@@ -48,7 +46,7 @@ _PER_TOKEN = {"iat", "exp", "jti"}
 async def _claims(
     factory: async_sessionmaker[AsyncSession],
     token: str,
-    server: SignedIdentityServer,
+    server: SignedIdentityServer = SERVER,
     body: str | None = None,
 ) -> dict[str, object]:
     upstream, key = _Upstream(), generate_signing_key()
@@ -57,12 +55,17 @@ async def _claims(
     return {k: v for k, v in _identity(upstream.requests[0], key).items() if k not in _PER_TOKEN}
 
 
-async def _today(
-    factory: async_sessionmaker[AsyncSession], token: str, server: SignedIdentityServer
-) -> tuple[dict[str, object], dict[str, object]]:
-    """What `server` signs for `token`, and what the same server without wakes signs."""
-    off = server.model_copy(update={"wake_claims": False})
-    return await _claims(factory, token, server), await _claims(factory, token, off)
+def _signed(person: _Person, **claims: object) -> dict[str, object]:
+    """Every claim but the per-token ones: the agent and workspace every call here signs, and
+    `claims`."""
+    return {
+        "iss": SERVER.issuer,
+        "aud": SERVER.audience,
+        "agent": str(person.agent_id),
+        "agent_name": "Helper",
+        "ws": "discord:guild-1",
+        **claims,
+    }
 
 
 async def _sql(factory: async_sessionmaker[AsyncSession], sql: str, **params: object) -> None:
@@ -129,17 +132,32 @@ async def test_a_live_turn_holding_its_grant_signs_wake_turn_and_everything_else
     person = await _person(db_session_factory)
     await _facts(db_session_factory, person, {"chan-1": TEAM})
     token, _ = await _chat_session(db_session_factory, person, "chan-1", grant="g-1")
-    on, off = await _today(db_session_factory, token, WAKE_SERVER)
-    assert on == {**off, "wake": "turn"}, "the same claims, with wake"
-    assert (on["sub"], on["channel"], on["msg"], on["room"]) == (
-        "discord:user-1",
-        "chan-1",
-        "msg-chan-1",
-        "team",
-    )
+    assert await _claims(db_session_factory, token) == _signed(
+        person, sub="discord:user-1", channel="chan-1", msg="msg-chan-1", room="team", wake="turn"
+    ), "the person's claims, with wake"
 
 
-@pytest.mark.parametrize("case", ["grant-less", "expired", "helper", "foreign", "not-a-person"])
+#: What a turn the relay cannot vouch for signs: its own claims, never a wake.
+_UNVOUCHED: dict[str, dict[str, object]] = {
+    "grant-less": {
+        "sub": "discord:user-1",
+        "channel": "chan-1",
+        "msg": "msg-chan-1",
+        "room": "team",
+    },
+    "expired": {"agent_name": "Agent A"},
+    "helper": {"sub": "discord:user-1", "channel": "chan-1", "msg": "msg-chan-1", "room": "team"},
+    "foreign": {"agent_name": "Agent A"},
+    "not-a-person": {
+        "sub": "discord:user-1",
+        "channel": "chan-1",
+        "msg": "msg-chan-1",
+        "room": "team",
+    },
+}
+
+
+@pytest.mark.parametrize("case", list(_UNVOUCHED))
 async def test_a_turn_the_relay_cannot_vouch_for_signs_no_wake_and_what_it_signs_today(
     db_session_factory: async_sessionmaker[AsyncSession], case: str
 ) -> None:
@@ -162,9 +180,7 @@ async def test_a_turn_the_relay_cannot_vouch_for_signs_no_wake_and_what_it_signs
             "UPDATE turn_origins SET helper_of = :parent, helper_key = 'chan-1'",
             parent=uuid.uuid4(),
         )
-    on, off = await _today(db_session_factory, token, WAKE_SERVER)
-    assert "wake" not in on, f"{case}: no wake"
-    assert on == off, f"{case}: the call signs what it signs today"
+    assert await _claims(db_session_factory, token) == _signed(person, **_UNVOUCHED[case]), case
 
 
 async def test_a_wake_written_in_tool_arguments_changes_nothing(
@@ -183,9 +199,9 @@ async def test_a_wake_written_in_tool_arguments_changes_nothing(
         },
     })  # fmt: skip
     for token, wake in ((granted, "turn"), (grantless, None)):
-        plain = await _claims(db_session_factory, token, WAKE_SERVER)
+        plain = await _claims(db_session_factory, token)
         assert plain.get("wake") == wake
-        assert await _claims(db_session_factory, token, WAKE_SERVER, forged) == plain, (
+        assert await _claims(db_session_factory, token, body=forged) == plain, (
             "the claim comes from the relay's checks alone"
         )
 
@@ -200,15 +216,9 @@ async def test_each_continuation_reason_signs_its_thread_as_a_routine_with_no_pe
     person = await _person(db_session_factory)
     await _facts(db_session_factory, person, {"chan-1": TEAM, "thr-1": NARROW})
     token = await _continuation(db_session_factory, person, reason=reason)
-    on, off = await _today(db_session_factory, token, WAKE_SERVER)
-    assert (on["wake"], on["channel"], on["room"], on["ws"]) == (
-        reason,
-        "thr-1",
-        "narrow",
-        "discord:guild-1",
-    )
-    assert not {"sub", "msg", "routine"} & set(on), "no person, no message, no routine"
-    assert off["sub"] == "discord:user-1", "today it names the requester and reads nothing"
+    assert await _claims(db_session_factory, token) == _signed(
+        person, wake=reason, channel="thr-1", room="narrow"
+    ), "no person, no message, no routine"
 
 
 async def test_a_continuation_a_person_started_with_no_message_still_signs_its_reason(
@@ -218,7 +228,7 @@ async def test_a_continuation_a_person_started_with_no_message_still_signs_its_r
     person = await _person(db_session_factory)
     await _facts(db_session_factory, person, {"chan-1": TEAM})
     token = await _continuation(db_session_factory, person, reason="task_handoff", human=True)
-    claims = await _claims(db_session_factory, token, WAKE_SERVER)
+    claims = await _claims(db_session_factory, token)
     assert claims["wake"] == "task_handoff" and "sub" not in claims
 
 
@@ -229,10 +239,9 @@ async def test_a_continuation_in_a_public_thread_with_no_fact_reads_narrow_like_
     await _facts(db_session_factory, person, {"chan-1": TEAM})
     token = await _continuation(db_session_factory, person)
     await _sql(db_session_factory, "UPDATE turn_origins SET public_thread = true")
-    on, off = await _today(db_session_factory, token, WAKE_SERVER)
-    assert off["room"] == "team", "the turn alone takes its public thread's parent"
+    on = await _claims(db_session_factory, token)
     assert (on["wake"], on["room"]) == ("timer", "narrow"), (
-        "a routine's thread rule, not the turn's"
+        "a routine's thread rule, not the turn's, which takes its public thread's parent"
     )
 
 
@@ -242,10 +251,13 @@ async def test_a_continuation_in_the_channel_itself_signs_no_wake(
     person = await _person(db_session_factory)
     await _facts(db_session_factory, person, {"chan-1": TEAM})
     token = await _continuation(db_session_factory, person, thread="chan-1")
-    on, off = await _today(db_session_factory, token, WAKE_SERVER)
-    assert "wake" not in on and on == off, "only a thread, never its channel"
+    assert await _claims(db_session_factory, token) == _signed(
+        person, sub="discord:user-1", channel="chan-1", room="team"
+    ), "only a thread, never its channel"
 
 
+#: What a continuation whose row no longer names its turn signs: the turn's own claims.
+_UNWOKEN: dict[str, object] = {"sub": "discord:user-1", "channel": "thr-1", "room": "narrow"}
 _ROW_CHANGES = {
     "released": "status = 'pending', lease_owner = NULL, lease_expires_at = NULL,"
     " started_at = NULL",
@@ -276,18 +288,16 @@ async def test_a_row_that_no_longer_names_this_turn_signs_no_wake(
         async with db_session_factory() as db, db.begin():
             params["tenant"] = (await make_tenant(db, platform="discord", workspace_id="g-2")).id
     await _sql(db_session_factory, f"UPDATE task_continuations SET {_ROW_CHANGES[case]}", **params)
-    on, off = await _today(db_session_factory, token, WAKE_SERVER)
-    assert "wake" not in on, f"{case}: no wake"
-    assert on == off, f"{case}: the call signs what it signs today"
+    assert await _claims(db_session_factory, token) == _signed(person, **_UNWOKEN), case
 
 
 @pytest.mark.parametrize(
-    ("case", "thread", "moved"),
+    ("case", "thread", "moved", "signed"),
     [
         # The turn and its session run in a new thread its firing never recorded.
-        ("unrecorded-new-thread", "thr-1", "thr-new"),
-        ("dm-scope", "dm:user-1", None),
-        ("channel-scope", "ch:chan-1:1", None),
+        ("unrecorded-new-thread", "thr-1", "thr-new", {"channel": "thr-new", "room": "team"}),
+        ("dm-scope", "dm:user-1", None, {"channel": "dm:user-1", "room": "dm"}),
+        ("channel-scope", "ch:chan-1:1", None, {"channel": "ch:chan-1:1", "room": "narrow"}),
     ],
 )
 async def test_a_turn_outside_its_rows_own_thread_signs_no_wake(
@@ -295,6 +305,7 @@ async def test_a_turn_outside_its_rows_own_thread_signs_no_wake(
     case: str,
     thread: str,
     moved: str | None,
+    signed: dict[str, object],
 ) -> None:
     person = await _person(db_session_factory)
     await _facts(db_session_factory, person, {"chan-1": TEAM, "thr-new": TEAM})
@@ -306,9 +317,9 @@ async def test_a_turn_outside_its_rows_own_thread_signs_no_wake(
             t=moved,
         )
         await _sql(db_session_factory, "UPDATE thread_sessions SET thread_id = :t", t=moved)
-    on, off = await _today(db_session_factory, token, WAKE_SERVER)
-    assert "wake" not in on, f"{case}: no wake"
-    assert on == off, f"{case}: the call signs what it signs today"
+    assert await _claims(db_session_factory, token) == _signed(
+        person, sub="discord:user-1", **signed
+    ), case
 
 
 async def test_a_continuation_whose_signed_channel_is_not_its_thread_signs_no_wake(
@@ -318,8 +329,9 @@ async def test_a_continuation_whose_signed_channel_is_not_its_thread_signs_no_wa
     await _facts(db_session_factory, person, {"chan-1": TEAM})
     token = await _continuation(db_session_factory, person)
     await _sql(db_session_factory, "UPDATE turn_origins SET platform_channel_id = 'chan-1'")
-    on, off = await _today(db_session_factory, token, WAKE_SERVER)
-    assert "wake" not in on and on == off
+    assert await _claims(db_session_factory, token) == _signed(
+        person, sub="discord:user-1", channel="chan-1", room="narrow"
+    )
 
 
 async def test_a_helpers_turn_in_a_wakes_thread_signs_no_wake(
@@ -333,14 +345,10 @@ async def test_a_helpers_turn_in_a_wakes_thread_signs_no_wake(
         "UPDATE turn_origins SET helper_of = :parent, helper_key = 'thr-1'",
         parent=uuid.uuid4(),
     )
-    on, off = await _today(db_session_factory, token, WAKE_SERVER)
-    assert "wake" not in on and on == off
+    assert await _claims(db_session_factory, token) == _signed(person, **_UNWOKEN)
 
 
-# The two settings
-
-
-async def test_the_two_settings_are_independent_and_never_combine(
+async def test_a_run_signs_a_routine_or_a_wake_never_both(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     person = await _person(db_session_factory)
@@ -348,22 +356,12 @@ async def test_the_two_settings_are_independent_and_never_combine(
     turn, _ = await _chat_session(db_session_factory, person, "chan-1", grant="g-1")
     wake = await _continuation(db_session_factory, person)
     routine_fields: dict[str, object] = {"destination_kind": "channel", "destination_id": "chan-1"}
-    for server, wakes, routines in (
-        (SERVER, False, False),
-        (ROUTINE_SERVER, False, True),
-        (WAKE_SERVER, True, False),
-        (BOTH_SERVER, True, True),
-    ):
-        turn_claims = await _claims(db_session_factory, turn, server)
-        wake_claims = await _claims(db_session_factory, wake, server)
-        _, routine_claims = await _routine_claims(
-            db_session_factory, person, routine_fields, server=server
-        )
-        assert turn_claims.get("wake") == ("turn" if wakes else None)
-        assert wake_claims.get("wake") == ("timer" if wakes else None)
-        assert ("routine" in routine_claims) is routines
-        assert "wake" not in routine_claims, "a routine run never signs a wake"
-        assert "routine" not in turn_claims and "routine" not in wake_claims
+    turn_claims = await _claims(db_session_factory, turn)
+    wake_claims = await _claims(db_session_factory, wake)
+    _, routine_claims = await _routine_claims(db_session_factory, person, routine_fields)
+    assert (turn_claims.get("wake"), wake_claims.get("wake")) == ("turn", "timer")
+    assert "routine" in routine_claims and "wake" not in routine_claims
+    assert "routine" not in turn_claims and "routine" not in wake_claims
 
 
 # A watch report, where it is posted
@@ -478,10 +476,9 @@ async def test_a_watch_report_in_the_new_thread_its_firing_made_signs_wake_there
     await _facts(db_session_factory, person, {REPORT_PARENT: TEAM, NEW_THREAD: NARROW})
     _, key = await _fired(db_session_factory, person, "new_thread")
     token = await _report_turn(db_session_factory, person, key, dm=False)
-    on, off = await _today(db_session_factory, token, WAKE_SERVER)
-    assert (on["wake"], on["channel"], on["room"]) == ("watch_report", NEW_THREAD, "narrow")
-    assert not {"sub", "msg", "routine"} & set(on), "no person, message or routine"
-    assert off["sub"] == "discord:user-1", "today it names the requester and reads nothing"
+    assert await _claims(db_session_factory, token) == _signed(
+        person, wake="watch_report", channel=NEW_THREAD, room="narrow"
+    ), "no person, message or routine"
 
 
 @pytest.mark.usefixtures("watches_on")
@@ -496,13 +493,9 @@ async def test_a_new_thread_report_its_firing_does_not_vouch_for_signs_no_wake(
     token = await _report_turn(db_session_factory, person, key, dm=False, recorded=recorded)
     if case != "another-thread-recorded":
         await _sql(db_session_factory, _STOPPED if case == "watch-stopped" else _CROWDED)
-    on, off = await _today(db_session_factory, token, WAKE_SERVER)
-    assert "wake" not in on and on == off, f"{case}: what it signs today"
-
-
-DM_WAKE_SERVER = SERVER.model_copy(
-    update={"wake_claims": True, "routine_claims": True, "dm_routine_claims": True}
-)
+    assert await _claims(db_session_factory, token) == _signed(
+        person, sub="discord:user-1", channel=NEW_THREAD, room="team"
+    ), case
 
 
 @pytest.mark.usefixtures("watches_on")
@@ -514,35 +507,25 @@ async def test_a_watch_report_in_its_owners_dm_signs_wake_the_owner_and_the_dm(
     person = await _person(db_session_factory)
     _, key = await _fired(db_session_factory, person, "dm")
     token = await _report_turn(db_session_factory, person, key, dm=True)
-    on, off = await _today(db_session_factory, token, DM_WAKE_SERVER)
-    assert (on["wake"], on["sub"], on["channel"], on["room"]) == (
-        "watch_report",
-        "discord:user-1",
-        "555",
-        "dm",
-    )
-    assert not {"msg", "routine", "owner"} & set(on), "no message, no routine"
-    assert "wake" not in off and "room" not in off, "without wake claims: today's claims"
+    assert await _claims(db_session_factory, token) == _signed(
+        person, wake="watch_report", sub="discord:user-1", channel="555", room="dm"
+    ), "no message, no routine"
 
 
 @pytest.mark.usefixtures("watches_on")
 @pytest.mark.parametrize(
-    ("case", "change", "server"),
+    ("case", "change"),
     [
-        ("dm-claims-off", None, WAKE_SERVER),
-        ("another-session", None, DM_WAKE_SERVER),
-        ("not-a-dm-watch", "UPDATE watches SET delivery = 'new_thread'", DM_WAKE_SERVER),
-        ("another-owner", "UPDATE watches SET owner_external_id = 'user-9'", DM_WAKE_SERVER),
-        ("watch-stopped", _STOPPED, DM_WAKE_SERVER),
-        ("over-20-events", _CROWDED, DM_WAKE_SERVER),
-        ("lease-lost", "UPDATE task_continuations SET lease_owner = 'other'", DM_WAKE_SERVER),
+        ("another-session", None),
+        ("not-a-dm-watch", "UPDATE watches SET delivery = 'new_thread'"),
+        ("another-owner", "UPDATE watches SET owner_external_id = 'user-9'"),
+        ("watch-stopped", _STOPPED),
+        ("over-20-events", _CROWDED),
+        ("lease-lost", "UPDATE task_continuations SET lease_owner = 'other'"),
     ],
 )
 async def test_a_dm_report_any_check_fails_signs_what_it_signs_today(
-    db_session_factory: async_sessionmaker[AsyncSession],
-    case: str,
-    change: str | None,
-    server: SignedIdentityServer,
+    db_session_factory: async_sessionmaker[AsyncSession], case: str, change: str | None
 ) -> None:
     person = await _person(db_session_factory)
     _, key = await _fired(db_session_factory, person, "dm")
@@ -550,6 +533,4 @@ async def test_a_dm_report_any_check_fails_signs_what_it_signs_today(
     token = await _report_turn(db_session_factory, person, key, dm=True, recorded=recorded)
     if change is not None:
         await _sql(db_session_factory, change)
-    on = await _claims(db_session_factory, token, server)
-    off = await _claims(db_session_factory, token, SERVER)
-    assert "wake" not in on and on == off, f"{case}: what it signs today"
+    assert await _claims(db_session_factory, token) == _signed(person, sub="discord:user-1"), case
