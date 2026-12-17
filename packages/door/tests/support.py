@@ -11,16 +11,21 @@ from pathlib import Path
 from typing import Any
 
 from daimon_door import (
+    AgentCaller,
     CardWrite,
     Document,
+    GateOff,
     History,
     LiveCaller,
+    ObserverCaller,
     Off,
+    Own,
     Person,
-    Place,
+    PersonalCaller,
     Placed,
     Read,
     Space,
+    UnattendedCaller,
     Unplaced,
     Unreadable,
 )
@@ -52,6 +57,8 @@ LOWERCASE = st.text(
 ).filter(lambda text: text == text.lower())
 EMAILS = st.builds(lambda local, domain: f"{local}@{domain}", LOWERCASE, LOWERCASE)
 """Email addresses the contract reads: lowercase letters, digits and `._+-`, one `@`."""
+GITHUB_IDS = st.integers(1, 2**63 - 1).map(str)
+"""GitHub account numbers as the contract writes them: decimal, from 1, no leading zero."""
 DIGESTS = st.text(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", min_size=43, max_size=43
 )
@@ -68,48 +75,89 @@ Drawn = tuple[dict[str, Any], Any]
 
 
 @st.composite
-def _history(draw: st.DrawFn) -> Drawn:
+def _history(draw: st.DrawFn, *, chat: bool = True) -> Drawn:
+    """A history; with no chat at all (no key, unlisted threads closed) unless `chat`."""
+    if not chat:
+        wire = {"rooms": [], "closed_threads": [], "open_threads": [], "unlisted_threads": "closed"}
+        return wire, History()
     rooms = draw(st.lists(KEYS, unique=True, max_size=3))
     threads = draw(st.lists(KEYS, unique=True, max_size=4))
     split = draw(st.integers(0, len(threads)))
     closed, opened = threads[:split], threads[split:]
-    wire = {"rooms": rooms, "closed_threads": closed, "open_threads": opened}
-    return wire, History(tuple(rooms), tuple(closed), tuple(opened))
+    unlisted = draw(st.sampled_from(["closed", "public_only"]))
+    wire = {
+        "rooms": rooms,
+        "closed_threads": closed,
+        "open_threads": opened,
+        "unlisted_threads": unlisted,
+    }
+    return wire, History(tuple(rooms), tuple(closed), tuple(opened), unlisted)
 
 
 @st.composite
-def _placed(draw: st.DrawFn) -> Drawn:
-    kind = draw(st.sampled_from(["private", "space", "outside"]))
+def _spaces(draw: st.DrawFn) -> Drawn:
+    """Spaces, each named once, with the asker's standing and a settings block."""
+    names = draw(st.lists(WORDS, unique=True, max_size=3))
+    standings = [draw(st.sampled_from(["member", "guest"])) for _ in names]
+    settings = [draw(st.dictionaries(WORDS, JSON, max_size=3)) for _ in names]
+    drawn = list(zip(names, standings, settings, strict=True))
+    wire = [{"name": n, "standing": g, "settings": s} for n, g, s in drawn]
+    return wire, tuple(Space(n, g, s) for n, g, s in drawn)
+
+
+@st.composite
+def _own(draw: st.DrawFn) -> Drawn:
+    spaces_wire, spaces = draw(_spaces())
+    history_wire, history = draw(_history())
+    return {"spaces": spaces_wire, "history": history_wire}, Own(spaces, history)
+
+
+@st.composite
+def _placed(draw: st.DrawFn, kinds: tuple[str, ...], *, read: bool, live: bool) -> Drawn:
+    """A placed place of one of `kinds`. A private read says its coverage, and carries chat
+    only when that is `checked`; only a live person's read in a shared room may carry their
+    own scope."""
+    kind = draw(st.sampled_from(kinds))
     room = None if kind == "private" else draw(WORDS)
     thread = None if room is None else draw(st.none() | WORDS.filter(lambda t: t != room))
-    names = [] if kind == "outside" else draw(st.lists(WORDS, unique=True, max_size=3))
-    settings = [draw(st.dictionaries(WORDS, JSON, max_size=3)) for _ in names]
-    history_wire, history = draw(_history())
+    spaces_wire, spaces = ([], ()) if kind == "outside" else draw(_spaces())
+    coverage = None
+    if read and kind == "private":
+        coverage = draw(st.sampled_from(["checked", "unsupported", "unlinked", "stale"]))
+    history_wire, history = draw(_history(chat=coverage in (None, "checked")))
+    own_wire, own = (None, None)
+    if live and read and kind != "private":
+        own_wire, own = draw(st.just((None, None)) | _own())
     # Only a room of a Space that attaches the server may say every reader is staff, or list
     # every reader's email (sorted, each once).
-    attached = kind == "space" and bool(names)
+    attached = kind == "space" and bool(spaces)
     internal = draw(st.booleans()) if attached else False
     readers = st.lists(EMAILS, min_size=1, max_size=3, unique=True).map(sorted)
     emails = draw(st.none() | readers) if attached else None
+    revision = draw(st.integers(0, 2**70))
     wire = {
         "outcome": "placed",
         "kind": kind,
         "room": room,
         "thread": thread,
-        "spaces": [{"name": n, "settings": s} for n, s in zip(names, settings, strict=True)],
+        "policy_rev": revision,
+        "spaces": spaces_wire,
         "history": history_wire,
         "all_readers_internal": internal,
         "reader_emails": emails,
+        "own": own_wire,
+        "private_coverage": coverage,
     }
-    spaces = tuple(Space(n, s) for n, s in zip(names, settings, strict=True))
     typed = None if emails is None else tuple(emails)
-    return wire, Placed(kind, room, thread, spaces, history, internal, typed)
+    place = Placed(kind, room, thread, revision, spaces, history, internal, typed, own, coverage)
+    return wire, place
 
 
 @st.composite
-def _place(draw: st.DrawFn) -> Drawn:
-    outcome = draw(st.sampled_from(["off", "unreadable", "unplaced", "placed"]))
-    place: Place
+def _place(
+    draw: st.DrawFn, outcomes: tuple[str, ...], kinds: tuple[str, ...], *, read: bool, live: bool
+) -> Drawn:
+    outcome = draw(st.sampled_from(outcomes))
     if outcome == "off":
         return {"outcome": "off"}, Off()
     if outcome == "unreadable":
@@ -117,41 +165,83 @@ def _place(draw: st.DrawFn) -> Drawn:
         return {"outcome": "unreadable", "retryable": retryable}, Unreadable(retryable)
     if outcome == "unplaced":
         evidence = draw(st.sampled_from(["established", "missing"]))
-        place = Unplaced(evidence)
-        return {"outcome": "unplaced", "evidence": evidence}, place
-    return draw(_placed())
+        return {"outcome": "unplaced", "evidence": evidence}, Unplaced(evidence)
+    return draw(_placed(kinds, read=read, live=live))
 
 
 @st.composite
-def _operation(draw: st.DrawFn) -> Drawn:
-    if draw(st.booleans()):
+def _person(draw: st.DrawFn) -> Drawn:
+    account = str(draw(st.uuids()))
+    email = draw(st.none() | EMAILS)  # an email comes with its evidence, or neither does
+    how = None if email is None else "imported"
+    github = draw(st.none() | GITHUB_IDS)
+    wire = {"account": account, "email": email, "email_how": how, "github_id": github}
+    return wire, Person(account, email, how, github)
+
+
+OPERATIONS = {
+    # What the contract lets each caller be authorized for (section 3, "The caller").
+    "live": ("read", "card_write", "operator", "rule", "admin"),
+    "personal": ("read",),
+    "unattended": ("read", "routine"),
+    "observer": ("read",),
+    "agent": ("read",),
+}
+ENTRIES = {"unattended": ("routine", "turn", "run"), "observer": ("turn", "handle", "run")}
+OUTCOMES = ("off", "unreadable", "unplaced", "placed")
+KINDS = ("private", "space", "outside")
+
+
+@st.composite
+def _operation(draw: st.DrawFn, caller: str) -> Drawn:
+    proof = draw(st.sampled_from(OPERATIONS[caller]))
+    if proof == "read":
         return {"kind": "read"}, Read()
-    card, op = draw(WORDS), draw(DIGESTS)
-    return {"kind": "card_write", "id": card, "op": op}, CardWrite(card, op)
+    op = draw(DIGESTS)
+    if proof == "card_write":
+        card = draw(WORDS)
+        return {"kind": "card_write", "id": card, "op": op}, CardWrite(card, op)
+    return {"kind": "gate_off", "by": proof, "op": op}, GateOff(proof, op)
 
 
 @st.composite
 def documents(draw: st.DrawFn, *, server: str = NAME, readable: bool = False) -> Drawn:
     """A valid version-2 document for `server` (with a readable place when `readable`): its wire
-    JSON and the `Document` it means."""
-    account = str(draw(st.uuids()))
-    email = draw(st.none() | EMAILS)  # an email comes with its evidence, or neither does
-    how = None if email is None else "imported"
-    operation_wire, operation = draw(_operation())
-    place_wire, place = draw(
-        _place().filter(lambda p: not readable or not isinstance(p[1], Unreadable))
-    )
+    JSON and the `Document` it means. Each caller is drawn with only the operations and places
+    the contract lets it have, and names a person exactly where the contract says."""
+    kind = draw(st.sampled_from(sorted(OPERATIONS)))
+    operation_wire, operation = draw(_operation(kind))
+    read = operation_wire["kind"] == "read"
+    outcomes, kinds = OUTCOMES, KINDS
+    if kind == "agent":
+        outcomes = ("off", "unreadable", "unplaced")
+    elif kind == "personal":
+        kinds = ("private",)
+    elif not read and kind == "unattended":
+        outcomes = ("placed",)
+    if readable:
+        outcomes = tuple(outcome for outcome in outcomes if outcome != "unreadable")
+    place_wire, place = draw(_place(outcomes, kinds, read=read, live=kind == "live"))
+    private_read = read and place_wire.get("kind") == "private"
+    caller_wire: dict[str, Any] = {"kind": kind}
+    caller: Any = AgentCaller()
+    if kind in ("live", "personal"):
+        person_wire, person = draw(_person())
+        caller_wire["person"] = person_wire
+        caller = (LiveCaller if kind == "live" else PersonalCaller)(person)
+    elif kind in ENTRIES:
+        entry = draw(st.sampled_from(ENTRIES[kind]))
+        person_wire, person = draw(_person()) if private_read else (None, None)
+        caller_wire |= {"entry": entry, "person": person_wire}
+        caller = (UnattendedCaller if kind == "unattended" else ObserverCaller)(entry, person)
     wire = {
         "v": 2,
         "server": server,
-        "caller": {
-            "kind": "live",
-            "person": {"account": account, "email": email, "email_how": how},
-        },
+        "caller": caller_wire,
         "operation": operation_wire,
         "place": place_wire,
     }
-    return wire, Document(server, LiveCaller(Person(account, email, how)), operation, place)
+    return wire, Document(server, caller, operation, place)
 
 
 # ---- breaking a document by rule ------------------------------------------------------------
@@ -227,8 +317,8 @@ def retype_a_value(wire: dict[str, Any], data: st.DataObject) -> str:
     its field can never hold. A string or null field never takes a list, an object, a number or a
     boolean, and a null `room` or `thread` never becomes a number. A nullable `email` or
     `reader_emails` list is replaced with a value that is no address and no list of addresses
-    (`[]`, `["x"]`), refused wherever it stands. (Null is never drawn: a `thread`, an `email`
-    or a `reader_emails` may be null.)"""
+    (`[]`, `["x"]`), refused wherever it stands; a null `person`, `own`, `github_id` or
+    `private_coverage` likewise. (Null is never drawn: each of these may be null.)"""
     path = data.draw(st.sampled_from(_values(wire)))
     *parents, last = path
     current = _at(wire, path)

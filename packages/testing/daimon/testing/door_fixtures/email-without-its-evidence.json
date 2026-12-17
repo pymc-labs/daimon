@@ -1,14 +1,14 @@
 {
   "claims": {
     "aud": "acme-records",
-    "aud_sha": "I2HEIhhMSr2wZcjgZJaIMttPiz0u8UdxFuzmsYw4S0U",
+    "aud_sha": "4jSzdjHjR1gt5NmT6GGSFR4IzW2iuovhN0hjQdqNAxA",
     "exp": 1797206520,
     "iat": 1797206400,
     "iss": "daimon-examples",
     "jti": "example-v2-039",
     "ws": "chat:workspace-1"
   },
-  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":\"ana@example.test\",\"email_how\":null}},\"operation\":{\"kind\":\"read\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[\"chat:workspace-1:room-1\"]},\"kind\":\"space\",\"outcome\":\"placed\",\"reader_emails\":null,\"room\":\"room-1\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]}}],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
+  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":\"ana@example.test\",\"email_how\":null,\"github_id\":null}},\"operation\":{\"kind\":\"read\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[\"chat:workspace-1:room-1\"],\"unlisted_threads\":\"closed\"},\"kind\":\"space\",\"outcome\":\"placed\",\"own\":null,\"policy_rev\":7,\"private_coverage\":null,\"reader_emails\":null,\"room\":\"room-1\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"}],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
   "expected": {
     "code": "document_unreadable",
     "outcome": "refused",
@@ -23,9 +23,9 @@
   "reads": [
     "records_search"
   ],
-  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"live\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":\\\"ana@example.test\\\",\\\"email_how\\\":null}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"all_readers_internal\\\":false,\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[\\\"chat:workspace-1:room-1\\\"]},\\\"kind\\\":\\\"space\\\",\\\"outcome\\\":\\\"placed\\\",\\\"reader_emails\\\":null,\\\"room\\\":\\\"room-1\\\",\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]}}],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"live\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":\\\"ana@example.test\\\",\\\"email_how\\\":null,\\\"github_id\\\":null}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"all_readers_internal\\\":false,\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[\\\"chat:workspace-1:room-1\\\"],\\\"unlisted_threads\\\":\\\"closed\\\"},\\\"kind\\\":\\\"space\\\",\\\"outcome\\\":\\\"placed\\\",\\\"own\\\":null,\\\"policy_rev\\\":7,\\\"private_coverage\\\":null,\\\"reader_emails\\\":null,\\\"room\\\":\\\"room-1\\\",\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]},\\\"standing\\\":\\\"member\\\"}],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
   "server_name": "acme-records",
-  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiSTJIRUloaE1TcjJ3WmNqZ1pKYUlNdHRQaXowdThVZHhGdXptc1l3NFMwVSIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAzOSIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.yIVl6l5hpanV_HKjHpfizJLeWNXlfgaYkvAMIauPUxpCJekms01-psJxAqZOjnwRXYLwxuIwBiJzreWI7CwYCg",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiNGpTemRqSGpSMWd0NU5tVDZHR1NGUjRJelcyaXVvdmhOMGhqUWRxTkF4QSIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAzOSIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.h9bh-RQ0TZTcs26HQEWwIBRvTYJKoeh59RnmmLII6w4mvP3vd8TBJYZhM2DoOZKxgUrptydFxI0-s9L6AxlgDA",
   "verify_at": 1797206401,
   "why": "an email with no evidence that ties it to the account: both email fields are given or both are null",
   "workspace": "chat:workspace-1",

@@ -34,9 +34,24 @@ PlaceKind = Literal["private", "space", "outside"]
 Evidence = Literal["established", "missing"]
 """Why a call is unplaced: there is no destination, or the facts that would show it are missing
 for now (trying later may place it)."""
+PrivateCoverage = Literal["checked", "unsupported", "unlinked", "stale"]
+"""Whether the person's private chat history could be checked in a private read: `checked`, or
+why not: the place they asked from has no chat history, their account has no chat link, or the
+chat facts are unavailable now (CONTRACT section 3, "Private coverage")."""
+Entry = Literal["turn", "handle", "routine", "run", "unknown"]
+"""How a call came in: a person's or a timer's turn, a person's own client or a held credential,
+a routine, a workflow run, or an origin Daimon cannot verify."""
+_UnattendedEntry = Literal["routine", "turn", "run"]
+_ObserverEntry = Literal["turn", "handle", "run"]
+_By = Literal["operator", "rule", "admin", "routine"]
+_Standing = Literal["member", "guest"]
+_Unlisted = Literal["closed", "public_only"]
 
 _DIGEST: Final = re.compile(r"[A-Za-z0-9_-]{43}")
 """base64url without padding of a SHA-256: 43 characters."""
+_GITHUB_ID: Final = re.compile(r"[1-9][0-9]{0,18}")
+"""A GitHub account number as ASCII decimal digits, with no sign or leading zero."""
+_GITHUB_ID_MAX: Final = 9223372036854775807
 _EMAIL_RANGES: Final = tuple(
     (int(first, 16), int(last, 16)) for first, last in (word.split("-") for word in RANGES.split())
 )
@@ -98,6 +113,26 @@ def _flag(value: object, where: str) -> bool:
     return value
 
 
+def _count(value: object, where: str) -> int:
+    """A whole number from 0 up, never a boolean, a float or a numeric string."""
+    if type(value) is not int or value < 0:
+        raise ValueError(f"{where} must be a whole number from 0 up")
+    return value
+
+
+def _digest(value: object, where: str) -> str:
+    if not _DIGEST.fullmatch(_text(value, where)):
+        raise ValueError(f"{where} must be a base64url SHA-256 digest")
+    return cast("str", value)
+
+
+def _github_id(value: object, where: str) -> str:
+    text = _text(value, where)
+    if not (_GITHUB_ID.fullmatch(text) and int(text) <= _GITHUB_ID_MAX):
+        raise ValueError(f"{where} must be a GitHub account number in decimal, from 1")
+    return text
+
+
 def _instance(value: object, kind: type | tuple[type, ...], where: str) -> None:
     if not isinstance(value, kind):
         raise ValueError(f"{where} is not of version 2's type for it")
@@ -128,11 +163,15 @@ class Person:
     `email` is their verified company address and `email_how` the evidence that ties it to this
     account: `imported` when Daimon's identity import made the tie, the only evidence on which a
     server may act as this person in another service. Both are null when Daimon has no such
-    evidence; one is never set without the other."""
+    evidence; one is never set without the other.
+
+    `github_id` is reserved: their GitHub account number, in decimal, for a server Daimon
+    authorized to receive it. Daimon sends null, which grants nothing."""
 
     account: str
     email: str | None = None
     email_how: Literal["imported"] | None = None
+    github_id: str | None = None
 
     def __post_init__(self) -> None:
         if not _is_uuid(_text(self.account, "caller.person.account")):
@@ -142,21 +181,107 @@ class Person:
         if self.email is not None:
             _email(self.email, "caller.person.email")
             _choice(self.email_how, "caller.person.email_how", _EMAIL_HOW)
+        if self.github_id is not None:
+            _github_id(self.github_id, "caller.person.github_id")
+
+
+def _optional_person(value: object, where: str) -> None:
+    if value is not None:
+        _instance(value, Person, where)
 
 
 @dataclass(frozen=True, slots=True)
 class LiveCaller:
-    """A person asking now, in a chat or the web app, whom Daimon verified. The only caller of
-    version 2: other callers are not part of it yet."""
+    """A person asking now, in a chat, a direct message or the web app, whom Daimon verified and
+    who can answer a card. Their call came in on a turn, attended."""
 
     person: Person
 
     def __post_init__(self) -> None:
         _instance(self.person, Person, "caller.person")
 
+    @property
+    def entry(self) -> Entry:
+        return "turn"
 
-Caller = LiveCaller
+    @property
+    def attended(self) -> bool:
+        return True
+
+
+@dataclass(frozen=True, slots=True)
+class PersonalCaller:
+    """A person's own client, signed in with their own key or sign-in: it only reads, and only
+    in their own private place when it is placed. A credential held to a room is an
+    `ObserverCaller` instead."""
+
+    person: Person
+
+    def __post_init__(self) -> None:
+        _instance(self.person, Person, "caller.person")
+
+    @property
+    def entry(self) -> Entry:
+        return "handle"
+
+    @property
+    def attended(self) -> bool:
+        return False
+
+
+@dataclass(frozen=True, slots=True)
+class UnattendedCaller:
+    """A run that may act with nobody there to answer a card: a `routine` (an acting watch
+    starts one), a timer, scheduled wake or continuation (`turn`), or a workflow's action or
+    agent step (`run`). It names a person only on a read in that person's own private place."""
+
+    entry: Literal["routine", "turn", "run"]
+    person: Person | None = None
+
+    def __post_init__(self) -> None:
+        _choice(self.entry, "caller.entry", get_args(_UnattendedEntry))
+        _optional_person(self.person, "caller.person")
+
+    @property
+    def attended(self) -> bool:
+        return False
+
+
+@dataclass(frozen=True, slots=True)
+class ObserverCaller:
+    """A caller that only reads: a reporting watch (`turn`), a credential held to a room
+    (`handle`), or a workflow's poll or test (`run`). It names a person only on a read in that
+    person's own private place."""
+
+    entry: Literal["turn", "handle", "run"]
+    person: Person | None = None
+
+    def __post_init__(self) -> None:
+        _choice(self.entry, "caller.entry", get_args(_ObserverEntry))
+        _optional_person(self.person, "caller.person")
+
+    @property
+    def attended(self) -> bool:
+        return False
+
+
+@dataclass(frozen=True, slots=True)
+class AgentCaller:
+    """An origin Daimon cannot verify: no person, room, Space, history or write, and never
+    private."""
+
+    @property
+    def entry(self) -> Entry:
+        return "unknown"
+
+    @property
+    def attended(self) -> bool:
+        return False
+
+
+Caller = LiveCaller | PersonalCaller | UnattendedCaller | ObserverCaller | AgentCaller
 """Who is calling."""
+_CALLERS: Final = (LiveCaller, PersonalCaller, UnattendedCaller, ObserverCaller, AgentCaller)
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,27 +300,43 @@ class CardWrite:
 
     def __post_init__(self) -> None:
         _identifier(self.id, "operation.id")
-        if not _DIGEST.fullmatch(_text(self.op, "operation.op")):
-            raise ValueError("a card write's op must be a base64url SHA-256 digest")
+        _digest(self.op, "operation.op")
 
 
-Operation = Read | CardWrite
+@dataclass(frozen=True, slots=True)
+class GateOff:
+    """Daimon let exactly this write run without asking anyone, and `by` says why: the
+    operator's bypass, a saved allow (`rule`), the administrators' approvals switch (`admin`),
+    or a routine's automatic approval (`routine`). `op` binds it to the call as a card's does."""
+
+    by: Literal["operator", "rule", "admin", "routine"]
+    op: str
+
+    def __post_init__(self) -> None:
+        _choice(self.by, "operation.by", get_args(_By))
+        _digest(self.op, "operation.op")
+
+
+Operation = Read | CardWrite | GateOff
 """What Daimon authorized this call to do."""
 
 
 @dataclass(frozen=True, slots=True)
 class Space:
-    """A Space that attaches this server here, with its settings block for this server: an
-    opaque JSON object, `{}` when the Space attaches the server with no settings. What its keys
-    open is the server's own rule. It is kept as a plain JSON object of this one call (a copy
-    of the one given); never change it."""
+    """A Space that attaches this server here: the asker's `standing` in it (a `member`, or a
+    `guest` of one of its rooms) and its settings block for this server, an opaque JSON object,
+    `{}` when the Space attaches the server with no settings. What its keys open is the server's
+    own rule. It is kept as a plain JSON object of this one call (a copy of the one given);
+    never change it."""
 
     name: str
+    standing: Literal["member", "guest"]
     settings: Mapping[str, JsonValue] = field(default_factory=dict[str, JsonValue])
 
     def __post_init__(self) -> None:
         if _identifier(self.name, "a Space's name") == WORKSPACE_SPACE:
             raise ValueError(f"{self.name!r} is not a Space this server can be attached to")
+        _choice(self.standing, "a Space's standing", get_args(_Standing))
         try:
             settings = json_value(self.settings)
         except ValueError:
@@ -208,13 +349,15 @@ class Space:
 @dataclass(frozen=True, slots=True)
 class History:
     """Whose chat may show here, as history keys (`<platform>:<workspace>:<id>`): whole
-    `rooms`, threads Daimon shut (`closed_threads`), and every thread whose history may show
-    (`open_threads`, complete). A thread in neither list stays closed, whatever the server's own
-    copy of the chat says (CONTRACT section 3, "History")."""
+    `rooms`, threads Daimon shut (`closed_threads`), and threads it opened (`open_threads`). A
+    thread in neither list stays closed when `unlisted_threads` is `closed`; when it is
+    `public_only`, it may show only if the server's own copy recorded it as a public thread
+    whose parent is a listed room (CONTRACT section 3, "History")."""
 
     rooms: tuple[str, ...] = ()
     closed_threads: tuple[str, ...] = ()
     open_threads: tuple[str, ...] = ()
+    unlisted_threads: Literal["closed", "public_only"] = "closed"
 
     def __post_init__(self) -> None:
         for name, keys in (
@@ -230,6 +373,31 @@ class History:
                 raise ValueError(f"history {name} names a key twice")
         if set(self.closed_threads) & set(self.open_threads):
             raise ValueError("a thread cannot be both closed and open")
+        _choice(self.unlisted_threads, "history.unlisted_threads", get_args(_Unlisted))
+
+
+def _spaces(spaces: object, where: str) -> None:
+    """A tuple of Spaces, each named once."""
+    _instance(spaces, tuple, where)
+    for space in cast("tuple[object, ...]", spaces):
+        _instance(space, Space, "a Space")
+    names = [space.name for space in cast("tuple[Space, ...]", spaces)]
+    if len(set(names)) != len(names):
+        raise ValueError("a Space is named twice")
+
+
+@dataclass(frozen=True, slots=True)
+class Own:
+    """The asker's own private scope, beside a shared room's: the Spaces and history their
+    direct message with Daimon would open, from the same decision. It is for comparison only:
+    it opens nothing in the room's answer (CONTRACT section 3, "The comparison scope")."""
+
+    spaces: tuple[Space, ...] = ()
+    history: History = History()
+
+    def __post_init__(self) -> None:
+        _spaces(self.spaces, "place.own.spaces")
+        _instance(self.history, History, "place.own.history")
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,8 +431,9 @@ class Unplaced:
 class Placed:
     """A known place, with exactly what it opens. `room` is the effective room (a thread's
     parent, or the room a call is held to) and `thread` the thread the answer is posted in;
-    both are null in a person's own place. `spaces` are only the Spaces that attach this server,
-    possibly none; a room outside every Space has none.
+    both are null in a person's own place, an answer only they can read. `policy_rev` is the
+    revision of the Spaces policy Daimon decided by. `spaces` are only the Spaces that attach
+    this server, possibly none; a room outside every Space has none.
 
     `all_readers_internal` is true only in a room of a Space that attaches this server, when
     Daimon has fresh, complete evidence of a nonempty set of human readers and every one holds
@@ -273,24 +442,30 @@ class Placed:
     `reader_emails` is reserved: Daimon sends null, which grants nothing. A list would be the
     complete set of verified email addresses of everyone who can read the answer, sorted, each
     once, only in a room of a Space that attaches this server. It would grant no right to act as
-    any of them, and say nothing about who is staff."""
+    any of them, and say nothing about who is staff.
+
+    `own` is the asker's private scope for comparison, only on a person's read in a shared room
+    (`space` or `outside`), else null. `private_coverage` says whether their private chat
+    history could be checked, on every private read and nowhere else."""
 
     kind: PlaceKind
     room: str | None
     thread: str | None
+    policy_rev: int
     spaces: tuple[Space, ...] = ()
     history: History = History()
     all_readers_internal: bool = False
     reader_emails: tuple[str, ...] | None = None
+    own: Own | None = None
+    private_coverage: PrivateCoverage | None = None
 
     def __post_init__(self) -> None:
         _choice(self.kind, "place.kind", get_args(PlaceKind))
         for id_, where in ((self.room, "place.room"), (self.thread, "place.thread")):
             if id_ is not None:
                 _identifier(id_, where)
-        _instance(self.spaces, tuple, "place.spaces")
-        for space in cast("tuple[object, ...]", self.spaces):
-            _instance(space, Space, "a Space")
+        _count(self.policy_rev, "place.policy_rev")
+        _spaces(self.spaces, "place.spaces")
         _instance(self.history, History, "place.history")
         if self.kind == "private" and (self.room is not None or self.thread is not None):
             raise ValueError("a private place has no room and no thread")
@@ -300,9 +475,6 @@ class Placed:
             raise ValueError("a thread is not its own room")
         if self.kind == "outside" and self.spaces:
             raise ValueError("a room outside every Space has no Space")
-        names = [space.name for space in self.spaces]
-        if len(set(names)) != len(names):
-            raise ValueError("a Space is named twice")
         attached = self.kind == "space" and bool(self.spaces)
         if _flag(self.all_readers_internal, "place.all_readers_internal") and not attached:
             raise ValueError("only a room of an attached Space can have every reader internal")
@@ -316,6 +488,18 @@ class Placed:
                 raise ValueError("reader_emails must be sorted, each address once, or null")
             if not attached:
                 raise ValueError("only a room of an attached Space can list its readers' emails")
+        if self.own is not None:
+            _instance(self.own, Own, "place.own")
+            if self.kind == "private":
+                raise ValueError("a private place is the person's own: it has no comparison")
+        if self.private_coverage is not None:
+            coverage = _choice(
+                self.private_coverage, "place.private_coverage", get_args(PrivateCoverage)
+            )
+            if self.kind != "private":
+                raise ValueError("only a private place says whether private history was checked")
+            if coverage != "checked" and self.history != History():
+                raise ValueError("private history that could not be checked opens no chat")
 
 
 Place = Off | Unreadable | Unplaced | Placed
@@ -334,9 +518,44 @@ class Document:
 
     def __post_init__(self) -> None:
         _identifier(self.server, "server")
-        _instance(self.caller, LiveCaller, "caller")
-        _instance(self.operation, (Read, CardWrite), "operation")
+        _instance(self.caller, _CALLERS, "caller")
+        _instance(self.operation, (Read, CardWrite, GateOff), "operation")
         _instance(self.place, (Off, Unreadable, Unplaced, Placed), "place")
+        _caller_fits(self.caller, self.operation, self.place)
+
+
+def _caller_fits(caller: Caller, operation: Operation, place: Place) -> None:
+    """CONTRACT section 3's rules on who may be authorized for what, where."""
+    placed = place if isinstance(place, Placed) else None
+    reads = isinstance(operation, Read)
+    private_read = reads and placed is not None and placed.kind == "private"
+    match caller:
+        case LiveCaller():
+            if isinstance(operation, GateOff) and operation.by == "routine":
+                raise ValueError("a person asking now is never approved as a routine")
+        case PersonalCaller():
+            if not reads:
+                raise ValueError("a person's own client only reads")
+            if placed is not None and placed.kind != "private":
+                raise ValueError("a person's own client is placed only in their private place")
+        case UnattendedCaller() | ObserverCaller():
+            if isinstance(caller, ObserverCaller) and not reads:
+                raise ValueError("an observer only reads")
+            if isinstance(operation, CardWrite):
+                raise ValueError("only a person asking now can press a card")
+            if isinstance(operation, GateOff) and (operation.by != "routine" or placed is None):
+                raise ValueError("an unattended write is a routine's, in a place Daimon decided")
+            if (caller.person is not None) != private_read:
+                raise ValueError("a run names a person exactly on a read in their private place")
+        case AgentCaller():
+            if not reads or placed is not None:
+                raise ValueError("an unverified agent only reads, with no place")
+    if placed is None:
+        return
+    if placed.own is not None and not (isinstance(caller, LiveCaller) and reads):
+        raise ValueError("only a person's read in a shared room carries their own scope")
+    if (placed.private_coverage is None) == private_read:
+        raise ValueError("every private read, and only a private read, says its coverage")
 
 
 def document_text(document: Document) -> str:
@@ -380,26 +599,49 @@ def _document(value: JsonValue) -> Document:
 
 
 def _caller(value: JsonValue) -> Caller:
-    kind = _tag(value, "caller", "kind", ("live",))
-    fields = _exactly(value, f"a {kind} caller", "kind", "person")
-    person = _exactly(fields["person"], "caller.person", "account", "email", "email_how")
-    how = person["email_how"]
-    return LiveCaller(
-        Person(
-            _text(person["account"], "caller.person.account"),
-            _optional_text(person["email"], "caller.person.email"),
-            None if how is None else _choice(how, "caller.person.email_how", _EMAIL_HOW),
+    kinds = ("live", "personal", "unattended", "observer", "agent")
+    kind = _tag(value, "caller", "kind", kinds)
+    if kind == "agent":
+        _exactly(value, "an agent caller", "kind")
+        return AgentCaller()
+    if kind in ("live", "personal"):
+        person = _person(_exactly(value, f"a {kind} caller", "kind", "person")["person"])
+        return LiveCaller(person) if kind == "live" else PersonalCaller(person)
+    fields = _exactly(value, f"an {kind} caller", "kind", "entry", "person")
+    found = fields["person"]
+    person = None if found is None else _person(found)
+    if kind == "unattended":
+        return UnattendedCaller(
+            _choice(fields["entry"], "caller.entry", get_args(_UnattendedEntry)), person
         )
+    return ObserverCaller(
+        _choice(fields["entry"], "caller.entry", get_args(_ObserverEntry)), person
+    )
+
+
+def _person(value: JsonValue) -> Person:
+    fields = _exactly(value, "caller.person", "account", "email", "email_how", "github_id")
+    how = fields["email_how"]
+    return Person(
+        _text(fields["account"], "caller.person.account"),
+        _optional_text(fields["email"], "caller.person.email"),
+        None if how is None else _choice(how, "caller.person.email_how", _EMAIL_HOW),
+        _optional_text(fields["github_id"], "caller.person.github_id"),
     )
 
 
 def _operation(value: JsonValue) -> Operation:
-    kind = _tag(value, "operation", "kind", ("read", "card_write"))
+    kind = _tag(value, "operation", "kind", ("read", "card_write", "gate_off"))
     if kind == "read":
         _exactly(value, "a read", "kind")
         return Read()
-    fields = _exactly(value, "a card write", "kind", "id", "op")
-    return CardWrite(_text(fields["id"], "operation.id"), _text(fields["op"], "operation.op"))
+    if kind == "card_write":
+        fields = _exactly(value, "a card write", "kind", "id", "op")
+        return CardWrite(_text(fields["id"], "operation.id"), _text(fields["op"], "operation.op"))
+    fields = _exactly(value, "a write without a card", "kind", "by", "op")
+    return GateOff(
+        _choice(fields["by"], "operation.by", get_args(_By)), _text(fields["op"], "operation.op")
+    )
 
 
 def _place(value: JsonValue) -> Place:
@@ -422,39 +664,70 @@ def _place(value: JsonValue) -> Place:
                 "kind",
                 "room",
                 "thread",
+                "policy_rev",
                 "spaces",
                 "history",
                 "all_readers_internal",
                 "reader_emails",
+                "own",
+                "private_coverage",
             )
-            readers = fields["reader_emails"]
+            readers, own, coverage = (
+                fields["reader_emails"],
+                fields["own"],
+                fields["private_coverage"],
+            )
             return Placed(
                 kind=_choice(fields["kind"], "place.kind", get_args(PlaceKind)),
                 room=_optional_text(fields["room"], "place.room"),
                 thread=_optional_text(fields["thread"], "place.thread"),
-                spaces=tuple(_space(item) for item in _list(fields["spaces"], "place.spaces")),
-                history=_history(fields["history"]),
+                policy_rev=_count(fields["policy_rev"], "place.policy_rev"),
+                spaces=_spaces_of(fields["spaces"], "place.spaces"),
+                history=_history(fields["history"], "place.history"),
                 all_readers_internal=_flag(
                     fields["all_readers_internal"], "place.all_readers_internal"
                 ),
                 reader_emails=None if readers is None else _texts(readers, "place.reader_emails"),
+                own=None if own is None else _own(own),
+                private_coverage=None
+                if coverage is None
+                else _choice(coverage, "place.private_coverage", get_args(PrivateCoverage)),
             )
 
 
+def _own(value: JsonValue) -> Own:
+    fields = _exactly(value, "place.own", "spaces", "history")
+    return Own(
+        _spaces_of(fields["spaces"], "place.own.spaces"),
+        _history(fields["history"], "place.own.history"),
+    )
+
+
+def _spaces_of(value: JsonValue, where: str) -> tuple[Space, ...]:
+    return tuple(_space(item) for item in _list(value, where))
+
+
 def _space(value: JsonValue) -> Space:
-    fields = _exactly(value, "a Space", "name", "settings")
+    fields = _exactly(value, "a Space", "name", "standing", "settings")
     settings = fields["settings"]
     if not isinstance(settings, dict):
         raise ValueError("a Space's settings must be a JSON object of finite values")
-    return Space(_text(fields["name"], "a Space's name"), settings)
+    return Space(
+        _text(fields["name"], "a Space's name"),
+        _choice(fields["standing"], "a Space's standing", get_args(_Standing)),
+        settings,
+    )
 
 
-def _history(value: JsonValue) -> History:
-    fields = _exactly(value, "place.history", "rooms", "closed_threads", "open_threads")
+def _history(value: JsonValue, where: str) -> History:
+    fields = _exactly(value, where, "rooms", "closed_threads", "open_threads", "unlisted_threads")
     return History(
-        rooms=_texts(fields["rooms"], "history.rooms"),
-        closed_threads=_texts(fields["closed_threads"], "history.closed_threads"),
-        open_threads=_texts(fields["open_threads"], "history.open_threads"),
+        rooms=_texts(fields["rooms"], f"{where}.rooms"),
+        closed_threads=_texts(fields["closed_threads"], f"{where}.closed_threads"),
+        open_threads=_texts(fields["open_threads"], f"{where}.open_threads"),
+        unlisted_threads=_choice(
+            fields["unlisted_threads"], f"{where}.unlisted_threads", get_args(_Unlisted)
+        ),
     )
 
 
@@ -493,20 +766,37 @@ def _texts(value: JsonValue, where: str) -> tuple[str, ...]:
 
 def _wire(document: Document) -> dict[str, JsonValue]:
     """Every key written, a null or false one included: the reader supplies none."""
-    person = document.caller.person
     return {
         "v": VERSION,
         "server": document.server,
-        "caller": {
-            "kind": "live",
-            "person": {
-                "account": person.account,
-                "email": person.email,
-                "email_how": person.email_how,
-            },
-        },
+        "caller": _wire_caller(document.caller),
         "operation": _wire_operation(document.operation),
         "place": _wire_place(document.place),
+    }
+
+
+def _wire_caller(caller: Caller) -> dict[str, JsonValue]:
+    match caller:
+        case LiveCaller(person=person):
+            return {"kind": "live", "person": _wire_person(person)}
+        case PersonalCaller(person=person):
+            return {"kind": "personal", "person": _wire_person(person)}
+        case UnattendedCaller(entry=entry, person=person):
+            return {"kind": "unattended", "entry": entry, "person": _wire_person(person)}
+        case ObserverCaller(entry=entry, person=person):
+            return {"kind": "observer", "entry": entry, "person": _wire_person(person)}
+        case AgentCaller():
+            return {"kind": "agent"}
+
+
+def _wire_person(person: Person | None) -> JsonValue:
+    if person is None:
+        return None
+    return {
+        "account": person.account,
+        "email": person.email,
+        "email_how": person.email_how,
+        "github_id": person.github_id,
     }
 
 
@@ -516,6 +806,8 @@ def _wire_operation(operation: Operation) -> dict[str, JsonValue]:
             return {"kind": "read"}
         case CardWrite(id=card, op=op):
             return {"kind": "card_write", "id": card, "op": op}
+        case GateOff(by=by, op=op):
+            return {"kind": "gate_off", "by": by, "op": op}
 
 
 def _wire_place(place: Place) -> dict[str, JsonValue]:
@@ -527,20 +819,35 @@ def _wire_place(place: Place) -> dict[str, JsonValue]:
         case Unplaced(evidence=evidence):
             return {"outcome": "unplaced", "evidence": evidence}
         case Placed():
-            history = place.history
+            own = place.own
             return {
                 "outcome": "placed",
                 "kind": place.kind,
                 "room": place.room,
                 "thread": place.thread,
-                "spaces": [
-                    {"name": space.name, "settings": dict(space.settings)} for space in place.spaces
-                ],
-                "history": {
-                    "rooms": list(history.rooms),
-                    "closed_threads": list(history.closed_threads),
-                    "open_threads": list(history.open_threads),
-                },
+                "policy_rev": place.policy_rev,
+                "spaces": _wire_spaces(place.spaces),
+                "history": _wire_history(place.history),
                 "all_readers_internal": place.all_readers_internal,
                 "reader_emails": None if place.reader_emails is None else list(place.reader_emails),
+                "own": None
+                if own is None
+                else {"spaces": _wire_spaces(own.spaces), "history": _wire_history(own.history)},
+                "private_coverage": place.private_coverage,
             }
+
+
+def _wire_spaces(spaces: tuple[Space, ...]) -> list[JsonValue]:
+    return [
+        {"name": space.name, "standing": space.standing, "settings": dict(space.settings)}
+        for space in spaces
+    ]
+
+
+def _wire_history(history: History) -> dict[str, JsonValue]:
+    return {
+        "rooms": list(history.rooms),
+        "closed_threads": list(history.closed_threads),
+        "open_threads": list(history.open_threads),
+        "unlisted_threads": history.unlisted_threads,
+    }

@@ -25,7 +25,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_public_key
 from jwt.utils import base64url_decode
 
-from daimon_door._document import CardWrite, Document, Read, Unreadable, read_document
+from daimon_door._document import CardWrite, Document, GateOff, Read, Unreadable, read_document
 from daimon_door._json import JsonValue, json_value, strict_json
 from daimon_door._refused import Refused
 
@@ -126,12 +126,14 @@ class _ErasureToken:
 @dataclass(frozen=True)
 class Call:
     """One `tools/call`, as `Door.call` verified it: Daimon's `document` for it, and the
-    `arguments` the tool runs on. For a read they are the call's own; for a card write exactly
-    the approved arguments, whatever the call's own `arguments` held."""
+    `arguments` the tool runs on. For a read they are the call's own; for a write exactly the
+    approved arguments, whatever the call's own `arguments` held: `signed_arguments` is the
+    string the write's `op` signs, as received (None for a read)."""
 
     tool: str
     document: Document
     arguments: dict[str, JsonValue]
+    signed_arguments: str | None = None
 
 
 @dataclass(frozen=True)
@@ -304,11 +306,12 @@ class Door:
                 if not registered_read:
                     raise Refused("needs_a_card")
                 return Call(tool, document, _own_arguments(params))
-            case CardWrite() as card:
+            case CardWrite() | GateOff() as write:
                 if registered_read:
                     raise Refused("wrong_operation")
                 # A write never reads `params.arguments`: the signed string replaces it.
-                return Call(tool, document, self._approved_arguments(tool, card, meta))
+                text, arguments = self._approved(tool, write.op, meta.get(ARGUMENTS_KEY))
+                return Call(tool, document, arguments, text)
 
     def _document(self, identity: Identity, meta: Mapping[str, object]) -> Document:
         """The document the call's token signed, read strictly, for this server."""
@@ -326,13 +329,10 @@ class Door:
             raise Refused("other_server")
         return document
 
-    def _approved_arguments(
-        self, tool: str, card: CardWrite, meta: Mapping[str, object]
-    ) -> dict[str, JsonValue]:
-        """The `daimon/arguments` string the card's `op` signs for this server and tool, parsed
-        as one strict JSON object (CONTRACT section 5)."""
-        text = meta.get(ARGUMENTS_KEY)
-        if not isinstance(text, str) or not _signs(card.op, f"{self.name}\n{tool}\n{text}"):
+    def _approved(self, tool: str, op: str, text: object) -> tuple[str, dict[str, JsonValue]]:
+        """`text`, the `daimon/arguments` string a write's `op` signs for this server and tool,
+        and it parsed as one strict JSON object (CONTRACT section 5)."""
+        if not isinstance(text, str) or not _signs(op, f"{self.name}\n{tool}\n{text}"):
             raise Refused("different_call")
         try:
             arguments = strict_json(text)
@@ -340,7 +340,7 @@ class Door:
             arguments = None
         if not isinstance(arguments, dict):
             raise Refused("different_call", "the approved arguments are not one JSON object")
-        return arguments
+        return text, arguments
 
     async def erasure(self, credential: str, body: bytes) -> Erasure:
         """The erasure request on `POST /daimon/v1/erasure`; `Refused` at stage `door` (answer

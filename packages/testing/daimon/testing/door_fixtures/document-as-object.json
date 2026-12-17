@@ -1,14 +1,14 @@
 {
   "claims": {
     "aud": "acme-records",
-    "aud_sha": "e7EwAzp6608gYa7PfWiJeT8Kl49tIOxfGzrhvs2XYG8",
+    "aud_sha": "4qjUuvlSyGjXBj5h506jOU-uZC211wxtoJze54hqOD0",
     "exp": 1797206520,
     "iat": 1797206400,
     "iss": "daimon-examples",
     "jti": "example-v2-012",
     "ws": "chat:workspace-1"
   },
-  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null}},\"operation\":{\"kind\":\"read\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[\"chat:workspace-1:room-1\"]},\"kind\":\"space\",\"outcome\":\"placed\",\"reader_emails\":null,\"room\":\"room-1\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]}}],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
+  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null,\"github_id\":null}},\"operation\":{\"kind\":\"read\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[\"chat:workspace-1:room-1\"],\"unlisted_threads\":\"closed\"},\"kind\":\"space\",\"outcome\":\"placed\",\"own\":null,\"policy_rev\":7,\"private_coverage\":null,\"reader_emails\":null,\"room\":\"room-1\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"}],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
   "expected": {
     "code": "document_not_string",
     "outcome": "refused",
@@ -23,9 +23,9 @@
   "reads": [
     "records_search"
   ],
-  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":{\"v\":2,\"server\":\"acme-records\",\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null}},\"operation\":{\"kind\":\"read\"},\"place\":{\"outcome\":\"placed\",\"kind\":\"space\",\"room\":\"room-1\",\"thread\":null,\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]}}],\"history\":{\"rooms\":[\"chat:workspace-1:room-1\"],\"closed_threads\":[],\"open_threads\":[]},\"all_readers_internal\":false,\"reader_emails\":null}}}}}",
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":{\"v\":2,\"server\":\"acme-records\",\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null,\"github_id\":null}},\"operation\":{\"kind\":\"read\"},\"place\":{\"outcome\":\"placed\",\"kind\":\"space\",\"room\":\"room-1\",\"thread\":null,\"policy_rev\":7,\"spaces\":[{\"name\":\"alpha\",\"standing\":\"member\",\"settings\":{\"folders\":[\"folder-a\"]}}],\"history\":{\"rooms\":[\"chat:workspace-1:room-1\"],\"closed_threads\":[],\"open_threads\":[],\"unlisted_threads\":\"closed\"},\"all_readers_internal\":false,\"reader_emails\":null,\"own\":null,\"private_coverage\":null}}}}}",
   "server_name": "acme-records",
-  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiZTdFd0F6cDY2MDhnWWE3UGZXaUplVDhLbDQ5dElPeGZHenJodnMyWFlHOCIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAxMiIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.wK9Rma6LMW2lFzY5bUMwiXLk9B7gd4_RM3FC85J1YdH_B1XW-5YzKepv0hpTpo_i8fspfO1ebftI9Jbz357hDw",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiNHFqVXV2bFN5R2pYQmo1aDUwNmpPVS11WkMyMTF3eHRvSnplNTRocU9EMCIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAxMiIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.TTBsfbuBBXt_snmGk50DRnsAUUlNiKL3R3de31ENJ8S6lRmDFF61WV-fkg4MsYDYsZYWuMyOgU3kp3v1JkIuDQ",
   "verify_at": 1797206401,
   "why": "the document sent as a JSON object, not its string",
   "workspace": "chat:workspace-1",

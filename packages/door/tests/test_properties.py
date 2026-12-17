@@ -36,7 +36,6 @@ from cryptography.hazmat.primitives.serialization import (
 )
 from daimon_door import (
     Call,
-    CardWrite,
     Code,
     Door,
     Erasure,
@@ -67,6 +66,7 @@ LEEWAY = 5
 READS = {"records_search"}
 WRITES = {"records_add"}
 ACCOUNT = "00000000-0000-4000-8000-0000000000a2"
+NO_EMAIL = {"account": ACCOUNT, "email": None, "email_how": None, "github_id": None}
 TOOL_CALL = "tools/call"
 ABSENT = object()
 """A member left out."""
@@ -284,7 +284,7 @@ def wire(**change: Any) -> dict[str, Any]:
         "server": NAME,
         "caller": {
             "kind": "live",
-            "person": {"account": ACCOUNT, "email": None, "email_how": None},
+            "person": dict(NO_EMAIL),
         },
         "operation": {"kind": "read"},
         "place": {
@@ -292,10 +292,18 @@ def wire(**change: Any) -> dict[str, Any]:
             "kind": "space",
             "room": "room-1",
             "thread": None,
-            "spaces": [{"name": "alpha", "settings": {"folders": ["a"]}}],
-            "history": {"rooms": ["chat:w:room-1"], "closed_threads": [], "open_threads": []},
+            "policy_rev": 3,
+            "spaces": [{"name": "alpha", "standing": "member", "settings": {"folders": ["a"]}}],
+            "history": {
+                "rooms": ["chat:w:room-1"],
+                "closed_threads": [],
+                "open_threads": [],
+                "unlisted_threads": "closed",
+            },
             "all_readers_internal": False,
             "reader_emails": None,
+            "own": None,
+            "private_coverage": None,
         },
         **change,
     }
@@ -1245,7 +1253,7 @@ def test_a_signed_document_reaches_the_tool_as_the_value_it_means(drawn: Drawn) 
     if not reads:
         op = digest(f"{NAME}\n{tool}\n{signed_arguments}")
         document_wire["operation"]["op"] = op
-        meant = dataclasses.replace(meant, operation=CardWrite(meant.operation.id, op))
+        meant = dataclasses.replace(meant, operation=dataclasses.replace(meant.operation, op=op))
     call, ran = run_tool(
         text_of(document_wire),
         tool,
@@ -1393,7 +1401,7 @@ def test_an_invalid_email_pair_is_refused_before_dispatch(email: object, how: ob
     """Section 3 and 4: a signed document whose caller's email pair breaks the rules is refused
     at the document stage, its token spent, and no tool runs; a `Person` with the same pair
     cannot be built, so Daimon can never write one."""
-    given = {"account": ACCOUNT, "email": email, "email_how": how}
+    given = {"account": ACCOUNT, "email": email, "email_how": how, "github_id": None}
     person = {key: value for key, value in given.items() if value is not ABSENT}
     ran: list[str] = []
     send = dispatching(calling(text_of(wire(caller={"kind": "live", "person": person}))), ran)
@@ -1405,7 +1413,7 @@ def test_an_invalid_email_pair_is_refused_before_dispatch(email: object, how: ob
 
 
 FACTS = wire(
-    caller={"kind": "live", "person": {"account": ACCOUNT, "email": ANA, "email_how": "imported"}},
+    caller={"kind": "live", "person": {**NO_EMAIL, "email": ANA, "email_how": "imported"}},
     place={**wire()["place"], "all_readers_internal": True, "reader_emails": [ANA]},
 )
 """A document with every identity and reader fact set: an imported email, every reader staff,
@@ -1413,7 +1421,7 @@ and a reserved reader list."""
 CHANGED_FACTS: dict[str, tuple[tuple[str, ...], object]] = {
     # A path in the document, and the value that replaces the signed one: still version 2.
     "another-email": (("caller", "person", "email"), "ben@example.test"),
-    "no-email": (("caller", "person"), {"account": ACCOUNT, "email": None, "email_how": None}),
+    "no-email": (("caller", "person"), dict(NO_EMAIL)),
     "another-account": (("caller", "person", "account"), "00000000-0000-4000-8000-0000000000b3"),
     "not-every-reader-staff": (("place", "all_readers_internal"), False),
     "another-reader": (("place", "reader_emails"), ["ben@example.test"]),

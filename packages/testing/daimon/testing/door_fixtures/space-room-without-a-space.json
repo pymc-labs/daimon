@@ -1,37 +1,55 @@
 {
   "claims": {
     "aud": "acme-records",
-    "aud_sha": "ZktO_pq8AzRcSEJeBpwgu8TuJAo3BOmVqw91t7F87p8",
+    "aud_sha": "qmuIxLQJSwX_9XUvpQtN2kkFF3IofSvSqtGDeZv5siY",
     "exp": 1797206520,
     "iat": 1797206400,
     "iss": "daimon-examples",
     "jti": "example-v2-004",
     "ws": "chat:workspace-1"
   },
-  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null}},\"operation\":{\"kind\":\"read\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[]},\"kind\":\"space\",\"outcome\":\"placed\",\"reader_emails\":null,\"room\":\"room-2\",\"spaces\":[],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
+  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null,\"github_id\":null}},\"operation\":{\"kind\":\"read\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[],\"unlisted_threads\":\"closed\"},\"kind\":\"space\",\"outcome\":\"placed\",\"own\":null,\"policy_rev\":7,\"private_coverage\":null,\"reader_emails\":null,\"room\":\"room-2\",\"spaces\":[],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
   "expected": {
     "arguments": {
       "query": "launch"
     },
     "outcome": "ran",
     "reading": {
-      "account": "00000000-0000-4000-8000-0000000000a2",
-      "all_readers_internal": false,
-      "card": null,
-      "closed_threads": [],
-      "email": null,
-      "email_how": null,
-      "kind": "space",
-      "open_threads": [],
-      "operation": "read",
-      "place": "placed",
-      "reader_emails": null,
-      "room": "room-2",
-      "rooms": [],
-      "server": "acme-records",
-      "spaces": {},
-      "thread": null
+      "caller": {
+        "attended": true,
+        "entry": "turn",
+        "kind": "live",
+        "person": {
+          "account": "00000000-0000-4000-8000-0000000000a2",
+          "email": null,
+          "email_how": null,
+          "github_id": null
+        }
+      },
+      "operation": {
+        "kind": "read"
+      },
+      "place": {
+        "all_readers_internal": false,
+        "history": {
+          "closed_threads": [],
+          "open_threads": [],
+          "rooms": [],
+          "unlisted_threads": "closed"
+        },
+        "kind": "space",
+        "outcome": "placed",
+        "own": null,
+        "policy_rev": 7,
+        "private_coverage": null,
+        "reader_emails": null,
+        "room": "room-2",
+        "spaces": [],
+        "thread": null
+      },
+      "server": "acme-records"
     },
+    "signed_arguments": null,
     "tool": "records_search",
     "tools_run": 1
   },
@@ -42,9 +60,9 @@
   "reads": [
     "records_search"
   ],
-  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"live\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":null,\\\"email_how\\\":null}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"all_readers_internal\\\":false,\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[]},\\\"kind\\\":\\\"space\\\",\\\"outcome\\\":\\\"placed\\\",\\\"reader_emails\\\":null,\\\"room\\\":\\\"room-2\\\",\\\"spaces\\\":[],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"live\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":null,\\\"email_how\\\":null,\\\"github_id\\\":null}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"all_readers_internal\\\":false,\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[],\\\"unlisted_threads\\\":\\\"closed\\\"},\\\"kind\\\":\\\"space\\\",\\\"outcome\\\":\\\"placed\\\",\\\"own\\\":null,\\\"policy_rev\\\":7,\\\"private_coverage\\\":null,\\\"reader_emails\\\":null,\\\"room\\\":\\\"room-2\\\",\\\"spaces\\\":[],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
   "server_name": "acme-records",
-  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiWmt0T19wcThBelJjU0VKZUJwd2d1OFR1SkFvM0JPbVZxdzkxdDdGODdwOCIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAwNCIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.vnzV9z-GNiP65ALntiZ71_lxNfrM3D1WXxgTY-Td1bnsyeoVHxqDNTfKNFnPACVDmUem4-e4AjOAd4KMIEGJDg",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoicW11SXhMUUpTd1hfOVhVdnBRdE4ya2tGRjNJb2ZTdlNxdEdEZVp2NXNpWSIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAwNCIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.0TsbsZi1Sgm0nkMIuuyevQqc-GVw7kzluDr7tIuXJQFOtx_5WpwBT3MRMWnw0caSS7wQGzSwnWDA_yup00sWCQ",
   "verify_at": 1797206401,
   "why": "a Space's room that opens no Space to this caller",
   "workspace": "chat:workspace-1",

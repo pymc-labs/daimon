@@ -2,29 +2,40 @@
 
 Every request in the examples folder is sent through `Door` with the key, issuer, server name,
 workspace, tools and clock its file gives, to a server that runs a tool only on a verified call.
-Each ends exactly as its hand-written `expected` says: a call that runs is read as the flat
-`reading` says and runs once, on the `arguments` given; a refused one is refused at its stage
-with its code, and runs nothing. The erasure examples are replayed through `Door.erasure`."""
+Each ends exactly as its hand-written `expected` says: a call that runs runs once, on the
+`arguments` given, and the whole verified document, every field of every record, is the
+`reading` given; a refused one is refused at its stage with its code, and runs nothing. The
+erasure examples are replayed through `Door.erasure`."""
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, get_args
+from typing import Any, cast, get_args
 
 import pytest
 from daimon_door import (
+    AgentCaller,
     Call,
     CardWrite,
     Code,
-    Document,
     Door,
     Erasure,
+    GateOff,
+    LiveCaller,
     MemorySpentIds,
+    ObserverCaller,
+    Off,
+    PersonalCaller,
     Placed,
+    Read,
     Refused,
+    UnattendedCaller,
     Unplaced,
+    Unreadable,
 )
 
 from . import write_examples
@@ -77,35 +88,48 @@ def _replay(example: dict[str, Any], ran: list[Call], times: int = 1) -> Call | 
     return asyncio.run(_send(example, door, ran))
 
 
-def reading(document: Document) -> dict[str, Any]:
-    """The typed document, flat, in the examples' words."""
-    operation, place, person = document.operation, document.place, document.caller.person
-    read: dict[str, Any] = {
-        "server": document.server,
-        "account": person.account,
-        "email": person.email,
-        "email_how": person.email_how,
-        "operation": "card_write" if isinstance(operation, CardWrite) else "read",
-        "card": {"id": operation.id, "op": operation.op}
-        if isinstance(operation, CardWrite)
-        else None,
-        "place": {"Off": "off", "Unplaced": "unplaced", "Placed": "placed"}[type(place).__name__],
-    }
-    if isinstance(place, Placed):
-        read |= {
-            "kind": place.kind,
-            "room": place.room,
-            "thread": place.thread,
-            "spaces": {space.name: space.settings for space in place.spaces},
-            "rooms": list(place.history.rooms),
-            "closed_threads": list(place.history.closed_threads),
-            "open_threads": list(place.history.open_threads),
-            "all_readers_internal": place.all_readers_internal,
-            "reader_emails": None if place.reader_emails is None else list(place.reader_emails),
-        }
-    elif isinstance(place, Unplaced):
-        read["evidence"] = place.evidence
-    return read
+TAGS: dict[type, tuple[str, str]] = {
+    LiveCaller: ("kind", "live"),
+    PersonalCaller: ("kind", "personal"),
+    UnattendedCaller: ("kind", "unattended"),
+    ObserverCaller: ("kind", "observer"),
+    AgentCaller: ("kind", "agent"),
+    Read: ("kind", "read"),
+    CardWrite: ("kind", "card_write"),
+    GateOff: ("kind", "gate_off"),
+    Off: ("outcome", "off"),
+    Unreadable: ("outcome", "unreadable"),
+    Unplaced: ("outcome", "unplaced"),
+    Placed: ("outcome", "placed"),
+}
+"""The wire's tag for each record of a union (CONTRACT section 3)."""
+CALLERS = (LiveCaller, PersonalCaller, UnattendedCaller, ObserverCaller, AgentCaller)
+
+
+def reading(value: object) -> Any:
+    """A verified value in the examples' words: every field of every record, by its name, with
+    its union's tag, and each caller's derived `entry` and `attended`; tuples as lists. Nothing
+    is picked by hand, so a field the example does not give fails the comparison."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        read = {f.name: reading(getattr(value, f.name)) for f in dataclasses.fields(value)}
+        if type(value) in TAGS:
+            key, tag = TAGS[type(value)]
+            read[key] = tag
+        if isinstance(value, CALLERS):
+            read |= {"entry": value.entry, "attended": value.attended}
+        return read
+    if isinstance(value, tuple | list):
+        return [reading(item) for item in cast("tuple[object, ...]", value)]
+    if isinstance(value, Mapping):
+        return {key: reading(item) for key, item in cast("Mapping[str, object]", value).items()}
+    return value
+
+
+def _same(got: object, expected: object) -> bool:
+    """Equal, and equal as JSON text with keys sorted: so `1`, `1.0` and `true` differ."""
+    return got == expected and json.dumps(got, sort_keys=True) == json.dumps(
+        expected, sort_keys=True
+    )
 
 
 def test_the_examples_are_exactly_what_their_writer_writes() -> None:
@@ -137,8 +161,10 @@ def test_every_example_call_ends_where_the_example_says(path: Path) -> None:
     call = _replay(example, ran)
     assert isinstance(call, Call) and len(ran) == expected["tools_run"] == 1, "it ran once"
     assert call.tool == expected["tool"], "the tool it named"
-    assert call.arguments == expected["arguments"], "on exactly these arguments"
-    assert reading(call.document) == expected["reading"], "reading the document as the example"
+    assert _same(call.arguments, expected["arguments"]), "on exactly these arguments"
+    assert call.signed_arguments == expected["signed_arguments"], "a write's signed string"
+    assert reading(call.document) == expected["reading"], "the whole document, as the example"
+    assert _same(reading(call.document), expected["reading"]), "and as JSON"
 
 
 @pytest.mark.parametrize(

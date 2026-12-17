@@ -211,7 +211,7 @@ def test_every_example_request_gets_the_answer_the_contract_gives(
     result = body["result"]
     if expected["tool"] == "records_search":
         text = result["content"][0]["text"]
-        opened = set(expected["reading"].get("spaces", {}))
+        opened = {space["name"] for space in expected["reading"]["place"].get("spaces", [])}
         assert ("Launch plan for Beta" in text) == ("alpha" in opened), (expected, text)
         assert ("Beta only" in text) == ("beta" in opened), (expected, text)
         assert "Not opened" not in text and result["isError"] is False
@@ -253,11 +253,15 @@ def _own_call(tool: str, arguments: dict[str, Any], *, approved: bool) -> tuple[
     document = {
         "v": 2, "server": OWN_NAME, "operation": operation,
         "caller": {"kind": "live", "person": {"account": "00000000-0000-4000-8000-000000000001",
-                                               "email": None, "email_how": None}},
+                                               "email": None, "email_how": None,
+                                               "github_id": None}},
         "place": {"outcome": "placed", "kind": "space", "room": "room-1", "thread": None,
-                  "spaces": [{"name": "support", "settings": {}}],
-                  "history": {"rooms": [], "closed_threads": [], "open_threads": []},
-                  "all_readers_internal": False, "reader_emails": None},
+                  "policy_rev": 1, "spaces": [{"name": "support", "standing": "member",
+                                               "settings": {}}],
+                  "history": {"rooms": [], "closed_threads": [], "open_threads": [],
+                              "unlisted_threads": "closed"},
+                  "all_readers_internal": False, "reader_emails": None, "own": None,
+                  "private_coverage": None},
     }  # fmt: skip
     signed = json.dumps(document, sort_keys=True, separators=(",", ":"))
     meta = {"daimon/audience": signed, "daimon/arguments": text}

@@ -7,6 +7,7 @@ package what it would accept."""
 from __future__ import annotations
 
 import hashlib
+import itertools
 import sys
 import unicodedata
 from collections.abc import Callable
@@ -17,16 +18,22 @@ from typing import Any
 import daimon_door
 import pytest
 from daimon_door import (
+    AgentCaller,
     CardWrite,
     Document,
+    GateOff,
     History,
     LiveCaller,
+    ObserverCaller,
     Off,
+    Own,
     Person,
+    PersonalCaller,
     Placed,
     Read,
     Refused,
     Space,
+    UnattendedCaller,
     Unplaced,
     Unreadable,
     document_text,
@@ -39,6 +46,7 @@ from . import write_email_table
 from .support import (
     DIGESTS,
     EMAILS,
+    GITHUB_IDS,
     JSON,
     KEYS,
     NAME,
@@ -52,9 +60,15 @@ from .support import (
 )
 
 ACCOUNT = "00000000-0000-4000-8000-0000000000a2"
-NULL_PAIR = {"account": ACCOUNT, "email": None, "email_how": None}
+NULL_PAIR = {"account": ACCOUNT, "email": None, "email_how": None, "github_id": None}
 ABSENT = object()
 """A key left out."""
+ROOM_HISTORY = {
+    "rooms": ["chat:w:room-1"],
+    "closed_threads": [],
+    "open_threads": [],
+    "unlisted_threads": "closed",
+}
 DIGEST = "A" * 43
 UUIDS = st.uuids().map(str)
 LIMIT = sys.get_int_max_str_digits()
@@ -130,10 +144,13 @@ def _valid(**place: Any) -> dict[str, Any]:
             "kind": "space",
             "room": "room-1",
             "thread": None,
-            "spaces": [{"name": "alpha", "settings": {"folders": ["a"]}}],
-            "history": {"rooms": ["chat:w:room-1"], "closed_threads": [], "open_threads": []},
+            "policy_rev": 3,
+            "spaces": [{"name": "alpha", "standing": "member", "settings": {"folders": ["a"]}}],
+            "history": dict(ROOM_HISTORY),
             "all_readers_internal": False,
             "reader_emails": None,
+            "own": None,
+            "private_coverage": None,
         },
     }
 
@@ -149,8 +166,11 @@ def _person(**change: Any) -> dict[str, Any]:
 
 
 def _history(**change: Any) -> dict[str, Any]:
-    history = {"rooms": ["chat:w:room-1"], "closed_threads": [], "open_threads": [], **change}
-    return _placed(history=history)
+    return _placed(history={**ROOM_HISTORY, **change})
+
+
+def _space(name: str = "a", **change: Any) -> dict[str, Any]:
+    return {"name": name, "standing": "member", "settings": {}, **change}
 
 
 IMPOSSIBLE: dict[str, dict[str, Any]] = {
@@ -160,10 +180,10 @@ IMPOSSIBLE: dict[str, dict[str, Any]] = {
     "outside-without-a-room": _placed(kind="outside", room=None, spaces=[]),
     "thread-is-its-room": _placed(thread="room-1"),
     "outside-with-a-space": _placed(kind="outside"),
-    "a-space-twice": _placed(spaces=[{"name": "a", "settings": {}}, {"name": "a", "settings": {}}]),
-    "space-named-star": _placed(spaces=[{"name": "*", "settings": {}}]),
-    "space-named-empty": _placed(spaces=[{"name": "", "settings": {}}]),
-    "space-name-with-a-space": _placed(spaces=[{"name": "two words", "settings": {}}]),
+    "a-space-twice": _placed(spaces=[_space(), _space()]),
+    "space-named-star": _placed(spaces=[_space("*")]),
+    "space-named-empty": _placed(spaces=[_space("")]),
+    "space-name-with-a-space": _placed(spaces=[_space("two words")]),
     "room-with-a-space": _placed(room="room 1"),
     "room-empty": _placed(room=""),
     "thread-with-a-hidden-character": _placed(thread="t\u200b1"),
@@ -235,19 +255,20 @@ def test_a_space_place_may_open_no_space_and_settings_are_opaque() -> None:
     still `space`, with no Space. A settings block is the server's: any keys it holds are read."""
     rooms = History(rooms=("chat:w:room-1",))
     assert read_document(text_of(_placed(spaces=[]))).place == Placed(
-        "space", "room-1", None, history=rooms
+        "space", "room-1", None, 3, history=rooms
     ), "a space place with no attached Space keeps its room and history"
     settings = {"anything": {"the": ["server", 1, None]}, "v": 9}
-    read = read_document(text_of(_placed(spaces=[{"name": "alpha", "settings": settings}])))
-    assert isinstance(read.place, Placed) and read.place.spaces == (Space("alpha", settings),)
+    read = read_document(text_of(_placed(spaces=[_space("alpha", settings=settings)])))
+    assert isinstance(read.place, Placed)
+    assert read.place.spaces == (Space("alpha", "member", settings),)
     given: dict[str, Any] = {"folders": ["f1"], "inner": MappingProxyType({"k": [1]})}
-    space = Space("alpha", MappingProxyType(given))
+    space = Space("alpha", "member", MappingProxyType(given))
     assert type(space.settings) is dict and type(space.settings["inner"]) is dict, "plain JSON"
     given["folders"].append("f2")
     given["added"] = True
     assert space.settings == {"folders": ["f1"], "inner": {"k": [1]}}, "a copy of its own"
     longest = 10 ** (LIMIT - 1) if LIMIT else 10**5000
-    assert Space("alpha", {"n": longest}).settings == {"n": longest}, "the most digits it reads"
+    assert Space("alpha", "guest", {"n": longest}).settings == {"n": longest}, "the most digits"
 
 
 def test_each_kind_of_document_is_read_whole() -> None:
@@ -259,6 +280,7 @@ def test_each_kind_of_document_is_read_whole() -> None:
             "rooms": ["chat:w:room-1"],
             "closed_threads": ["chat:w:t-9"],
             "open_threads": ["chat:w:t-1"],
+            "unlisted_threads": "public_only",
         },
     )
     person = LiveCaller(Person(ACCOUNT))
@@ -272,8 +294,9 @@ def test_each_kind_of_document_is_read_whole() -> None:
                 "space",
                 "room-1",
                 "t-1",
-                (Space("alpha", {"folders": ["a"]}),),
-                History(("chat:w:room-1",), ("chat:w:t-9",), ("chat:w:t-1",)),
+                3,
+                (Space("alpha", "member", {"folders": ["a"]}),),
+                History(("chat:w:room-1",), ("chat:w:t-9",), ("chat:w:t-1",), "public_only"),
             ),
         ),
     ]
@@ -292,7 +315,7 @@ def test_person_email_is_an_imported_pair_or_two_nulls(email: Any, how: Any) -> 
     written even when null."""
     text = text_of(_person(email=email, email_how=how))
     read = read_document(text)
-    assert read.caller.person == Person(ACCOUNT, email, how), "read as the person it means"
+    assert read.caller == LiveCaller(Person(ACCOUNT, email, how)), "read as the person it means"
     assert document_text(read) == text, "written back as its exact string"
     assert Person(ACCOUNT) == Person(ACCOUNT, None, None), "built without an email, it has neither"
 
@@ -303,20 +326,69 @@ def _place_without(key: str, value: object, place: dict[str, Any]) -> dict[str, 
     return changed if value is ABSENT else {**changed, key: value}
 
 
+# The test's own reading of a wire document, field by field from section 3's grammar, to build
+# the record Daimon would build for it: never the package's reader.
+
+
+def _typed_history(wire: dict[str, Any]) -> History:
+    keys = (tuple(wire[k]) for k in ("rooms", "closed_threads", "open_threads"))
+    return History(*keys, wire["unlisted_threads"])
+
+
+def _typed_spaces(wire: list[dict[str, Any]]) -> tuple[Space, ...]:
+    return tuple(Space(space["name"], space["standing"], space["settings"]) for space in wire)
+
+
+def _typed_place(wire: dict[str, Any]) -> Any:
+    if wire["outcome"] != "placed":
+        return {
+            "off": lambda: Off(),
+            "unreadable": lambda: Unreadable(wire["retryable"]),
+            "unplaced": lambda: Unplaced(wire["evidence"]),
+        }[wire["outcome"]]()
+    emails, own = wire["reader_emails"], wire["own"]
+    return Placed(
+        wire["kind"],
+        wire["room"],
+        wire["thread"],
+        wire["policy_rev"],
+        _typed_spaces(wire["spaces"]),
+        _typed_history(wire["history"]),
+        wire["all_readers_internal"],
+        tuple(emails) if isinstance(emails, list) else emails,
+        None if own is None else Own(_typed_spaces(own["spaces"]), _typed_history(own["history"])),
+        wire["private_coverage"],
+    )
+
+
+def _typed_person(wire: dict[str, Any] | None) -> Person | None:
+    if wire is None:
+        return None
+    return Person(wire["account"], wire["email"], wire["email_how"], wire["github_id"])
+
+
+def _typed(wire: dict[str, Any]) -> Document:
+    caller, operation = wire["caller"], wire["operation"]
+    typed_caller: Any = {
+        "live": lambda: LiveCaller(_typed_person(caller["person"])),
+        "personal": lambda: PersonalCaller(_typed_person(caller["person"])),
+        "unattended": lambda: UnattendedCaller(caller["entry"], _typed_person(caller["person"])),
+        "observer": lambda: ObserverCaller(caller["entry"], _typed_person(caller["person"])),
+        "agent": lambda: AgentCaller(),
+    }[caller["kind"]]()
+    typed_operation: Any = {
+        "read": lambda: Read(),
+        "card_write": lambda: CardWrite(operation["id"], operation["op"]),
+        "gate_off": lambda: GateOff(operation["by"], operation["op"]),
+    }[operation["kind"]]()
+    return Document(wire["server"], typed_caller, typed_operation, _typed_place(wire["place"]))
+
+
 def _built(place: dict[str, Any]) -> str:
-    """Whether a `Placed` made from the wire place `place` builds ("read") or not ("refused")."""
-    emails = place["reader_emails"]
-    history = place["history"]
+    """Whether the record of a live person's read in the wire place `place` builds ("read") or
+    not ("refused")."""
     try:
-        Placed(
-            place["kind"],
-            place["room"],
-            place["thread"],
-            tuple(Space(space["name"], space["settings"]) for space in place["spaces"]),
-            History(*(tuple(history[k]) for k in ("rooms", "closed_threads", "open_threads"))),
-            place["all_readers_internal"],
-            tuple(emails) if isinstance(emails, list) else emails,
-        )
+        _typed(_valid(**place))
     except ValueError:
         return "refused"
     return "read"
@@ -343,7 +415,13 @@ PLACES: dict[str, dict[str, Any]] = {
     "off": {"outcome": "off"},
     "unreadable": {"outcome": "unreadable", "retryable": True},
     "unplaced": {"outcome": "unplaced", "evidence": "established"},
-    "private": {**ROOM, "kind": "private", "room": None, "spaces": []},
+    "private": {
+        **ROOM,
+        "kind": "private",
+        "room": None,
+        "spaces": [],
+        "private_coverage": "checked",
+    },
     "outside": {**ROOM, "kind": "outside", "spaces": []},
     "space-room-without-a-space": {**ROOM, "spaces": []},
     "space-room-with-a-space": ROOM,
@@ -467,6 +545,300 @@ def test_an_address_is_read_by_one_fixed_unicode_16_rule(address: str, expected:
     assert _built(reader) == expected, "a reader, built"
 
 
+NAMED = dict(NULL_PAIR)
+MATRIX_CALLERS: dict[str, dict[str, Any]] = {
+    "live": {"kind": "live", "person": NAMED},
+    "personal": {"kind": "personal", "person": NAMED},
+    **{
+        f"{kind}-{entry}{'-named' if named else ''}": {
+            "kind": kind,
+            "entry": entry,
+            "person": NAMED if named else None,
+        }
+        for kind, entries in (
+            ("unattended", ("routine", "turn", "run")),
+            ("observer", ("turn", "handle", "run")),
+        )
+        for entry in entries
+        for named in (False, True)
+    },
+    "agent": {"kind": "agent"},
+}
+MATRIX_OPERATIONS: dict[str, dict[str, Any]] = {
+    "read": {"kind": "read"},
+    "card": {"kind": "card_write", "id": "card-1", "op": DIGEST},
+    **{by: {"kind": "gate_off", "by": by, "op": DIGEST} for by in ("operator", "rule", "admin")},
+    "routine": {"kind": "gate_off", "by": "routine", "op": DIGEST},
+}
+MATRIX_PLACES: dict[str, dict[str, Any]] = {
+    "off": {"outcome": "off"},
+    "unreadable": {"outcome": "unreadable", "retryable": False},
+    "unplaced": {"outcome": "unplaced", "evidence": "established"},
+    "private": {**_valid()["place"], "kind": "private", "room": None, "spaces": []},
+    "space": _valid()["place"],
+    "outside": {**_valid()["place"], "kind": "outside", "spaces": []},
+}
+EMPTY_OWN = {"spaces": [], "history": {**ROOM_HISTORY, "rooms": []}}
+
+
+def contract_allows(caller: str, operation: str, place: str, own: bool, coverage: bool) -> bool:
+    """Section 3, "The caller", in its words: a live person may have any proof but a routine's;
+    a person's own client only reads, placed only in their private place; an unattended run
+    reads, or writes as a routine in a decided place; an observer only reads; an unverified
+    agent only reads, never placed. A run names a person exactly on a read in their private
+    place. Every private read says its coverage, and nothing else does; only a live person's
+    read in a shared room carries their own scope."""
+    kind = caller.split("-")[0]
+    named = kind in ("live", "personal") or caller.endswith("-named")
+    read = operation == "read"
+    placed = place in ("private", "space", "outside")
+    private_read = read and place == "private"
+    allowed = {
+        "live": operation != "routine",
+        "personal": read and place in ("off", "unreadable", "unplaced", "private"),
+        "unattended": (read or (operation == "routine" and placed)) and named == private_read,
+        "observer": read and named == private_read,
+        "agent": read and not placed,
+    }[kind]
+    if placed:
+        allowed = allowed and coverage == private_read
+        if own:
+            allowed = allowed and kind == "live" and read and place != "private"
+    return allowed
+
+
+def test_who_may_be_authorized_for_what_and_where_is_the_contracts_matrix() -> None:
+    """Exhaustive: every caller (each entry, with and without a person), every operation and
+    every place, placed ones with and without an own scope and a coverage. Each document is read
+    exactly when the contract allows it, and its record built exactly then."""
+    wrong = []
+    for (caller, caller_wire), (operation, operation_wire), (
+        place,
+        place_wire,
+    ) in itertools.product(
+        MATRIX_CALLERS.items(), MATRIX_OPERATIONS.items(), MATRIX_PLACES.items()
+    ):
+        placed = place_wire["outcome"] == "placed"
+        for own, coverage in itertools.product((False, True), repeat=2) if placed else [(0, 0)]:
+            wire = {**_valid(), "caller": caller_wire, "operation": operation_wire}
+            wire["place"] = place_wire
+            if placed:
+                wire["place"] = {
+                    **place_wire,
+                    "own": EMPTY_OWN if own else None,
+                    "private_coverage": "checked" if coverage else None,
+                }
+            expected = (
+                "read" if contract_allows(caller, operation, place, own, coverage) else "refused"
+            )
+            try:
+                _typed(wire)
+                built = "read"
+            except ValueError:
+                built = "refused"
+            if (_reads(text_of(wire)), built) != (expected, expected):
+                wrong.append((caller, operation, place, own, coverage, expected))
+    assert wrong == []
+
+
+DERIVED: dict[str, tuple[Any, str, bool]] = {
+    "live": (LiveCaller(Person(ACCOUNT)), "turn", True),
+    "personal": (PersonalCaller(Person(ACCOUNT)), "handle", False),
+    **{f"unattended-{e}": (UnattendedCaller(e), e, False) for e in ("routine", "turn", "run")},
+    **{f"observer-{e}": (ObserverCaller(e), e, False) for e in ("turn", "handle", "run")},
+    "agent": (AgentCaller(), "unknown", False),
+}
+
+
+@pytest.mark.parametrize(("caller", "entry", "attended"), DERIVED.values(), ids=DERIVED.keys())
+def test_each_caller_says_how_it_came_in_and_whether_a_person_is_there(
+    caller: Any, entry: str, attended: bool
+) -> None:
+    """Section 3: `entry` and `attended` are never sent; each caller derives them."""
+    assert (caller.entry, caller.attended) == (entry, attended)
+
+
+GITHUB: dict[str, tuple[object, str]] = {
+    # `person.github_id`, and what a document holding it gets; `ABSENT` leaves the key out.
+    "null": (None, "read"),
+    "one": ("1", "read"),
+    "a-number": ("456", "read"),
+    "the-largest": ("9223372036854775807", "read"),
+    "one-too-large": ("9223372036854775808", "refused"),
+    "zero": ("0", "refused"),
+    "leading-zero": ("0456", "refused"),
+    "signed": ("+456", "refused"),
+    "negative": ("-456", "refused"),
+    "spaced": (" 456", "refused"),
+    "trailing-newline": ("456\n", "refused"),
+    "arabic-indic-digits": ("\u0664\u0665\u0666", "refused"),
+    "fullwidth-digits": ("\uff14\uff15\uff16", "refused"),
+    "exponent": ("4e2", "refused"),
+    "empty": ("", "refused"),
+    "a-json-number": (456, "refused"),
+    "absent": (ABSENT, "refused"),
+}
+
+
+@pytest.mark.parametrize(("github_id", "expected"), GITHUB.values(), ids=GITHUB.keys())
+def test_a_github_id_is_a_canonical_decimal_string_or_null(
+    github_id: object, expected: str
+) -> None:
+    """Section 3: a reserved GitHub account number is the ASCII decimal string of an integer
+    from 1 to 9223372036854775807, no sign, leading zero or whitespace, never a JSON number;
+    read and built alike."""
+    assert _reads(text_of(_person(github_id=github_id))) == expected, "read"
+    if github_id is not ABSENT:
+        assert _built_person(github_id) == expected, "built"
+
+
+def _built_person(github_id: object) -> str:
+    try:
+        Person(ACCOUNT, github_id=github_id)  # pyright: ignore[reportArgumentType]
+    except ValueError:
+        return "refused"
+    return "read"
+
+
+STANDINGS: dict[str, tuple[object, str]] = {
+    "member": ("member", "read"),
+    "guest": ("guest", "read"),
+    "owner": ("owner", "refused"),
+    "capitalized": ("Member", "refused"),
+    "null": (None, "refused"),
+    "absent": (ABSENT, "refused"),
+}
+REVISIONS: dict[str, tuple[object, str]] = {
+    "zero": (0, "read"),
+    "seven": (7, "read"),
+    "past-64-bits": (2**70, "read"),
+    "negative": (-1, "refused"),
+    "true": (True, "refused"),
+    "a-float": (1.0, "refused"),
+    "a-string": ("1", "refused"),
+    "null": (None, "refused"),
+    "absent": (ABSENT, "refused"),
+}
+UNLISTED: dict[str, tuple[object, str]] = {
+    "closed": ("closed", "read"),
+    "public-only": ("public_only", "read"),
+    "open": ("open", "refused"),
+    "capitalized": ("Closed", "refused"),
+    "null": (None, "refused"),
+    "absent": (ABSENT, "refused"),
+}
+
+
+def _without(mapping: dict[str, Any], key: str, value: object) -> dict[str, Any]:
+    changed = {k: v for k, v in mapping.items() if k != key}
+    return changed if value is ABSENT else {**changed, key: value}
+
+
+@pytest.mark.parametrize(("standing", "expected"), STANDINGS.values(), ids=STANDINGS.keys())
+def test_every_space_says_the_askers_standing(standing: object, expected: str) -> None:
+    """Section 3: each Space, in the place and in the own scope, is `member` or `guest`."""
+    space = _without(_space("alpha"), "standing", standing)
+    for wire in (_placed(spaces=[space]), _placed(own={**EMPTY_OWN, "spaces": [space]})):
+        assert _reads(text_of(wire)) == expected, wire["place"]["own"]
+        if standing is not ABSENT:
+            assert _built(wire["place"]) == expected, "built"
+
+
+@pytest.mark.parametrize(("revision", "expected"), REVISIONS.values(), ids=REVISIONS.keys())
+def test_a_placed_decision_carries_its_policy_revision(revision: object, expected: str) -> None:
+    """Section 3: `policy_rev` is a whole number from 0, never a boolean, float or string."""
+    place = _without(ROOM, "policy_rev", revision)
+    assert _read(place) == expected, "read"
+    if revision is not ABSENT:
+        assert _built(place) == expected, "built"
+
+
+@pytest.mark.parametrize(("unlisted", "expected"), UNLISTED.values(), ids=UNLISTED.keys())
+def test_every_history_says_what_an_unlisted_thread_gets(unlisted: object, expected: str) -> None:
+    """Section 3: `unlisted_threads` is `closed` or `public_only` in the place's history and in
+    the own scope's; the old open fallback is gone."""
+    history = _without(ROOM_HISTORY, "unlisted_threads", unlisted)
+    for wire in (_placed(history=history), _placed(own={"spaces": [], "history": history})):
+        assert _reads(text_of(wire)) == expected, wire["place"]["own"]
+        if unlisted is not ABSENT:
+            assert _built(wire["place"]) == expected, "built"
+
+
+PRIVATE_READ = MATRIX_PLACES["private"]
+NO_CHAT = {**ROOM_HISTORY, "rooms": []}
+COVERAGE: dict[str, tuple[dict[str, Any], str]] = {
+    "checked-with-chat": ({**PRIVATE_READ, "private_coverage": "checked"}, "read"),
+    "checked-without-chat": (
+        {**PRIVATE_READ, "private_coverage": "checked", "history": NO_CHAT},
+        "read",
+    ),
+    **{
+        reason: ({**PRIVATE_READ, "private_coverage": reason, "history": NO_CHAT}, "read")
+        for reason in ("unsupported", "unlinked", "stale")
+    },
+    **{
+        f"{reason}-with-{name}": (
+            {**PRIVATE_READ, "private_coverage": reason, "history": {**NO_CHAT, **change}},
+            "refused",
+        )
+        for reason in ("unsupported", "unlinked", "stale")
+        for name, change in (
+            ("a-room", {"rooms": ["chat:w:r"]}),
+            ("a-closed-thread", {"closed_threads": ["chat:w:t"]}),
+            ("an-open-thread", {"open_threads": ["chat:w:t"]}),
+            ("public-only", {"unlisted_threads": "public_only"}),
+        )
+    },
+    "unknown-reason": ({**PRIVATE_READ, "private_coverage": "later"}, "refused"),
+    "none-on-a-private-read": ({**PRIVATE_READ, "private_coverage": None}, "refused"),
+    "absent": (_without(PRIVATE_READ, "private_coverage", ABSENT), "refused"),
+    "in-a-room": ({**ROOM, "private_coverage": "checked"}, "refused"),
+}
+
+
+@pytest.mark.parametrize(("place", "expected"), COVERAGE.values(), ids=COVERAGE.keys())
+def test_a_private_read_says_whether_its_chat_could_be_checked(
+    place: dict[str, Any], expected: str
+) -> None:
+    """Section 3, "Private coverage": a private read carries one of four values; the three that
+    say the chat could not be checked carry no chat at all."""
+    assert _read(place) == expected, "read"
+    if "private_coverage" in place:
+        assert _built(place) == expected, "built"
+
+
+OWN_SHAPES: dict[str, tuple[object, str]] = {
+    "empty": (EMPTY_OWN, "read"),
+    "a-space-and-history": (
+        {
+            "spaces": [_space("beta", standing="guest", settings={"k": [1]})],
+            "history": {**ROOM_HISTORY, "unlisted_threads": "public_only"},
+        },
+        "read",
+    ),
+    "a-space-twice": ({**EMPTY_OWN, "spaces": [_space(), _space()]}, "refused"),
+    "the-workspace-space": ({**EMPTY_OWN, "spaces": [_space("*")]}, "refused"),
+    "a-history-key-of-two-parts": (
+        {**EMPTY_OWN, "history": {**ROOM_HISTORY, "rooms": ["chat:w"]}},
+        "refused",
+    ),
+    "a-person": ({**EMPTY_OWN, "person": NULL_PAIR}, "refused"),
+    "a-place": ({**EMPTY_OWN, "kind": "private"}, "refused"),
+    "a-revision": ({**EMPTY_OWN, "policy_rev": 3}, "refused"),
+    "readers": ({**EMPTY_OWN, "reader_emails": None}, "refused"),
+    "a-nested-own": ({**EMPTY_OWN, "own": None}, "refused"),
+    "no-history": ({"spaces": []}, "refused"),
+    "a-list": ([], "refused"),
+}
+
+
+@pytest.mark.parametrize(("own", "expected"), OWN_SHAPES.values(), ids=OWN_SHAPES.keys())
+def test_the_own_scope_holds_exactly_spaces_and_history(own: object, expected: str) -> None:
+    """Section 3, "The comparison scope": exactly `spaces` and `history`, checked as the place's
+    are; no person, place, readers, revision or further scope."""
+    assert _read({**ROOM, "own": own}) == expected
+
+
 EMAIL_TABLE = Path(daimon_door.__file__).parent / "_email_table.py"
 EMAIL_TABLE_SHA256 = "65433ff7004e69155e5b8db3b57fd6ff106afa515eaff418c024e3465aae7381"
 """The SHA-256 of the table `write_email_table.py` writes, so an edit by hand fails here."""
@@ -546,6 +918,7 @@ def test_one_table_is_the_whole_address_rule_for_any_text(local: str, domain: st
 
 
 PERSON = LiveCaller(Person(ACCOUNT))
+PRIVATE = Placed("private", None, None, 0, private_coverage="checked")
 
 
 BUILT_WRONG: dict[str, Callable[[], object]] = {
@@ -554,21 +927,25 @@ BUILT_WRONG: dict[str, Callable[[], object]] = {
     "live-caller-from-text": lambda: LiveCaller(ACCOUNT),
     "card-without-id": lambda: CardWrite("", DIGEST),
     "card-digest-number": lambda: CardWrite("p", 7),
-    "space-named-star": lambda: Space("*"),
-    "space-name-number": lambda: Space(7),
-    "settings-text": lambda: Space("alpha", "folders"),
-    "settings-nan": lambda: Space("alpha", {"n": float("nan")}),
-    "settings-infinity": lambda: Space("alpha", {"n": float("inf")}),
-    "settings-number-key": lambda: Space("alpha", {1: "x"}),
-    "settings-tuple": lambda: Space("alpha", {"pair": (1, 2)}),
+    "space-named-star": lambda: Space("*", "member"),
+    "space-name-number": lambda: Space(7, "member"),
+    "settings-text": lambda: Space("alpha", "member", "folders"),
+    "settings-nan": lambda: Space("alpha", "member", {"n": float("nan")}),
+    "settings-infinity": lambda: Space("alpha", "member", {"n": float("inf")}),
+    "settings-number-key": lambda: Space("alpha", "member", {1: "x"}),
+    "settings-tuple": lambda: Space("alpha", "member", {"pair": (1, 2)}),
     # More digits than this interpreter reads or writes a JSON integer with, when it has a
     # limit:
-    **({"settings-long-integer": lambda: Space("alpha", {"n": 10**LIMIT})} if LIMIT else {}),
+    **(
+        {"settings-long-integer": lambda: Space("alpha", "member", {"n": 10**LIMIT})}
+        if LIMIT
+        else {}
+    ),
     # A string or key with no UTF-8 bytes (an unpaired surrogate):
-    "settings-surrogate": lambda: Space("alpha", {"k": "\ud800"}),
-    "settings-surrogate-key": lambda: Space("alpha", {"\udc00": 1}),
-    "settings-nested-surrogate": lambda: Space("alpha", {"k": [{"k": "a\udfffb"}]}),
-    "settings-not-json": lambda: Space("alpha", {"when": object()}),
+    "settings-surrogate": lambda: Space("alpha", "member", {"k": "\ud800"}),
+    "settings-surrogate-key": lambda: Space("alpha", "member", {"\udc00": 1}),
+    "settings-nested-surrogate": lambda: Space("alpha", "member", {"k": [{"k": "a\udfffb"}]}),
+    "settings-not-json": lambda: Space("alpha", "member", {"when": object()}),
     "history-closed-and-open": lambda: History(closed_threads=("a:b:c",), open_threads=("a:b:c",)),
     "history-rooms-list": lambda: History(rooms=["a:b:c"]),
     "history-key-two-parts": lambda: History(rooms=("a:b",)),
@@ -576,13 +953,41 @@ BUILT_WRONG: dict[str, Callable[[], object]] = {
     "unreadable-retryable-number": lambda: Unreadable(1),
     "unreadable-retryable-text": lambda: Unreadable("yes"),
     "unplaced-unknown-evidence": lambda: Unplaced("later"),
-    "private-with-a-room": lambda: Placed("private", "room-1", None),
-    "outside-with-a-space": lambda: Placed("outside", "room-1", None, (Space("alpha"),)),
-    "unknown-place-kind": lambda: Placed("team", "room-1", None),
-    "room-number": lambda: Placed("space", 7, None),
-    "spaces-list": lambda: Placed("space", "room-1", None, [Space("alpha")]),
-    "space-as-text": lambda: Placed("space", "room-1", None, ("alpha",)),
-    "history-as-mapping": lambda: Placed("space", "room-1", None, history={"rooms": []}),
+    "private-with-a-room": lambda: Placed("private", "room-1", None, 0),
+    "outside-with-a-space": lambda: Placed(
+        "outside", "room-1", None, 0, (Space("alpha", "member"),)
+    ),
+    "unknown-place-kind": lambda: Placed("team", "room-1", None, 0),
+    "room-number": lambda: Placed("space", 7, None, 0),
+    "spaces-list": lambda: Placed("space", "room-1", None, 0, [Space("alpha", "member")]),
+    "space-as-text": lambda: Placed("space", "room-1", None, 0, ("alpha",)),
+    "history-as-mapping": lambda: Placed("space", "room-1", None, 0, history={"rooms": []}),
+    "space-without-standing": lambda: Space("alpha", None),
+    "space-standing-owner": lambda: Space("alpha", "owner"),
+    "github-id-number": lambda: Person(ACCOUNT, github_id=456),
+    "github-id-leading-zero": lambda: Person(ACCOUNT, github_id="0456"),
+    "github-id-too-large": lambda: Person(ACCOUNT, github_id=str(2**63)),
+    "history-unlisted-open": lambda: History(unlisted_threads="open"),
+    "policy-rev-negative": lambda: Placed("space", "room-1", None, -1),
+    "policy-rev-true": lambda: Placed("space", "room-1", None, True),
+    "policy-rev-text": lambda: Placed("space", "room-1", None, "1"),
+    "own-as-mapping": lambda: Placed("space", "room-1", None, 0, own={"spaces": []}),
+    "own-spaces-list": lambda: Own([Space("alpha", "member")]),
+    "own-space-twice": lambda: Own((Space("a", "member"), Space("a", "guest"))),
+    "own-in-private": lambda: Placed("private", None, None, 0, own=Own()),
+    "coverage-in-a-room": lambda: Placed("space", "room-1", None, 0, private_coverage="checked"),
+    "coverage-unknown": lambda: Placed("private", None, None, 0, private_coverage="later"),
+    "unlinked-with-chat": lambda: Placed(
+        "private", None, None, 0, history=History(("a:b:c",)), private_coverage="unlinked"
+    ),
+    "gate-off-by-nobody": lambda: GateOff("nobody", DIGEST),
+    "gate-off-digest-short": lambda: GateOff("rule", "A" * 42),
+    "unattended-entry-handle": lambda: UnattendedCaller("handle"),
+    "observer-entry-routine": lambda: ObserverCaller("routine"),
+    "unattended-person-as-text": lambda: UnattendedCaller("routine", ACCOUNT),
+    "personal-without-person": lambda: PersonalCaller(None),
+    "live-by-routine": lambda: Document(NAME, PERSON, GateOff("routine", DIGEST), Off()),
+    "agent-placed": lambda: Document(NAME, AgentCaller(), Read(), PRIVATE),
     "server-empty": lambda: Document("", PERSON, Read(), Off()),
     "caller-as-text": lambda: Document(NAME, ACCOUNT, Read(), Off()),
     "operation-as-text": lambda: Document(NAME, PERSON, "read", Off()),
@@ -622,6 +1027,22 @@ def test_every_document_daimon_can_build_is_read_back_as_itself(data: st.DataObj
     words = WORDS | st.sampled_from(["*", "", "a b", "a:b:c"]) | ANY
     keys = st.lists(KEYS | words, max_size=3).map(tuple)
     draw = data.draw
+
+    def history() -> History:
+        unlisted = draw(st.sampled_from(["closed", "public_only"]) | ANY)
+        return (
+            draw(st.just(History()) | st.just(History(("a:b:c",))))
+            if draw(st.booleans())
+            else History(draw(keys), draw(keys), draw(keys), unlisted)
+        )
+
+    def spaces() -> tuple[Space, ...]:
+        standing = st.sampled_from(["member", "guest"]) | ANY
+        return tuple(
+            Space(draw(words), draw(standing), draw(SETTINGS))
+            for _ in range(draw(st.integers(0, 2)))
+        )
+
     try:
         place = draw(st.sampled_from(["off", "unreadable", "unplaced", "placed"]))
         made: Any
@@ -632,32 +1053,55 @@ def test_every_document_daimon_can_build_is_read_back_as_itself(data: st.DataObj
         elif place == "unplaced":
             made = Unplaced(draw(st.sampled_from(["established", "missing"]) | ANY))
         else:
-            spaces = tuple(
-                Space(draw(words), draw(SETTINGS)) for _ in range(draw(st.integers(0, 2)))
-            )
-            history = History(draw(keys), draw(keys), draw(keys))
             kind = draw(st.sampled_from(["private", "space", "outside"]) | ANY)
             readers = draw(
                 st.lists(EMAILS, min_size=1, max_size=3).map(lambda found: tuple(sorted(found)))
                 | st.lists(EMAILS | words, max_size=3).map(tuple)
                 | ANY
             )
+            own = Own(spaces(), history()) if draw(st.booleans()) else None
+            coverage = st.sampled_from(["checked", "unsupported", "unlinked", "stale"])
             made = Placed(
                 kind,
                 draw(st.none() | words),
                 draw(st.none() | words),
-                spaces,
-                history,
+                draw(st.integers(0, 2**70) | ANY),
+                spaces(),
+                history(),
                 draw(st.booleans() | ANY),
                 readers,
+                own,
+                draw(st.none() | coverage | ANY),
             )
-        operation = Read() if draw(st.booleans()) else CardWrite(draw(words), draw(DIGESTS | ANY))
+        op = draw(DIGESTS | ANY)
+        operation = draw(
+            st.sampled_from([Read(), CardWrite(draw(words), op)])
+            | st.builds(
+                GateOff,
+                st.sampled_from(["operator", "rule", "admin", "routine"]) | ANY,
+                st.just(op),
+            )
+        )
         email = draw(
             st.none() | EMAILS | words | st.sampled_from(["Ana@example.test", "a\u200b@b"])
         )
         how = draw(st.none() | st.just("imported") | ANY)
-        person = Person(draw(UUIDS | ANY), email, how)
-        document = Document(draw(words), LiveCaller(person), operation, made)
+        github = draw(st.none() | GITHUB_IDS | st.sampled_from(["0", "01", " 1"]) | ANY)
+        person = Person(draw(UUIDS | ANY), email, how, github)
+        entry = draw(st.sampled_from(["routine", "turn", "run", "handle"]) | ANY)
+        someone = draw(st.none() | st.just(person))
+        caller = draw(
+            st.sampled_from(
+                [
+                    LiveCaller(person),
+                    PersonalCaller(person),
+                    AgentCaller(),
+                ]
+            )
+            | st.builds(UnattendedCaller, st.just(entry), st.just(someone))
+            | st.builds(ObserverCaller, st.just(entry), st.just(someone))
+        )
+        document = Document(draw(words), caller, operation, made)
     except ValueError:
         return
     assert read_document(document_text(document)) == document, "read back as itself"

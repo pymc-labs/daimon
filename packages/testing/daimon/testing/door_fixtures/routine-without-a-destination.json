@@ -1,14 +1,14 @@
 {
   "claims": {
     "aud": "acme-records",
-    "aud_sha": "zXarZznvdju6HbniwN3helPDAHI7OBK1GSVPZZOlJF8",
+    "aud_sha": "HV-9eVfD1qDpFKWpGJKD2LQr0xF9ENaAxOf_EsEn3Nc",
     "exp": 1797206520,
     "iat": 1797206400,
     "iss": "daimon-examples",
     "jti": "example-v2-030",
     "ws": "chat:workspace-1"
   },
-  "document": "{\"caller\":{\"kind\":\"routine\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null}},\"operation\":{\"kind\":\"read\"},\"place\":{\"evidence\":\"established\",\"outcome\":\"unplaced\"},\"server\":\"acme-records\",\"v\":2}",
+  "document": "{\"caller\":{\"kind\":\"routine\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null,\"github_id\":null}},\"operation\":{\"kind\":\"read\"},\"place\":{\"evidence\":\"established\",\"outcome\":\"unplaced\"},\"server\":\"acme-records\",\"v\":2}",
   "expected": {
     "code": "document_unreadable",
     "outcome": "refused",
@@ -23,9 +23,9 @@
   "reads": [
     "records_search"
   ],
-  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"routine\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":null,\\\"email_how\\\":null}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"evidence\\\":\\\"established\\\",\\\"outcome\\\":\\\"unplaced\\\"},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"routine\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":null,\\\"email_how\\\":null,\\\"github_id\\\":null}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"evidence\\\":\\\"established\\\",\\\"outcome\\\":\\\"unplaced\\\"},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
   "server_name": "acme-records",
-  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoielhhclp6bnZkanU2SGJuaXdOM2hlbFBEQUhJN09CSzFHU1ZQWlpPbEpGOCIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAzMCIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.Ldlyh9R5DCSZJtC9KYPT6W8fhMYPG8WPnkdBllHS757ibW7py_gwtjQ4yv1OsTNI4gAee8vfaHsmByDw8RgaDg",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiSFYtOWVWZkQxcURwRktXcEdKS0QyTFFyMHhGOUVOYUF4T2ZfRXNFbjNOYyIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAzMCIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.DVML3ixhU4PLFpGf925NIuyciCPFIFoTaTPW8w_smljwKBzpFByD8_FMcu5FpJpINCr5oZuRS0SG25siMS2xDA",
   "verify_at": 1797206401,
   "why": "a routine with no destination: version 2 has no routine caller, so it is refused, never read as a person or as private",
   "workspace": "chat:workspace-1",
