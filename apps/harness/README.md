@@ -260,6 +260,16 @@ admission. If forwarding fails, keep admission disabled until the verified
 per-session authentication alternative is implemented. Each sandbox is ephemeral:
 use a long timed cooldown, and checkpoint/restore durable state before relying
 on workspace persistence after sandbox destruction.
+## Pool hooks
+
+`HARNESS_LISTEN` is `<host>:<port>` (default `0.0.0.0:8088`) or `unix:<path>`.
+`HARNESS_CHECKPOINT_DIR` stores checkpoints as files under a directory instead
+of Azure Blob (setting both is refused). `HARNESS_EGRESS_SOCKET` starts a
+forwarder on `127.0.0.1:3128` that pipes each connection to that Unix socket,
+for a sandbox with no network. `/readiness` reports `busy` while a turn runs;
+a turn parked on an approval is not busy. `python -m daimon_harness pool` runs
+the pool manager.
+
 ## Durable checkpoints for ephemeral sandboxes
 
 Configure the harness with `HARNESS_CHECKPOINT_ACCOUNT_URL` (an HTTPS Azure

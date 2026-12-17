@@ -54,6 +54,7 @@ from .credentials import (
     redact,
     turn_credentials,
 )
+from .egress_forward import EGRESS_PORT, forward_loopback
 from .errors import HarnessError
 from .isolation import (
     can_switch_uid,
@@ -352,6 +353,13 @@ class Supervisor:
         # frames, so retire those with the cleanup result.
         if owner is not None and (owner.cancelled() or owner.exception() is not None):
             self.tasks.pop(turn_id, None)
+
+    def busy(self) -> bool:
+        """A turn is running; one parked on an approval or host call is not."""
+        return any(
+            not task.done() and not (turn_id in self.contexts and self.contexts[turn_id].pending)
+            for turn_id, task in self.tasks.items()
+        ) or any(not cleanup.done() for cleanup in self.cleanups.values())
 
     def refresh_unhealthy(self) -> None:
         self.unhealthy = any(
@@ -1146,9 +1154,15 @@ def create_app(
                 )
             if supervisor.checkpoints is None:
                 await supervisor.io(supervisor.recover)
+            egress_socket = os.environ.get("HARNESS_EGRESS_SOCKET")
+            forwarder = (
+                await forward_loopback(EGRESS_PORT, Path(egress_socket)) if egress_socket else None
+            )
             try:
                 yield
             finally:
+                if forwarder is not None:
+                    forwarder.close()
                 await catalog.close()
                 await supervisor.close()
                 fcntl.flock(lease, fcntl.LOCK_UN)
@@ -1517,7 +1531,7 @@ def create_app(
     async def readiness() -> dict[str, bool]:
         if supervisor.unhealthy:
             raise HarnessError("workers_active", REPLACEMENT_REQUIRED)
-        return {"ready": True}
+        return {"ready": True, "busy": supervisor.busy()}
 
     app.add_api_route("/v0/healthz", health, methods=["GET"], dependencies=secured)
     app.add_api_route("/v0/models", models, methods=["GET"], dependencies=secured)

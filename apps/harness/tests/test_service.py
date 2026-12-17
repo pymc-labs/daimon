@@ -268,7 +268,10 @@ async def test_invocation_json_accept_poll_cancel_and_validation(
     assert (
         await client.post("/invocations", json={"c3": {"method": "POST", "path": "/invocations"}})
     ).status_code == 404
-    assert (await client.get("/readiness", headers={"Authorization": ""})).json() == {"ready": True}
+    assert (await client.get("/readiness", headers={"Authorization": ""})).json() == {
+        "ready": True,
+        "busy": False,
+    }
 
 
 async def test_invocation_sse_and_direct_json_acceptance(
