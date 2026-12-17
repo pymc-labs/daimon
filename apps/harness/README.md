@@ -260,15 +260,41 @@ admission. If forwarding fails, keep admission disabled until the verified
 per-session authentication alternative is implemented. Each sandbox is ephemeral:
 use a long timed cooldown, and checkpoint/restore durable state before relying
 on workspace persistence after sandbox destruction.
-## Pool hooks
+## Pool manager
 
-`HARNESS_LISTEN` is `<host>:<port>` (default `0.0.0.0:8088`) or `unix:<path>`.
-`HARNESS_CHECKPOINT_DIR` stores checkpoints as files under a directory instead
-of Azure Blob (setting both is refused). `HARNESS_EGRESS_SOCKET` starts a
-forwarder on `127.0.0.1:3128` that pipes each connection to that Unix socket,
-for a sandbox with no network. `/readiness` reports `busy` while a turn runs;
-a turn parked on an approval is not busy. `python -m daimon_harness pool` runs
-the pool manager.
+`python -m daimon_harness pool` runs the manager. It starts as root, makes its
+directories, then drops to UID 10000 with the Docker socket's group as its only
+group, and refuses to start when that group is 0. It serves the host's calls on
+`HARNESS_LISTEN` (`<host>:<port>`, default `0.0.0.0:8088`, or `unix:<path>`),
+starts one container per conversation from its own image through the Docker
+socket (Engine API 1.45 or newer), and forwards each call over that container's
+Unix socket. It serves `/v0/healthz`, `/v0/models` and `/v0/complete` itself.
+`/readiness` needs no token and reports `busy` while a turn runs; a turn parked
+on an approval is not busy.
+
+Mount the manager's own volumes at `/run/daimon-pool` (the `shared/` and
+`conv/<key>/` socket directories), `/var/lib/daimon/checkpoints` (checkpoints
+by conversation) and `/home/harness` (the pool secret, the model-list cache,
+the `/v0/complete` database). Conversation containers get the home volume
+`<project>_conv_<key>`, no network, default confinement and six capabilities.
+Provider keys are read from the environment at start and stay in the manager;
+each container gets a derived token for the manager's pass-through,
+`POST /p/<key>/<provider>/<route>`, which allows only the provider's one model
+route and logs one `pool.model_request` line per request.
+
+| Variable | Purpose |
+| --- | --- |
+| `HARNESS_POOL_MAX_RUNNING` | Containers at once (default 4); an idle one is evicted, else 503 `pool_full` |
+| `HARNESS_POOL_IDLE_S` | Idle seconds before removal (900) |
+| `HARNESS_POOL_MEMORY_MB`, `HARNESS_POOL_CPUS`, `HARNESS_POOL_PIDS` | Per-container limits (2048, 1, 512) |
+| `HARNESS_POOL_KEEP_DAYS` | Days a conversation may sit unused before deletion (30) |
+| `HARNESS_POOL_EGRESS_ALLOW` | Comma-separated `host:port` pairs the egress proxy allows beyond public addresses on ports 80 and 443 |
+| `HARNESS_MCP_CRED_*` | Operator MCP credentials, passed to every container |
+| `DOCKER_HOST`, `DOCKER_CERT_PATH` | Docker endpoint (default the local socket); TLS files for tcp |
+
+Each container sets `HARNESS_CHECKPOINT_DIR` (checkpoints as files; setting it
+with the Blob variables is refused) and `HARNESS_EGRESS_SOCKET`, which starts a
+forwarder on `127.0.0.1:3128` piping to the manager's egress proxy.
 
 ## Durable checkpoints for ephemeral sandboxes
 
