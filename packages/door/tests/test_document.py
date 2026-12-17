@@ -958,6 +958,29 @@ def test_history_colons_keep_exactly_three_nonempty_identifier_parts() -> None:
         assert not _constructs(wire)
 
 
+def test_space_and_history_lists_keep_their_order_in_both_scopes() -> None:
+    wire = _valid()
+    place = wire["place"]
+    places = [_space("zeta"), _space("alpha")]
+    history = {
+        "rooms": ["chat:w:z", "chat:w:a"],
+        "closed_threads": ["chat:w:z2", "chat:w:a2"],
+        "open_threads": ["chat:w:z3", "chat:w:a3"],
+        "unlisted_threads": "closed",
+    }
+    place["spaces"] = places
+    place["history"] = history
+    place["own"] = {"spaces": places, "history": history}
+    built = _typed(wire)
+    assert read_document(text_of(wire)) == built
+    assert document_text(built) == text_of(wire)
+    assert [space.name for space in built.place.spaces] == ["zeta", "alpha"]
+    assert built.place.history.rooms == ("chat:w:z", "chat:w:a")
+    assert built.place.own is not None
+    assert [space.name for space in built.place.own.spaces] == ["zeta", "alpha"]
+    assert built.place.own.history.closed_threads == ("chat:w:z2", "chat:w:a2")
+
+
 def _rule(address: str) -> str:
     """Section 3's words, on this Python's Unicode 16.0.0 database: one `@`, 1 to 64 code
     points before it and 1 to 255 after it, no general category in `Z` or `C`, and the whole
