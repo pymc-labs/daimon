@@ -1,42 +1,96 @@
 {
-  "aud_sha": "9Wesm5pEDKzLTQJWpyt570ANY77iGVGfamJy16dkiRw",
-  "audience": "acme-records",
   "claims": {
-    "agent": "00000000-0000-4000-8000-0000000000a3",
-    "agent_name": "Helper",
     "aud": "acme-records",
-    "aud_sha": "9Wesm5pEDKzLTQJWpyt570ANY77iGVGfamJy16dkiRw",
-    "channel": "room-1",
+    "aud_sha": "NZVvURrYQlkeFH7rD8aok3Nrr_ycMX-UHnSP8mLZNK0",
     "exp": 1797206520,
     "iat": 1797206400,
     "iss": "daimon-examples",
-    "jti": "example-004",
-    "msg": "msg-4",
-    "policy_rev": 1,
-    "room": "team",
-    "spaces": [
-      "alpha"
-    ],
-    "sub": "chat:user-1",
+    "jti": "example-v2-008",
     "ws": "chat:workspace-1"
   },
-  "document": "{\"attended\":true,\"chat_rooms\":[\"chat:workspace-1:room-1\"],\"closed_threads\":[],\"entry\":\"turn\",\"facts_generation\":1,\"open_threads\":null,\"own\":{\"chat_rooms\":{},\"closed_threads\":[],\"open_threads\":null,\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"},{\"name\":\"beta\",\"settings\":{\"folders\":[\"folder-b\"]},\"standing\":\"member\"}],\"unlisted_threads\":\"open\"},\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":\"ana@example.test\",\"email_how\":\"imported\",\"sub\":\"chat:user-1\"},\"place\":\"space\",\"policy_rev\":1,\"proof\":{\"id\":\"00000000-0000-4000-8000-0000000000c1\",\"kind\":\"card\",\"op\":\"v02BfFRnmOf-3uvzBhwHp2OyO07eF-2dPMo4iPXTbbI\"},\"readers\":[\"user-1\"],\"reason\":\"every viewer holds this Space's roles\",\"room\":\"room-1\",\"server\":\"acme-records\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"}],\"thread\":null,\"unlisted_threads\":\"open\",\"v\":1}",
+  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":\"ana@example.test\",\"email_how\":\"imported\",\"github_id\":null}},\"operation\":{\"id\":\"card-1\",\"kind\":\"card_write\",\"op\":\"v02BfFRnmOf-3uvzBhwHp2OyO07eF-2dPMo4iPXTbbI\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[\"chat:workspace-1:room-1\"],\"unlisted_threads\":\"closed\"},\"kind\":\"space\",\"outcome\":\"placed\",\"own\":null,\"policy_rev\":7,\"private_coverage\":null,\"reader_emails\":null,\"room\":\"room-1\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"}],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
   "expected": {
-    "op_checked": true,
-    "outcome": "accepted",
-    "place": "space",
-    "proof": "card",
-    "spaces": [
-      "alpha"
-    ]
+    "arguments": {
+      "table": "launches",
+      "values": [
+        {
+          "column": "Name",
+          "new": "Beta"
+        }
+      ]
+    },
+    "outcome": "ran",
+    "reading": {
+      "caller": {
+        "attended": true,
+        "entry": "turn",
+        "kind": "live",
+        "person": {
+          "account": "00000000-0000-4000-8000-0000000000a2",
+          "email": "ana@example.test",
+          "email_how": "imported",
+          "github_id": null
+        }
+      },
+      "operation": {
+        "id": "card-1",
+        "kind": "card_write",
+        "op": "v02BfFRnmOf-3uvzBhwHp2OyO07eF-2dPMo4iPXTbbI"
+      },
+      "place": {
+        "all_readers_internal": false,
+        "history": {
+          "closed_threads": [],
+          "open_threads": [],
+          "rooms": [
+            "chat:workspace-1:room-1"
+          ],
+          "unlisted_threads": "closed"
+        },
+        "kind": "space",
+        "outcome": "placed",
+        "own": null,
+        "policy_rev": 7,
+        "private_coverage": null,
+        "reader_emails": null,
+        "room": "room-1",
+        "spaces": [
+          {
+            "name": "alpha",
+            "settings": {
+              "folders": [
+                "folder-a"
+              ]
+            },
+            "standing": "member"
+          }
+        ],
+        "thread": null
+      },
+      "server": "acme-records"
+    },
+    "signed_arguments": "{\"table\":\"launches\",\"values\":[{\"column\":\"Name\",\"new\":\"Beta\"}]}",
+    "tool": "records_add",
+    "tools_run": 1
   },
   "issuer": "daimon-examples",
   "name": "write-card",
+  "needs_a_person": [
+    "records_share"
+  ],
   "path": "/mcp",
   "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
-  "request_body": "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":1,\"params\":{\"name\":\"records_add\",\"arguments\":{\"table\":\"launches\",\"values\":[{\"column\":\"Name\",\"new\":\"Beta\"}]},\"_meta\":{\"daimon/audience\":\"{\\\"attended\\\":true,\\\"chat_rooms\\\":[\\\"chat:workspace-1:room-1\\\"],\\\"closed_threads\\\":[],\\\"entry\\\":\\\"turn\\\",\\\"facts_generation\\\":1,\\\"open_threads\\\":null,\\\"own\\\":{\\\"chat_rooms\\\":{},\\\"closed_threads\\\":[],\\\"open_threads\\\":null,\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]},\\\"standing\\\":\\\"member\\\"},{\\\"name\\\":\\\"beta\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-b\\\"]},\\\"standing\\\":\\\"member\\\"}],\\\"unlisted_threads\\\":\\\"open\\\"},\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":\\\"ana@example.test\\\",\\\"email_how\\\":\\\"imported\\\",\\\"sub\\\":\\\"chat:user-1\\\"},\\\"place\\\":\\\"space\\\",\\\"policy_rev\\\":1,\\\"proof\\\":{\\\"id\\\":\\\"00000000-0000-4000-8000-0000000000c1\\\",\\\"kind\\\":\\\"card\\\",\\\"op\\\":\\\"v02BfFRnmOf-3uvzBhwHp2OyO07eF-2dPMo4iPXTbbI\\\"},\\\"readers\\\":[\\\"user-1\\\"],\\\"reason\\\":\\\"every viewer holds this Space's roles\\\",\\\"room\\\":\\\"room-1\\\",\\\"server\\\":\\\"acme-records\\\",\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]},\\\"standing\\\":\\\"member\\\"}],\\\"thread\\\":null,\\\"unlisted_threads\\\":\\\"open\\\",\\\"v\\\":1}\",\"daimon/arguments\":\"{\\\"table\\\":\\\"launches\\\",\\\"values\\\":[{\\\"column\\\":\\\"Name\\\",\\\"new\\\":\\\"Beta\\\"}]}\"}}}",
+  "reads": [
+    "records_search"
+  ],
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_add\",\"arguments\":{\"table\":\"launches\",\"values\":[{\"column\":\"Name\",\"new\":\"Gamma\"}]},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"live\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":\\\"ana@example.test\\\",\\\"email_how\\\":\\\"imported\\\",\\\"github_id\\\":null}},\\\"operation\\\":{\\\"id\\\":\\\"card-1\\\",\\\"kind\\\":\\\"card_write\\\",\\\"op\\\":\\\"v02BfFRnmOf-3uvzBhwHp2OyO07eF-2dPMo4iPXTbbI\\\"},\\\"place\\\":{\\\"all_readers_internal\\\":false,\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[\\\"chat:workspace-1:room-1\\\"],\\\"unlisted_threads\\\":\\\"closed\\\"},\\\"kind\\\":\\\"space\\\",\\\"outcome\\\":\\\"placed\\\",\\\"own\\\":null,\\\"policy_rev\\\":7,\\\"private_coverage\\\":null,\\\"reader_emails\\\":null,\\\"room\\\":\\\"room-1\\\",\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]},\\\"standing\\\":\\\"member\\\"}],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\",\"daimon/arguments\":\"{\\\"table\\\":\\\"launches\\\",\\\"values\\\":[{\\\"column\\\":\\\"Name\\\",\\\"new\\\":\\\"Beta\\\"}]}\"}}}",
   "server_name": "acme-records",
-  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJhdWQiOiJhY21lLXJlY29yZHMiLCJpYXQiOjE3OTcyMDY0MDAsImV4cCI6MTc5NzIwNjUyMCwiYWdlbnQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwYTMiLCJhZ2VudF9uYW1lIjoiSGVscGVyIiwic3ViIjoiY2hhdDp1c2VyLTEiLCJ3cyI6ImNoYXQ6d29ya3NwYWNlLTEiLCJjaGFubmVsIjoicm9vbS0xIiwibXNnIjoibXNnLTQiLCJyb29tIjoidGVhbSIsImF1ZF9zaGEiOiI5V2VzbTVwRURLekxUUUpXcHl0NTcwQU5ZNzdpR1ZHZmFtSnkxNmRraVJ3Iiwic3BhY2VzIjpbImFscGhhIl0sInBvbGljeV9yZXYiOjEsImp0aSI6ImV4YW1wbGUtMDA0In0.a93NBWwEncRm3q9XzRgBilA4sSxEsxPhH0-jeZiP6bpSBde2GbdScMWXVWLWhKpDSnvkrqEVSL7e3Ov1w-QlBA",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiTlpWdlVScllRbGtlRkg3ckQ4YW9rM05ycl95Y01YLVVIblNQOG1MWk5LMCIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAwOCIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.P1IgRMAknSbs-47xHPm3sfU-kaf35IZQshNbz4a9CHjP88bWGq8Pv3mFjITiOx-sCKLp9ecyt1r1aaQk6Wh6AA",
   "verify_at": 1797206401,
-  "why": "a write with a pressed card"
+  "why": "a write a person approved on a card: it runs on the approved arguments string, never on the call's own arguments. The person's company email was imported",
+  "workspace": "chat:workspace-1",
+  "writes": [
+    "records_add",
+    "records_share"
+  ]
 }

@@ -92,7 +92,7 @@ RULES: tuple[tuple[str, str], ...] = (
     ("packages/adapters/teams/", "teams"),
     ("packages/adapters/mcp/", "mcp"),
     ("packages/adapters/scheduler/", "scheduler"),
-    # The frozen contract and its recorded examples, read by path by the door and mcp suites.
+    # The contract and its examples, read by path by the door and mcp suites.
     ("packages/testing/daimon/testing/door_fixtures/", "door"),
     ("packages/testing/", "testing"),
     # Only a migration or a change to the table models needs the migrate job; any other
@@ -185,12 +185,13 @@ SUITES: dict[str, tuple[str, ...]] = {
     "notebook-host": (*DAIMON, "notebook-host", "image-notebook-host"),
     "report-host": (*DAIMON, "report-host", "image-report-host"),
     "compute-session": ("compute-session", "image-compute-session", "lint"),
-    # The package, its frozen contract and the example servers built on it.
-    "door": ("door", "mcp", "lint"),
+    # The package (in the workspace and alone, from its wheel), its contract and the example
+    # servers built on it.
+    "door": ("door", "door-standalone", "mcp", "lint"),
 }
 #: Suites every change runs, whatever its paths. Servers outside this repository are built against
-#: the door's frozen contract and recorded examples, so their hash test and replay run on every
-#: pull request and no route to changing them goes unseen. They take seconds.
+#: the door's contract and examples, so their replay and the cards' hash test run on every pull
+#: request and no route to changing them goes unseen. They take seconds.
 ALWAYS = ("door",)
 
 Leg = dict[str, str | int]
@@ -252,6 +253,7 @@ JOBS: dict[str, tuple[str, ...]] = {
     "pytest-staging-config": ("staging-config",),
     "pytest-discord": ("discord",),
     "mux-standalone": ("mux",),
+    "door-standalone": ("door-standalone",),
     "pytest-notebook-host": ("notebook-host",),
     "shard-check": ("shard-check",),
     "docker-build": (
