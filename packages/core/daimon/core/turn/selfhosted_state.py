@@ -28,16 +28,27 @@ DECISION_REVISION = "daimon-host-decision@1"
 
 
 def decision_event(
-    session: ResourceRef, call_id: str, answer: UserToolConfirmation, *, cursor: str | None
+    session: ResourceRef,
+    call_id: str,
+    answer: UserToolConfirmation,
+    *,
+    cursor: str | None,
+    on_card: bool,
 ) -> Event:
     """The journal record of ``answer`` to ``call_id``, keyed by its action.
 
-    ``cursor`` keeps the projection's harness cursor where it is.
+    ``on_card``: a person pressed Approve on Daimon's card for this call; false when
+    the host answered alone. ``cursor`` keeps the projection's harness cursor where it is.
     """
     identity = "selfhosted:decision:" + answer.action_id
     return Event(
         type=DECISION_EVENT,
-        payload={"call_id": call_id, "action_id": answer.action_id, "decision": answer.decision},
+        payload={
+            "call_id": call_id,
+            "action_id": answer.action_id,
+            "decision": answer.decision,
+            "on_card": on_card and answer.decision == "allow",
+        },
         id=identity,
         session_id=session.id,
         sequence=0,

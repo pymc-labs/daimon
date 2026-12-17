@@ -1676,6 +1676,7 @@ async def test_batched_host_approvals_submit_independent_idempotent_actions(comp
         )
         for action in ("one", "two")
     ]
+    from daimon.core.turn.posture import approved_on_card
     from mux.errors import ProviderError
 
     stale = SelfHostedTurnIO(
@@ -1685,10 +1686,15 @@ async def test_batched_host_approvals_submit_independent_idempotent_actions(comp
         persistence=Persistence("stale"),
         root_turn_id="stale-root",
     )
-    with pytest.raises(ProviderError):
-        await stale.send(confirmations[:1])
-    assert actions == []
-    await io.send(confirmations[:1])
+    # A person approved "one" on the card; the host allowed "two" alone.
+    token = approved_on_card.set(frozenset({"selfhosted:tool:call-one"}))
+    try:
+        with pytest.raises(ProviderError):
+            await stale.send(confirmations[:1])
+        assert actions == []
+        await io.send(confirmations[:1])
+    finally:
+        approved_on_card.reset(token)
     restarted = await prepare_selfhosted(request)
     assert restarted.backend is not prepared.backend
     assert restarted.session_ref == prepared.session_ref
@@ -1711,7 +1717,12 @@ async def test_batched_host_approvals_submit_independent_idempotent_actions(comp
     ]
     assert decisions == {
         "selfhosted:decision:" + action: (
-            dict(call_id="call-" + action, action_id=action, decision="allow"),
+            dict(
+                call_id="call-" + action,
+                action_id=action,
+                decision="allow",
+                on_card=action == "one",
+            ),
             0 if action == "one" else 1,
         )
         for action in ("one", "two")

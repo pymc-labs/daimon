@@ -37,6 +37,7 @@ from daimon.core.turn.hosted_codec import (
 )
 from daimon.core.turn.io import TurnConnectionLost, TurnEvent, TurnStream
 from daimon.core.turn.persistence import UncertainSend
+from daimon.core.turn.posture import approved_on_card
 from mux.contracts.actions import InputEvent, UserMessage, UserToolConfirmation, UserToolResult
 from mux.contracts.events import (
     Event,
@@ -1018,7 +1019,11 @@ class SelfHostedTurnIO(HostedTurnIO):
             if self._history_cursor is not None:
                 cursor = str(await self._history_cursor(self._session))
             decision = selfhosted_state.decision_event(
-                self._session, call_id, answer, cursor=cursor
+                self._session,
+                call_id,
+                answer,
+                cursor=cursor,
+                on_card=self.codec.tool_display_id(call_id) in approved_on_card.get(),
             )
             await self._persistence.record(self._session, decision, source_key=decision.id)
         return tuple(resolved)
