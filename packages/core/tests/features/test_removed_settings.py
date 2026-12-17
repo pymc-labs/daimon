@@ -252,6 +252,35 @@ def test_legacy_claim_keys_on_several_servers_warn_once(monkeypatch: pytest.Monk
     ]
 
 
+def test_last_claim_enabled_server_can_be_removed_without_losing_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Removing the last entry that still turns the old settings on leaves the plain signed
+    server as it was, and every deployment-wide choice that follows signing: opening the
+    owner's DM, binding a run's destination and fire, and an agent chat's grant and driver.
+    The relay's side is `test_signed_identity_is_independent_of_other_server_entries`."""
+    plain: dict[str, object] = {**_SIGNED}
+    old: dict[str, object] = {
+        **_SIGNED,
+        "name": "records",
+        "url": "https://records.example.com/mcp",
+        **dict.fromkeys(_OLD_SERVER_KEYS, True),
+    }
+    before, _ = _load_servers(monkeypatch, [old, plain])
+    after, warned = _load_servers(monkeypatch, [plain])
+
+    def choices(settings: Settings) -> tuple[bool, bool, bool]:
+        identity = settings.mcp_identity
+        return (
+            identity.needs_signing_key,
+            identity.names_agent_chat_requester,
+            identity.names_requester,
+        )
+
+    assert list(after.mcp_identity.servers) == list(before.mcp_identity.servers)[1:]
+    assert (choices(before), choices(after), warned) == ((True, True, False),) * 2 + ([],)
+
+
 @pytest.mark.parametrize("key", ["web_claims", "watch_claims", "Routine_Claims", "routine_claim"])
 def test_unknown_server_fields_are_still_refused(key: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Only the four former keys are let through; any other unknown key stops startup."""

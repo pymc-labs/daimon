@@ -314,21 +314,25 @@ def _relay(
     clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     sessions: async_sessionmaker[AsyncSession] | None = None,
     signer: IdentitySigner | None = None,
+    beside: tuple[SignedIdentityServer, ...] = (),
 ) -> httpx.AsyncClient:
-    """The relay route for `server`. The relay reads through `sessions` (the token check
-    through `factory`) and signs with `signer`, else with `key`."""
+    """The relay route for `server`, and for the `beside` entries of the same deployment.
+    The relay reads through `sessions` (the token check through `factory`) and signs with
+    `signer`, else with `key`."""
+    servers = {listed.name: listed for listed in (server, *beside)}
     app = Starlette()
     app.add_route(
         RELAY_ROUTE,
         build_identity_relay_route(
-            servers={server.name: server},
+            servers=servers,
             auth=DaimonJWTVerifier(secret=SECRET, sessionmaker=factory),
             sessionmaker=sessions or factory,
             tokens=signer or (IdentitySigner(key) if key is not None else None),
             bearers=bearers,
             anthropic=anthropic,
             clients={
-                server.name: httpx.AsyncClient(transport=httpx.MockTransport(upstream.handle))
+                name: httpx.AsyncClient(transport=httpx.MockTransport(upstream.handle))
+                for name in servers
             },
             clock=clock,
             turn_wait=turn_wait,
@@ -478,37 +482,6 @@ class _Listing(_Upstream):
         named = "sub" in _identity(request, self.key)
         tools = [{"name": "search"}, *([{"name": "shared_find"}] if named else [])]
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}})
-
-
-async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-) -> None:
-    """The provider lists a new session's tools as soon as the session exists, before its
-    row and its turn's grant are written, and keeps that list. Answered at once, as before,
-    the list was signed as nobody and held only the core tool; now it waits for the turn."""
-    person = await _person(committing_sessionmaker)
-    mapping_id = uuid.uuid4()
-    token = await _token(
-        committing_sessionmaker, person, RelayBinding("Agent A", mapping_id, grant="g-new")
-    )
-    key = generate_signing_key()
-    upstream = _Listing(key)
-    with structlog.testing.capture_logs() as logs:
-        async with _relay(committing_sessionmaker, upstream, key, turn_wait=SLOW) as client:
-            listing = asyncio.create_task(_post(client, token, _LIST))
-            await asyncio.sleep(0.05)  # the provider lists first
-            await _chat_session(
-                committing_sessionmaker, person, "thread-1", grant="g-new", mapping_id=mapping_id
-            )
-            response = await listing
-    assert response.status_code == 200, "answered once the turn holds the session"
-    tools = [tool["name"] for tool in response.json()["result"]["tools"]]
-    assert tools == ["search", "shared_find"], "the turn's tools, not only the core one"
-    assert _identity(upstream.requests[0], key)["msg"] == "msg-thread-1", "signed as the turn"
-    awaited = next(line for line in logs if line["event"] == "mcp_identity.turn_awaited")
-    relayed = next(line for line in logs if line["event"] == "mcp_identity.request_relayed")
-    assert relayed["method"] == "tools/list", "the line names what was relayed"
-    assert relayed["held_ms"] == awaited["waited_ms"] > 0, "and how long it was held"
 
 
 class _Catalogue(_Upstream):

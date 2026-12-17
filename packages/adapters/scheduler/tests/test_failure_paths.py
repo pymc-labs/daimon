@@ -268,7 +268,9 @@ async def test_a_dm_routine_fire_passes_the_owners_current_standing(
     assert seen == [standing]
 
 
-@pytest.mark.parametrize("case", ["live", "bearer_only", "no_execution", "other_routine"])
+@pytest.mark.parametrize(
+    "case", ["live", "bearer_only", "no_servers", "no_execution", "other_routine"]
+)
 async def test_a_dm_routine_fire_binds_its_live_execution_and_opens_the_owners_dm(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -276,7 +278,8 @@ async def test_a_dm_routine_fire_binds_its_live_execution_and_opens_the_owners_d
     case: str,
 ) -> None:
     """With a signed server, inside this routine's own execution, the fire passes the relay
-    (routine, owner, execution, revision) and an opener that only opens the DM."""
+    (routine, owner, execution, revision) and an opener that only opens the DM. A deployment
+    with only a bearer server, or with no server at all, opens nothing."""
     import uuid
 
     from daimon.core.config import (
@@ -325,7 +328,7 @@ async def test_a_dm_routine_fire_binds_its_live_execution_and_opens_the_owners_d
         update={
             "direct_message_policies": {tenant.id: DirectMessagePolicy(mode="members")},
             "discord": DiscordSettings(bot_token=SecretStr("bot-token")),
-            "mcp_identity": McpIdentitySettings(servers=[server]),
+            "mcp_identity": McpIdentitySettings(servers=[] if case == "no_servers" else [server]),
         }
     )
     requests: list[httpx.Request] = []

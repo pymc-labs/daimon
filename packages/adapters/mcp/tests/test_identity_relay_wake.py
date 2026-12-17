@@ -82,12 +82,14 @@ async def _continuation(
     parent: str = "chan-1",
     human: bool = False,
     grant: str = "g-wake",
+    mapping_id: uuid.UUID | None = None,
 ) -> str:
     """A queued continuation's turn running in `thread`: a claimed, started row under a
     live lease, and the origin that took the claim's owner as its id, holding the session's
-    grant, with no message. Returns the session's relay credential."""
+    grant, with no message, in the session `mapping_id` names. Returns the session's relay
+    credential."""
     now = dt.datetime.now(dt.UTC)
-    owner, mapping_id = uuid.uuid4(), uuid.uuid4()
+    owner, mapping_id = uuid.uuid4(), mapping_id or uuid.uuid4()
     async with factory() as db, db.begin():
         await create_thread_session(
             db, id=mapping_id, tenant_id=person.tenant_id, platform="discord",
