@@ -73,6 +73,7 @@ async def test_compute_child_stamp_is_sealed_by_the_provider_credential(
     origin = SimpleNamespace(
         platform="discord",
         thread_id="thread",
+        session_thread_id="thread",
         responder_ma_agent_id="agent",
         parent_channel_id="parent",
     )

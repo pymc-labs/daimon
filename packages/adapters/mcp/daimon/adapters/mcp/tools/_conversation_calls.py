@@ -65,19 +65,13 @@ async def get_conversation_calls(
     runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow
 ) -> ConversationCalls:
     """The Daimon calls in ``origin``'s conversation, run by the turn's own agent."""
-    slot = caller_slot(
-        tenant_id=auth.tenant_id,
-        platform=origin.platform,
-        channel_id=origin.parent_channel_id,
-        thread_id=origin.thread_id,
-        account_id=auth.account_id,
-    )
+    journal = await journal_calls(runtime, auth, origin)
+    if journal is not None:
+        return journal
+    if auth.anthropic_disabled:
+        # A self-hosted turn's conversation is never read from Anthropic.
+        raise ToolError("The original conversation is unavailable.")
     async with runtime.session_factory() as db:
-        binding = await mux_state.get_binding(
-            db, slot.model_copy(update={"account_id": None})
-        ) or await mux_state.get_binding(db, slot)
-        if binding is not None and binding.provider == "selfhosted":
-            return await _journal_calls(db, auth, origin, binding)
         live = await get_live_thread_session(
             db,
             tenant_id=auth.tenant_id,
@@ -104,13 +98,34 @@ async def get_conversation_calls(
     return ConversationCalls(parent.id, dict(parent.metadata), calls)
 
 
+async def journal_calls(
+    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow
+) -> ConversationCalls | None:
+    """The calls in ``origin``'s conversation when a self-hosted agent holds it, else None."""
+    slot = caller_slot(
+        tenant_id=auth.tenant_id,
+        platform=origin.platform,
+        channel_id=origin.parent_channel_id,
+        thread_id=origin.session_thread_id,
+        account_id=auth.account_id,
+    )
+    async with runtime.session_factory() as db:
+        binding = await mux_state.get_binding(
+            db, slot.model_copy(update={"account_id": None})
+        ) or await mux_state.get_binding(db, slot)
+        if binding is None or binding.provider != "selfhosted":
+            return None
+        return await _journal_calls(db, auth, origin, binding)
+
+
 async def _journal_calls(
     db: AsyncSession, auth: AuthIdentity, origin: TurnOriginRow, binding: ProviderBinding
 ) -> ConversationCalls:
     """The calls still running in a self-hosted conversation, in journal order.
 
-    A call's approval is the host's allow, journaled after that call; a call with a
-    result is over, so neither proves another launch.
+    A call's approval is a person's Approve on Daimon's card, journaled by the host
+    after that call; an allow the host gave alone is none. A call with a result is
+    over, so neither proves another launch.
     """
     if binding.native_refs.get("agent") != origin.responder_ma_agent_id:
         raise ToolError("The conversation's agent changed. Try again there.")
@@ -132,6 +147,7 @@ async def _journal_calls(
                 event.type == DECISION_EVENT
                 and event.native.api_revision == DECISION_REVISION
                 and event.payload.get("decision") == "allow"
+                and event.payload.get("on_card") is True
                 and (call := running.get(str(event.payload.get("call_id")))) is not None
             ):
                 running[call.id] = replace(call, approved=True)

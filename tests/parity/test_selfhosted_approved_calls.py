@@ -68,7 +68,7 @@ async def test_a_selfhosted_conversation_is_read_from_the_journal_without_anthro
         native=NativeProvenance(provider="selfhosted", api_revision="harness"),
     )
     allow = UserToolConfirmation(action_id="act-1", decision="allow")
-    journal = [use, decision_event(session, "call-1", allow, cursor=None)]
+    journal = [use, decision_event(session, "call-1", allow, cursor=None, on_card=True)]
     binding = SimpleNamespace(
         provider="selfhosted", native_refs={"session": session.id, "agent": "agent"}
     )
@@ -84,10 +84,18 @@ async def test_a_selfhosted_conversation_is_read_from_the_journal_without_anthro
         yield None
 
     auth: Any = SimpleNamespace(
-        tenant_id="t", account_id="a", slack_turn_context_id=None, seal_ids=frozenset()
+        tenant_id="t",
+        account_id="a",
+        slack_turn_context_id=None,
+        seal_ids=frozenset(),
+        anthropic_disabled=True,
     )
     origin: Any = SimpleNamespace(
-        platform="discord", parent_channel_id="c", thread_id="th", responder_ma_agent_id="agent"
+        platform="discord",
+        parent_channel_id="c",
+        thread_id="th",
+        session_thread_id="th",
+        responder_ma_agent_id="agent",
     )
     runtime: Any = SimpleNamespace(session_factory=db, client=None)
     with without_anthropic():

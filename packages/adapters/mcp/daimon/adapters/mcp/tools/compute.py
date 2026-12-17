@@ -181,10 +181,8 @@ async def _approved(
     record = await get_conversation_calls(runtime, auth, origin)
     if (
         asked
-        and not record.late_auto_calls
         and await _session_gate.session_card_gap(runtime, auth, origin, tool_name=tool) is not None
     ):
-        # A self-hosted conversation records the person's answer itself.
         raise ToolError("Approve this action in the owner's conversation first.")
     # A self-hosted call that runs without a pause can arrive before its record: the
     # turn's own credential proves where it came from, as agent chat's does.

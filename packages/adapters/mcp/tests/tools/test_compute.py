@@ -129,6 +129,7 @@ async def test_exact_approval_arguments_and_session_key(monkeypatch, mode):
     origin = SimpleNamespace(
         platform="discord",
         thread_id="thread",
+        session_thread_id="thread",
         responder_ma_agent_id="agent",
         parent_channel_id="parent",
     )
@@ -194,6 +195,7 @@ async def skipped(monkeypatch):
     origin = SimpleNamespace(
         platform="discord",
         thread_id="thread",
+        session_thread_id="thread",
         responder_ma_agent_id="agent",
         parent_channel_id="parent",
     )
@@ -396,6 +398,7 @@ async def test_background_command_key_is_the_provider_tool_use(monkeypatch, mode
     origin = SimpleNamespace(
         platform="discord",
         thread_id="thread",
+        session_thread_id="thread",
         responder_ma_agent_id="agent",
         parent_channel_id="parent",
     )
@@ -501,15 +504,29 @@ def _selfhosted_record(monkeypatch, journals):
     refuse = AsyncMock(side_effect=AssertionError("Anthropic was asked"))
     monkeypatch.setattr(_conversation_calls, "retrieve_session", refuse)
     monkeypatch.setattr(_conversation_calls, "turn_io", Mock(side_effect=refuse.side_effect))
-    monkeypatch.setattr(compute._session_gate, "session_card_gap", refuse)
+    monkeypatch.setattr(compute._session_gate, "retrieve_session", refuse)
+    monkeypatch.setattr(
+        compute._session_gate, "compute_card_skipped", AsyncMock(return_value=False)
+    )
 
 
 @pytest.mark.parametrize(
     "mode",
-    ["approved", "missing", "denied", "altered", "replayed", "reused", "forged", "other", "agent"],
+    [
+        "approved",
+        "host",
+        "missing",
+        "denied",
+        "altered",
+        "replayed",
+        "reused",
+        "forged",
+        "other",
+        "agent",
+    ],
 )
 async def test_a_selfhosted_launch_needs_its_approval_in_the_journal(monkeypatch, mode):
-    """Only the exact call, still running, that the host recorded as allowed launches."""
+    """Only the exact call, still running, that a person approved on the card launches."""
     from contextlib import asynccontextmanager
 
     from daimon.core.turn.selfhosted_state import decision_event
@@ -540,13 +557,15 @@ async def test_a_selfhosted_launch_needs_its_approval_in_the_journal(monkeypatch
     answer = UserToolConfirmation(
         action_id="act-1", decision="deny" if mode == "denied" else "allow"
     )
-    decision = decision_event(session, "call-1", answer, cursor=None)
+    # "host": the host allowed it alone, which is no person's approval.
+    decision = decision_event(session, "call-1", answer, cursor=None, on_card=mode != "host")
     if mode == "forged":
         # The harness's own events never read as the host's record.
         decision = decision.model_copy(update={"native": call.native})
     result = _harness_event("sh-session", "agent.tool_result", {"call_id": "call-1", "content": []})
     journal = {
         "approved": [call, decision],
+        "host": [call, decision],
         "missing": [call],
         "denied": [call, decision],
         "altered": [call, decision],
@@ -559,11 +578,18 @@ async def test_a_selfhosted_launch_needs_its_approval_in_the_journal(monkeypatch
     journals = {"sh-session": journal, "other-session": [call, decision]}
     _selfhosted_record(monkeypatch, journals)
     auth = auth_identity(
-        uuid.uuid4(), uuid.uuid4(), role=Role.USER, platform="discord", chat_session_id="chat"
+        uuid.uuid4(),
+        uuid.uuid4(),
+        role=Role.USER,
+        platform="discord",
+        chat_session_id="chat",
+        anthropic_disabled=True,
     )
     origin = SimpleNamespace(
         platform="discord",
         thread_id="thread",
+        session_thread_id="thread",
+        attended=True,
         responder_ma_agent_id="other-agent" if mode == "agent" else "agent",
         parent_channel_id="parent",
     )
@@ -599,11 +625,18 @@ async def test_a_selfhosted_background_command_is_keyed_afresh(monkeypatch):
 
     _selfhosted_record(monkeypatch, {})
     auth = auth_identity(
-        uuid.uuid4(), uuid.uuid4(), role=Role.USER, platform="discord", chat_session_id="chat"
+        uuid.uuid4(),
+        uuid.uuid4(),
+        role=Role.USER,
+        platform="discord",
+        chat_session_id="chat",
+        anthropic_disabled=True,
     )
     origin = SimpleNamespace(
         platform="discord",
         thread_id="thread",
+        session_thread_id="thread",
+        attended=True,
         responder_ma_agent_id="agent",
         parent_channel_id="parent",
     )
