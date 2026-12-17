@@ -54,7 +54,8 @@ async def _presser(
         principal = await get_or_create_platform_principal(
             session, tenant_id=row.tenant_id, platform="discord", external_id=user
         )
-    person = Person(row.tenant_id, principal.account_id, "discord", user, str(interaction.guild_id))
+    guild = None if interaction.guild_id is None else str(interaction.guild_id)
+    person = Person(row.tenant_id, principal.account_id, "discord", user, guild)
     return Actor(person, is_platform_admin(interaction) and principal.foreign_home_id is None)
 
 
