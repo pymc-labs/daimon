@@ -18,7 +18,7 @@ from daimon_harness.codex_adapter import CodexConnection
 from daimon_harness.errors import HarnessError
 from daimon_harness.model_adapter import agents_sdk_tool
 from daimon_harness.runtime import TurnContext
-from daimon_harness.tools import HarnessTool, ToolOutput, harness_tools
+from daimon_harness.tools import HarnessTool, ToolOutput, harness_tools, without_images
 from mux.drivers.selfhosted.wire import HostTool, TurnRequest
 from pydantic import JsonValue
 
@@ -314,3 +314,28 @@ async def test_search_tools_run_through_the_gate_and_the_helper(tmp_path: Path) 
     assert escaped.is_error
     assert [kind for kind, _ in events] == ["tool_use", "tool_result"] * 3
     assert not context.process_groups
+
+
+def test_mcp_images_leave_the_journal_for_the_loop() -> None:
+    """Image blocks go to the loop as images; the journaled result keeps a sized marker."""
+    images: list[tuple[str, str]] = []
+    result: JsonValue = {
+        "content": [
+            {"type": "text", "text": "chart"},
+            {"type": "image", "data": "aGk=", "mimeType": "image/png"},
+        ],
+        "isError": False,
+    }
+    assert without_images(result, images) == {
+        "content": [
+            {"type": "text", "text": "chart"},
+            {"type": "text", "text": "[image image/png 2]"},
+        ],
+        "isError": False,
+    }
+    assert images == [("image/png", "aGk=")]
+
+
+def test_plain_output_is_a_string_as_itself_and_anything_else_as_json() -> None:
+    assert ToolOutput(json.dumps("line 1\nline 2")).plain == "line 1\nline 2"
+    assert ToolOutput(json.dumps({"a": 1})).plain == '{"a": 1}'

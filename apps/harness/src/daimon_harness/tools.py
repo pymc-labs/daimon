@@ -29,6 +29,12 @@ class ToolOutput:
     images: tuple[tuple[str, str], ...] = ()  # (media_type, data_b64), for the loop only.
     is_error: bool = False
 
+    @property
+    def plain(self) -> str:
+        """The output as a model should read it: a string as itself, anything else as JSON."""
+        output: JsonValue = json.loads(self.text)
+        return output if isinstance(output, str) else self.text
+
 
 @dataclass(frozen=True)
 class HarnessTool:
@@ -246,15 +252,19 @@ def mcp_tool(
     schema: dict[str, object],
 ) -> HarnessTool:
     async def invoke(call_id: str, args: Args) -> ToolOutput:
+        images: list[tuple[str, str]] = []
+
         async def execute() -> JsonValue:
             result = await server.call_tool(name, dict(args))
-            content = JSON.validate_python(result.model_dump(mode="json"))
+            content = without_images(JSON.validate_python(result.model_dump(mode="json")), images)
             if result.isError:
                 # The server's error text tells the model how to recover.
                 raise ToolErrorResult(content)
             return content
 
-        return await gated(context, call_id, f"{server.name}/{name}", args, execute, mcp=True)
+        return await gated(
+            context, call_id, f"{server.name}/{name}", args, execute, images=images, mcp=True
+        )
 
     return HarnessTool(
         name=f"{server.name}__{name}",
@@ -263,3 +273,22 @@ def mcp_tool(
         input_schema=cast(Mapping[str, JsonValue], schema),
         invoke=invoke,
     )
+
+
+def without_images(result: JsonValue, images: list[tuple[str, str]]) -> JsonValue:
+    """Move an MCP result's image blocks to `images`; the journal keeps a marker for each."""
+    blocks = result.get("content") if isinstance(result, dict) else None
+    if not isinstance(result, dict) or not isinstance(blocks, list):
+        return result
+    kept: list[JsonValue] = []
+    for block in blocks:
+        data = block.get("data") if isinstance(block, dict) else None
+        media = block.get("mimeType") if isinstance(block, dict) else None
+        if isinstance(block, dict) and block.get("type") == "image" and isinstance(data, str):
+            media = media if isinstance(media, str) else "application/octet-stream"
+            images.append((media, data))
+            size = len(data) * 3 // 4 - data[-2:].count("=")
+            marker: JsonValue = {"type": "text", "text": f"[image {media} {size}]"}
+            block = marker
+        kept.append(block)
+    return {**result, "content": kept}
