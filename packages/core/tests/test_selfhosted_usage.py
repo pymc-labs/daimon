@@ -53,6 +53,8 @@ TARIFF = SelfhostedTariff(
     cache_read=Decimal("0.5"),
 )
 PRICIER = TARIFF.model_copy(update={"input": Decimal(20), "output": Decimal(100)})
+# Frozen per request: 0.0027 tokens + 0.001 request fee.
+REPORTED = TARIFF.model_copy(update={"source": "reported", "request": Decimal("0.001")})
 
 
 def observation(**changes):
@@ -226,6 +228,86 @@ async def test_missing_infrastructure_and_unexpected_model_remain_pending(sessio
     assert await balance(sessions) == Decimal("-0.004050")
     gaps = await pending(sessions)
     assert len(gaps) == 1 and gaps[0].model == "surprise"
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"input_cache_write_tokens": 50}, "cache_write_unpriced"),
+        ({"web_searches": 1}, "web_search_unpriced"),
+        ({"output_tokens": None}, "usage_counts_missing"),
+        ({"model": ModelRef(provider="selfhosted", id="other-model")}, "model_mismatch"),
+    ],
+    ids=["cache_write", "web_search", "counts", "model"],
+)
+async def test_an_unknown_cost_stays_pending_under_its_reason(sessions, changes, reason):
+    """A reported cost never stands in for what the frozen price cannot bound."""
+    await admit(sessions, tariff=REPORTED, key="reported")
+    usage = observation(reported_cost_usd=Decimal("0.001"), **changes)
+    assert not await record(sessions, usage, admission_key="reported")
+    assert await balance(sessions) == 0, "an unknown cost is never billed"
+    gaps = await pending(sessions)
+    assert [gap.reason for gap in gaps] == [reason], "and never dropped"
+
+
+@pytest.mark.parametrize(
+    ("tariff", "reported", "debit", "capped"),
+    [
+        (REPORTED, "0.001", "-0.001500", None),
+        (REPORTED, "0.01", "-0.005550", {"reported_usd": "0.01", "frozen_usd": "0.0037"}),
+        (TARIFF, "0.001", "-0.004050", None),
+    ],
+    ids=["reported_below", "frozen_caps", "table_ignores_reported"],
+)
+async def test_a_reported_cost_bills_up_to_the_frozen_price_once(
+    sessions, tariff, reported, debit, capped
+):
+    await admit(sessions, tariff=tariff, key="priced")
+    usage = observation(reported_cost_usd=Decimal(reported))
+    assert await record(sessions, usage, admission_key="priced")
+    assert not await record(sessions, usage, admission_key="priced"), "a replay is no receipt"
+    assert await balance(sessions) == Decimal(debit), "billed once, with markup"
+    async with sessions() as db:
+        context = await contexts.read_context(
+            db,
+            tenant_id=TENANT,
+            binding_id="selfhosted-binding",
+            key=contexts.context_key("receipt", "selfhosted-binding", usage.id),
+        )
+    assert context is not None
+    assert context.get("capped_costs", {}).get("1") == capped, "a cap that bites is recorded"
+
+
+async def test_one_tenants_admission_never_prices_another_tenants_request(sessions):
+    other = uuid.UUID("87000000-0000-0000-0000-000000000000")
+    async with sessions() as db, db.begin():
+        await make_tenant(db, id=other)
+    await mux_state.PostgresStateStore(sessions).put_binding(
+        ProviderBinding(
+            id="other-binding",
+            thread=ThreadRef(
+                channel=ChannelRef(tenant_id=str(other), platform="teams", channel_id="channel"),
+                thread_id="thread",
+            ),
+            provider="selfhosted",
+            profile="selfhosted.loop",
+            native_refs={"session": "other-session"},
+            generation=1,
+            config_revision=1,
+        ),
+        expected_generation=0,
+    )
+    session = observation().session.model_copy(
+        update={"id": "other-session", "tenant_id": str(other)}
+    )
+    usage = observation(session=session)
+    assert not await record(sessions, usage, tenant_id=other, binding_id="other-binding"), (
+        "the same admission key under another tenant finds nothing to price with"
+    )
+    async with sessions() as db:
+        assert await tenant_ledger.get_balance(db, tenant_id=other) == 0
+    assert [gap.reason for gap in await pending(sessions, other)] == ["admission_missing"]
+    assert await balance(sessions) == 0 and await pending(sessions) == []
 
 
 async def test_missing_admission_preserves_receipt_for_reconciliation(sessions):

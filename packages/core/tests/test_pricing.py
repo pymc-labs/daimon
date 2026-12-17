@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import dataclasses
 import re
+from datetime import UTC, date, datetime
+from decimal import Decimal
+from typing import Literal
 
 import httpx
 import pytest
@@ -19,11 +22,15 @@ from daimon.core.pricing import (
     MODEL_PRICING,
     TOOL_MODEL_PRICING,
     ModelRates,
+    ProviderPrice,
     cost_of,
     cost_of_totals,
     format_cost,
+    provider_cost_of,
 )
 from daimon.core.turn.state import UsageTotals
+from mux.contracts.ids import ModelRef, ResourceRef
+from mux.contracts.usage import UsageObservation
 
 
 def test_cost_of_opus_with_cache_returns_expected_usd() -> None:
@@ -311,3 +318,71 @@ def test_cost_of_totals_prices_each_request_tier() -> None:
     expected = (120_000 * 0.10 + 2_000 * 0.50 + 120_001 * 0.50 + 1_000 * 2.50) / 1_000_000
     assert cost is not None and abs(cost - expected) < 1e-12
     assert cost_of_totals(all_usage, long_usage, None) is None
+
+
+_Source = Literal["reported", "table", "free"]
+
+
+def _selfhosted(**changes: object) -> UsageObservation:
+    """One self-hosted model request: 1M input and 100k output tokens."""
+    return UsageObservation.model_validate(
+        {
+            "id": "request-1",
+            "revision": 1,
+            "session": ResourceRef(
+                id="session", kind="session", provider="selfhosted", account_scope_id="harness"
+            ),
+            "model": ModelRef(provider="selfhosted", id="m"),
+            "grain": "model_request",
+            "basis": "increment",
+            "input_tokens": 1_000_000,
+            "input_cached_tokens": 0,
+            "output_tokens": 100_000,
+            "completeness": "measured",
+            "observed_at": datetime(2026, 12, 1, tzinfo=UTC),
+            **changes,
+        }
+    )
+
+
+def _frozen(source: _Source, rate: str = "1", request: str = "0") -> ProviderPrice:
+    return ProviderPrice(
+        "selfhosted",
+        "m",
+        date(2026, 11, 1),
+        Decimal(rate),
+        Decimal(rate) * 10,
+        Decimal(rate),
+        request=Decimal(request),
+        source=source,
+    )
+
+
+@pytest.mark.parametrize(
+    ("source", "rate", "reported", "billed"),
+    [
+        ("reported", "1", "0.5", "0.5"),
+        ("reported", "1", "9", "2.01"),
+        ("reported", "1", None, "2.01"),
+        ("table", "1", "0.5", "2.01"),
+        ("free", "0", "0.5", "0"),
+    ],
+    ids=["reported_below", "capped", "not_reported", "table_ignores", "free"],
+)
+def test_a_selfhosted_request_bills_at_most_its_frozen_price(
+    source: _Source, rate: str, reported: str | None, billed: str
+) -> None:
+    """A reported cost bills when lower; the frozen price is the ceiling; free bills
+    infrastructure only. Frozen: $1 input + $1 output + $0.01 request fee."""
+    usage = _selfhosted(reported_cost_usd=reported)
+    price = _frozen(source, rate, "0" if source == "free" else "0.01")
+    cost = provider_cost_of(usage, price, infrastructure_usd=Decimal("0.01"))
+    assert cost == Decimal(billed) + Decimal("0.01"), f"{source} bills {billed} plus infrastructure"
+
+
+def test_a_request_fee_prices_only_one_model_request() -> None:
+    """A turn total holds many requests: its request fees are unknown, so it stays unpriced."""
+    price = _frozen("table", request="0.01")
+    total = _selfhosted(grain="turn", basis="cumulative", turn_id="turn")
+    assert provider_cost_of(total, price, infrastructure_usd=Decimal(0)) is None
+    assert provider_cost_of(total, _frozen("table"), infrastructure_usd=Decimal(0)) is not None

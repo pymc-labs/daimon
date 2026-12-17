@@ -7,6 +7,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, cast
 
+import structlog
 from daimon.core.accounting_outbox import record_observation_usage
 from daimon.core.pricing import ProviderPrice, WebSearchPrice, provider_cost_of
 from daimon.core.stores import selfhosted_usage as contexts
@@ -19,6 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 if TYPE_CHECKING:
     from daimon.core.selfhosted_models import OfferedModel
     from daimon.core.stores.domain import SelfHostedSetupRow
+
+log = structlog.get_logger(__name__)
 
 _CLOCK_SKEW = timedelta(seconds=5)
 """How far a harness clock may lag when usage is matched to its admission."""
@@ -116,7 +119,18 @@ class SelfhostedTariff(BaseModel):
             max_priced_input_tokens=above if tier else None,
             long_context_multipliers=tier,
             web_search=None if self.web_search is None else WebSearchPrice(usd=self.web_search),
+            request=self.request,
+            source=self.source,
         )
+
+
+def _unpriced(usage: UsageObservation, price: ProviderPrice) -> str | None:
+    """Why the frozen price cannot bound this request's cost, checked before pricing."""
+    if usage.input_cache_write_tokens and price.cache_write is None:
+        return "cache_write_unpriced"
+    if usage.web_searches and price.web_search is None:
+        return "web_search_unpriced"
+    return None
 
 
 def _admitted_model(identity: _SelfhostedBillingIdentity) -> ModelRef:
@@ -257,6 +271,7 @@ async def record_selfhosted_usage(
     billing_observation = observation
     price: ProviderPrice | None = None
     reason: str | None = None
+    capped: tuple[Decimal, Decimal] | None = None
     async with sessionmaker() as db, db.begin():
         await contexts.check_session(
             db, tenant_id=tenant_id, binding_id=binding_id, native=observation.session
@@ -356,17 +371,31 @@ async def record_selfhosted_usage(
         elif reason is None and infrastructure_usd is None:
             reason = "infrastructure_unknown"
         elif reason is None and price is not None:
+            reason = _unpriced(billing_observation, price)
+        if reason is None and price is not None and infrastructure_usd is not None:
             try:
-                if (
-                    provider_cost_of(
-                        billing_observation, price, infrastructure_usd=infrastructure_usd
-                    )
-                    is None
-                ):
-                    reason = "usage_counts_missing"
+                billed = provider_cost_of(
+                    billing_observation, price, infrastructure_usd=infrastructure_usd
+                )
             except (ValueError, ArithmeticError):
-                reason = "pricing_invalid"
-                price = None
+                billed, reason = None, "pricing_invalid"
+            reported = observation.reported_cost_usd
+            if billed is None:
+                reason = reason or "usage_counts_missing"
+            elif (
+                price.source == "reported"
+                and reported is not None
+                and reported + infrastructure_usd > billed
+            ):
+                # The frozen price bit: bill it, never silently.
+                capped = (reported, billed - infrastructure_usd)
+                log.warning(
+                    "selfhosted.cost_capped",
+                    tenant_id=str(tenant_id),
+                    model=price.model,
+                    reported_usd=str(capped[0]),
+                    frozen_usd=str(capped[1]),
+                )
         if reason is not None:
             price = None
         settled = await record_observation_usage(
@@ -393,6 +422,7 @@ async def record_selfhosted_usage(
             revision=observation.revision,
             reason=reason,
             native_model=observation.model,
+            capped=capped if reason is None else None,
         )
     if (outcome := current_outcome.get()) is not None:
         outcome.note_usage(
