@@ -904,8 +904,8 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
         "spaces",
         "Spaces",
         "Report only and On keep the chat platform's raw member and channel facts, where it "
-        "publishes them. On, it also sets the `room` claim signed tool servers see for a "
-        "person's own messages there.",
+        "publishes them. On, it also sets the `room` claim signed tool servers see for "
+        "messages, routines, follow-ups and watch reports there.",
         page="features.md#spaces",
         category="guardrails",
     ),

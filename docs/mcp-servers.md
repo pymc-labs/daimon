@@ -111,8 +111,8 @@ The token carries these claims:
 | `sub` | `<platform>:<user id>` of the person who asked |
 | `channel`, `msg` | the channel, thread or DM the asking message is in, and that message |
 | `room` | on Discord, with `channel`: the kind of place the answer goes to |
-| `room`, where `spaces` is On | for a running Discord turn that a person's own message started, in a room, thread, DM or held session: the room's kind from Spaces, or `contained` where Spaces cannot place the call. A DM held to a room signs that room's kind. Any other DM is `dm` only for a member of a Space, or for anyone while the access policy names no Space |
-| `room`, when reading `spaces` fails | for that same turn: `contained`, without an admin's team mark. Other calls sign `room` as without Spaces |
+| `room`, where `spaces` is On | for every Discord call that signs `room` except a workflow's step: a person's turn, a helper's or any other turn, a routine's run, a queued turn and a watch report. The room's kind from Spaces, or `contained` where Spaces cannot place the call, or where what the call is bound to (its turn, its routine's run and edit, its queued turn's lease, its watch and where the watch reports) changed while Daimon decided. A DM held to a room signs that room's kind. Any other DM is `dm` only for a member of a Space, or for anyone while the access policy names no Space |
+| `room`, when reading `spaces` fails | for those same calls: `contained`, without an admin's team mark. A DM routine then names its owner through `owner` instead of `sub`, and a DM watch report names nobody. A workflow's step signs `room` as without Spaces |
 | `routine` | with `"routine_claims": true`: the routine whose run posts to `channel` |
 | `wake` | with `"wake_claims": true`: why a call with no new message runs |
 | `rev`, `routine_name` | with `routine`: a hash of its prompt, owner, agent name and destination (none while paused), and its name |
