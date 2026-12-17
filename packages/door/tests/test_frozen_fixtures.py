@@ -11,7 +11,11 @@ what `write_examples.py` writes."""
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 
+import pytest
+
+from . import write_examples
 from .support import FOLDER
 
 SUMS = FOLDER / "SHA256SUMS"
@@ -44,3 +48,17 @@ def test_every_frozen_file_has_exactly_the_hash_sha256sums_lists() -> None:
     assert sorted(listed.keys() - found.keys()) == [], "a frozen file was removed"
     changed = sorted(path for path in listed if found[path] != listed[path])
     assert changed == [], "a frozen file changed without a contract revision"
+
+
+def test_example_writer_revises_only_the_contract_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    existing = SUMS.read_text(encoding="utf-8").splitlines()
+    (tmp_path / "SHA256SUMS").write_text("\n".join(existing) + "\n", encoding="utf-8")
+    (tmp_path / "CONTRACT.md").write_text("revised contract\n", encoding="utf-8")
+    monkeypatch.setattr(write_examples, "FOLDER", tmp_path)
+    revised = write_examples.written_sums().splitlines()
+    digest = hashlib.sha256(b"revised contract\n").hexdigest()
+    assert revised == [f"{digest}  CONTRACT.md", *existing[1:]], (
+        "regenerating examples must preserve each independent card and erasure freeze"
+    )
