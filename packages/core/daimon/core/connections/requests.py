@@ -496,8 +496,7 @@ async def remove(deps: Deps, actor: Actor, connection_id: uuid.UUID) -> Outcome:
     async with deps.sessions.begin() as session:
         await delete_connector_tokens_for_agent(session, agent_id=conn.id)
         await store.delete_connection(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-    text = f"{conn.name} is removed."
-    return Done(f"{text} {agents.KEY_COPIES_LEFT}" if leftovers else text)
+    return Done(f"{conn.name} is removed.", notice=agents.KEY_COPIES_LEFT if leftovers else "")
 
 
 async def _agent_refusal(

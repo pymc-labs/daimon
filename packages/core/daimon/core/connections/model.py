@@ -81,12 +81,14 @@ class Deps:
 
 @dataclass(frozen=True, slots=True)
 class Done:
-    """The change was made. `unsynced` names agents that could not be updated yet."""
+    """The change was made. `unsynced` names agents that could not be updated yet; `notice`
+    is a warning to show with the answer."""
 
     text: str = ""
     connection: ConnectionRow | None = None
     share: ShareRow | None = None
     unsynced: tuple[str, ...] = ()
+    notice: str = ""
 
 
 @dataclass(frozen=True, slots=True)

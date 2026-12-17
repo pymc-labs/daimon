@@ -313,8 +313,11 @@ async def take(deps: Deps, actor: Actor, connection_id: uuid.UUID, agent_id: str
         return Refused(GONE)
     clean = await detach(deps, conn, agent_id)
     await _forget(deps, conn, agent_id)
-    text = f"{conn.name} is taken from the agent."
-    return Done(text if clean else f"{text} {KEY_COPIES_LEFT}", connection=conn)
+    return Done(
+        f"{conn.name} is taken from the agent.",
+        connection=conn,
+        notice="" if clean else KEY_COPIES_LEFT,
+    )
 
 
 async def sync(deps: Deps, tenant_id: uuid.UUID, connection_id: uuid.UUID) -> tuple[str, ...]:
