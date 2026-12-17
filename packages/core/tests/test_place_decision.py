@@ -54,7 +54,7 @@ from daimon.core.stores import discord_raw_facts as raw_facts
 from daimon.core.stores.access_policy import policy_revision, set_access_policy
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS
-from daimon.testing.db import DatabasePreflight, build_test_engine
+from daimon.testing.db import DatabasePreflight, build_test_engine, statements
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy import event, select, text
 from sqlalchemy.exc import DBAPIError
@@ -78,21 +78,6 @@ OPERATION = Operation(AGENT, "tools", TOOLS, "delete")
 LIMIT_MS = 45
 
 Sessions = async_sessionmaker[AsyncSession]
-
-
-@contextmanager
-def statements(engine: AsyncEngine) -> Iterator[list[str]]:
-    """Every statement sent on `engine`'s connections while the block runs."""
-    seen: list[str] = []
-
-    def record(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
-        seen.append(statement)
-
-    event.listen(engine.sync_engine, "before_cursor_execute", record)
-    try:
-        yield seen
-    finally:
-        event.remove(engine.sync_engine, "before_cursor_execute", record)
 
 
 def _clock(at: datetime = NOW) -> Any:
