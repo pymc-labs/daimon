@@ -1,0 +1,188 @@
+"""The read side of connection requests, shared by the web list, the chat tools and the cards.
+
+One read gives a request with what a person needs to decide it (the connection, the share, its
+Space, the tools or skills it names), `detail` says what it asks in a few words, and `told`
+says what its requester hears once it is decided.
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from typing import Final
+
+from daimon.core.stores import connection_requests as queue
+from daimon.core.stores import connections as store
+from daimon.core.stores.connection_requests import ConnectionRequestRow
+from daimon.core.stores.connections import (
+    Changes,
+    ConnectionRow,
+    ConnectionSkillRow,
+    ConnectionToolRow,
+    ShareRow,
+)
+from daimon.core.stores.spaces import space_ids
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+#: The words for each changes setting, in a list and on a card.
+CHANGES_LABEL: Final[dict[str, str]] = {
+    "reads": "Reads only",
+    "ask": "Changes ask first",
+    "allowed": "Changes allowed",
+}
+#: What a connection does under each setting, for "<name> can now ...".
+CHANGES_WORDS: Final[dict[Changes, str]] = {
+    "reads": "only read",
+    "ask": "change things after asking",
+    "allowed": "change things",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class Asked:
+    """A request with what a decision needs. `name` is the connection's name, or the agent's
+    for an agent share. `space` names the Space a share is for. `first_share` is true when
+    approving would make the connection's first approved share. `tools` and `skills` are the
+    waiting ones a `tools` or `skills` request names."""
+
+    request: ConnectionRequestRow
+    connection: ConnectionRow | None
+    share: ShareRow | None
+    name: str
+    space: str | None
+    first_share: bool
+    tools: tuple[ConnectionToolRow, ...]
+    skills: tuple[ConnectionSkillRow, ...]
+
+
+def name_of(request: ConnectionRequestRow, connection: ConnectionRow | None) -> str:
+    return connection.name if connection else str(request.payload.get("agent") or "The agent")
+
+
+async def open_requests(
+    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
+) -> list[Asked]:
+    """The open requests of a workspace, oldest first."""
+    async with sessions() as session:
+        return await _asked(session, tenant_id, await queue.list_open(session, tenant_id=tenant_id))
+
+
+async def asked(
+    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, request_id: uuid.UUID
+) -> Asked | None:
+    """One request in any state, or None when it is gone."""
+    async with sessions() as session:
+        request = await queue.get_request(session, tenant_id=tenant_id, request_id=request_id)
+        return None if request is None else (await _asked(session, tenant_id, [request]))[0]
+
+
+async def _asked(
+    session: AsyncSession, tenant_id: uuid.UUID, requests: list[ConnectionRequestRow]
+) -> list[Asked]:
+    connections = {c.id: c for c in await store.list_connections(session, tenant_id=tenant_id)}
+    shares = await store.list_shares(session, tenant_id=tenant_id)
+    by_id = {s.id: s for s in shares}
+    shared = {s.connection_id for s in shares if s.state == "approved"}
+    space_names = (
+        {id_: label for label, id_ in (await space_ids(session, tenant_id=tenant_id)).named.items()}
+        if any(s.space_id for s in shares)
+        else {}
+    )
+    out: list[Asked] = []
+    for request in requests:
+        conn = connections.get(request.connection_id) if request.connection_id else None
+        share = by_id.get(request.share_id) if request.share_id else None
+        tools: tuple[ConnectionToolRow, ...] = ()
+        skills: tuple[ConnectionSkillRow, ...] = ()
+        if conn is not None and request.kind == "tools":
+            named = set(request.payload.get("tools") or [])
+            tools = tuple(
+                t
+                for t in await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
+                if t.name in named and t.state == "waiting"
+            )
+        if conn is not None and request.kind == "skills":
+            named = set(request.payload.get("skills") or [])
+            skills = tuple(
+                s
+                for s in await store.list_skills(
+                    session, tenant_id=tenant_id, connection_id=conn.id
+                )
+                if s.uri in named and s.state == "waiting"
+            )
+        out.append(
+            Asked(
+                request=request,
+                connection=conn,
+                share=share,
+                name=name_of(request, conn),
+                space=space_names.get(share.space_id) if share and share.space_id else None,
+                first_share=conn is not None
+                and share is not None
+                and share.state == "pending"
+                and conn.id not in shared,
+                tools=tools,
+                skills=skills,
+            )
+        )
+    return out
+
+
+def detail(entry: Asked, *, who: str | None = None) -> str:
+    """What the request asks, in a few words. `who` is the adapter's name for the person a
+    share is for."""
+    request = entry.request
+    match request.kind:
+        case "share":
+            if entry.share is None:
+                return "A share"
+            match entry.share.audience:
+                case "everyone":
+                    return "Everyone"
+                case "space":
+                    return entry.space or "A Space"
+                case "person":
+                    return who or "One person"
+        case "changes":
+            return CHANGES_LABEL.get(str(request.payload.get("changes")), "")
+        case "tools":
+            return ", ".join(t.name for t in entry.tools)
+        case "skills":
+            return ", ".join(s.name for s in entry.skills)
+    return ""
+
+
+def told(request: ConnectionRequestRow, name: str) -> str:
+    """What the requester is told once the request is decided."""
+    approved = request.state == "approved"
+    match request.kind:
+        case "share":
+            if approved:
+                return f"Your request to share {name} was approved."
+            return f"Your request to share {name} was declined. Ask an admin."
+        case "changes":
+            wanted = request.payload.get("changes")
+            if approved and wanted in CHANGES_WORDS:
+                return f"{name} can now {CHANGES_WORDS[wanted]}."
+            return f"Your request to change {name} was declined. Ask an admin."
+        case "tools":
+            if approved:
+                return f"The new tools of {name} were approved."
+            return f"The new tools of {name} stay off until an admin approves them."
+        case "skills":
+            if approved:
+                return f"The new skills of {name} were approved."
+            return f"The new skills of {name} stay hidden until an admin approves them."
+    return ""
+
+
+__all__ = [
+    "CHANGES_LABEL",
+    "CHANGES_WORDS",
+    "Asked",
+    "asked",
+    "detail",
+    "name_of",
+    "open_requests",
+    "told",
+]

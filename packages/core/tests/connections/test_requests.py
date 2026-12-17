@@ -6,14 +6,27 @@ import asyncio
 import dataclasses
 import uuid
 
+import pytest
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
-from daimon.core.connections import requests
+from daimon.core.connections import agents, inbox, requests
 from daimon.core.connections.model import Actor, Decided, Done, Refused, Waiting
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mux_backend import resource_scope
+from daimon.core.mux_compat import retrieve_agent
+from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores import connector_tokens
-from daimon.core.stores.connections import ConnectionRow, ConnectionToolRow, ShareRow, ToolNote
+from daimon.core.stores.connections import (
+    Audience,
+    ConnectionRow,
+    ConnectionToolRow,
+    ShareRow,
+    ToolNote,
+)
+from daimon.testing.factories import make_account, make_tenant
 
 from .conftest import AGENT_ID, NOW, World
+from .support import connection, named_space
 
 URL = "https://docs.example.com/mcp"
 
@@ -99,7 +112,7 @@ async def test_the_first_approved_share_applies_tool_kinds_and_the_skills_mode(
     assert (await _stored(world, conn)).skills == "free"
 
 
-async def test_declining_a_share_drops_it_and_declining_new_tools_leaves_them_waiting(
+async def test_a_declined_share_is_dropped_but_its_request_stays_to_tell_the_requester(
     world: World,
 ) -> None:
     conn = await _add(world, world.member)
@@ -107,10 +120,86 @@ async def test_declining_a_share_drops_it_and_declining_new_tools_leaves_them_wa
     asked = await requests.share(world.deps, world.member, conn.id, audience="everyone")
     assert isinstance(asked, Waiting)
     declined = await requests.decide(world.deps, world.admin, asked.request.id, approve=False)
-    assert isinstance(declined, Decided) and "declined" in declined.told
-    async with world.deps.sessions() as session:
+    assert isinstance(declined, Decided)
+    assert declined.told == "Your request to share Docs was declined. Ask an admin."
+    async with world.deps.sessions.begin() as session:
         assert await store.list_shares(session, tenant_id=conn.tenant_id) == []
+        kept = await queue.get_request(
+            session, tenant_id=conn.tenant_id, request_id=asked.request.id
+        )
+        untold = await queue.claim_untold(session, platform="discord", now=NOW)
+    assert kept is not None and kept.state == "declined" and kept.share_id is None
+    assert [r.id for r in untold] == [asked.request.id], "the requester is still told"
     assert (await _tools(world, conn))["edit"] == ("waiting", None)
+
+
+async def _open_ids(world: World) -> list[uuid.UUID]:
+    return [a.request.id for a in await inbox.open_requests(world.deps.sessions, world.tenant_id)]
+
+
+async def test_an_admin_who_does_what_an_open_request_asks_settles_it(world: World) -> None:
+    conn = await _add(world, world.member)
+    wait = await requests.share(world.deps, world.member, conn.id, audience="everyone")
+    loose = await requests.set_changes(world.deps, world.member, conn.id, "allowed")
+    assert isinstance(wait, Waiting) and isinstance(loose, Waiting)
+
+    await requests.set_changes(world.deps, world.admin, conn.id, "ask")
+    assert await _open_ids(world) == [wait.request.id, loose.request.id], "another value asks on"
+    await requests.set_changes(world.deps, world.admin, conn.id, "allowed")
+    await requests.share(world.deps, world.admin, conn.id, audience="everyone")
+
+    assert await _open_ids(world) == []
+    for request in (wait.request, loose.request):
+        async with world.deps.sessions() as session:
+            settled = await queue.get_request(
+                session, tenant_id=world.tenant_id, request_id=request.id
+            )
+        assert settled is not None and settled.state == "approved"
+        assert settled.decided_by == world.admin.person.account_id and settled.decided_at == NOW
+
+
+async def test_an_admins_agent_share_settles_the_members_waiting_one(world: World) -> None:
+    agent = await retrieve_agent(
+        world.deps.client, AGENT_ID, scope=resource_scope(tenant_id=str(world.tenant_id))
+    )
+    waiting = await requests.share_agent(world.deps, world.member, agent, audience="everyone")
+    assert isinstance(waiting, Waiting)
+    await requests.share_agent(world.deps, world.admin, agent, audience="everyone")
+    assert await _open_ids(world) == []
+
+
+@pytest.mark.parametrize("who", ["stranger", "nobody", "a_space", "a_person_and_space"])
+async def test_a_share_names_someone_of_this_workspace(world: World, who: str) -> None:
+    async with world.deps.sessions.begin() as session:
+        elsewhere = await make_account(session, tenant=await make_tenant(session, workspace_id="x"))
+    conn = await _add(world, world.member)
+    person, space = {
+        "stranger": (elsewhere.id, None),
+        "nobody": (uuid.uuid4(), None),
+        "a_space": (None, uuid.uuid4()),
+        "a_person_and_space": (world.other_member.person.account_id, uuid.uuid4()),
+    }[who]
+    audience: Audience = "space" if person is None else "person"
+    refused = await requests.share(
+        world.deps, world.admin, conn.id, audience=audience, person_id=person, space_id=space
+    )
+    assert refused == Refused("Choose who to share with.")
+    agent = await retrieve_agent(
+        world.deps.client, AGENT_ID, scope=resource_scope(tenant_id=str(world.tenant_id))
+    )
+    assert refused == await requests.share_agent(
+        world.deps, world.admin, agent, audience=audience, person_id=person, space_id=space
+    )
+    ok = await requests.share(
+        world.deps, world.admin, conn.id,
+        audience="person", person_id=world.other_member.person.account_id,
+    )  # fmt: skip
+    assert isinstance(ok, Done), "a person of the workspace is fine"
+    space = await named_space(world.deps.sessions, world.tenant_id, "Research")
+    assert isinstance(
+        await requests.share(world.deps, world.admin, conn.id, audience="space", space_id=space),
+        Done,
+    ), "so is a named Space of it"
 
 
 async def test_a_member_cannot_add_a_signed_or_door_connection(world: World) -> None:
@@ -174,8 +263,6 @@ async def test_remove_takes_the_connection_from_agents_and_deletes_sign_ins(
     assert isinstance(
         await requests.share(world.deps, world.admin, conn.id, audience="everyone"), Done
     )
-    from daimon.core.connections import agents
-
     assert isinstance(await agents.give(world.deps, world.member, conn.id, AGENT_ID), Done)
     assert world.state.agents[AGENT_ID]["mcp_servers"], "the agent holds the connection"
     async with world.deps.sessions.begin() as session:
@@ -217,8 +304,6 @@ async def test_remove_takes_the_connection_from_agents_and_deletes_sign_ins(
 
 
 def test_status_is_paused_then_waiting_then_review_then_ready() -> None:
-    from .support import connection
-
     conn = connection()
 
     def share(state: str) -> ShareRow:
@@ -264,10 +349,6 @@ def test_status_is_paused_then_waiting_then_review_then_ready() -> None:
 async def test_an_agent_share_applies_at_once_for_an_admin_and_waits_for_a_member(
     world: World,
 ) -> None:
-    from daimon.core.ma_identity import derive_agent_uuid
-    from daimon.core.mux_backend import resource_scope
-    from daimon.core.mux_compat import retrieve_agent
-
     agent = await retrieve_agent(
         world.deps.client, AGENT_ID, scope=resource_scope(tenant_id=str(world.tenant_id))
     )

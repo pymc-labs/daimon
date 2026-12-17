@@ -8432,7 +8432,8 @@ class ConnectionAgent(Base):
 class ConnectionRequest(Base):
     """A decision an admin is asked to make about a connection: a share, a looser `changes`
     setting, new tools or new skills. `requested_by` is NULL when Daimon raised it (tools,
-    skills). At most one is open per connection, kind and share. Erasure deletes the
+    skills). At most one is open per connection, kind and share. A declined share request
+    keeps its row with `share_id` cleared, so the requester is still told. Erasure deletes the
     account's open requests and clears the chat user id from the rest."""
 
     __tablename__ = "connection_requests"
@@ -8450,7 +8451,8 @@ class ConnectionRequest(Base):
         _one_of("kind", ("share", "changes", "tools", "skills"), "connection_requests"),
         _one_of("state", ("open", "approved", "declined"), "connection_requests"),
         CheckConstraint(
-            "(kind = 'share') = (share_id IS NOT NULL)"
+            "(kind = 'share' OR share_id IS NULL)"
+            " AND (kind <> 'share' OR share_id IS NOT NULL OR state = 'declined')"
             " AND (kind = 'share' OR connection_id IS NOT NULL)",
             name="ck_connection_requests_subject",
         ),

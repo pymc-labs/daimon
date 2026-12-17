@@ -235,7 +235,8 @@ def upgrade() -> None:
         _one_of("connection_requests", "kind", "'share', 'changes', 'tools', 'skills'"),
         _one_of("connection_requests", "state", "'open', 'approved', 'declined'"),
         sa.CheckConstraint(
-            "(kind = 'share') = (share_id IS NOT NULL)"
+            "(kind = 'share' OR share_id IS NULL)"
+            " AND (kind <> 'share' OR share_id IS NOT NULL OR state = 'declined')"
             " AND (kind = 'share' OR connection_id IS NOT NULL)",
             name="ck_connection_requests_subject",
         ),

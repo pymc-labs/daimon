@@ -17,7 +17,7 @@ from typing import Any, Final, Literal, cast
 from daimon.core._models import ConnectionRequest, Tenant
 from daimon.core.stores import locked_batch_ids
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import ColumnElement, CursorResult, case, delete, func, select, update
+from sqlalchemy import ColumnElement, CursorResult, case, delete, func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -79,7 +79,7 @@ async def open_request(
     held = ConnectionRequest.payload
     stmt = stmt.on_conflict_do_update(
         index_elements=["connection_id", "kind", "share_id"],
-        index_where=ConnectionRequest.state == "open",
+        index_where=text("state = 'open'"),
         set_={
             "payload": stmt.excluded.payload,
             "carded_at": case(
@@ -149,7 +149,11 @@ async def decide_request(
     now: datetime,
 ) -> ConnectionRequestRow | None:
     """Decide an open request. None when it is gone or already decided, so two admins who
-    press together get one decision."""
+    press together get one decision. A declined request lets go of its share, so dropping
+    the share does not delete the request the requester is still to be told about."""
+    values: dict[str, Any] = {"state": state, "decided_by": by, "decided_at": now}
+    if state == "declined":
+        values["share_id"] = None
     orm = await session.scalar(
         update(ConnectionRequest)
         .where(
@@ -157,10 +161,48 @@ async def decide_request(
             ConnectionRequest.id == request_id,
             ConnectionRequest.state == "open",
         )
-        .values(state=state, decided_by=by, decided_at=now)
+        .values(values)
         .returning(ConnectionRequest)
     )
     return None if orm is None else ConnectionRequestRow.model_validate(orm)
+
+
+async def approve_open(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    kind: RequestKind,
+    connection_id: uuid.UUID | None,
+    share_id: uuid.UUID | None = None,
+    payload: dict[str, Any] | None = None,
+    by: uuid.UUID,
+    now: datetime,
+) -> ConnectionRequestRow | None:
+    """Mark approved the open request that asks what an admin just did directly, so its
+    requester is told. `payload` None matches any. None when no such request is open."""
+    stmt = update(ConnectionRequest).where(
+        ConnectionRequest.tenant_id == tenant_id,
+        ConnectionRequest.state == "open",
+        ConnectionRequest.kind == kind,
+        ConnectionRequest.connection_id.is_not_distinct_from(connection_id),
+        ConnectionRequest.share_id.is_not_distinct_from(share_id),
+    )
+    if payload is not None:
+        stmt = stmt.where(ConnectionRequest.payload == payload)
+    orm = await session.scalar(
+        stmt.values(state="approved", decided_by=by, decided_at=now).returning(ConnectionRequest)
+    )
+    return None if orm is None else ConnectionRequestRow.model_validate(orm)
+
+
+async def list_open(session: AsyncSession, *, tenant_id: uuid.UUID) -> list[ConnectionRequestRow]:
+    """Open requests, oldest first."""
+    rows = await session.scalars(
+        select(ConnectionRequest)
+        .where(ConnectionRequest.tenant_id == tenant_id, ConnectionRequest.state == "open")
+        .order_by(ConnectionRequest.created_at, ConnectionRequest.id)
+    )
+    return [ConnectionRequestRow.model_validate(r) for r in rows]
 
 
 async def unclaim(

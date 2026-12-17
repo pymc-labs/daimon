@@ -18,10 +18,11 @@ from typing import Any, Final, Literal
 
 import structlog
 from anthropic.types.beta import BetaManagedAgentsAgent
-from daimon.core.connections import agents
+from daimon.core.connections import agents, inbox
 from daimon.core.connections.access import shareable_agent
 from daimon.core.connections.model import (
     ADMIN_ONLY_SIGN_IN,
+    NOT_YOURS,
     Actor,
     Audience,
     Changes,
@@ -44,6 +45,7 @@ from daimon.core.mcp_oauth.urls import McpUrlError, assert_public_https_url
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.access_policy import load_access_policy
+from daimon.core.stores.accounts import get_account
 from daimon.core.stores.connection_requests import ConnectionRequestRow
 from daimon.core.stores.connections import (
     ConnectionRow,
@@ -53,6 +55,7 @@ from daimon.core.stores.connections import (
     ShareRow,
 )
 from daimon.core.stores.connector_tokens import delete_connector_tokens_for_agent
+from daimon.core.stores.spaces import space_ids
 from daimon.core.tool_safety import get_mcp_server_name_rejection
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -63,16 +66,8 @@ ToolChoice = Literal["read", "change", "off"]
 
 _ASK_ADMIN: Final = "Ask an admin."
 _ADMIN_ONLY: Final = "Only an admin can do this. Ask an admin."
-_NOT_YOURS: Final = (
-    "Only the person who added this connection, or an admin, can do this. Ask an admin."
-)
 _DECIDED: Final = "Someone already decided this. Nothing changed."
 _LOOSENESS: Final[dict[Changes, int]] = {"reads": 0, "ask": 1, "allowed": 2}
-_CHANGES_WORDS: Final[dict[Changes, str]] = {
-    "reads": "only read",
-    "ask": "change things after asking",
-    "allowed": "change things",
-}
 
 
 def status(
@@ -214,13 +209,28 @@ async def _has_approved_share(session: AsyncSession, conn: ConnectionRow) -> boo
     )
 
 
-def _audience_problem(
-    audience: Audience, person_id: uuid.UUID | None, space_id: uuid.UUID | None
+async def _audience_problem(
+    deps: Deps,
+    tenant_id: uuid.UUID,
+    audience: Audience,
+    person_id: uuid.UUID | None,
+    space_id: uuid.UUID | None,
 ) -> str | None:
+    """A share names someone of this workspace: an account of it, or one of its named Spaces."""
+    problem = "Choose who to share with."
     if (audience == "person") != (person_id is not None) or (audience == "space") != (
         space_id is not None
     ):
-        return "Choose who to share with."
+        return problem
+    async with deps.sessions() as session:
+        if person_id is not None:
+            account = await get_account(session, person_id)
+            if account is None or account.tenant_id != tenant_id:
+                return problem
+        if space_id is not None:
+            named = (await space_ids(session, tenant_id=tenant_id)).named
+            if space_id not in named.values():
+                return problem
     return None
 
 
@@ -261,7 +271,8 @@ async def share(
     """Share a connection with one person, everyone or a Space. An admin's own share applies
     at once, and the first one of a connection also approves its waiting tools by their
     suggested kind and sets `skills`. From anyone else it opens a request."""
-    if (problem := _audience_problem(audience, person_id, space_id)) is not None:
+    problem = await _audience_problem(deps, actor.person.tenant_id, audience, person_id, space_id)
+    if problem is not None:
         return Refused(problem)
     if skills is not None and not actor.admin:
         return Refused(_ADMIN_ONLY)
@@ -271,7 +282,7 @@ async def share(
         if conn is None:
             return Refused(agents.GONE)
         if not manages(actor, conn):
-            return Refused(_NOT_YOURS)
+            return Refused(NOT_YOURS)
         first = not await _has_approved_share(session, conn)
         row = await store.add_share(
             session,
@@ -298,6 +309,15 @@ async def share(
                 )
                 or row
             )
+            await queue.approve_open(
+                session,
+                tenant_id=conn.tenant_id,
+                kind="share",
+                connection_id=conn.id,
+                share_id=row.id,
+                by=me,
+                now=now,
+            )
         if first:
             await _first_share_effects(session, conn, skills=skills, by=me, now=now)
     done = await _synced(deps, conn, "Shared.") if first else Done("Shared.")
@@ -316,7 +336,7 @@ async def unshare(deps: Deps, actor: Actor, share_id: uuid.UUID) -> Outcome:
         if row is None or conn is None:
             return Refused("This share is gone. Nothing changed.")
         if not manages(actor, conn):
-            return Refused(_NOT_YOURS)
+            return Refused(NOT_YOURS)
         await store.drop_share(session, tenant_id=conn.tenant_id, share_id=row.id)
     return Done("Not shared any more.")
 
@@ -331,7 +351,7 @@ async def set_changes(
         if conn is None:
             return Refused(agents.GONE)
         if not manages(actor, conn):
-            return Refused(_NOT_YOURS)
+            return Refused(NOT_YOURS)
         if changes == conn.changes:
             return Done("Nothing to change.", connection=conn)
         if _LOOSENESS[changes] > _LOOSENESS[conn.changes] and not actor.admin:
@@ -345,7 +365,17 @@ async def set_changes(
         await store.set_changes(
             session, tenant_id=conn.tenant_id, connection_id=conn.id, changes=changes
         )
-    return await _synced(deps, conn, f"{conn.name} can now {_CHANGES_WORDS[changes]}.")
+        if actor.admin:
+            await queue.approve_open(
+                session,
+                tenant_id=conn.tenant_id,
+                kind="changes",
+                connection_id=conn.id,
+                payload={"changes": changes},
+                by=actor.person.account_id,
+                now=deps.clock(),
+            )
+    return await _synced(deps, conn, f"{conn.name} can now {inbox.CHANGES_WORDS[changes]}.")
 
 
 async def set_skills_mode(
@@ -422,7 +452,7 @@ async def _set_paused(
         if conn is None:
             return Refused(agents.GONE)
         if not manages(actor, conn):
-            return Refused(_NOT_YOURS)
+            return Refused(NOT_YOURS)
         if not paused and not may_resume(
             actor, conn, shared=await _has_approved_share(session, conn)
         ):
@@ -448,7 +478,7 @@ async def remove(deps: Deps, actor: Actor, connection_id: uuid.UUID) -> Outcome:
     if conn is None:
         return Refused(agents.GONE)
     if not manages(actor, conn):
-        return Refused(_NOT_YOURS)
+        return Refused(NOT_YOURS)
     leftovers: list[str] = []
     for row in held:
         try:
@@ -487,7 +517,8 @@ async def share_agent(
 ) -> Outcome:
     """Share a Daimon agent so a person can use it from their coding tool: at once for an
     admin, as a request for anyone else. The caller has checked the actor may edit the agent."""
-    if (problem := _audience_problem(audience, person_id, space_id)) is not None:
+    problem = await _audience_problem(deps, actor.person.tenant_id, audience, person_id, space_id)
+    if problem is not None:
         return Refused(problem)
     if (refusal := await _agent_refusal(deps, actor.person.tenant_id, agent)) is not None:
         return Refused(refusal)
@@ -511,6 +542,15 @@ async def share_agent(
                     session, tenant_id=row.tenant_id, share_id=row.id, by=me, now=deps.clock()
                 )
                 or row
+            )
+            await queue.approve_open(
+                session,
+                tenant_id=row.tenant_id,
+                kind="share",
+                connection_id=None,
+                share_id=row.id,
+                by=me,
+                now=deps.clock(),
             )
         if row.state == "approved":
             return Done("Shared.", share=row)
@@ -578,11 +618,11 @@ async def decide(
             if req.connection_id is not None
             else None
         )
-        told, sync_for = await _carry_out(
+        sync_for = await _carry_out(
             session, req, conn, approve=approve, skills=skills, by=me, now=now
         )
     unsynced = await agents.sync(deps, tenant_id, sync_for.id) if sync_for else ()
-    return Decided(decided, told, unsynced)
+    return Decided(decided, inbox.told(decided, inbox.name_of(decided, conn)), unsynced)
 
 
 async def _agent_share_refusal(
@@ -615,37 +655,36 @@ async def _carry_out(
     skills: SkillsMode | None,
     by: uuid.UUID,
     now: datetime,
-) -> tuple[str, ConnectionRow | None]:
-    """Apply (or drop) what the request asks. Returns what the requester is told and the
-    connection whose agents must be synced, if any."""
+) -> ConnectionRow | None:
+    """Apply (or drop) what the request asks. Returns the connection whose agents must be
+    synced, if any."""
     tenant_id = req.tenant_id
-    name = conn.name if conn else str(req.payload.get("agent") or "The agent")
     match req.kind:
         case "share":
-            assert req.share_id is not None, "a share request names its share"
+            assert req.share_id is not None, "an open share request names its share"
             if not approve:
                 await store.drop_share(session, tenant_id=tenant_id, share_id=req.share_id)
-                return f"Your share of {name} was declined. Ask an admin.", None
+                return None
             first = conn is not None and not await _has_approved_share(session, conn)
             await store.approve_share(
                 session, tenant_id=tenant_id, share_id=req.share_id, by=by, now=now
             )
             if conn is not None and first:
                 await _first_share_effects(session, conn, skills=skills, by=by, now=now)
-            return f"Your share of {name} was approved.", conn if first else None
+            return conn if first else None
         case "changes":
             assert conn is not None, "a changes request names its connection"
             wanted = req.payload.get("changes")
             if not approve or wanted not in _LOOSENESS:
-                return f"Your request to change {name} was declined. Ask an admin.", None
+                return None
             await store.set_changes(
                 session, tenant_id=tenant_id, connection_id=conn.id, changes=wanted
             )
-            return f"{name} can now {_CHANGES_WORDS[wanted]}.", conn
+            return conn
         case "tools":
             assert conn is not None, "a tools request names its connection"
             if not approve:
-                return f"The new tools of {name} stay off until an admin approves them.", None
+                return None
             names = set(req.payload.get("tools") or [])
             for tool in await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id):
                 if tool.name in names and tool.state == "waiting":
@@ -659,11 +698,11 @@ async def _carry_out(
                         by=by,
                         now=now,
                     )
-            return f"The new tools of {name} were approved.", conn
+            return conn
         case "skills":
             assert conn is not None, "a skills request names its connection"
             if not approve:
-                return f"The new skills of {name} stay hidden until an admin approves them.", None
+                return None
             uris = set(req.payload.get("skills") or [])
             for skill in await store.list_skills(
                 session, tenant_id=tenant_id, connection_id=conn.id
@@ -676,4 +715,4 @@ async def _carry_out(
                         uri=skill.uri,
                         state="approved",
                     )
-            return f"The new skills of {name} were approved.", None
+            return None
