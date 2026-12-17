@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import os
+import shlex
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -13,15 +16,27 @@ from uuid import UUID, uuid4
 
 import httpx
 import typer
+from daimon.adapters.cli.commands.agents import agents_backend_change
 from daimon.adapters.cli.logging import configure_admin_logging
+from daimon.adapters.cli.runtime import CliRuntime, build_runtime
+from daimon.adapters.cli.tenant import TenantSelector
+from daimon.core.anthropic_guard import anthropic_key_configured
+from daimon.core.channel_backend import record_born_backend
+from daimon.core.config import DatabaseSettings, Settings
 from daimon.core.db import build_engine
+from daimon.core.defaults.apply import apply_defaults
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
 from daimon.core.defaults.owned import builtin_record_name
+from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.errors import DaimonError
+from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.provider_keys import DEFAULT_KEY_ENV, provider_key_present
 from daimon.core.selfhosted_models import (
     TOKEN_PREFIX,
+    CatalogRefreshFailed,
     catalog_rows,
     harness_origin,
+    read_health,
     read_models,
 )
 from daimon.core.stores import selfhosted_catalog
@@ -33,10 +48,10 @@ from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ModelRef, Scope
 from mux.contracts.resources import AgentPatch, AgentSpec, EnvironmentPatch, EnvironmentSpec
 from mux.drivers.selfhosted import DirectTransport, HarnessConfig
-from mux.drivers.selfhosted.wire import HealthResponse
 from mux.errors import ProviderError
 from mux.profiles.selfhosted import LOOP
 from pydantic import ValidationError
+from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 selfhosted_app = typer.Typer(help="Manage tenant-owned self-hosted agents and environments.")
@@ -154,12 +169,11 @@ async def _read_harness(
                 token=token,
                 plain_http=harness.allow_insecure_http,
             )
-            HealthResponse.model_validate(await transport.request_sessionless("GET", "/v0/healthz"))
+            await read_health(transport)
             listed = await read_models(transport)
-        except ProviderError as error:
-            raise typer.BadParameter(
-                f"The harness refused or could not be reached ({error.category})."
-            ) from None
+        except (ProviderError, CatalogRefreshFailed) as error:
+            reason = error.category if isinstance(error, ProviderError) else error.reason
+            raise typer.BadParameter(f"The harness refused or is unusable ({reason}).") from None
         except DaimonError as error:
             raise typer.BadParameter(f"The harness model list is unusable ({error}).") from None
         except (ValidationError, ValueError):
@@ -184,6 +198,90 @@ def _member(model: str | None, rows: dict[str, SelfHostedModelRow], flag: str) -
             f"The harness does not offer this model ({len(rows)} offered); use <provider>/<model>.",
             param_hint=flag,
         )
+
+
+def _settings(database_url: str) -> Settings:
+    """The deployment settings, with the database this command was told to use."""
+    try:
+        return Settings(
+            _env_file=".env",  # pyright: ignore[reportCallIssue]
+            database=DatabaseSettings(url=database_url),  # pyright: ignore[reportArgumentType]
+        )
+    except ValidationError:
+        # The error text could quote a secret setting.
+        raise typer.BadParameter(
+            "The deployment settings are invalid; check the DAIMON_* environment."
+        ) from None
+
+
+def _keyless(settings: Settings) -> bool:
+    """No Anthropic key and no other provider key: nothing else can answer a message."""
+    return not anthropic_key_configured(settings.anthropic.resolved_api_key()) and not any(
+        provider_key_present(provider) for provider in DEFAULT_KEY_ENV
+    )
+
+
+@dataclass
+class _Outcome:
+    tenant: UUID
+    environment_id: str
+    agent_id: str
+    models: int
+    default_model: str
+    moved: list[str] = field(default_factory=list[str])
+    seeded: bool = False
+    failed: bool = False
+    todo: list[str] = field(default_factory=list[str])
+
+
+async def _move_agents(
+    rt: CliRuntime, tenant: UUID, names: list[str], model: str, outcome: _Outcome
+) -> None:
+    """Each named agent to self-hosted, through the switch an admin's change uses."""
+    for agent in names:
+        try:
+            await agents_backend_change(
+                rt=rt,
+                console=Console(file=io.StringIO()),
+                name=agent,
+                backend=LOOP.provider,
+                yes=True,
+                as_json=False,
+                selector=TenantSelector(tenant_id=str(tenant)),
+                model=model,
+            )
+        except DaimonError as refused:
+            outcome.failed = True
+            outcome.todo.append(
+                f"Move {agent} yourself: daimon agents backend set {shlex.quote(agent)} "
+                f"{LOOP.provider} ({refused})."
+            )
+        else:
+            outcome.moved.append(agent)
+
+
+async def _seed_defaults(rt: CliRuntime, tenant: UUID, outcome: _Outcome) -> None:
+    """The tenant's default agents, on the self-hosted model just stored."""
+    public_url = str(rt.settings.mcp.public_url) if rt.settings.mcp.public_url else None
+    try:
+        if tenant == derive_tenant_uuid(platform="cli", workspace_id="local"):
+            report = await apply_defaults(
+                rt.sessionmaker, rt.anthropic, rt.settings.defaults_root, public_url=public_url
+            )
+        else:
+            report = await reconcile_tenant_defaults(
+                rt.anthropic,
+                rt.sessionmaker,
+                rt.settings.defaults_root,
+                tenant_id=tenant,
+                public_url=public_url,
+            )
+    except DaimonError:
+        outcome.todo.append("Seed the default agents: run daimon defaults apply.")
+    else:
+        outcome.seeded = not report.is_failure()
+        if not outcome.seeded:
+            outcome.todo.append("Seed the default agents: run daimon defaults apply.")
 
 
 @selfhosted_app.command("init")
@@ -221,25 +319,17 @@ def selfhosted_init_command(
         str | None,
         typer.Option("--reply-limit-usd", help="Most one reply may spend; 0.50 if unset."),
     ] = None,
+    agent: Annotated[
+        list[str] | None,
+        typer.Option("--agent", help="Agent to move to self-hosted models; repeatable."),
+    ] = None,
     name: Annotated[str, typer.Option("--name")] = BUILTIN_AGENT_NAME,
     environment_name: Annotated[str, typer.Option("--environment-name")] = "default",
-    auth_mode: Annotated[
-        str, typer.Option("--auth-mode", help="bearer_env or entra.")
-    ] = "bearer_env",
     auth_ref: Annotated[
         str,
         typer.Option("--auth-ref", help="Name of the variable holding the harness token."),
     ] = f"{TOKEN_PREFIX}PRIMARY",
     packages_note: Annotated[str | None, typer.Option("--packages-note")] = None,
-    transport: Annotated[
-        str, typer.Option("--transport", help="direct or foundry_invocations.")
-    ] = "direct",
-    agent_name: Annotated[
-        str | None, typer.Option("--agent-name", help="Foundry hosted agent name.")
-    ] = None,
-    project_endpoint: Annotated[
-        str | None, typer.Option("--project-endpoint", help="Foundry project endpoint.")
-    ] = None,
     allow_insecure_http: Annotated[
         bool,
         typer.Option("--allow-insecure-http", help="Permit direct HTTP inside a private cluster."),
@@ -251,19 +341,16 @@ def selfhosted_init_command(
     """Connect a tenant to its harness: records, setup row and the harness's model list.
 
     Run it again to update in place. The harness token is read from the variable named by
-    `--auth-ref` and is never printed or stored.
+    `--auth-ref` and is never printed or stored. A tenant with no provider key also gets its
+    default agents; `--agent` moves existing agents to the harness's default model.
     """
     configure_admin_logging()
     try:
         harness = HarnessConfig.model_validate(
             {
                 "harness_url": harness_url,
-                "auth_mode": auth_mode,
                 "auth_ref": auth_ref,
                 "packages_note": packages_note,
-                "transport": transport,
-                "agent_name": agent_name,
-                "project_endpoint": project_endpoint,
                 "allow_insecure_http": allow_insecure_http,
             }
         )
@@ -271,8 +358,6 @@ def selfhosted_init_command(
         raise typer.BadParameter(
             "Invalid harness configuration; use credential references only."
         ) from None
-    if harness.transport != "direct" or harness.auth_mode != "bearer_env":
-        raise typer.BadParameter("The model catalog needs a direct harness with a bearer token.")
     if not auth_ref.startswith(TOKEN_PREFIX):
         raise typer.BadParameter(f"Use a variable named {TOKEN_PREFIX}*.", param_hint="--auth-ref")
     token = os.environ.get(auth_ref, "")
@@ -294,8 +379,9 @@ def selfhosted_init_command(
     ):
         raise typer.BadParameter("Use at most six decimals.", param_hint="--infrastructure-usd")
     system = system_file.read_text(encoding="utf-8") if system_file else None
+    agent_names = list(dict.fromkeys(agent or ()))
 
-    async def run() -> tuple[UUID, str, str, int, str, bool]:
+    async def run() -> _Outcome:
         try:
             engine = build_engine(database_url)
         except Exception:
@@ -322,6 +408,7 @@ def selfhosted_init_command(
                     f"The harness offers {len(rows)} models; pass one as <provider>/<model>.",
                     param_hint="--default-model",
                 )
+            settings = _settings(database_url)
             agent_id, environment_id = await initialize(
                 sessions,
                 tenant_id=tenant,
@@ -368,14 +455,49 @@ def selfhosted_init_command(
                         for row in rows.values()
                     ],
                 )
+                # A replaced environment's rows would linger unread.
+                await selfhosted_catalog.drop_other_environments(
+                    session, tenant_id=tenant, environment_id=environment_id
+                )
                 policy = await load_backend_policy(session, tenant_id=tenant)
-            needs_provider = policy.explicit and LOOP.provider not in policy.enabled_backends
-            return tenant, environment_id, agent_id, len(rows), chosen, needs_provider
+            outcome = _Outcome(tenant, environment_id, agent_id, len(rows), chosen)
+            if policy.explicit and LOOP.provider not in policy.enabled_backends:
+                outcome.todo.append(
+                    "An admin must add selfhosted to this tenant's provider list "
+                    "before anyone can pick these models."
+                )
+            keyless = _keyless(settings)
+            if keyless or agent_names:
+                async with build_runtime(settings, engine=engine) as rt:
+                    if keyless:
+                        # The tenant's own agent is its default, so it runs here from the start.
+                        async with sessions() as session, session.begin():
+                            await record_born_backend(
+                                session,
+                                tenant_id=tenant,
+                                record_id=agent_id,
+                                agent_name=(
+                                    await SelfHostedAgents(sessions).resolve(
+                                        _SCOPE.model_copy(update={"tenant_id": str(tenant)}),
+                                        agent_id,
+                                    )
+                                ).spec.name,
+                                provider=LOOP.provider,
+                                model=chosen,
+                            )
+                        await _seed_defaults(rt, tenant, outcome)
+                    await _move_agents(rt, tenant, agent_names, chosen, outcome)
+            if not outcome.moved and not keyless:
+                outcome.todo.append(
+                    "No agent runs on these models yet: rerun with --agent <name>, "
+                    "or switch one in the app."
+                )
+            return outcome
         finally:
             await engine.dispose()
 
     try:
-        tenant, environment_id, agent_id, count, chosen, needs_provider = asyncio.run(run())
+        outcome = asyncio.run(run())
     except typer.BadParameter:
         raise
     except (ProviderError, ValueError):
@@ -386,13 +508,16 @@ def selfhosted_init_command(
         raise typer.BadParameter(
             "Initialization failed; check database access, migrations and the system file."
         ) from None
-    typer.echo(f"tenant: {tenant}")
-    typer.echo(f"environment: {environment_id}")
-    typer.echo(f"agent: {agent_id}")
-    typer.echo(f"models: {count}")
-    typer.echo(f"default model: {chosen}")
-    if needs_provider:
-        typer.echo(
-            "This tenant's provider list does not include selfhosted; "
-            "an admin must add it before anyone can pick these models."
-        )
+    typer.echo(f"tenant: {outcome.tenant}")
+    typer.echo(f"environment: {outcome.environment_id}")
+    typer.echo(f"agent: {outcome.agent_id}")
+    typer.echo(f"models: {outcome.models}")
+    typer.echo(f"default model: {outcome.default_model}")
+    if outcome.moved:
+        typer.echo(f"moved to self-hosted: {', '.join(outcome.moved)}")
+    if outcome.seeded:
+        typer.echo("default agents: seeded")
+    for line in outcome.todo:
+        typer.echo(f"to do: {line}")
+    if outcome.failed:
+        raise typer.Exit(1)
