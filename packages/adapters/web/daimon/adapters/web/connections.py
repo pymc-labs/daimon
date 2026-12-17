@@ -519,17 +519,16 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         person: uuid.UUID | None = None,
     ) -> list[Call]:
         tenant_id = caller.person.tenant_id
-        key = None
+        conn = None
         if connection is not None:
             async with runtime.sessionmaker() as db:
                 conn = await store.get_connection(db, tenant_id=tenant_id, connection_id=connection)
             if conn is None:
                 return []
-            key = conn.key
         found = await calls.recent(
             runtime.sessionmaker,
             tenant_id,
-            connection_key=key,
+            connection=conn,
             account_id=person,
             limit=_CALLS_SHOWN,
         )
