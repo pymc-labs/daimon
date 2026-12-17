@@ -36,14 +36,15 @@ them.
 
 A server has one registered name (Daimon's entry for it, the token's `aud` and the document's
 `server`), serves one chat workspace (`<platform>:<id>`, the token's `ws`), holds Daimon's
-public keys, and lists each of its tools as a read (it changes nothing) or a write, and the
-writes that need a person: only a person asking in chat may approve them, on a card. With the
+public keys, and declares each tool once as `read` (it changes nothing), `write`, or
+`needs_a_person` (a write only a person asking in chat may approve, on a card). With the
 package:
 
 ```python
 door = Door("acme-records", public_keys, workspace="discord:<guild id>",
-            spent=spent_ids, reads={"records_search"},
-            writes={"records_add", "records_share"}, needs_a_person={"records_share"})
+            spent=spent_ids, tools=(("records_search", "read"),
+                                    ("records_add", "write"),
+                                    ("records_share", "needs_a_person")))
 
 # On the MCP route
 identity = await door.token(authorization, method)
@@ -58,6 +59,15 @@ erasure = await door.erasure(authorization, body)
 The HTTP route determines which check the server calls. On the MCP route, pass the identity
 returned by `Door.token` for this request to `Door.call`. Never construct an identity for a
 request or reuse one from another request. On the erasure route, call `Door.erasure` alone.
+
+`tools` is a required plain tuple of plain two-member tuples. Each pair has a nonempty plain
+string name and one plain string kind: `read`, `write`, or `needs_a_person`. Empty registration
+is allowed. Duplicate names and other shapes raise `ValueError` before serving. The door reads
+the declarations once into its own immutable table, so later changes to the caller's objects
+do not change it. The server owns its policy and must declare the right kind for each tool.
+The door catches ordinary construction mistakes and checks untrusted requests. Deliberate
+mislabeling, code acting against the server from inside its Python process, tampering with the
+constructed door, and interference during construction are outside that guarantee.
 
 `call.document` is the verified document and `call.arguments` what the tool runs on. Each
 method raises `Refused` with a stable `code`, a `stage` that says how to answer (section 4) and,
@@ -273,7 +283,7 @@ one of two ways, both bound to exactly this call by `op` (section 5):
   (`operator`), a saved allow (`rule`) or the administrators' approvals switch (`admin`) for a
   `live` caller, or a routine's automatic approval (`routine`) for an `unattended` one.
 
-A write the server lists in `needs_a_person` runs only on a card (section 4).
+A write declared with kind `needs_a_person` runs only on a card (section 4).
 
 **The place**, and what is done with each. The package refuses an `unreadable` place; the rest
 of the right-hand column is the server's to do, since what a Space or a history opens is the
@@ -378,7 +388,7 @@ fails decides the refusal. The server must answer each refusal as the table belo
 6. The tool is listed as a read or a write (`unknown_tool`).
 7. The operation fits the tool: a `read` runs only a read (on a write: `needs_a_card`), and a
    `card_write` or `gate_off` only a write (`wrong_operation`).
-8. A `gate_off` on a write listed in `needs_a_person` is refused (`needs_a_card`), before its
+8. A `gate_off` on a write declared as `needs_a_person` is refused (`needs_a_card`), before its
    arguments string is read: missing or wrong, the refusal is the same.
 9. A read runs on its own arguments. Omitted or null arguments mean `{}`. The Python package
    accepts a mapping and returns an independent copy made of plain JSON values. Other arguments

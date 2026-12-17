@@ -33,6 +33,7 @@ from daimon_door import (
     Placed,
     Read,
     Refused,
+    ToolKind,
     UnattendedCaller,
     Unplaced,
     Unreadable,
@@ -55,6 +56,17 @@ def _door(example: dict[str, Any]) -> Door:
     def clock() -> float:
         return float(example["verify_at"])
 
+    reads = set(example.get("reads", ()))
+    writes = set(example.get("writes", ()))
+    restricted = set(example.get("needs_a_person", ()))
+    assert reads.isdisjoint(writes), "recorded read and write names are disjoint"
+    assert restricted <= writes, "recorded restricted names are writes"
+    tools: tuple[tuple[str, ToolKind], ...] = tuple(
+        (name, "read") for name in example.get("reads", ())
+    ) + tuple(
+        (name, "needs_a_person" if name in restricted else "write")
+        for name in example.get("writes", ())
+    )
     return Door(
         example["server_name"],
         example["public_key_pem"],
@@ -62,9 +74,7 @@ def _door(example: dict[str, Any]) -> Door:
         workspace=example.get("workspace", "chat:workspace-1"),
         issuer=example["issuer"],
         spent=MemorySpentIds(clock),
-        reads=example.get("reads", ()),
-        writes=example.get("writes", ()),
-        needs_a_person=example.get("needs_a_person", ()),
+        tools=tools,
         clock=clock,
     )
 

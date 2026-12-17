@@ -33,7 +33,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from daimon_door import Door, MemorySpentIds, Refused, SpentIds, key_id, write_result
+from daimon_door import Door, MemorySpentIds, Refused, SpentIds, ToolKind, key_id, write_result
 from fastmcp import FastMCP
 from fastmcp.server.middleware import Middleware
 from fastmcp.tools import Tool
@@ -77,10 +77,23 @@ def _clock(fixture: dict[str, Any]) -> Callable[[], float]:
     return lambda: float(fixture["verify_at"])
 
 
+def _kinds(fixture: dict[str, Any]) -> dict[str, ToolKind]:
+    reads = set(fixture["reads"])
+    writes = set(fixture["writes"])
+    restricted = set(fixture["needs_a_person"])
+    assert reads.isdisjoint(writes), "recorded read and write names are disjoint"
+    assert restricted <= writes, "recorded restricted names are writes"
+    return {
+        **dict.fromkeys(reads, "read"),
+        **{name: "needs_a_person" if name in restricted else "write" for name in writes},
+    }
+
+
 def _plain(fixture: dict[str, Any]) -> tuple[ModuleType, Ran]:
     """The plain example, set up as the examples' server: its name, workspace, tools and notes."""
     module = _load("signed_server")
     ran: Ran = []
+    kinds = _kinds(fixture)
 
     def read(document: Any, arguments: dict[str, Any]) -> Any:
         ran.append(("records_search", arguments))
@@ -97,11 +110,10 @@ def _plain(fixture: dict[str, Any]) -> tuple[ModuleType, Ran]:
         NAME=fixture["server_name"],
         WORKSPACE=fixture["workspace"],
         TOOLS={
-            "records_search": (read, True, {}),
-            "records_add": (writing("records_add"), False, {}),
-            "records_share": (writing("records_share"), False, {}),
+            "records_search": (read, kinds["records_search"], {}),
+            "records_add": (writing("records_add"), kinds["records_add"], {}),
+            "records_share": (writing("records_share"), kinds["records_share"], {}),
         },
-        NEEDS_A_PERSON=set(fixture["needs_a_person"]),
         NOTES=list(NOTES),
     )
     module.Handler.door = module.make_door(
@@ -144,18 +156,27 @@ def _replay_fastmcp(fixture: dict[str, Any], times: int) -> Answer:
         ran.append(("records_share", {"record": record, "to": to}))
         return module.receipt(RECEIPTS["records_share"])
 
-    tools = [
-        Tool.from_function(records_search, annotations=ToolAnnotations(readOnlyHint=True)),
-        Tool.from_function(records_add, annotations=ToolAnnotations(readOnlyHint=False)),
-        Tool.from_function(records_share, annotations=ToolAnnotations(readOnlyHint=False)),
-    ]
+    kinds = _kinds(fixture)
+    tools = (
+        (
+            Tool.from_function(records_search, annotations=ToolAnnotations(readOnlyHint=True)),
+            kinds["records_search"],
+        ),
+        (
+            Tool.from_function(records_add, annotations=ToolAnnotations(readOnlyHint=False)),
+            kinds["records_add"],
+        ),
+        (
+            Tool.from_function(records_share, annotations=ToolAnnotations(readOnlyHint=False)),
+            kinds["records_share"],
+        ),
+    )
     server = module.behind_the_door(
         fixture["server_name"],
         fixture["public_key_pem"],
         MemorySpentIds(_clock(fixture)),
         tools,
         workspace=fixture["workspace"],
-        needs_a_person=fixture["needs_a_person"],
         issuer=fixture["issuer"],
         clock=_clock(fixture),
     )
@@ -233,37 +254,27 @@ def test_every_example_request_gets_the_answer_the_contract_gives(
     assert result == {"content": [{"type": "text", "text": receipt}], "isError": False}
 
 
-@pytest.mark.parametrize("form", [list, tuple, set, frozenset])
-def test_plain_server_keeps_a_shared_all_writes_restriction(form: type) -> None:
+@pytest.mark.parametrize("replay", [_replay_plain, _replay_fastmcp], ids=["plain", "fastmcp"])
+def test_both_examples_refuse_restricted_automatic_and_dispatch_valid_card(
+    replay: Callable[[dict[str, Any], int], Answer],
+) -> None:
     automatic = json.loads((FOLDER / "restricted-automatic.json").read_text())
     card = json.loads((FOLDER / "restricted-card.json").read_text())
-    module, ran = _plain(automatic)
-    writes = form(["records_add", "records_share"])
-    module.Handler.door = Door(
-        automatic["server_name"],
-        automatic["public_key_pem"],
-        workspace=automatic["workspace"],
-        spent=MemorySpentIds(_clock(automatic)),
-        reads=["records_search"],
-        writes=writes,
-        needs_a_person=writes,
-        issuer=automatic["issuer"],
-        clock=_clock(automatic),
-    )
-    status, body = _send_plain(module, automatic)
-    assert status == 200 and body is not None
-    assert body["result"] == {
-        "content": [{"type": "text", "text": NOT_APPROVED}],
-        "isError": True,
-    }
-    assert ran == [], "the automatic write never dispatches"
-    status, body = _send_plain(module, card)
-    assert status == 200 and body is not None
-    assert body["result"] == {
-        "content": [{"type": "text", "text": RECEIPTS["records_share"]}],
-        "isError": False,
-    }
-    assert ran == [("records_share", card["expected"]["arguments"])]
+    for _ in range(2):
+        status, body, ran = replay(automatic, 1)
+        assert status == 200 and body is not None
+        assert body["result"] == {
+            "content": [{"type": "text", "text": NOT_APPROVED}],
+            "isError": True,
+        }
+        assert ran == [], "the restricted automatic write dispatches zero times"
+        status, body, ran = replay(card, 1)
+        assert status == 200 and body is not None
+        assert body["result"] == {
+            "content": [{"type": "text", "text": RECEIPTS["records_share"]}],
+            "isError": False,
+        }
+        assert ran == [("records_share", card["expected"]["arguments"])], "the card dispatches once"
 
 
 KEY = Ed25519PrivateKey.generate()
@@ -356,8 +367,8 @@ def _fastmcp_own(
     """The FastMCP example with its own tools, and `extra` ones, on `spent`."""
     module = _load("fastmcp_server")
     server = module.behind_the_door(
-        OWN_NAME, keys, spent, [*module.TOOLS, *extra],
-        workspace=OWN_WORKSPACE, needs_a_person=module.NEEDS_A_PERSON, clock=lambda: NOW,
+        OWN_NAME, keys, spent, (*module.TOOLS, *((tool, "read") for tool in extra)),
+        workspace=OWN_WORKSPACE, clock=lambda: NOW,
     )  # fmt: skip
     return module, server
 
@@ -554,41 +565,57 @@ def test_the_plain_example_lists_each_tool_as_a_read_or_a_write(
     }, "each tool says whether it only reads: Daimon sorts them by that"
     assert listed["add_note"]["inputSchema"]["required"] == ["space", "text"], "both arguments"
     door = module.make_door(PUBLIC_KEY, MemorySpentIds())
-    assert (door.reads, door.writes, door.needs_a_person) == (
-        {"search_notes"},
-        {"add_note", "publish_note"},
-        {"publish_note"},
-    ), "and its door agrees"
+    assert dict(door._tools) == {
+        "search_notes": "read",
+        "add_note": "write",
+        "publish_note": "needs_a_person",
+    }, "and its door agrees"
 
 
-UNCLASSIFIED: dict[str, tuple[ToolAnnotations | None, set[str]]] = {
-    # A tool's annotations and the writes said to need a person: each stops the server.
-    "no-annotations": (None, set()),
-    "no-read-only-hint": (ToolAnnotations(destructiveHint=False), set()),
-    "only-a-destructive-hint": (ToolAnnotations(destructiveHint=True), set()),
-    "read-only-and-destructive": (ToolAnnotations(readOnlyHint=True, destructiveHint=True), set()),
-    "a-read-needing-a-person": (ToolAnnotations(readOnlyHint=True), {"extra"}),
+UNCLASSIFIED: dict[str, tuple[ToolAnnotations | None, ToolKind]] = {
+    "no-annotations": (None, "read"),
+    "no-read-only-hint": (ToolAnnotations(destructiveHint=False), "read"),
+    "only-a-destructive-hint": (ToolAnnotations(destructiveHint=True), "write"),
+    "read-only-and-destructive": (ToolAnnotations(readOnlyHint=True, destructiveHint=True), "read"),
+    "hint-kind-disagreement": (ToolAnnotations(readOnlyHint=True), "needs_a_person"),
+    "hint-kind-disagreement-write": (ToolAnnotations(readOnlyHint=False), "read"),
 }
 
 
-@pytest.mark.parametrize(("hints", "needs"), UNCLASSIFIED.values(), ids=UNCLASSIFIED.keys())
+@pytest.mark.parametrize(("hints", "kind"), UNCLASSIFIED.values(), ids=UNCLASSIFIED.keys())
 def test_the_fastmcp_example_is_not_built_with_a_tool_it_cannot_classify(
-    hints: ToolAnnotations | None, needs: set[str]
+    hints: ToolAnnotations | None, kind: ToolKind
 ) -> None:
-    """A tool is a read or a write only by its own `readOnlyHint`: one without it, or one that
-    says it only reads and is destructive, stops the server from being built, as does a read
-    said to need a person. A destructive hint alone never makes a write."""
+    """The explicit hint must exist, agree with the declared kind, and never describe a
+    destructive read. A destructive hint alone does not supply a read-only hint."""
     module = _load("fastmcp_server")
 
     def extra() -> str:
         return "x"
 
-    tools = [*module.TOOLS, Tool.from_function(extra, annotations=hints)]
+    tools = (*module.TOOLS, (Tool.from_function(extra, annotations=hints), kind))
     with pytest.raises(ValueError, match="extra"):
         module.behind_the_door(
             OWN_NAME, PUBLIC_KEY, MemorySpentIds(), tools, workspace=OWN_WORKSPACE,
-            needs_a_person={*module.NEEDS_A_PERSON, *needs},
         )  # fmt: skip
+
+
+@pytest.mark.parametrize("invalid", ["list", "tuple-subclass", "pair-list", "duplicate"])
+def test_fastmcp_refuses_invalid_tool_declarations(invalid: str) -> None:
+    module = _load("fastmcp_server")
+    tools = module.TOOLS
+    if invalid == "list":
+        given = list(tools)
+    elif invalid == "tuple-subclass":
+        given = type("TupleSubclass", (tuple,), {})(tools)
+    elif invalid == "pair-list":
+        given = (list(tools[0]),)
+    else:
+        given = (*tools, tools[0])
+    with pytest.raises(ValueError):
+        module.behind_the_door(
+            OWN_NAME, PUBLIC_KEY, MemorySpentIds(), given, workspace=OWN_WORKSPACE
+        )
 
 
 @pytest.mark.parametrize("unset", ["SERVER_NAME", "SERVER_WORKSPACE"])

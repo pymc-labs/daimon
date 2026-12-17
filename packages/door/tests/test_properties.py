@@ -18,7 +18,6 @@ import json
 import sys
 import traceback
 import uuid
-from collections import deque
 from collections.abc import Callable
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, NamedTuple, NoReturn, get_args
@@ -49,6 +48,7 @@ from daimon_door import (
     _door,
     _json,
     key_id,
+    read_document,
     request_method,
     write_result,
 )
@@ -64,9 +64,11 @@ KID = key_id(KEY.public_key())
 NOW = 1_800_000_000
 LEEWAY = 5
 """The seconds of leeway the contract states (section 2)."""
-READS = {"records_search"}
-WRITES = {"records_add", "records_share"}
-NEEDS_A_PERSON = {"records_share"}
+REGISTERED_TOOLS = (
+    ("records_search", "read"),
+    ("records_add", "write"),
+    ("records_share", "needs_a_person"),
+)
 """A write only a person asking in chat may approve: a card, never a write without one."""
 ACCOUNT = "00000000-0000-4000-8000-0000000000a2"
 NO_EMAIL = {"account": ACCOUNT, "email": None, "email_how": None, "github_id": None}
@@ -122,9 +124,7 @@ def door(
         keys or [KEY.public_key()],
         workspace=WORKSPACE,
         spent=spent or MemorySpentIds(lambda: now),
-        reads=READS,
-        writes=WRITES,
-        needs_a_person=NEEDS_A_PERSON,
+        tools=REGISTERED_TOOLS,
         clock=lambda: now,
     )
 
@@ -840,7 +840,7 @@ def test_any_other_key_text_keeps_the_door_from_being_built(keys: Any) -> None:
     `x` is spelled another way, a key of another algorithm, or no key at all. Key text is refused
     with one message that says what to paste, quotes none of the text and chains no other error."""
     with pytest.raises(ValueError) as caught:
-        Door(NAME, keys, workspace=WORKSPACE, spent=MemorySpentIds(), reads=(), writes=())
+        Door(NAME, keys, workspace=WORKSPACE, spent=MemorySpentIds(), tools=())
     if isinstance(keys, str):
         assert (str(caught.value), caught.value.__context__) == (KEY_TEXT_REFUSED, None)
 
@@ -867,301 +867,88 @@ def test_a_refused_key_text_survives_nowhere_in_the_error(text: str, secret: str
     context (a JSON error holds the whole text it read), and nothing in its formatted traceback,
     chained errors included, holds the key."""
     with pytest.raises(ValueError) as caught:
-        Door(NAME, text, workspace=WORKSPACE, spent=MemorySpentIds(), reads=(), writes=())
+        Door(NAME, text, workspace=WORKSPACE, spent=MemorySpentIds(), tools=())
     error = caught.value
     assert (error.args, error.__cause__, error.__context__) == ((KEY_TEXT_REFUSED,), None, None)
     assert secret not in "".join(traceback.format_exception(error))
 
 
-NOT_A_DOOR: dict[str, tuple[dict[str, Any], type[Exception]]] = {
-    "read-and-write": ({"reads": {"records_add"}, "writes": {"records_add"}}, ValueError),
-    "empty-tool-name": ({"writes": [""]}, ValueError),
-    "name-number": ({"name": 7}, ValueError),
-    "empty-name": ({"name": ""}, ValueError),
-    "workspace-null": ({"workspace": None}, ValueError),
-    "empty-workspace": ({"workspace": ""}, ValueError),
-    "issuer-number": ({"issuer": 7}, ValueError),
-    "no-keys": ({"keys": []}, ValueError),
-    "null-keys": ({"keys": None}, ValueError),
-    "noniterable-keys": ({"keys": 7}, ValueError),
-    "needs-a-person-a-read": ({"needs_a_person": {"records_search"}}, ValueError),
-    "needs-a-person-unregistered": ({"needs_a_person": {"records_drop"}}, ValueError),
-    "needs-a-person-empty-name": ({"needs_a_person": [""]}, ValueError),
+NOT_A_DOOR: dict[str, dict[str, Any]] = {
+    "name-number": {"name": 7},
+    "empty-name": {"name": ""},
+    "workspace-null": {"workspace": None},
+    "empty-workspace": {"workspace": ""},
+    "issuer-number": {"issuer": 7},
+    "no-keys": {"keys": []},
+    "null-keys": {"keys": None},
+    "noniterable-keys": {"keys": 7},
 }
 
 
-@pytest.mark.parametrize(("given", "error"), NOT_A_DOOR.values(), ids=NOT_A_DOOR.keys())
-def test_a_door_is_built_only_with_its_workspace_and_two_lists_of_tool_names(
-    given: dict[str, Any], error: type[Exception]
-) -> None:
-    """A string is a collection of its letters: taken as a list, every real tool would be
-    unknown. A tool is a read or a write, never both, and has a name; only a registered write
-    can need a person. The server's name, its workspace and the issuer are strings, and a door
-    holds at least one key."""
-    built: dict[str, Any] = {
+@pytest.mark.parametrize("given", NOT_A_DOOR.values(), ids=NOT_A_DOOR.keys())
+def test_a_door_requires_its_name_workspace_and_keys(given: dict[str, Any]) -> None:
+    built = {
         "name": NAME,
         "keys": [KEY.public_key()],
         "workspace": WORKSPACE,
-        "reads": READS,
-        "writes": WRITES,
+        "tools": REGISTERED_TOOLS,
         **given,
     }
-    with pytest.raises(error):
+    with pytest.raises(ValueError):
         Door(built.pop("name"), built.pop("keys"), spent=MemorySpentIds(), **built)
 
 
-class SinglePassCollection(list[str]):
-    """A collection whose iterator is itself, so its contents can be consumed only once."""
-
-    def __init__(self, names: list[str]) -> None:
-        super().__init__(names)
-        self._position = 0
-
-    def __iter__(self) -> SinglePassCollection:
-        return self
-
-    def __next__(self) -> str:
-        if self._position == len(self):
-            raise StopIteration
-        name = self[self._position]
-        self._position += 1
-        return name
-
-
-class StoredIteratorList(list[str]):
-    def __init__(self, names: list[str]) -> None:
-        super().__init__(names)
-        self._names = iter(names)
-
-    def __iter__(self):  # type: ignore[override]
-        return self._names
-
-
-class DelegatingIteratorList(StoredIteratorList):
-    def __iter__(self):  # type: ignore[override]
-        yield from self._names
+class TupleSubclass(tuple):
+    pass
 
 
 class StringSubclass(str):
     pass
 
 
-class UnhashableStringSubclass(str):
-    __hash__ = None  # type: ignore[assignment]
+VALID_TOOLS = {
+    "empty": (),
+    "mixed": REGISTERED_TOOLS,
+    "all-restricted": (("records_add", "needs_a_person"), ("records_share", "needs_a_person")),
+}
 
 
-@pytest.mark.parametrize("registry", ["reads", "writes", "needs_a_person"])
-@pytest.mark.parametrize(
-    "invalid",
-    [
-        "string",
-        "bytes",
-        "none",
-        "number",
-        "member",
-        "unhashable",
-        "iterator",
-        "generator",
-        "single-pass-collection",
-        "stored-iterator-list",
-        "delegating-iterator-list",
-        "list-subclass",
-        "tuple-subclass",
-        "set-subclass",
-        "frozenset-subclass",
-        "dict",
-        "dict-keys",
-        "deque",
-        "range",
-        "string-subclass-member",
-        "unhashable-string-subclass-member",
-        "empty-name",
-    ],
-)
-def test_each_registry_refuses_unusable_registration(registry: str, invalid: str) -> None:
-    names = {"reads": "records_search", "writes": "records_add", "needs_a_person": "records_share"}
-    name = names[registry]
-    values: dict[str, object] = {
-        "string": name,
-        "bytes": name.encode(),
-        "none": None,
-        "number": 7,
-        "member": [name, 7],
-        "unhashable": [name, []],
-        "iterator": iter([name]),
-        "generator": (item for item in [name]),
-        "single-pass-collection": SinglePassCollection([name]),
-        "stored-iterator-list": StoredIteratorList([name]),
-        "delegating-iterator-list": DelegatingIteratorList([name]),
-        "list-subclass": type("ListSubclass", (list,), {})([name]),
-        "tuple-subclass": type("TupleSubclass", (tuple,), {})((name,)),
-        "set-subclass": type("SetSubclass", (set,), {})({name}),
-        "frozenset-subclass": type("FrozenSetSubclass", (frozenset,), {})({name}),
-        "dict": {name: None},
-        "dict-keys": {name: None}.keys(),
-        "deque": deque([name]),
-        "range": range(1),
-        "string-subclass-member": [StringSubclass(name)],
-        "unhashable-string-subclass-member": [UnhashableStringSubclass(name)],
-        "empty-name": [""],
-    }
-    declarations: dict[str, object] = {
-        "reads": READS,
-        "writes": WRITES,
-        "needs_a_person": NEEDS_A_PERSON,
-        registry: values[invalid],
-    }
-    with pytest.raises(ValueError):
-        Door(NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(), **declarations)
-
-
-@pytest.mark.parametrize("registry", ["reads", "writes", "needs_a_person"])
-def test_two_views_over_one_iterator_are_refused_before_iteration(registry: str) -> None:
-    shared = iter(["records_share"])
-    first = StoredIteratorList([])
-    second = StoredIteratorList([])
-    first._names = second._names = shared
-    declarations: dict[str, object] = {
-        "reads": ["records_search"],
-        "writes": ["records_add", "records_share"],
-        "needs_a_person": ["records_share"],
-        registry: first,
-    }
-    with pytest.raises(ValueError):
-        Door(NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(), **declarations)
-    assert next(iter(second)) == "records_share"
-
-
-def test_a_door_keeps_immutable_copies_of_each_registration() -> None:
-    """Changing the registered collections after construction does not change the door."""
-    reads = ["records_search"]
-    writes = ["records_add", "records_share"]
-    given = ["records_share"]
-    built = Door(
-        NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(),
-        reads=reads, writes=writes, needs_a_person=given,
-    )  # fmt: skip
-    reads.clear()
-    writes.clear()
-    given.clear()
-    assert built.reads == READS
-    assert built.writes == WRITES
-    assert built.needs_a_person == frozenset({"records_share"})
-
-
-@pytest.mark.parametrize("form", ["list", "tuple", "set", "frozenset"])
-def test_two_doors_keep_a_shared_restriction(form: str) -> None:
-    shared = _collection(["records_share"], form)
+@pytest.mark.parametrize("tools", VALID_TOOLS.values(), ids=VALID_TOOLS.keys())
+def test_tool_registration_preserves_exact_kinds_in_an_immutable_table(
+    tools: tuple[tuple[str, str], ...],
+) -> None:
     for _ in range(2):
         built = Door(
-            NAME,
-            [KEY.public_key()],
-            workspace=WORKSPACE,
-            spent=MemorySpentIds(),
-            reads=["records_search"],
-            writes=shared,
-            needs_a_person=shared,
+            NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(), tools=tools
         )
-        assert built.writes == built.needs_a_person == frozenset({"records_share"})
+        assert dict(built._tools) == dict(tools), "each declaration is kept exactly"
+        with pytest.raises(TypeError):
+            built._tools["other"] = "read"
 
 
-def _collection(names: list[str], form: str) -> object:
-    if form == "list":
-        return names
-    if form == "set":
-        return set(names)
-    if form == "frozenset":
-        return frozenset(names)
-    if form == "tuple":
-        return tuple(names)
-    raise AssertionError(form)
+INVALID_TOOLS: dict[str, object] = {
+    "list": [],
+    "tuple-subclass": TupleSubclass(()),
+    "iterator": iter(REGISTERED_TOOLS),
+    "pair-list": (["records_search", "read"],),
+    "pair-tuple-subclass": (TupleSubclass(("records_search", "read")),),
+    "pair-short": (("records_search",),),
+    "pair-long": (("records_search", "read", "extra"),),
+    "name-empty": (("", "read"),),
+    "name-number": ((7, "read"),),
+    "name-subclass": ((StringSubclass("records_search"), "read"),),
+    "kind-number": (("records_search", 7),),
+    "kind-subclass": (("records_search", StringSubclass("read")),),
+    "kind-unknown": (("records_search", "other"),),
+    "duplicate-same-kind": (("records_search", "read"), ("records_search", "read")),
+    "duplicate-other-kind": (("records_search", "read"), ("records_search", "write")),
+}
 
 
-@pytest.mark.parametrize("form", ["list", "set", "frozenset", "tuple"])
-@pytest.mark.parametrize(
-    "registries",
-    [
-        (),
-        ("reads",),
-        ("writes",),
-        ("needs_a_person",),
-        ("reads", "writes"),
-        ("reads", "needs_a_person"),
-        ("writes", "needs_a_person"),
-    ],
-)
-def test_reusable_registration_collections_keep_their_restrictions(
-    form: str, registries: tuple[str, ...]
-) -> None:
-    declarations = {
-        "reads": ["records_search"],
-        "writes": ["records_add", "records_share"],
-        "needs_a_person": ["records_share"],
-    }
-    if len(registries) == 2:
-        # A nonempty read cannot also be a write or a write requiring a person.
-        names = ["records_share"] if registries == ("writes", "needs_a_person") else []
-        shared = _collection(names, form)
-        for registry in registries:
-            declarations[registry] = shared
-        if registries == ("reads", "writes"):
-            declarations["needs_a_person"] = []
-    elif registries:
-        registry = registries[0]
-        declarations[registry] = _collection(declarations[registry], form)
-    built = Door(
-        NAME,
-        [KEY.public_key()],
-        workspace=WORKSPACE,
-        spent=MemorySpentIds(),
-        **declarations,
-    )
-    expected_reads = set(declarations["reads"])
-    expected_writes = set(declarations["writes"])
-    expected_person = set(declarations["needs_a_person"])
-    assert built.reads == expected_reads
-    assert built.writes == expected_writes
-    assert built.needs_a_person == expected_person
-    assert all(
-        isinstance(value, frozenset) for value in (built.reads, built.writes, built.needs_a_person)
-    )
-
-
-@pytest.mark.parametrize(
-    "registries",
-    [
-        ("reads", "writes"),
-        ("reads", "needs_a_person"),
-        ("writes", "needs_a_person"),
-    ],
-)
-@pytest.mark.parametrize("form", ["iterator", "generator"])
-def test_shared_single_pass_registration_is_refused(registries: tuple[str, str], form: str) -> None:
-    names = ["records_share"] if registries == ("writes", "needs_a_person") else []
-    shared = iter(names) if form == "iterator" else (name for name in names)
-    declarations: dict[str, object] = {
-        "reads": ["records_search"],
-        "writes": ["records_add", "records_share"],
-        "needs_a_person": ["records_share"],
-    }
-    for registry in registries:
-        declarations[registry] = shared
+@pytest.mark.parametrize("tools", INVALID_TOOLS.values(), ids=INVALID_TOOLS.keys())
+def test_invalid_tool_registration_is_refused_before_serving(tools: object) -> None:
     with pytest.raises(ValueError):
-        Door(NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(), **declarations)
-
-
-def test_every_write_can_require_a_person() -> None:
-    names = ["records_add", "records_share"]
-    built = Door(
-        NAME,
-        [KEY.public_key()],
-        workspace=WORKSPACE,
-        spent=MemorySpentIds(),
-        reads=READS,
-        writes=names,
-        needs_a_person=names,
-    )
-    assert built.writes == built.needs_a_person == WRITES
+        Door(NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(), tools=tools)
 
 
 # --- a token id is spent once, and kept as long as its token could be accepted -----------------
@@ -1270,8 +1057,7 @@ def test_a_store_or_clock_that_fails_is_the_servers_error_never_a_refusal() -> N
         [KEY.public_key()],
         workspace=WORKSPACE,
         spent=Recorded(),
-        reads=READS,
-        writes=WRITES,
+        tools=REGISTERED_TOOLS,
         clock=stopped,
     )
     for broken, error in ((door(Down()), ConnectionError), (stuck, OSError)):
@@ -1808,6 +1594,46 @@ def test_an_operation_runs_only_on_its_registered_kind_of_tool_and_never_unreada
         assert sent(send) == refused(expected, spent=1, retryable=retryable), case
 
 
+ADMISSION = {
+    ("read", "read"): None,
+    ("read", "card"): "wrong_operation",
+    ("read", "automatic"): "wrong_operation",
+    ("write", "read"): "needs_a_card",
+    ("write", "card"): None,
+    ("write", "automatic"): None,
+    ("needs_a_person", "read"): "needs_a_card",
+    ("needs_a_person", "card"): None,
+    ("needs_a_person", "automatic"): "needs_a_card",
+}
+
+
+@pytest.mark.parametrize(("kind", "operation"), ADMISSION, ids=lambda value: value)
+def test_call_and_recheck_share_kind_admission(kind: str, operation: str) -> None:
+    name = {"read": "records_search", "write": "records_add", "needs_a_person": "records_share"}[
+        kind
+    ]
+    text = (
+        TEXT
+        if operation == "read"
+        else card("{}", tool=name, proof="card" if operation == "card" else "routine")
+    )
+    checking = door()
+    meta = {"daimon/audience": text, "daimon/arguments": "{}"}
+    identity = Identity("t", "daimon", NOW + 120, digest(text))
+    retained = Call(name, read_document(text), {}, "{}")
+    expected = ADMISSION[(kind, operation)]
+    for check in (
+        lambda: checking.call(identity, {"name": name, "_meta": meta}),
+        lambda: checking.recheck(retained, name),
+    ):
+        if expected is None:
+            assert check().tool == name
+        else:
+            with pytest.raises(Refused) as caught:
+                check()
+            assert caught.value.code == expected
+
+
 NOT_FOR_A_PERSON = {
     "missing": ABSENT,
     "not-a-string": {},
@@ -2002,8 +1828,7 @@ RECHECK: dict[str, tuple[Callable[[], tuple[Door, object, object]], Code | None]
                 [KEY.public_key()],
                 workspace=WORKSPACE,
                 spent=MemorySpentIds(),
-                reads=READS,
-                writes=WRITES,
+                tools=REGISTERED_TOOLS,
             ),
             _verified(TEXT, "records_search"),
             "records_search",
@@ -2017,9 +1842,11 @@ RECHECK: dict[str, tuple[Callable[[], tuple[Door, object, object]], Code | None]
                 [KEY.public_key()],
                 workspace=WORKSPACE,
                 spent=MemorySpentIds(),
-                reads=READS,
-                writes=WRITES,
-                needs_a_person=WRITES,
+                tools=(
+                    ("records_search", "read"),
+                    ("records_add", "needs_a_person"),
+                    ("records_share", "needs_a_person"),
+                ),
             ),
             _verified(card("{}", proof="routine"), "records_add", **{"daimon/arguments": "{}"}),
             "records_add",

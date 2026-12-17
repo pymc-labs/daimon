@@ -5,8 +5,9 @@ It makes the checks that are the same for every server, and nothing that is a se
 (what a Space's settings open, what a tool does)::
 
     door = Door("acme-records", public_key_text, workspace="discord:<guild id>",
-                spent=your_spent_ids, reads={"records_search"},
-                writes={"records_add", "records_share"}, needs_a_person={"records_share"})
+                spent=your_spent_ids,
+                tools=(("records_search", "read"), ("records_add", "write"),
+                       ("records_share", "needs_a_person")))
 
     # On the MCP route
     identity = await door.token(authorization, method)
@@ -66,6 +67,7 @@ from daimon_door._door import (
     Identity,
     MemorySpentIds,
     SpentIds,
+    ToolKind,
     key_id,
     request_method,
     write_result,
@@ -77,6 +79,7 @@ __version__ = version("daimon-door")
 
 __all__ = [
     "UNCONFIRMED",
+    "ToolKind",
     "VERSION",
     "AgentCaller",
     "Call",

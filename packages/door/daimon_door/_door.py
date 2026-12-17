@@ -29,6 +29,8 @@ from daimon_door._document import CardWrite, Document, GateOff, Read, Unreadable
 from daimon_door._json import JsonValue, json_value, strict_json
 from daimon_door._refused import Refused
 
+ToolKind = Literal["read", "write", "needs_a_person"]
+
 MAX_LIFETIME_S: Final = 120
 """The most seconds between `iat` and `exp` a token may span: what Daimon signs."""
 LEEWAY_S: Final = 5
@@ -210,10 +212,8 @@ class Door:
     `ws`). `keys` are Daimon's public keys, as key objects or as text: whole keys one after
     another, each the output of `daimon mcp identity-public-key` or its PEM block alone, in any
     mix; or a JWK or a JSON list of JWKs alone. Hold two during a rotation. `spent` keeps each
-    token id once (`SpentIds`). `reads` names every tool of the server that only reads and
-    `writes` every tool that may change something, the same lists the server gives Daimon: a
-    tool in neither is refused. `needs_a_person` names the writes that only a person asking in
-    chat may approve, on a card: Daimon's approval without one is refused for them."""
+    token id once (`SpentIds`). `tools` declares each tool once as a read, write, or write that
+    needs a person asking in chat to approve it on a card. An undeclared tool is refused."""
 
     def __init__(
         self,
@@ -222,9 +222,7 @@ class Door:
         *,
         workspace: str,
         spent: SpentIds,
-        reads: list[str] | tuple[str, ...] | set[str] | frozenset[str],
-        writes: list[str] | tuple[str, ...] | set[str] | frozenset[str],
-        needs_a_person: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
+        tools: tuple[tuple[str, ToolKind], ...],
         issuer: str = "daimon",
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -232,19 +230,20 @@ class Door:
         for text, named in ((name, "name"), (workspace, "workspace"), (issuer, "issuer")):
             if not isinstance(cast("object", text), str):
                 raise ValueError(f"a door's {named} is a string")
-        lists = ((reads, "reads"), (writes, "writes"), (needs_a_person, "needs_a_person"))
-        for given, named in lists:
-            if type(given) not in (list, tuple, set, frozenset):
-                raise ValueError(f"{named} takes a list, tuple, set or frozenset of tool names")
-        snapshots: list[frozenset[str]] = []
-        for given, named in lists:
-            checked = tuple(given)
-            if any(type(tool) is not str for tool in checked):
-                raise ValueError(f"{named} takes tool names, each a plain string")
-            if any(not tool for tool in checked):
-                raise ValueError(f"{named} names a tool by an empty name")
-            snapshots.append(frozenset(checked))
-        read_names, write_names, person_names = snapshots
+        if type(tools) is not tuple:
+            raise ValueError("tools takes a plain tuple of name and kind pairs")
+        checked: dict[str, ToolKind] = {}
+        for pair in tools:
+            if type(pair) is not tuple or len(pair) != 2:
+                raise ValueError("each tool takes a plain pair of name and kind")
+            tool, kind = pair
+            if type(tool) is not str or not tool:
+                raise ValueError("each tool needs a nonempty plain string name")
+            if type(kind) is not str or kind not in ("read", "write", "needs_a_person"):
+                raise ValueError("each tool needs a valid plain string kind")
+            if tool in checked:
+                raise ValueError(f"duplicate tool: {tool}")
+            checked[tool] = kind
         try:
             loaded = _public_keys(keys) if isinstance(keys, str) else list[object](keys)
         except TypeError as error:
@@ -256,15 +255,9 @@ class Door:
             raise ValueError(
                 "a door needs the server's name, the workspace it serves and a key of Daimon's"
             )
-        if both := sorted(read_names & write_names):
-            raise ValueError(f"a tool only reads or may write, not both: {', '.join(both)}")
-        if others := sorted(person_names - write_names):
-            raise ValueError(f"only a write can need a person: {', '.join(others)}")
         self.name = name
         self.workspace = workspace
-        self.reads = read_names
-        self.writes = write_names
-        self.needs_a_person = person_names
+        self._tools = MappingProxyType(checked)
         self._keys: dict[str, Ed25519PublicKey] = {}
         for key in held:  # each key by the `kid` derived from it, whatever label it came with
             kid = key_id(key)
@@ -359,18 +352,18 @@ class Door:
             raise Refused("other_server")
         if isinstance(document.place, Unreadable):
             raise Refused("place_unreadable", retryable=document.place.retryable)
-        registered_read = tool in self.reads
-        if not registered_read and tool not in self.writes:
+        kind = self._tools.get(tool)
+        if kind is None:
             raise Refused("unknown_tool")
         match document.operation:
             case Read():
-                if not registered_read:
+                if kind != "read":
                     raise Refused("needs_a_card")
                 return None
             case CardWrite() | GateOff() as write:
-                if registered_read:
+                if kind == "read":
                     raise Refused("wrong_operation")
-                if isinstance(write, GateOff) and tool in self.needs_a_person:
+                if isinstance(write, GateOff) and kind == "needs_a_person":
                     raise Refused(
                         "needs_a_card", "this change needs a person to ask for it in chat"
                     )

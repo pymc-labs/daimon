@@ -41,8 +41,8 @@ from daimon_door import Door, Refused
 
 door = Door(
     "tools", public_key_text, workspace="discord:<guild id>", spent=spent_ids,
-    reads={"search_notes"}, writes={"add_note", "publish_note"},
-    needs_a_person={"publish_note"},
+    tools=(("search_notes", "read"), ("add_note", "write"),
+           ("publish_note", "needs_a_person")),
 )
 
 # On the MCP route
@@ -60,15 +60,14 @@ its PEM block, or its JWK object without its label. During rotation, give both k
 outputs or PEM blocks, in any mix (or as one JSON list of JWKs). Only whitespace may surround
 them; a printed JWK and PEM block must name the same key.
 
-`workspace` is the one chat workspace your server serves. `reads` names every tool that changes
-nothing and `writes` every tool that may change something. A tool in neither list is refused,
-and no tool may be in both. `needs_a_person` names the writes only a person asking in chat may
-approve, such as sharing or publishing outside: a routine's or a saved allow's approval is
-refused for them (`needs_a_card`). It must be part of `writes`. Give Daimon the same lists.
+`workspace` is the one chat workspace your server serves. In `tools`, declare each tool once:
+`read` changes nothing, `write` may change something, and `needs_a_person` is a write only a
+person asking in chat may approve. A routine's or saved allow's approval is refused for that
+kind (`needs_a_card`). An undeclared tool is refused. Give Daimon the same classifications.
 
-Supply `reads`, `writes` and `needs_a_person` as plain `list`, `tuple`, `set` or `frozenset`
-objects containing nonempty plain strings. Other types, including subclasses, mappings,
-views, iterators and generators, are refused when the door is built.
+Supply a plain tuple of plain two-member tuples, each with a nonempty plain string name and
+one of those three plain string kinds. `()` is allowed. Other shapes and duplicate names are
+refused when the door is built.
 
 Call `door.token` on every MCP request, including initialization, notifications and tool
 listings. Pass the JSON-RPC method exactly as received, or `""` if you cannot read one. The
@@ -111,9 +110,9 @@ check the token before dispatch and pass the accepted bytes to the framework unc
 body names none), and whether its `params._meta` is an explicit null.
 
 For FastMCP, copy `behind_the_door` together with its HTTP middleware, bearer verifier and tool
-middleware. It takes each tool as a read or a write by the tool's own `readOnlyHint`, and is not
-built when a tool does not set it, or says it only reads and is destructive. Pass the writes that
-need a person as `needs_a_person`. The middleware works in this order:
+middleware. Pass a plain tuple of `(Tool, ToolKind)` pairs. Each tool's `readOnlyHint` must agree
+with its kind. A missing hint or a tool marked both read-only and destructive stops construction.
+The middleware works in this order:
 
 1. Your `TokenVerifier`'s `get_middleware()` returns the body limit and the method reader (one
    middleware in the example, `RequestMethod`), then `*super().get_middleware()`.

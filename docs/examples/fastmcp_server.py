@@ -17,7 +17,7 @@ running a call. A tool reads the checked document from
 Each tool must say whether it only reads (`readOnlyHint`, the annotation Daimon sorts tools by):
 a tool that does not, or that says it only reads and is destructive, stops the server from
 being built, so an unmarked tool is never taken as a read or as a write. Which writes need a
-person to ask for them in chat is given separately (`NEEDS_A_PERSON`): no hint says it.
+person to ask for them in chat is declared with each tool's kind: no hint says it.
 FastMCP reads the JSON-RPC envelope itself, after the token is checked, so the answer to an
 envelope it cannot read is FastMCP's.
 
@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable
 from contextvars import ContextVar
 from typing import Any, Literal
 
@@ -41,6 +41,7 @@ from daimon_door import (
     Placed,
     Refused,
     SpentIds,
+    ToolKind,
     request_method,
     write_result,
 )
@@ -205,49 +206,48 @@ def receipt(
     return made
 
 
-def classified(tools: Sequence[Tool]) -> tuple[set[str], set[str]]:
-    """The tools that only read and the tools that write, each by its own `readOnlyHint`.
-    `ValueError` for a tool that does not set it, or that says it only reads and is destructive:
-    neither is ever guessed."""
-    reads: set[str] = set()
-    writes: set[str] = set()
-    for tool in tools:
+def behind_the_door(
+    name: str,
+    keys: str,
+    spent: SpentIds,
+    tools: tuple[tuple[Tool, ToolKind], ...],
+    *,
+    workspace: str,
+    issuer: str = "daimon",
+    clock: Callable[[], float] = time.time,
+) -> FastMCP:
+    """A FastMCP server named `name` with each tool's kind, serving `workspace`."""
+    if type(tools) is not tuple:
+        raise ValueError("tools takes a plain tuple of tool and kind pairs")
+    framework_tools: list[Tool] = []
+    declarations: list[tuple[str, ToolKind]] = []
+    for pair in tools:
+        if type(pair) is not tuple or len(pair) != 2:
+            raise ValueError("each tool takes a plain pair of tool and kind")
+        tool, kind = pair
+        if not isinstance(tool, Tool):
+            raise ValueError("each tool must be a FastMCP tool")
         hints = tool.annotations or ToolAnnotations()
         if not isinstance(hints.readOnlyHint, bool):
             raise ValueError(f"{tool.name} must say whether it only reads (readOnlyHint)")
         if hints.readOnlyHint and hints.destructiveHint:
             raise ValueError(f"{tool.name} says it only reads and that it is destructive")
-        (reads if hints.readOnlyHint else writes).add(tool.name)
-    return reads, writes
-
-
-def behind_the_door(
-    name: str,
-    keys: str,
-    spent: SpentIds,
-    tools: Sequence[Tool],
-    *,
-    workspace: str,
-    needs_a_person: Collection[str] = (),
-    issuer: str = "daimon",
-    clock: Callable[[], float] = time.time,
-) -> FastMCP:
-    """A FastMCP server named `name` with `tools`, serving the chat workspace `workspace`, every
-    call checked by Daimon's door; `needs_a_person` names the writes only a person asking in chat
-    may approve."""
-    reads, writes = classified(tools)
+        if hints.readOnlyHint != (kind == "read"):
+            raise ValueError(f"{tool.name} has a readOnlyHint that disagrees with its kind")
+        framework_tools.append(tool)
+        declarations.append((tool.name, kind))
     door = Door(
         name,
         keys,
         workspace=workspace,
         spent=spent,
-        reads=reads,
-        writes=writes,
-        needs_a_person=set(needs_a_person),
+        tools=tuple(declarations),
         issuer=issuer,
         clock=clock,
     )
-    return FastMCP(name, auth=DoorAuth(door), middleware=[DoorMiddleware(door)], tools=tools)
+    return FastMCP(
+        name, auth=DoorAuth(door), middleware=[DoorMiddleware(door)], tools=framework_tools
+    )
 
 
 # --- Your own tools: replace these with yours ---------------------------------------------------
@@ -293,13 +293,11 @@ def publish_note(space: str, text: str) -> Receipt:
 
 
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False)
-TOOLS = [
-    Tool.from_function(search_notes, annotations=ToolAnnotations(readOnlyHint=True)),
-    Tool.from_function(add_note, annotations=WRITE),
-    Tool.from_function(publish_note, annotations=WRITE),
-]
-NEEDS_A_PERSON = {"publish_note"}
-"""The writes only a person asking in chat may approve, on a card. Give Daimon the same list."""
+TOOLS = (
+    (Tool.from_function(search_notes, annotations=ToolAnnotations(readOnlyHint=True)), "read"),
+    (Tool.from_function(add_note, annotations=WRITE), "write"),
+    (Tool.from_function(publish_note, annotations=WRITE), "needs_a_person"),
+)
 
 
 if __name__ == "__main__":
@@ -309,6 +307,5 @@ if __name__ == "__main__":
         MemorySpentIds(),
         TOOLS,
         workspace=os.environ["SERVER_WORKSPACE"],
-        needs_a_person=NEEDS_A_PERSON,
     )
     server.run(transport="http", port=int(os.environ.get("PORT", "8080")), stateless_http=True)

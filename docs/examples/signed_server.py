@@ -9,8 +9,7 @@ the request's method (`Door.token`: only a tool call's token signs a document), 
 tool call the audience document, the operation it authorizes and,
 for a write, its approval (`Door.call`), after which a write runs on exactly the arguments that
 were approved. What is left here is the server's own: its tools, whether each only reads
-(`readOnlyHint`, which Daimon sorts them by), which writes need a person to ask for them in chat
-(`NEEDS_A_PERSON`), and which notes a Space opens.
+(`readOnlyHint`, which Daimon sorts them by), the kind of each tool, and which notes a Space opens.
 
 It is a demo. `serve` listens on HOST and PORT (default 127.0.0.1:8080) over plain HTTP: a real
 server is reached over HTTPS. It keeps spent token ids in memory: a real server keeps them in one
@@ -38,6 +37,7 @@ from daimon_door import (
     Placed,
     Refused,
     SpentIds,
+    ToolKind,
     request_method,
     write_result,
 )
@@ -106,15 +106,12 @@ NOTE_SCHEMA: dict[str, JsonValue] = {
     "properties": {"space": {"type": "string"}, "text": {"type": "string"}},
     "required": ["space", "text"],
 }
-TOOLS: dict[str, tuple[Tool, bool, dict[str, JsonValue]]] = {
-    # name: (what it runs, whether it only reads, the JSON Schema of its arguments)
-    "search_notes": (search_notes, True, {"type": "object", "properties": {}}),
-    "add_note": (add_note, False, NOTE_SCHEMA),
-    "publish_note": (publish_note, False, NOTE_SCHEMA),
+TOOLS: dict[str, tuple[Tool, ToolKind, dict[str, JsonValue]]] = {
+    # name: (what it runs, its kind, the JSON Schema of its arguments)
+    "search_notes": (search_notes, "read", {"type": "object", "properties": {}}),
+    "add_note": (add_note, "write", NOTE_SCHEMA),
+    "publish_note": (publish_note, "needs_a_person", NOTE_SCHEMA),
 }
-NEEDS_A_PERSON = {"publish_note"}
-"""The writes only a person asking in chat may approve, on a card: never a routine, a saved
-allow or any other approval without one. Give Daimon the same list."""
 
 
 def make_door(
@@ -122,15 +119,12 @@ def make_door(
 ) -> Door:
     """This server's door: its one name and workspace, Daimon's public keys, which of its tools
     only read and which write, and which writes need a person."""
-    reads = {name for name, (_, read_only, _) in TOOLS.items() if read_only}
     return Door(
         NAME,
         keys,
         workspace=WORKSPACE,
         spent=spent,
-        reads=reads,
-        writes=TOOLS.keys() - reads,
-        needs_a_person=NEEDS_A_PERSON,
+        tools=tuple((name, kind) for name, (_, kind, _) in TOOLS.items()),
         issuer=issuer,
         clock=clock,
     )
@@ -143,11 +137,11 @@ def tools() -> list[JsonValue]:
             "name": name,
             "description": run.__doc__,
             "annotations": {"readOnlyHint": True}
-            if read_only
+            if kind == "read"
             else {"readOnlyHint": False, "destructiveHint": False},
             "inputSchema": schema,
         }
-        for name, (run, read_only, schema) in TOOLS.items()
+        for name, (run, kind, schema) in TOOLS.items()
     ]
 
 
