@@ -1,5 +1,7 @@
 """A session's own relay vault carries its session-bound credential to the identity relays."""
 
+# pyright: reportPrivateUsage=false
+
 from __future__ import annotations
 
 import datetime as dt
@@ -15,6 +17,7 @@ import pytest
 from anthropic import AsyncAnthropic
 from daimon.core import mcp_vault
 from daimon.core.lead_intake_execution import current_intake_execution
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import chat_token_label
 from daimon.core.mcp_identity import (
     RELAY_CLAIM,
@@ -34,13 +37,25 @@ from daimon.core.mcp_vault import (
     refresh_mounted_mcp_vaults,
     relay_read_token,
 )
+from daimon.core.stores import identity
+from daimon.core.stores.domain import Role
 from daimon.core.stores.mcp_tokens import get_mcp_token, revoke_mcp_token
+from daimon.core.stores.thread_sessions import create_thread_session
+from daimon.core.stores.turn_origins import bind_origin_session, create_origin
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_account, make_tenant
 from mux.contracts.ids import Scope
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
+
+from packages.adapters.mcp.tests.test_identity_relay import (
+    _identity,
+    _post,
+    _relay,
+    _tool_call,
+    _Upstream,
+)
 
 PUBLIC_URL = "https://daimon.example.com/mcp"
 RELAY = relay_url(PUBLIC_URL, "tools")
@@ -162,9 +177,14 @@ async def _refresh(
 
 
 async def _relay_vault(
-    factory: async_sessionmaker[AsyncSession], binding: RelayBinding, *urls: str
+    factory: async_sessionmaker[AsyncSession],
+    binding: RelayBinding,
+    *urls: str,
+    account_id: uuid.UUID | None = None,
+    agent_id: uuid.UUID | None = None,
 ) -> tuple[_Vault, uuid.UUID, uuid.UUID]:
-    account_id, agent_id = await _account(factory), uuid.uuid4()
+    account_id = account_id or await _account(factory)
+    agent_id = agent_id or uuid.uuid4()
     vault = _Vault("unused")
     await create_relay_vault(
         _client(vault), session_factory=factory, account_id=account_id, agent_id=agent_id,
@@ -230,14 +250,69 @@ async def test_refresh_keeps_the_binding_and_adds_a_relay_attached_since(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     key = uuid.uuid4()
+    account_id = await _account(db_session_factory)
+    async with db_session_factory() as db:
+        tenant_id = (
+            await db.execute(
+                text("SELECT tenant_id FROM accounts WHERE id = :account"), {"account": account_id}
+            )
+        ).scalar_one()
+    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_a")
     vault, account_id, agent_id = await _relay_vault(
-        db_session_factory, RelayBinding("Helper", key, grant="grant-1"), RELAY
+        db_session_factory,
+        RelayBinding("Helper", key, grant="grant-1"),
+        RELAY,
+        account_id=account_id,
+        agent_id=agent_id,
     )
     old = vault.by_url(RELAY)["auth"]["token"]
 
+    current = dt.datetime.now(dt.UTC)
+    async with db_session_factory() as db, db.begin():
+        await identity.create_platform_principal(
+            db,
+            tenant_id=tenant_id,
+            platform="discord",
+            external_id="user-1",
+            account_id=account_id,
+        )
+        await create_thread_session(
+            db,
+            id=key,
+            tenant_id=tenant_id,
+            platform="discord",
+            thread_id="chan-1",
+            account_id=account_id,
+            ma_session_id="sess_1",
+            ma_agent_id="agent_a",
+            channel_id="chan-1",
+        )
+        origin = await create_origin(
+            db,
+            tenant_id=tenant_id,
+            account_id=account_id,
+            platform="discord",
+            parent_channel_id="chan-1",
+            thread_id="chan-1",
+            responder_ma_agent_id="agent_a",
+            responder_name="Helper",
+            configuration_target_ma_agent_id=None,
+            configuration_target_name=None,
+            role=Role.USER,
+            expires_at=current + dt.timedelta(hours=1),
+            now=current,
+            sender_foreign=False,
+            shared_channel=False,
+            platform_channel_id="chan-1",
+            platform_message_id="msg-1",
+        )
+        await bind_origin_session(
+            db, origin_id=origin.id, chat_session_id="grant-1", human_invocation=True
+        )
+
     await _refresh(
         db_session_factory, vault, account_id, agent_id, relay_urls=(RELAY, OTHER),
-        now=NOW + dt.timedelta(minutes=20),
+        now=current,
     )  # fmt: skip
 
     renewed, added = vault.by_url(RELAY), vault.by_url(OTHER)
@@ -245,6 +320,26 @@ async def test_refresh_keeps_the_binding_and_adds_a_relay_attached_since(
     assert added["auth"]["token"] == renewed["auth"]["token"], "the new relay gets the same one"
     assert _signed(added)[RELAY_CLAIM]["session"] == str(key), "the binding survives a refresh"
     assert _signed(added)[RELAY_CLAIM]["grant"] == "grant-1", "so does the execution grant"
+
+    signing_key = generate_signing_key()
+    upstream = _Upstream()
+    async with _relay(
+        db_session_factory,
+        upstream,
+        signing_key,
+        jwt_secret=SECRET,
+        clock=lambda: current,
+    ) as relay:
+        response = await _post(relay, renewed["auth"]["token"], _tool_call())
+    assert response.status_code == 200 and len(upstream.requests) == 1, (
+        "the renewed mounted credential reaches the server through the relay"
+    )
+    claims = _identity(upstream.requests[0], signing_key)
+    assert (claims.get("sub"), claims.get("msg"), claims.get("wake")) == (
+        "discord:user-1",
+        "msg-1",
+        "turn",
+    ), "the renewed credential keeps its original person and turn binding"
 
 
 async def test_a_dm_routines_binding_is_kept_whole_on_refresh_whatever_fire_runs_then(
