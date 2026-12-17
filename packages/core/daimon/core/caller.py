@@ -17,7 +17,8 @@ signs what it signed before. The Spaces decision (`daimon.core.place_decision`) 
 second time inside its own snapshot, bound to the first answer (`bound`; the relay's own
 check passes `FIRST`): only that kind's
 checks run, for the same turn, fire and destination, with the decision's one clock, and any
-difference is `Invalid`. It never follows a session to a newer turn.
+difference is `Invalid`. It never follows a session to a newer turn, and a turn a wake
+started is that wake's caller or `Invalid`, never a plain turn.
 """
 
 from __future__ import annotations
@@ -41,7 +42,7 @@ from daimon.core.mcp_identity import (
 from daimon.core.stores import watches
 from daimon.core.stores.lead_intake import execution_is_active
 from daimon.core.stores.routines import get_routine
-from daimon.core.stores.task_continuations import get_running_wake_row
+from daimon.core.stores.task_continuations import get_wake_row, running
 from daimon.core.stores.thread_sessions import get_thread_session_by_id
 from daimon.core.stores.turn_origins import get_session_origin, list_active_origins
 from daimon.core.turn_origin import origin_place
@@ -276,18 +277,12 @@ async def _verify(
     ):
         return _caller(e, "dm_routine", origin, granted, _dm_posting(b.dm_channel), routine=row)
     if signs.wakes and granted and person and not _live(origin, now=now):
-        if (
-            only in (None, "watch_report")
-            and signs.dm
-            and b.dm_channel is not None
-            and (report := await _watch_report(session, e, origin, now=now, strict=strict))
-            is not None
-        ):
-            return report
-        if only in (None, "continuation") and (
-            running := await _continuation(session, e, origin, now=now, strict=strict)
-        ):
-            return running
+        wake = await _wake(session, e, origin, now=now, strict=strict)
+        if isinstance(wake, VerifiedCaller) and only in (None, wake.kind):
+            return wake
+        if strict and wake is not None:
+            # A turn a wake started is that wake's caller or nothing, never a plain turn.
+            return wake if isinstance(wake, Invalid) else Invalid(f"the caller is not a {only}")
     kind = "person" if _live(origin, now=now) else "helper" if origin.helper_of else "turn"
     if only is not None and only != kind:
         return Invalid(f"the caller is no longer a {only}")
@@ -454,24 +449,40 @@ async def _dm_routine(
     return row
 
 
-async def _running_wake(
-    session: AsyncSession, e: RelayEvidence, origin: TurnOriginRow, *, now: datetime
+async def _wake(
+    session: AsyncSession, e: RelayEvidence, origin: TurnOriginRow, *, now: datetime, strict: bool
+) -> VerifiedCaller | Invalid | None:
+    """The wake `origin`'s turn runs for: a watch report in its owner's DM, else a queued
+    continuation in its thread. None when no wake started the turn, or it is not in such a
+    place; `Invalid` when one did and does not hold at `now`. The first check then signs the
+    turn as a turn, as it always has; a check bound to an earlier answer never does."""
+    if e.signs.dm and e.binding.dm_channel is not None:
+        report = await _watch_report(session, e, origin, now=now, strict=strict)
+        if report is not None:
+            return report
+    return await _continuation(session, e, origin, now=now, strict=strict)
+
+
+async def _wake_row(
+    session: AsyncSession, e: RelayEvidence, origin: TurnOriginRow
 ) -> TaskContinuationRow | None:
-    """The continuation `origin`'s turn runs, in any thread, for this requester and agent: a
-    wake's turn takes its claim's owner as its id (`turn_origin.wake_turn`), so the row is
-    claimed by that owner, started and inside its lease at `now`."""
-    row = await get_running_wake_row(
-        session, tenant_id=e.tenant_id, platform=e.platform, thread_id=None,
-        owner=origin.id.hex, now=now,
-    )  # fmt: skip
-    if (
-        row is None
-        or not row.requester_account_id == origin.account_id == e.account_id
-        or row.requester_external_user_id != e.person
-        or row.target_ma_agent_id != origin.responder_ma_agent_id
-    ):
-        return None
-    return row
+    """The continuation row claimed under the id `origin`'s turn took
+    (`turn_origin.wake_turn`), whatever became of its lease since: only a wake's turn has one."""
+    return await get_wake_row(
+        session, tenant_id=e.tenant_id, platform=e.platform, owner=origin.id.hex
+    )
+
+
+def _runs_for(
+    row: TaskContinuationRow, e: RelayEvidence, origin: TurnOriginRow, *, now: datetime
+) -> bool:
+    """`row` still runs `origin`'s turn at `now` (`running`), for this requester and agent."""
+    return (
+        running(row, now=now)
+        and row.requester_account_id == origin.account_id == e.account_id
+        and row.requester_external_user_id == e.person
+        and row.target_ma_agent_id == origin.responder_ma_agent_id
+    )
 
 
 async def _watch(
@@ -497,8 +508,9 @@ def _watch_revision(run: watches.WatchRun, delivered: str | None) -> str:
 
 async def _watch_report(
     session: AsyncSession, e: RelayEvidence, origin: TurnOriginRow, *, now: datetime, strict: bool
-) -> VerifiedCaller | None:
-    """A watch report's live turn in its owner's fresh DM scope, or None.
+) -> VerifiedCaller | Invalid | None:
+    """A watch report's live turn in its owner's fresh DM scope; None when the turn is not
+    in such a scope or no report started it, `Invalid` when one did and does not hold.
 
     The credential binds only its session, grant and the owner's DM, opened by the report
     before its turn. The turn holds that grant, is no person's and no helper's, and took its
@@ -523,9 +535,11 @@ async def _watch_report(
         or origin.expires_at <= now
     ):
         return None
-    row = await _running_wake(session, e, origin, now=now)
+    row = await _wake_row(session, e, origin)
     if row is None or row.reason != "watch_report":
         return None
+    if not _runs_for(row, e, origin, now=now):
+        return Invalid("the watch report no longer runs this turn")
     firing = await watches.get_firing(session, row.idempotency_key)
     watch = None if firing is None else await watches.get_watch(session, firing.watch_id)
     mapping = await get_thread_session_by_id(session, id=b.session_key)
@@ -538,7 +552,7 @@ async def _watch_report(
         or firing.delivery_session_id != mapping.ma_session_id
         or (run := await _watch(session, row, now=now, strict=strict)) is None
     ):
-        return None
+        return Invalid("the watch does not report to this DM on this session")
     return _caller(
         e,
         "watch_report",
@@ -553,14 +567,17 @@ async def _watch_report(
 
 async def _continuation(
     session: AsyncSession, e: RelayEvidence, origin: TurnOriginRow, *, now: datetime, strict: bool
-) -> VerifiedCaller | None:
-    """The queued continuation `origin` runs in its thread, or None.
+) -> VerifiedCaller | Invalid | None:
+    """The queued continuation `origin` runs in its thread; None when the turn is not in a
+    thread or no wake started it, `Invalid` when one did and does not hold.
 
     Its origin and signed channel must be one thread under the row's parent: the row's own
     thread, or for a watch report the new thread its firing made (the watch is checked again,
-    `watch_runs`). A turn in the channel itself, a DM or channel scope, a helper, and a
-    thread off a platform whose rooms have facts find none. It posts there as a routine
-    would, for the requester."""
+    `watch_runs`). Bound to an earlier answer, a watch's report in the thread it watches is
+    checked too: its watch still runs it (`watch_runs`: firing, revision, delivery, expiry)
+    on the calling session. A turn in the channel itself, a DM or channel scope, a helper,
+    and a thread off a platform whose rooms have facts find none. It posts there as a
+    routine would, for the requester."""
     thread = origin.thread_id
     if (
         origin.helper_of is not None
@@ -570,22 +587,31 @@ async def _continuation(
         or thread == origin.parent_channel_id
     ):
         return None
-    row = await _running_wake(session, e, origin, now=now)
-    if row is None or row.parent_channel_id != origin.parent_channel_id:
+    row = await _wake_row(session, e, origin)
+    if row is None:
         return None
+    if not _runs_for(row, e, origin, now=now) or row.parent_channel_id != origin.parent_channel_id:
+        return Invalid("the continuation no longer runs this turn")
     revision: str | None = None
     if row.thread_id != thread:
         if row.reason != "watch_report":
-            return None
+            return Invalid("the continuation runs in another thread")
         firing = await watches.get_firing(session, row.idempotency_key)
         if firing is None or firing.delivery_thread_id != thread:
-            return None
+            return Invalid("the report's firing made another thread")
         run = await _watch(
             session, row.model_copy(update={"thread_id": thread}), now=now, strict=strict
         )
         if run is None:
-            return None
+            return Invalid("the watch no longer runs its report here")
         revision = _watch_revision(run, thread)
+    elif strict and row.reason in ("watch_fired", "watch_report"):
+        # Only bound, so Off reads what it always read.
+        run = await _watch(session, row, now=now, strict=True)
+        key = e.binding.session_key
+        mapping = None if key is None else await get_thread_session_by_id(session, id=key)
+        if run is None or mapping is None or run.watch.session_id != mapping.ma_session_id:
+            return Invalid("the watch no longer runs its report on this session")
     if e.platform not in ROOM_PLATFORMS:
         return None
     return _caller(

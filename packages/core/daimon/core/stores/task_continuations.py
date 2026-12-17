@@ -27,7 +27,7 @@ from daimon.core.stores.domain import (
     ContinuationReason,
     TaskContinuationRow,
 )
-from sqlalchemy import and_, func, or_, select, text, true, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -440,20 +440,14 @@ async def cancel_wake_row(
     return cancelled is not None
 
 
-async def get_running_wake_row(
-    session: AsyncSession,
-    *,
-    tenant_id: _uuid.UUID,
-    platform: str,
-    thread_id: str | None,
-    owner: str,
-    now: datetime,
+async def get_wake_row(
+    session: AsyncSession, *, tenant_id: _uuid.UUID, platform: str, owner: str
 ) -> TaskContinuationRow | None:
-    """The row whose turn `owner` is running now, or None: claimed under that owner,
-    started, and inside its lease; in `thread_id`, or in any thread when it is None (a
-    watch report runs in a new thread or a DM, not the thread its row names). A release, a
-    takeover or a settled row has another owner or none, so an old attempt finds nothing.
-    Reads only."""
+    """The row claimed under `owner`, whatever became of it since, or None. A claim takes a
+    fresh owner and the turn it starts takes that owner as its id (`turn_origin.wake_turn`),
+    so only a wake's own turn finds a row, and it keeps finding it after the lease lapses or
+    the row settles; `running` says whether the row still runs that turn. A release clears
+    the owner. Reads only."""
     rows = list(
         await session.scalars(
             select(TaskContinuation)
@@ -461,16 +455,22 @@ async def get_running_wake_row(
                 _READABLE_REASON,
                 TaskContinuation.tenant_id == tenant_id,
                 TaskContinuation.platform == platform,
-                true() if thread_id is None else TaskContinuation.thread_id == thread_id,
-                TaskContinuation.status == "claimed",
                 TaskContinuation.lease_owner == owner,
-                TaskContinuation.started_at.is_not(None),
-                TaskContinuation.lease_expires_at > now,
             )
             .limit(2)
         )
     )
     return TaskContinuationRow.model_validate(rows[0]) if len(rows) == 1 else None
+
+
+def running(row: TaskContinuationRow, *, now: datetime) -> bool:
+    """Whether `row` still runs its owner's turn at `now`: claimed, started, inside its lease."""
+    return (
+        row.status == "claimed"
+        and row.started_at is not None
+        and row.lease_expires_at is not None
+        and row.lease_expires_at > now
+    )
 
 
 async def list_dispatchable_continuations(

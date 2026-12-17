@@ -18,15 +18,18 @@ import uuid
 from collections.abc import Awaitable, Callable
 
 import asyncpg  # pyright: ignore[reportMissingTypeStubs]
+import httpx
 import pytest
 from daimon.adapters.mcp import identity_relay
 from daimon.core import place_decision
 from daimon.core.errors import WatchFeatureUnreadable
-from daimon.core.mcp_identity import generate_signing_key, routine_destination_key
+from daimon.core.mcp_identity import RelayBinding, generate_signing_key, routine_destination_key
 from daimon.core.stores import watches
 from daimon.core.stores.discord_raw_facts import Channel
-from daimon.core.stores.domain import Role, helper_thread_key
+from daimon.core.stores.domain import FeatureTarget, Role, helper_thread_key
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import get_routine
+from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import bind_origin_session, create_origin
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -41,14 +44,17 @@ from .test_identity_relay import (
     _owner,
     _Person,
     _person,
+    _post,
     _relay,
     _routine,
+    _token,
     _Upstream,
 )
 from .test_identity_relay_room import GUILD, _routine_token, _spaces
 from .test_identity_relay_wake import (
     NEW_THREAD,
     REPORT_PARENT,
+    REPORT_THREAD,
     _continuation,
     _fired,
     _report_turn,
@@ -66,6 +72,7 @@ FACTS = dataclasses.replace(
         *GUILD.channels,
         Channel("chan-1-thr", 11, "chan-1", "timer"),
         Channel(REPORT_PARENT, 0, None, "reports"),
+        Channel(REPORT_THREAD, 11, REPORT_PARENT, "watched"),
         Channel(NEW_THREAD, 11, REPORT_PARENT, "report"),
     ),
 )
@@ -96,6 +103,57 @@ async def _watch_report_dm(factory: Sessions, person: _Person) -> _Journey:
 async def _watch_report_thread(factory: Sessions, person: _Person) -> _Journey:
     _, key = await _fired(factory, person, "new_thread")
     return _Journey(await _report_turn(factory, person, key, dm=False), dm=False)
+
+
+async def _watch_report_here(factory: Sessions, person: _Person) -> _Journey:
+    """A watch's report in the thread it watches, on that thread's session: the report row
+    claimed under its lease and the turn that took the claim's owner as its id."""
+    _, key = await _fired(factory, person, "thread")
+    now, owner = dt.datetime.now(dt.UTC), uuid.uuid4()
+    async with factory() as db, db.begin():
+        mapping = (
+            await db.execute(
+                text("SELECT id FROM thread_sessions WHERE thread_id = :t"), {"t": REPORT_THREAD}
+            )
+        ).scalar_one()
+        origin = await create_origin(
+            db, tenant_id=person.tenant_id, account_id=person.account_id, platform="discord",
+            parent_channel_id=REPORT_PARENT, thread_id=REPORT_THREAD,
+            responder_ma_agent_id="agent_a", responder_name="Helper",
+            configuration_target_ma_agent_id=None, configuration_target_name=None,
+            role=Role.USER, expires_at=now + dt.timedelta(hours=1), now=now,
+            sender_foreign=False, shared_channel=False, attended=False,
+            platform_channel_id=REPORT_THREAD, origin_id=owner,
+        )  # fmt: skip
+        await bind_origin_session(
+            db, origin_id=origin.id, chat_session_id="g-here", human_invocation=False
+        )
+        await db.execute(
+            text(
+                "UPDATE task_continuations SET status = 'claimed', claimed_at = :now,"
+                " started_at = :now, lease_owner = :owner, lease_expires_at = :until,"
+                " attempts = 1 WHERE idempotency_key = :key"
+            ),
+            {"now": now, "owner": owner.hex, "until": now + dt.timedelta(minutes=5), "key": key},
+        )
+    token = await _token(factory, person, RelayBinding("Agent A", mapping, grant="g-here"))
+    return _Journey(token, dm=False)
+
+
+async def _new_session(factory: Sessions, person: _Person) -> None:
+    """The watched thread's session replaced: the calling one is gone, a new one is live,
+    and the watch moved to it."""
+    async with factory() as db, db.begin():
+        await db.execute(
+            text("UPDATE thread_sessions SET status = 'dead' WHERE thread_id = :t"),
+            {"t": REPORT_THREAD},
+        )
+        await create_thread_session(
+            db, tenant_id=person.tenant_id, platform="discord", thread_id=REPORT_THREAD,
+            account_id=person.account_id, ma_session_id="sess_new", ma_agent_id="agent_a",
+            channel_id=REPORT_PARENT,
+        )  # fmt: skip
+        await db.execute(text("UPDATE watches SET session_id = 'sess_new'"))
 
 
 async def _timer(factory: Sessions, person: _Person) -> _Journey:
@@ -144,16 +202,19 @@ async def _helper(factory: Sessions, person: _Person) -> _Journey:
 _JOURNEYS: dict[str, Callable[[Sessions, _Person], Awaitable[_Journey]]] = {
     "watch report to a DM": _watch_report_dm,
     "watch report in its new thread": _watch_report_thread,
+    "watch report in its own thread": _watch_report_here,
     "timer continuation": _timer,
     "channel routine": _channel_routine,
     "DM routine": _dm_routine,
     "helper turn": _helper,
 }
 
+#: A change made in Python, for the person whose world it is.
+Change = Callable[[Sessions, _Person], Awaitable[None]]
+
 #: One change per thing a call is bound to, made after the relay checked the caller and
-#: before the decision's snapshot. `time` sets the expiry named in `_EXPIRES` inside the
-#: clock's step.
-_CHANGES: list[tuple[str, str, str]] = [
+#: before the decision's snapshot. `time` sets the expiry it names inside the clock's step.
+_CHANGES: list[tuple[str, str, str | Change]] = [
     ("watch report to a DM", "delivery", "UPDATE watches SET delivery = 'new_thread'"),
     ("watch report to a DM", "owner", "UPDATE watches SET owner_external_id = 'user-9'"),
     ("watch report to a DM", "session", "UPDATE watch_firings SET delivery_session_id = 'x'"),
@@ -165,6 +226,10 @@ _CHANGES: list[tuple[str, str, str]] = [
     ("watch report in its new thread", "revision", "UPDATE watches SET revision = revision + 1"),
     ("watch report in its new thread", "lease", "UPDATE task_continuations SET lease_owner = 'x'"),
     ("watch report in its new thread", "time", "watches.expires_at"),
+    ("watch report in its own thread", "revision", "UPDATE watches SET revision = revision + 1"),
+    ("watch report in its own thread", "delivery", "UPDATE watches SET delivery = 'new_thread', session_id = NULL"),
+    ("watch report in its own thread", "session", _new_session),
+    ("watch report in its own thread", "time", "watches.expires_at"),
     ("timer continuation", "lease", "UPDATE task_continuations SET lease_owner = 'other'"),
     ("timer continuation", "session", "UPDATE turn_origins SET chat_session_id = 'g-other'"),
     ("timer continuation", "time", "task_continuations.lease_expires_at"),
@@ -188,10 +253,12 @@ async def _signed(
     *,
     clock: Callable[[], dt.datetime],
     monkeypatch: pytest.MonkeyPatch,
-) -> tuple[dict[str, object], int]:
-    """The claims one call signs, and how many decisions it made."""
+    server: object = ALL,
+    body: str | None = None,
+) -> tuple[dict[str, object], list[place_decision.PlaceDecision], httpx.Request]:
+    """The claims one call signs, the decisions it made, and the request forwarded."""
     decide = identity_relay.decide_operation
-    made: list[object] = []
+    made: list[place_decision.PlaceDecision] = []
 
     async def counted(*args: object, **kwargs: object) -> place_decision.PlaceDecision:
         found = await decide(*args, **kwargs)  # type: ignore[arg-type]
@@ -200,11 +267,12 @@ async def _signed(
 
     monkeypatch.setattr(identity_relay, "decide_operation", counted)
     upstream, key = _Upstream(), generate_signing_key()
-    async with _relay(factory, upstream, key, ALL, clock=clock) as client:
-        await _call(client, journey.token)
+    async with _relay(factory, upstream, key, server, clock=clock) as client:  # type: ignore[arg-type]
+        await (_call(client, journey.token) if body is None else _post(client, journey.token, body))
     monkeypatch.setattr(identity_relay, "decide_operation", decide)
-    claims = _identity(upstream.requests[0], key)
-    return {k: v for k, v in claims.items() if k not in _PER_TOKEN}, len(made)
+    (sent,) = upstream.requests
+    claims = _identity(sent, key)
+    return {k: v for k, v in claims.items() if k not in _PER_TOKEN}, made, sent
 
 
 def _after_the_switch(monkeypatch: pytest.MonkeyPatch, then: Callable[[], Awaitable[None]]) -> None:
@@ -251,23 +319,23 @@ async def test_a_binding_changed_during_the_decision_places_the_call_nowhere(
     monkeypatch: pytest.MonkeyPatch,
     name: str,
     change: str,
-    how: str,
+    how: str | Change,
 ) -> None:
     """The same call unchanged is placed where it posts; changed between the relay's check
     and the snapshot it is `contained`, with exactly one decision and every other claim as
     the unchanged call signs it (a DM's owner aside: only room `dm` names the owner)."""
     factory = db_session_factory
-    _, journey = await _world(factory, name, "on")
+    person, journey = await _world(factory, name, "on")
     start = dt.datetime.now(dt.UTC)
     now = [start]
 
     def clock() -> dt.datetime:
         return now[0]
 
-    unchanged, decisions = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
-    assert decisions == 1 and unchanged.get("room") not in (None, "contained"), unchanged
+    unchanged, made, _ = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
+    assert len(made) == 1 and unchanged.get("room") not in (None, "contained"), unchanged
 
-    if change.endswith("time"):
+    if isinstance(how, str) and change.endswith("time"):
         table, column = how.split(".")
         await _sql(factory, f"UPDATE {table} SET {column} = :t", t=start + _STEP / 2)
 
@@ -276,13 +344,13 @@ async def test_a_binding_changed_during_the_decision_places_the_call_nowhere(
     else:
 
         async def then() -> None:
-            await _sql(factory, how)
+            await (_sql(factory, how) if isinstance(how, str) else how(factory, person))
 
     _after_the_switch(monkeypatch, then)
-    during, decisions = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
+    during, made, _ = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
 
     expected = _contained(unchanged, journey)
-    assert decisions == 1
+    assert [type(d) for d in made] == [place_decision.Unplaced]
     assert during == expected, during
 
 
@@ -296,15 +364,17 @@ async def test_without_spaces_on_a_change_during_the_switch_read_signs_as_before
     factory = db_session_factory
     _, journey = await _world(factory, name, switch)
     clock = lambda: dt.datetime.now(dt.UTC)  # noqa: E731
-    before, decisions = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
-    sql = next(how for n, c, how in _CHANGES if n == name and not c.endswith("time"))
+    before, made, _ = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
+    sql = next(
+        how for n, _, how in _CHANGES if n == name and isinstance(how, str) and "." not in how
+    )
 
     async def then() -> None:
         await _sql(factory, sql)
 
     _after_the_switch(monkeypatch, then)
-    during, again = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
-    assert (decisions, again) == (1, 1)
+    during, again, _ = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
+    assert [type(d) for d in made + again] == [place_decision.Off] * 2
     assert during == before, during
 
 
@@ -325,7 +395,7 @@ async def test_a_failed_read_places_the_call_nowhere(
     factory = db_session_factory
     _, journey = await _world(factory, name, "on")
     clock = lambda: dt.datetime.now(dt.UTC)  # noqa: E731
-    unchanged, _ = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
+    unchanged, _, _ = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
 
     async def refused(*_: object) -> bool:
         raise asyncpg.TargetServerAttributeNotMatched("no primary server")
@@ -343,9 +413,9 @@ async def test_a_failed_read_places_the_call_nowhere(
             monkeypatch.setattr(watches, "is_watch_enabled", unreadable)
 
         _after_the_switch(monkeypatch, then)
-    failed, decisions = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
+    failed, made, _ = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
     expected = _contained(unchanged, journey)
-    assert decisions == 1
+    assert [type(d) for d in made] == [place_decision.Unreadable]
     assert failed == expected, failed
 
 
@@ -368,13 +438,65 @@ async def test_a_routine_run_whose_credential_is_not_its_owner_s_is_placed_nowhe
         factory, colleague, routine_id, owner="user-1", destination=routine_destination_key(row)
     )
     clock = lambda: dt.datetime.now(dt.UTC)  # noqa: E731
-    claims, decisions = await _signed(
+    claims, made, _ = await _signed(
         factory, _Journey(token, dm=False), clock=clock, monkeypatch=monkeypatch
     )
-    assert decisions == 1
+    assert len(made) == 1
     assert (claims["routine"], claims["channel"], claims["owner"]) == (
         str(routine_id),
         "chan-1",
         "discord:user-1",
     )
     assert claims["room"] == ("contained" if switch == "on" else "team")
+
+
+async def _switch(factory: Sessions, person: _Person, value: str) -> None:
+    async with factory() as db, db.begin():
+        await set_feature_value(
+            db, tenant_id=person.tenant_id, target=FeatureTarget("workspace"), key="spaces",
+            value=value, set_by=None, surface="cli",
+        )  # fmt: skip
+
+
+@pytest.mark.parametrize("failure", ["watch feature", "lease"])
+async def test_a_report_its_first_check_could_not_vouch_for_is_never_placed_as_a_turn(
+    db_session_factory: Sessions, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A watch report in its new thread whose watch feature cannot be read when the relay
+    checks it, or whose lease lapsed before then: that check finds no report, and Off signs
+    the call as an ordinary turn, as it always has (no room facts name its room, so it is
+    `contained`). Where On, the decision finds the report the turn ran for and places it
+    nowhere: never the turn's own room, decided, with its requester."""
+    factory = db_session_factory
+    person, journey = await _world(factory, "watch report in its new thread", "off")
+    clock = lambda: dt.datetime.now(dt.UTC)  # noqa: E731
+    if failure == "lease":
+        await _sql(
+            factory, "UPDATE task_continuations SET lease_expires_at = now() - interval '1 minute'"
+        )
+    enabled = watches.is_watch_enabled
+
+    def fail_first() -> None:
+        calls: list[object] = []
+
+        async def once(*args: object) -> bool:
+            calls.append(args)
+            if len(calls) == 1:
+                raise WatchFeatureUnreadable("watches feature unreadable")
+            return await enabled(*args)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(watches, "is_watch_enabled", once)
+
+    if failure == "watch feature":
+        fail_first()
+    off, off_made, _ = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
+    await _switch(factory, person, "on")
+    if failure == "watch feature":
+        fail_first()
+    on, on_made, _ = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
+
+    assert [type(d) for d in off_made + on_made] == [place_decision.Off, place_decision.Unplaced]
+    assert (off["sub"], off["channel"], off["room"], off.get("wake")) == (
+        "discord:user-1", NEW_THREAD, "contained", None,
+    ), off  # fmt: skip
+    assert on == {**off, "room": "contained"}, on
