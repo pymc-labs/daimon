@@ -5,7 +5,8 @@ It makes the checks that are the same for every server, and nothing that is a se
 (what a Space's settings open, what a tool does)::
 
     door = Door("acme-records", public_key_text, workspace="discord:<guild id>",
-                spent=your_spent_ids, reads={"records_search"}, writes={"records_add"})
+                spent=your_spent_ids, reads={"records_search"},
+                writes={"records_add", "records_share"}, needs_a_person={"records_share"})
 
     # On the MCP route
     identity = await door.token(authorization, method)
@@ -19,7 +20,8 @@ It makes the checks that are the same for every server, and nothing that is a se
 The HTTP route decides the check. `door.token` runs on every MCP request, with the request's
 JSON-RPC method as a plain string (`""` when the body names none; `request_method` reads it from
 the body); `door.call` takes the identity it returned for that same request. `door.erasure` runs
-alone on an erasure request.
+alone on an erasure request. A server whose tool runs apart from where it called `door.call`
+checks again with `door.recheck(call, tool)` right before the tool runs.
 
 Each raises `Refused`, whose `code` says why and whose `stage` says how to answer. The contract is
 `CONTRACT.md` beside its examples (`daimon/testing/door_fixtures/` in the Daimon repository).

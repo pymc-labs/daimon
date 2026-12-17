@@ -25,9 +25,12 @@ pip install "daimon-door @ git+https://github.com/pymc-labs/daimon@<commit>#subd
 - **The audience document, on every tool call.** The exact string the token signed, read
   strictly as audience document version 2, for your server. A document that breaks the
   contract in any way is refused before your tool runs.
-- **The operation.** A read runs only a tool you list as a read. A write runs only on a card a
-  person pressed for exactly this call, and then on the approved arguments, never on the call's
-  own.
+- **Who may do what, where.** Each kind of caller gets only the operations and places the
+  contract allows it, and names a person only where the contract says.
+- **The operation.** A read runs only a tool you list as a read. A write runs only when it was
+  approved for exactly this call, on a card a person pressed or by Daimon without one. It then
+  runs on the approved arguments, never on the call's own. A write you list as needing a person runs
+  only on a card.
 - **The erasure request**, with `door.erasure` alone. Its token, its body and its operation must
   agree.
 
@@ -38,7 +41,8 @@ from daimon_door import Door, Refused
 
 door = Door(
     "tools", public_key_text, workspace="discord:<guild id>", spent=spent_ids,
-    reads={"search_notes"}, writes={"add_note"},
+    reads={"search_notes"}, writes={"add_note", "publish_note"},
+    needs_a_person={"publish_note"},
 )
 
 # On the MCP route
@@ -59,7 +63,9 @@ block must be the same key.
 
 `workspace` is the one chat workspace your server serves. `reads` names every tool that changes
 nothing and `writes` every tool that may change something. A tool in neither list is refused,
-and no tool may be in both.
+and no tool may be in both. `needs_a_person` names the writes only a person asking in chat may
+approve, such as sharing or publishing outside: a routine's or a saved allow's approval is
+refused for them (`needs_a_card`). It must be part of `writes`. Give Daimon the same lists.
 
 Call `door.token` on every MCP request, including initialization, notifications and tool
 listings. Pass the JSON-RPC method exactly as received, or `""` if you cannot read one. The
@@ -67,7 +73,13 @@ method must be a plain string. Only `tools/call` permits a document hash.
 
 For each `tools/call`, pass that request's returned identity and parameters to `door.call`. Run
 the tool named by `call.tool` on `call.document` and `call.arguments`. A write runs on the
-approved arguments, even when the caller supplied different ones.
+approved arguments, even when the caller supplied different ones; `call.signed_arguments` is
+the exact string they were approved as.
+
+If your tool runs somewhere apart from where you called `door.call`, keep the `Call` for the
+request and call `door.recheck(call, tool)` right before the tool runs, before it takes a key or
+calls another service. It is the same check of the operation, and it refuses any tool but the
+one the call named.
 
 In your erasure handler, call `door.erasure` alone with the credential and the original body
 bytes.
@@ -96,7 +108,9 @@ check the token before dispatch and pass the accepted bytes to the framework unc
 body names none), and whether its `params._meta` is an explicit null.
 
 For FastMCP, copy `behind_the_door` together with its HTTP middleware, bearer verifier and tool
-middleware. They work in this order:
+middleware. It takes each tool as a read or a write by the tool's own `readOnlyHint`, and is not
+built when a tool does not set it, or says it only reads and is destructive. Pass the writes that
+need a person as `needs_a_person`. The middleware works in this order:
 
 1. Your `TokenVerifier`'s `get_middleware()` returns the body limit and the method reader (one
    middleware in the example, `RequestMethod`), then `*super().get_middleware()`.
@@ -121,20 +135,39 @@ middleware after its bearer check.
   Each Space carries its `settings` block for your server. The package checks only that it is
   strict JSON: what the keys mean and open, and whether their values are valid, is yours. Spaces off (`Off`) and a call Daimon could not place (`Unplaced`) open no Space and no
   history.
-- **Which history it reads.** `place.history` lists the whole rooms and every thread whose
-  history may show (`open_threads`). Read no other thread, even one your own copy of the chat
-  says is public under a listed room: a thread Daimon does not list stays closed.
-- **Who asked.** `call.document.caller.person.account` is the one id to key a person's saved
-  data by. `person.email` is their company email address, only when Daimon's identity import
-  tied it to the account (`person.email_how` is then `"imported"`). Only then may a tool act as
-  this person in another service, and your own checks of that service still apply. When both
-  are `None`, refuse what needs the person's own account elsewhere and run the rest.
+- **Which history it reads.** `place.history` lists the whole rooms, the threads Daimon shut
+  (`closed_threads`) and the threads it opened (`open_threads`). Any other thread stays closed
+  when `unlisted_threads` is `"closed"`. When it is `"public_only"`, show such a thread only if
+  your own copy of the chat recorded it as a public thread whose parent is a listed room; a
+  thread whose type or parent you do not know stays closed. The contract gives the full order.
+- **How the call came in.** `call.document.caller` is a person asking in chat (`LiveCaller`),
+  their own client (`PersonalCaller`), a routine, timer or workflow that may act
+  (`UnattendedCaller`), one that only reads (`ObserverCaller`), or an origin Daimon cannot verify
+  (`AgentCaller`). Each has `entry` and `attended`. Only some name a person: a routine in a room
+  names nobody, so open no personal key, credential or source without a person and a private
+  place.
+- **Who asked.** `person.account` is the one id to key a person's saved data by. `person.email` is their
+  company email address, only when Daimon's identity import tied it to the account
+  (`person.email_how` is then `"imported"`). Only then may a tool act as this person in another
+  service, and your own checks of that service still apply. When both are `None`, refuse what
+  needs the person's own account elsewhere and run the rest. `person.github_id` is reserved:
+  Daimon sends `None`.
+- **How a write was approved.** `call.document.operation` is a `CardWrite` (a person pressed a
+  card) or a `GateOff` (Daimon let it run without asking, `by` saying why: `operator`, `rule`,
+  `admin` or `routine`). The package has already checked that it fits the tool.
 - **What only staff may see in a shared room.** `place.all_readers_internal` is `True` only in
   a room of a Space attached to your server where Daimon found that every reader is staff. Keep
   data meant only for staff in shared rooms behind it. `False` closes only that data, and `True`
   opens nothing by itself. A private place always carries `False`: what the person may see there
   follows your separate rules for private answers, never this flag.
   `place.reader_emails` is reserved: Daimon sends `None`, and it grants nothing.
+- **What the asker could see privately.** In a shared room, `place.own` may hold the Spaces and
+  history the asker's own direct message would open. It opens nothing in the room's answer. Use
+  it only to set `result._meta["daimon/withheld"] = True` when a matching item open to them
+  privately was left out, without its title, link, count or source.
+- **Whether private chat was searched.** On a private read, `place.private_coverage` is
+  `"checked"`, or why not (`"unsupported"`, `"unlinked"`, `"stale"`, each with no chat history
+  opened). Tell the person which, rather than an empty result.
 - **What a write answers.** A receipt only, built with `write_result`. When you cannot tell
   whether a write went through, answer `outcome="unconfirmed"`.
 
