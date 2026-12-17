@@ -178,6 +178,7 @@ async def test_a_workspace_that_names_no_space_opens_its_one_space_to_everyone(
         ("on", "north", True),
         ("on", "south", False),  # a Space of another role
         ("off", "north", False),  # nothing says who belongs, so no one
+        ("on", "gone", False),  # a Space that no longer exists
     ],
 )
 async def test_a_space_share_reaches_only_its_members_and_only_where_spaces_can_say_so(

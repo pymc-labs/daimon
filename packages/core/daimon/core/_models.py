@@ -8319,7 +8319,7 @@ class ConnectionShare(Base):
     """Who may reach a connection, or an agent: everyone, one person or a Space. A share
     waits (`pending`) until an admin approves it. `agent_id` is the hub's derived id for an
     agent, not a column of any table. A share to a Space that no longer exists grants
-    nothing. Erasure deletes the shares made to a person."""
+    nothing, until a Space of that name returns. Erasure deletes the shares made to a person."""
 
     __tablename__ = "connection_shares"
     __table_args__ = (
