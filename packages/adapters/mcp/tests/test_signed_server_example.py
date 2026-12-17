@@ -56,8 +56,10 @@ NOTES = [
 CHECK_FAILED = "Nothing was done: Daimon's signed call could not be checked."
 NOT_APPROVED = "Nothing changed: this change was not approved as sent."
 
-Answer = tuple[int, dict[str, Any] | None, list[dict[str, Any]]]
-"""What a replay ends in: the HTTP status, the JSON-RPC answer, and what each write ran on."""
+Ran = list[tuple[str, dict[str, Any]]]
+Answer = tuple[int, dict[str, Any] | None, Ran]
+"""What a replay ends in: the HTTP status, the JSON-RPC answer, and each tool its last request
+ran, read or write, with what it ran on."""
 
 
 def _load(name: str) -> ModuleType:
@@ -73,20 +75,24 @@ def _clock(fixture: dict[str, Any]) -> Callable[[], float]:
     return lambda: float(fixture["verify_at"])
 
 
-def _plain(fixture: dict[str, Any]) -> tuple[ModuleType, list[dict[str, Any]]]:
+def _plain(fixture: dict[str, Any]) -> tuple[ModuleType, Ran]:
     """The plain example, set up as the examples' server: its name, workspace, tools and notes."""
     module = _load("signed_server")
-    ran: list[dict[str, Any]] = []
+    ran: Ran = []
+
+    def read(document: Any, arguments: dict[str, Any]) -> Any:
+        ran.append(("records_search", arguments))
+        return module.search_notes(document, arguments)
 
     def write(document: object, arguments: dict[str, Any]) -> dict[str, Any]:
-        ran.append(arguments)
+        ran.append(("records_add", arguments))
         return write_result("Added record 7.")
 
     vars(module).update(
         NAME=fixture["server_name"],
         WORKSPACE=fixture["workspace"],
         TOOLS={
-            "records_search": (module.search_notes, True, {}),
+            "records_search": (read, True, {}),
             "records_add": (write, False, {}),
         },
         NOTES=list(NOTES),
@@ -109,6 +115,7 @@ def _replay_plain(fixture: dict[str, Any], times: int) -> Answer:
     module, ran = _plain(fixture)
     for _ in range(times - 1):
         _send_plain(module, fixture)
+    ran.clear()
     return (*_send_plain(module, fixture), ran)
 
 
@@ -116,13 +123,14 @@ def _replay_fastmcp(fixture: dict[str, Any], times: int) -> Answer:
     """The request through the FastMCP example's real HTTP app, with the examples' tools."""
     module = _load("fastmcp_server")
     vars(module)["NOTES"] = list(NOTES)
-    ran: list[dict[str, Any]] = []
+    ran: Ran = []
 
     def records_search(query: str) -> str:
+        ran.append(("records_search", {"query": query}))
         return module.search_notes()
 
     def records_add(table: str, values: list[dict[str, str]]) -> Any:
-        ran.append({"table": table, "values": values})
+        ran.append(("records_add", {"table": table, "values": values}))
         return module.receipt("Added record 7.")
 
     tools = [
@@ -139,7 +147,9 @@ def _replay_fastmcp(fixture: dict[str, Any], times: int) -> Answer:
         clock=_clock(fixture),
     )
     request = (fixture["token"], fixture["request_body"])
-    status, body = _post(server, [request] * times)[-1]
+    _post(server, [request] * (times - 1))
+    ran.clear()
+    ((status, body),) = _post(server, [request])
     return status, body, ran
 
 
@@ -188,8 +198,7 @@ def test_every_example_request_gets_the_answer_the_contract_gives(
     sent_twice = expected.get("sent_twice", False)
     status, body, ran = replay(fixture, 2 if sent_twice else 1)
     if expected["outcome"] == "refused":
-        # `ran` records writes; the example sent twice is a read, so its first send adds none.
-        assert ran == [], "a refused call runs nothing"
+        assert ran == [], "a refused request runs no tool, read or write"
         if expected["stage"] == "door":
             assert status == 401, "a refused token is a 401 and no data"
             return
@@ -198,6 +207,7 @@ def test_every_example_request_gets_the_answer_the_contract_gives(
         assert body["result"] == {"content": [{"type": "text", "text": text}], "isError": True}
         return
     assert status == 200 and body is not None
+    assert ran == [(expected["tool"], expected["arguments"])], "it ran once, on what it says"
     result = body["result"]
     if expected["tool"] == "records_search":
         text = result["content"][0]["text"]
@@ -206,7 +216,6 @@ def test_every_example_request_gets_the_answer_the_contract_gives(
         assert ("Beta only" in text) == ("beta" in opened), (expected, text)
         assert "Not opened" not in text and result["isError"] is False
         return
-    assert ran == [expected["arguments"]], "it ran once, on the signed string"
     assert result == {"content": [{"type": "text", "text": "Added record 7."}], "isError": False}
 
 
@@ -359,6 +368,18 @@ def test_each_example_runs_its_own_read_and_its_own_write_only_on_its_approval(
     )
     assert no_text["isError"] is True, "a note without its text is refused"
     assert [note["text"] for note in module.NOTES][2:] == ["Call back on Monday."], "one note added"
+
+
+@EXAMPLES_OWN
+def test_each_example_takes_one_bearer_prefix_only(
+    example: Example, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CONTRACT section 2: a token is bare or after one `Bearer`. FastMCP takes one prefix off
+    before the door sees the rest, so its example hands the door the header as sent."""
+    _, serve = example(monkeypatch)
+    for spelled, status in (("{}", 200), (" {}", 200), ("Bearer {}", 401), ("bearer {}", 401)):
+        answers = serve(_lifecycle([spelled.format(_token())]))  # sent after its own "Bearer "
+        assert [answered for answered, _ in answers] == [status], spelled
 
 
 LIFECYCLE = [

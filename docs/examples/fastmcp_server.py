@@ -83,7 +83,8 @@ class DoorAuth(TokenVerifier):
 
     async def verify_token(self, token: str) -> AccessToken | None:
         try:
-            identity = await self.door.token(token, METHOD.get())
+            # FastMCP took one "Bearer " off the header; the door reads the header as sent.
+            identity = await self.door.token(f"Bearer {token}", METHOD.get())
         except Refused:
             return None
         # No `expires_at`: the door has checked `exp` against its own clock.

@@ -6,8 +6,8 @@ package what it would accept."""
 
 from __future__ import annotations
 
-import json
 import sys
+from collections.abc import Callable
 from types import MappingProxyType
 from typing import Any
 
@@ -136,46 +136,64 @@ def _history(**change: Any) -> dict[str, Any]:
     return _placed(history=history)
 
 
-@pytest.mark.parametrize(
-    "wire",
-    [
-        _placed(kind="private"),
-        _placed(kind="private", room=None, thread="t-1"),
-        _placed(room=None),
-        _placed(kind="outside", room=None, spaces=[]),
-        _placed(thread="room-1"),
-        _placed(kind="outside"),
-        _placed(spaces=[{"name": "a", "settings": {}}, {"name": "a", "settings": {}}]),
-        _placed(spaces=[{"name": "*", "settings": {}}]),
-        _placed(spaces=[{"name": "", "settings": {}}]),
-        _placed(spaces=[{"name": "two words", "settings": {}}]),
-        _placed(room="room 1"),
-        _placed(room=""),
-        _placed(thread="t\u200b1"),
-        _history(rooms=["chat:w"]),
-        _history(rooms=["chat:w:"]),
-        _history(rooms=["chat:w:r:x"]),
-        _history(rooms=["chat:w:r", "chat:w:r"]),
-        _history(closed_threads=["chat:w:t"], open_threads=["chat:w:t"]),
-        _placed(kind="team"),
-        {**_valid(), "server": ""},
-        {**_valid(), "caller": {"kind": "routine", "person": {"account": ACCOUNT}}},
-        {**_valid(), "caller": {"kind": "live", "person": {"account": ACCOUNT.upper()}}},
-        {**_valid(), "caller": {"kind": "live", "person": {"account": "{" + ACCOUNT + "}"}}},
-        {**_valid(), "caller": {"kind": "live", "person": {"account": ACCOUNT.replace("-", "")}}},
-        {**_valid(), "caller": {"kind": "live", "person": {"account": "chat:1"}}},
-        {**_valid(), "operation": {"kind": "authorized_write", "id": "p", "op": DIGEST}},
-        {**_valid(), "operation": {"kind": "card_write", "id": "", "op": DIGEST}},
-        {**_valid(), "operation": {"kind": "card_write", "id": "p", "op": "A" * 42}},
-        {**_valid(), "operation": {"kind": "card_write", "id": "p", "op": "A" * 42 + "="}},
-        {**_valid(), "operation": {"kind": "read", "id": "p"}},
-        _valid(outcome="off", spaces=[]),
-        _valid(outcome="unplaced", evidence="later"),
-        _valid(outcome="unreadable", retryable=0),
-        _valid(outcome="closed"),
-    ],
-    ids=lambda wire: json.dumps(wire)[-120:],
-)
+IMPOSSIBLE: dict[str, dict[str, Any]] = {
+    "private-with-a-room": _placed(kind="private"),
+    "private-with-a-thread": _placed(kind="private", room=None, thread="t-1"),
+    "space-without-a-room": _placed(room=None),
+    "outside-without-a-room": _placed(kind="outside", room=None, spaces=[]),
+    "thread-is-its-room": _placed(thread="room-1"),
+    "outside-with-a-space": _placed(kind="outside"),
+    "a-space-twice": _placed(spaces=[{"name": "a", "settings": {}}, {"name": "a", "settings": {}}]),
+    "space-named-star": _placed(spaces=[{"name": "*", "settings": {}}]),
+    "space-named-empty": _placed(spaces=[{"name": "", "settings": {}}]),
+    "space-name-with-a-space": _placed(spaces=[{"name": "two words", "settings": {}}]),
+    "room-with-a-space": _placed(room="room 1"),
+    "room-empty": _placed(room=""),
+    "thread-with-a-hidden-character": _placed(thread="t\u200b1"),
+    "history-key-two-parts": _history(rooms=["chat:w"]),
+    "history-key-empty-part": _history(rooms=["chat:w:"]),
+    "history-key-four-parts": _history(rooms=["chat:w:r:x"]),
+    "history-key-twice": _history(rooms=["chat:w:r", "chat:w:r"]),
+    "thread-closed-and-open": _history(closed_threads=["chat:w:t"], open_threads=["chat:w:t"]),
+    "unknown-place-kind": _placed(kind="team"),
+    "server-empty": {**_valid(), "server": ""},
+    "routine-caller": {**_valid(), "caller": {"kind": "routine", "person": {"account": ACCOUNT}}},
+    "account-upper-case": {
+        **_valid(),
+        "caller": {"kind": "live", "person": {"account": ACCOUNT.upper()}},
+    },
+    "account-in-braces": {
+        **_valid(),
+        "caller": {"kind": "live", "person": {"account": "{" + ACCOUNT + "}"}},
+    },
+    "account-without-dashes": {
+        **_valid(),
+        "caller": {"kind": "live", "person": {"account": ACCOUNT.replace("-", "")}},
+    },
+    "account-not-a-uuid": {**_valid(), "caller": {"kind": "live", "person": {"account": "chat:1"}}},
+    "unknown-operation": {
+        **_valid(),
+        "operation": {"kind": "authorized_write", "id": "p", "op": DIGEST},
+    },
+    "card-without-id": {**_valid(), "operation": {"kind": "card_write", "id": "", "op": DIGEST}},
+    "card-digest-short": {
+        **_valid(),
+        "operation": {"kind": "card_write", "id": "p", "op": "A" * 42},
+    },
+    "card-digest-padded": {
+        **_valid(),
+        "operation": {"kind": "card_write", "id": "p", "op": "A" * 42 + "="},
+    },
+    "read-with-an-id": {**_valid(), "operation": {"kind": "read", "id": "p"}},
+    "off-with-spaces": _valid(outcome="off", spaces=[]),
+    "unplaced-unknown-evidence": _valid(outcome="unplaced", evidence="later"),
+    "unreadable-retryable-number": _valid(outcome="unreadable", retryable=0),
+    "unknown-outcome": _valid(outcome="closed"),
+}
+"""Section 3's impossible combinations and malformed identifiers, one document each."""
+
+
+@pytest.mark.parametrize("wire", IMPOSSIBLE.values(), ids=IMPOSSIBLE.keys())
 def test_an_impossible_or_malformed_document_is_refused(wire: dict[str, Any]) -> None:
     """Section 3's combinations and identifiers: a private place has no room or thread, a room
     place needs its room, a thread is not its room, outside opens no Space, a Space is named
@@ -255,49 +273,50 @@ def test_each_kind_of_document_is_read_whole() -> None:
 PERSON = LiveCaller(Person(ACCOUNT))
 
 
-@pytest.mark.parametrize(
-    "make",
-    [
-        lambda: Person("not-a-uuid"),
-        lambda: Person(7),
-        lambda: LiveCaller(ACCOUNT),
-        lambda: CardWrite("", DIGEST),
-        lambda: CardWrite("p", 7),
-        lambda: Space("*"),
-        lambda: Space(7),
-        lambda: Space("alpha", "folders"),
-        lambda: Space("alpha", {"n": float("nan")}),
-        lambda: Space("alpha", {"n": float("inf")}),
-        lambda: Space("alpha", {1: "x"}),
-        lambda: Space("alpha", {"pair": (1, 2)}),
-        # More digits than this interpreter reads or writes a JSON integer with, when it has a
-        # limit:
-        *([lambda: Space("alpha", {"n": 10**LIMIT})] if LIMIT else []),
-        # A string or key with no UTF-8 bytes (an unpaired surrogate):
-        lambda: Space("alpha", {"k": "\ud800"}),
-        lambda: Space("alpha", {"\udc00": 1}),
-        lambda: Space("alpha", {"k": [{"k": "a\udfffb"}]}),
-        lambda: Space("alpha", {"when": object()}),
-        lambda: History(closed_threads=("a:b:c",), open_threads=("a:b:c",)),
-        lambda: History(rooms=["a:b:c"]),
-        lambda: History(rooms=("a:b",)),
-        lambda: History(rooms=(7,)),
-        lambda: Unreadable(1),
-        lambda: Unreadable("yes"),
-        lambda: Unplaced("later"),
-        lambda: Placed("private", "room-1", None),
-        lambda: Placed("outside", "room-1", None, (Space("alpha"),)),
-        lambda: Placed("team", "room-1", None),
-        lambda: Placed("space", 7, None),
-        lambda: Placed("space", "room-1", None, [Space("alpha")]),
-        lambda: Placed("space", "room-1", None, ("alpha",)),
-        lambda: Placed("space", "room-1", None, history={"rooms": []}),
-        lambda: Document("", PERSON, Read(), Off()),
-        lambda: Document(NAME, ACCOUNT, Read(), Off()),
-        lambda: Document(NAME, PERSON, "read", Off()),
-        lambda: Document(NAME, PERSON, Read(), "off"),
-    ],
-)
+BUILT_WRONG: dict[str, Callable[[], object]] = {
+    "person-not-a-uuid": lambda: Person("not-a-uuid"),
+    "person-number": lambda: Person(7),
+    "live-caller-from-text": lambda: LiveCaller(ACCOUNT),
+    "card-without-id": lambda: CardWrite("", DIGEST),
+    "card-digest-number": lambda: CardWrite("p", 7),
+    "space-named-star": lambda: Space("*"),
+    "space-name-number": lambda: Space(7),
+    "settings-text": lambda: Space("alpha", "folders"),
+    "settings-nan": lambda: Space("alpha", {"n": float("nan")}),
+    "settings-infinity": lambda: Space("alpha", {"n": float("inf")}),
+    "settings-number-key": lambda: Space("alpha", {1: "x"}),
+    "settings-tuple": lambda: Space("alpha", {"pair": (1, 2)}),
+    # More digits than this interpreter reads or writes a JSON integer with, when it has a
+    # limit:
+    **({"settings-long-integer": lambda: Space("alpha", {"n": 10**LIMIT})} if LIMIT else {}),
+    # A string or key with no UTF-8 bytes (an unpaired surrogate):
+    "settings-surrogate": lambda: Space("alpha", {"k": "\ud800"}),
+    "settings-surrogate-key": lambda: Space("alpha", {"\udc00": 1}),
+    "settings-nested-surrogate": lambda: Space("alpha", {"k": [{"k": "a\udfffb"}]}),
+    "settings-not-json": lambda: Space("alpha", {"when": object()}),
+    "history-closed-and-open": lambda: History(closed_threads=("a:b:c",), open_threads=("a:b:c",)),
+    "history-rooms-list": lambda: History(rooms=["a:b:c"]),
+    "history-key-two-parts": lambda: History(rooms=("a:b",)),
+    "history-key-number": lambda: History(rooms=(7,)),
+    "unreadable-retryable-number": lambda: Unreadable(1),
+    "unreadable-retryable-text": lambda: Unreadable("yes"),
+    "unplaced-unknown-evidence": lambda: Unplaced("later"),
+    "private-with-a-room": lambda: Placed("private", "room-1", None),
+    "outside-with-a-space": lambda: Placed("outside", "room-1", None, (Space("alpha"),)),
+    "unknown-place-kind": lambda: Placed("team", "room-1", None),
+    "room-number": lambda: Placed("space", 7, None),
+    "spaces-list": lambda: Placed("space", "room-1", None, [Space("alpha")]),
+    "space-as-text": lambda: Placed("space", "room-1", None, ("alpha",)),
+    "history-as-mapping": lambda: Placed("space", "room-1", None, history={"rooms": []}),
+    "server-empty": lambda: Document("", PERSON, Read(), Off()),
+    "caller-as-text": lambda: Document(NAME, ACCOUNT, Read(), Off()),
+    "operation-as-text": lambda: Document(NAME, PERSON, "read", Off()),
+    "place-as-text": lambda: Document(NAME, PERSON, Read(), "off"),
+}
+"""Values Daimon cannot build: each record refuses what the reader refuses."""
+
+
+@pytest.mark.parametrize("make", BUILT_WRONG.values(), ids=BUILT_WRONG.keys())
 def test_daimon_cannot_build_a_document_the_receiver_would_refuse(make: Any) -> None:
     """The rules are kept when a record is made, by the same checks the reader uses, so the
     signer and the reader share them: a value of the wrong type, a settings block that is not a
