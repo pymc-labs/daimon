@@ -1333,7 +1333,7 @@ async def run_dm_routine(
     bills. `requester_org` is the owner's standing at this fire, so an owner who lost the
     internal role starts no private turn. Nothing is posted here: the caller queues the
     final output. Built-ins stay off unless `sandbox` is an operator's agent-level opt-in
-    the session matches. With `relay` and `open_dm` (a server signs DM routines), the
+    the session matches. With `relay` and `open_dm` (a deployment with a signed server), the
     owner's DM is opened, sending nothing, and bound into the turn's relay credential
     (`_with_owner_dm`).
     """
@@ -1378,7 +1378,7 @@ async def run_dm_watch(
     owner has a DM turn running, which may be waiting on an approval card, it
     raises `SessionBusyError` so the report is offered again later.
 
-    With `open_dm` (a server signs DM watch reports), the owner's DM is opened after
+    With `open_dm` (a deployment with a signed server), the owner's DM is opened after
     admission, sending nothing, and bound into the turn's relay credential, so the relay
     can sign the report's `wake` with that DM (`DmRoutineRelay.watch_report`).
     """

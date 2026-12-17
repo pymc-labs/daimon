@@ -113,11 +113,11 @@ The token carries these claims:
 | `room` | on Discord, with `channel`: the kind of place the answer goes to |
 | `room`, where `spaces` is On | for a running Discord turn that a person's own message started, in a room, thread, DM or held session: the room's kind from Spaces, or `contained` where Spaces cannot place the call. A DM held to a room signs that room's kind. Any other DM is `dm` only for a member of a Space, or for anyone while the access policy names no Space |
 | `room`, when reading `spaces` fails | for that same turn: `contained`, without an admin's team mark. Other calls sign `room` as without Spaces |
-| `routine` | with `"routine_claims": true`: the routine whose run posts to `channel` |
-| `wake` | with `"wake_claims": true`: why a call with no new message runs |
+| `routine` | the routine whose run posts to `channel` |
+| `wake` | why a call with no new message runs |
 | `rev`, `routine_name` | with `routine`: a hash of its prompt, owner, agent name and destination (none while paused), and its name |
 | `owner` | with a channel or thread `routine`, or a workflow's agent step: the routine's owner or the person the run is for, not an asker |
-| `chat` | with `"agent_chat_claims": true`: `agent`, in [an agent chat](unattended.md#an-agent-chat) |
+| `chat` | `agent`, in [an agent chat](unattended.md#an-agent-chat) |
 
 Without Spaces, `room` is `dm` for a DM. In a room it is `contained` or `narrow` as
 [Rooms with outside people](outside-people.md#contained-and-narrow-rooms) defines them,
@@ -129,37 +129,28 @@ When Daimon opens a thread for its answer, `room` judges that thread while `chan
 the message's channel; a new public thread reads as its channel. A routine that posts to a
 thread Daimon has not sorted yet, such as an archived one, signs `narrow`.
 
-On a server with `"routine_claims": true`, a routine run that posts
-to a Discord room carries `routine`, that room as `channel`, its `room` and its `owner`
-while that run is live. A DM run needs
-[`dm_routine_claims`](unattended.md#a-routine-in-its-owners-dm) too. Update all Daimon
-processes together. Agent chat and outsiders name no person.
+Every signed server gets each claim that applies to a call, so it must ignore claims it
+does not use. A live routine run posting to a Discord room signs `routine`, `channel`,
+`room` and `owner`. A run in its owner's DM signs
+[as the owner](unattended.md#a-routine-in-its-owners-dm). Outsiders name no person.
 
 <!-- knowledge: web -->
 The web app's tool list names no person either.
 <!-- /knowledge -->
 
-On a server with `"wake_claims": true`, Daimon signs `wake` only for these turns:
+Daimon signs `wake` only for these turns:
 
 | Turn | `wake` | Signed with it |
 | --- | --- | --- |
-| A person's turn that is still running | `turn` | `sub`, `channel`, `msg` and `room`, as without the setting |
+| A person's turn that their own message started, while it runs and holds its session's grant, from its first call | `turn` | `sub`, `channel`, `msg` and `room` |
 | A queued turn that runs in its own thread, or a watch report in the new thread it opened | its reason: `timer`, `watch_fired`, `watch_report`, `job_finished`, `task_handoff`, `private_input_applied`, `github_access_ready` or `confirmed_call` | that thread as `channel`, its `room` judged as for a routine, no `sub` or `msg` |
-| A watch report in its owner's DM, with `dm_routine_claims` too | `watch_report` | the owner as `sub`, their DM as `channel`, `room: dm`, no `msg` |
-| A helper, a timer in a DM or channel, a sender from another organisation | none | what it signs without the setting |
+| A watch report in its owner's DM | `watch_report` | the owner as `sub`, their DM as `channel`, `room: dm`, no `msg` |
+| A person's turn without that grant, a helper, a timer in a DM or channel, a sender from another organisation | none | its other claims only |
 
-The settings are independent: `wake_claims` allows calls with no new message even with
-`routine_claims` off:
-
-| `routine_claims` | `wake_claims` | Calls with no new message the server can tell apart |
-| --- | --- | --- |
-| off | off | none |
-| on | off | routine runs |
-| off | on | running turns and queued turns in their thread |
-| on | on | all three |
-
-Update the server first, then all Daimon processes together, then turn `wake_claims` on;
-turn it off before rolling the server back. A call with `wake` never writes.
+A claim describes the caller and grants nothing. Daimon refuses no call, writes
+included, for its claims. The server decides what each caller may read,
+write or list; [Upgrade a signed server](unattended.md#upgrade-a-signed-server) shows
+which calls carry different claims.
 
 Without `workspaces`, every workspace's agents reach the server. Request bodies over 4 MiB
 are refused.
@@ -218,8 +209,9 @@ keys are removed under `_meta` of every method, not only tool calls.
 
 `"agent_chat"` carries no `requester_conversation` or wake link. Daimon sends it
 only to a server with `"agent_chat_requester": true`, off by default. Agent,
-coding and CLI keys name nobody. So does the turn after a send that failed with
-a server error, and an older conversation's first turn (logged as
+coding and CLI keys name nobody. So does a send while another turn still runs,
+the turn after a send that failed with a server error or timed out, and an older
+conversation's first turn (the last two logged as
 `agent_chat.requester_withheld`). Turn the option on only once every process
 runs this release: older ones send without clearing the record.
 

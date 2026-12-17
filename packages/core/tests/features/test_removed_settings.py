@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import pytest
-from daimon.core.config import FeatureEnvSettings, load_settings
+from daimon.core.config import FeatureEnvSettings, Settings, load_settings
 from daimon.core.defaults.loader import load_agent_specs
 from daimon.core.features.registry import FEATURES
 from daimon.core.features.removed import REMOVED_FEATURE_KEYS
@@ -175,6 +176,117 @@ async def test_a_stored_value_of_a_removed_switch_changes_nothing(
     assert after.features == before.features
     listed = {view.spec.key for view in await read_features(db_session_factory, settings, place)}
     assert not REMOVED_FEATURE_KEYS & listed
+
+
+# The per-server claim settings a deploy file may still carry. Named here, not taken from the
+# removed list, so dropping one from it fails a case.
+_OLD_SERVER_KEYS = ("routine_claims", "wake_claims", "dm_routine_claims", "agent_chat_claims")
+_SIGNED = {
+    "name": "tools",
+    "url": "https://tools.example.com/mcp",
+    "issuer": "i",
+    "audience": "https://tools.example.com",
+}
+_BEARER = {
+    "name": "internal",
+    "url": "https://internal.example.com/mcp",
+    "auth": "bearer",
+    "workspaces": ["discord:1"],
+    "agents": ["Helper"],
+    "requester_meta": True,
+}
+_HINT = (
+    "These keys have no effect: every signed server gets these claims. "
+    "Delete them; Daimon 0.5.0 refuses them."
+)
+
+
+def _servers_warned(logs: Sequence[Mapping[str, object]]) -> list[Mapping[str, object]]:
+    return [entry for entry in logs if entry["event"] == "settings.removed_variable_ignored"]
+
+
+def _load_servers(
+    monkeypatch: pytest.MonkeyPatch, servers: list[dict[str, object]]
+) -> tuple[Settings, list[Mapping[str, object]]]:
+    monkeypatch.setenv("DAIMON_MCP_IDENTITY__SERVERS", json.dumps(servers))
+    if any(server.get("auth") == "bearer" for server in servers):
+        monkeypatch.setenv("DAIMON_MCP_IDENTITY__BEARERS", json.dumps({"internal": "k-1"}))
+    with capture_logs() as logs:
+        settings = load_settings(_env_file=None)
+    return settings, _servers_warned(logs)
+
+
+@pytest.mark.parametrize("value", [True, False])
+@pytest.mark.parametrize("key", _OLD_SERVER_KEYS)
+@pytest.mark.parametrize("server", [_SIGNED, _BEARER], ids=["signed", "bearer"])
+def test_legacy_claim_keys_are_accepted_ignored_and_not_serialized(
+    server: dict[str, object], key: str, value: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deploy file that still sets a former claim setting loads with one warning naming
+    the server and the key, and lists the same server as one without it: true and false
+    sign alike, and the key is in no settings output."""
+    clean, quiet = _load_servers(monkeypatch, [server])
+    old, warned = _load_servers(monkeypatch, [{**server, key: value}])
+    assert old.mcp_identity == clean.mcp_identity and quiet == [], "the same servers"
+    assert warned == [
+        {
+            "event": "settings.removed_variable_ignored",
+            "log_level": "warning",
+            "variable": "DAIMON_MCP_IDENTITY__SERVERS",
+            "fields": {server["name"]: [key]},
+            "hint": _HINT,
+        }
+    ], "one warning per load, with no value in it"
+    assert key not in old.mcp_identity.model_dump_json(), "never written back"
+    assert key not in json.dumps(type(old.mcp_identity).model_json_schema()), "nor documented"
+
+
+def test_legacy_claim_keys_on_several_servers_warn_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every old key of every entry is named in the one warning, by server."""
+    _, warned = _load_servers(
+        monkeypatch,
+        [{**_SIGNED, **dict.fromkeys(_OLD_SERVER_KEYS, True)}, {**_BEARER, "wake_claims": 0}],
+    )
+    assert [entry["fields"] for entry in warned] == [
+        {"tools": sorted(_OLD_SERVER_KEYS), "internal": ["wake_claims"]}
+    ]
+
+
+def test_last_claim_enabled_server_can_be_removed_without_losing_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Removing the last entry that still turns the old settings on leaves the plain signed
+    server as it was, and every deployment-wide choice that follows signing: opening the
+    owner's DM, binding a run's destination and fire, and an agent chat's grant and driver.
+    The relay's side is `test_signed_identity_is_independent_of_other_server_entries`."""
+    plain: dict[str, object] = {**_SIGNED}
+    old: dict[str, object] = {
+        **_SIGNED,
+        "name": "records",
+        "url": "https://records.example.com/mcp",
+        **dict.fromkeys(_OLD_SERVER_KEYS, True),
+    }
+    before, _ = _load_servers(monkeypatch, [old, plain])
+    after, warned = _load_servers(monkeypatch, [plain])
+
+    def choices(settings: Settings) -> tuple[bool, bool, bool]:
+        identity = settings.mcp_identity
+        return (
+            identity.needs_signing_key,
+            identity.names_agent_chat_requester,
+            identity.names_requester,
+        )
+
+    assert list(after.mcp_identity.servers) == list(before.mcp_identity.servers)[1:]
+    assert (choices(before), choices(after), warned) == ((True, True, False),) * 2 + ([],)
+
+
+@pytest.mark.parametrize("key", ["web_claims", "watch_claims", "Routine_Claims", "routine_claim"])
+def test_unknown_server_fields_are_still_refused(key: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the four former keys are let through; any other unknown key stops startup."""
+    monkeypatch.setenv("DAIMON_MCP_IDENTITY__SERVERS", json.dumps([{**_SIGNED, key: True}]))
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        load_settings(_env_file=None)
 
 
 def test_agent_spec_drops_a_removed_feature_with_a_warning() -> None:

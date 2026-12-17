@@ -3413,7 +3413,7 @@ async def test_identity_relay_gets_a_vault_of_the_sessions_own_mounted_first(
         ({"agent_chat": True, "relay_chat_grant": True}, False, False),
         ({"relay_chat_grant": True, "relay_session_key": uuid.uuid4()}, True, False),
     ],
-    ids=["agent-chat", "setting-off", "no-grant", "chat-session"],
+    ids=["agent-chat", "no-signed-server", "no-grant", "chat-session"],
 )
 async def test_only_a_new_agent_chat_binds_its_grant_alone_where_a_server_signs_agent_chats(
     monkeypatch: pytest.MonkeyPatch,

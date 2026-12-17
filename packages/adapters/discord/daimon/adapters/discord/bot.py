@@ -4611,9 +4611,9 @@ class DaimonBot(commands.Bot):
 
     def _watch_report_dm_opener(self, owner: str) -> Callable[[], Awaitable[str]] | None:
         """How a DM watch report opens its owner's DM before its turn, sending nothing, when
-        a signed server reads for such reports (`names_dm_watch_report`); None otherwise."""
+        any server is signed (`needs_signing_key`); None otherwise."""
         settings = self.runtime.settings
-        if settings.discord is None or not settings.mcp_identity.names_dm_watch_report:
+        if settings.discord is None or not settings.mcp_identity.needs_signing_key:
             return None
         from daimon.core.discord_membership import open_discord_dm
 

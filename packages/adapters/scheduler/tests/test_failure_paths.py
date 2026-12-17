@@ -268,15 +268,18 @@ async def test_a_dm_routine_fire_passes_the_owners_current_standing(
     assert seen == [standing]
 
 
-@pytest.mark.parametrize("case", ["live", "off", "no_execution", "other_routine"])
+@pytest.mark.parametrize(
+    "case", ["live", "bearer_only", "no_servers", "no_execution", "other_routine"]
+)
 async def test_a_dm_routine_fire_binds_its_live_execution_and_opens_the_owners_dm(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     case: str,
 ) -> None:
-    """With dm_routine_claims on, inside this routine's own execution, the fire passes the
-    relay (routine, owner, execution, revision) and an opener that only opens the DM."""
+    """With a signed server, inside this routine's own execution, the fire passes the relay
+    (routine, owner, execution, revision) and an opener that only opens the DM. A deployment
+    with only a bearer server, or with no server at all, opens nothing."""
     import uuid
 
     from daimon.core.config import (
@@ -310,19 +313,22 @@ async def test_a_dm_routine_fire_binds_its_live_execution_and_opens_the_owners_d
     )
     await set_dm_enabled(db_session, tenant_id=tenant.id, enabled=True)
     await db_session.commit()
-    server = SignedIdentityServer(
-        name="old-records",
-        url="https://old-records.example/mcp",
-        issuer="daimon",
-        audience="https://old-records.example",
-        routine_claims=True,
-        dm_routine_claims=case != "off",
-    )
+    url = "https://old-records.example/mcp"
+    server = (
+        SignedIdentityServer(
+            name="old-records", url=url, auth="bearer",
+            workspaces=frozenset({"discord:424244"}), agents=("daimon",),
+        )
+        if case == "bearer_only"
+        else SignedIdentityServer(
+            name="old-records", url=url, issuer="daimon", audience="https://old-records.example"
+        )
+    )  # fmt: skip
     settings = _make_test_settings(monkeypatch).model_copy(
         update={
             "direct_message_policies": {tenant.id: DirectMessagePolicy(mode="members")},
             "discord": DiscordSettings(bot_token=SecretStr("bot-token")),
-            "mcp_identity": McpIdentitySettings(servers=[server]),
+            "mcp_identity": McpIdentitySettings(servers=[] if case == "no_servers" else [server]),
         }
     )
     requests: list[httpx.Request] = []

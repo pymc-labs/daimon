@@ -314,21 +314,25 @@ def _relay(
     clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     sessions: async_sessionmaker[AsyncSession] | None = None,
     signer: IdentitySigner | None = None,
+    beside: tuple[SignedIdentityServer, ...] = (),
 ) -> httpx.AsyncClient:
-    """The relay route for `server`. The relay reads through `sessions` (the token check
-    through `factory`) and signs with `signer`, else with `key`."""
+    """The relay route for `server`, and for the `beside` entries of the same deployment.
+    The relay reads through `sessions` (the token check through `factory`) and signs with
+    `signer`, else with `key`."""
+    servers = {listed.name: listed for listed in (server, *beside)}
     app = Starlette()
     app.add_route(
         RELAY_ROUTE,
         build_identity_relay_route(
-            servers={server.name: server},
+            servers=servers,
             auth=DaimonJWTVerifier(secret=SECRET, sessionmaker=factory),
             sessionmaker=sessions or factory,
             tokens=signer or (IdentitySigner(key) if key is not None else None),
             bearers=bearers,
             anthropic=anthropic,
             clients={
-                server.name: httpx.AsyncClient(transport=httpx.MockTransport(upstream.handle))
+                name: httpx.AsyncClient(transport=httpx.MockTransport(upstream.handle))
+                for name in servers
             },
             clock=clock,
             turn_wait=turn_wait,
@@ -478,37 +482,6 @@ class _Listing(_Upstream):
         named = "sub" in _identity(request, self.key)
         tools = [{"name": "search"}, *([{"name": "shared_find"}] if named else [])]
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}})
-
-
-async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-) -> None:
-    """The provider lists a new session's tools as soon as the session exists, before its
-    row and its turn's grant are written, and keeps that list. Answered at once, as before,
-    the list was signed as nobody and held only the core tool; now it waits for the turn."""
-    person = await _person(committing_sessionmaker)
-    mapping_id = uuid.uuid4()
-    token = await _token(
-        committing_sessionmaker, person, RelayBinding("Agent A", mapping_id, grant="g-new")
-    )
-    key = generate_signing_key()
-    upstream = _Listing(key)
-    with structlog.testing.capture_logs() as logs:
-        async with _relay(committing_sessionmaker, upstream, key, turn_wait=SLOW) as client:
-            listing = asyncio.create_task(_post(client, token, _LIST))
-            await asyncio.sleep(0.05)  # the provider lists first
-            await _chat_session(
-                committing_sessionmaker, person, "thread-1", grant="g-new", mapping_id=mapping_id
-            )
-            response = await listing
-    assert response.status_code == 200, "answered once the turn holds the session"
-    tools = [tool["name"] for tool in response.json()["result"]["tools"]]
-    assert tools == ["search", "shared_find"], "the turn's tools, not only the core one"
-    assert _identity(upstream.requests[0], key)["msg"] == "msg-thread-1", "signed as the turn"
-    awaited = next(line for line in logs if line["event"] == "mcp_identity.turn_awaited")
-    relayed = next(line for line in logs if line["event"] == "mcp_identity.request_relayed")
-    assert relayed["method"] == "tools/list", "the line names what was relayed"
-    assert relayed["held_ms"] == awaited["waited_ms"] > 0, "and how long it was held"
 
 
 class _Catalogue(_Upstream):
@@ -1864,14 +1837,11 @@ async def test_a_credential_minted_before_the_agent_chat_binding_names_nobody(
     assert await _agent_chat_meta(db_session_factory, token, AGENT_CHAT_SERVER) == {}
 
 
-CHAT_CLAIMS_SERVER = SERVER.model_copy(update={"agent_chat_claims": True})
-
-
 async def _agent_chat_claims(
-    factory: async_sessionmaker[AsyncSession], token: str, server: SignedIdentityServer
+    factory: async_sessionmaker[AsyncSession], token: str
 ) -> dict[str, object]:
     upstream, key = _Upstream(), generate_signing_key()
-    async with _relay(factory, upstream, key, server) as client:
+    async with _relay(factory, upstream, key) as client:
         response = await _post(client, token, _FORGED)
     assert response.status_code == 200, "the call runs whoever drives it"
     return _identity(upstream.requests[0], key)
@@ -1882,7 +1852,7 @@ async def test_an_agent_chat_turn_a_signed_in_person_drives_is_signed_as_theirs_
 ) -> None:
     person = await _person(db_session_factory)
     token = await _agent_chat(db_session_factory, person, signed_in=True)
-    claims = await _agent_chat_claims(db_session_factory, token, CHAT_CLAIMS_SERVER)
+    claims = await _agent_chat_claims(db_session_factory, token)
     assert (claims["sub"], claims["ws"], claims["chat"]) == (
         "discord:user-1",
         "discord:guild-1",
@@ -1892,19 +1862,17 @@ async def test_an_agent_chat_turn_a_signed_in_person_drives_is_signed_as_theirs_
 
 
 @pytest.mark.parametrize(
-    ("signed_in", "server", "channel_id", "bound", "case"),
+    ("signed_in", "channel_id", "bound", "case"),
     [
-        (True, SERVER, None, True, "a server that has not opted in"),
-        (False, CHAT_CLAIMS_SERVER, None, True, "a turn an agent, coding or CLI key drives"),
-        (None, CHAT_CLAIMS_SERVER, None, True, "a session with no recorded driver"),
-        (True, CHAT_CLAIMS_SERVER, "chan-1", True, "a session an admin may read by its channel"),
-        (True, CHAT_CLAIMS_SERVER, None, False, "a credential minted before the binding"),
+        (False, None, True, "a turn an agent, coding or CLI key drives"),
+        (None, None, True, "a session with no recorded driver"),
+        (True, "chan-1", True, "a session an admin may read by its channel"),
+        (True, None, False, "a credential minted before the binding"),
     ],
 )
 async def test_an_agent_chat_turn_otherwise_signs_nobody(
     db_session_factory: async_sessionmaker[AsyncSession],
     signed_in: bool | None,
-    server: SignedIdentityServer,
     channel_id: str | None,
     bound: bool,
     case: str,
@@ -1915,7 +1883,7 @@ async def test_an_agent_chat_turn_otherwise_signs_nobody(
     )
     if not bound:
         token = await _token(db_session_factory, person, RelayBinding("Agent A"))
-    claims = await _agent_chat_claims(db_session_factory, token, server)
+    claims = await _agent_chat_claims(db_session_factory, token)
     assert not {"sub", "chat", "channel", "msg", "room"} & claims.keys(), case
     assert claims["agent"] == str(person.agent_id), "the agent is still named"
 
@@ -1933,9 +1901,7 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
         token = await _token(
             committing_sessionmaker, person, RelayBinding("Agent A", chat_grant=grant)
         )
-        async with _relay(
-            committing_sessionmaker, _Listing(key), key, CHAT_CLAIMS_SERVER, turn_wait=wait
-        ) as client:
+        async with _relay(committing_sessionmaker, _Listing(key), key, turn_wait=wait) as client:
             listing = asyncio.create_task(_post(client, token, _LIST))
             await asyncio.sleep(0.05)  # the provider lists first
             if signed_in is not None:
@@ -1964,4 +1930,4 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
     token = await _token(
         committing_sessionmaker, other, RelayBinding("Agent A", chat_grant="g-person")
     )
-    assert "sub" not in await _agent_chat_claims(committing_sessionmaker, token, CHAT_CLAIMS_SERVER)
+    assert "sub" not in await _agent_chat_claims(committing_sessionmaker, token)

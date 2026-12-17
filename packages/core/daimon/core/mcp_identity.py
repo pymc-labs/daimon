@@ -463,10 +463,12 @@ class IdentityClaims:
     room: str | None = None
     #: `mark` when `room` is `team` because an admin marked the room, not by its roles.
     room_by: str | None = None
-    #: The routine a run posts for, with its `channel` and `room` and never a `sub` or `msg`.
+    #: The routine a run posts for, with its `channel` and `room` and never a `msg`; with
+    #: `sub` only when it posts to its owner's DM (`room` `dm`), naming that owner.
     routine: str | None = None
     #: Why the call runs (`WakeReason`): `turn` with `sub` and `msg`, any other reason with
-    #: `channel` and `room` and no `sub` or `msg`. Never with `routine`.
+    #: `channel` and `room` and no `msg`, and with `sub` only for a watch report in its
+    #: owner's DM (`room` `dm`), naming that owner. Never with `routine`.
     wake: str | None = None
     #: With `routine` only: what a server's approval of the routine is bound to
     #: (`routine_revision`), and its name, for the server's own pages.
@@ -536,37 +538,53 @@ def caller_claims(
     routine_owner: str | None = None,
     agent_chat: bool = False,
 ) -> IdentityClaims:
-    """Claims for one relayed request.
+    """Claims for one relayed request: the one place a caller becomes its claims.
 
-    `place` is the turn the calling session itself is running, or None: a
-    routine or other headless session, a session no longer the thread's live
-    one, two turns at once in that session, or a sender from another
-    organisation. The token then names no person and no message rather than
-    guess; it still names the agent. `room` is the kind of place the turn's answer
-    goes to (`daimon.core.signed_room.turn_room`), sent only with the place's channel.
-    A room that is team by an admin's mark is signed as `team` with `room_by` `mark`.
+    Every token names the agent, and its name and workspace where known. The rest depends
+    on the caller alone, the same for every signed server. The relay
+    (`daimon.adapters.mcp.identity_relay`) signs a call by the first row whose checks pass:
 
-    `routine` names the routine a run posts for; `place` is then the room it posts to
-    (`daimon.core.signed_room.routine_room`) and `room` its kind. Such a token names no
-    person and no message, and is never signed without the room and its kind. A routine
-    posting to its owner's DM (room `dm`) names the owner as the person, with the DM
-    and no message.
+    | Caller | Also signed |
+    | --- | --- |
+    | a routine's live fire posting to a channel or thread | `routine`, `channel`, `room`, `owner` |
+    | a routine's live fire posting to its owner's DM | `routine`, `sub`, `channel`, `room: dm` |
+    | a workflow's agent step posting to a room | `workflow`, `channel`, `room`, `owner` |
+    | a private workflow step in its person's DM | `workflow`, `sub`, `channel`, `room: dm` |
+    | a person's live turn, with its grant | `sub`, `channel`, `msg`, `room`, `wake: turn` |
+    | a watch report in its owner's DM | `wake: watch_report`, `sub`, `channel`, `room: dm` |
+    | a watch firing in the watch's own thread | `wake: watch_fired`, `channel`, `room` |
+    | a watch report in the new thread its firing opened | `wake: watch_report`, `channel`, `room` |
+    | another queued turn in its own thread | `wake: <reason>`, `channel`, `room` |
+    | an agent chat a signed-in person drives, with no channel | `sub`, `chat: agent` |
+    | any other turn the session runs, with a message (fallback) | `sub`, `channel`, `msg`, `room` |
+    | the same, with no message, with a recorded channel (fallback) | `sub`, `channel`, `room` |
+    | the same, with no message and no recorded channel (fallback) | `sub` |
+    | anything else | nothing more |
 
-    `wake` says why a call with no fresh message runs: `turn` is the person's live turn
-    and keeps its `sub` and `msg`; any other reason is a continuation posting to `place`,
-    signed like a routine with that room's kind and no person or message. A watch report
-    posting to its owner's DM (room `dm`) names the owner, as a DM routine does.
+    The table is Discord's. Elsewhere no call signs `room`, and only a person's live turn
+    and the fallback rows apply. A person's live turn is one their own message started,
+    still running; with the session's grant it signs `wake: turn` from its first call, and
+    without the grant it is a fallback row. The fallback rows sign a turn the session is
+    found running from that turn's own record when no row above passes: a helper's turn,
+    or a run, report or queued turn whose fire, lease or check ended or failed while its
+    turn runs. A helper's turn records the asking turn's channel without its message, so a
+    helper answering in a DM signs `sub`, `channel` and `room: dm`. A routine or watch
+    report that Daimon runs in its owner's DM records no channel, so one that fails its
+    checks names only the owner as `sub`. Anything else is a routine's run whose fire
+    ended, a sender from another organisation, an agent chat with a channel or driven by a
+    key, or a session whose turn is not found.
 
-    `rev` and `routine_name` come only with `routine` (`routine_revision`). `workflow`,
-    `workflow_rev` and `workflow_name` name an agent step's workflow by the same rules.
-    `routine_owner`, a channel or thread routine's owner (a step's run-as person), is
-    signed as `owner`: who
-    receives a file the run makes for its owner. It never makes the owner the person
-    asking; a DM routine's owner is already `sub`.
-
-    `agent_chat` signs an agent-chat turn its signed-in person drives: that person as
-    `sub`, `chat: agent`, and no place, room, routine or wake. The server has no message
-    to check, so the caller passes it only for a driver Daimon itself established.
+    `routine` comes with its `routine_name` when it has one, and its `rev` while enabled
+    (`routine_revision`); `workflow` with `workflow_name`, and `workflow_rev` while the
+    workflow is active and the run is not a test run. `place` is
+    the turn the calling session runs, the room a run posts to or the DM it opened; None
+    when nobody can be named without a guess. `room` is that place's kind
+    (`daimon.core.signed_room`), signed only with its channel; a room that is team by an
+    admin's mark is `team` with `room_by` `mark`. `owner` receives what a run makes for its
+    owner and is never the person asking. The caller passes `agent_chat` only for a driver
+    Daimon established itself. Any other mix is refused or left out: `msg` is only the
+    calling turn's own message, and `sub` beside a `routine`, a `workflow` or a queued
+    turn's reason is only the owner in their DM.
     """
     if agent_chat and not (
         platform_user_id

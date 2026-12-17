@@ -674,9 +674,6 @@ async def test_a_decision_made_outside_the_relay_changes_no_claim(
     assert await _room(db_session_factory, token) == ["contained"]
 
 
-ROUTINE_SERVER = SERVER.model_copy(update={"routine_claims": True})
-
-
 async def _routine_token(
     factory: async_sessionmaker[AsyncSession],
     person: _Person,
@@ -717,7 +714,6 @@ async def _routine_claims(
     person: _Person,
     fields: dict[str, object],
     *,
-    server: SignedIdentityServer = ROUTINE_SERVER,
     binding_owner: str | None = None,
 ) -> tuple[uuid.UUID, dict[str, object]]:
     """The claims a run of a new routine with `fields` signs. Its credential names the
@@ -730,7 +726,7 @@ async def _routine_claims(
     token = await _routine_token(
         factory, person, routine_id, owner=owner, destination=routine_destination_key(row)
     )
-    return routine_id, await _claims_of(factory, token, server)
+    return routine_id, await _claims_of(factory, token, SERVER)
 
 
 @pytest.mark.parametrize(
@@ -780,7 +776,7 @@ async def test_a_channel_routines_run_signs_its_routine_only_while_its_fire_runs
     db_session_factory: async_sessionmaker[AsyncSession], ended: str | None
 ) -> None:
     """Finding: a finished run's credential still signed the routine. Now its fire must be
-    live; once it ends the call signs what any call with no room signs."""
+    live; once it ends the call signs what any call with no room signs: the agent alone."""
     factory = db_session_factory
     person = await _person(factory)
     await _facts(factory, person, {"chan-1": TEAM})
@@ -798,46 +794,41 @@ async def test_a_channel_routines_run_signs_its_routine_only_while_its_fire_runs
         fire=ended is not None,
     )
     if ended is not None:
-        live = await _claims_of(factory, token, ROUTINE_SERVER)
+        live = await _claims_of(factory, token, SERVER)
         assert live["routine"] == str(routine_id), "signed while the fire runs"
         await _sql(factory, ended, **({"other": other} if ":other" in ended else {}))
-    after = await _claims_of(factory, token, ROUTINE_SERVER)
-    assert not {"routine", "channel", "room", "rev", "routine_name", "owner"} & set(after), (
-        "no routine authority outside its fire"
-    )
-    off = await _claims_of(factory, token, SERVER)
-    fresh = {"jti", "iat", "exp"}
-    assert {k: v for k, v in after.items() if k not in fresh} == {
-        k: v for k, v in off.items() if k not in fresh
-    }, "what it signs without the setting"
+    after = await _claims_of(factory, token, SERVER)
+    assert {k: v for k, v in after.items() if k not in {"jti", "iat", "exp"}} == {
+        "iss": SERVER.issuer,
+        "aud": SERVER.audience,
+        "agent": str(person.agent_id),
+        "agent_name": "Agent A",
+        "ws": "discord:guild-1",
+    }, "no routine authority outside its fire"
 
 
 _CHANNEL = {"destination_kind": "channel", "destination_id": "chan-1"}
 
 
 @pytest.mark.parametrize(
-    ("case", "fields", "owner", "server"),
+    ("case", "fields", "owner"),
     [
-        ("a DM destination", {"destination_kind": "dm", "owner": "1234"}, None, ROUTINE_SERVER),
-        ("no destination", {}, None, ROUTINE_SERVER),
-        ("the setting off", _CHANNEL, None, SERVER),
-        ("another owner", _CHANNEL, "user-9", ROUTINE_SERVER),
-        ("another agent", {**_CHANNEL, "agent_id": "agent_b"}, None, ROUTINE_SERVER),
+        ("a DM destination", {"destination_kind": "dm", "owner": "1234"}, None),
+        ("no destination", {}, None),
+        ("another owner", _CHANNEL, "user-9"),
+        ("another agent", {**_CHANNEL, "agent_id": "agent_b"}, None),
     ],
-    ids=["dm", "no-destination", "setting-off", "another-owner", "another-agent"],
+    ids=["dm", "no-destination", "another-owner", "another-agent"],
 )
 async def test_a_routine_run_names_no_routine_or_room_unless_the_run_check_passes(
     db_session_factory: async_sessionmaker[AsyncSession],
     case: str,
     fields: dict[str, object],
     owner: str | None,
-    server: SignedIdentityServer,
 ) -> None:
     person = await _person(db_session_factory)
     await _facts(db_session_factory, person, {"chan-1": TEAM})
-    _, claims = await _routine_claims(
-        db_session_factory, person, fields, server=server, binding_owner=owner
-    )
+    _, claims = await _routine_claims(db_session_factory, person, fields, binding_owner=owner)
     assert not {"routine", "channel", "room", "sub", "msg"} & set(claims), (
         f"{case}: the call reads as today"
     )
@@ -847,8 +838,8 @@ async def test_a_routine_run_signs_its_revision_and_name_and_no_revision_while_p
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """`rev` binds a server's approval of the routine: kept across a pause, a resume, a new
-    schedule and name; moved by a new prompt or agent name; never on a paused run, a
-    person's turn, or a server without `routine_claims`."""
+    schedule and name; moved by a new prompt or agent name; never on a paused run or a
+    person's turn."""
     factory = db_session_factory
     person = await _person(factory)
     await _facts(factory, person, {"chan-1": TEAM})
@@ -859,32 +850,30 @@ async def test_a_routine_run_signs_its_revision_and_name_and_no_revision_while_p
     token = await _routine_token(
         factory, person, routine_id, owner="user-1", destination=routine_destination_key(row)
     )
-    first = await _claims_of(factory, token, ROUTINE_SERVER)
+    first = await _claims_of(factory, token, SERVER)
     assert first["rev"] == routine_revision(row, workspace="discord:guild-1")
     assert first["routine_name"] == "Weekly links"
     await _sql(factory, "UPDATE routines SET enabled = false WHERE id = :r", r=routine_id)
-    paused = await _claims_of(factory, token, ROUTINE_SERVER)
+    paused = await _claims_of(factory, token, SERVER)
     assert paused["routine"] == str(routine_id) and "rev" not in paused, "paused: no revision"
     await _sql(
         factory,
         "UPDATE routines SET enabled = true, cron_expr = '0 8 * * 1', name = 'Links' WHERE id = :r",
         r=routine_id,
     )
-    resumed = await _claims_of(factory, token, ROUTINE_SERVER)
+    resumed = await _claims_of(factory, token, SERVER)
     assert (resumed["rev"], resumed["routine_name"]) == (first["rev"], "Links")
-    off = await _claims_of(factory, token, SERVER)
-    assert not {"routine", "rev", "routine_name"} & set(off), "without the setting, nothing new"
     for edit in ("trigger_message = 'go now'", "agent_name = 'Agent B'"):
         await _sql(factory, f"UPDATE routines SET {edit} WHERE id = :r", r=routine_id)
-        moved = await _claims_of(factory, token, ROUTINE_SERVER)
+        moved = await _claims_of(factory, token, SERVER)
         assert moved["rev"] != first["rev"], edit
     await _sql(
         factory, "UPDATE routines SET created_by_user_id = 'user-2' WHERE id = :r", r=routine_id
     )
-    handed = await _claims_of(factory, token, ROUTINE_SERVER)
+    handed = await _claims_of(factory, token, SERVER)
     assert not {"routine", "rev"} & set(handed), "the old owner's run signs no routine"
     turn, _ = await _chat_session(factory, person, "chan-1", message="m-1")
-    assert not {"rev", "routine_name"} & set(await _claims_of(factory, turn, ROUTINE_SERVER))
+    assert not {"rev", "routine_name"} & set(await _claims_of(factory, turn, SERVER))
 
 
 @pytest.mark.parametrize(
@@ -921,7 +910,7 @@ async def test_a_run_whose_routine_now_posts_elsewhere_signs_no_routine_claim(
     token = await _routine_token(
         db_session_factory, person, routine_id, owner="1234", destination=started
     )
-    claims = await _claims_of(db_session_factory, token, ROUTINE_SERVER)
+    claims = await _claims_of(db_session_factory, token, SERVER)
     assert not {"routine", "channel", "room"} & set(claims), (
         "the run signs only the room it started for, and only with a credential that names it"
     )
@@ -988,7 +977,6 @@ async def test_a_routine_reads_a_public_thread_with_no_fact_as_narrow_where_a_tu
 
 # A routine posting to its owner's DM
 
-DM_SERVER = SERVER.model_copy(update={"routine_claims": True, "dm_routine_claims": True})
 #: Claims that differ on every token.
 _PER_TOKEN = {"iat", "exp", "jti"}
 
@@ -1014,28 +1002,34 @@ async def _sql(factory: async_sessionmaker[AsyncSession], sql: str, **params: ob
         await db.execute(text(sql), params)
 
 
+def _owners(person: _Person, **claims: object) -> dict[str, object]:
+    """What a DM routine's turn signs with no routine claim, and `claims`: its owner."""
+    return {
+        "iss": SERVER.issuer,
+        "aud": SERVER.audience,
+        "agent": str(person.agent_id),
+        "agent_name": "Helper",
+        "ws": "discord:guild-1",
+        "sub": f"discord:{OWNER}",
+        **claims,
+    }
+
+
 async def test_a_live_dm_routine_fire_names_its_routine_owner_and_dm(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     person = await _owner(db_session_factory)
     routine_id, token, _ = await _dm_fire(db_session_factory, person)
-    on, _ = await _signed(db_session_factory, token, DM_SERVER)
-    off, _ = await _signed(db_session_factory, token, SERVER)
+    on, _ = await _signed(db_session_factory, token, SERVER)
     async with db_session_factory() as db:
         row = await get_routine(db, routine_id, tenant_id=person.tenant_id)
     assert row is not None
     rev = routine_revision(row, workspace="discord:guild-1")
-    assert on == {**off, "routine": str(routine_id), "channel": "555", "room": "dm", "rev": rev}, (
-        "today's claims, with the routine, the owner's DM, room dm and the routine's revision"
+    assert on == _owners(person, routine=str(routine_id), channel="555", room="dm", rev=rev), (
+        "the owner, the routine, the owner's DM, room dm and the routine's revision; no wake"
     )
-    assert (on["sub"], on["ws"]) == (f"discord:{OWNER}", "discord:guild-1"), "the owner"
-    assert not {"msg", "wake"} & set(on), "no message and no wake"
-    every, _ = await _signed(
-        db_session_factory, token, DM_SERVER.model_copy(update={"wake_claims": True})
-    )
-    assert every == on, "wake claims on as well add no wake to a routine"
     upstream, key = _Upstream(), generate_signing_key()
-    async with _relay(db_session_factory, upstream, key, DM_SERVER, turn_wait=SLOW) as client:
+    async with _relay(db_session_factory, upstream, key, SERVER, turn_wait=SLOW) as client:
         started = time.monotonic()
         await _post(client, token, _LIST)
         elapsed = time.monotonic() - started
@@ -1068,7 +1062,19 @@ _CHECKS = {
 }
 
 
-@pytest.mark.parametrize("case", [*_CHECKS, "grant-less", "routine-claims-only", "both-off"])
+#: What a call signs once a DM routine's check fails, where it is not just its owner
+#: (`_owners`): the turn's own claims, or the agent alone where no person can be named.
+_NOBODY: dict[str, object] = {"agent_name": "Agent A", "sub": None}
+_FAILED: dict[str, dict[str, object]] = {
+    "a-persons-dm-turn": {"msg": "m-1", "wake": "turn"},
+    "a-helper": _NOBODY,
+    "grant-moved": _NOBODY,
+    "foreign-sender": _NOBODY,
+    "another-signed-in-person": {"sub": "discord:5678"},
+}
+
+
+@pytest.mark.parametrize("case", [*_CHECKS, "grant-less"])
 async def test_a_dm_routine_call_any_check_fails_signs_what_it_signs_today(
     db_session_factory: async_sessionmaker[AsyncSession], case: str
 ) -> None:
@@ -1080,27 +1086,17 @@ async def test_a_dm_routine_call_any_check_fails_signs_what_it_signs_today(
             db_session_factory, _CHECKS[case], routine=routine_id, other=other,
             parent=uuid.uuid4(), account=person.account_id,
         )  # fmt: skip
-    server = {"routine-claims-only": ROUTINE_SERVER, "both-off": SERVER}.get(case, DM_SERVER)
-    on, _ = await _signed(db_session_factory, token, server)
-    off, _ = await _signed(db_session_factory, token, SERVER)
-    assert "routine" not in on and on.get("room") != "dm", f"{case}: no DM routine claims"
-    assert on == off, f"{case}: the call signs what it signs without the setting"
+    signed, _ = await _signed(db_session_factory, token, SERVER)
+    expected = {k: v for k, v in _owners(person, **_FAILED.get(case, {})).items() if v is not None}
+    assert signed == expected, f"{case}: no DM routine claims"
 
 
-@pytest.mark.parametrize(
-    "server",
-    [
-        SERVER.model_copy(update={"requester_meta": True}),
-        ROUTINE_SERVER.model_copy(update={"requester_meta": True}),
-        DM_SERVER.model_copy(update={"requester_meta": True}),
-    ],
-    ids=["signed", "routine-claims", "dm-routine-claims"],
-)
-async def test_a_dm_routines_credential_stamps_as_today_and_signs_more_only_with_the_setting(
-    db_session_factory: async_sessionmaker[AsyncSession], server: SignedIdentityServer
+async def test_a_dm_routines_credential_stamps_as_today_and_signs_its_routine(
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """The fields a fire adds to its credential change nothing a server gets unless it
-    signs DM routines; the requester fields it is stamped with never change."""
+    """The fields a fire adds to its credential add its DM routine's claims; the requester
+    fields it is stamped with never change."""
+    server = SERVER.model_copy(update={"requester_meta": True})
     person = await _owner(db_session_factory)
     routine_id, combined, today = await _dm_fire(db_session_factory, person)
     async with db_session_factory() as db:
@@ -1113,6 +1109,4 @@ async def test_a_dm_routines_credential_stamps_as_today_and_signs_more_only_with
     assert new_body == old_body, "byte for byte today's body and requester stamp"
     assert json.loads(new_body)["params"]["_meta"]["requester_kind"] == "routine"
     added = {"routine": str(routine_id), "channel": "555", "room": "dm", "rev": on_rev}
-    assert new == ({**old, **added} if server.dm_routine_claims else old), (
-        "only a server signing DM routines gets more"
-    )
+    assert new == {**old, **added}, "the credential without the fire's fields, and the routine"

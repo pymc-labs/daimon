@@ -681,7 +681,7 @@ def build_identity_relay_route(
         else:
             found = await lookup()
         chat = binding.agent_chat
-        if server.agent_chat_claims and chat is None and (made := binding.chat_grant) is not None:
+        if server.auth == "signed" and chat is None and (made := binding.chat_grant) is not None:
             # The credential an agent chat was created with: the provider lists with it
             # before the session's driver is recorded, and keeps that list. The handshake
             # and the list wait for the record, as a turn's above; a call looks once.
@@ -794,8 +794,7 @@ def build_identity_relay_route(
             signed_routine: RoutineRow | None = None
             signed_step: BoundStep | None = None
             if (
-                server.routine_claims
-                and origin is None
+                origin is None
                 and binding.routine_id is not None
                 and binding.session_key is None
                 and FOREIGN_HOME_CLAIM not in claims
@@ -829,9 +828,7 @@ def build_identity_relay_route(
                         destination[1],
                     )
             elif (
-                server.routine_claims
-                and server.dm_routine_claims
-                and origin is not None
+                origin is not None
                 and granted
                 and binding.session_key is not None
                 and binding.dm_channel is not None
@@ -852,12 +849,11 @@ def build_identity_relay_route(
             ):
                 # A routine posting to its owner's DM, in a live fire: the owner, their DM
                 # (opened by the fire, never the origin's) and room `dm`. Any check failing
-                # leaves the call as it is without the setting.
+                # leaves the call to the checks below.
                 routine_id, signed_routine = str(binding.routine_id), dm_routine
                 place, room = TurnPlace(channel_id=binding.dm_channel, message_id=None), "dm"
             elif (
-                server.routine_claims
-                and origin is None
+                origin is None
                 and binding.workflow_run_id is not None
                 and FOREIGN_HOME_CLAIM not in claims
                 and (step := await _workflow_step_run(sessionmaker, binding, tenant_id=tenant_id))
@@ -879,18 +875,12 @@ def build_identity_relay_route(
                         TurnPlace(channel_id=destination[0], message_id=None),
                         destination[1],
                     )
-                elif (
-                    step.at is None
-                    and server.dm_routine_claims
-                    and binding.dm_channel is not None
-                    and person == binding.owner
-                ):
+                elif step.at is None and binding.dm_channel is not None and person == binding.owner:
                     signed_step = step
                     place, room = TurnPlace(channel_id=binding.dm_channel, message_id=None), "dm"
             wake: WakeReason | None = None
             if (
-                server.wake_claims
-                and routine_id is None
+                routine_id is None
                 and signed_step is None
                 and origin is not None
                 and granted
@@ -900,12 +890,11 @@ def build_identity_relay_route(
                 # Only the turn holding this credential's own grant. A person's live turn
                 # keeps everything it signs; a continuation signs its thread as a routine
                 # posting there would; a watch report to its owner's DM signs that DM as a
-                # DM routine does. Anything else signs what it signs without the setting.
+                # DM routine does. Anything else signs no wake.
                 if is_live_person_turn(origin, now=now):
                     wake = "turn"
                 elif (
-                    server.dm_routine_claims
-                    and binding.dm_channel is not None
+                    binding.dm_channel is not None
                     and await is_dm_wake(
                         sessionmaker, binding, origin, tenant_id=tenant_id,
                         account_id=account_id, person=person, platform=platform, now=now,
@@ -930,8 +919,7 @@ def build_identity_relay_route(
             # stamp: that person and `chat: agent`, no place. The same driver record the
             # stamp below reads; a key-driven turn or an unrecorded one signs nobody.
             chatting = (
-                server.agent_chat_claims
-                and chat is not None
+                chat is not None
                 and origin is None
                 and room is None
                 and routine_id is None

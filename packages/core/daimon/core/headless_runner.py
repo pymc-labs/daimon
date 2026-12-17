@@ -626,15 +626,15 @@ async def run_turn_impl(
     fragments = True  # `origin_fragments` where the session is placed
     memory_on = False  # `repo_memory` where the session is placed
 
-    # Older MCP images reject the claim keys, so only a deployment that opted in sends them:
-    # the routine and owner for a requester or routine-claims server, its destination only
-    # for a routine-claims one.
+    # Older MCP images reject the claim keys, so only a deployment with a server that reads
+    # them sends them: the routine and owner for a requester or signed server, its
+    # destination only for a signed one.
     relay_routine = (
         origin == "routine"
         and feature_settings is not None
         and (
             feature_settings.mcp_identity.names_requester
-            or feature_settings.mcp_identity.names_routine
+            or feature_settings.mcp_identity.needs_signing_key
         )
     )
     relay_destination = (
@@ -642,7 +642,7 @@ async def run_turn_impl(
         if relay_routine
         and routine_id is not None
         and feature_settings is not None
-        and feature_settings.mcp_identity.names_routine
+        and feature_settings.mcp_identity.needs_signing_key
         else None
     )
     # The fire this run belongs to, bound beside its destination: the relay signs the

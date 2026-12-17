@@ -334,13 +334,13 @@ def _dm_routine_relay(
     deps: FireDeps, subject: Subject, owner: str
 ) -> tuple[DmRoutineRelay | None, Callable[[], Awaitable[str]] | None]:
     """What this fire binds into its turn's relay credential, and how to open the owner's
-    DM, when a server signs DM routines: the routine, its owner, this fire's execution and
-    its revision now. (None, None) otherwise: today's turn."""
+    DM, when any server is signed: the routine, its owner, this fire's execution and its
+    revision now. (None, None) otherwise: today's turn."""
     execution = current_intake_execution.get()
     discord = deps.settings.discord
     held = execution is not None and execution[0] == subject.id
     if (
-        not deps.settings.mcp_identity.names_dm_routine
+        not deps.settings.mcp_identity.needs_signing_key
         or discord is None
         or execution is None
         or not held
