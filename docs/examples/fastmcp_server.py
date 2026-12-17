@@ -243,7 +243,7 @@ def behind_the_door(
         spent=spent,
         reads=reads,
         writes=writes,
-        needs_a_person=needs_a_person,
+        needs_a_person=set(needs_a_person),
         issuer=issuer,
         clock=clock,
     )

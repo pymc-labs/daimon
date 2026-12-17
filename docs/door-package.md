@@ -1,11 +1,10 @@
 # The door package
 
-`daimon-door` is a Python package for an MCP server that Daimon calls with a signed
-identity. It makes every check that is the same for every such server. Your server keeps only its
-own tools and its own rule for what each Space opens. Its one dependency is PyJWT.
+`daimon-door` checks signed requests to an MCP server. Your server supplies its tools and
+the rule for what each Space opens. The package depends on PyJWT.
 
-Daimon does not sign the audience document yet. Until it does, a server built on the package
-refuses the tokens Daimon signs today, so test it with the contract's examples, as
+Daimon does not sign the audience document yet. The package refuses today's tokens, so test
+with the contract's examples, as
 [Test your server](#test-your-server) says.
 
 The rules it checks are Daimon's
@@ -57,16 +56,19 @@ erasure = await door.erasure(authorization, body)
 ```
 
 `public_key_text` is Daimon's public key: the whole output of `daimon mcp identity-public-key`,
-its PEM block alone, or its JWK object alone, without its label. During a rotation, give both
-keys one after another, each as a whole output or a PEM block, in any mix (or a JSON list of the
-two JWKs). Nothing but whitespace may stand around or between them, and a printed JWK and PEM
-block must be the same key.
+its PEM block, or its JWK object without its label. During rotation, give both keys as whole
+outputs or PEM blocks, in any mix (or as one JSON list of JWKs). Only whitespace may surround
+them; a printed JWK and PEM block must name the same key.
 
 `workspace` is the one chat workspace your server serves. `reads` names every tool that changes
 nothing and `writes` every tool that may change something. A tool in neither list is refused,
 and no tool may be in both. `needs_a_person` names the writes only a person asking in chat may
 approve, such as sharing or publishing outside: a routine's or a saved allow's approval is
 refused for them (`needs_a_card`). It must be part of `writes`. Give Daimon the same lists.
+
+Supply `reads`, `writes` and `needs_a_person` as plain `list`, `tuple`, `set` or `frozenset`
+objects containing nonempty plain strings. Other types, including subclasses, mappings,
+views, iterators and generators, are refused when the door is built.
 
 Call `door.token` on every MCP request, including initialization, notifications and tool
 listings. Pass the JSON-RPC method exactly as received, or `""` if you cannot read one. The

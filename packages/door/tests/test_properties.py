@@ -18,6 +18,7 @@ import json
 import sys
 import traceback
 import uuid
+from collections import deque
 from collections.abc import Callable
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, NamedTuple, NoReturn, get_args
@@ -881,6 +882,8 @@ NOT_A_DOOR: dict[str, tuple[dict[str, Any], type[Exception]]] = {
     "empty-workspace": ({"workspace": ""}, ValueError),
     "issuer-number": ({"issuer": 7}, ValueError),
     "no-keys": ({"keys": []}, ValueError),
+    "null-keys": ({"keys": None}, ValueError),
+    "noniterable-keys": ({"keys": 7}, ValueError),
     "needs-a-person-a-read": ({"needs_a_person": {"records_search"}}, ValueError),
     "needs-a-person-unregistered": ({"needs_a_person": {"records_drop"}}, ValueError),
     "needs-a-person-empty-name": ({"needs_a_person": [""]}, ValueError),
@@ -925,6 +928,28 @@ class SinglePassCollection(list[str]):
         return name
 
 
+class StoredIteratorList(list[str]):
+    def __init__(self, names: list[str]) -> None:
+        super().__init__(names)
+        self._names = iter(names)
+
+    def __iter__(self):  # type: ignore[override]
+        return self._names
+
+
+class DelegatingIteratorList(StoredIteratorList):
+    def __iter__(self):  # type: ignore[override]
+        yield from self._names
+
+
+class StringSubclass(str):
+    pass
+
+
+class UnhashableStringSubclass(str):
+    __hash__ = None  # type: ignore[assignment]
+
+
 @pytest.mark.parametrize("registry", ["reads", "writes", "needs_a_person"])
 @pytest.mark.parametrize(
     "invalid",
@@ -938,6 +963,19 @@ class SinglePassCollection(list[str]):
         "iterator",
         "generator",
         "single-pass-collection",
+        "stored-iterator-list",
+        "delegating-iterator-list",
+        "list-subclass",
+        "tuple-subclass",
+        "set-subclass",
+        "frozenset-subclass",
+        "dict",
+        "dict-keys",
+        "deque",
+        "range",
+        "string-subclass-member",
+        "unhashable-string-subclass-member",
+        "empty-name",
     ],
 )
 def test_each_registry_refuses_unusable_registration(registry: str, invalid: str) -> None:
@@ -953,6 +991,19 @@ def test_each_registry_refuses_unusable_registration(registry: str, invalid: str
         "iterator": iter([name]),
         "generator": (item for item in [name]),
         "single-pass-collection": SinglePassCollection([name]),
+        "stored-iterator-list": StoredIteratorList([name]),
+        "delegating-iterator-list": DelegatingIteratorList([name]),
+        "list-subclass": type("ListSubclass", (list,), {})([name]),
+        "tuple-subclass": type("TupleSubclass", (tuple,), {})((name,)),
+        "set-subclass": type("SetSubclass", (set,), {})({name}),
+        "frozenset-subclass": type("FrozenSetSubclass", (frozenset,), {})({name}),
+        "dict": {name: None},
+        "dict-keys": {name: None}.keys(),
+        "deque": deque([name]),
+        "range": range(1),
+        "string-subclass-member": [StringSubclass(name)],
+        "unhashable-string-subclass-member": [UnhashableStringSubclass(name)],
+        "empty-name": [""],
     }
     declarations: dict[str, object] = {
         "reads": READS,
@@ -962,6 +1013,23 @@ def test_each_registry_refuses_unusable_registration(registry: str, invalid: str
     }
     with pytest.raises(ValueError):
         Door(NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(), **declarations)
+
+
+@pytest.mark.parametrize("registry", ["reads", "writes", "needs_a_person"])
+def test_two_views_over_one_iterator_are_refused_before_iteration(registry: str) -> None:
+    shared = iter(["records_share"])
+    first = StoredIteratorList([])
+    second = StoredIteratorList([])
+    first._names = second._names = shared
+    declarations: dict[str, object] = {
+        "reads": ["records_search"],
+        "writes": ["records_add", "records_share"],
+        "needs_a_person": ["records_share"],
+        registry: first,
+    }
+    with pytest.raises(ValueError):
+        Door(NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(), **declarations)
+    assert next(iter(second)) == "records_share"
 
 
 def test_a_door_keeps_immutable_copies_of_each_registration() -> None:
@@ -981,6 +1049,22 @@ def test_a_door_keeps_immutable_copies_of_each_registration() -> None:
     assert built.needs_a_person == frozenset({"records_share"})
 
 
+@pytest.mark.parametrize("form", ["list", "tuple", "set", "frozenset"])
+def test_two_doors_keep_a_shared_restriction(form: str) -> None:
+    shared = _collection(["records_share"], form)
+    for _ in range(2):
+        built = Door(
+            NAME,
+            [KEY.public_key()],
+            workspace=WORKSPACE,
+            spent=MemorySpentIds(),
+            reads=["records_search"],
+            writes=shared,
+            needs_a_person=shared,
+        )
+        assert built.writes == built.needs_a_person == frozenset({"records_share"})
+
+
 def _collection(names: list[str], form: str) -> object:
     if form == "list":
         return names
@@ -990,10 +1074,10 @@ def _collection(names: list[str], form: str) -> object:
         return frozenset(names)
     if form == "tuple":
         return tuple(names)
-    return dict.fromkeys(names).keys()
+    raise AssertionError(form)
 
 
-@pytest.mark.parametrize("form", ["list", "set", "frozenset", "tuple", "dict-keys"])
+@pytest.mark.parametrize("form", ["list", "set", "frozenset", "tuple"])
 @pytest.mark.parametrize(
     "registries",
     [

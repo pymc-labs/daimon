@@ -233,11 +233,12 @@ def test_every_example_request_gets_the_answer_the_contract_gives(
     assert result == {"content": [{"type": "text", "text": receipt}], "isError": False}
 
 
-def test_plain_server_keeps_a_shared_all_writes_restriction() -> None:
+@pytest.mark.parametrize("form", [list, tuple, set, frozenset])
+def test_plain_server_keeps_a_shared_all_writes_restriction(form: type) -> None:
     automatic = json.loads((FOLDER / "restricted-automatic.json").read_text())
     card = json.loads((FOLDER / "restricted-card.json").read_text())
     module, ran = _plain(automatic)
-    writes = ["records_add", "records_share"]
+    writes = form(["records_add", "records_share"])
     module.Handler.door = Door(
         automatic["server_name"],
         automatic["public_key_pem"],

@@ -14,7 +14,7 @@ import hashlib
 import hmac
 import re
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, cast
@@ -222,9 +222,9 @@ class Door:
         *,
         workspace: str,
         spent: SpentIds,
-        reads: Collection[str],
-        writes: Collection[str],
-        needs_a_person: Collection[str] = (),
+        reads: list[str] | tuple[str, ...] | set[str] | frozenset[str],
+        writes: list[str] | tuple[str, ...] | set[str] | frozenset[str],
+        needs_a_person: list[str] | tuple[str, ...] | set[str] | frozenset[str] = (),
         issuer: str = "daimon",
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -233,26 +233,22 @@ class Door:
             if not isinstance(cast("object", text), str):
                 raise ValueError(f"a door's {named} is a string")
         lists = ((reads, "reads"), (writes, "writes"), (needs_a_person, "needs_a_person"))
+        for given, named in lists:
+            if type(given) not in (list, tuple, set, frozenset):
+                raise ValueError(f"{named} takes a list, tuple, set or frozenset of tool names")
         snapshots: list[frozenset[str]] = []
         for given, named in lists:
-            if isinstance(given, str | bytes):
-                raise ValueError(f"{named} takes a collection of tool names, not one string")
-            if not isinstance(cast("object", given), Collection):
-                raise ValueError(f"{named} takes a reusable collection of tool names")
-            try:
-                names = iter(given)
-            except TypeError as error:
-                raise ValueError(f"{named} takes tool names") from error
-            if names is cast("object", given):
-                raise ValueError(f"{named} takes a reusable collection of tool names")
-            checked = tuple(names)
-            if not all(isinstance(cast("object", tool), str) for tool in checked):
-                raise ValueError(f"{named} takes tool names, each a string")
-            if not all(checked):
+            checked = tuple(given)
+            if any(type(tool) is not str for tool in checked):
+                raise ValueError(f"{named} takes tool names, each a plain string")
+            if any(not tool for tool in checked):
                 raise ValueError(f"{named} names a tool by an empty name")
             snapshots.append(frozenset(checked))
         read_names, write_names, person_names = snapshots
-        loaded = _public_keys(keys) if isinstance(keys, str) else list[object](keys)
+        try:
+            loaded = _public_keys(keys) if isinstance(keys, str) else list[object](keys)
+        except TypeError as error:
+            raise ValueError("a door's keys must be iterable") from error
         held = [key for key in loaded if isinstance(key, Ed25519PublicKey)]
         if len(held) != len(loaded):
             raise ValueError("Daimon's public key is not an Ed25519 public key")
