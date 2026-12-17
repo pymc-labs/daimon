@@ -38,10 +38,11 @@ from daimon.adapters.mcp.identity_relay import (
     TurnWait,
     build_identity_relay_route,
     build_relay_clients,
+    known_servers,
 )
 from daimon.adapters.mcp.tools import _session_gate
 from daimon.core.agent_chat_requester import EarlierTurn, record_driver
-from daimon.core.config import SignedIdentityServer
+from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.ma_identity import derive_agent_uuid
@@ -87,6 +88,33 @@ SERVER = SignedIdentityServer(
     issuer="daimon-test",
     audience="https://tools.example.com",
 )
+
+
+def test_known_servers_selects_configured_entries_in_order() -> None:
+    identity = McpIdentitySettings(
+        servers=[
+            SERVER,
+            SignedIdentityServer(
+                name="catalog",
+                url="https://catalog.example.com/mcp",
+                auth="bearer",
+                workspaces=frozenset({"discord:example"}),
+                agents=("analyst",),
+            ),
+            SignedIdentityServer(
+                name="reference",
+                url="https://reference.example.com/mcp",
+                issuer="daimon-test",
+                audience="https://reference.example.com",
+            ),
+        ]
+    )
+
+    selected = known_servers(identity)
+    assert list(selected) == ["tools", "catalog", "reference"], "keep configured order"
+    for server in identity.servers:
+        assert selected[server.name] is server, "select the configured entry itself"
+    assert known_servers(McpIdentitySettings()) == {}, "empty settings select no servers"
 
 
 def _public_ca() -> tuple[str, bytes]:
