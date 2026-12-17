@@ -73,11 +73,10 @@ def request_headers(endpoint: Endpoint, method: str, uri: str | None = None) -> 
         "Accept": "application/json, text/event-stream",
         # Decoded size is what the byte caps count; a compressed body could blow past them.
         "Accept-Encoding": "identity",
-        "MCP-Protocol-Version": PROTOCOL_VERSION,
-        "Mcp-Method": method,
     }
     if endpoint.bearer is not None:
         headers["Authorization"] = f"Bearer {endpoint.bearer}"
+    headers |= {"MCP-Protocol-Version": PROTOCOL_VERSION, "Mcp-Method": method}
     if uri is not None:
         headers["Mcp-Name"] = _header_value(uri)
     return headers
