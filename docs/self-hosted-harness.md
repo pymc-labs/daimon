@@ -56,47 +56,20 @@ HTTPS is required outside loopback.
 | `--packages-note` | A free-text packages note kept with the environment. |
 | `--manifest` | The runtime file. Defaults to `DAIMON_TURN__PROVIDER_RUNTIME_FILE`. |
 
-## Check admission and the runtime file
+## What a turn reads
 
-The printed lines cover these; this is what each does.
-
-1. [`DAIMON_SELFHOSTED__ADMISSION_ENABLED=true`](configuration.md#daimon_selfhosted__admission_enabled)
-   defaults to `false` and needs a configured harness runtime. Select the
-   self-hosted agent and environment on each channel.
-2. [`DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS`](configuration.md#daimon_selfhosted__harness_auth_bindings)
-   declares each harness token as a JSON list of
-   `{"name": "DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY",
-   "origin": "https://harness.example", "tenants": ["<tenant-uuid>"]}`.
-   The exact origin and tenant must match before a token is read. Merge the
-   printed entry into any list you already have. Wildcard tenants need
-   [`DAIMON_SELFHOSTED__SINGLE_TENANT=true`](configuration.md#daimon_selfhosted__single_tenant).
-3. The runtime file, pointed to by `DAIMON_TURN__PROVIDER_RUNTIME_FILE`, holds
-   one row per tenant, channel and account:
-
-   ```json
-   [
-     {
-       "profile": "selfhosted.loop",
-       "tenant_id": "<tenant-uuid>",
-       "platform": "discord",
-       "channel_id": "<channel-id>",
-       "account_id": "<account-uuid>",
-       "config_digest": "<admitted-config-digest>",
-       "agent_id": "sh_agent_<id>",
-       "environment_id": "sh_env_<id>",
-       "infrastructure_usd": "0",
-       "max_tool_calls": 100,
-       "deadline_s": 300
-     }
-   ]
-   ```
-
-   The digest is that of the default `selfhosted.loop` configuration for the
-   model. A channel that changes its backend settings needs its own row.
-4. `DAIMON_BILLING__SELFHOSTED__DEPLOYMENTS` and
-   `DAIMON_BILLING__SELFHOSTED__MODELS` hold the deployment-to-model mapping
-   and the rates, as described in [billing](billing.md). A turn on an unpriced
-   deployment is refused before any harness call.
+1. The tenant's setup, stored by `daimon selfhosted init`: the harness origin,
+   its token variable, the agent and environment, and the infrastructure cost.
+   A harness token is only ever sent to its setup's origin.
+2. The model list the harness serves, refreshed into each tenant's catalog. A
+   turn runs only on a listed model with a current price; a model gone from the
+   list, or a price older than the catalog allows, is refused before any
+   harness call. The price is frozen when the turn is admitted, so a later
+   change never reprices it.
+3. `selfhosted.loop` rows in the runtime file no longer run channel turns, and
+   `DAIMON_SELFHOSTED__ADMISSION_ENABLED`,
+   `DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS` and `DAIMON_BILLING__SELFHOSTED`
+   are ignored. Each logs a warning at startup naming `daimon selfhosted init`.
 
 Daimon's MCP public URL and JWT secret must be set. Each turn passes the
 harness a caller-bound MCP token that is revoked when the turn ends. Provide
@@ -176,3 +149,9 @@ guarantees are in the
   its reply, then removed from the harness. Update the harness to 0.2.0 or
   later to get this; an older harness attaches no files. A file over 32 MB
   stays on the harness, and the reply says it was too large to attach.
+
+## Turn it off
+
+The `selfhosted_harness` feature, on by default, is a deployment switch. Set
+`DAIMON_FEATURES__SELFHOSTED_HARNESS=off` to stop offering self-hosted models
+and refuse new self-hosted turns everywhere; setups and catalogs stay stored.

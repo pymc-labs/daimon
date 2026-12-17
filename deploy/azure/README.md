@@ -275,12 +275,9 @@ your local parameter file's
 ```
 
 Select that deployment with `daimon selfhosted init --model gpt-6-luna` for
-the smoke-test agent. Configure the matching deployment-to-model mapping and
-verified tariffs in `DAIMON_BILLING__SELFHOSTED__DEPLOYMENTS` and
-`DAIMON_BILLING__SELFHOSTED__MODELS` before running turns. Selfhosted pricing
-is operator-configured, with no built-in model price table; unpriced
-deployments are refused before harness calls. Use rates verified for your
-Azure region, SKU and contract; changing the model default does not supply a tariff.
+the smoke-test agent. Turns are priced from the model list the harness serves;
+a model it lists without a price is refused before any harness call. Use rates
+verified for your Azure region, SKU and contract.
 
 ## Teams bot
 
