@@ -112,6 +112,14 @@ SWEPT: dict[str, object] = {
     "DELETE /api/agents/environments/{environment_id}": None,
 }
 
+_CONNECTION = (
+    "workspace level: no channel and no agent (connections); giving one to an agent first asks "
+    "the agent change check, which refuses a private channel's own agent"
+)
+_AGENT_SHARE = (
+    "who may use an agent from their coding tool, behind the connections feature; the agent "
+    "change check refuses a private channel's own agent, which cannot be shared"
+)
 _MANAGED = (
     "a seeded agent's managed refusal comes before the seal; the same handler reaches the seal "
     "for the custom agent in the same sweep"
@@ -316,6 +324,23 @@ EXEMPT: dict[str, str] = {
     "DELETE /api/integrations/tokens/{jti}": (
         "workspace level: no channel and no agent (API tokens; MANAGE_INTEGRATIONS)"
     ),
+    "POST /api/integrations/connections": _CONNECTION,
+    "POST /api/integrations/connections/requests/{request_id}/decision": _CONNECTION,
+    "PATCH /api/integrations/connections/{connection_id}": _CONNECTION,
+    "DELETE /api/integrations/connections/{connection_id}": _CONNECTION,
+    "PUT /api/integrations/connections/{connection_id}/key": _CONNECTION,
+    "POST /api/integrations/connections/{connection_id}/pause": _CONNECTION,
+    "POST /api/integrations/connections/{connection_id}/resume": _CONNECTION,
+    "POST /api/integrations/connections/{connection_id}/shares": _CONNECTION,
+    "DELETE /api/integrations/connections/{connection_id}/shares/{share_id}": _CONNECTION,
+    "POST /api/integrations/connections/{connection_id}/sign-in": _CONNECTION,
+    "DELETE /api/integrations/connections/{connection_id}/sign-in": _CONNECTION,
+    "PUT /api/integrations/connections/{connection_id}/tools/{name:path}": _CONNECTION,
+    "PUT /api/integrations/connections/{connection_id}/skills/{uri:path}": _CONNECTION,
+    "POST /api/integrations/connections/{connection_id}/agents": _CONNECTION,
+    "DELETE /api/integrations/connections/{connection_id}/agents/{agent_id}": _CONNECTION,
+    "POST /api/agents/{agent_id}/shares": _AGENT_SHARE,
+    "DELETE /api/agents/{agent_id}/shares/{share_id}": _AGENT_SHARE,
     "POST /api/invites/{token}/accept": ("a person accepts their own invite"),
     "PATCH /api/admin/people/{person_id}": ("workspace level: no channel and no agent (people)"),
     "POST /api/admin/people/{person_id}/link": (
