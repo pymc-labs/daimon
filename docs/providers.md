@@ -17,7 +17,7 @@ in one conversation.
 | The agent's own connectors | Yes | Through Daimon | Through Daimon | Through Daimon |
 | Sealed channels and Slack DM context | Yes | Yes | Yes | Yes |
 | Multi-agent delegation | Yes | Copies of itself | Copies of itself | Copies of itself |
-| Memory across replies | Yes | Through Daimon, needs an Anthropic key | Through Daimon, needs an Anthropic key | Not supported |
+| Memory across replies | Yes | Through Daimon, needs an Anthropic key | Through Daimon, needs an Anthropic key | Through Daimon, kept in its database |
 | Web fetch | Yes | Through Daimon | Through Daimon | Through Daimon |
 | Web search | Yes | Yes | Yes, through Google Search | Not supported |
 | Output files | Yes | Yes | Yes | Yes, from harness 0.2.0 |
@@ -38,7 +38,7 @@ pypdf) instead.
 
 ### What is not supported yet
 
-- **Self-hosted:** memory, routines, effort and a
+- **Self-hosted:** routines, effort and a
   spend limit, workspace export and import. An agent can pick it only with
   its own runtime file row (`daimon selfhosted init --agent`).
 - **OpenAI and Gemini:** watch reports. OpenAI's hosted shell cannot be left
@@ -51,7 +51,7 @@ pypdf) instead.
   OpenAI's size limit cannot hold, or whose tool names clash with Gemini's own,
   is off there, as is a web search that must ask first. Repository
   checkouts stay on Claude.
-- **Without an Anthropic key:** memory.
+- **Without an Anthropic key:** memory, except on self-hosted agents.
 
 ## Route channels to a backend
 
