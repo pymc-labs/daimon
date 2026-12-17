@@ -1,0 +1,233 @@
+"""What a person sees of connections: a list, and one connection's screen.
+
+The web routes and the chat tools both read through here, so they show the same facts. These
+only read: every change goes through `requests`. Who sees what is decided here once. An admin
+sees every connection of the workspace, anyone else the ones they reach (`access.reachable`).
+Only someone who manages a connection sees its shares, every tool and skill with its state,
+and the agents that hold it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from typing import get_args
+
+from daimon.core.connections import calls
+from daimon.core.connections.access import reachable
+from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.model import (
+    Actor,
+    Changes,
+    Offered,
+    manages,
+    may_resume,
+    tool_permission,
+)
+from daimon.core.connections.requests import ConnectionStatus, status
+from daimon.core.connections.upstream import NeedsSignIn, Refused, plan_upstream
+from daimon.core.mcp_skills.manifest import SkillEntry
+from daimon.core.stores import connections as store
+from daimon.core.stores.connection_requests import inbox_requests
+from daimon.core.stores.connections import (
+    ConnectionRow,
+    ConnectionSkillRow,
+    ConnectionToolRow,
+    ShareRow,
+)
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+Sessions = async_sessionmaker[AsyncSession]
+
+
+@dataclass(frozen=True, slots=True)
+class Entry:
+    """One connection in a list. `shares` (waiting and approved) is empty unless the reader
+    manages it; `mine` is whether the reader added it."""
+
+    connection: ConnectionRow
+    status: ConnectionStatus
+    shares: tuple[ShareRow, ...]
+    mine: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Detail:
+    """One connection's screen. `requested_changes` is what an open request asks the changes
+    setting to become. `signed_in` is False only where the reader's own sign-in is missing.
+    `knowledge` is (name, address) pairs, empty where the server was not asked or did not
+    answer. `note` says, in plain words, why what is shown may be out of date."""
+
+    entry: Entry
+    requested_changes: Changes | None
+    signed_in: bool
+    tools: tuple[ConnectionToolRow, ...]
+    skills: tuple[ConnectionSkillRow, ...]
+    knowledge: tuple[tuple[str, str], ...]
+    agents: tuple[str, ...]
+    can_edit: bool
+    can_resume: bool
+    can_review: bool
+    note: str | None
+
+
+def _entry(
+    actor: Actor,
+    conn: ConnectionRow,
+    shares: list[ShareRow],
+    tools: list[ConnectionToolRow],
+    skills: list[ConnectionSkillRow],
+) -> Entry:
+    own = tuple(s for s in shares if s.connection_id == conn.id)
+    return Entry(
+        conn,
+        status(conn, shares, tools, skills),
+        own if manages(actor, conn) else (),
+        conn.added_by == actor.person.account_id,
+    )
+
+
+async def listing(sessions: Sessions, actor: Actor, *, now: datetime) -> list[Entry]:
+    """The connections the reader sees, in the workspace's order: all of them for an admin,
+    otherwise those they reach."""
+    person = actor.person
+    reach = (
+        None
+        if actor.admin
+        else {r.connection.id for r in await reachable(sessions, person, now=now)}
+    )
+    async with sessions() as session:
+        connections = await store.list_connections(session, tenant_id=person.tenant_id)
+        shares = await store.list_shares(session, tenant_id=person.tenant_id)
+        entries: list[Entry] = []
+        for conn in connections:
+            if reach is not None and conn.id not in reach:
+                continue
+            tools = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+            skills = await store.list_skills(
+                session, tenant_id=conn.tenant_id, connection_id=conn.id
+            )
+            entries.append(_entry(actor, conn, shares, tools, skills))
+    return entries
+
+
+def _asked_note(conn: ConnectionRow, *outcomes: object) -> str | None:
+    """Why the server could not be asked, from the first answer that says so."""
+    for outcome in outcomes:
+        if isinstance(outcome, NeedsSignIn):
+            return f"Sign in to {conn.name} first."
+        if isinstance(outcome, Refused):
+            return outcome.text
+    return None
+
+
+def _usable_tools(
+    conn: ConnectionRow,
+    rows: list[ConnectionToolRow],
+    offered: list[Offered] | NeedsSignIn | Refused,
+) -> list[ConnectionToolRow]:
+    """The tool rows someone who does not manage the connection may see: those offered now,
+    or, where the server was not asked, those approved as last noted and not held to reads."""
+    if isinstance(offered, list):
+        names = {tool.name for tool in offered}
+        return [row for row in rows if row.name in names]
+    if conn.paused:
+        return []
+    return [
+        row
+        for row in rows
+        if row.state == "approved"
+        and row.kind is not None
+        and tool_permission(conn.changes, row.kind) != "disabled"
+    ]
+
+
+def _usable_skills(
+    conn: ConnectionRow,
+    rows: list[ConnectionSkillRow],
+    visible: list[SkillEntry] | NeedsSignIn | Refused,
+) -> list[ConnectionSkillRow]:
+    """`_usable_tools` for skills."""
+    if isinstance(visible, list):
+        uris = {skill.uri for skill in visible}
+        return [row for row in rows if row.uri in uris]
+    if conn.paused:
+        return []
+    return [row for row in rows if conn.skills == "free" or row.state == "approved"]
+
+
+async def _requested_changes(
+    session: AsyncSession, conn: ConnectionRow, now: datetime
+) -> Changes | None:
+    for request in await inbox_requests(session, tenant_id=conn.tenant_id, decided_since=now):
+        wanted = request.payload.get("changes")
+        if (
+            request.state == "open"
+            and request.kind == "changes"
+            and request.connection_id == conn.id
+            and wanted in get_args(Changes)
+        ):
+            return wanted
+    return None
+
+
+async def detail(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> Detail | None:
+    """One connection's screen, or None when there is none or the reader neither manages nor
+    reaches it. Where the reader reaches it the server is asked first, so tools, skills and
+    knowledge are fresh; where it cannot answer, they stay as last noted and `note` says why.
+    An admin who does not reach it sees them as last noted, and the server is not asked."""
+    sessions, person, now = deps.upstream.sessions, actor.person, deps.upstream.clock()
+    async with sessions() as session:
+        conn = await store.get_connection(
+            session, tenant_id=person.tenant_id, connection_id=connection_id
+        )
+    if conn is None:
+        return None
+    manage = manages(actor, conn)
+    reach = next(
+        (r for r in await reachable(sessions, person, now=now) if r.connection.id == conn.id), None
+    )
+    if reach is None and not manage:
+        return None
+
+    offered: list[Offered] | NeedsSignIn | Refused = Refused("")
+    visible: list[SkillEntry] | NeedsSignIn | Refused = Refused("")
+    knowledge: list[tuple[str, str]] | NeedsSignIn | Refused = Refused("")
+    note = None
+    if reach is not None:
+        offered, visible, knowledge = await asyncio.gather(
+            calls.list_tools(deps, person, reach),
+            calls.list_skills(deps, person, reach),
+            calls.list_knowledge(deps, person, reach),
+        )
+        note = _asked_note(conn, offered, visible, knowledge)
+    signed_in = conn.sign_in != "person" or not isinstance(
+        await plan_upstream(deps.upstream, person, conn), NeedsSignIn
+    )
+
+    async with sessions() as session:
+        tenant_id = conn.tenant_id
+        shares = await store.list_shares(session, tenant_id=tenant_id)
+        tools = await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
+        skills = await store.list_skills(session, tenant_id=tenant_id, connection_id=conn.id)
+        held = await store.list_agents(session, tenant_id=tenant_id, connection_id=conn.id)
+        requested = await _requested_changes(session, conn, now)
+    shared = any(s.connection_id == conn.id and s.state == "approved" for s in shares)
+    return Detail(
+        entry=_entry(actor, conn, shares, tools, skills),
+        requested_changes=requested,
+        signed_in=signed_in,
+        tools=tuple(tools if manage else _usable_tools(conn, tools, offered)),
+        skills=tuple(skills if manage else _usable_skills(conn, skills, visible)),
+        knowledge=tuple(knowledge) if isinstance(knowledge, list) else (),
+        agents=tuple(row.agent_id for row in held) if manage else (),
+        can_edit=manage,
+        can_resume=conn.paused and may_resume(actor, conn, shared=shared),
+        can_review=actor.admin,
+        note=note,
+    )
+
+
+__all__ = ["Detail", "Entry", "detail", "listing"]

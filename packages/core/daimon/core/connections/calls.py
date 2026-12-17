@@ -12,17 +12,19 @@ already done or already refused.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Final, Literal
 
 import httpx
 import structlog
-from daimon.core.connections import review, sign_in
+from daimon.core.connections import agents, review, sign_in
 from daimon.core.connections.access import reachable
 from daimon.core.connections.decide import Reason, decide_call, decide_read
-from daimon.core.connections.model import Offered, Person, Reach
+from daimon.core.connections.model import Deps, Offered, Person, Reach
 from daimon.core.connections.upstream import (
     Channel,
     NeedsSignIn,
@@ -48,7 +50,7 @@ from daimon.core.mcp_tool_call import McpCallError, McpToolSession
 from daimon.core.skills.ingest import SkillIngestError
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow
-from daimon.core.stores.security_audit import append_event
+from daimon.core.stores.security_audit import append_event, list_recent
 from pydantic import JsonValue
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -67,15 +69,21 @@ _KEY_LIMIT: Final = 31
 @dataclass(frozen=True, slots=True)
 class CallDeps:
     """What using a connection needs. `tools` holds listings between calls (one per process);
-    `app_root_url` is where sign-in links point, None where none is set up."""
+    `app_root_url` is where sign-in links point, None where none is set up; `changes` is what
+    the rules that change a connection take, for when a listing changes what agents may use.
+    `connections.deps.build` makes one."""
 
     upstream: UpstreamDeps
     tools: ToolsCache
     app_root_url: str | None
+    changes: Deps
 
 
 OPERATION: Final = "connection_call"
 _TOOL_NAME_LIMIT: Final = 64
+#: What the record names for a read of a skill or of knowledge, which have no tool.
+READ_SKILL: Final = "read_skill"
+READ_KNOWLEDGE: Final = "read_knowledge"
 
 CallReason = Reason | Literal["failed"]
 """`ran`, a refusal code, or `failed`: the gate let it through and the server did not answer."""
@@ -86,12 +94,13 @@ async def record(
     person: Person,
     *,
     connection_key: str,
-    tool: str | None,
+    tool: str,
     reason: CallReason,
 ) -> None:
     """Append one call to the security audit, in a transaction of its own. Never takes the
-    call's arguments or result. `tool` is None for a read of skills or knowledge. A database
-    failure is raised: the caller decides what an unrecorded call means."""
+    call's arguments or result. `tool` is the tool's name, or `read_skill` or `read_knowledge`
+    for a read. A database failure is raised; the uses in this module go through `_record`,
+    which logs a row that cannot be written and lets the use continue."""
     outcome = "allowed" if reason == "ran" else "error" if reason == "failed" else "denied"
     async with sessions.begin() as session:
         await append_event(
@@ -101,13 +110,72 @@ async def record(
             agent_id=None,
             platform=person.platform,
             platform_user_id=person.platform_user_id,
-            tool_name=connection_key
-            if tool is None
-            else f"{connection_key}/{tool[:_TOOL_NAME_LIMIT]}",
+            tool_name=f"{connection_key}/{tool[:_TOOL_NAME_LIMIT]}",
             operation=OPERATION,
             outcome=outcome,
             reason=reason,
         )
+
+
+#: What a person reads for a use that did not run, one line for every `CallReason`.
+_WHY: Final[Mapping[str, str | None]] = {
+    "ran": None,
+    "not_shared": "Not shared with them",
+    "paused": "Paused",
+    "tool_waiting": "This tool waits for review",
+    "tool_off": "An admin turned this tool off",
+    "reads_only": "Reads only",
+    "no_such_tool": "No such tool or skill",
+    "skill_waiting": "This skill waits for review",
+    "not_set_up": "Not set up for them",
+    "sign_in_needed": "Sign-in needed",
+    "failed": "The server did not answer",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class Call:
+    """One recorded use: when, who, which connection and tool, and whether it ran. `why` is
+    plain words for a use that did not run."""
+
+    id: uuid.UUID
+    at: datetime
+    account_id: uuid.UUID | None
+    platform_user_id: str | None
+    connection_key: str
+    tool: str
+    ran: bool
+    why: str | None
+
+
+async def recent(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    *,
+    connection_key: str | None = None,
+    account_id: uuid.UUID | None = None,
+    limit: int = 100,
+) -> list[Call]:
+    """The latest recorded uses in a workspace, newest first, of one connection and one
+    person where given."""
+    async with sessions() as session:
+        rows = await list_recent(
+            session,
+            tenant_id=tenant_id,
+            limit=limit,
+            operation=OPERATION,
+            tool_prefix=None if connection_key is None else f"{connection_key}/",
+            account_id=account_id,
+        )
+    found: list[Call] = []
+    for row in rows:
+        key, _, tool = row.tool_name.partition("/")
+        ran = row.outcome == "allowed"
+        why = None if ran else _WHY.get(row.reason, "It did not run")
+        found.append(
+            Call(row.id, row.occurred_at, row.account_id, row.platform_user_id, key, tool, ran, why)
+        )
+    return found
 
 
 class _Stop(Exception):
@@ -163,9 +231,8 @@ async def _told(deps: CallDeps, person: Person, stop: _Stop) -> str:
     return f"Sign in to {name} first: {link}. Then call again."
 
 
-async def _record(
-    deps: CallDeps, person: Person, key: str, tool: str | None, reason: CallReason
-) -> None:
+async def _record(deps: CallDeps, person: Person, key: str, tool: str, reason: CallReason) -> None:
+    """`record`, except that a row which cannot be written is logged and the use continues."""
     try:
         await record(deps.upstream.sessions, person, connection_key=key, tool=tool, reason=reason)
     except SQLAlchemyError as err:  # boundary: a lost audit row must not undo or hide the use
@@ -183,7 +250,7 @@ async def _used[T](
     deps: CallDeps,
     person: Person,
     key: str,
-    tool: str | None,
+    tool: str,
     work: Callable[[Reach], Awaitable[T]],
 ) -> T | Refused:
     """Decide the reach, run `work`, record how it ended. `work` raises `_Stop` to end early."""
@@ -226,8 +293,24 @@ async def _listed(deps: CallDeps, person: Person, reach: Reach) -> tuple[review.
         raise _http_stop(conn, err.status if err.kind == "refused" else None) from err
     deps.tools.put(conn.tenant_id, requester, conn.url, stamp, listed)
     async with deps.upstream.sessions.begin() as session:
-        await review.note_listing(session, conn, listed)
+        changed = await review.note_listing(session, conn, listed)
+    if changed:
+        await _sync_agents(deps, conn)
     return listed
+
+
+async def _sync_agents(deps: CallDeps, conn: ConnectionRow) -> None:
+    """Tell the agents holding `conn` that a tool changed and waits for review again. Failing
+    here is logged, never the person's listing: the next changed listing tries again."""
+    try:
+        unsynced = await agents.sync(deps.changes, conn.tenant_id, conn.id)
+    except Exception as err:  # boundary: the listing succeeded, and the agents catch up later
+        log.warning(
+            "connection_agent.sync_failed", connection_id=conn.id, error_type=type(err).__name__
+        )
+        return
+    if unsynced:
+        log.warning("connection_agent.sync_incomplete", connection_id=conn.id, agents=unsynced)
 
 
 async def _tool_rows(deps: CallDeps, conn: ConnectionRow) -> list[store.ConnectionToolRow]:
@@ -405,7 +488,7 @@ async def read_skill(
             raise _Stop("no_such_tool", f"That skill has no such file. Its files: {files}.")
         return _as_text(content)
 
-    return await _used(deps, person, connection_key, None, work)
+    return await _used(deps, person, connection_key, READ_SKILL, work)
 
 
 def _as_text(content: bytes) -> str:
@@ -449,12 +532,15 @@ async def read_knowledge(
             )
         return _as_text(content)
 
-    return await _used(deps, person, connection_key, None, work)
+    return await _used(deps, person, connection_key, READ_KNOWLEDGE, work)
 
 
 __all__ = [
     "KNOWLEDGE_MAX_BYTES",
     "OPERATION",
+    "READ_KNOWLEDGE",
+    "READ_SKILL",
+    "Call",
     "CallDeps",
     "CallReason",
     "Result",
@@ -464,6 +550,7 @@ __all__ = [
     "list_tools",
     "read_knowledge",
     "read_skill",
+    "recent",
     "record",
     "sign_in_link",
 ]

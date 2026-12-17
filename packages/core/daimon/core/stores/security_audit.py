@@ -230,12 +230,15 @@ async def list_recent(
     before: Cursor | None = None,
     account_id: uuid.UUID | None = None,
     tool_name: str | None = None,
+    tool_prefix: str | None = None,
+    operation: str | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
 ) -> list[SecurityAuditRow]:
     """Newest first; `before` is the `(occurred_at, id)` of the last event seen.
 
-    `since` is inclusive and `until` exclusive. Reads the tenant-time index.
+    `since` is inclusive and `until` exclusive; `tool_prefix` matches the start of the tool
+    name literally. Reads the tenant-time index.
     """
     stmt = select(SecurityAuditEvent).where(SecurityAuditEvent.tenant_id == tenant_id)
     if before is not None:
@@ -247,6 +250,10 @@ async def list_recent(
         stmt = stmt.where(SecurityAuditEvent.account_id == account_id)
     if tool_name is not None:
         stmt = stmt.where(SecurityAuditEvent.tool_name == tool_name)
+    if tool_prefix is not None:
+        stmt = stmt.where(SecurityAuditEvent.tool_name.startswith(tool_prefix, autoescape=True))
+    if operation is not None:
+        stmt = stmt.where(SecurityAuditEvent.operation == operation)
     if since is not None:
         stmt = stmt.where(SecurityAuditEvent.occurred_at >= since)
     if until is not None:

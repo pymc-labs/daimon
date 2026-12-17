@@ -6,12 +6,14 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
+from typing import get_args
 
 import httpx
 import pytest
 from daimon.core.config import McpIdentitySettings
-from daimon.core.connections import review
+from daimon.core.connections import calls, review
 from daimon.core.connections.access import reachable
 from daimon.core.connections.calls import (
     OPERATION,
@@ -22,16 +24,18 @@ from daimon.core.connections.calls import (
     list_tools,
     read_knowledge,
     read_skill,
+    recent,
     record,
 )
-from daimon.core.connections.model import Person
+from daimon.core.connections.model import Deps, Person
 from daimon.core.connections.personal_route import NotYetRoute
-from daimon.core.connections.upstream import Refused, UpstreamDeps
+from daimon.core.connections.upstream import NeedsSignIn, Refused, UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.stores import connections as store
-from daimon.core.stores.security_audit import list_events
+from daimon.core.stores.security_audit import append_event, list_events
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_tenant
+from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
@@ -56,6 +60,7 @@ class Server:
     def __init__(self) -> None:
         self.methods: list[str] = []
         self.arguments: list[object] = []
+        self.tools = TOOLS
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         message = json.loads(request.content)
@@ -66,7 +71,7 @@ class Server:
         result: dict[str, object] = {}
         match method:
             case "tools/list":
-                result = {"tools": TOOLS}
+                result = {"tools": self.tools}
             case "tools/call":
                 self.arguments.append(message["params"]["arguments"])
                 result = {"content": [{"type": "text", "text": "found it"}], "isError": False}
@@ -124,6 +129,14 @@ class Scene:
             ),
             tools=ToolsCache(),
             app_root_url="https://daimon.example.com",
+            changes=Deps(
+                sessions=sessions,
+                client=build_fake_anthropic(make_fake_ma_handler(FakeMAState())),
+                fernet=make_fernet(),
+                identity=McpIdentitySettings(),
+                public_url=None,
+                clock=lambda: NOW,
+            ),
         )
 
     async def build(self, *, sign_in: store.SignIn = "none") -> None:
@@ -186,14 +199,14 @@ class Scene:
         ("ran", "allowed", "search", "docs/search"),
         ("reads_only", "denied", "delete", "docs/delete"),
         ("failed", "error", "search", "docs/search"),
-        ("not_shared", "denied", None, "docs"),
+        ("not_shared", "denied", "read_skill", "docs/read_skill"),
     ],
 )
 async def test_a_call_is_recorded_with_its_outcome_and_no_arguments(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     reason: CallReason,
     outcome: str,
-    tool: str | None,
+    tool: str,
     tool_name: str,
 ) -> None:
     async with committing_sessionmaker.begin() as session:
@@ -309,4 +322,75 @@ async def test_skills_and_knowledge_follow_review_and_never_open_a_held_skill(
     assert isinstance(via_knowledge, Refused), "a skill's file is no knowledge"
     assert faq == "Ask us anything."
     assert listed == [("FAQ", "docs://faq")], f"knowledge lists no skill files, got {listed!r}"
-    assert [r for _, r in await scene.records()] == ["ran", "ran", "skill_waiting", "skill_waiting"]
+    assert await scene.records() == [
+        ("docs/read_knowledge", "ran"),
+        ("docs/read_knowledge", "skill_waiting"),
+        ("docs/read_skill", "ran"),
+        ("docs/read_skill", "skill_waiting"),
+    ], "a read is recorded under its own label, never without a tool"
+
+
+async def test_a_changed_listing_reaches_the_agents_and_a_failed_sync_does_not_fail_it(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    synced: list[uuid.UUID] = []
+    failing = False
+
+    async def sync(deps: Deps, tenant_id: uuid.UUID, connection_id: uuid.UUID) -> tuple[str, ...]:
+        synced.append(connection_id)
+        if failing:
+            raise RuntimeError("the agent service is down")
+        return ()
+
+    monkeypatch.setattr(calls.agents, "sync", sync)
+    await scene.build()
+    reach = await scene.reach(scene.adder)
+
+    async def listing() -> list[str]:
+        scene.deps = replace(scene.deps, tools=ToolsCache())  # a miss, so the server is asked
+        offered = await list_tools(scene.deps, scene.adder, reach)
+        assert not isinstance(offered, Refused | NeedsSignIn), f"the listing failed: {offered!r}"
+        return [t.name for t in offered]
+
+    await listing()
+    await listing()
+    assert synced == [scene.conn.id], "an unchanged listing tells no agent"
+    move = {"name": "move", "inputSchema": {}, "annotations": {"readOnlyHint": True}}
+    scene.server.tools = [*TOOLS, move]
+    failing = True
+    assert await listing() == ["search", "move"], "a failed sync leaves the listing whole"
+    assert synced == [scene.conn.id] * 2, "a changed listing is synced once"
+
+
+async def test_the_call_record_reads_back_newest_first_with_plain_reasons(scene: Scene) -> None:
+    await scene.build()
+    person = scene.adder
+    reasons = _flat(CallReason)
+    for n, reason in enumerate(reasons):
+        await record(scene.sessions, person, connection_key="docs", tool=f"t{n}", reason=reason)
+    await record(scene.sessions, scene.colleague, connection_key="wiki", tool="t", reason="ran")
+    async with scene.sessions.begin() as session:
+        await append_event(
+            session, tenant_id=person.tenant_id, account_id=person.account_id, agent_id=None,
+            platform=None, platform_user_id=None, tool_name="docs/x", operation="other",
+            outcome="allowed", reason="x",
+        )  # fmt: skip
+
+    docs = await recent(scene.sessions, person.tenant_id, connection_key="docs")
+    mine = await recent(scene.sessions, person.tenant_id, account_id=scene.colleague.account_id)
+
+    assert [c.tool for c in docs] == [f"t{n}" for n in reversed(range(len(reasons)))]
+    assert {c.connection_key for c in docs} == {"docs"}, "another connection and operation drop out"
+    assert [(c.connection_key, c.tool, c.ran, c.why) for c in mine] == [("wiki", "t", True, None)]
+    shown = {r: c.why for r, c in zip(reversed(reasons), docs, strict=True)}
+    assert shown["ran"] is None
+    assert all(why for reason, why in shown.items() if reason != "ran"), "every refusal has words"
+    assert shown["reads_only"] == "Reads only" and shown["paused"] == "Paused"
+
+
+def _flat(alias: object) -> list[str]:
+    """The strings of a `Literal` alias, however its parts are nested."""
+    found: list[str] = []
+    for part in get_args(alias):
+        found.extend(_flat(part) if get_args(part) else [part])
+    return found

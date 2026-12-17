@@ -179,16 +179,17 @@ async def _shared(session: AsyncSession, conn: ConnectionRow) -> bool:
 
 async def note_listing(
     session: AsyncSession, conn: ConnectionRow, listed: Sequence[Listed]
-) -> None:
-    """Record what the server lists now. When that brings a new or changed tool on a shared
-    connection, every tool waiting for an admin's check goes into one open request, which
-    Daimon raises itself. An unchanged listing raises nothing, so a declined request is
-    not asked again."""
+) -> list[str]:
+    """Record what the server lists now, and return the names that are new or changed (they
+    went back to waiting, so an agent holding the connection must lose them). When that brings
+    a new or changed tool on a shared connection, every tool waiting for an admin's check goes
+    into one open request, which Daimon raises itself. An unchanged listing raises nothing, so
+    a declined request is not asked again."""
     changed = await store.note_tools(
         session, tenant_id=conn.tenant_id, connection_id=conn.id, listed=tool_notes(listed)
     )
     if not changed or not await _shared(session, conn):
-        return
+        return changed
     waiting = sorted(
         row.name
         for row in await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
@@ -202,6 +203,7 @@ async def note_listing(
         payload={"tools": waiting},
         requested_by=None,
     )
+    return changed
 
 
 def skill_notes(entries: Sequence[SkillEntry]) -> list[SkillNote]:
