@@ -606,61 +606,149 @@ def _printed(jwk: dict[str, str], pem: str) -> str:
     return f"Public key (JWK): {json.dumps(jwk)}\n{pem}"
 
 
-PEM, JWK = _pem(KEY), _jwk(KEY)
-PRINTED, OTHER_PRINTED = _printed(JWK, PEM), _printed(_jwk(OTHER), _pem(OTHER))
-KEY_FORMS: dict[str, Any] = {
-    "printed": PRINTED,
-    "printed-in-whitespace": f"\n  {PRINTED}\n\n",
-    "printed-twice-for-a-rotation": OTHER_PRINTED + PRINTED,
-    "pem-alone": PEM,
-    "pem-blocks-for-a-rotation": _pem(OTHER) + PEM,
-    "jwk-alone": json.dumps(JWK),
-    "jwk-list": json.dumps([_jwk(OTHER), JWK]),
-    "key-objects": [KEY.public_key()],
+PEM, JWK, OTHER_PEM = _pem(KEY), _jwk(KEY), _pem(OTHER)
+PRINTED, OTHER_PRINTED = _printed(JWK, PEM), _printed(_jwk(OTHER), OTHER_PEM)
+HELD = {"a": KEY, "b": OTHER}
+"""The keys a key text may hold, by the names `KeyText` gives them."""
+
+
+class KeyText(NamedTuple):
+    """A text a server may give as Daimon's public keys. `main` holds the keys the receiver on
+    public main (0.4.0) held when built from it, `head` those this one must hold: "a" is `KEY`,
+    "b" `OTHER`, None a `ValueError`. `narrowed` names the class of a text main read and this
+    receiver refuses: each is the owner's to decide."""
+
+    text: str
+    main: str | None
+    head: str | None
+    narrowed: str = ""
+
+
+AROUND = "text around or between whole keys, which main skipped"
+PAIR = "a printed JWK of another key than its PEM block, which main skipped"
+SPELLING = "a JWK whose x is not in its one unpadded base64url spelling"
+STRICT = "a JWK that is not strict JSON"
+AS_PAIRS = "a JWK written as a list of name and value pairs, which main made an object"
+X = str(JWK["x"])
+# `main` was found by building public main's `Door` (commit 0f97058814) from each text, once:
+# what it held, or its `ValueError`. It is not read from this package.
+KEY_TEXTS: dict[str, KeyText] = {
+    "pem": KeyText(PEM, "a", "a"),
+    "pem-in-whitespace": KeyText(f"\n  {PEM}\n\n", "a", "a"),
+    "pem-crlf": KeyText(PEM.replace("\n", "\r\n"), "a", "a"),
+    "pem-on-one-line": KeyText(PEM.replace("\n", ""), "a", "a"),
+    "pem-indented": KeyText("".join(f"    {line}\n" for line in PEM.splitlines()), "a", "a"),
+    "pem-blocks-for-a-rotation": KeyText(OTHER_PEM + PEM, "ab", "ab"),
+    "pem-twice": KeyText(PEM + PEM, "a", "a"),
+    "printed": KeyText(PRINTED, "a", "a"),
+    "printed-in-whitespace": KeyText(f"\n  {PRINTED}\n\n", "a", "a"),
+    "printed-crlf": KeyText(PRINTED.replace("\n", "\r\n"), "a", "a"),
+    "printed-twice-for-a-rotation": KeyText(OTHER_PRINTED + PRINTED, "ab", "ab"),
+    "printed-then-another-pem": KeyText(PRINTED + OTHER_PEM, "ab", "ab"),
+    "pem-then-another-printed": KeyText(OTHER_PEM + PRINTED, "ab", "ab"),
+    "printed-between-pems": KeyText(OTHER_PEM + PRINTED + OTHER_PEM, "ab", "ab"),
+    "jwk": KeyText(json.dumps(JWK), "a", "a"),
+    "jwk-in-whitespace": KeyText(f"\n {json.dumps(JWK)}\n", "a", "a"),
+    "jwk-with-more-members": KeyText(
+        json.dumps({**JWK, "kid": "admin-label", "alg": "EdDSA", "use": "sig"}), "a", "a"
+    ),
+    "jwk-list": KeyText(json.dumps([_jwk(OTHER), JWK]), "ab", "ab"),
+    "jwk-list-twice": KeyText(json.dumps([JWK, JWK]), "a", "a"),
+    "not-a-key": KeyText("not a key", None, None),
+    "empty": KeyText("", None, None),
+    "whitespace": KeyText(" \n", None, None),
+    "no-jwk": KeyText("[]", None, None),
+    "jwk-set": KeyText(json.dumps({"keys": [JWK]}), None, None),
+    "jwk-and-text": KeyText(json.dumps([JWK, "x"]), None, None),
+    "x25519-jwk": KeyText(json.dumps({**JWK, "crv": "X25519"}), None, None),
+    "private-jwk": KeyText(json.dumps({**JWK, "d": b64(KEY.private_bytes_raw())}), None, None),
+    "private-pem": KeyText(PEM.replace("PUBLIC KEY", "PRIVATE KEY"), None, None),
+    "pem-with-escaped-newlines": KeyText(PEM.replace("\n", "\\n"), None, None),
+    "printed-without-its-pem": KeyText(PRINTED.split("\n", 1)[0], None, None),
+    "text-before-pem": KeyText("Daimon's key:\n" + PEM, "a", None, AROUND),
+    "comments-between-pems": KeyText(f"# old\n{OTHER_PEM}# new\n{PEM}", "ab", None, AROUND),
+    "quoted-pem": KeyText(f'"{PEM}"', "a", None, AROUND),
+    "byte-order-mark": KeyText("\ufeff" + PEM, "a", None, AROUND),
+    "pem-and-more": KeyText(PEM + "trailing", "a", None, AROUND),
+    "pem-then-an-incomplete-pem": KeyText(
+        PEM + "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA", "a", None, AROUND
+    ),
+    "jwk-then-pem": KeyText(f"{json.dumps(JWK)}\n{PEM}", "a", None, AROUND),
+    "pem-then-jwk": KeyText(PEM + json.dumps(JWK), "a", None, AROUND),
+    "text-before-printed": KeyText("Public key for the server:\n" + PRINTED, "a", None, AROUND),
+    "text-between-printed": KeyText(
+        PRINTED.replace("\n-----BEGIN", "\nand its PEM:\n-----BEGIN"), "a", None, AROUND
+    ),
+    "text-after-printed": KeyText(PRINTED + "done", "a", None, AROUND),
+    "printed-with-a-jwk-list": KeyText(_printed([JWK], PEM), "a", None, AROUND),  # type: ignore[arg-type]
+    "printed-with-a-multiline-jwk": KeyText(
+        f"Public key (JWK): {json.dumps(JWK, indent=1)}\n{PEM}", "a", None, AROUND
+    ),
+    "printed-with-two-keys": KeyText(_printed(_jwk(OTHER), PEM), "a", None, PAIR),
+    "jwk-x-after-!!!!": KeyText(json.dumps({**JWK, "x": "!!!!" + X}), "a", None, SPELLING),
+    "jwk-x-padded": KeyText(json.dumps({**JWK, "x": X + "="}), "a", None, SPELLING),
+    "printed-x-after-!!!!": KeyText(_printed({**JWK, "x": "!!!!" + X}, PEM), "a", None, SPELLING),
+    "jwk-repeated-member": KeyText(
+        json.dumps(JWK).replace('"kty"', '"kty": "OKP", "kty"', 1), "a", None, STRICT
+    ),
+    "jwk-nan-member": KeyText(json.dumps({**JWK, "n": float("nan")}), "a", None, STRICT),
+    "jwk-as-pairs": KeyText(json.dumps([list(JWK.items())]), "a", None, AS_PAIRS),
 }
-"""Daimon's public keys as a server is given them: the whole output of `daimon mcp
-identity-public-key` (one after another for a rotation), its PEM block alone (or several), its
-JWK alone (or a JSON list of them), or key objects."""
+"""Key texts against what main did with them. Whitespace aside, this receiver reads a JWK or a
+JSON list of JWKs alone, or whole keys one after another in any mix, each a PEM block or a key as
+`daimon mcp identity-public-key` prints it (a labelled JWK line, then the PEM block of the same
+key)."""
+
+
+def test_every_key_text_main_read_is_read_alike_or_named_as_narrowed() -> None:
+    """The owner's rule: what a server can do today is not narrowed without his word. A text main
+    read holds the same keys here, or names its class, an open question for him; a text main
+    refused stays refused."""
+    for name, row in KEY_TEXTS.items():
+        if row.narrowed:
+            assert row.main and row.head is None, name
+        else:
+            assert row.head == row.main, name
+
+
+KEY_FORMS: dict[str, tuple[Any, str]] = {
+    **{name: (row.text, row.head) for name, row in KEY_TEXTS.items() if row.head},
+    "key-objects": ([KEY.public_key(), OTHER.public_key()], "ab"),
+}
 NOT_KEYS: dict[str, Any] = {
-    "not-a-key": "not a key",
-    "empty": "",
-    "no-jwk": "[]",
-    "incomplete-pem": PEM + "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA",
-    "pem-and-more": PEM + "trailing",
-    "private-pem": PEM.replace("PUBLIC KEY", "PRIVATE KEY"),
-    "jwk-and-text": json.dumps([JWK, "x"]),
-    "jwk-as-pairs": json.dumps([list(JWK.items())]),
-    "jwk-set": json.dumps({"keys": [JWK]}),
-    "x25519-jwk": json.dumps({**JWK, "crv": "X25519"}),
+    **{name: row.text for name, row in KEY_TEXTS.items() if row.head is None},
     "no-key-object": [],
     "pem-as-object": [PEM],
     "pem-bytes": PEM.encode(),
     "private-key-object": [KEY.public_key(), KEY],
-    "printed-with-two-keys": _printed(_jwk(OTHER), PEM),
-    "text-before-printed": "Public key for the server:\n" + PRINTED,
-    "text-between-printed": PRINTED.replace("\n-----BEGIN", "\nand its PEM:\n-----BEGIN"),
-    "text-after-printed": PRINTED + "done",
-    "printed-without-its-pem": PRINTED.split("\n", 1)[0],
-    "printed-then-another-pem": PRINTED + _pem(OTHER),
-    "printed-with-a-jwk-list": _printed([JWK], PEM),  # type: ignore[arg-type]
 }
 
 
-@pytest.mark.parametrize("keys", KEY_FORMS.values(), ids=KEY_FORMS.keys())
-def test_the_keys_are_read_in_each_form_daimon_prints_them(keys: Any) -> None:
-    """Each held key is derived by its raw bytes, whatever label a JWK carries: the label names
-    no key."""
-    assert asyncio.run(door(keys=keys).token(sign(), TOOL_CALL)).token_id
+@pytest.mark.parametrize(("keys", "held"), KEY_FORMS.values(), ids=KEY_FORMS.keys())
+def test_the_keys_are_read_in_each_form_daimon_prints_them(keys: Any, held: str) -> None:
+    """A door holds exactly the keys its text gives, both of a rotation in any mix of forms: a
+    token signed by each verifies, and one signed by a key it does not give is refused."""
+    for name, key in HELD.items():
+        if name in held:
+            assert asyncio.run(door(keys=keys).token(sign(key=key), TOOL_CALL)).token_id, name
+        else:
+            assert sent(on_mcp(sign(key=key)), keys=keys) == refused("unknown_key"), name
+
+
+def test_a_jwk_kid_names_no_key() -> None:
+    """Each key is held by the `kid` derived from its raw bytes, whatever `kid` its JWK carries:
+    a token naming the derived id verifies, one naming the JWK's label is refused."""
     labelled = json.dumps([{**JWK, "kid": "admin-label"}])
+    assert asyncio.run(door(keys=labelled).token(sign(), TOOL_CALL)).token_id, "the derived id"
     by_label = sign(headers={"kid": "admin-label"})
     assert sent(on_mcp(by_label), keys=labelled) == refused("unknown_key"), "a label is no key"
 
 
 @pytest.mark.parametrize("keys", NOT_KEYS.values(), ids=NOT_KEYS.keys())
 def test_any_other_key_text_keeps_the_door_from_being_built(keys: Any) -> None:
-    """Anything but those forms, an incomplete or extra part included, text around the printed
-    output, or a printed JWK and PEM block of two different keys, keeps the door from being
-    built."""
+    """Anything else keeps the door from being built: text that is not a whole key, an incomplete
+    key, a printed JWK and PEM block of two different keys, a JWK that is not strict JSON or whose
+    `x` is spelled another way, or no key at all."""
     with pytest.raises(ValueError):
         Door(NAME, keys, workspace=WORKSPACE, spent=MemorySpentIds(), reads=(), writes=())
 
