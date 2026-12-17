@@ -241,7 +241,7 @@ class Door:
                 snapshot = tuple(given)
             except TypeError as error:
                 raise ValueError(f"{named} takes tool names") from error
-            if not all(isinstance(tool, str) for tool in snapshot):
+            if not all(isinstance(cast("object", tool), str) for tool in snapshot):
                 raise ValueError(f"{named} takes tool names, each a string")
             if not all(snapshot):
                 raise ValueError(f"{named} names a tool by an empty name")
@@ -374,7 +374,8 @@ class Door:
                         "needs_a_card", "this change needs a person to ask for it in chat"
                     )
                 if isinstance(signed, Mapping):
-                    signed = signed.get(ARGUMENTS_KEY)
+                    meta = cast("Mapping[str, object]", signed)
+                    signed = meta.get(ARGUMENTS_KEY)
                 return self._approved(tool, write.op, signed)
 
     def _approved(self, tool: str, op: str, text: object) -> tuple[str, dict[str, JsonValue]]:

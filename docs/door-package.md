@@ -1,6 +1,6 @@
 # The door package
 
-`daimon-door` is a small Python package for an MCP server that Daimon calls with a signed
+`daimon-door` is a Python package for an MCP server that Daimon calls with a signed
 identity. It makes every check that is the same for every such server. Your server keeps only its
 own tools and its own rule for what each Space opens. Its one dependency is PyJWT.
 
