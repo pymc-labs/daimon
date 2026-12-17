@@ -77,6 +77,7 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
         ("routines", "agent_id"),
         # A pending reveal rechecks Secret sharing for the share's agent.
         ("secret_shares", "agent_id"),
+        ("selfhosted_memory_stores", "agent_id"),
         # The agent whose rows a Space took over, and the listing it was prepared from.
         # Moved first (`_space_tables_first`), so a row the move re-keys finds its Space.
         ("space_agents", "agent_uuid"),

@@ -217,6 +217,8 @@ class PurgeReport(BaseModel):
     monitored_events: int = 0
     workflows: int = 0
     ops_events: int = 0
+    # Files in the person's own self-hosted memory, archived stores included.
+    selfhosted_memories: int = 0
     web_admin_grants: int = 0
     # The account's private provider slots and what hangs off them (stores.mux_erasure).
     mux_slots: int = 0

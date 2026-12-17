@@ -5789,6 +5789,56 @@ class SelfHostedEnvironmentRecord(Base):
     archived_at: Mapped[datetime | None]
 
 
+class SelfHostedMemoryStore(Base):
+    """A self-hosted turn's memory store: the agent's shared one, a person's or a held channel's.
+
+    `scope` is `shared`, `personal:<account id>` or `channel:<platform>:<channel id>`.
+    `account_id` is set on a personal store only, with no foreign key, as on
+    `agent_personal_memory_store`: erasure deletes the person's stores by it, archived
+    ones included. Archiving the agent stamps `archived_at`; an archived store is never
+    used again.
+    """
+
+    __tablename__ = "selfhosted_memory_stores"
+    __table_args__ = (
+        Index(
+            "uq_selfhosted_memory_stores_live",
+            "tenant_id",
+            "agent_id",
+            "scope",
+            unique=True,
+            postgresql_where=text("archived_at IS NULL"),
+        ),
+        Index("ix_selfhosted_memory_stores_account_id", "account_id"),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    agent_id: Mapped[uuid.UUID]
+    scope: Mapped[str]
+    account_id: Mapped[uuid.UUID | None]
+    created_at: Mapped[TsNow]
+    archived_at: Mapped[datetime | None]
+
+
+class SelfHostedMemory(Base):
+    """One memory file in a `selfhosted_memory_stores` store."""
+
+    __tablename__ = "selfhosted_memories"
+    __table_args__ = (UniqueConstraint("store_id", "path", name="uq_selfhosted_memories_path"),)
+
+    id: Mapped[UuidPk]
+    store_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("selfhosted_memory_stores.id", ondelete="CASCADE")
+    )
+    tenant_id: Mapped[TenantFK]
+    path: Mapped[str]
+    content: Mapped[str]
+    content_sha256: Mapped[str]
+    created_at: Mapped[TsNow]
+    updated_at: Mapped[TsNow]
+
+
 class SelfHostedResourceOperation(Base):
     """Reference-only receipts, principal-owned and retained for seven days."""
 

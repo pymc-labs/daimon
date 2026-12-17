@@ -121,6 +121,7 @@ class PurgePreview(BaseModel):
     monitored_events: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     workflows: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     ops_events: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
+    selfhosted_memories: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
     # Provider-neutral conversation state erased with the account (stores.mux_erasure),
     # one row per PurgeReport mux field.
     mux_slots: PurgePreviewRow = PurgePreviewRow(count=0, example=None)
@@ -184,6 +185,7 @@ def held_lines(preview: PurgePreview) -> list[str]:
         (preview.monitored_events, "record admins can read"),
         (preview.workflows, "workflow record"),
         (preview.ops_events, "failure record"),
+        (preview.selfhosted_memories, "personal memory file"),
     )
     parts = [
         "saved settings"

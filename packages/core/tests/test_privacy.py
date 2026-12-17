@@ -39,6 +39,7 @@ from daimon.core.privacy import (
     account_other_providers,
     collect_purge_preview,
     delete_scope_lines,
+    held_lines,
     privacy_lines,
     summary_line,
 )
@@ -1085,6 +1086,7 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "monitored_events": "monitored_events",
         "workflows": "workflows",
         "ops_events": "ops_events",
+        "selfhosted_memories": "selfhosted_memories",
         "mux_slots": "mux_slots",
         "mux_binding_generations": "mux_binding_generations",
         "mux_journal_sessions": "mux_journal_sessions",
@@ -1204,6 +1206,7 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
         "gemini_runtime_state": "account_id; gemini_runtime_state.delete_records_for_account",
         "security_audit_events": "account_id erased by security_audit.erase_account_for_privacy",
         "agent_personal_memory_store": "account_id; deleted with the person's memory stores",
+        "selfhosted_memory_stores": "account_id, no FK; selfhosted_memory.delete_for_account",
         "long_job_cancel_audit": "owner_account_id and requested_by (account_records)",
         "mcp_oauth_flows": "cascades from its credential request",
         # An agent-chat session's record of where it came from: erasure clears its grant,
@@ -1522,6 +1525,50 @@ async def test_account_purge_removes_selfhosted_receipts_and_keeps_shared_resour
     assert (
         await purge_account(sm=db_session_factory, account_id=first.id)
     ).db.selfhosted_operations == 0
+
+
+async def test_erasure_previews_and_deletes_self_hosted_personal_memory_even_archived(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A person's self-hosted personal memory is shown before erasure and erased, archived
+    stores included; another person's stays."""
+    from daimon.core.memory_store import selfhosted_store
+    from daimon.core.stores import selfhosted_memory
+    from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, personal_scope
+
+    tenant = await make_tenant(db_session)
+    first = await make_account(db_session, tenant=tenant)
+    other = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    agent_id = uuid.uuid4()
+    for scope, owner in (
+        (personal_scope(first.id), first.id),
+        (personal_scope(other.id), other.id),
+        (SHARED_SCOPE, None),
+    ):
+        store = await selfhosted_store(
+            db_session_factory,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            scope=scope,
+            create=True,
+            account_id=owner,
+        )
+        assert store is not None and await store.create("/a.md", "x"), f"seeded {scope}"
+    async with db_session_factory() as session, session.begin():
+        await selfhosted_memory.archive_stores_for_agent(
+            session, tenant_id=tenant.id, agent_id=agent_id
+        )
+
+    preview = await collect_purge_preview(sm=db_session_factory, account_id=first.id)
+    assert preview.selfhosted_memories.count == 1, "the archived personal memory is counted"
+    assert "1 personal memory file" in held_lines(preview), "and named to the person"
+    report = await purge_account(sm=db_session_factory, account_id=first.id)
+    assert report.db.selfhosted_memories == 1, "erased"
+    async with db_session_factory() as session:
+        assert await selfhosted_memory.count_for_account(session, account_id=other.id) == 1, (
+            "another person's memory stays"
+        )
 
 
 async def test_collect_purge_preview_linked_principals_example_omits_platform_names(
