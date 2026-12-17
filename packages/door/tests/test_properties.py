@@ -16,6 +16,7 @@ import inspect
 import itertools
 import json
 import sys
+import traceback
 import uuid
 from collections.abc import Callable
 from types import MappingProxyType, SimpleNamespace
@@ -23,8 +24,16 @@ from typing import Any, NamedTuple, NoReturn, get_args
 
 import jwt
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
+    PublicFormat,
+)
 from daimon_door import (
     Call,
     CardWrite,
@@ -606,7 +615,7 @@ def test_a_rotation_holds_both_keys_and_dropping_the_old_one_refuses_its_tokens(
         door(keys=both)
 
 
-def _pem(key: Ed25519PrivateKey) -> str:
+def _pem(key: PrivateKeyTypes) -> str:
     return key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
 
 
@@ -623,6 +632,14 @@ def _printed(jwk: dict[str, str], pem: str) -> str:
 
 PEM, JWK, OTHER_PEM = _pem(KEY), _jwk(KEY), _pem(OTHER)
 PRINTED, OTHER_PRINTED = _printed(JWK, PEM), _printed(_jwk(OTHER), OTHER_PEM)
+PRIVATE_PEM = KEY.private_bytes(Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()).decode()
+UNSUPPORTED_CURVE_PEM = """-----BEGIN PUBLIC KEY-----
+MDIwEAYHKoZIzj0CAQYFK4EEAAYDHgAEuynhaTHPXssJKVEMvpastD92XJ/+IELD
+jsW1kw==
+-----END PUBLIC KEY-----
+"""
+"""A public key on secp112r1, made with OpenSSL: a curve the cryptography library refuses to load
+with its own `UnsupportedAlgorithm`, not a `ValueError`."""
 HELD = {"a": KEY, "b": OTHER}
 """The keys a key text may hold, by the names `KeyText` gives them."""
 
@@ -630,7 +647,7 @@ HELD = {"a": KEY, "b": OTHER}
 class KeyText(NamedTuple):
     """A text a server may give as Daimon's public keys. `main` holds the keys version 0.4.0 held
     when built from it, `head` those this version must hold: "a" is `KEY`, "b" `OTHER`, None a
-    `ValueError`. `changed` names the class of a text this version reads otherwise than 0.4.0."""
+    refusal (a `ValueError`, except in 0.4.0 where a row says otherwise). `changed` names the class of a text this version reads otherwise than 0.4.0."""
 
     text: str
     main: str | None
@@ -678,7 +695,11 @@ KEY_TEXTS: dict[str, KeyText] = {
     "jwk-and-text": KeyText(json.dumps([JWK, "x"]), None, None),
     "x25519-jwk": KeyText(json.dumps({**JWK, "crv": "X25519"}), None, None),
     "private-jwk": KeyText(json.dumps({**JWK, "d": b64(KEY.private_bytes_raw())}), None, None),
-    "private-pem": KeyText(PEM.replace("PUBLIC KEY", "PRIVATE KEY"), None, None),
+    "private-pem": KeyText(PRIVATE_PEM, None, None),
+    "rsa-pem": KeyText(_pem(rsa.generate_private_key(65537, 1024)), None, None),
+    "x25519-pem": KeyText(_pem(X25519PrivateKey.generate()), None, None),
+    # 0.4.0 refused this one with the cryptography library's `UnsupportedAlgorithm`.
+    "pem-on-an-unsupported-curve": KeyText(UNSUPPORTED_CURVE_PEM, None, None),
     "pem-with-escaped-newlines": KeyText(PEM.replace("\n", "\\n"), None, None),
     "printed-without-its-pem": KeyText(PRINTED.split("\n", 1)[0], None, None),
     "text-before-pem": KeyText("Daimon's key:\n" + PEM, "a", None, AROUND),
@@ -774,20 +795,40 @@ def test_a_jwk_kid_names_no_key() -> None:
 def test_any_other_key_text_keeps_the_door_from_being_built(keys: Any) -> None:
     """Anything else keeps the door from being built: text that is not a whole key, an incomplete
     key, a printed JWK and PEM block of two different keys, a JWK that is not strict JSON or whose
-    `x` is spelled another way, or no key at all. Key text is refused with one message that says
-    what to paste and quotes none of the text."""
+    `x` is spelled another way, a key of another algorithm, or no key at all. Key text is refused
+    with one message that says what to paste, quotes none of the text and chains no other error."""
     with pytest.raises(ValueError) as caught:
         Door(NAME, keys, workspace=WORKSPACE, spent=MemorySpentIds(), reads=(), writes=())
     if isinstance(keys, str):
-        assert str(caught.value) == KEY_TEXT_REFUSED
+        assert (str(caught.value), caught.value.__context__) == (KEY_TEXT_REFUSED, None)
 
 
 KEY_TEXT_REFUSED = (
     "Daimon's public key could not be read. Paste exactly what `daimon mcp identity-public-key` "
     "prints, or only its PEM block, or only its JWK, with nothing else around it; during a key "
-    "rotation, paste the two keys one after the other."
+    "rotation, paste both keys one after the other, each as printed or as its PEM block (two "
+    "JWKs alone go in one JSON list)."
 )
 """What an operator reads when the key text is not Daimon's public keys."""
+
+PRIVATE_KEY_TEXTS: dict[str, tuple[str, str]] = {
+    "private-jwk-cut-short": ('{"kty": "OKP", "d": "private-d-7f3a9c", "x": ', "private-d-7f3a9c"),
+    "private-jwk-number-too-large": ('{"kty": "OKP", "d": 1e999731}', "999731"),
+    "private-pem": (PRIVATE_PEM, PRIVATE_PEM.splitlines()[1]),
+}
+"""Private keys pasted by mistake, each with the part of it no error may hold."""
+
+
+@pytest.mark.parametrize(("text", "secret"), PRIVATE_KEY_TEXTS.values(), ids=PRIVATE_KEY_TEXTS)
+def test_a_refused_key_text_survives_nowhere_in_the_error(text: str, secret: str) -> None:
+    """A private key pasted by mistake is not kept by the refusal: the error has no cause and no
+    context (a JSON error holds the whole text it read), and nothing in its formatted traceback,
+    chained errors included, holds the key."""
+    with pytest.raises(ValueError) as caught:
+        Door(NAME, text, workspace=WORKSPACE, spent=MemorySpentIds(), reads=(), writes=())
+    error = caught.value
+    assert (error.args, error.__cause__, error.__context__) == ((KEY_TEXT_REFUSED,), None, None)
+    assert secret not in "".join(traceback.format_exception(error))
 
 
 NOT_A_DOOR: dict[str, tuple[dict[str, Any], type[Exception]]] = {

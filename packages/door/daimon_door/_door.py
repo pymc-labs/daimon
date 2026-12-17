@@ -20,6 +20,7 @@ from types import MappingProxyType
 from typing import Final, Literal, Protocol, cast
 
 import jwt
+from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_public_key
 from jwt.utils import base64url_decode
@@ -552,9 +553,11 @@ whitespace between them."""
 KEY_TEXT_REFUSED: Final = (
     "Daimon's public key could not be read. Paste exactly what `daimon mcp identity-public-key` "
     "prints, or only its PEM block, or only its JWK, with nothing else around it; during a key "
-    "rotation, paste the two keys one after the other."
+    "rotation, paste both keys one after the other, each as printed or as its PEM block (two "
+    "JWKs alone go in one JSON list)."
 )
-"""The one error for key text that is not Daimon's public keys. It never quotes the text."""
+"""The one error for key text that is not Daimon's public keys. It never quotes the text, and
+carries no error of the reader's, which could."""
 
 
 def _public_keys(text: str) -> list[object]:
@@ -563,10 +566,11 @@ def _public_keys(text: str) -> list[object]:
     block or a printed JWK line and PEM block of the same key, in any mix (an old key and a new
     one during a rotation). A text that starts as JSON is read as JSON alone, PEM text inside it
     included. `ValueError` with `KEY_TEXT_REFUSED` otherwise."""
+    keys: list[object]
     try:
         keys = _json_keys(text) if text.lstrip().startswith(("{", "[")) else _whole_keys(text)
-    except (ValueError, TypeError, KeyError, jwt.PyJWTError):
-        raise ValueError(KEY_TEXT_REFUSED) from None
+    except (ValueError, TypeError, KeyError, jwt.PyJWTError, UnsupportedAlgorithm):
+        keys = []  # refused below, outside this handler, so no error holding the text is chained
     if not keys or not all(isinstance(key, Ed25519PublicKey) for key in keys):
         raise ValueError(KEY_TEXT_REFUSED)
     return keys
