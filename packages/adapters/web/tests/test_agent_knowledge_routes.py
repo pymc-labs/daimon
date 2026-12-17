@@ -5,8 +5,10 @@ from __future__ import annotations
 import uuid
 
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.memory_store import selfhosted_store
 from daimon.core.stores.agent_google_binding import upsert_agent_google_binding
 from daimon.core.stores.agent_memory_stores import insert_channel_memory_store, insert_memory_store
+from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
@@ -74,6 +76,36 @@ async def test_an_owner_reads_shared_memory_and_only_an_admin_sees_channel_memor
         )
     assert [c["store"] for c in stores.json()["channels"]] == ["discord/c1"]
     assert channel.json()["content"] == "weekly"
+
+
+async def test_memory_kept_by_self_hosted_turns_is_shown_from_daimons_own_store(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """An agent whose memory only self-hosted turns wrote lists and reads the same way."""
+    agents, owner, _other = await agent_people(db_session)
+    await make_admin(db_session_factory, owner)
+    agent_id = derive_agent_uuid(tenant_id=owner.tenant_id, ma_agent_id="ag_w")
+    for scope, path in ((SHARED_SCOPE, "/style.md"), (channel_scope("discord", "c1"), "/room.md")):
+        store = await selfhosted_store(
+            db_session_factory,
+            tenant_id=owner.tenant_id,
+            agent_id=agent_id,
+            scope=scope,
+            create=True,
+        )
+        assert store is not None and await store.create(path, "kept"), f"seeded {scope}"
+    token = await sign_in_token(db_session_factory, owner)
+    async with agent_client(agents, owner.tenant_id, db_session_factory, token) as client:
+        stores = await client.get("/api/agents/ag_w/knowledge")
+        text = await client.get(
+            "/api/agents/ag_w/knowledge/content", params={"store": "shared", "path": "/style.md"}
+        )
+        channel = await client.get(
+            "/api/agents/ag_w/knowledge/paths", params={"store": "discord/c1"}
+        )
+    assert stores.json()["shared"] is True, "the shared memory is listed"
+    assert [c["store"] for c in stores.json()["channels"]] == ["discord/c1"], "and the channel's"
+    assert text.json()["content"] == "kept" and channel.json() == ["/room.md"], "both read back"
 
 
 async def test_a_stranger_reads_nothing_and_a_missing_memory_is_not_found(
