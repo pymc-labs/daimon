@@ -109,10 +109,12 @@ spaces, UTF-8, no `NaN` or `Infinity`.
 
 **Strict.** The document is one JSON object. Every key below is required, and no other key is
 read anywhere: an unknown key is refused, not ignored. The one exception is a Space's
-`settings`, an object whose contents are the server's own. A repeated key, `NaN`, `Infinity`,
-a number too large to be finite (`1e400`), a value of the wrong JSON type and a malformed
-identifier are refused, inside `settings` too. `v` must be exactly the integer 2;
-anything else, or no `v`, is refused as an unknown version.
+`settings`, an object whose contents are the server's own: the package checks only that it is
+strict JSON, and the server must validate what its fields mean, their types and any identifiers
+in them. A repeated key, `NaN`, `Infinity` and a number too large to be finite (`1e400`) are
+refused anywhere, inside `settings` too; outside it, so are a value of the wrong JSON type and a
+malformed identifier. `v` must be exactly the integer 2; anything else, or no `v`, is refused as
+an unknown version.
 
 ```
 Document  = {"v": 2, "server": Identifier, "caller": Caller, "operation": Operation,

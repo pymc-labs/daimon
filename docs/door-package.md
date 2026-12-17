@@ -78,8 +78,8 @@ wires the same two calls into FastMCP. Copy its `behind_the_door` and replace it
 ## What your server decides
 
 - **What a Space opens.** Only a `Placed` place opens anything: read `call.document.place.spaces`.
-  Each Space carries its `settings` block for your server; what the keys open is yours to
-  define. Spaces off (`Off`) and a call Daimon could not place (`Unplaced`) open no Space and no
+  Each Space carries its `settings` block for your server. The package checks only that it is
+  strict JSON: what the keys mean and open, and whether their values are valid, is yours. Spaces off (`Off`) and a call Daimon could not place (`Unplaced`) open no Space and no
   history.
 - **Which history it reads.** `place.history` lists the whole rooms and every thread whose
   history may show (`open_threads`). Read no other thread, even one your own copy of the chat
