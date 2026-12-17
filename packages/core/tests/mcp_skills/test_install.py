@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
 import pytest
 from daimon.core.agent_mcp_credentials import ResolvedMcpCredential
 from daimon.core.config import SignedIdentityServer
@@ -22,6 +27,10 @@ RELAY_BASE = "https://daimon.example.com/mcp-identity/"
 TICKETS = SignedIdentityServer(
     name="tickets", url="https://tickets.example.com/mcp", issuer="daimon", audience="tickets"
 )
+RAW_FETCH = [
+    json.loads(line)
+    for line in Path(__file__).with_name("skill_fetch_wire.jsonl").read_text().splitlines()
+]
 
 
 def _server() -> SkillsServer:
@@ -39,8 +48,17 @@ async def test_a_skill_is_found_by_name_or_uri_and_every_file_verified(skill: st
     """The listing is walked, then each manifest file read once and checked."""
     server = _server()
 
-    async with server.client() as http:
-        fetched = await fetch_server_skill(http, ENDPOINT, server="docs", skill=skill)
+    with patch.object(uuid, "uuid4", side_effect=[uuid.UUID(int=n) for n in range(1, 7)]):
+        async with server.client() as http:
+            fetched = await fetch_server_skill(http, ENDPOINT, server="docs", skill=skill)
+
+    assert len(server.raw_requests) == len(RAW_FETCH) == 6, "six wire requests"
+    for sent, recorded in zip(server.raw_requests, RAW_FETCH, strict=True):
+        assert str(sent.url) == recorded["url"], "the fetch URL changed"
+        assert sent.headers.raw == [
+            (name.encode("latin1"), value.encode("latin1")) for name, value in recorded["headers"]
+        ], "ordered fetch headers changed"
+        assert sent.content == recorded["body"].encode("latin1"), "fetch body bytes changed"
 
     assert fetched.files == {
         "SKILL.md": skill_md("triage"),

@@ -1634,7 +1634,11 @@ async def test_a_relay_server_is_asked_for_the_person_and_the_channel(
 
     await _mcp_add(world, auth, origin, "triage")
 
-    token = server.requests[0][2]["authorization"].removeprefix("Bearer ")
+    authorizations = [request.headers["authorization"] for request in server.raw_requests]
+    assert len(authorizations) == len(server.requests) == 4 and len(set(authorizations)) == 1, (
+        "one signed token is reused through discovery, listing and resource reads"
+    )
+    token = authorizations[0].removeprefix("Bearer ")
     claims = jwt.decode(token, key.public_key(), algorithms=["EdDSA"], audience="tickets")
     assert claims["sub"] == f"discord:{USER}", "the token names the person asking"
     assert claims["channel"] == ROOM, "and the channel they asked in"
