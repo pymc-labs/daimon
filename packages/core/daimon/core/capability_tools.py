@@ -121,6 +121,7 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "set_working_repo",
         }
     ),
+    "connections": frozenset(),
     "github_user_access": GITHUB_USER_ACCESS_TOOLS,
     "spaces": SPACES_TOOLS,
     "lead_intake": frozenset(
