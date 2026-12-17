@@ -8,7 +8,7 @@ import uuid
 
 import pytest
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
-from daimon.core.connections import agents, inbox, requests
+from daimon.core.connections import agents, inbox, requests, views
 from daimon.core.connections.model import Actor, Decided, Done, Refused, Waiting
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
@@ -164,8 +164,12 @@ async def test_an_admins_agent_share_settles_the_members_waiting_one(world: Worl
     )
     waiting = await requests.share_agent(world.deps, world.member, agent, audience="everyone")
     assert isinstance(waiting, Waiting)
+    before = await views.agent_shares(world.deps.sessions, world.tenant_id, agent)
     await requests.share_agent(world.deps, world.admin, agent, audience="everyone")
+    after = await views.agent_shares(world.deps.sessions, world.tenant_id, agent)
     assert await _open_ids(world) == []
+    assert [s.state for s in before.shares] == ["pending"] and before.refusal is None
+    assert [(s.state, s.audience) for s in after.shares] == [("approved", "everyone")]
 
 
 @pytest.mark.parametrize("who", ["stranger", "nobody", "a_space", "a_person_and_space"])

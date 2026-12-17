@@ -15,8 +15,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import get_args
 
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.connections import calls
-from daimon.core.connections.access import reachable
+from daimon.core.connections.access import reachable, shareable_agent
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import (
     Actor,
@@ -28,8 +29,10 @@ from daimon.core.connections.model import (
 )
 from daimon.core.connections.requests import ConnectionStatus, status
 from daimon.core.connections.upstream import NeedsSignIn, Refused, plan_upstream
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_skills.manifest import SkillEntry
 from daimon.core.stores import connections as store
+from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.connection_requests import inbox_requests
 from daimon.core.stores.connections import (
     ConnectionRow,
@@ -230,4 +233,26 @@ async def detail(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> Deta
     )
 
 
-__all__ = ["Detail", "Entry", "detail", "listing"]
+@dataclass(frozen=True, slots=True)
+class AgentShares:
+    """Who an agent is shared with, waiting and approved. `refusal` says in plain words why
+    this agent cannot be shared, None when it can."""
+
+    shares: tuple[ShareRow, ...]
+    refusal: str | None
+
+
+async def agent_shares(
+    sessions: Sessions, tenant_id: uuid.UUID, agent: BetaManagedAgentsAgent
+) -> AgentShares:
+    """One agent's shares. The caller has checked the reader may change the agent."""
+    held_by = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
+    async with sessions() as session:
+        policy = await load_access_policy(session, tenant_id=tenant_id)
+        shares = await store.list_shares(session, tenant_id=tenant_id)
+    return AgentShares(
+        tuple(s for s in shares if s.agent_id == held_by), shareable_agent(policy, agent)
+    )
+
+
+__all__ = ["AgentShares", "Detail", "Entry", "agent_shares", "detail", "listing"]

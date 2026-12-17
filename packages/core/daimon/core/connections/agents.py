@@ -109,8 +109,9 @@ def _gone(err: Exception) -> bool:
     )
 
 
-async def _address(deps: Deps, conn: ConnectionRow, agent_id: str) -> str | Refused:
-    """The address the agent is given, or why it gets none."""
+async def address_for(deps: Deps, conn: ConnectionRow, agent_id: str) -> str | Refused:
+    """The address the agent is given, or why it gets none. An adapter passes it to its own
+    agent-change decision before `give`."""
     match conn.sign_in:
         case "none" | "key" | "person":
             return conn.url
@@ -143,7 +144,7 @@ async def _attach(
 ) -> Refused | None:
     """Write the connection into one agent's setup, with its saved key where it has one.
     A refusal is decided before the agent is changed, so a refused write leaves it as it was."""
-    address = await _address(deps, conn, agent_id)
+    address = await address_for(deps, conn, agent_id)
     if isinstance(address, Refused):
         return address
     async with deps.sessions() as session:
@@ -347,4 +348,4 @@ async def sync(deps: Deps, tenant_id: uuid.UUID, connection_id: uuid.UUID) -> tu
     return tuple(failed)
 
 
-__all__ = ["GONE", "detach", "give", "sync", "take", "toolset_config"]
+__all__ = ["GONE", "address_for", "detach", "give", "sync", "take", "toolset_config"]
