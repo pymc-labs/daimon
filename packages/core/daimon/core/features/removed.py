@@ -109,11 +109,13 @@ def without_removed_server_fields(servers: object) -> object:
         return servers
     kept: list[object] = []
     found: dict[str, list[str]] = {}
-    for entry in cast("list[object]", servers):
-        fields = cast("dict[str, object]", entry) if isinstance(entry, dict) else {}
-        if names := sorted(REMOVED_SERVER_FIELDS.intersection(fields)):
-            found[str(fields.get("name"))] = names
-            entry = {key: v for key, v in fields.items() if key not in REMOVED_SERVER_FIELDS}
+    for raw in cast("list[object]", servers):
+        entry: object = raw
+        if isinstance(raw, dict):
+            fields = cast("dict[str, object]", raw)
+            if names := sorted(REMOVED_SERVER_FIELDS.intersection(fields)):
+                found[str(fields.get("name"))] = names
+                entry = {key: v for key, v in fields.items() if key not in REMOVED_SERVER_FIELDS}
         kept.append(entry)
     if found:
         log.warning(
