@@ -526,6 +526,13 @@ an absolute `HARNESS_CODEX_BINARY` path. Initialization checks the version.
 The upstream Apache-2.0 LICENSE and NOTICE are in `licenses/` and the image's
 `/usr/local/share/licenses/codex/` directory.
 
+The image also carries the pinned pi 1.10.0 release for linux/amd64 and
+linux/arm64 under `/opt/pi` (`pi` on PATH), each archive verified by the
+SHA-256 in the Dockerfile. Its MIT licence is in `licenses/pi/` and the image's
+`/usr/local/share/licenses/pi/`. Local runs need the same version on PATH, or
+an absolute `HARNESS_PI_BINARY` path; `pi_adapter.check_pi_version` refuses any
+other version.
+
 The Codex provider uses the Responses wire API through an authenticated
 loopback relay. The relay sends requests to
 `$AZURE_OPENAI_ENDPOINT/openai/responses?api-version=$AZURE_OPENAI_API_VERSION`,

@@ -433,6 +433,17 @@ jobs:
           chmod 755 "$codex_dir/codex-x86_64-unknown-linux-musl"
           echo "HARNESS_CODEX_BINARY=$codex_dir/codex-x86_64-unknown-linux-musl" >> "$GITHUB_ENV"
           "$codex_dir/codex-x86_64-unknown-linux-musl" --version | grep -Fx 'codex-cli 0.162.1'
+      - name: Install pinned pi (harness)
+        if: matrix.suite == 'harness' || matrix.suite == 'harness-conformance'
+        run: |
+          pi_dir=$(mktemp -d)
+          curl --fail --location --retry 3 \
+            https://github.com/earendil-works/pi/releases/download/v1.10.0/pi-linux-x64.tar.gz \
+            --output "$pi_dir/pi.tar.gz"
+          echo "9d3ab63c88f9974b74526b206592f50b2ef6e5858a5016d174a0234b28a6bd82  $pi_dir/pi.tar.gz" | sha256sum --check
+          tar -xzf "$pi_dir/pi.tar.gz" -C "$pi_dir"
+          echo "HARNESS_PI_BINARY=$pi_dir/pi/pi" >> "$GITHUB_ENV"
+          "$pi_dir/pi/pi" --version | grep -Fx '1.10.0'
       - name: pytest (${{ matrix.suite }})
         run: >-
           uv run pytest ${{ matrix.paths }} -n 4 --dist worksteal --timeout=300
@@ -738,6 +749,15 @@ jobs:
         run: docker run --rm daimon-harness:test python -c 'import numpy, pandas, pymc, pymc_marketing, daimon_harness.service'
       - name: pinned Codex version
         run: docker run --rm daimon-harness:test codex --version | grep -Fx 'codex-cli 0.162.1'
+      - name: pinned pi version
+        run: docker run --rm daimon-harness:test pi --version | grep -Fx '1.10.0'
+      - name: pi arm64 archive checksum
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: apps/harness/Dockerfile
+          target: pi
+          build-args: TARGETARCH=arm64
       - name: tool UID cannot access the Codex relay
         run: docker run --rm -i daimon-harness:test python - < apps/harness/tests/codex_relay_probe.py
       - name: isolated tool identities
