@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -43,6 +44,7 @@ NAME = os.environ.get("SERVER_NAME", "")
 WORKSPACE = os.environ.get("SERVER_WORKSPACE", "")
 MAX_BODY = 1_000_000
 """The largest request body read, in bytes: a demo's guard against a body without end."""
+DECIMAL = re.compile("[0-9]+")
 NOT_OPEN = "Nothing changed: that Space is not open to you here."
 NOTES = [
     {"space": "support", "text": "Refunds over 100 need a second person."},
@@ -183,11 +185,27 @@ class Handler(BaseHTTPRequestHandler):
     door: Door
 
     def do_POST(self) -> None:
-        length = self.headers.get("Content-Length", "0")
-        if not length.isdigit() or int(length) > MAX_BODY:
+        """One request: its body read whole, at most `MAX_BODY` bytes, before the token is
+        checked. This demo reads one `Content-Length` (none is an empty body), never a transfer
+        coding. A body that ends early or a broken connection gets no answer."""
+        lengths = self.headers.get_all("Content-Length") or ["0"]
+        digits = lengths[0].lstrip("0") or "0"
+        if (
+            "Transfer-Encoding" in self.headers
+            or len(lengths) > 1
+            or not DECIMAL.fullmatch(lengths[0])
+        ):
+            status, reply = 400, {"error": "The request body needs one Content-Length."}
+        elif len(digits) > len(str(MAX_BODY)) or int(digits) > MAX_BODY:
             status, reply = 413, {"error": f"A request body is at most {MAX_BODY} bytes."}
         else:
-            body = self.rfile.read(int(length))
+            try:
+                body = self.rfile.read(int(digits))
+            except ConnectionError:
+                body = b""
+            if len(body) != int(digits):
+                self.close_connection = True
+                return
             authorization = self.headers.get("Authorization", "")
             status, reply = asyncio.run(respond(self.door, authorization, body))
         raw = json.dumps(reply or {}).encode()

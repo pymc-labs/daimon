@@ -6,11 +6,13 @@ Install:  pip install fastmcp \\
 Run:      SERVER_NAME=tools SERVER_WORKSPACE=discord:<guild id> \\
           SIGNED_SERVER_PUBLIC_KEY='<the public key Daimon gave you>' python fastmcp_server.py
 
-`behind_the_door` is the part to copy. FastMCP's bearer check runs `Door.token` on every request
-with the JSON-RPC method of its body (a refusal is a 401). A middleware runs `Door.call` on
-every tool call (a refusal is an error result, and the tool does not run). The method is read
-from the body because FastMCP answers `initialize` without its middleware and lists its tools
-through it while running a call. A tool reads the checked document from
+`behind_the_door` is the part to copy, with its HTTP middleware, bearer check and tool
+middleware. The HTTP middleware reads at most 1,000,000 body bytes (413 beyond) and the
+JSON-RPC method they name. FastMCP's bearer check runs `Door.token` on every request with that
+method (a refusal is a 401). The tool middleware runs `Door.call` on every tool call (a refusal
+is an error result, and the tool does not run). The method is read from the body because
+FastMCP answers `initialize` without its middleware and lists its tools through it while
+running a call. A tool reads the checked document from
 `DOCUMENT`; a write gets exactly the arguments Daimon approved and answers with a `receipt`.
 Which tools only read is taken from each tool's `readOnlyHint`, the same annotation Daimon sorts
 them by.
@@ -43,20 +45,23 @@ from daimon_door import (
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken, TokenVerifier
-from fastmcp.server.dependencies import get_access_token
+from fastmcp.server.dependencies import get_access_token, get_http_request
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import Tool
 from fastmcp.tools.base import ToolResult
 from mcp.types import CallToolRequestParams, CallToolResult, ContentBlock, ToolAnnotations
 from pydantic import ConfigDict, InstanceOf
 from starlette.middleware import Middleware as HttpMiddleware
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 DOCUMENT: ContextVar[Document] = ContextVar("document")
 """The checked audience document of the tool call running now."""
 METHOD: ContextVar[str] = ContextVar("method", default="")
 """The JSON-RPC method of the request being checked; `""` when its body names none."""
+MAX_BODY = 1_000_000
+"""The most request body bytes read before the token is checked."""
 CHECK_FAILED = "Nothing was done: Daimon's signed call could not be checked."
 NOT_APPROVED = "Nothing changed: this change was not approved as sent."
 
@@ -91,9 +96,10 @@ class DoorAuth(TokenVerifier):
 
 
 class RequestMethod:
-    """Sets `METHOD` from the JSON-RPC method of the request's body for FastMCP's bearer check,
-    which runs inside it, and passes the body on unchanged. A body whose method cannot be read
-    is checked as no tool call."""
+    """Reads the request's body, at most `MAX_BODY` bytes (413 beyond, nothing more read), and
+    sets `METHOD` from its JSON-RPC method for FastMCP's bearer check, which runs inside it.
+    FastMCP then gets the same bytes, once. A client that leaves mid-upload gets no answer. A
+    body whose method cannot be read is checked as no tool call."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -102,12 +108,19 @@ class RequestMethod:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        body = await Request(scope, receive).body()
+        data = bytearray()
         try:
-            message = json.loads(body)
-        except (ValueError, RecursionError):
-            message = None
-        method = message.get("method") if isinstance(message, dict) else None
+            async for part in Request(scope, receive).stream():
+                if len(part) > MAX_BODY - len(data):
+                    await Response(status_code=413)(scope, receive, send)
+                    return
+                data.extend(part)
+        except ClientDisconnect:
+            return
+        body = bytes(data)
+        method, null_meta = _request_method(body)
+        # FastMCP reads a null `_meta` as none; `DoorMiddleware` hands `Door.call` what was sent.
+        Request(scope).state.null_meta = null_meta
         sent = False
 
         async def replay() -> Message:  # the body once, as read; then the client's own messages
@@ -117,11 +130,25 @@ class RequestMethod:
             sent = True
             return {"type": "http.request", "body": body, "more_body": False}
 
-        reset = METHOD.set(method if isinstance(method, str) else "")
+        reset = METHOD.set(method)
         try:
             await self.app(scope, replay, send)
         finally:
             METHOD.reset(reset)
+
+
+def _request_method(body: bytes) -> tuple[str, bool]:
+    """The JSON-RPC method `body` names, as written (`""` for none, a batch or unreadable JSON),
+    and whether its `params._meta` is an explicit null."""
+    try:
+        message = json.loads(body)
+    except (ValueError, RecursionError):
+        return "", False
+    if not isinstance(message, dict):
+        return "", False
+    method, params = message.get("method"), message.get("params")
+    null_meta = isinstance(params, dict) and "_meta" in params and params["_meta"] is None
+    return (method if isinstance(method, str) else ""), null_meta
 
 
 class DoorMiddleware(Middleware):
@@ -145,7 +172,9 @@ class DoorMiddleware(Middleware):
             "name": context.message.name,
             "arguments": context.message.arguments,
         }
-        if meta is not None:  # `_meta` only when the call sent one
+        if getattr(get_http_request().state, "null_meta", False):
+            params["_meta"] = None  # sent as null: refused as such
+        elif meta is not None:  # `_meta` only when the call sent one
             params["_meta"] = meta.model_extra or {}
         try:
             call = self.door.call(token.identity, params)
