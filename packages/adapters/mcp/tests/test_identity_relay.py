@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -314,7 +315,7 @@ async def test_a_turn_not_written_yet_is_looked_up_again_only_after_a_pause() ->
     wait = TurnWait(timeout_s=1.0, poll_initial_s=0.02, poll_max_s=0.02)
     found, waited = await identity_relay._await_turn(lookup, wait)
     assert (found, waited is not None, len(looked)) == (True, True, 3)
-    assert all(later - earlier >= 0.015 for earlier, later in zip(looked, looked[1:], strict=False)), looked
+    assert all(later - earlier >= 0.015 for earlier, later in pairwise(looked)), looked
 
 
 def _relay(
