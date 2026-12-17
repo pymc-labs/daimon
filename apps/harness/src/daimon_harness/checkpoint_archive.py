@@ -18,6 +18,8 @@ MAX_BYTES = 512 * 1024 * 1024
 MAX_ENTRIES = 50_000
 MAX_DEPTH = 32
 MAX_REPORT_BYTES = 32 * 1024
+# Rewritten from the request every turn (`workspace_exec.py`), so never stored.
+SECRET_FILES = frozenset({".daimon/.env", ".git-credentials"})
 
 
 def isolate_exporter(tool_uid: int, export_uid: int) -> None:
@@ -103,6 +105,8 @@ def _export_work(root: Path, output: BinaryIO, staged: BinaryIO) -> dict[str, ob
                     skip(prefix, "entry_cap")
                     return
                 name, path = entry.name, prefix + entry.name
+                if path in SECRET_FILES:
+                    continue
                 if not valid_name(path):
                     skip(path, "unsupported_name")
                     continue

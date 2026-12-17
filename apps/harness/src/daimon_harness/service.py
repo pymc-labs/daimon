@@ -20,6 +20,7 @@ from typing import Annotated, TypeVar, cast
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from mux.drivers.selfhosted.wire import (
     CLEANUP_EXHAUSTED,
@@ -28,6 +29,7 @@ from mux.drivers.selfhosted.wire import (
     CancelResponse,
     EventsResponse,
     EventType,
+    FilePart,
     HealthResponse,
     InvocationEnvelope,
     ModelsResponse,
@@ -64,18 +66,19 @@ from .isolation import (
     validate_credential_sources,
     validate_session_mode,
 )
-from .journal import MAX_CURSOR, ConflictError, Journal, identifier
+from .journal import MAX_CURSOR, ConflictError, Journal, identifier, stored_request
 from .model_adapter import AzureModelAdapter, ModelAdapter
 from .outputs import content, listing
 from .outputs import operate as output_operation
 from .providers import UnknownModelError, load_registry
 from .runtime import TurnContext
 from .storage_worker import StorageWorker
+from .workspace_setup import prepare_workspace, secret_values
 
 T = TypeVar("T")
 
 # Listed by `/v0/healthz`; a loop adds a name only once the capability works for it.
-CAPABILITIES = frozenset({"open_events", "search_tools"})
+CAPABILITIES = frozenset({"file_parts", "keys_file", "open_events", "repositories", "search_tools"})
 MODELS_TIMEOUT_S = 15.0
 
 CHECKPOINT_SHUTDOWN_TIMEOUT = 5.0
@@ -763,7 +766,7 @@ class Supervisor:
 
     async def run(self, request: TurnRequest, credentials: dict[str, str]) -> None:
         watchdog: asyncio.Task[None] | None = None
-        credentials = self.secrets | credentials
+        credentials = self.secrets | credentials | secret_values(request.secrets)
         usage_count = 0
         failure: dict[str, JsonValue] | None = None
 
@@ -815,7 +818,7 @@ class Supervisor:
                             {
                                 "role": "user",
                                 "content": "Interrupted turn input: "
-                                + request.model_dump_json(include={"input"}),
+                                + stored_request(request).model_dump_json(include={"input"}),
                             }
                         ],
                         credentials,
@@ -826,6 +829,7 @@ class Supervisor:
             self.watchdogs.add(watchdog)
             watchdog.add_done_callback(self.watchdogs.discard)
             async with asyncio.timeout(request.limits.deadline_s):
+                context.request = await prepare_workspace(context)
                 history = await self.adapter.run(context, previous)
             if not usage_count:
                 raise HarnessError("usage_missing", "Turn completed without measured usage")
@@ -913,6 +917,9 @@ class Supervisor:
     async def submit(
         self, request: TurnRequest, mcp_authorization: str | None = None, after_seq: int = 0
     ) -> None:
+        for part in request.input:
+            if isinstance(part, FilePart):
+                part.decoded()  # A part that does not decode is refused before any state.
         await self.cleanup_failed_turns(request.session_id)
         async with self.submissions:
             await self.cleanup_failed_turns(request.session_id)
@@ -1252,7 +1259,21 @@ def create_app(
             },
         )
 
+    async def invalid_request(_request: Request, exc: Exception) -> JSONResponse:
+        # The default answer echoes the input, which can hold a keys file or a token.
+        assert isinstance(exc, RequestValidationError)
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": [
+                    {"loc": list(error["loc"]), "msg": error["msg"], "type": error["type"]}
+                    for error in exc.errors()
+                ]
+            },
+        )
+
     app.add_exception_handler(HarnessError, durability_error)
+    app.add_exception_handler(RequestValidationError, invalid_request)
 
     async def restore_for_turn(
         turn_id: str, session_id: str | None, after_seq: int, *, allow_cleanup: bool = False

@@ -10,7 +10,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from mux.drivers.selfhosted.wire import Event, EventType, TurnRequest
+from mux.drivers.selfhosted.wire import Event, EventType, FilePart, TurnRequest
 from pydantic import JsonValue
 
 from .errors import HarnessError
@@ -24,6 +24,34 @@ def identifier(value: str) -> str:
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,200}", value):
         raise ValueError("identifier must contain only letters, digits, underscores or hyphens")
     return value
+
+
+def stored_request(request: TurnRequest) -> TurnRequest:
+    """The request as journaled and compared on replay: no secrets, file bytes as a digest.
+
+    A replay that differs only in its secrets is the same turn; the bytes live in the tool home.
+    Idempotent: a stored request is digested again when its inventory is flushed, and a
+    digest never decodes, so the submission path refuses it as input.
+    """
+    return request.model_copy(
+        update={
+            "secrets": None,
+            "input": [
+                part.model_copy(
+                    update={"data_b64": "sha256:" + hashlib.sha256(part.decoded()).hexdigest()}
+                )
+                if isinstance(part, FilePart) and not part.data_b64.startswith("sha256:")
+                else part
+                for part in request.input
+            ],
+        }
+    )
+
+
+def request_body(request: TurnRequest) -> str:
+    return json.dumps(
+        stored_request(request).model_dump(mode="json"), sort_keys=True, separators=(",", ":")
+    )
 
 
 class ConflictError(Exception):
@@ -181,7 +209,7 @@ class Journal:
     def is_replay(self, request: TurnRequest) -> bool:
         identifier(request.session_id)
         identifier(request.turn_id)
-        body = json.dumps(request.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        body = request_body(request)
         recovered = self.db.execute(
             "SELECT turns.turn_id, turns.session_id, turns.key, recovery_digests.digest "
             "FROM turns JOIN recovery_digests USING(turn_id) WHERE key=? OR turns.turn_id=?",
@@ -207,7 +235,7 @@ class Journal:
 
     def remember_recovery(self, request: TurnRequest, digest: str) -> None:
         """Recover a compact remote claim without retaining prompts or skill bundles."""
-        body = json.dumps(request.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        body = request_body(request)
         with self.db:
             self.db.execute(
                 "INSERT INTO turns(turn_id, session_id, key, request) VALUES (?, ?, ?, ?)",
@@ -220,7 +248,7 @@ class Journal:
             return False
         if not self.complete(request.session_id):
             raise ConflictError("session already has an active turn")
-        body = json.dumps(request.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        body = request_body(request)
         with self.db:
             self.db.execute(
                 "INSERT INTO turns(turn_id, session_id, key, request) VALUES (?, ?, ?, ?)",

@@ -37,7 +37,10 @@ async def test_health_lists_only_working_capabilities(
 ) -> None:
     client, _, _ = harness
     assert (await client.get("/v0/healthz")).json()["capabilities"] == [
+        "file_parts",
+        "keys_file",
         "open_events",
+        "repositories",
         "search_tools",
     ]
 
@@ -404,7 +407,10 @@ async def test_models_are_served_and_providers_listed_only_with_a_provider(
 ) -> None:
     async with serve_harness(tmp_path / "none", FakeModelAdapter()) as (client, _, _):
         assert (await client.get("/v0/healthz")).json()["capabilities"] == [
+            "file_parts",
+            "keys_file",
             "open_events",
+            "repositories",
             "search_tools",
         ]
         assert (await client.get("/v0/models")).status_code == 404
@@ -416,8 +422,11 @@ async def test_models_are_served_and_providers_listed_only_with_a_provider(
         _,
     ):
         assert (await client.get("/v0/healthz")).json()["capabilities"] == [
+            "file_parts",
+            "keys_file",
             "open_events",
             "providers",
+            "repositories",
             "search_tools",
         ]
         listed = await client.get("/v0/models")

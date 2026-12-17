@@ -28,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .checkpoint_archive import EXPORT_UID, MAX_BYTES, LimitedReader, restore_work
 from .identity import CapturedIdentity
 from .isolation import tool_identity, validate_credential_sources
-from .journal import MAX_CURSOR, Journal, identifier
+from .journal import MAX_CURSOR, Journal, identifier, request_body
 
 MAX_ARCHIVE_BYTES = MAX_BYTES + 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 128 * 1024
@@ -314,9 +314,10 @@ class Checkpoints:
 
     def write_ahead(self, journal: Journal, request: TurnRequest) -> bytes:
         journal.require_converged()
-        body = json.dumps(request.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        body = request_body(request)
         minimal = request.model_copy(
             update={
+                "secrets": None,
                 "instructions": "",
                 "input": [],
                 "skills": [],
