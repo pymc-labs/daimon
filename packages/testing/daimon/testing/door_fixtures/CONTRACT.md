@@ -4,12 +4,23 @@ This is the contract between Daimon and an MCP server it calls with a signed ide
 means the relay inside the Daimon MCP service; "server" means the attached MCP server. It names
 no company, no vendor and no data.
 
-**What is implemented and what is planned.** Sections 1 to 9 are implemented: they are what the
-public Python package `daimon-door` (`packages/door` in the Daimon repository) checks, and the
-wire it reads, audience document version 2. Every rule there is tested through the package, and
-the examples in this folder (section 9) replay through it. Section 10 is planned: Daimon's own
-side of the door. **Daimon does not sign version 2 yet.** The tokens it signs today carry no
-`kid` and no audience document, so a server running this package refuses them.
+**What is implemented and what is planned.** Sections 1 to 9 are the receiving side: the wire,
+audience document version 2, and what a server does with it. They say who does each part:
+
+- **The package checks it.** The public Python package `daimon-door` (`packages/door` in the
+  Daimon repository) makes the checks that are the same for every server: the token, the
+  document, the operation, a write's approval and the erasure request's token and body. Its
+  tests and the examples in this folder (section 9) replay these checks through it.
+- **The server must do it.** Everything else is the server's own, and the package neither does
+  it nor can tell whether it is done: calling the package on every request and answering each
+  refusal as section 4 says, keeping spent token ids in one shared store, reading only the
+  history the document lists, what a Space's settings open, what a tool does, never repeating a
+  write, and finding, removing and remembering erased people. Each such rule below says "the
+  server".
+
+Section 10 is planned: Daimon's own side of the door. **Daimon does not sign version 2 yet.**
+The tokens it signs today carry no `kid` and no audience document, so a server running this
+package refuses them.
 
 **When version 2 is frozen.** Version 2 is frozen at its first independent deployment or its
 first supported release, whichever comes first. Before that, it may be revised in place, and
@@ -17,9 +28,8 @@ only with a written change to this file and its examples in the same change as t
 both builds (Daimon's and the receiver's) checked against the revision. After that, any change
 is a new version.
 
-Where this text and the package differ, that is a bug in one of them. What a server decides for
-itself is not in the package: what a Space's settings open, what a tool does, and how it stores
-spent token ids, receipts and erased people.
+Where this text and the package differ on a check the package makes, that is a bug in one of
+them.
 
 ## 1. A server behind the door
 
@@ -38,20 +48,23 @@ call = door.call(identity, params)                                # every tools/
 
 `call.document` is the verified document and `call.arguments` what the tool runs on. Each
 method raises `Refused` with a stable `code`, a `stage` that says how to answer (section 4) and,
-for an unreadable place, `retryable`.
+for an unreadable place, `retryable`. The server must make these calls where the comments say,
+and run a tool only on a `Call` the package returned.
 
 ## 2. The token
 
 An EdDSA JWT in `Authorization: Bearer ...` on every HTTP request Daimon makes to the server,
-`initialize`, `notifications/initialized` and `tools/list` included. A server checks it, and
-spends its `jti`, on EVERY request, never only on `tools/call`.
+`initialize`, `notifications/initialized` and `tools/list` included. The package checks it and
+spends its `jti` (`Door.token`), and the server must call it on EVERY request, never only on
+`tools/call`.
 
 **Header.** Exactly `{"alg":"EdDSA","typ":"JWT","kid":<key id>}`, read as strict JSON: another
 `alg` or `typ`, another field, or a `kid` that is not a string refuses the token (`bad_token`).
 `kid` is the first 16 characters of the base64url SHA-256 of the signing key's 32 raw public
 bytes, so both sides derive it from the key. A token whose `kid` the server does not hold, or
-that has none, is refused (`unknown_key`). The signature is checked as EdDSA only. To rotate without downtime the server holds the old and
-the new public key at once, then drops the old one; its tokens are then refused.
+that has none, is refused (`unknown_key`). The signature is checked as EdDSA only. To rotate
+without downtime the server holds the old and the new public key at once, then drops the old
+one; its tokens are then refused.
 
 **Claims.** The claims are an exact set for each route: a claim missing, or one outside the
 set, refuses the token. Claims are read as strict JSON (section 3).
@@ -65,10 +78,11 @@ set, refuses the token. Claims are read as strict JSON (section 3).
 - `iat` and `exp` are whole seconds (JSON integers). A token is accepted from 5 seconds before
   `iat` to 5 seconds after `exp`, and lives more than 0 and at most 120 seconds
   (`0 < exp - iat <= 120`). `nbf` is not a claim of the door.
-- `jti` is a non-empty string, accepted once. Keep it until `exp + 5` (`retain_until`); after
-  that the token is refused as expired anyway. With more than one server process the spent ids
-  live in one shared table (`daimon_door.SpentIds`), and expired rows are removed by a bounded
-  delete on a timer of the server's own, never inside a request.
+- `jti` is a non-empty string, accepted once. The package asks the server's store
+  (`daimon_door.SpentIds`) to keep it until `exp + 5` (`retain_until`); after that the token is
+  refused as expired anyway. The store is the server's: with more than one server process the
+  spent ids live in one shared table, and the server removes expired rows by a bounded delete on
+  a timer of its own, never inside a request.
 - `ws` is the chat workspace the call comes from, and must be the one the server serves.
 - `aud_sha` is the base64url (no padding) SHA-256 of the audience document's exact UTF-8 string,
   a string. It is a claim of a `tools/call` token only: the token of any other request
@@ -83,11 +97,11 @@ set, refuses the token. Claims are read as strict JSON (section 3).
 
 Daimon sends one document with every `tools/call`, as a string in
 `params._meta["daimon/audience"]`. It is Daimon's decision about this call: who is calling, what
-operation is authorized, and where the answer goes. The server reads it after checking that its
-hash is the token's `aud_sha`, and only then.
+operation is authorized, and where the answer goes. The package reads it after checking that its
+hash is the token's `aud_sha`, and only then (`Door.call`).
 
-**The exact string.** The server hashes the string exactly as received, never a parse of it, and
-never serializes it again. Daimon writes it once: keys sorted, separators `,` and `:` with no
+**The exact string.** The package hashes the string exactly as received, never a parse of it,
+and never serializes it again. Daimon writes it once: keys sorted, separators `,` and `:` with no
 spaces, UTF-8, no `NaN` or `Infinity`.
 
 **Strict.** The document is one JSON object. Every key below is required, and no other key is
@@ -127,20 +141,23 @@ person, the one id to key the person's saved data by. Version 2 has no other cal
 authorizes a tool the server lists as a write, approved by a person on a card: `id` is the
 card's and `op` binds it to exactly this call (section 5).
 
-**The place**, and what a server does with each:
+**The place**, and what is done with each. The package refuses an `unreadable` place; the rest
+of the right-hand column is the server's to do, since what a Space or a history opens is the
+server's own data:
 
-| `outcome` | Meaning | The server |
+| `outcome` | Meaning | Done with it |
 |---|---|---|
-| `off` | Spaces are off for this workspace. | Runs the call with no Space and no history. The account is for attribution only. |
-| `placed` | Daimon decided where the answer goes: a `private` conversation with the caller, a room of a Space (`space`), or a room `outside` every Space. | Runs the call with exactly the `spaces` and `history` listed. A `space` place may list no Space. |
-| `unplaced` | Daimon could not tie the call to a place: it `established` that there is none, or the facts that would place it are `missing` for now. | Runs the call with nothing that depends on a place: no Space and no history. |
-| `unreadable` | Daimon could not read the facts it decides with. | Never runs the tool (`place_unreadable`); `retryable` says whether trying again may help. |
+| `off` | Spaces are off for this workspace. | The server runs the call with no Space and no history. The account is for attribution only. |
+| `placed` | Daimon decided where the answer goes: a `private` conversation with the caller, a room of a Space (`space`), or a room `outside` every Space. | The server runs the call with exactly the `spaces` and `history` listed. A `space` place may list no Space. |
+| `unplaced` | Daimon could not tie the call to a place: it `established` that there is none, or the facts that would place it are `missing` for now. | The server runs the call with nothing that depends on a place: no Space and no history. |
+| `unreadable` | Daimon could not read the facts it decides with. | The package refuses the call before the tool (`place_unreadable`); `retryable` says whether trying again may help. |
 
-**History.** `rooms` lists the whole rooms whose history may show, and `open_threads` every
-thread whose history may show: the list is complete. A thread in `closed_threads`, and a thread
-in neither list, stays closed, whatever the server's own copy of the chat says about it (public,
-under a listed room, or unknown). `closed_threads` names threads Daimon looked at and shut; it
-is never the only thing that keeps a thread closed.
+**History**, the server's to apply: the package hands over the lists and reads no chat. `rooms`
+lists the whole rooms whose history may show, and `open_threads` every thread whose history may
+show: the list is complete. A thread in `closed_threads`, and a thread in neither list, stays
+closed, whatever the server's own copy of the chat says about it (public, under a listed room,
+or unknown). `closed_threads` names threads Daimon looked at and shut; it is never the only
+thing that keeps a thread closed.
 
 **Not in version 2.** Version 2 carries no list of who will read the answer (`readers`), no
 grants of the caller's own beyond the place (`own`), no private coverage, no email, no caller
@@ -150,7 +167,8 @@ decision. Each of these is added, if at all, by a written change to this file.
 
 ## 4. The verification steps, on every `tools/call`
 
-In this order, before the tool reads anything. The first that fails decides the refusal.
+The package makes these checks, in this order, before the tool reads anything. The first that
+fails decides the refusal. The server must answer each refusal as the table below says.
 
 1. The token (section 2), and that it is a `tools/call` token (`Door.method`). Refused: HTTP
    401, stage `door`.
@@ -185,23 +203,25 @@ op = base64url_no_padding( SHA-256( UTF-8 of "<server>\n<tool>\n<arguments strin
 ```
 
 `<server>` is the document's `server`, `<tool>` is `params.name`, and `<arguments string>` the
-`daimon/arguments` string exactly as received. The server:
+`daimon/arguments` string exactly as received. The package (`Door.call`):
 
 1. requires the string, hashes it as above and compares the result with `op` in constant time;
 2. parses it as strict JSON (section 3: no repeated key, no `NaN`, `Infinity` or number too
    large to be finite) and requires one object;
-3. RUNS THE TOOL ON THE PARSED STRING. Whatever `params.arguments` held is replaced by it before
-   the tool's schema is checked. Nothing is compared between two copies of the arguments, so
-   no language's number rules can disagree. A server whose parser loses big integers parses
-   with a type that keeps them.
+3. returns the parsed string as `call.arguments`. The server must RUN THE TOOL ON IT: whatever
+   `params.arguments` held is replaced by it before the tool's schema is checked. Nothing is
+   compared between two copies of the arguments, so no language's number rules can disagree. A
+   receiver written without the package whose parser loses big integers parses with a type
+   that keeps them.
 
 Any failure is `different_call`, and nothing runs. A read is not touched: it runs on
 `params.arguments` and needs no string.
 
 ## 6. A write's answer
 
-A write's answer is a receipt only (ids, a status, an echo of the caller's own arguments),
-never data read from storage. `daimon_door.write_result` makes one:
+The server writes a write's answer: a receipt only (ids, a status, an echo of the caller's own
+arguments), never data read from storage. The package does not check it;
+`daimon_door.write_result` makes one:
 
 - done: `isError: false`, and `_meta: {"daimon/link": <url>}` when there is an address to open;
 - failed: `isError: true`, no link;
@@ -209,9 +229,12 @@ never data read from storage. `daimon_door.write_result` makes one:
   `_meta: {"daimon/outcome": "unconfirmed"}`. Daimon is meant to show this as "Couldn't
   confirm" and never send the same write again by itself (section 10).
 
-A write must be safe to run once and must not be repeated by a retry of the server's own.
+The server must make a write safe to run once and must not repeat it by a retry of its own;
+the package does not see retries.
 
 ## 7. What a server must NOT assume
+
+Each of these is the server's to keep; the package's checks are those of section 4.
 
 - That Spaces is on, or that a call is placed. `off` and `unplaced` are normal; serve only what
   needs no place.
@@ -239,22 +262,27 @@ that the token and the body name the same `op`, then reads the body:
            "emails":["a@b.c"],"github_ids":["456"]}}
 ```
 
-The body is strict JSON with `v: 1` and a non-empty `request_id`; each chat user has a
-`platform` and a `user_id` (and may have a `workspace`), and every id is a string. A refusal is
-HTTP 401. Finding the person's rows (by `account_id`, which is the same id as the document's
-`person.account`, by `chat_users` and by `emails`), counting and removing them is the server's.
-The answer is `200 {"v":1,"op":"erase","erased":true,"counts":{"records":12}}`: `counts` is up
-to 64 kinds the server names, each a non-negative integer. A preview answers `"erased": false`
-with what an erase would remove, removes nothing and is never remembered. A retry of the same
-erase (the same `request_id`) answers the first attempt's counts; a new request for a person
-already erased answers `erased: true` with every count 0.
+The package checks that the body is strict JSON with `v: 1` and a non-empty `request_id`, that
+each chat user has a `platform` and a `user_id` (and may have a `workspace`), and that every id
+is a string. A refusal is HTTP 401.
+
+Everything after that is the server's, and the package neither does it nor checks it: it does
+not remember requests, and it does not see the answer. The server finds the person's rows (by
+`account_id`, which is the same id as the document's `person.account`, by `chat_users` and by
+`emails`), counts and removes them, and answers
+`200 {"v":1,"op":"erase","erased":true,"counts":{"records":12}}`: `counts` is up to 64 kinds the
+server names, each a non-negative integer. A preview answers `"erased": false` with what an
+erase would remove, removes nothing and is never remembered. The server remembers each erase by
+its `request_id`: a retry of the same erase, even with a fresh token, answers the first
+attempt's counts, and a new request for a person already erased answers `erased: true` with
+every count 0.
 
 ## 9. The examples
 
 The JSON files beside this one are requests a receiver can be sent, each with the outcome the
 contract gives it, and every refusal code is shown by at least one. All but two are written by
 `packages/door/tests/write_examples.py`, by hand, from this text: it imports nothing from the
-package, so replaying them tests the package against the contract. A receiver in another
+package, so replaying them tests the package's checks against the contract. A receiver in another
 language can replay the same files.
 
 They are for a made-up server `acme-records`, whose read is `records_search` and whose write is
