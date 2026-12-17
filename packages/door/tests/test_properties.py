@@ -889,6 +889,12 @@ NOT_A_DOOR: dict[str, tuple[dict[str, Any], type[Exception]]] = {
     "needs-a-person-one-string": ({"needs_a_person": "records_add"}, ValueError),
     "needs-a-person-number": ({"needs_a_person": {7}}, ValueError),
     "needs-a-person-empty-name": ({"needs_a_person": [""]}, ValueError),
+    "reads-none": ({"reads": None}, ValueError),
+    "writes-number": ({"writes": 7}, ValueError),
+    "needs-a-person-none": ({"needs_a_person": None}, ValueError),
+    "reads-iterator": ({"reads": iter(["records_search"])}, ValueError),
+    "writes-generator": ({"writes": (name for name in ["records_add"])}, ValueError),
+    "needs-a-person-iterator": ({"needs_a_person": iter(["records_share"])}, ValueError),
 }
 
 
@@ -912,26 +918,60 @@ def test_a_door_is_built_only_with_its_workspace_and_two_lists_of_tool_names(
         Door(built.pop("name"), built.pop("keys"), spent=MemorySpentIds(), **built)
 
 
-def test_a_door_keeps_its_own_copy_of_the_writes_that_need_a_person() -> None:
-    """Section 4: the list is the server's declaration when the door is built; changing the
-    collection given afterwards changes nothing."""
-    given = {"records_share"}
+def test_a_door_keeps_immutable_copies_of_each_registration() -> None:
+    """Changing the registered collections after construction does not change the door."""
+    reads = ["records_search"]
+    writes = ["records_add", "records_share"]
+    given = ["records_share"]
     built = Door(
         NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(),
-        reads=READS, writes=WRITES, needs_a_person=given,
+        reads=reads, writes=writes, needs_a_person=given,
     )  # fmt: skip
-    given.add("records_add")
+    reads.clear()
+    writes.clear()
+    given.clear()
+    assert built.reads == READS
+    assert built.writes == WRITES
     assert built.needs_a_person == frozenset({"records_share"})
 
 
-@pytest.mark.parametrize("registry", ["reads", "writes", "needs_a_person"])
-def test_each_registration_is_read_once_and_kept(registry: str) -> None:
+def _collection(names: list[str], form: str) -> object:
+    if form == "list":
+        return names
+    if form == "set":
+        return set(names)
+    if form == "frozenset":
+        return frozenset(names)
+    if form == "tuple":
+        return tuple(names)
+    return dict.fromkeys(names).keys()
+
+
+@pytest.mark.parametrize("form", ["list", "set", "frozenset", "tuple", "dict-keys"])
+@pytest.mark.parametrize(
+    "registries", [(), ("reads",), ("writes",), ("needs_a_person",),
+                   ("reads", "writes"), ("reads", "needs_a_person"),
+                   ("writes", "needs_a_person")],
+)
+def test_reusable_registration_collections_keep_their_restrictions(
+    form: str, registries: tuple[str, ...]
+) -> None:
     declarations = {
         "reads": ["records_search"],
         "writes": ["records_add", "records_share"],
         "needs_a_person": ["records_share"],
     }
-    declarations[registry] = iter(declarations[registry])
+    if len(registries) == 2:
+        # A nonempty read cannot also be a write or a write requiring a person.
+        names = ["records_share"] if registries == ("writes", "needs_a_person") else []
+        shared = _collection(names, form)
+        for registry in registries:
+            declarations[registry] = shared
+        if registries == ("reads", "writes"):
+            declarations["needs_a_person"] = []
+    elif registries:
+        registry = registries[0]
+        declarations[registry] = _collection(declarations[registry], form)
     built = Door(
         NAME,
         [KEY.public_key()],
@@ -939,9 +979,44 @@ def test_each_registration_is_read_once_and_kept(registry: str) -> None:
         spent=MemorySpentIds(),
         **declarations,
     )
-    assert built.reads == READS
-    assert built.writes == WRITES
-    assert built.needs_a_person == NEEDS_A_PERSON
+    expected_reads = set(declarations["reads"])
+    expected_writes = set(declarations["writes"])
+    expected_person = set(declarations["needs_a_person"])
+    assert built.reads == expected_reads
+    assert built.writes == expected_writes
+    assert built.needs_a_person == expected_person
+    assert all(isinstance(value, frozenset) for value in (
+        built.reads, built.writes, built.needs_a_person
+    ))
+
+
+@pytest.mark.parametrize("registries", [
+    ("reads", "writes"), ("reads", "needs_a_person"),
+    ("writes", "needs_a_person"),
+])
+@pytest.mark.parametrize("form", ["iterator", "generator"])
+def test_shared_single_pass_registration_is_refused(
+    registries: tuple[str, str], form: str
+) -> None:
+    names = ["records_share"] if registries == ("writes", "needs_a_person") else []
+    shared = iter(names) if form == "iterator" else (name for name in names)
+    declarations: dict[str, object] = {
+        "reads": ["records_search"],
+        "writes": ["records_add", "records_share"],
+        "needs_a_person": ["records_share"],
+    }
+    for registry in registries:
+        declarations[registry] = shared
+    with pytest.raises(ValueError):
+        Door(NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(),
+             **declarations)
+
+
+def test_every_write_can_require_a_person() -> None:
+    names = ["records_add", "records_share"]
+    built = Door(NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(),
+                 reads=READS, writes=names, needs_a_person=names)
+    assert built.writes == built.needs_a_person == WRITES
 
 
 # --- a token id is spent once, and kept as long as its token could be accepted -----------------

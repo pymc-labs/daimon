@@ -14,7 +14,7 @@ import hashlib
 import hmac
 import re
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, cast
@@ -222,9 +222,9 @@ class Door:
         *,
         workspace: str,
         spent: SpentIds,
-        reads: Iterable[str],
-        writes: Iterable[str],
-        needs_a_person: Iterable[str] = (),
+        reads: Collection[str],
+        writes: Collection[str],
+        needs_a_person: Collection[str] = (),
         issuer: str = "daimon",
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -233,14 +233,19 @@ class Door:
             if not isinstance(cast("object", text), str):
                 raise ValueError(f"a door's {named} is a string")
         lists = ((reads, "reads"), (writes, "writes"), (needs_a_person, "needs_a_person"))
-        snapshots: list[tuple[str, ...]] = []
+        snapshots: list[frozenset[str]] = []
         for given, named in lists:
             if isinstance(given, str | bytes):
                 raise ValueError(f"{named} takes a collection of tool names, not one string")
+            if not isinstance(given, Collection):
+                raise ValueError(f"{named} takes a reusable collection of tool names")
             try:
-                snapshot = tuple(given)
+                names = iter(given)
             except TypeError as error:
                 raise ValueError(f"{named} takes tool names") from error
+            if names is given:
+                raise ValueError(f"{named} takes a reusable collection of tool names")
+            snapshot = frozenset(names)
             if not all(isinstance(cast("object", tool), str) for tool in snapshot):
                 raise ValueError(f"{named} takes tool names, each a string")
             if not all(snapshot):
@@ -255,15 +260,15 @@ class Door:
             raise ValueError(
                 "a door needs the server's name, the workspace it serves and a key of Daimon's"
             )
-        if both := sorted(set(read_names) & set(write_names)):
+        if both := sorted(read_names & write_names):
             raise ValueError(f"a tool only reads or may write, not both: {', '.join(both)}")
-        if others := sorted(set(person_names) - set(write_names)):
+        if others := sorted(person_names - write_names):
             raise ValueError(f"only a write can need a person: {', '.join(others)}")
         self.name = name
         self.workspace = workspace
-        self.reads = frozenset(read_names)
-        self.writes = frozenset(write_names)
-        self.needs_a_person = frozenset(person_names)
+        self.reads = read_names
+        self.writes = write_names
+        self.needs_a_person = person_names
         self._keys: dict[str, Ed25519PublicKey] = {}
         for key in held:  # each key by the `kid` derived from it, whatever label it came with
             kid = key_id(key)

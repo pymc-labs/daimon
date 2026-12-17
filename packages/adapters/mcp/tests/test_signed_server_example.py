@@ -233,6 +233,32 @@ def test_every_example_request_gets_the_answer_the_contract_gives(
     assert result == {"content": [{"type": "text", "text": receipt}], "isError": False}
 
 
+def test_plain_server_keeps_a_shared_all_writes_restriction() -> None:
+    automatic = json.loads((FOLDER / "restricted-automatic.json").read_text())
+    card = json.loads((FOLDER / "restricted-card.json").read_text())
+    module, ran = _plain(automatic)
+    writes = ["records_add", "records_share"]
+    module.Handler.door = Door(
+        automatic["server_name"], automatic["public_key_pem"],
+        workspace=automatic["workspace"],
+        spent=MemorySpentIds(_clock(automatic)),
+        reads=["records_search"], writes=writes, needs_a_person=writes,
+        issuer=automatic["issuer"], clock=_clock(automatic),
+    )
+    status, body = _send_plain(module, automatic)
+    assert status == 200 and body is not None
+    assert body["result"] == {
+        "content": [{"type": "text", "text": NOT_APPROVED}], "isError": True,
+    }
+    assert ran == [], "the automatic write never dispatches"
+    status, body = _send_plain(module, card)
+    assert status == 200 and body is not None
+    assert body["result"] == {
+        "content": [{"type": "text", "text": RECEIPTS["records_share"]}], "isError": False,
+    }
+    assert ran == [("records_share", card["expected"]["arguments"])]
+
+
 KEY = Ed25519PrivateKey.generate()
 PUBLIC_KEY = KEY.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
 NOW = 1_800_000_000
