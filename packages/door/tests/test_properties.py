@@ -1310,6 +1310,7 @@ STAGES: dict[Code, Stage] = {
     "document_not_string": "document",
     "document_not_signed": "document",
     "document_unreadable": "document",
+    "unknown_version": "document",
     "other_server": "document",
     "other_person": "document",
     "other_spaces": "document",

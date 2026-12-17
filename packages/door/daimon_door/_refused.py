@@ -24,6 +24,7 @@ Code = Literal[
     "document_not_string",
     "document_not_signed",
     "document_unreadable",
+    "unknown_version",
     "other_server",
     "other_person",
     "other_spaces",
@@ -69,6 +70,8 @@ def _said(code: Code) -> tuple[Stage, str]:
             return "document", "the audience document is not the one that was signed"
         case "document_unreadable":
             return "document", "the audience document does not fit its version"
+        case "unknown_version":
+            return "document", "the audience document is of a version this server does not read"
         case "other_server":
             return "document", "the audience document was made for another server"
         case "other_person":
