@@ -331,8 +331,8 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         actor: Actor, action: str, outcome: Outcome | Decided, response: Response | None = None
     ) -> Done | Waiting | Decided:
         """Record the write, then answer a refusal as its status. `action` is a fixed code.
-        A change that left agents out of date says so on `response`, the one this route
-        returns."""
+        A change that left agents out of date, or that carries a warning, says so on
+        `response`, the one this route returns."""
         result = (
             "refused"
             if isinstance(outcome, Refused)
@@ -353,6 +353,8 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             raise _refusal(outcome.text)
         if response is not None and isinstance(outcome, Done | Decided) and outcome.unsynced:
             response.headers[NOTICE] = UNSYNCED
+        elif response is not None and isinstance(outcome, Done) and outcome.notice:
+            response.headers[NOTICE] = outcome.notice
         return outcome
 
     async def connection_doc(actor: Actor, connection_id: uuid.UUID) -> Connection:

@@ -3,6 +3,7 @@ decides, a refusal keeps its words, and no answer carries a saved key."""
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -13,7 +14,7 @@ from daimon.core.config import Settings
 from daimon.core.connections import agents, calls
 from daimon.core.connections.upstream import Refused as Unreached
 from daimon.core.connections.words import UNSYNCED
-from daimon.core.stores import security_audit
+from daimon.core.stores import connections, security_audit
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .agent_support import OWN, agent_client, agent_people, make_admin, sign_in_token
@@ -196,3 +197,27 @@ async def test_a_change_that_left_agents_out_of_date_says_so(
         saved = await member.put(f"{BASE}/{conn['id']}/key", json={"key": KEY}, headers=OWN)
     assert paused.headers["X-Daimon-Notice"] == UNSYNCED, "a route that answers a body"
     assert saved.headers["X-Daimon-Notice"] == UNSYNCED, "a route that answers 204"
+
+
+async def test_removing_a_connection_says_when_copies_of_its_key_are_left(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def left(*_args: Any, **_kwargs: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(agents, "detach", left)
+    async with _two_clients(db_session, db_session_factory) as (_, member, admin):
+        conn = await _add(member)
+        async with db_session_factory.begin() as db:
+            await connections.give_agent(
+                db,
+                tenant_id=admin.tenant_id,
+                connection_id=uuid.UUID(conn["id"]),
+                agent_id="ag_w",
+                given_by=None,
+            )
+        removed = await member.delete(f"{BASE}/{conn['id']}", headers=OWN)
+    assert removed.status_code == 204, removed.text
+    assert removed.headers["X-Daimon-Notice"] == agents.KEY_COPIES_LEFT
