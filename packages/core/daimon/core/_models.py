@@ -269,6 +269,8 @@ class TenantAccessPolicyRecord(Base):
     # (`default_enabled_backends`) and `enabled_backends` keeps Anthropic only,
     # which older builds still read safely.
     enabled_backends_explicit: Mapped[FalseFlag]
+    # The self-hosted model globs an admin allows, in order; NULL allows every offered model.
+    selfhosted_models: Mapped[list[str] | None] = mapped_column(JSONB)
 
 
 class AccessPolicyRevision(Base):
@@ -5787,6 +5789,81 @@ class SelfHostedEnvironmentRecord(Base):
     created_at: Mapped[TsNow]
     updated_at: Mapped[TsNow]
     archived_at: Mapped[datetime | None]
+
+
+class SelfHostedSetup(Base):
+    """A tenant's one harness: where it is, how it is reached and its defaults.
+
+    Written only by the operator's setup command. `harness_origin` is the trust anchor:
+    the environment record's harness URL must have this origin before `auth_ref` (the
+    environment variable holding the harness token) is read.
+    """
+
+    __tablename__ = "selfhosted_setups"
+    __table_args__ = (
+        CheckConstraint("infrastructure_usd >= 0", name="ck_selfhosted_setups_infrastructure"),
+        CheckConstraint("reply_limit_cents > 0", name="ck_selfhosted_setups_reply_limit"),
+    )
+
+    tenant_id: Mapped[TenantPk]
+    environment_id: Mapped[str] = mapped_column(ForeignKey("selfhosted_environments.id"))
+    agent_id: Mapped[str]
+    harness_origin: Mapped[str]
+    auth_ref: Mapped[str]
+    default_model: Mapped[str]
+    side_call_model: Mapped[str | None]
+    infrastructure_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), server_default=text("0"))
+    reply_limit_cents: Mapped[int] = mapped_column(server_default=text("50"))
+    max_tool_calls: Mapped[int] = mapped_column(server_default=text("100"))
+    deadline_s: Mapped[float] = mapped_column(Double, server_default=text("300"))
+    created_at: Mapped[TsNow]
+    updated_at: Mapped[TsNow]
+
+
+class SelfHostedModel(Base):
+    """One model a tenant's harness offers, from its `GET /v0/models`.
+
+    Prices are USD per million tokens, `price_web_search` per search and `price_request`
+    per request. A NULL cache-write rate means no cache-write stage. The long-context
+    columns are set together: above that many input tokens a request bills its rates
+    times the multipliers.
+    """
+
+    __tablename__ = "selfhosted_models"
+    __table_args__ = (
+        CheckConstraint("length(model_id) <= 200", name="ck_selfhosted_models_id_length"),
+        CheckConstraint(
+            "price_source IN ('reported', 'table', 'free')", name="ck_selfhosted_models_source"
+        ),
+        CheckConstraint(
+            "(long_context_above_tokens IS NULL) = (long_context_input_multiplier IS NULL)"
+            " AND (long_context_above_tokens IS NULL) = (long_context_output_multiplier IS NULL)",
+            name="ck_selfhosted_models_long_context",
+        ),
+        Index("ix_selfhosted_models_fetched_at", "tenant_id", "environment_id", "fetched_at"),
+    )
+
+    tenant_id: Mapped[TenantPk]
+    environment_id: Mapped[str] = mapped_column(primary_key=True)
+    model_id: Mapped[str] = mapped_column(primary_key=True)
+    name: Mapped[str]
+    provider: Mapped[str]
+    context_window: Mapped[int | None]
+    max_output_tokens: Mapped[int | None]
+    input: Mapped[list[str]]
+    supports: Mapped[list[str]]
+    price_input: Mapped[Decimal] = mapped_column(Numeric)
+    price_output: Mapped[Decimal] = mapped_column(Numeric)
+    price_cache_read: Mapped[Decimal] = mapped_column(Numeric)
+    price_cache_write: Mapped[Decimal | None] = mapped_column(Numeric)
+    price_web_search: Mapped[Decimal | None] = mapped_column(Numeric)
+    price_request: Mapped[Decimal] = mapped_column(Numeric, server_default=text("0"))
+    long_context_above_tokens: Mapped[int | None]
+    long_context_input_multiplier: Mapped[Decimal | None] = mapped_column(Numeric)
+    long_context_output_multiplier: Mapped[Decimal | None] = mapped_column(Numeric)
+    price_source: Mapped[str]
+    price_as_of: Mapped[date]
+    fetched_at: Mapped[datetime]
 
 
 class SelfHostedMemoryStore(Base):

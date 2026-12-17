@@ -1539,13 +1539,7 @@ class AgentBackendService:
         return await self.edit_refusal(agent, actor) is None
 
     async def _policy(self, session: AsyncSession, tenant_id: uuid.UUID) -> TenantBackendPolicy:
-        policy = await policy_store.load_access_policy(session, tenant_id=tenant_id)
-        return TenantBackendPolicy(
-            tenant_id=tenant_id,
-            revision=_digest(policy.model_dump(mode="json")),
-            enabled_backends=policy.enabled_backends,
-            explicit=policy.backends_explicit,
-        )
+        return await policy_store.load_backend_policy(session, tenant_id=tenant_id)
 
     async def tenant_policy(self, tenant_id: uuid.UUID) -> TenantBackendPolicy:
         async with self._sessions() as session:

@@ -45,6 +45,7 @@ from daimon.core.stores.audience_facts import (
     read_status,
     retire_facts,
 )
+from daimon.core.stores.domain import TenantBackendPolicy
 from mux.profiles import MANAGED_AGENTS
 from pydantic import ValidationError
 from sqlalchemy import CursorResult, delete, func, literal, or_, select, update
@@ -294,6 +295,33 @@ async def load_access_policy(session: AsyncSession, *, tenant_id: uuid.UUID) -> 
     """
     return await _with_automatic_rules(
         session, tenant_id, await _load_stored_policy(session, tenant_id=tenant_id)
+    )
+
+
+async def load_backend_policy(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> TenantBackendPolicy:
+    """The tenant's provider choices: enabled providers and the self-hosted model allowlist.
+
+    `revision` changes whenever either changes, so an editor can refuse a stale write.
+    """
+    policy = await load_access_policy(session, tenant_id=tenant_id)
+    allowed = await session.scalar(
+        select(TenantAccessPolicyRecord.selfhosted_models).where(
+            TenantAccessPolicyRecord.tenant_id == tenant_id
+        )
+    )
+    models = None if allowed is None else tuple(allowed)
+    facts = policy.model_dump(mode="json")
+    if models is not None:
+        facts["selfhosted_models"] = list(models)
+    digest = json.dumps(facts, sort_keys=True, separators=(",", ":"), default=str)
+    return TenantBackendPolicy(
+        tenant_id=tenant_id,
+        revision=hashlib.sha256(digest.encode()).hexdigest(),
+        enabled_backends=policy.enabled_backends,
+        explicit=policy.backends_explicit,
+        selfhosted_models=models,
     )
 
 

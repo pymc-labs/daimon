@@ -1,0 +1,109 @@
+"""A tenant's harness setup and the model catalog refreshed from it.
+
+Every read and write names its tenant. The catalog of a (tenant, environment) pair is
+replaced whole, in the caller's transaction, so a reader sees one refresh or the other.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Sequence
+from datetime import datetime
+
+from daimon.core._models import SelfHostedEnvironmentRecord, SelfHostedModel, SelfHostedSetup
+from daimon.core.stores.domain import SelfHostedModelRow, SelfHostedSetupRow
+from mux.contracts.resources import EnvironmentSpec
+from mux.drivers.selfhosted import HarnessConfig
+from sqlalchemy import delete, func, insert, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+
+async def get_setup(session: AsyncSession, *, tenant_id: uuid.UUID) -> SelfHostedSetupRow | None:
+    row = await session.get(SelfHostedSetup, tenant_id)
+    return None if row is None else SelfHostedSetupRow.model_validate(row)
+
+
+async def upsert_setup(session: AsyncSession, setup: SelfHostedSetupRow) -> None:
+    values = setup.model_dump()
+    await session.execute(
+        pg_insert(SelfHostedSetup)
+        .values(values)
+        .on_conflict_do_update(
+            index_elements=[SelfHostedSetup.tenant_id],
+            set_={**values, "updated_at": func.now()},
+        )
+    )
+
+
+async def list_setups_due(
+    session: AsyncSession, *, fetched_before: datetime
+) -> list[SelfHostedSetupRow]:
+    """Setups whose newest catalog row was fetched before `fetched_before`, or that have none."""
+    newest = (
+        select(func.max(SelfHostedModel.fetched_at))
+        .where(
+            SelfHostedModel.tenant_id == SelfHostedSetup.tenant_id,
+            SelfHostedModel.environment_id == SelfHostedSetup.environment_id,
+        )
+        .scalar_subquery()
+    )
+    rows = await session.scalars(
+        select(SelfHostedSetup)
+        .where(or_(newest.is_(None), newest < fetched_before))
+        .order_by(SelfHostedSetup.tenant_id)
+    )
+    return [SelfHostedSetupRow.model_validate(row) for row in rows]
+
+
+async def get_harness_config(
+    session: AsyncSession, *, tenant_id: uuid.UUID, environment_id: str
+) -> HarnessConfig | None:
+    """The harness routing of the tenant's live environment record, or None."""
+    spec = await session.scalar(
+        select(SelfHostedEnvironmentRecord.spec).where(
+            SelfHostedEnvironmentRecord.tenant_id == tenant_id,
+            SelfHostedEnvironmentRecord.id == environment_id,
+            SelfHostedEnvironmentRecord.archived_at.is_(None),
+        )
+    )
+    if spec is None:
+        return None
+    native = EnvironmentSpec.model_validate(spec).native_config
+    if native is None or (native.namespace, native.version) != ("selfhosted.environment", 1):
+        return None
+    return HarnessConfig.model_validate(dict(native.value))
+
+
+async def replace_models(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    environment_id: str,
+    rows: Sequence[SelfHostedModelRow],
+) -> None:
+    """Make `rows` the pair's whole catalog. Call inside a transaction."""
+    if any((row.tenant_id, row.environment_id) != (tenant_id, environment_id) for row in rows):
+        raise ValueError("catalog rows belong to another tenant or environment")
+    await session.execute(
+        delete(SelfHostedModel).where(
+            SelfHostedModel.tenant_id == tenant_id,
+            SelfHostedModel.environment_id == environment_id,
+        )
+    )
+    if rows:
+        await session.execute(insert(SelfHostedModel), [row.model_dump() for row in rows])
+
+
+async def load_models(
+    session: AsyncSession, *, tenant_id: uuid.UUID, environment_id: str
+) -> list[SelfHostedModelRow]:
+    rows = await session.scalars(
+        select(SelfHostedModel)
+        .where(
+            SelfHostedModel.tenant_id == tenant_id,
+            SelfHostedModel.environment_id == environment_id,
+        )
+        .order_by(SelfHostedModel.model_id)
+    )
+    return [SelfHostedModelRow.model_validate(row) for row in rows]
