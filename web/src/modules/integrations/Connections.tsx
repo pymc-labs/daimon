@@ -61,6 +61,9 @@ function List({ d }: { d: Data }) {
 }
 
 function Rows({ rows, onOpen }: { rows: ConnectionRow[]; onOpen: (id: string) => void }) {
+  const can = useCan()
+  // Shares are sent only to whoever manages a connection: the person who added it, or an admin.
+  const manages = (c: ConnectionRow) => c.mine || can("integrations.manage")
   return (
     <Table>
       <TableHeader>
@@ -77,7 +80,7 @@ function Rows({ rows, onOpen }: { rows: ConnectionRow[]; onOpen: (id: string) =>
               <div className="max-w-44 truncate font-mono text-[12px] text-muted-foreground sm:max-w-[320px]">{c.host}</div>
             </TableCell>
             <TableCell className="max-md:hidden">{SIGN_IN[c.sign_in]}</TableCell>
-            <TableCell className="max-w-52 truncate max-sm:hidden">{sharedWith(c.shares) ?? <span className="text-faint">Not shared</span>}</TableCell>
+            <TableCell className="max-w-52 truncate max-sm:hidden">{sharedWith(c.shares) ?? (manages(c) && <span className="text-faint">Not shared</span>)}</TableCell>
             <TableCell className="max-lg:hidden">{CHANGES[c.changes]}</TableCell>
             <TableCell className="text-right"><StatusPill status={c.status} /></TableCell>
           </TableRow>

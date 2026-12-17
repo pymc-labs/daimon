@@ -62,10 +62,10 @@ function Body({ c }: { c: Connection }) {
         menu={c.can.edit ? [{
           label: "Remove", icon: <Trash2 />, destructive: true, disabled: remove.isPending,
           onSelect: async () => { if (await confirm({ title: `Remove ${c.name}?`, body: "Agents lose it and people stop seeing it.", action: "Remove", destructive: true })) remove.mutate() },
-        }] : []}
+        }] : undefined}
       />
       <PanelSection><Details c={c} /></PanelSection>
-      <Block title="Shared with"><Shares c={c} /></Block>
+      {c.can.edit && <Block title="Shared with"><Shares c={c} /></Block>}
       <Block title="Tools">{c.tools.length ? <div className="-mx-2 divide-y">{c.tools.map((t) => <Tool key={t.name} c={c} t={t} />)}</div> : <None>None yet</None>}</Block>
       {(c.skill_list.length > 0 || reviewing) && (
         <Block title="Skills">{c.skill_list.length ? <div className="-mx-2 divide-y">{c.skill_list.map((s) => <Skill key={s.uri} c={c} s={s} />)}</div> : <None>None yet</None>}</Block>

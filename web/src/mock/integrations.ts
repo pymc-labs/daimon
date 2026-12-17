@@ -170,7 +170,7 @@ const recs: Rec[] = [
 const reqs: Req[] = [
   { id: "rq_1", kind: "share", connection: "cn_pricing", by: person("p_priya"), created_at: ago(4), detail: "Everyone", share: recs[3]!.shares[0]!.id },
   { id: "rq_2", kind: "changes", connection: "cn_tickets", by: person("p_priya"), created_at: ago(20), detail: "Changes allowed" },
-  { id: "rq_3", kind: "tools", connection: "cn_warehouse", by: null, created_at: ago(30), detail: "export_csv" },
+  { id: "rq_3", kind: "tools", connection: "cn_warehouse", by: null, created_at: ago(30), detail: "export_csv (change)" },
   { id: "rq_4", kind: "skills", connection: "cn_warehouse", by: null, created_at: ago(31), detail: "Dashboards" },
 ]
 
@@ -204,9 +204,13 @@ function status(r: Rec): ConnectionStatus {
   if (approved(r) && (r.tools.some((t) => t.state === "waiting") || r.skill_list.some((k) => k.state === "waiting"))) return "review"
   return r.shares.some((s) => s.state === "pending") ? "waiting" : "ready"
 }
-const row = (r: Rec): ConnectionRow => ({
-  id: r.id, name: r.name, host: r.signed_server ?? new URL(r.url).hostname, sign_in: r.sign_in, changes: r.changes, paused: r.paused, status: status(r), shares: r.shares, added_by: r.added_by, mine: r.added_by.id === me()!.id,
-})
+const row = (r: Rec): ConnectionRow => {
+  const mine = r.added_by.id === me()!.id
+  return {
+    id: r.id, name: r.name, host: r.signed_server ?? new URL(r.url).hostname, sign_in: r.sign_in, changes: r.changes, paused: r.paused, status: status(r),
+    shares: writer() || mine ? r.shares : [], added_by: r.added_by, mine,
+  }
+}
 function detail(r: Rec): Connection {
   const m = me()!
   const mine = r.added_by.id === m.id

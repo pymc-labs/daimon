@@ -14,7 +14,7 @@ const row = (id: string, name: string): ConnectionRow => ({
   id, name, host: `${id}.example.com`, sign_in: "none", changes: "reads", paused: false, status: "ready",
   shares: [], added_by: { id: "p1", name: "Ada" }, mine: true,
 })
-const list: Connections = { connections: [row("docs", "Docs search")], pending: 1, signed_servers: [] }
+const list: Connections = { connections: [row("docs", "Docs search"), { ...row("wiki", "Team wiki"), mine: false }], pending: 1, signed_servers: [] }
 const request = { id: "r1", kind: "share", connection: { id: "docs", name: "Docs search", host: "docs.example.com" }, agent: null, requested_by: null, created_at: new Date().toISOString(), detail: "Everyone", first_share: false }
 
 function show(capabilities: Capability[], requests: unknown[] = [request]) {
@@ -44,6 +44,12 @@ describe("Connections", () => {
     expect(await screen.findByText("Docs search")).toBeInTheDocument()
     expect(screen.queryByText(/Requests/)).not.toBeInTheDocument()
     expect(screen.queryByText("GitHub")).not.toBeInTheDocument()
+  })
+
+  it("says Not shared only on a connection the reader manages", async () => {
+    show(["connections.use"])
+    expect(await screen.findByText("Team wiki")).toBeInTheDocument()
+    expect(screen.getAllByText("Not shared")).toHaveLength(1)
   })
 
   it("keeps the tab as Tool servers with the feature off", async () => {
