@@ -409,7 +409,7 @@ async def list_connection_calls_impl(
     deps, actor = await _asker(runtime, auth)
     if not actor.admin:
         raise ToolError(ADMIN_ONLY)
-    key = None if connection is None else (await _entry(deps, actor, connection)).connection.key
+    conn = None if connection is None else (await _entry(deps, actor, connection)).connection
     account_id: uuid.UUID | None = None
     if person is not None:
         (target,) = await _targets(runtime, auth, people=(person,), everyone=False, space=None)
@@ -417,7 +417,7 @@ async def list_connection_calls_impl(
     recent = await calls.recent(
         deps.upstream.sessions,
         actor.person.tenant_id,
-        connection_key=key,
+        connection=conn,
         account_id=account_id,
         limit=_CALLS_SHOWN,
     )
