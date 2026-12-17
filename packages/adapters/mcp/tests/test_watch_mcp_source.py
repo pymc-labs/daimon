@@ -30,6 +30,8 @@ from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.identity_relay import (
     RELAY_METHODS,
     RELAY_ROUTE,
+    TurnWait,
+    _relay_reads,
     build_identity_relay_route,
 )
 from daimon.adapters.mcp.tools.watches import check_edited_mcp_arguments, create_watch_impl
@@ -41,9 +43,10 @@ from daimon.adapters.mcp.watch_polling import (
     run_poll,
 )
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
+from daimon.core.caller import AuthenticatedSource, Refused, Verified, WatchPoll, verify
 from daimon.core.config import SignedIdentityServer
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_identity import IdentityClaims, IdentitySigner
+from daimon.core.mcp_identity import RELAY_CLAIM, IdentityClaims, IdentitySigner, parse_relay_claim
 from daimon.core.mcp_tool_call import McpCallError, McpToolSession, mcp_tool_session
 from daimon.core.stores import watches
 from daimon.core.stores.task_continuations import get_continuation
@@ -1015,6 +1018,76 @@ async def test_poll_refusal_order_and_reporting(bridge, monkeypatch, case, statu
     )
     if status != 413:
         assert seen[3] == POLL_STATEMENTS[19], "the poll reads its watch once"
+
+
+async def test_direct_poll_check_keeps_watch_and_refusal_precedence(bridge, monkeypatch):
+    fx = bridge
+    relay = (await through_relay(fx, monkeypatch)).relay
+    watch = await get(fx, (await create(fx, server="internal")).watch_id)
+    assert await run_poll(fx.runtime, watch.id, await lease(fx.runtime, watch))
+    credential = relay.requests[-1].headers["authorization"].removeprefix("Bearer ")
+    access = await DaimonJWTVerifier(
+        secret=("j" * 32).encode(), sessionmaker=fx.runtime.session_factory
+    ).verify_token(credential)
+    assert access is not None
+    claims = access.claims
+    source = AuthenticatedSource(
+        tenant_id=uuid.UUID(str(claims["tenant_id"])),
+        account_id=uuid.UUID(str(claims["sub"])),
+        agent_id=uuid.UUID(str(claims["chat_agent_id"])),
+        binding=parse_relay_claim(claims[RELAY_CLAIM]),
+        platform=str(claims["platform"]),
+        workspace=str(claims["external_id"]),
+        person=str(claims["platform_user_id"]),
+        foreign_home=False,
+        held_channel=lambda: None,
+    )
+    server = SignedIdentityServer(
+        name="internal",
+        url=BRIDGE,
+        auth="bearer",
+        requester_meta=True,
+        workspaces=frozenset({f"discord:{source.workspace}"}),
+        agents=("analyst",),
+    )
+    allowed = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "fixture_counter_read", "arguments": {}},
+    }
+
+    async def check(parsed: object, *, unreadable: bool = False):
+        reads = _relay_reads(
+            source,
+            fx.runtime.session_factory,
+            lambda: datetime.now(UTC),
+            TurnWait(),
+            server,
+            OS_URL,
+            parsed,
+        )
+        return await verify(
+            source,
+            reads,
+            server,
+            public_url=OS_URL,
+            post=True,
+            listing=False,
+            unreadable=unreadable,
+        )
+
+    matched = await check(allowed)
+    assert isinstance(matched, Verified) and isinstance(matched.origin, WatchPoll)
+    assert matched.origin.watch.id == watch.id
+    forbidden = {**allowed, "params": {"name": "lead_fixture_submit", "arguments": {}}}
+    assert await check(forbidden) == Refused("watch_poll_tool_refused")
+    async with fx.runtime.session_factory.begin() as db:
+        await db.execute(
+            text("UPDATE watches SET owner_external_id = 'someone-else' WHERE id=:id"),
+            {"id": watch.id},
+        )
+    assert await check(None, unreadable=True) == Refused("watch_poll_refused")
 
 
 @pytest.mark.parametrize("contained", [True, False], ids=["contained", "internal"])
