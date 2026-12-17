@@ -186,19 +186,19 @@ allowed reads continue while sandbox calls and unapproved writes are refused.
 ## Reads from a signed server
 
 A [signed server](mcp-servers.md#let-a-server-verify-who-is-calling) decides what
-each call may read from the claims Daimon signs. Server settings say which turns
-with no new message it can recognise:
+each call may read from the claims Daimon signs. Every signed server can tell these
+turns apart:
 
-| Turn | Signed as | Setting |
-| --- | --- | --- |
-| A routine that posts to a channel or thread, while its run is live | that routine, its room and its owner | `routine_claims` |
-| A Managed Agents routine that posts to its owner's DM, while its run is live | that routine, the owner and their DM, room `dm` | `routine_claims` and `dm_routine_claims` |
-| A timer, watch report, finished long job, hand-off or resumed form that runs in its own thread, or a watch report in the new thread it opened | its reason, read as a routine posting there | `wake_claims` |
-| A watch report to its owner's DM, while it runs | its reason, the owner and their DM, room `dm` | `wake_claims` and `dm_routine_claims` |
-| A person's turn, on each call while it runs | `wake: turn`, beside the person and message | `wake_claims` |
-| A running Discord turn that a person's own message started, where `spaces` is On | its `room` from Spaces ([`room`](mcp-servers.md#let-a-server-verify-who-is-calling)); every other turn here signs its room as with `spaces` Off | the workspace's `spaces` feature |
+| Turn | Signed as |
+| --- | --- |
+| A routine that posts to a channel or thread, while its run is live | that routine, its room and its owner |
+| A Managed Agents routine that posts to its owner's DM, while its run is live | that routine, the owner and their DM, room `dm` |
+| A timer, watch report, finished long job, hand-off or resumed form that runs in its own thread, or a watch report in the new thread it opened | its reason, read as a routine posting there |
+| A watch report to its owner's DM, while it runs | its reason, the owner and their DM, room `dm` |
+| A person's turn, on each call while it runs | `wake: turn`, beside the person and message |
+| A running Discord turn that a person's own message started, where `spaces` is On | its `room` from Spaces ([`room`](mcp-servers.md#let-a-server-verify-who-is-calling)); every other turn here signs its room as with `spaces` Off |
 
-Other turns sign none of these claims, so the settings do not change what they read.
+Other turns sign none of these claims.
 These include a routine with no destination or on OpenAI or Gemini, and a timer in a DM
 or channel. Watch polls, helpers, agent chat, `daimon run` and checkpoints
 are the same.
@@ -209,35 +209,23 @@ A routine that posts to its owner's DM signs `routine`, the owner as `sub`, the 
 DM as `channel` and `room: dm`, with no `msg`. Daimon opens that DM before the run,
 sending nothing. It signs only while the call comes from that routine's live run, and the
 routine is enabled, unedited, still posting to that owner's DM and running this agent.
-A pause or an edit removes these claims from the next call, which is then signed as
-without the setting. An agent that does not mount `daimon-mcp` never signs them.
+A pause or an edit removes these claims from the next call, which then names only the
+owner as `sub`. An agent that does not mount `daimon-mcp` never signs them.
 
-Switching `dm_routine_claims` on lets a stored prompt read for its owner with nobody
-watching, as a fresh DM from the owner would, without writes. The model or an admin may
-have written that prompt; the answer still goes only to the owner's DM.
-
-| `routine_claims` | `dm_routine_claims` | Routine runs the server can tell apart |
-| --- | --- | --- |
-| off | off | none |
-| on | off | runs posting to a channel or thread |
-| on | on | those, and runs posting to the owner's DM |
-| off | on | refused in configuration |
-
-Update the server first, then all Daimon processes, then turn `dm_routine_claims` on.
-Turn it off before rolling either back, and let running DM routines finish first.
+A server can then let a stored prompt read for its owner with nobody watching, as a fresh
+DM from the owner would, without writes. The model or an admin may have written that
+prompt; the answer still goes only to the owner's DM.
 
 ### An agent chat
 
-On a server with `"agent_chat_claims": true`, an [agent-chat](#agent-chat-sessions) turn
-signs `chat: agent` with the person as `sub`, and no `channel`, `msg` or `room`. Daimon
-signs it only when a person signed in to the hub with their platform login drives the turn,
-on a conversation that carries no channel. A turn an agent, coding or CLI key drives signs
+An [agent-chat](#agent-chat-sessions) turn signs `chat: agent` with the person as `sub`,
+and no `channel`, `msg` or `room`. Daimon signs it only when a person signed in to the hub
+with their platform login drives the turn, on a conversation that carries no channel. A turn an agent, coding or CLI key drives signs
 nobody, as do the cases listed for
 [`agent_chat_requester`](mcp-servers.md#servers-that-attribute-writes-to-the-requester).
 
 The server has no message to check, so it reads as that person on Daimon's sign-in alone.
 A new conversation's first tool listing waits up to 10 s for its driver to be recorded.
-Update the server first, then all Daimon processes together, then turn it on.
 
 ## Origins
 
