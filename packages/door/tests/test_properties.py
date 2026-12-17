@@ -873,11 +873,7 @@ def test_a_refused_key_text_survives_nowhere_in_the_error(text: str, secret: str
 
 
 NOT_A_DOOR: dict[str, tuple[dict[str, Any], type[Exception]]] = {
-    "writes-one-string": ({"writes": "records_add"}, ValueError),
-    "reads-bytes": ({"reads": b"records_search"}, ValueError),
     "read-and-write": ({"reads": {"records_add"}, "writes": {"records_add"}}, ValueError),
-    "tool-name-number": ({"reads": {7}}, ValueError),
-    "unhashable-tool-name": ({"writes": [["records_add"]]}, ValueError),
     "empty-tool-name": ({"writes": [""]}, ValueError),
     "name-number": ({"name": 7}, ValueError),
     "empty-name": ({"name": ""}, ValueError),
@@ -887,15 +883,7 @@ NOT_A_DOOR: dict[str, tuple[dict[str, Any], type[Exception]]] = {
     "no-keys": ({"keys": []}, ValueError),
     "needs-a-person-a-read": ({"needs_a_person": {"records_search"}}, ValueError),
     "needs-a-person-unregistered": ({"needs_a_person": {"records_drop"}}, ValueError),
-    "needs-a-person-one-string": ({"needs_a_person": "records_add"}, ValueError),
-    "needs-a-person-number": ({"needs_a_person": {7}}, ValueError),
     "needs-a-person-empty-name": ({"needs_a_person": [""]}, ValueError),
-    "reads-none": ({"reads": None}, ValueError),
-    "writes-number": ({"writes": 7}, ValueError),
-    "needs-a-person-none": ({"needs_a_person": None}, ValueError),
-    "reads-iterator": ({"reads": iter(["records_search"])}, ValueError),
-    "writes-generator": ({"writes": (name for name in ["records_add"])}, ValueError),
-    "needs-a-person-iterator": ({"needs_a_person": iter(["records_share"])}, ValueError),
 }
 
 
@@ -917,6 +905,63 @@ def test_a_door_is_built_only_with_its_workspace_and_two_lists_of_tool_names(
     }
     with pytest.raises(error):
         Door(built.pop("name"), built.pop("keys"), spent=MemorySpentIds(), **built)
+
+
+class SinglePassCollection(list[str]):
+    """A collection whose iterator is itself, so its contents can be consumed only once."""
+
+    def __init__(self, names: list[str]) -> None:
+        super().__init__(names)
+        self._position = 0
+
+    def __iter__(self) -> SinglePassCollection:
+        return self
+
+    def __next__(self) -> str:
+        if self._position == len(self):
+            raise StopIteration
+        name = self[self._position]
+        self._position += 1
+        return name
+
+
+@pytest.mark.parametrize("registry", ["reads", "writes", "needs_a_person"])
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "string",
+        "bytes",
+        "none",
+        "number",
+        "member",
+        "unhashable",
+        "iterator",
+        "generator",
+        "single-pass-collection",
+    ],
+)
+def test_each_registry_refuses_unusable_registration(registry: str, invalid: str) -> None:
+    names = {"reads": "records_search", "writes": "records_add", "needs_a_person": "records_share"}
+    name = names[registry]
+    values: dict[str, object] = {
+        "string": name,
+        "bytes": name.encode(),
+        "none": None,
+        "number": 7,
+        "member": [name, 7],
+        "unhashable": [name, []],
+        "iterator": iter([name]),
+        "generator": (item for item in [name]),
+        "single-pass-collection": SinglePassCollection([name]),
+    }
+    declarations: dict[str, object] = {
+        "reads": READS,
+        "writes": WRITES,
+        "needs_a_person": NEEDS_A_PERSON,
+        registry: values[invalid],
+    }
+    with pytest.raises(ValueError):
+        Door(NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(), **declarations)
 
 
 def test_a_door_keeps_immutable_copies_of_each_registration() -> None:
@@ -950,9 +995,16 @@ def _collection(names: list[str], form: str) -> object:
 
 @pytest.mark.parametrize("form", ["list", "set", "frozenset", "tuple", "dict-keys"])
 @pytest.mark.parametrize(
-    "registries", [(), ("reads",), ("writes",), ("needs_a_person",),
-                   ("reads", "writes"), ("reads", "needs_a_person"),
-                   ("writes", "needs_a_person")],
+    "registries",
+    [
+        (),
+        ("reads",),
+        ("writes",),
+        ("needs_a_person",),
+        ("reads", "writes"),
+        ("reads", "needs_a_person"),
+        ("writes", "needs_a_person"),
+    ],
 )
 def test_reusable_registration_collections_keep_their_restrictions(
     form: str, registries: tuple[str, ...]
@@ -986,19 +1038,21 @@ def test_reusable_registration_collections_keep_their_restrictions(
     assert built.reads == expected_reads
     assert built.writes == expected_writes
     assert built.needs_a_person == expected_person
-    assert all(isinstance(value, frozenset) for value in (
-        built.reads, built.writes, built.needs_a_person
-    ))
+    assert all(
+        isinstance(value, frozenset) for value in (built.reads, built.writes, built.needs_a_person)
+    )
 
 
-@pytest.mark.parametrize("registries", [
-    ("reads", "writes"), ("reads", "needs_a_person"),
-    ("writes", "needs_a_person"),
-])
+@pytest.mark.parametrize(
+    "registries",
+    [
+        ("reads", "writes"),
+        ("reads", "needs_a_person"),
+        ("writes", "needs_a_person"),
+    ],
+)
 @pytest.mark.parametrize("form", ["iterator", "generator"])
-def test_shared_single_pass_registration_is_refused(
-    registries: tuple[str, str], form: str
-) -> None:
+def test_shared_single_pass_registration_is_refused(registries: tuple[str, str], form: str) -> None:
     names = ["records_share"] if registries == ("writes", "needs_a_person") else []
     shared = iter(names) if form == "iterator" else (name for name in names)
     declarations: dict[str, object] = {
@@ -1009,14 +1063,20 @@ def test_shared_single_pass_registration_is_refused(
     for registry in registries:
         declarations[registry] = shared
     with pytest.raises(ValueError):
-        Door(NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(),
-             **declarations)
+        Door(NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(), **declarations)
 
 
 def test_every_write_can_require_a_person() -> None:
     names = ["records_add", "records_share"]
-    built = Door(NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(),
-                 reads=READS, writes=names, needs_a_person=names)
+    built = Door(
+        NAME,
+        [KEY.public_key()],
+        workspace=WORKSPACE,
+        spent=MemorySpentIds(),
+        reads=READS,
+        writes=names,
+        needs_a_person=names,
+    )
     assert built.writes == built.needs_a_person == WRITES
 
 

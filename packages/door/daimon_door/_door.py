@@ -237,13 +237,13 @@ class Door:
         for given, named in lists:
             if isinstance(given, str | bytes):
                 raise ValueError(f"{named} takes a collection of tool names, not one string")
-            if not isinstance(given, Collection):
+            if not isinstance(cast("object", given), Collection):
                 raise ValueError(f"{named} takes a reusable collection of tool names")
             try:
                 names = iter(given)
             except TypeError as error:
                 raise ValueError(f"{named} takes tool names") from error
-            if names is given:
+            if names is cast("object", given):
                 raise ValueError(f"{named} takes a reusable collection of tool names")
             checked = tuple(names)
             if not all(isinstance(cast("object", tool), str) for tool in checked):

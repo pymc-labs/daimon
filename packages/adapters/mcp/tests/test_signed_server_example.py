@@ -239,22 +239,28 @@ def test_plain_server_keeps_a_shared_all_writes_restriction() -> None:
     module, ran = _plain(automatic)
     writes = ["records_add", "records_share"]
     module.Handler.door = Door(
-        automatic["server_name"], automatic["public_key_pem"],
+        automatic["server_name"],
+        automatic["public_key_pem"],
         workspace=automatic["workspace"],
         spent=MemorySpentIds(_clock(automatic)),
-        reads=["records_search"], writes=writes, needs_a_person=writes,
-        issuer=automatic["issuer"], clock=_clock(automatic),
+        reads=["records_search"],
+        writes=writes,
+        needs_a_person=writes,
+        issuer=automatic["issuer"],
+        clock=_clock(automatic),
     )
     status, body = _send_plain(module, automatic)
     assert status == 200 and body is not None
     assert body["result"] == {
-        "content": [{"type": "text", "text": NOT_APPROVED}], "isError": True,
+        "content": [{"type": "text", "text": NOT_APPROVED}],
+        "isError": True,
     }
     assert ran == [], "the automatic write never dispatches"
     status, body = _send_plain(module, card)
     assert status == 200 and body is not None
     assert body["result"] == {
-        "content": [{"type": "text", "text": RECEIPTS["records_share"]}], "isError": False,
+        "content": [{"type": "text", "text": RECEIPTS["records_share"]}],
+        "isError": False,
     }
     assert ran == [("records_share", card["expected"]["arguments"])]
 
