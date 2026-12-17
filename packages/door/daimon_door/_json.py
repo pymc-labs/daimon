@@ -38,7 +38,10 @@ def json_value(value: object) -> JsonValue:
 
 def _walk(value: object) -> JsonValue:
     match value:
-        case None | bool() | int() | str():
+        case None | bool() | str():
+            return value
+        case int():
+            str(value)  # `ValueError` past the digits Python reads and writes JSON integers with
             return value
         case float() if math.isfinite(value):
             return value

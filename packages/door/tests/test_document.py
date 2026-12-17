@@ -265,6 +265,8 @@ PERSON = LiveCaller(Person(ACCOUNT))
         lambda: Space("alpha", {"n": float("inf")}),
         lambda: Space("alpha", {1: "x"}),
         lambda: Space("alpha", {"pair": (1, 2)}),
+        # More digits than Python reads or writes a JSON integer with:
+        lambda: Space("alpha", {"n": 10**4300}),
         lambda: Space("alpha", {"when": object()}),
         lambda: History(closed_threads=("a:b:c",), open_threads=("a:b:c",)),
         lambda: History(rooms=["a:b:c"]),
