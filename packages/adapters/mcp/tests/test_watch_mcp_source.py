@@ -17,12 +17,15 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
+import jwt as pyjwt
 import pytest
+import structlog
 from cryptography.fernet import Fernet, MultiFernet
-from daimon.adapters.mcp import watch_polling
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from daimon.adapters.mcp import identity_relay, watch_polling
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.identity_relay import (
     RELAY_METHODS,
@@ -40,6 +43,7 @@ from daimon.adapters.mcp.watch_polling import (
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.config import SignedIdentityServer
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_identity import IdentityClaims, IdentitySigner
 from daimon.core.mcp_tool_call import McpCallError, McpToolSession, mcp_tool_session
 from daimon.core.stores import watches
 from daimon.core.stores.task_continuations import get_continuation
@@ -47,6 +51,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing import ma_agent
 from daimon.testing.asgi import INIT_BODY, asgi_lifespan
+from daimon.testing.db import statements
 from daimon.testing.mcp_fixture_server import build_fixture_server
 from daimon.testing.wire import compare_wire
 from fastmcp.exceptions import ToolError
@@ -71,6 +76,16 @@ WATCH_POLL_WIRE = [
     .read_text()
     .splitlines()
 ]
+POLL_STATEMENTS = json.loads(Path(__file__).with_name("identity_relay_sql.json").read_text())[
+    "statements"
+]
+SIGNED_WATCH_WIRE = json.loads(Path(__file__).with_name("signed_watch_poll_wire.jsonl").read_text())
+
+
+@pytest.fixture
+def fixed_watch_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    ids = iter(uuid.UUID(int=index) for index in range(1, 10000))
+    monkeypatch.setattr(uuid, "uuid4", lambda: next(ids))
 
 
 def entry(tool: str, **extra: object) -> dict[str, object]:
@@ -139,6 +154,18 @@ class Recording(httpx.AsyncBaseTransport):
             await response.aread()
         self.responses.append(response)
         return response
+
+
+class SignedReceiver(httpx.AsyncBaseTransport):
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self.inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        accepted = httpx.Request(
+            request.method, request.url, headers=request.headers, content=request.content
+        )
+        accepted.headers["authorization"] = f"Bearer {TOKEN}"
+        return await self.inner.handle_async_request(accepted)
 
 
 async def pinned(host: str, port: int) -> str:
@@ -706,10 +733,14 @@ async def test_a_saturated_server_cannot_starve_watches_on_another(bridge, monke
             assert row.lease_owner is None
 
 
-async def through_relay(fx: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+async def through_relay(
+    fx: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, *, signed: bool = False
+) -> SimpleNamespace:
     """Make `fx`'s relay-credential polls go through Daimon's own relay route in process,
     which forwards to the fixture server; returns the relay's transport and its servers."""
     secret = "j" * 32
+    if signed:
+        fx.transport.inner = SignedReceiver(fx.transport.inner)
     fx.runtime.settings.mcp.jwt_secret = SecretStr(secret)
     monkeypatch.setenv(
         "DAIMON_WATCHES__POLLABLE_TOOLS",
@@ -722,7 +753,9 @@ async def through_relay(fx: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) ->
         name: SignedIdentityServer(
             name=name,
             url=BRIDGE,
-            auth="bearer",
+            auth="signed" if signed else "bearer",
+            issuer="daimon-test" if signed else "",
+            audience="https://fixture.example" if signed else "",
             requester_meta=True,
             workspaces=frozenset({f"discord:{tenant.external_id}"}),
             agents=("analyst",),
@@ -736,10 +769,14 @@ async def through_relay(fx: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) ->
             servers=servers,
             auth=DaimonJWTVerifier(secret=secret.encode(), sessionmaker=fx.runtime.session_factory),
             sessionmaker=fx.runtime.session_factory,
-            tokens=None,
-            bearers={name: SecretStr(TOKEN) for name in servers},
+            tokens=_WatchSigner(Ed25519PrivateKey.from_private_bytes(b"\x01" * 32))
+            if signed
+            else None,
+            bearers=None if signed else {name: SecretStr(TOKEN) for name in servers},
             clients={name: httpx.AsyncClient(transport=fx.transport) for name in servers},
-            clock=lambda: datetime.now(UTC),
+            clock=(lambda: datetime(2026, 1, 1, tzinfo=UTC))
+            if signed
+            else (lambda: datetime.now(UTC)),
             public_url=OS_URL,
         ),
         methods=RELAY_METHODS,
@@ -757,6 +794,14 @@ async def through_relay(fx: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) ->
     )
     fx.agent.return_value = agent_with(("internal", RELAY))
     return SimpleNamespace(relay=relay)
+
+
+class _WatchSigner(IdentitySigner):
+    def token(self, claims: IdentityClaims, *, now: datetime) -> str:
+        with patch.object(
+            uuid, "uuid4", return_value=uuid.UUID(hex="0123456789abcdef0123456789abcdef")
+        ):
+            return super().token(claims, now=now)
 
 
 async def relay_post(
@@ -811,6 +856,49 @@ async def test_a_relay_poll_reads_as_its_owner_unattended_at_the_watch_place(bri
     assert len(fx.transport.requests) == sent, "and reaches no server"
 
 
+async def test_a_signed_poll_sends_base_claims_and_keeps_its_statement_order(
+    fixed_watch_ids: None, bridge, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fx = bridge
+    relay = (await through_relay(fx, monkeypatch, signed=True)).relay
+    watch = await get(fx, (await create(fx, server="internal")).watch_id)
+    assert await run_poll(fx.runtime, watch.id, await lease(fx.runtime, watch))
+    credential = relay.requests[-1].headers["authorization"]
+    fx.transport.requests.clear()
+    fx.transport.responses.clear()
+    fx.transport.expected_wire = [SIGNED_WATCH_WIRE]
+    body = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"fixture_counter_read","arguments":{}}}'
+    engine = fx.runtime.session_factory.kw["bind"]
+    with statements(engine) as seen:
+        async with httpx.AsyncClient(transport=relay, base_url="https://os.example") as client:
+            response = await client.post(
+                "/mcp-identity/internal",
+                content=body,
+                headers={
+                    "authorization": credential,
+                    "content-type": "application/json",
+                    "accept": "application/json, text/event-stream",
+                },
+            )
+    assert response.status_code == 200 and len(fx.transport.requests) == 1
+    compare_wire(fx.transport.requests[0], SIGNED_WATCH_WIRE)
+    claims = pyjwt.decode(
+        fx.transport.requests[0].headers["authorization"].removeprefix("Bearer "),
+        Ed25519PrivateKey.from_private_bytes(b"\x01" * 32).public_key(),
+        algorithms=["EdDSA"],
+        audience="https://fixture.example",
+        options={"verify_exp": False},
+    )
+    assert set(claims) == {"iss", "aud", "iat", "exp", "agent", "agent_name", "ws", "jti"}
+    assert claims["agent_name"] == "analyst" and claims["ws"].startswith("discord:")
+    assert seen[:2] == POLL_STATEMENTS[:2]
+    assert (
+        len(seen) == 4
+        and seen[2].startswith("SELECT feature_values.id, feature_values.tenant_id")
+        and seen[3] == POLL_STATEMENTS[19]
+    )
+
+
 @pytest.mark.parametrize("change", ["owner", "agent", "source", "deleted", "other_server"], ids=str)
 async def test_a_relay_poll_credential_reaches_nothing_unless_its_watch_still_matches(
     bridge, monkeypatch, change
@@ -863,6 +951,70 @@ async def test_a_relay_poll_credential_calls_only_its_watchs_tool(bridge, monkey
     assert response.status_code == 403, "another tool of the same server is refused"
     assert len(fx.transport.requests) == sent
     assert (await fx.journal())["write_count"] == 0, "so nothing was written"
+
+
+@pytest.mark.parametrize(
+    ("case", "status", "reason"),
+    [
+        ("invalid watch and unreadable body", 403, "watch_poll_refused"),
+        ("valid watch and forbidden tool", 403, "watch_poll_tool_refused"),
+        ("oversize body", 413, "body_too_large"),
+    ],
+)
+async def test_poll_refusal_order_and_reporting(bridge, monkeypatch, case, status, reason):
+    fx = bridge
+    relay = (await through_relay(fx, monkeypatch)).relay
+    watch = await get(fx, (await create(fx, server="internal")).watch_id)
+    assert await run_poll(fx.runtime, watch.id, await lease(fx.runtime, watch))
+    credential = relay.requests[-1].headers["authorization"]
+    sent = len(fx.transport.requests)
+    if case == "invalid watch and unreadable body":
+        async with fx.runtime.session_factory.begin() as db:
+            await db.execute(
+                text("UPDATE watches SET owner_external_id = 'someone-else' WHERE id = :id"),
+                {"id": watch.id},
+            )
+        body = b"{"  # unreadable after the watch lookup
+    elif case == "valid watch and forbidden tool":
+        body = b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lead_fixture_submit","arguments":{}}}'
+    else:
+        body = b"{}"
+    reported = []
+    engine = fx.runtime.session_factory.kw["bind"]
+    with (
+        statements(engine) as seen,
+        structlog.testing.capture_logs() as logs,
+        patch.object(
+            identity_relay,
+            "report_ops_event",
+            lambda _sessions, event, *, logged: reported.append(event),
+        ),
+    ):
+        async with httpx.AsyncClient(transport=relay, base_url="https://os.example") as client:
+            response = await client.post(
+                "/mcp-identity/internal",
+                content=body,
+                headers={
+                    "authorization": credential,
+                    "content-type": "application/json",
+                    **({"content-length": str(4 * 1024 * 1024 + 1)} if status == 413 else {}),
+                },
+            )
+    assert response.status_code == status
+    assert len(fx.transport.requests) == sent, "the refusal made no upstream request"
+    assert [line["reason"] for line in logs if line["event"] == "mcp_identity.relay_refused"] == [
+        reason
+    ]
+    assert [(event.code, event.reason) for event in reported] == [
+        ("bridge.relay_refused", str(status))
+    ]
+    assert seen[:2] == POLL_STATEMENTS[:2], "authentication reads stay first"
+    assert len(seen) == (3 if status == 413 else 4)
+    assert seen[2].startswith("SELECT feature_values.id, feature_values.tenant_id"), (
+        "the existing feature read precedes caller checks"
+    )
+    if status != 413:
+        assert seen[3] == POLL_STATEMENTS[19], "the poll reads its watch once"
 
 
 @pytest.mark.parametrize("contained", [True, False], ids=["contained", "internal"])

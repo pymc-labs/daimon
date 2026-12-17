@@ -1105,11 +1105,70 @@ async def test_a_turn_not_written_yet_is_looked_up_again_only_after_a_pause(
         return factory()
 
     wait = TurnWait(timeout_s=0.2, poll_initial_s=0.02, poll_max_s=0.02)
-    async with _relay(
-        factory, _Upstream(), generate_signing_key(), turn_wait=wait,
-        sessions=sessions,  # type: ignore[arg-type]
-    ) as client:  # fmt: skip
-        response = await _post(client, token, _LIST)
-    assert response.status_code == 503, "the turn never came: a retry"
+    upstream = _Upstream()
+    with structlog.testing.capture_logs() as logs:
+        async with _relay(
+            factory, upstream, generate_signing_key(), turn_wait=wait,
+            sessions=sessions,  # type: ignore[arg-type]
+        ) as client:  # fmt: skip
+            response = await _post(client, token, _LIST)
+    assert (response.status_code, response.headers.get("retry-after")) == (503, "5")
+    assert upstream.requests == [], "the pending list never reaches the receiver"
+    assert [line["reason"] for line in logs if line["event"] == "mcp_identity.relay_refused"] == [
+        "turn_not_bound"
+    ]
+    assert not any(line["event"] == "mcp_identity.turn_awaited" for line in logs)
     gaps = [later - earlier for earlier, later in zip(looked, looked[1:], strict=False)]
     assert len(looked) >= 3 and min(gaps) >= 0.015, f"a pause before each look again: {gaps}"
+
+
+@pytest.mark.parametrize("caller", ["workflow", "driver"])
+async def test_requester_reads_current_state_after_identity_is_signed(
+    db_session: AsyncSession, db_session_factory: Sessions, caller: str
+) -> None:
+    if caller == "workflow":
+        world, run_id, lane = await _workflow_running(db_session, {"at": "home"})
+        factory, person = world.sm, _workflow_person(world)
+        await _facts(factory, person, {"555": TEAM})
+        binding = RelayBinding(
+            "helper", workflow_run_id=run_id, execution=lane_grant(run_id, lane), owner=OWNER
+        )
+        change = "UPDATE workflow_runs SET status = 'succeeded'"
+        server = ALL
+    else:
+        factory = db_session_factory
+        person = await _person(factory)
+        binding = RelayBinding("Agent A", agent_chat="sesn_chat")
+        await _agent_chat(factory, person, signed_in=True)
+        change = "UPDATE usage_reconcile_progress SET agent_chat_signed_in = FALSE"
+        server = ALL.model_copy(update={"agent_chat_requester": True})
+    token = await _token(factory, person, binding)
+    signed = _AfterSigning(factory, change)
+    upstream = _Upstream()
+    bind = factory.kw["bind"]
+    engine = bind.engine if isinstance(bind, AsyncConnection) else bind
+    with statements(engine) as seen:
+        async with _relay(
+            factory, upstream, _PINNED_KEY, server,
+            sessions=signed.sessions,  # type: ignore[arg-type]
+            signer=signed.signer(_PINNED_KEY), clock=lambda: _FIXED_NOW,
+        ) as client:  # fmt: skip
+            response = await _post(client, token, _tool_call())
+    assert response.status_code == 200 and len(upstream.requests) == 1
+    claims = pyjwt.decode(
+        upstream.requests[0].headers["authorization"].removeprefix("Bearer "),
+        _PINNED_KEY.public_key(),
+        algorithms=["EdDSA"],
+        audience=server.audience,
+        options={"verify_exp": False},
+    )
+    if caller == "workflow":
+        assert claims["workflow"] == str(world.workflow_id) and claims["channel"] == "555"
+    else:
+        assert (claims["sub"], claims["chat"]) == ("discord:user-1", "agent")
+    assert json.loads(upstream.requests[0].content)["params"].get("_meta", {}) == {}
+    assert any("UPDATE" in statement for statement in seen), "the state changed after signing"
+    updated = next(index for index, statement in enumerate(seen) if "UPDATE" in statement)
+    assert any("SELECT" in statement for statement in seen[updated + 1 :]), (
+        "requester state was read again"
+    )
