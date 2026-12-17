@@ -111,6 +111,8 @@ The token carries these claims:
 | `sub` | `<platform>:<user id>` of the person who asked |
 | `channel`, `msg` | the channel, thread or DM the asking message is in, and that message |
 | `room` | on Discord, with `channel`: the kind of place the answer goes to |
+| `room`, where `spaces` is On | for a running Discord turn that a person's own message started, in a room, thread, DM or held session: the room's kind from Spaces, or `contained` where Spaces cannot place the call. A DM is `dm` only for a member of a Space, or for anyone while the access policy names no Space |
+| `room`, when reading `spaces` fails | for that same turn: `contained`, without an admin's team mark. Other calls sign `room` as without Spaces |
 | `routine` | with `"routine_claims": true`: the routine whose run posts to `channel` |
 | `wake` | with `"wake_claims": true`: why a call with no new message runs |
 | `rev`, `routine_name` | with `routine`: a hash of its prompt, owner, agent name and destination (none while paused), and its name |

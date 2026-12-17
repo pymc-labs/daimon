@@ -196,6 +196,7 @@ with no new message it can recognise:
 | A timer, watch report, finished long job, hand-off or resumed form that runs in its own thread, or a watch report in the new thread it opened | its reason, read as a routine posting there | `wake_claims` |
 | A watch report to its owner's DM, while it runs | its reason, the owner and their DM, room `dm` | `wake_claims` and `dm_routine_claims` |
 | A person's turn, on each call while it runs | `wake: turn`, beside the person and message | `wake_claims` |
+| A running Discord turn that a person's own message started, where `spaces` is On | its `room` from Spaces ([`room`](mcp-servers.md#let-a-server-verify-who-is-calling)); every other turn here signs its room as with `spaces` Off | the workspace's `spaces` feature |
 
 Other turns sign none of these claims, so the settings do not change what they read.
 These include a routine with no destination or on OpenAI or Gemini, and a timer in a DM
