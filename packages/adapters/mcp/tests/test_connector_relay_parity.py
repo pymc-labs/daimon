@@ -1010,7 +1010,6 @@ async def test_an_agent_origin_harness_reply_acts_as_its_own_agent(
             secret=_SECRET.encode(),
             deadline_s=300,
             now=now,
-            bind_session=True,
             answering_agent_id=own.ref.id,
         )
     finally:

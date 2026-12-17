@@ -426,7 +426,6 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                         hold=request.admission.hold,
                         seal_ids=request.admission.origin_seal_ids,
                         memory_read_only=origin_read_only(request.admission),
-                        bind_session=bool(prepared_tools and prepared_tools.relayed),
                         requester_account_id=request.admission.account_id
                         if shared is not None
                         else None,

@@ -361,7 +361,6 @@ async def mint_turn_mcp_authorization(
     hold: TurnHold | None = None,
     seal_ids: Collection[str] = (),
     memory_read_only: bool | None = None,
-    bind_session: bool = False,
     requester_account_id: uuid.UUID | None = None,
     answering_agent_id: str | None = None,
 ) -> MintedMcpAuthorization:
@@ -369,9 +368,9 @@ async def mint_turn_mcp_authorization(
 
     A `hold` binds it to the held channel as MA's chat credential does; the server
     then lists only the held allowlist. `seal_ids` signs the turn's seals.
-    `memory_read_only` binds the token to the
-    executing turn's origin, so the server reads that turn's memory as read-only;
-    `bind_session` binds it alone, as the connector relay needs. `requester_account_id`
+    The token names the executing turn's origin, as every provider turn's does, so
+    origin-bound tools work; `memory_read_only` also makes the server read that
+    turn's memory as read-only. `requester_account_id`
     marks a shared thread's credential, so the relay hides personal sign-ins.
     `answering_agent_id` names the Daimon agent an agent-origin turn answers as: the
     origin records that agent, so the credential must too, or every origin-bound tool
@@ -430,17 +429,16 @@ async def mint_turn_mcp_authorization(
             hold=hold,
             seal_ids=seal_ids,
         )
-    if memory_read_only or bind_session or requester_account_id is not None:
-        token = await bind_execution_session(
-            sessions,
-            token=token,
-            secret=secret,
-            scope=scope,
-            agent_id=agent_id,
-            now=now,
-            memory_read_only=True if memory_read_only else None,
-            requester_account_id=requester_account_id,
-        )
+    token = await bind_execution_session(
+        sessions,
+        token=token,
+        secret=secret,
+        scope=scope,
+        agent_id=agent_id,
+        now=now,
+        memory_read_only=True if memory_read_only else None,
+        requester_account_id=requester_account_id,
+    )
     return MintedMcpAuthorization(SecretStr(f"Bearer {token}"), jti, expires_at)
 
 

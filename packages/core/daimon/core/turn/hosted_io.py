@@ -1011,6 +1011,16 @@ class SelfHostedTurnIO(HostedTurnIO):
             for event in events:
                 await self.send((event,))
             return None
+        if len(resolved) == 1 and isinstance(answer := resolved[0], UserToolConfirmation):
+            # Journaled before the harness runs the call, which proves it from this record.
+            call_id = cast(UserToolConfirmation, inputs[0]).action_id
+            cursor = None
+            if self._history_cursor is not None:
+                cursor = str(await self._history_cursor(self._session))
+            decision = selfhosted_state.decision_event(
+                self._session, call_id, answer, cursor=cursor
+            )
+            await self._persistence.record(self._session, decision, source_key=decision.id)
         return tuple(resolved)
 
     def _expected_turn(self, new_turn: bool) -> str | None:

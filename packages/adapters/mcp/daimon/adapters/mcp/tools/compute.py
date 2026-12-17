@@ -17,13 +17,12 @@ import asyncio
 import uuid
 from math import ceil
 
-from anthropic.types.beta.sessions import BetaManagedAgentsAgentMCPToolUseEvent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.confirmed_call import card_satisfied
 from daimon.adapters.mcp.middleware.capability_gate import find_executing_agent
-from daimon.adapters.mcp.resource_ports import mcp_scope, retrieve_session
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import _session_gate
+from daimon.adapters.mcp.tools._conversation_calls import get_conversation_calls
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._session_access import source_metadata_readable
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
@@ -58,9 +57,7 @@ from daimon.core.defaults.metadata import (
 from daimon.core.errors import StoreError
 from daimon.core.session_seal import child_seal_ids, format_seal_ids, origin_stamp
 from daimon.core.stores.domain import TurnOriginRow
-from daimon.core.stores.thread_sessions import get_live_thread_session
-from daimon.core.tool_safety import COMPUTE_APPROVAL_TOOLS, DAIMON_SERVER_NAME, PROXY_TOOL_NAME
-from daimon.core.turn.io import turn_io
+from daimon.core.tool_safety import COMPUTE_APPROVAL_TOOLS
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import JsonValue
@@ -143,19 +140,6 @@ async def _caller(
     )
 
 
-def _tool_input(event: BetaManagedAgentsAgentMCPToolUseEvent, tool: str) -> object:
-    """The input of a daimon `tool` use, made directly or through the `call_tool` proxy.
-
-    Tools that are not on `always_ask` are reached through the search proxy, so
-    the session records `call_tool(name=tool, arguments=...)` rather than `tool`.
-    """
-    if event.name == tool:
-        return event.input
-    if event.name == PROXY_TOOL_NAME and event.input.get("name") == tool:
-        return event.input.get("arguments") or {}
-    return None
-
-
 def _require_skip_defaults(auth: AuthIdentity, *, default_time: bool) -> None:
     """With the card off nobody sees the time a launch or extend asks for, so it may
     ask only for the default time. A person who approved Daimon's own card saw it."""
@@ -177,7 +161,8 @@ async def _approved(
     approval: bool = True,
     default_time: bool = True,
 ) -> tuple[str, dict[str, str]]:
-    """Key the exact provider tool use; ``approval`` also requires its allowed card.
+    """Key the exact tool use on record (`get_conversation_calls`); ``approval`` also
+    requires its allowed card.
 
     A server admin can turn that card off for launch and extend (`compute_approval`).
     The tool use must still be in the conversation, and only ``default_time`` runs.
@@ -193,47 +178,37 @@ async def _approved(
     if skipped:
         _require_skip_defaults(auth, default_time=default_time)
     asked = approval and not skipped
+    record = await get_conversation_calls(runtime, auth, origin)
     if (
         asked
+        and not record.late_auto_calls
         and await _session_gate.session_card_gap(runtime, auth, origin, tool_name=tool) is not None
     ):
+        # A self-hosted conversation records the person's answer itself.
         raise ToolError("Approve this action in the owner's conversation first.")
-    async with runtime.session_factory() as db:
-        live = await get_live_thread_session(
-            db,
-            tenant_id=auth.tenant_id,
-            platform=origin.platform,
-            thread_id=origin.thread_id,
-            account_id=auth.account_id,
-        )
-    if live is None:
-        raise ToolError("The original conversation is unavailable.")
-    parent = await retrieve_session(runtime.client, live.ma_session_id, scope=mcp_scope(auth))
-    if parent.agent.id != origin.responder_ma_agent_id:
-        raise ToolError("The conversation's agent changed. Try again there.")
-    events = await turn_io(runtime.client, parent.id, scope=mcp_scope(auth)).replay()
-    approvals = {
-        e.tool_use_id for e in events if e.type == "user.tool_confirmation" and e.result == "allow"
-    }
-    matches = [
-        e
-        for e in events
-        if e.type == "agent.mcp_tool_use"
-        and e.mcp_server_name == DAIMON_SERVER_NAME
-        and isinstance(used := _tool_input(e, tool), dict)
-        and {**defaults, **used} == arguments
-        and (e.id in approvals or not asked)
-    ]
-    if not matches:
-        if skipped:
-            raise ToolError("Start or extend the machine from the owner's conversation.")
-        if not approval:
-            raise ToolError("Run the command from the owner's conversation.")
-        raise ToolError("Approval of this exact action and its limits is required.")
+    # A self-hosted call that runs without a pause can arrive before its record: the
+    # turn's own credential proves where it came from, as agent chat's does.
+    if not approval and record.late_auto_calls:
+        key = record.session_id + ":" + uuid.uuid4().hex
+    else:
+        matches = [
+            call
+            for call in record.calls
+            if call.tool == tool
+            and {**defaults, **call.arguments} == arguments
+            and (call.approved or not asked)
+        ]
+        if not matches:
+            if skipped:
+                raise ToolError("Start or extend the machine from the owner's conversation.")
+            if not approval:
+                raise ToolError("Run the command from the owner's conversation.")
+            raise ToolError("Approval of this exact action and its limits is required.")
+        key = record.session_id + ":" + matches[-1].id
     # A provider turn's parent carries no seal metadata; its credential's seals do.
-    seal = child_seal_ids(parent.metadata, auth.seal_ids) if auth.seal_ids else ()
-    return parent.id + ":" + matches[-1].id, {
-        **parent.metadata,
+    seal = child_seal_ids(record.metadata, auth.seal_ids) if auth.seal_ids else ()
+    return key, {
+        **record.metadata,
         **origin_stamp(channel_id=origin.parent_channel_id, thread_id=origin.thread_id, seal=seal),
     }
 

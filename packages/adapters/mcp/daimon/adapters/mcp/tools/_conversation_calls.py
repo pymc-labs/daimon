@@ -1,0 +1,145 @@
+"""The Daimon tool calls on record in the conversation a call came from.
+
+A tool that acts only on a person's approval proves it here, whatever runs the
+agent. A Managed Agents conversation's record is its session's events. A
+self-hosted agent's is Daimon's own journal: the harness's calls and the host's
+record of each answer (`selfhosted_state.decision_event`), so nothing is asked
+of Anthropic.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from typing import cast
+
+from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.resource_ports import mcp_scope, retrieve_session
+from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_ACCOUNT,
+    MA_METADATA_KEY_PRIVATE_DM,
+    MA_METADATA_KEY_TENANT,
+)
+from daimon.core.stores import mux_state
+from daimon.core.stores.domain import TurnOriginRow
+from daimon.core.stores.thread_sessions import get_live_thread_session
+from daimon.core.thread_release import caller_slot
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, PROXY_TOOL_NAME
+from daimon.core.turn.io import turn_io
+from daimon.core.turn.selfhosted_state import DECISION_EVENT, DECISION_REVISION
+from fastmcp.exceptions import ToolError
+from mux.contracts.events import ToolResultPayload, ToolUsePayload
+from mux.contracts.resources import ProviderBinding
+from pydantic import JsonValue
+from sqlalchemy.ext.asyncio import AsyncSession
+
+
+@dataclass(frozen=True)
+class RecordedCall:
+    id: str
+    tool: str
+    arguments: dict[str, JsonValue]
+    approved: bool
+
+
+@dataclass(frozen=True)
+class ConversationCalls:
+    session_id: str
+    metadata: dict[str, str]
+    calls: tuple[RecordedCall, ...]
+    late_auto_calls: bool = False
+    """A call that runs without a pause can reach Daimon before the record shows it."""
+
+
+def _daimon_call(
+    name: str, arguments: dict[str, JsonValue]
+) -> tuple[str, dict[str, JsonValue]] | None:
+    """The Daimon tool a call names and its arguments, through the `call_tool` proxy too."""
+    if name != PROXY_TOOL_NAME:
+        return name, arguments
+    inner, given = arguments.get("name"), arguments.get("arguments") or {}
+    return (inner, given) if isinstance(inner, str) and isinstance(given, dict) else None
+
+
+async def get_conversation_calls(
+    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow
+) -> ConversationCalls:
+    """The Daimon calls in ``origin``'s conversation, run by the turn's own agent."""
+    slot = caller_slot(
+        tenant_id=auth.tenant_id,
+        platform=origin.platform,
+        channel_id=origin.parent_channel_id,
+        thread_id=origin.thread_id,
+        account_id=auth.account_id,
+    )
+    async with runtime.session_factory() as db:
+        binding = await mux_state.get_binding(
+            db, slot.model_copy(update={"account_id": None})
+        ) or await mux_state.get_binding(db, slot)
+        if binding is not None and binding.provider == "selfhosted":
+            return await _journal_calls(db, auth, origin, binding)
+        live = await get_live_thread_session(
+            db,
+            tenant_id=auth.tenant_id,
+            platform=origin.platform,
+            thread_id=origin.thread_id,
+            account_id=auth.account_id,
+        )
+    if live is None:
+        raise ToolError("The original conversation is unavailable.")
+    parent = await retrieve_session(runtime.client, live.ma_session_id, scope=mcp_scope(auth))
+    if parent.agent.id != origin.responder_ma_agent_id:
+        raise ToolError("The conversation's agent changed. Try again there.")
+    events = await turn_io(runtime.client, parent.id, scope=mcp_scope(auth)).replay()
+    approvals = {
+        e.tool_use_id for e in events if e.type == "user.tool_confirmation" and e.result == "allow"
+    }
+    calls = tuple(
+        RecordedCall(e.id, *call, approved=e.id in approvals)
+        for e in events
+        if e.type == "agent.mcp_tool_use"
+        and e.mcp_server_name == DAIMON_SERVER_NAME
+        and (call := _daimon_call(e.name, cast(dict[str, JsonValue], e.input))) is not None
+    )
+    return ConversationCalls(parent.id, dict(parent.metadata), calls)
+
+
+async def _journal_calls(
+    db: AsyncSession, auth: AuthIdentity, origin: TurnOriginRow, binding: ProviderBinding
+) -> ConversationCalls:
+    """The calls still running in a self-hosted conversation, in journal order.
+
+    A call's approval is the host's allow, journaled after that call; a call with a
+    result is over, so neither proves another launch.
+    """
+    if binding.native_refs.get("agent") != origin.responder_ma_agent_id:
+        raise ToolError("The conversation's agent changed. Try again there.")
+    session_id = binding.native_refs["session"]
+    running: dict[str, RecordedCall] = {}
+    after = -1
+    while events := await mux_state.read_events(db, session_id, after=after):
+        for event in events:
+            if event.type == "agent.tool_use":
+                use = ToolUsePayload.model_validate(event.payload)
+                server, _, name = use.tool_name.partition("/")
+                call = _daimon_call(name, dict(use.input)) if server == DAIMON_SERVER_NAME else None
+                running.pop(use.call_id, None)
+                if call is not None:
+                    running[use.call_id] = RecordedCall(use.call_id, *call, approved=False)
+            elif event.type == "agent.tool_result":
+                running.pop(ToolResultPayload.model_validate(event.payload).call_id, None)
+            elif (
+                event.type == DECISION_EVENT
+                and event.native.api_revision == DECISION_REVISION
+                and event.payload.get("decision") == "allow"
+                and (call := running.get(str(event.payload.get("call_id")))) is not None
+            ):
+                running[call.id] = replace(call, approved=True)
+        after = events[-1].sequence
+    metadata = {
+        MA_METADATA_KEY_TENANT: str(auth.tenant_id),
+        MA_METADATA_KEY_ACCOUNT: str(auth.account_id),
+    }
+    if auth.slack_turn_context_id is not None:
+        metadata[MA_METADATA_KEY_PRIVATE_DM] = str(auth.slack_turn_context_id)
+    return ConversationCalls(session_id, metadata, tuple(running.values()), late_auto_calls=True)

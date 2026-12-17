@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
-from daimon.adapters.mcp.tools import compute
+from daimon.adapters.mcp.tools import _conversation_calls, compute
 from daimon.core.compute_models import ComputeSession
 from daimon.core.compute_thin_mcp import MAX_READ_BYTES
 from daimon.core.config import ComputeProfile, ComputeSettings
@@ -101,6 +101,19 @@ async def test_attended_signed_owner_admission(monkeypatch, mode):
         verifier.assert_not_called()
 
 
+def _managed_agents_record(monkeypatch, events):
+    """The owner's conversation on Managed Agents, recording ``events``; returns its replay."""
+    replay = AsyncMock(return_value=events)
+    calls = _conversation_calls
+    monkeypatch.setattr(calls.mux_state, "get_binding", AsyncMock(return_value=None))
+    live = SimpleNamespace(ma_session_id="parent-session")
+    monkeypatch.setattr(calls, "get_live_thread_session", AsyncMock(return_value=live))
+    parent = SimpleNamespace(id="parent-session", agent=SimpleNamespace(id="agent"), metadata={})
+    monkeypatch.setattr(calls, "retrieve_session", AsyncMock(return_value=parent))
+    monkeypatch.setattr(calls, "turn_io", Mock(return_value=SimpleNamespace(replay=replay)))
+    return replay
+
+
 @pytest.mark.parametrize("mode", ["approved", "unapproved", "changed", "foreign_tool", "not_gated"])
 async def test_exact_approval_arguments_and_session_key(monkeypatch, mode):
     from contextlib import asynccontextmanager
@@ -121,20 +134,6 @@ async def test_exact_approval_arguments_and_session_key(monkeypatch, mode):
     )
     gap = AsyncMock(return_value="session_not_gated" if mode == "not_gated" else None)
     monkeypatch.setattr(compute._session_gate, "session_card_gap", gap)
-    monkeypatch.setattr(
-        compute,
-        "get_live_thread_session",
-        AsyncMock(return_value=SimpleNamespace(ma_session_id="parent-session")),
-    )
-    monkeypatch.setattr(
-        compute,
-        "retrieve_session",
-        AsyncMock(
-            return_value=SimpleNamespace(
-                id="parent-session", agent=SimpleNamespace(id="agent"), metadata={}
-            )
-        ),
-    )
     args = {
         "template": "mmm",
         "origin_context_id": "origin",
@@ -148,7 +147,9 @@ async def test_exact_approval_arguments_and_session_key(monkeypatch, mode):
         SimpleNamespace(
             type="agent.mcp_tool_use",
             name="compute_launch_session",
-            mcp_server_name="foreign" if mode == "foreign_tool" else compute.DAIMON_SERVER_NAME,
+            mcp_server_name="foreign"
+            if mode == "foreign_tool"
+            else _conversation_calls.DAIMON_SERVER_NAME,
             input=event_args,
             id="tool-call",
         )
@@ -157,9 +158,7 @@ async def test_exact_approval_arguments_and_session_key(monkeypatch, mode):
         events.append(
             SimpleNamespace(type="user.tool_confirmation", result="allow", tool_use_id="tool-call")
         )
-    monkeypatch.setattr(
-        compute, "turn_io", lambda *a, **k: SimpleNamespace(replay=AsyncMock(return_value=events))
-    )
+    _managed_agents_record(monkeypatch, events)
     if mode == "approved":
         key, metadata = await compute._approved(
             runtime, auth, origin, "compute_launch_session", args, {"ttl_hours": None}
@@ -204,20 +203,6 @@ async def skipped(monkeypatch):
     gap = AsyncMock(return_value="session_not_gated")
     monkeypatch.setattr(compute._session_gate, "session_card_gap", gap)
     monkeypatch.setattr(compute, "source_metadata_readable", AsyncMock(return_value=True))
-    monkeypatch.setattr(
-        compute,
-        "get_live_thread_session",
-        AsyncMock(return_value=SimpleNamespace(ma_session_id="parent-session")),
-    )
-    monkeypatch.setattr(
-        compute,
-        "retrieve_session",
-        AsyncMock(
-            return_value=SimpleNamespace(
-                id="parent-session", agent=SimpleNamespace(id="agent"), metadata={}
-            )
-        ),
-    )
     session_id = uuid.uuid4()
     uses = {
         "compute_launch_session": {
@@ -236,15 +221,13 @@ async def skipped(monkeypatch):
         SimpleNamespace(
             type="agent.mcp_tool_use",
             name=name,
-            mcp_server_name=compute.DAIMON_SERVER_NAME,
+            mcp_server_name=_conversation_calls.DAIMON_SERVER_NAME,
             input=arguments,
             id=name,
         )
         for name, arguments in uses.items()
     ]
-    monkeypatch.setattr(
-        compute, "turn_io", lambda *a, **k: SimpleNamespace(replay=AsyncMock(return_value=events))
-    )
+    _managed_agents_record(monkeypatch, events)
 
     async def launched(_caller, *, profile, region, ttl_hours, approval_key, source_metadata):
         now = datetime.now(UTC)
@@ -372,7 +355,7 @@ async def test_with_tool_safety_on_a_skipped_call_reaches_the_time_limit(skipped
     skipped.uses[name].update(changes)  # the model asked for this exact call
     call = ToolCall(
         tool_use_id="tu",
-        server_name=compute.DAIMON_SERVER_NAME,
+        server_name=_conversation_calls.DAIMON_SERVER_NAME,
         tool_name=name,
         input=skipped.uses[name],
     )
@@ -380,7 +363,7 @@ async def test_with_tool_safety_on_a_skipped_call_reaches_the_time_limit(skipped
         on,
         call,
         attended=True,
-        trusted_servers=frozenset({compute.DAIMON_SERVER_NAME}),
+        trusted_servers=frozenset({_conversation_calls.DAIMON_SERVER_NAME}),
         confirmed_tools=turn,
     )
     assert verdict.outcome == "allow", "no card: the call reaches Daimon's own rule"
@@ -419,20 +402,6 @@ async def test_background_command_key_is_the_provider_tool_use(monkeypatch, mode
     # Inline bash has no approval card; a background start must not demand one.
     gap = AsyncMock(return_value="session_not_gated")
     monkeypatch.setattr(compute._session_gate, "session_card_gap", gap)
-    monkeypatch.setattr(
-        compute,
-        "get_live_thread_session",
-        AsyncMock(return_value=SimpleNamespace(ma_session_id="parent-session")),
-    )
-    monkeypatch.setattr(
-        compute,
-        "retrieve_session",
-        AsyncMock(
-            return_value=SimpleNamespace(
-                id="parent-session", agent=SimpleNamespace(id="agent"), metadata={}
-            )
-        ),
-    )
     args = {
         "session_id": "s",
         "command": "python fit.py",
@@ -452,14 +421,18 @@ async def test_background_command_key_is_the_provider_tool_use(monkeypatch, mode
         SimpleNamespace(
             type="agent.mcp_tool_use",
             name="compute_run_bash",
-            mcp_server_name="foreign" if mode == "foreign_tool" else compute.DAIMON_SERVER_NAME,
+            mcp_server_name="foreign"
+            if mode == "foreign_tool"
+            else _conversation_calls.DAIMON_SERVER_NAME,
             input={**event_input, "run_in_background": False},
             id="earlier-inline",
         ),
         SimpleNamespace(
             type="agent.mcp_tool_use",
             name="compute_run_bash",
-            mcp_server_name="foreign" if mode == "foreign_tool" else compute.DAIMON_SERVER_NAME,
+            mcp_server_name="foreign"
+            if mode == "foreign_tool"
+            else _conversation_calls.DAIMON_SERVER_NAME,
             input=event_input,
             id="background-use",
         ),
@@ -479,9 +452,7 @@ async def test_background_command_key_is_the_provider_tool_use(monkeypatch, mode
             )
             for e in events
         ]
-    monkeypatch.setattr(
-        compute, "turn_io", lambda *a, **k: SimpleNamespace(replay=AsyncMock(return_value=events))
-    )
+    _managed_agents_record(monkeypatch, events)
     if mode in {"same", "proxied"}:
         key, _ = await compute._approved(
             runtime, auth, origin, "compute_run_bash", args, defaults, approval=False
@@ -493,6 +464,163 @@ async def test_background_command_key_is_the_provider_tool_use(monkeypatch, mode
             await compute._approved(
                 runtime, auth, origin, "compute_run_bash", args, defaults, approval=False
             )
+
+
+def _harness_event(session_id, type_, payload):
+    from mux.contracts.events import Event, NativeProvenance
+    from mux.drivers.selfhosted import wire
+
+    native = NativeProvenance(provider="selfhosted", api_revision=wire.PROTOCOL)
+    now = datetime.now(UTC)
+    return Event(
+        id=uuid.uuid4().hex,
+        session_id=session_id,
+        sequence=0,
+        type=type_,
+        observed_at=now,
+        authority="record",
+        payload=payload,
+        native=native,
+    )
+
+
+def _selfhosted_record(monkeypatch, journals):
+    """The owner's conversation on a self-hosted agent: Daimon's journal, never Anthropic."""
+    from daimon.core.stores import mux_state
+
+    binding = SimpleNamespace(
+        provider="selfhosted", native_refs={"session": "sh-session", "agent": "agent"}
+    )
+
+    async def read_events(db, session_id, *, after=-1):
+        journal = journals.get(session_id, [])
+        return [e.model_copy(update={"sequence": i}) for i, e in enumerate(journal) if i > after]
+
+    monkeypatch.setattr(mux_state, "get_binding", AsyncMock(return_value=binding))
+    monkeypatch.setattr(mux_state, "read_events", read_events)
+    refuse = AsyncMock(side_effect=AssertionError("Anthropic was asked"))
+    monkeypatch.setattr(_conversation_calls, "retrieve_session", refuse)
+    monkeypatch.setattr(_conversation_calls, "turn_io", Mock(side_effect=refuse.side_effect))
+    monkeypatch.setattr(compute._session_gate, "session_card_gap", refuse)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["approved", "missing", "denied", "altered", "replayed", "reused", "forged", "other", "agent"],
+)
+async def test_a_selfhosted_launch_needs_its_approval_in_the_journal(monkeypatch, mode):
+    """Only the exact call, still running, that the host recorded as allowed launches."""
+    from contextlib import asynccontextmanager
+
+    from daimon.core.turn.selfhosted_state import decision_event
+    from mux.contracts.actions import UserToolConfirmation
+    from mux.contracts.ids import ResourceRef
+
+    @asynccontextmanager
+    async def db():
+        yield None
+
+    session = ResourceRef(
+        id="sh-session", kind="session", provider="selfhosted", tenant_id="t", account_scope_id="t"
+    )
+    use = {"template": "mmm", "origin_context_id": "origin", "region": "us-central1"}
+    if mode == "altered":
+        use["region"] = "europe-west4"
+    call = _harness_event(
+        "sh-session",
+        "agent.tool_use",
+        {
+            "call_id": "call-1",
+            "tool_name": f"{_conversation_calls.DAIMON_SERVER_NAME}/compute_launch_session",
+            "input": use,
+            "executor": "mcp",
+            "permission": "ask",
+        },
+    )
+    answer = UserToolConfirmation(
+        action_id="act-1", decision="deny" if mode == "denied" else "allow"
+    )
+    decision = decision_event(session, "call-1", answer, cursor=None)
+    if mode == "forged":
+        # The harness's own events never read as the host's record.
+        decision = decision.model_copy(update={"native": call.native})
+    result = _harness_event("sh-session", "agent.tool_result", {"call_id": "call-1", "content": []})
+    journal = {
+        "approved": [call, decision],
+        "missing": [call],
+        "denied": [call, decision],
+        "altered": [call, decision],
+        "replayed": [call, decision, result],
+        "reused": [call, decision, result, call],
+        "forged": [call, decision],
+        "other": [],
+        "agent": [call, decision],
+    }[mode]
+    journals = {"sh-session": journal, "other-session": [call, decision]}
+    _selfhosted_record(monkeypatch, journals)
+    auth = auth_identity(
+        uuid.uuid4(), uuid.uuid4(), role=Role.USER, platform="discord", chat_session_id="chat"
+    )
+    origin = SimpleNamespace(
+        platform="discord",
+        thread_id="thread",
+        responder_ma_agent_id="other-agent" if mode == "agent" else "agent",
+        parent_channel_id="parent",
+    )
+    monkeypatch.setattr(compute, "compute_card_skipped", AsyncMock(return_value=False))
+    runtime = SimpleNamespace(session_factory=db, client=None)
+    args = {**use, "region": "us-central1", "ttl_hours": None}
+    approve = functools.partial(
+        compute._approved,
+        runtime,
+        auth,
+        origin,
+        "compute_launch_session",
+        args,
+        {"ttl_hours": None, "region": None},
+    )
+    if mode == "approved":
+        key, metadata = await approve()
+        assert key == "sh-session:call-1"
+        assert metadata["daimon_thread"] == "thread"
+        assert metadata["daimon_account"] == str(auth.account_id)
+    else:
+        with pytest.raises(ToolError):
+            await approve()
+
+
+async def test_a_selfhosted_background_command_is_keyed_afresh(monkeypatch):
+    """The harness runs it with no pause, so its record can arrive after the call."""
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def db():
+        yield None
+
+    _selfhosted_record(monkeypatch, {})
+    auth = auth_identity(
+        uuid.uuid4(), uuid.uuid4(), role=Role.USER, platform="discord", chat_session_id="chat"
+    )
+    origin = SimpleNamespace(
+        platform="discord",
+        thread_id="thread",
+        responder_ma_agent_id="agent",
+        parent_channel_id="parent",
+    )
+    run = functools.partial(
+        compute._approved,
+        SimpleNamespace(session_factory=db, client=None),
+        auth,
+        origin,
+        "compute_run_bash",
+        {"command": "python fit.py", "run_in_background": True},
+        {},
+        approval=False,
+    )
+    first, _ = await run()
+    again, _ = await run()
+    assert first.startswith("sh-session:") and again.startswith("sh-session:")
+    assert first != again
 
 
 def test_task_view_withholds_output_except_from_result():
@@ -811,22 +939,7 @@ async def woken(committing_sessionmaker, monkeypatch):
         functools.partial(ComputeSessions, clock=lambda: clock["now"], sleep=sleep),
     )
     # The owner's conversation, which only a background start replays.
-    replay = AsyncMock(return_value=[])
-    monkeypatch.setattr(compute, "turn_io", Mock(return_value=SimpleNamespace(replay=replay)))
-    monkeypatch.setattr(
-        compute,
-        "get_live_thread_session",
-        AsyncMock(return_value=SimpleNamespace(ma_session_id="parent-session")),
-    )
-    monkeypatch.setattr(
-        compute,
-        "retrieve_session",
-        AsyncMock(
-            return_value=SimpleNamespace(
-                id="parent-session", agent=SimpleNamespace(id="agent"), metadata={}
-            )
-        ),
-    )
+    replay = _managed_agents_record(monkeypatch, [])
     mcp = FastMCP("test")
     runtime = SimpleNamespace(
         session_factory=sm,
@@ -1276,7 +1389,7 @@ def _background_use(woken, origin_id, **arguments):
         SimpleNamespace(
             type="agent.mcp_tool_use",
             name="compute_run_bash",
-            mcp_server_name=compute.DAIMON_SERVER_NAME,
+            mcp_server_name=_conversation_calls.DAIMON_SERVER_NAME,
             input=use,
             id="background-use",
         )

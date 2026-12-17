@@ -514,23 +514,22 @@ async def test_minted_token_is_registered_expiring_redacted_and_tenant_bound(
     assert stamped is not None and stamped.memory_read_only is True, "the server reads it read-only"
     reset = current_execution_origin_id.set(origin.id)
     try:
-        relayed = await _mint_turn_mcp_authorization(
+        plain = await _mint_turn_mcp_authorization(
             db_session_factory,
             scope=scope,
             agent=agent,
             agents=agents,
             secret=b"t" * 32,
-            bind_session=True,
         )
     finally:
         current_execution_origin_id.reset(reset)
     claims = jwt.decode(
-        relayed.header.get_secret_value().removeprefix("Bearer "),
+        plain.header.get_secret_value().removeprefix("Bearer "),
         b"t" * 32,
         algorithms=["HS256"],
         options={"verify_exp": False},
     )
-    assert claims["chat_session_id"] == str(origin.id), "the relay credential names its origin"
+    assert claims["chat_session_id"] == str(origin.id), "every turn credential names its origin"
     assert "requester_account_id" not in claims, "a per-caller credential names no asker"
     reset = current_execution_origin_id.set(origin.id)
     try:

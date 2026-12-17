@@ -3,6 +3,7 @@
 from datetime import UTC, datetime
 
 from daimon.core.turn.persistence import TurnPersistence, current_persistence
+from mux.contracts.actions import UserToolConfirmation
 from mux.contracts.events import AgentMessagePayload, Event, NativeProvenance, TextPart
 from mux.contracts.ids import ResourceRef
 from mux.errors import ScopeViolation
@@ -18,6 +19,34 @@ def persistence(session: ResourceRef) -> TurnPersistence:
 
 def journal_source(event: Event) -> str:
     return event.native.event_id or event.id
+
+
+#: The host's record of an answer to a paused call. The harness cannot write one:
+#: its own unknown events are journaled as `native.selfhosted.*`.
+DECISION_EVENT = "native.daimon.tool_confirmation"
+DECISION_REVISION = "daimon-host-decision@1"
+
+
+def decision_event(
+    session: ResourceRef, call_id: str, answer: UserToolConfirmation, *, cursor: str | None
+) -> Event:
+    """The journal record of ``answer`` to ``call_id``, keyed by its action.
+
+    ``cursor`` keeps the projection's harness cursor where it is.
+    """
+    identity = "selfhosted:decision:" + answer.action_id
+    return Event(
+        type=DECISION_EVENT,
+        payload={"call_id": call_id, "action_id": answer.action_id, "decision": answer.decision},
+        id=identity,
+        session_id=session.id,
+        sequence=0,
+        observed_at=datetime.now(UTC),
+        authority="record",
+        native=NativeProvenance(
+            provider="selfhosted", api_revision=DECISION_REVISION, event_id=identity, cursor=cursor
+        ),
+    )
 
 
 async def invocation_baseline(

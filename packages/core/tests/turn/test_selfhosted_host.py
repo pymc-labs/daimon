@@ -1532,9 +1532,15 @@ async def test_batched_host_approvals_submit_independent_idempotent_actions(comp
             return httpx.Response(200, json={"accepted": True})
         return original(call)
 
+    decisions = {}
+
     class Persistence:
         def __init__(self, prefix="current"):
             self.prefix = prefix
+
+        async def record(self, session, event, *, source_key=None):
+            # Each answer is journaled before the harness can run its call.
+            decisions.setdefault(source_key, (dict(event.payload), len(actions)))
 
         async def mutate(self, session, kind, payload, call, response, status):
             return await call(self.prefix + ":approval:" + session.id + ":" + kind)
@@ -1597,6 +1603,13 @@ async def test_batched_host_approvals_submit_independent_idempotent_actions(comp
         dict(action_id="one", decision="allow"),
         dict(action_id="two", decision="allow"),
     ]
+    assert decisions == {
+        "selfhosted:decision:" + action: (
+            dict(call_id="call-" + action, action_id=action, decision="allow"),
+            0 if action == "one" else 1,
+        )
+        for action in ("one", "two")
+    }
 
 
 @pytest.mark.parametrize("delta_count", [0, 5100])
