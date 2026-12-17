@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
@@ -31,7 +32,7 @@ from mux.contracts.usage import UsageObservation
 from mux.drivers.selfhosted import wire
 from mux.drivers.selfhosted.context import Context
 from mux.drivers.selfhosted.normalize import normalize, usage
-from mux.drivers.selfhosted.options import FILE_NAMESPACE, TurnOptions
+from mux.drivers.selfhosted.options import FILE_NAMESPACE, Abilities, ModelAbilities, TurnOptions
 from mux.drivers.selfhosted.sessions import SelfHostedSessions
 from mux.drivers.selfhosted.transport import secure_url
 from mux.errors import (
@@ -43,6 +44,8 @@ from mux.errors import (
 )
 from mux.profiles.selfhosted import LOOP
 from mux.state.operations import request_digest
+
+log = logging.getLogger(__name__)
 
 SkillResolver = Callable[[Scope, SkillRef], Awaitable[wire.Skill]]
 
@@ -76,6 +79,11 @@ def refusal(parts: Iterable[wire.Part], missing: Iterable[str]) -> UnsupportedCa
         for name in missing
     }
     return UnsupportedCapability(tuple(sorted(names)), "selfhosted.loop")
+
+
+def _unread(what: str, kinds: str) -> wire.TextPart:
+    """The line that stands in for an input part the model cannot read."""
+    return wire.TextPart(text=f"{what} was attached here. This model can't read {kinds}.")
 
 
 def agent_tool_policy(
@@ -152,9 +160,11 @@ class SelfHostedEvents:
         tools_resolver: ToolsResolver | None = None,
         high_water: HighWater | None = None,
         turn: TurnOptions | None = None,
+        abilities: Abilities | None = None,
     ) -> None:
         self._c, self._sessions = context, sessions
         self._turn = turn or TurnOptions()
+        self._abilities = abilities
         self._normalized: dict[ResourceRef, dict[int, Event]] = {}
         self.unresolved_turns: dict[ResourceRef, set[str]] = {}
         self._skill_resolver = skill_resolver
@@ -351,13 +361,26 @@ class SelfHostedEvents:
             )
         return snapshot
 
-    def _parts(self, message: UserMessage) -> list[wire.Part]:
+    async def _can(self, session: ResourceRef, turn_id: str) -> ModelAbilities:
+        """What the turn's admitted model takes: read from its admission, never the live catalog."""
+        if self._abilities is None:
+            return ModelAbilities()
+        return await self._abilities(session, turn_id)
+
+    def _parts(self, message: UserMessage, can: ModelAbilities) -> list[wire.Part]:
+        """The wire parts; one a model cannot read becomes a line of text saying so."""
         parts: list[wire.Part] = []
         for part in message.content:
             if isinstance(part, TextPart):
                 parts.append(wire.TextPart(text=part.text))
             elif isinstance(part, ImagePart) and part.data_base64 is not None:
-                parts.append(wire.ImagePart(media_type=part.media_type, data_b64=part.data_base64))
+                parts.append(
+                    wire.ImagePart(media_type=part.media_type, data_b64=part.data_base64)
+                    if "image" in can.input
+                    else _unread("An image", "images")
+                )
+            elif isinstance(part, VideoPart) and "video" not in can.input:
+                parts.append(_unread("A video", "videos"))
             elif isinstance(part, VideoPart):
                 subtype = re.sub(r"[^A-Za-z0-9]", "", part.media_type.partition("/")[2])[:16]
                 parts.append(
@@ -386,11 +409,14 @@ class SelfHostedEvents:
         except ValidationError:  # its message would quote the file
             raise self._c.unsupported("input_part") from None
 
-    def _effort(self, options: Mapping[str, JsonValue]) -> Literal["low", "medium", "high"] | None:
-        """The model's `effort` option on the wire; any other option is refused."""
+    def _effort(
+        self, options: Mapping[str, JsonValue], chosen: str | None
+    ) -> Literal["low", "medium", "high"] | None:
+        """The effort on the wire: the host's pick, else the model's `effort` option; any other
+        option is refused."""
         if LOOP.undeclared_model_options(options):
             raise self._c.unsupported("agent_options_or_extensions")
-        value = options.get("effort")
+        value = chosen if chosen is not None else options.get("effort")
         mapped = {str(neutral): wire_value for neutral, wire_value in LOOP.effort_map.items()}
         if value is None:
             return None
@@ -416,14 +442,16 @@ class SelfHostedEvents:
             if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key)
             else "sh_input_" + str(uuid5(NAMESPACE_URL, session.model_dump_json() + key))
         )
-        body = wire.SteerRequest(input_id=input_id, input=self._parts(message))
-        if missing := wire.required_capabilities(body) - await self.capabilities(session):
-            raise refusal(body.input, missing)
         turn_id = turn_id or (await self.reconcile(scope, session)).active_root_turn
         if turn_id is None:
             raise ProviderError("conflict", retryable=False, native_code="turn_not_running")
         if expected_turn is not None and expected_turn != turn_id:
             raise ProviderError("conflict", retryable=False, native_code="expected_turn_mismatch")
+        body = wire.SteerRequest(
+            input_id=input_id, input=self._parts(message, await self._can(session, turn_id))
+        )
+        if missing := wire.required_capabilities(body) - await self.capabilities(session):
+            raise refusal(body.input, missing)
         receipt = SendReceipt(
             operation_id=key, status="outcome_unknown", input_ids=(input_id,), turn_id=turn_id
         )
@@ -473,10 +501,13 @@ class SelfHostedEvents:
             raise self._c.unsupported("agent_lifecycle_or_provider")
         if agent.spec.extensions:
             raise self._c.unsupported("agent_options_or_extensions")
-        effort = self._effort(agent.spec.model.options)
+        turn = self._turn
+        turn_id = "sh_turn_" + str(uuid5(NAMESPACE_URL, session.model_dump_json() + key))
+        effort = self._effort(agent.spec.model.options, turn.effort)
         # The host sends the admitted model; the record's own is only its default.
         model = self._model or agent.spec.model.id
-        parts = self._parts(message)
+        can = await self._can(session, turn_id)
+        parts = self._parts(message, can)
         if self._tools_resolver is not None:
             tools = await self._tools_resolver(scope, agent.spec)
             servers, skills = list(tools.mcp_servers), list(tools.skills)
@@ -534,7 +565,9 @@ class SelfHostedEvents:
         if total_bytes > wire.TURN_SKILLS_MAX_BYTES:
             raise self._c.unsupported("turn_skills_size_limit")
         capabilities = await self.capabilities(session)
-        turn = self._turn
+        if effort is not None and not (can.effort and "effort" in capabilities):
+            log.info("selfhosted.effort_dropped", extra={"model": model, "effort": effort})
+            effort = None
         policy = agent_tool_policy(
             agent.spec,
             search_tools="search_tools" in capabilities,
@@ -542,7 +575,6 @@ class SelfHostedEvents:
         )
         if turn.read_only:
             policy.update(dict.fromkeys(("bash", "write", "edit"), "deny"))
-        turn_id = "sh_turn_" + str(uuid5(NAMESPACE_URL, session.model_dump_json() + key))
         tokens = {r.url: r.token for r in turn.repositories if r.token is not None}
         cost = turn.max_cost_usd
         try:
@@ -578,7 +610,7 @@ class SelfHostedEvents:
                 secrets=wire.TurnSecrets(keys_file=turn.keys_file, repository_tokens=tokens)
                 if turn.keys_file is not None or tokens
                 else None,
-                web_search=turn.web_search,
+                web_search=turn.web_search and can.web_search,
                 routing=turn.routing,
                 workers=turn.workers,
                 open_events="open_events" in capabilities,

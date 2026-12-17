@@ -58,7 +58,14 @@ from mux.contracts.ids import ResourceRef, Scope, ThreadRef
 from mux.contracts.ports import Agents, Environments
 from mux.contracts.resources import Agent, ProviderBinding, ResourceBinding, Session, SessionSpec
 from mux.contracts.usage import UsageObservation
-from mux.drivers.selfhosted import Authorization, SelfHostedDriver, ToolsResolver, Transport
+from mux.drivers.selfhosted import (
+    Abilities,
+    Authorization,
+    SelfHostedDriver,
+    ToolsResolver,
+    Transport,
+    TurnOptions,
+)
 from mux.errors import BindingConflict, ContinuityLost, ScopeViolation, UnsupportedCapability
 from mux.state.lease import Lease, LeaseBusy, Slot, StaleFence
 from mux.state.operations import request_digest
@@ -87,6 +94,10 @@ class SelfHostedHostRuntime(TurnRuntime):
     skipped_notice: Callable[[], str] | None = None
     #: Stops a reply whose priced usage passes the setup's per-reply limit.
     spend_guard: SpendGuard | None = None
+    #: What the turn's admitted model takes, read from its admission snapshot.
+    abilities: Abilities | None = None
+    #: Whether the agent and the place want web search; the model's abilities still decide.
+    web_search: bool = False
 
 
 def runtime_for(
@@ -167,6 +178,8 @@ def driver(
         deadline_s=runtime.deadline_s,
         tools_resolver=runtime.tools_resolver,
         high_water=high_water if binding is not None and store is not None else None,
+        turn=TurnOptions(effort=revision.effort, web_search=runtime.web_search),
+        abilities=runtime.abilities,
     )
 
 

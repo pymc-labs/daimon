@@ -17,10 +17,11 @@ from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier
 from daimon.core.turn.hosted_codec import SELFHOSTED
 from daimon.core.turn.prepare import ProviderPreparationRequest
 from daimon.core.turn.selfhosted_host import HOST, SelfHostedHostRuntime
+from daimon.core.turn.web_search_sources import claude_searches
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ResourceRef, Scope, SkillRef
 from mux.contracts.resources import Agent, AgentSpec, SessionSpec
-from mux.drivers.selfhosted import DirectTransport, carries_mcp_authorization
+from mux.drivers.selfhosted import DirectTransport, ModelAbilities, carries_mcp_authorization
 from mux.errors import ScopeViolation
 from mux.profiles.anthropic import MANAGED_AGENTS
 from pydantic import (
@@ -380,6 +381,28 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             answering_agent_id=request.admission.agent.id if agent_origin else None,
         )
 
+    async def abilities(session: ResourceRef, turn_id: str) -> ModelAbilities:
+        """The turn's model abilities from its admission snapshot, the one a retry reads again.
+
+        The snapshot is committed here when the paid send has not yet, with this turn's tariff."""
+        from daimon.core.turn.persistence import current_persistence
+
+        active = current_persistence.get()
+        if active is None:
+            raise AdmissionDenied(reason="backend_unsupported")
+        # Built as the paid send builds it, so both name the same session.
+        ref = session_ref(session.id)
+        active.check_session(turn_scope, ref)
+        admitted = await admit_selfhosted_usage(
+            sessionmaker=request.deps.sessionmaker,
+            tenant_id=request.tenant_id,
+            binding_id=active.binding.id,
+            session_ref=ref,
+            admission_key="selfhosted:turn:" + turn_id,
+            tariff=tariff,
+        )
+        return admitted.tariff.abilities()
+
     class ConfiguredTransport:
         async def request(
             self,
@@ -732,6 +755,11 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         ),
         tools_resolver=tools,
         price=tariff.price(),
+        abilities=abilities,
+        web_search=claude_searches(
+            [tool.model_dump(mode="json") for tool in request.admission.agent.tools],
+            request.admission.toolset,
+        ),
         infrastructure_usd=setup.infrastructure_usd,
         spend_guard=SpendGuard(
             limit_cents=setup.reply_limit_cents,

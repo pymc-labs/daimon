@@ -77,8 +77,10 @@ first message is answered. It ends with one line for each thing left to do.
 2. The model list the harness serves, refreshed into each tenant's catalog. A
    turn runs only on a listed model with a current price; a model gone from the
    list, or a price older than the catalog allows, is refused before any
-   harness call. The price is frozen when the turn is admitted, so a later
-   change never reprices it.
+   harness call. The price and what the model lists are frozen when the turn
+   is admitted, so a later change never reprices it. A turn sends an effort or
+   a web search only if the model lists it, and an image or video it cannot
+   read becomes a line of text saying so.
 3. `selfhosted.loop` rows in the runtime file no longer run channel turns, and
    `DAIMON_SELFHOSTED__ADMISSION_ENABLED`,
    `DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS` and `DAIMON_BILLING__SELFHOSTED`
@@ -141,7 +143,7 @@ These variables of the `harness` service tune it; set one in
   thread's agent choice. A shared
   thread is one session for everyone, without each person's own sign-ins. `ask` rules and
   publishing confirmations pause for Daimon's Approve card.
-- **No effort or spend limit.** A reply is bounded by the
+- **No spend limit.** A reply is bounded by the
   row's `max_tool_calls` and `deadline_s`. Routines do not run on it.
   Daimon's page-reading tool is available.
 - **Connectors.** The agent's own connectors run through Daimon's relay, with

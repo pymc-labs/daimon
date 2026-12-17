@@ -58,7 +58,6 @@ from daimon.adapters.mcp.tools.setup_target import (
 )
 from daimon.core import agent_editing, channel_backend
 from daimon.core.admin_actions import DelegatedAction
-from daimon.core.agent_catalog import provider_efforts
 from daimon.core.agent_changes import change_model
 from daimon.core.agent_fork import copy_agent
 from daimon.core.agent_identity import queue_agent_face
@@ -2137,7 +2136,7 @@ async def _request_agent_backend_switch_impl(
             # as the agent has it: an effort set earlier survives a thread-mode change.
             kept = channel_backend.AgentSettings.of(await service.current(agent))
             if target_backend != DEFAULT_BACKEND:
-                offered = provider_efforts(target_backend)
+                offered = await service.efforts(auth.tenant_id, target_backend, model)
                 effort = effort or (kept.effort if kept.effort in offered else None)
                 profile = kept.profile
                 if effort is not None and effort not in offered:

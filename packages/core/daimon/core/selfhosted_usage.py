@@ -14,6 +14,7 @@ from daimon.core.stores import selfhosted_usage as contexts
 from daimon.core.stores.domain import PriceSource
 from mux.contracts.ids import ModelRef, ResourceRef
 from mux.contracts.usage import UsageObservation
+from mux.drivers.selfhosted import ModelAbilities
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -99,6 +100,14 @@ class SelfhostedTariff(BaseModel):
             supports=tuple(sorted(model.supports)),
             infrastructure_usd=setup.infrastructure_usd,
             reply_limit_cents=setup.reply_limit_cents,
+        )
+
+    def abilities(self) -> ModelAbilities:
+        """What this admitted model can take; its search also needs a known price."""
+        return ModelAbilities(
+            effort="effort" in self.supports,
+            web_search="web_search" in self.supports and self.web_search is not None,
+            input=frozenset(self.input_kinds),
         )
 
     def price(self, admitted_on: date | None = None) -> ProviderPrice:

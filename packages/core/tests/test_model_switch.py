@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from daimon.core import model_switch
+from daimon.core.agent_catalog import provider_efforts
 from daimon.core.backend_refusals import refusal_card
 from daimon.core.channel_backend import AgentBackendRefused
 from daimon.core.model_switch import (
@@ -73,6 +74,7 @@ def _effort_service(
     preview = SimpleNamespace(allowed=True, setting_revision=4, digest="d", declared_drops=("x",))
     revision = SimpleNamespace(
         backend=backend,
+        model=None,
         profile=None,
         requires=None,
         thread_mode=None,
@@ -84,8 +86,9 @@ def _effort_service(
         current=AsyncMock(return_value=revision),
         preview_settings=AsyncMock(return_value=preview),
         set_settings=AsyncMock(),
+        efforts=AsyncMock(side_effect=lambda _tenant, backend, _model: provider_efforts(backend)),
     )
-    load = AsyncMock(return_value=(SimpleNamespace(), SimpleNamespace()))
+    load = AsyncMock(return_value=(SimpleNamespace(tenant_id=None), SimpleNamespace()))
     monkeypatch.setattr(model_switch, "_load", load)
     return service
 

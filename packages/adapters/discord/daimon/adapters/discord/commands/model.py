@@ -67,6 +67,7 @@ from daimon.core.thread_models import (
 )
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
+from mux.profiles import open_models
 from sqlalchemy.exc import SQLAlchemyError
 
 import discord
@@ -403,13 +404,16 @@ class ModelCog(commands.Cog):
             or not channel_backend.backend_selection_enabled(runtime.settings.turn)
         )
         if legacy:
-            provider = None
+            provider = agent_model = None
             if effort is not None and channel_backend.backend_selection_enabled(
                 runtime.settings.turn
             ):
                 admin = await is_guild_admin(interaction, action=DelegatedAction.AGENT_SETTINGS)
                 pick = await _pick_in(interaction, place, admin=admin)
                 provider = await _agent_provider(pick) if pick is not None else None
+                if pick is not None and provider is not None and open_models(provider):
+                    revision = await pick.service.current(pick.agent)
+                    agent_model = revision.model if revision is not None else None
             change = await choose_thread_model(
                 sessionmaker,
                 tenant_id=place.tenant_id,
@@ -418,6 +422,7 @@ class ModelCog(commands.Cog):
                 choice=choice,
                 effort=effort,
                 agent_provider=provider,
+                agent_model=agent_model,
             )
             return change.note
         assert choice is not None

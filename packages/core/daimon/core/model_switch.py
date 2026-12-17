@@ -12,7 +12,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final
 
-from daimon.core.agent_catalog import provider_efforts
 from daimon.core.agent_changes import ModelChanged, change_model
 from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_model_names import model_name
@@ -28,6 +27,7 @@ from daimon.core.channel_backend import (
 )
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.models_catalog import ModelChoice, catalog_model, list_model_choices
+from daimon.core.selfhosted_models import pickable_efforts
 from daimon.core.switch_card import switch_lines
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef, Provider
@@ -149,7 +149,7 @@ async def read_picker(
     return ModelPicker(
         choices=list_model_choices(offer=offer, default=current),
         current=current,
-        efforts=provider_efforts(current.provider) if service.enabled else (),
+        efforts=(pickable_efforts(offer, current.provider, current.id) if service.enabled else ()),
         effort=revision.effort if revision is not None else None,
     )
 
@@ -265,7 +265,12 @@ async def set_effort(
             raise AgentBackendRefused("owner_or_admin_required")
         revision = await service.current(agent)
         provider = revision.backend if revision is not None else None
-        offered: dict[str, Effort] = {e: e for e in provider_efforts(provider or DEFAULT_BACKEND)}
+        offered: dict[str, Effort] = {
+            e: e
+            for e in await service.efforts(
+                agent.tenant_id, provider or DEFAULT_BACKEND, revision.model if revision else None
+            )
+        }
         level = offered.get(effort)
         if level is None:
             raise AgentEditError("That effort isn't available for this model.", kind="invalid")

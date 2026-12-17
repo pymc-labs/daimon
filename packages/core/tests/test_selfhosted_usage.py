@@ -22,6 +22,7 @@ from daimon.testing.factories import make_tenant
 from mux.contracts.ids import ChannelRef, ModelRef, ResourceRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.contracts.usage import UsageObservation
+from mux.drivers.selfhosted import ModelAbilities
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -431,6 +432,64 @@ async def test_catalog_change_never_changes_admitted_tariff_or_corrections(sessi
     assert await record(sessions, usage.model_copy(update={"revision": 2, "output_tokens": 200}))
     assert await balance(sessions) == Decimal("-0.005550")
     assert not await record(sessions, usage)
+
+
+async def test_a_turns_abilities_come_from_its_admitted_snapshot(sessions):
+    plain = TARIFF.model_copy(update={"supports": ("tools",), "input_kinds": ("text",)})
+    capable = TARIFF.model_copy(
+        update={
+            "supports": ("effort", "tools", "web_search"),
+            "input_kinds": ("image", "text"),
+            "web_search": Decimal("0.01"),
+        }
+    )
+    first = await admit(sessions, tariff=plain, key="abilities-1")
+    assert first.tariff.abilities() == ModelAbilities(
+        effort=False, web_search=False, input=frozenset({"text"})
+    )
+    assert capable.abilities() == ModelAbilities(
+        effort=True, web_search=True, input=frozenset({"image", "text"})
+    )
+    unpriced = capable.model_copy(update={"web_search": None})
+    assert unpriced.abilities().web_search is False, "a search with no known price is absent"
+    retried = await admit(sessions, tariff=capable, key="abilities-1")
+    assert retried.tariff.abilities() == first.tariff.abilities(), "a retry reads the snapshot"
+
+
+async def test_one_tenants_snapshot_never_gives_abilities_to_another_tenants_turn(sessions):
+    other = uuid.UUID("87000000-0000-0000-0000-000000000001")
+    async with sessions() as db, db.begin():
+        await make_tenant(db, id=other)
+    await mux_state.PostgresStateStore(sessions).put_binding(
+        ProviderBinding(
+            id="other-binding",
+            thread=ThreadRef(
+                channel=ChannelRef(tenant_id=str(other), platform="teams", channel_id="channel"),
+                thread_id="thread",
+            ),
+            provider="selfhosted",
+            profile="selfhosted.loop",
+            native_refs={"session": "other-session"},
+            generation=1,
+            config_revision=1,
+        ),
+        expected_generation=0,
+    )
+    mine = TARIFF.model_copy(update={"supports": ("effort",)})
+    await admit(sessions, tariff=mine, key="abilities-2")
+    session = observation().session.model_copy(
+        update={"id": "other-session", "tenant_id": str(other)}
+    )
+    theirs = await admit_selfhosted_usage(
+        sessionmaker=sessions,
+        tenant_id=other,
+        binding_id="other-binding",
+        session_ref=session,
+        admission_key="abilities-2",
+        tariff=TARIFF.model_copy(update={"supports": ()}),
+    )
+    assert theirs.tariff.abilities().effort is False
+    assert (await admit(sessions, key="abilities-2")).tariff.abilities().effort is True
 
 
 async def test_restarted_recorder_uses_persisted_tariff_not_current_catalog(sessions):

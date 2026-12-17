@@ -1497,6 +1497,14 @@ class AgentBackendService:
         async with self._sessions() as session:
             return await load_model_offer(session, tenant_id, settings=None, now=datetime.now(UTC))
 
+    async def efforts(
+        self, tenant_id: uuid.UUID, backend: Provider, model: str | None
+    ) -> tuple[Effort, ...]:
+        """The efforts `model` takes on `backend` for this tenant; a catalog entry decides."""
+        from daimon.core.selfhosted_models import pickable_efforts
+
+        return pickable_efforts(await self.model_offer(tenant_id), backend, model)
+
     async def current(self, agent: BackendAgent) -> AgentBackendRevision | None:
         if not self.enabled:
             return None
@@ -1536,6 +1544,14 @@ class AgentBackendService:
             # A provider change keeps the agent's settings that still apply.
             settings = AgentSettings.of(current).for_backend(target, agent)
         target = target or DEFAULT_BACKEND
+        settings = await _checked_effort(
+            session,
+            agent.tenant_id,
+            target,
+            model,
+            settings,
+            carried=current.effort if current else None,
+        )
         proposed = None
         if capture is not None:
             _refuse_named_agent_effort(target, settings)
@@ -1613,6 +1629,9 @@ class AgentBackendService:
             current = await agent_backends.current(session, agent.tenant_id, agent.agent_id)
             settings = AgentSettings.of(current).for_backend(target, captured or agent)
             picked = await _offered(session, agent.tenant_id, target, picked)
+            settings = await _checked_effort(
+                session, agent.tenant_id, target, picked, settings, carried=settings.effort
+            )
             preview = await self._preview(session, agent, target, picked, settings, captured)
         if not preview.allowed:
             raise AgentBackendRefused("backend_not_allowed", provider=target_backend)
@@ -1714,6 +1733,14 @@ class AgentBackendService:
                 # TODO: a per-channel setting allowing shared threads, then owners too.
                 raise AgentBackendRefused("admin_required_for_shared_threads")
             model = await _offered(session, agent.tenant_id, backend, model)
+            settings = await _checked_effort(
+                session,
+                agent.tenant_id,
+                backend,
+                model,
+                settings,
+                carried=current.effort if current else None,
+            )
             preview = await self._preview(
                 session, agent, backend, model, settings, captured, may_capture=False
             )
@@ -2311,6 +2338,30 @@ async def _offered(
 
     offer = await load_model_offer(session, tenant_id, settings=None, now=datetime.now(UTC))
     return offered_model(offer, backend, model)
+
+
+async def _checked_effort(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    backend: Provider | None,
+    model: str | None,
+    settings: AgentSettings,
+    *,
+    carried: Effort | None,
+) -> AgentSettings:
+    """`settings` with an effort the picked model takes: a self-hosted model's follow its
+    catalog entry. One it does not take is dropped when it is `carried` over from the agent's
+    earlier setting, refused when someone stated it."""
+    if settings.effort is None or backend is None or not open_models(backend):
+        return settings
+    from daimon.core.selfhosted_models import load_model_offer, pickable_efforts
+
+    offer = await load_model_offer(session, tenant_id, settings=None, now=datetime.now(UTC))
+    if settings.effort in pickable_efforts(offer, backend, model):
+        return settings
+    if settings.effort != carried:
+        raise AgentBackendRefused("effort_not_offered", provider=backend)
+    return replace(settings, effort=None)
 
 
 def _default_cost(

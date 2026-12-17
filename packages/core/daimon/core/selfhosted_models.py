@@ -37,6 +37,7 @@ from daimon.core.turn.errors import AdmissionDenied
 from mux.contracts.completions import Completions
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
+from mux.contracts.profile import Effort
 from mux.drivers.selfhosted import DirectTransport, HarnessConfig, SelfHostedCompletions
 from mux.drivers.selfhosted.wire import HealthResponse, ModelEntry, ModelsResponse
 from mux.errors import ProviderError
@@ -455,6 +456,24 @@ def pickable_models(offer: ModelOffer, backend: Provider) -> tuple[str, ...]:
     ):
         return ()
     return selectable_models(backend)
+
+
+def pickable_efforts(
+    offer: ModelOffer | None, backend: Provider, model: str | None
+) -> tuple[Effort, ...]:
+    """The effort levels a pick on `backend` and `model` may state, lowest first.
+
+    A self-hosted model takes all three where its catalog entry lists `effort`, else none;
+    every other backend takes its profile's."""
+    if backend != _SELFHOSTED:
+        from daimon.core.agent_catalog import provider_efforts
+
+        return provider_efforts(backend)
+    selfhosted = None if offer is None else offer.selfhosted
+    found = None if selfhosted is None or model is None else selfhosted.get(model)
+    if found is None or "effort" not in found.supports:
+        return ()
+    return tuple(level for level in ("low", "medium", "high") if level in LOOP.effort_map)
 
 
 def default_model(offer: ModelOffer, backend: Provider) -> str | None:

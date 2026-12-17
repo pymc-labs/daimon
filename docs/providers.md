@@ -19,11 +19,11 @@ in one conversation.
 | Multi-agent delegation | Yes | Copies of itself | Copies of itself | Copies of itself |
 | Memory across replies | Yes | Through Daimon, needs an Anthropic key | Through Daimon, needs an Anthropic key | Through Daimon, kept in its database |
 | Web fetch | Yes | Through Daimon | Through Daimon | Through Daimon |
-| Web search | Yes | Yes | Yes, through Google Search | Not supported |
+| Web search | Yes | Yes | Yes, through Google Search | If the model lists it and its search price is known |
 | Output files | Yes | Yes | Yes | Yes, from harness 0.2.0 |
 | Watches a shared video | No, it gets the link | No, it gets the link | Yes, up to 14 MB a message, from Discord and from another agent | No, it gets the link |
 | [Eval sandboxes](evals.md#sandboxes) | Yes | Yes | Yes | Yes |
-| Reasoning effort | Yes | Low, medium, high | None | Not supported |
+| Reasoning effort | Yes | Low, medium, high | None | Low, medium, high, if the model lists it |
 | Spend limit for one reply | Yes | Daimon stops the reply | Daimon stops the reply | Not supported |
 | Routines | Yes | With sandbox tools turned on | Yes | Not supported |
 | Workspace export and import | Yes | Not supported | Not supported | Not supported |
@@ -38,7 +38,7 @@ pypdf) instead.
 
 ### What is not supported yet
 
-- **Self-hosted:** routines, effort and a
+- **Self-hosted:** routines and a
   spend limit, workspace export and import.
 - **OpenAI and Gemini:** watch reports. OpenAI's hosted shell cannot be left
   out, so its routines need

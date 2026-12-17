@@ -964,8 +964,10 @@ async def _selfhosted_offer(
     *models: str,
     default: str | None = None,
     environment_id: str | None = None,
+    effort: tuple[str, ...] = (),
 ) -> str:
-    """The tenant's harness setup offering `models` (fresh, free, with tools); its environment."""
+    """The tenant's harness setup offering `models` (fresh, free, with tools; `effort` names
+    the ones that take an effort); its environment."""
     from daimon.core._models import SelfHostedEnvironmentRecord
     from daimon.core.selfhosted_models import catalog_row
     from daimon.core.stores import selfhosted_catalog
@@ -998,7 +1000,7 @@ async def _selfhosted_offer(
                     "id": model,
                     "provider": "gateway",
                     "name": model,
-                    "supports": ["tools"],
+                    "supports": ["tools", "effort"] if model in effort else ["tools"],
                     "price": {"source": "free", "as_of": "2026-01-01T00:00:00Z"},
                 }
             )
@@ -1064,6 +1066,90 @@ async def test_selfhosted_agent_selection_comes_from_the_tenants_offer(owned):
                 session, agent.tenant_id, "gateway/a", settings=None, now=datetime.now(UTC)
             )
     assert denied.value.cause == "model_unavailable"
+
+
+async def test_a_selfhosted_models_efforts_follow_its_catalog_entry(owned):
+    """The three levels are offered only for a model that lists effort: a stated one is
+    refused otherwise, a carried one is dropped, and another tenant's entry never counts."""
+    service, agent, actor, sessions = owned
+    policy = await service.tenant_policy(agent.tenant_id)
+    await service.set_tenant_allowlist(
+        agent.tenant_id, ("anthropic", "selfhosted"), policy.revision, actor
+    )
+    async with sessions.begin() as session:
+        other = await make_tenant(session)
+    await _selfhosted_offer(sessions, other.id, "gateway/a", "gateway/b", effort=("gateway/a",))
+    await _selfhosted_offer(
+        sessions, agent.tenant_id, "gateway/a", "gateway/b", effort=("gateway/b",)
+    )
+    tenant = agent.tenant_id
+    assert await service.efforts(tenant, "selfhosted", "gateway/b") == ("low", "medium", "high")
+    assert await service.efforts(tenant, "selfhosted", "gateway/a") == ()
+    assert await service.efforts(tenant, "selfhosted", "gateway/theirs") == ()
+    assert await service.efforts(other.id, "selfhosted", "gateway/a") == ("low", "medium", "high")
+
+    high = AgentSettings(effort="high")
+    with pytest.raises(AgentBackendRefused) as refused:
+        await service.preview(agent, "selfhosted", "gateway/a", high)
+    assert refused.value.reason == "effort_not_offered"
+    with pytest.raises(AgentBackendRefused):
+        await service.set_backend(agent, "selfhosted", 0, actor, model="gateway/a", settings=high)
+    assert await service.current(agent) is None, "a refusal changes nothing"
+    assert (await service.preview(agent, "selfhosted", "gateway/b", high)).allowed
+
+    saved = await service.set_backend(
+        agent, "selfhosted", 0, actor, model="gateway/b", settings=high
+    )
+    assert saved.effort == "high"
+    moved = await service.set_backend(agent, "selfhosted", saved.local, actor, model="gateway/a")
+    assert moved.effort is None, "an effort carried to a model without one is dropped"
+    with pytest.raises(AgentBackendRefused) as refused:
+        await service.set_settings(agent, high, moved.local, actor)
+    assert refused.value.reason == "effort_not_offered"
+
+
+async def test_a_conversation_effort_on_a_selfhosted_agent_follows_its_model(owned):
+    from daimon.core.thread_models import ThreadModelRefused, choose_thread_model, thread_backend
+
+    service, agent, actor, sessions = owned
+    policy = await service.tenant_policy(agent.tenant_id)
+    await service.set_tenant_allowlist(
+        agent.tenant_id, ("anthropic", "selfhosted"), policy.revision, actor
+    )
+    await _selfhosted_offer(
+        sessions, agent.tenant_id, "gateway/a", "gateway/b", effort=("gateway/b",)
+    )
+    pick = {"tenant_id": agent.tenant_id, "platform": "discord", "thread_id": "T1"}
+    with pytest.raises(ThreadModelRefused, match="don't take an effort"):
+        await choose_thread_model(
+            sessions, effort="low", agent_provider="selfhosted", agent_model="gateway/a", **pick
+        )
+    kept = await choose_thread_model(
+        sessions, effort="low", agent_provider="selfhosted", agent_model="gateway/b", **pick
+    )
+    assert kept.effort == "low"
+
+    async def _local(service: AgentBackendService, agent: BackendAgent) -> int:
+        current = await service.current(agent)
+        return current.local if current else 0
+
+    async def own_run(model: str) -> str | None:
+        await service.set_backend(
+            agent, "selfhosted", await _local(service, agent), actor, model=model
+        )
+        async with sessions() as session:
+            found = await thread_backend(
+                session,
+                tenant_id=agent.tenant_id,
+                platform="discord",
+                conversation_id="T1",
+                agent_id=agent.agent_id,
+                daimon_record=False,
+            )
+        return found.consent.effort if found is not None and found.consent else None
+
+    assert await own_run("gateway/b") == "low", "the conversation's effort runs"
+    assert await own_run("gateway/a") is None, "a model without effort runs without one"
 
 
 @pytest.mark.parametrize("model", [None, "bad id"])

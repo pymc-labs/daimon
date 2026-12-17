@@ -6,12 +6,7 @@ Usage remains unwaivable at admission; missing measurements never become zero.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 from mux.contracts.profile import AccountingMode, Effort, Profile
-
-if TYPE_CHECKING:
-    from mux.drivers.selfhosted.wire import ModelEntry
 
 _EFFORT: dict[Effort, str] = {"low": "low", "medium": "medium", "high": "high"}
 
@@ -50,19 +45,3 @@ LOOP = Profile(
         "skills_versions": "unsupported",
     },
 )
-
-
-def model_profile(entry: ModelEntry) -> Profile:
-    """The loop profile narrowed to one model: the input kinds and effort its entry lists."""
-    effort = "effort" in entry.supports
-    return Profile.model_validate(
-        {
-            **dict(LOOP),
-            "support": {
-                **LOOP.support,
-                "video_input": "native" if "video" in entry.input else "unsupported",
-            },
-            "model_controls": LOOP.model_controls if effort else (),
-            "effort_map": LOOP.effort_map if effort else {},
-        }
-    )

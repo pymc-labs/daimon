@@ -13,7 +13,7 @@ from typing import Any, cast
 import httpx
 import pytest
 from mux.contracts.actions import UserMessage
-from mux.contracts.events import NativePart, TextPart, VideoPart
+from mux.contracts.events import ImagePart, NativePart, TextPart, VideoPart
 from mux.contracts.ids import ModelRef, ResourceRef, Revision, Scope
 from mux.contracts.resources import (
     Agent,
@@ -24,6 +24,7 @@ from mux.contracts.resources import (
     ToolSpec,
 )
 from mux.drivers.selfhosted import (
+    ModelAbilities,
     RepositoryCheckout,
     SelfHostedDriver,
     SelfHostedModels,
@@ -33,7 +34,7 @@ from mux.drivers.selfhosted import (
 from mux.drivers.selfhosted.options import FILE_NAMESPACE
 from mux.drivers.selfhosted.transport import DirectTransport
 from mux.errors import ProviderError, UnsupportedCapability
-from mux.profiles.selfhosted import LOOP, model_profile
+from mux.profiles.selfhosted import LOOP
 from pydantic import ValidationError
 
 SCOPE = Scope(tenant_id="t", account_id="a", principal_id="p", authorization_id="g")
@@ -96,6 +97,13 @@ class Fake:
         return httpx.Response(202, json={"accepted": True, "turn_id": self.request["turn_id"]})
 
 
+def _fixed(can: ModelAbilities) -> Any:
+    async def abilities(session: ResourceRef, turn_id: str) -> ModelAbilities:
+        return can
+
+    return abilities
+
+
 async def send(
     capabilities: tuple[str, ...] = ALL,
     turn: TurnOptions | None = None,
@@ -103,6 +111,7 @@ async def send(
     options: dict[str, Any] | None = None,
     tools: tuple[ToolSpec, ...] | None = None,
     message: UserMessage = MESSAGE,
+    abilities: ModelAbilities | None = None,
 ) -> dict[str, Any] | None:
     """Send one message and return the turn request the harness got (None: none was sent)."""
     fake = Fake(capabilities)
@@ -146,6 +155,7 @@ async def send(
             authorization=lambda scope, kind, id_: scope == SCOPE,
             model="model-x",
             turn=turn,
+            abilities=None if abilities is None else _fixed(abilities),
         )
         session = await driver.sessions.create(
             SCOPE,
@@ -205,7 +215,6 @@ async def test_every_option_reaches_the_request() -> None:
 @pytest.mark.parametrize(
     ("needs", "turn", "options", "message", "named"),
     [
-        ("effort", None, {"effort": "low"}, MESSAGE, "effort"),
         (
             "repositories",
             TurnOptions(repositories=(RepositoryCheckout(URL, "o/n"),)),
@@ -232,6 +241,47 @@ async def test_an_option_the_harness_does_not_list_is_refused_before_sending(
     assert refused.value.missing == (named,)
     assert sent == {}, "nothing was sent"
     assert not any(secret in str(refused.value) for secret in SECRETS)
+
+
+IMAGE = ImagePart(media_type="image/png", data_base64=base64.b64encode(b"png").decode())
+
+
+async def test_effort_is_sent_only_when_the_model_and_the_harness_take_it(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    pick = TurnOptions(effort="low")
+    for can, capabilities in (
+        (ModelAbilities(), ALL),
+        (ModelAbilities(effort=False), ALL),
+        (ModelAbilities(), tuple(c for c in ALL if c != "effort")),
+    ):
+        caplog.clear()
+        with caplog.at_level(logging.INFO):
+            body = await send(capabilities, pick, options={"effort": "high"}, abilities=can)
+        assert body is not None
+        sent = can.effort and "effort" in capabilities
+        assert body.get("effort") == ("low" if sent else None)
+        assert caplog.text.count("selfhosted.effort_dropped") == (0 if sent else 1)
+
+
+async def test_web_search_follows_the_model() -> None:
+    on = TurnOptions(web_search=True)
+    body = await send(ALL, on, abilities=ModelAbilities(web_search=False))
+    assert body is not None and "web_search" not in body
+    body = await send(ALL, on, abilities=ModelAbilities())
+    assert body is not None and body["web_search"] is True
+
+
+async def test_an_input_the_model_cannot_read_becomes_a_line_of_text() -> None:
+    message = UserMessage(content=(TextPart(text="look"), IMAGE, VIDEO, PDF))
+    body = await send(ALL, message=message, abilities=ModelAbilities(input=frozenset({"text"})))
+    assert body is not None
+    assert [part["type"] for part in body["input"]] == ["text", "text", "text", "file"]
+    assert body["input"][1]["text"] == "An image was attached here. This model can't read images."
+    assert body["input"][2]["text"] == "A video was attached here. This model can't read videos."
+    body = await send(ALL, message=message, abilities=ModelAbilities())
+    assert body is not None
+    assert [part["type"] for part in body["input"]] == ["text", "image", "file", "file"]
 
 
 async def test_a_search_tool_the_harness_does_not_list_is_refused() -> None:
@@ -361,21 +411,3 @@ def test_the_profile_declares_what_the_driver_does() -> None:
     assert dict(LOOP.effort_map) == {"low": "low", "medium": "medium", "high": "high"}
     assert LOOP.support_for("steer") == "unsupported"
     assert LOOP.support_for("multiagent") == "unsupported"
-
-
-def entry(**fields: Any) -> wire.ModelEntry:
-    return wire.ModelEntry.model_validate({"id": "p/m", "provider": "p", "name": "m", **fields})
-
-
-def test_model_profile_narrows_to_the_catalog_entry() -> None:
-    plain = model_profile(entry())
-    assert plain.support_for("video_input") == "unsupported"
-    assert plain.model_controls == () and not plain.effort_map
-    assert plain.undeclared_model_options({"effort": "low"}) == ("effort",)
-    full = model_profile(entry(input=["text", "video"], supports=["tools", "effort"]))
-    assert full.support_for("video_input") == "native"
-    assert full.model_controls == ("effort",) and set(full.effort_map) == {"low", "medium", "high"}
-    assert {k: v for k, v in full.support.items() if k != "video_input"} == {
-        k: v for k, v in plain.support.items() if k != "video_input"
-    }
-    assert full.core and full.profile_id == LOOP.profile_id

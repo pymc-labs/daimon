@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 
+from mux.contracts.ids import ResourceRef
+from mux.contracts.profile import Effort
 from mux.drivers.selfhosted import wire
 
 # A `NativePart` in this namespace carries one file (`media_type`, `filename`,
@@ -30,6 +33,7 @@ class TurnOptions:
     of every repr, log line and error.
     """
 
+    effort: Effort | None = None
     routing: str | None = None
     web_search: bool = False
     read_only: bool = False
@@ -37,3 +41,21 @@ class TurnOptions:
     repositories: tuple[RepositoryCheckout, ...] = ()
     workers: wire.Workers | None = None
     max_cost_usd: Decimal | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ModelAbilities:
+    """What the admitted model can take; a turn sends nothing beyond it.
+
+    The defaults allow everything: a driver given no abilities leaves the choice to the host.
+    `web_search` means the model searches and the search has a known price; `input` holds the
+    model's input kinds (`image`, `video`, ...).
+    """
+
+    effort: bool = True
+    web_search: bool = True
+    input: frozenset[str] = frozenset({"text", "image", "file", "audio", "video"})
+
+
+# The abilities frozen for one turn: the session and the turn id name the admission.
+Abilities = Callable[[ResourceRef, str], Awaitable[ModelAbilities]]
