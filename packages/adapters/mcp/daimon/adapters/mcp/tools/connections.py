@@ -212,7 +212,8 @@ def _say(outcome: Outcome) -> str:
     """The outcome in words; a refusal raises."""
     match outcome:
         case Done():
-            return f"{outcome.text} {words.UNSYNCED}".strip() if outcome.unsynced else outcome.text
+            said = (outcome.text, outcome.notice, words.UNSYNCED if outcome.unsynced else "")
+            return " ".join(part for part in said if part)
         case Waiting():
             return outcome.text
         case Refused():
