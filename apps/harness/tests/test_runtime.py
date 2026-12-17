@@ -295,7 +295,9 @@ async def test_shell_deadline_and_success_reap_background_jobs(tmp_path: Path) -
 
 
 async def test_denied_tools_are_hidden_and_refused_with_exact_precedence(tmp_path: Path) -> None:
-    from daimon_harness.model_adapter import builtin_tools
+    from contextlib import AsyncExitStack
+
+    from daimon_harness.tools import harness_tools
 
     runtime = context(tmp_path)
     runtime.request.tool_policy = {
@@ -304,7 +306,9 @@ async def test_denied_tools_are_hidden_and_refused_with_exact_precedence(tmp_pat
         "sample/search": "auto",
         "sample/ask": "ask",
     }
-    assert {tool.name for tool in builtin_tools(runtime)} == {"read", "write", "edit"}
+    async with AsyncExitStack() as stack:
+        shown = {tool.name for tool in await harness_tools(runtime, stack)}
+    assert shown == {"read", "write", "edit", "glob", "grep"}
     assert runtime.permission("sample/search") == "auto"
     assert runtime.permission("sample/ask") == "ask"
     assert runtime.permission("sample/delete") == "deny"

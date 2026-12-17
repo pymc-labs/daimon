@@ -204,14 +204,17 @@ async def test_mcp_policy_exposure_approval_and_denial_over_http(tmp_path, monke
 
 
 async def test_narrowed_agent_omits_and_refuses_write(harness, monkeypatch):
-    from daimon_harness.model_adapter import builtin_tools
+    from contextlib import AsyncExitStack
+
+    from daimon_harness.tools import harness_tools
 
     client, model, home = harness
     exposed = []
     original = model.run
 
     async def inspect_tools(context, history):
-        exposed.extend(tool.name for tool in builtin_tools(context))
+        async with AsyncExitStack() as stack:
+            exposed.extend(tool.name for tool in await harness_tools(context, stack))
         return await original(context, history)
 
     monkeypatch.setattr(model, "run", inspect_tools)
@@ -228,7 +231,7 @@ async def test_narrowed_agent_omits_and_refuses_write(harness, monkeypatch):
     try:
         await driver.events.send(SCOPE, session.ref, [message("tool")], key="send")
         events = await collect(driver, session, after="0")
-        assert exposed == ["read"]
+        assert exposed == ["read", "glob", "grep"]
         denied = next(event for event in events if event.type == "agent.tool_result")
         assert denied.payload["is_error"]
         assert "denied" in str(denied.payload["content"]).lower()

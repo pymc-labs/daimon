@@ -8,7 +8,7 @@ import httpx
 import pytest
 from daimon_harness.journal import Journal
 from daimon_harness.service import create_app
-from mux.drivers.selfhosted.wire import Event, TurnRequest
+from mux.drivers.selfhosted.wire import Event, TurnRequest, required_capabilities
 
 from .conftest import FakeModelAdapter, serve_harness, turn
 
@@ -36,7 +36,21 @@ async def test_health_lists_only_working_capabilities(
     harness: tuple[httpx.AsyncClient, FakeModelAdapter, Path],
 ) -> None:
     client, _, _ = harness
-    assert (await client.get("/v0/healthz")).json()["capabilities"] == ["open_events"]
+    assert (await client.get("/v0/healthz")).json()["capabilities"] == [
+        "open_events",
+        "search_tools",
+    ]
+
+
+async def test_search_tool_policy_is_accepted_because_the_capability_is_listed(
+    harness: tuple[httpx.AsyncClient, FakeModelAdapter, Path],
+) -> None:
+    client, model, _ = harness
+    request = {**turn(), "tool_policy": {"glob": "deny", "grep": "ask"}}
+    assert required_capabilities(TurnRequest.model_validate(request)) == {"search_tools"}
+    response = await client.post("/v0/turns", json=request)
+    assert response.status_code == 200
+    assert model.calls == 1
 
 
 async def test_request_needing_an_unlisted_capability_is_422_and_not_run(
@@ -386,7 +400,10 @@ async def test_models_are_served_and_providers_listed_only_with_a_provider(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     async with serve_harness(tmp_path / "none", FakeModelAdapter()) as (client, _, _):
-        assert (await client.get("/v0/healthz")).json()["capabilities"] == ["open_events"]
+        assert (await client.get("/v0/healthz")).json()["capabilities"] == [
+            "open_events",
+            "search_tools",
+        ]
         assert (await client.get("/v0/models")).status_code == 404
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
@@ -398,6 +415,7 @@ async def test_models_are_served_and_providers_listed_only_with_a_provider(
         assert (await client.get("/v0/healthz")).json()["capabilities"] == [
             "open_events",
             "providers",
+            "search_tools",
         ]
         listed = await client.get("/v0/models")
         assert [m["id"] for m in listed.json()["models"]] == ["openrouter/m1"]

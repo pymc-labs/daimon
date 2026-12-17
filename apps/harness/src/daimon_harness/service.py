@@ -74,7 +74,7 @@ from .storage_worker import StorageWorker
 T = TypeVar("T")
 
 # Listed by `/v0/healthz`; a loop adds a name only once the capability works for it.
-CAPABILITIES = frozenset({"open_events"})
+CAPABILITIES = frozenset({"open_events", "search_tools"})
 MODELS_TIMEOUT_S = 15.0
 
 CHECKPOINT_SHUTDOWN_TIMEOUT = 5.0

@@ -30,6 +30,7 @@ from pydantic import JsonValue
 
 from .credentials import redact
 from .errors import HarnessError, ToolErrorResult
+from .file_exec import SEARCH_TIMEOUT, SEARCHES
 from .isolation import can_switch_uid, tool_identity
 from .journal import identifier
 
@@ -61,6 +62,7 @@ class TurnContext:
     )
     decisions: dict[str, ActionRequest] = field(default_factory=dict[str, ActionRequest])
     tool_calls: int = 0
+    failed_calls: set[str] = field(default_factory=set[str], repr=False)
     credentials: dict[str, str] = field(default_factory=dict[str, str], repr=False)
 
     credential_bindings: dict[str, str] | None = None
@@ -95,6 +97,8 @@ class TurnContext:
 
     def permission(self, name: str) -> Literal["auto", "ask", "deny"]:
         exact = self.request.tool_policy.get(name)
+        if exact is None and name in {"glob", "grep"}:
+            exact = self.request.tool_policy.get("read")  # Search follows read unless named.
         if exact is not None:
             return exact
         if "/" in name:
@@ -174,6 +178,8 @@ class TurnContext:
         async def result(output: JsonValue, is_error: bool = False) -> JsonValue:
             nonlocal result_sent
             result_sent = True
+            if is_error:
+                self.failed_calls.add(call_id)
             output = redact(output, self.credentials)
             await self.emit(
                 "tool_result", {"call_id": call_id, "output": output, "is_error": is_error}
@@ -383,9 +389,19 @@ class TurnContext:
                     os.killpg(pid, signal.SIGKILL)
 
     async def async_file_operation(
-        self, operation: str, path: str, *, content: str = "", old: str = "", new: str = ""
+        self,
+        operation: str,
+        path: str,
+        *,
+        content: str = "",
+        old: str = "",
+        new: str = "",
+        options: dict[str, JsonValue] | None = None,
+        images: list[tuple[str, str]] | None = None,
     ) -> str:
-        """Use a cancellable helper process instead of an unkillable file thread."""
+        """Use a cancellable helper process instead of an unkillable file thread.
+
+        `images` collects the (media type, base64) pairs a read returns beside its text."""
         if self.stopping:
             raise HarnessError("turn_stopped", "Turn no longer accepts file operations")
         uid, gid, groups = tool_identity(self.home, self.tool_uid)
@@ -430,16 +446,26 @@ class TurnContext:
             child = await asyncio.shield(spawn)
             self.process_groups.add(child.pid)
             payload = json.dumps(
-                {"operation": operation, "path": path, "content": content, "old": old, "new": new}
+                {
+                    "operation": operation,
+                    "path": path,
+                    "content": content,
+                    "old": old,
+                    "new": new,
+                    **(options or {}),
+                }
             ).encode()
             reader = asyncio.create_task(child.communicate(payload))
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(SEARCH_TIMEOUT if operation in SEARCHES else 5):
                 output, _ = await asyncio.shield(reader)
             if child.returncode != 0:
                 raise ValueError("File operation refused or failed")
-            value: object = json.loads(output).get("output")
+            response = json.loads(output)
+            value: object = response.get("output")
             if not isinstance(value, str):
                 raise ValueError("Invalid file operation response")
+            if images is not None:
+                images.extend((str(media), str(data)) for media, data in response.get("images", []))
             return value
         finally:
             finalization = asyncio.create_task(cleanup())
