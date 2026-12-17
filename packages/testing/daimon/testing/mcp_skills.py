@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 from daimon.core.mcp_skills.protocol import PROTOCOL_VERSION, SKILLS_EXTENSION
+from daimon.testing.wire import recorded_transport
 
 
 def skill_md(name: str) -> bytes:
@@ -45,6 +46,8 @@ class SkillsServer:
         default_factory=list[tuple[str, dict[str, Any], httpx.Headers]]
     )
     raw_requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
+    raw_responses: list[httpx.Response] = field(default_factory=list[httpx.Response])
+    expected_wire: list[dict[str, object]] | None = None
 
     @staticmethod
     def uri(name: str, path: str = "SKILL.md") -> str:
@@ -128,4 +131,15 @@ class SkillsServer:
     def client(self, *, verify: object = True) -> httpx.AsyncClient:
         """A client whose every request this server answers."""
         del verify
-        return httpx.AsyncClient(transport=httpx.MockTransport(self.handle))
+
+        async def receive(request: httpx.Request) -> httpx.Response:
+            response = await self.handle(request)
+            self.raw_responses.append(response)
+            return response
+
+        transport = (
+            recorded_transport(receive, self.expected_wire)
+            if self.expected_wire is not None
+            else httpx.MockTransport(receive)
+        )
+        return httpx.AsyncClient(transport=transport)

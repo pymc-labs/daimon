@@ -9,6 +9,7 @@ import json
 import uuid
 from collections.abc import Callable
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -44,17 +45,23 @@ from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import bind_origin_session, create_origin
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.wire import compare_wire
 from mux.contracts.ids import Scope
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 from packages.adapters.mcp.tests.test_identity_relay import (
-    _identity,
     _post,
     _relay,
     _tool_call,
-    _Upstream,
+)
+from packages.adapters.mcp.tests.test_identity_relay_callers import (
+    _FIXED_NOW,
+    _PINNED_KEY,
+    _PinnedSigner,
+    _WireUpstream,
+    fixed_row_ids,
 )
 
 PUBLIC_URL = "https://daimon.example.com/mcp"
@@ -63,6 +70,7 @@ OTHER = relay_url(PUBLIC_URL, "Other/")
 SCOPE = Scope.legacy_host_authorized(call_site="test")
 NOW = dt.datetime(2026, 10, 1, tzinfo=dt.UTC)
 SECRET = b"s" * 32
+RENEWED_WIRE = json.loads(Path(__file__).with_name("mcp_vault_renewed_wire.json").read_text())
 
 
 class _Vault:
@@ -182,13 +190,14 @@ async def _relay_vault(
     *urls: str,
     account_id: uuid.UUID | None = None,
     agent_id: uuid.UUID | None = None,
+    now: dt.datetime = NOW,
 ) -> tuple[_Vault, uuid.UUID, uuid.UUID]:
     account_id = account_id or await _account(factory)
     agent_id = agent_id or uuid.uuid4()
     vault = _Vault("unused")
     await create_relay_vault(
         _client(vault), session_factory=factory, account_id=account_id, agent_id=agent_id,
-        jwt_secret=SECRET, relay_urls=urls, relay=binding, now=NOW, scope=SCOPE,
+        jwt_secret=SECRET, relay_urls=urls, relay=binding, now=now, scope=SCOPE,
     )  # fmt: skip
     return vault, account_id, agent_id
 
@@ -246,10 +255,13 @@ async def test_refresh_keeps_a_routines_signed_owner_and_destination(
         ), "kept on refresh, with the fire the run was bound to"
 
 
+@pytest.mark.usefixtures(fixed_row_ids.__name__)
+@pytest.mark.parametrize("add_destination", [False, True])
 async def test_refresh_keeps_the_binding_and_adds_a_relay_attached_since(
     db_session_factory: async_sessionmaker[AsyncSession],
+    add_destination: bool,
 ) -> None:
-    key = uuid.uuid4()
+    key = uuid.UUID(int=42)
     account_id = await _account(db_session_factory)
     async with db_session_factory() as db:
         tenant_id = (
@@ -258,16 +270,17 @@ async def test_refresh_keeps_the_binding_and_adds_a_relay_attached_since(
             )
         ).scalar_one()
     agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_a")
+    current = dt.datetime.now(dt.UTC)
     vault, account_id, agent_id = await _relay_vault(
         db_session_factory,
         RelayBinding("Helper", key, grant="grant-1"),
         RELAY,
         account_id=account_id,
         agent_id=agent_id,
+        now=current - dt.timedelta(minutes=20),
     )
     old = vault.by_url(RELAY)["auth"]["token"]
 
-    current = dt.datetime.now(dt.UTC)
     async with db_session_factory() as db, db.begin():
         await identity.create_platform_principal(
             db,
@@ -311,30 +324,46 @@ async def test_refresh_keeps_the_binding_and_adds_a_relay_attached_since(
         )
 
     await _refresh(
-        db_session_factory, vault, account_id, agent_id, relay_urls=(RELAY, OTHER),
+        db_session_factory, vault, account_id, agent_id,
+        relay_urls=(RELAY, OTHER) if add_destination else (RELAY,),
         now=current,
     )  # fmt: skip
 
-    renewed, added = vault.by_url(RELAY), vault.by_url(OTHER)
+    renewed = vault.by_url(RELAY)
     assert renewed["auth"]["token"] != old, "a credential near expiry is re-minted"
-    assert added["auth"]["token"] == renewed["auth"]["token"], "the new relay gets the same one"
-    assert _signed(added)[RELAY_CLAIM]["session"] == str(key), "the binding survives a refresh"
-    assert _signed(added)[RELAY_CLAIM]["grant"] == "grant-1", "so does the execution grant"
+    if add_destination:
+        added = vault.by_url(OTHER)
+        assert added["auth"]["token"] == renewed["auth"]["token"], "the new relay gets the same one"
+        assert _signed(added)[RELAY_CLAIM]["session"] == str(key), "the binding survives a refresh"
+        assert _signed(added)[RELAY_CLAIM]["grant"] == "grant-1", "so does the execution grant"
+    else:
+        assert len(vault.creds) == 1, "renewal does not require adding a destination"
+        assert _signed(renewed)[RELAY_CLAIM]["session"] == str(key), "the binding survives renewal"
+        assert _signed(renewed)[RELAY_CLAIM]["grant"] == "grant-1", "so does the execution grant"
 
-    signing_key = generate_signing_key()
-    upstream = _Upstream()
+    signing_key = _PINNED_KEY
+    upstream = _WireUpstream()
     async with _relay(
         db_session_factory,
         upstream,
         signing_key,
         jwt_secret=SECRET,
-        clock=lambda: current,
+        clock=lambda: _FIXED_NOW,
+        signer=_PinnedSigner(signing_key),
+        expected_wire=[RENEWED_WIRE],
     ) as relay:
         response = await _post(relay, renewed["auth"]["token"], _tool_call())
     assert response.status_code == 200 and len(upstream.requests) == 1, (
         "the renewed mounted credential reaches the server through the relay"
     )
-    claims = _identity(upstream.requests[0], signing_key)
+    compare_wire(upstream.requests[0], RENEWED_WIRE, response=response)
+    claims = pyjwt.decode(
+        upstream.requests[0].headers["authorization"].removeprefix("Bearer "),
+        signing_key.public_key(),
+        algorithms=["EdDSA"],
+        audience="https://tools.example.com",
+        options={"verify_exp": False},
+    )
     assert (claims.get("sub"), claims.get("msg"), claims.get("wake")) == (
         "discord:user-1",
         "msg-1",

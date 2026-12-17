@@ -8,7 +8,9 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -54,6 +56,7 @@ from daimon.core.turn.mcp_context import (
 )
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.wire import compare_wire, recorded_transport
 from pydantic import JsonValue, PostgresDsn, SecretStr
 
 URL = "https://context.example.com/mcp"
@@ -61,6 +64,10 @@ TENANT = uuid.UUID("00000000-0000-0000-0000-00000000000a")
 KEY = b"k" * 32
 SCOPE = "C1:1700000000.000100"
 CREDENTIAL = ResolvedMcpCredential(mcp_server_url=URL + "/", token="tok-1", version="v1")
+CONTEXT_WIRE = [
+    json.loads(line)
+    for line in Path(__file__).with_name("mcp_context_wire.jsonl").read_text().splitlines()
+]
 CONTEXT_TOOL: dict[str, JsonValue] = {
     "name": "context",
     "inputSchema": {
@@ -90,6 +97,7 @@ class FakeServer:
     opened: int = 0
     requests: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     headers: list[httpx.Headers] = field(default_factory=list[httpx.Headers])
+    raw_requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
 
     def methods(self) -> list[str]:
         return [str(r["method"]) for r in self.requests]
@@ -97,6 +105,7 @@ class FakeServer:
     def forget(self) -> None:
         self.requests.clear()
         self.headers.clear()
+        self.raw_requests.clear()
 
     def restart(self) -> None:
         self.sessions.clear()
@@ -105,6 +114,7 @@ class FakeServer:
         body = cast(dict[str, Any], json.loads(request.content))
         self.requests.append(body)
         self.headers.append(request.headers)
+        self.raw_requests.append(request)
         if self.delay_s:
             await asyncio.sleep(self.delay_s)
         method = body["method"]
@@ -187,8 +197,11 @@ def _rig(
     loader: Loader | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     memo: ContextMemo | None = None,
+    expected_wire: list[dict[str, object]] | None = None,
     **settings: object,
 ) -> Rig:
+    if transport is not None and expected_wire is not None:
+        raise ValueError("transport and expected_wire cannot both be supplied")
     server = server or FakeServer()
     loader = loader or Loader()
     memo = memo or ContextMemo()
@@ -196,7 +209,12 @@ def _rig(
         McpContextSettings.model_validate({"enabled": True, **settings}),
         credentials=loader,
         id_key=KEY,
-        transport=transport or httpx.MockTransport(server.handle),
+        transport=transport
+        or (
+            recorded_transport(server.handle, expected_wire)
+            if expected_wire is not None
+            else httpx.MockTransport(server.handle)
+        ),
         memo=memo,
     )
     assert fetch is not None, "an enabled setting builds a fetch"
@@ -205,6 +223,11 @@ def _rig(
 
 def _thread_id(url: str = URL, *, key: bytes = KEY, scope: str = SCOPE) -> str:
     return thread_session_id(url, key=key, tenant_id=TENANT, platform="slack", thread_scope=scope)
+
+
+def test_context_rig_rejects_transport_with_expected_wire() -> None:
+    with pytest.raises(ValueError, match="transport and expected_wire cannot both be supplied"):
+        _rig(transport=httpx.MockTransport(FakeServer().handle), expected_wire=[])
 
 
 def test_context_tool_offered_only_for_a_prompt_and_a_session() -> None:
@@ -320,16 +343,22 @@ def test_expiring_forgets_the_least_recently_used_past_its_size() -> None:
 
 
 async def test_a_new_server_is_looked_up_in_the_background_then_asked() -> None:
-    rig = _rig()
+    rig = _rig(expected_wire=CONTEXT_WIRE)
 
-    assert await rig.ask() == "", "the first turn does not wait for the lookup"
-    await rig.settle()
+    with patch("daimon.core.turn.mcp_context.uuid.uuid4", return_value=uuid.UUID(int=1)):
+        assert await rig.ask() == "", "the first turn does not wait for the lookup"
+        await rig.settle()
+    assert len(rig.server.raw_requests) == 3
+    for sent, recorded in zip(rig.server.raw_requests, CONTEXT_WIRE[:3], strict=True):
+        compare_wire(sent, recorded)
     assert rig.server.methods() == ["initialize", "notifications/initialized", "tools/list"], (
         "the lookup lists the tools and sends no message"
     )
     rig.server.forget()
 
-    briefing = await rig.ask()
+    with patch("daimon.core.turn.mcp_context.uuid.uuid4", return_value=uuid.UUID(int=1)):
+        briefing = await rig.ask()
+    compare_wire(rig.server.raw_requests[0], CONTEXT_WIRE[3])
 
     assert rig.server.methods() == ["tools/call"], "the next turn is one call on that session"
     assert rig.server.requests[0]["params"] == {

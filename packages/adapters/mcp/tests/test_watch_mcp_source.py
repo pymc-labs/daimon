@@ -48,6 +48,7 @@ from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.testing import ma_agent
 from daimon.testing.asgi import INIT_BODY, asgi_lifespan
 from daimon.testing.mcp_fixture_server import build_fixture_server
+from daimon.testing.wire import compare_wire
 from fastmcp.exceptions import ToolError
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -63,6 +64,13 @@ OTHER = "https://elsewhere.example/mcp"
 PINNED = "93.184.216.34"
 OS_URL = "https://os.example/mcp"
 RELAY = "https://os.example/mcp-identity/internal"
+WATCH_POLL_WIRE = [
+    json.loads(line)
+    for line in Path(__file__)
+    .with_name("identity_relay_watch_poll_wire.jsonl")
+    .read_text()
+    .splitlines()
+]
 
 
 def entry(tool: str, **extra: object) -> dict[str, object]:
@@ -118,10 +126,19 @@ class Recording(httpx.AsyncBaseTransport):
     def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
         self.inner = inner
         self.requests: list[httpx.Request] = []
+        self.responses: list[httpx.Response] = []
+        self.expected_wire: list[dict[str, object]] | None = None
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if self.expected_wire is not None:
+            assert len(self.requests) < len(self.expected_wire), "unexpected outgoing request"
+            compare_wire(request, self.expected_wire[len(self.requests)])
         self.requests.append(request)
-        return await self.inner.handle_async_request(request)
+        response = await self.inner.handle_async_request(request)
+        if self.expected_wire is not None:
+            await response.aread()
+        self.responses.append(response)
+        return response
 
 
 async def pinned(host: str, port: int) -> str:
@@ -758,9 +775,15 @@ async def test_a_relay_poll_reads_as_its_owner_unattended_at_the_watch_place(bri
     unattended, and where it reports; once the watch is paused its credential reaches nothing."""
     fx = bridge
     relay = (await through_relay(fx, monkeypatch)).relay
+    fx.transport.expected_wire = WATCH_POLL_WIRE
     watch = await get(fx, (await create(fx, server="internal")).watch_id)
     assert watch.source_state["credential"] == "relay"
     assert await run_poll(fx.runtime, watch.id, await lease(fx.runtime, watch))
+    assert len(fx.transport.requests) == len(WATCH_POLL_WIRE), "the complete poll exchange"
+    for request, response, recorded in zip(
+        fx.transport.requests, fx.transport.responses, WATCH_POLL_WIRE, strict=True
+    ):
+        compare_wire(request, recorded, response=response)
     (call,) = [
         json.loads(r.content)
         for r in fx.transport.requests
