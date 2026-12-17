@@ -565,3 +565,24 @@ async def test_a_routine_moved_during_the_decision_is_stamped_for_the_room_it_wa
     assert meta["requester_conversation"] == {
         "channel_id": "chan-1", "parent_channel_id": None, "place_type": "channel",
     }  # fmt: skip
+
+
+async def test_a_report_of_more_events_than_a_turn_is_seeded_with_signs_as_a_turn(
+    db_session_factory: Sessions, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A report whose firing holds more than 20 events is never run, so its watch does not
+    vouch for it: the call signs as an ordinary turn, as it always has: no wake, and its
+    requester named as the person."""
+    factory = db_session_factory
+    _, journey = await _world(factory, "watch report in its new thread", "off")
+    clock = lambda: dt.datetime.now(dt.UTC)  # noqa: E731
+    vouched, _, _ = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
+    await _sql(
+        factory,
+        "UPDATE watch_firings SET events ="
+        " (SELECT jsonb_agg(jsonb_build_object('n', i::text)) FROM generate_series(1, 21) i)",
+    )
+    crowded, _, _ = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
+    assert vouched["wake"] == "watch_report", vouched
+    turn = {k: v for k, v in vouched.items() if k != "wake"}
+    assert crowded == {**turn, "sub": "discord:user-1"}, crowded

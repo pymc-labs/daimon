@@ -867,8 +867,8 @@ async def watch_runs(
     the wake names: active, unexpired and enabled; the wake's reason, workspace, owner, agent,
     room and thread the watch's (a new-thread fire's own thread included); the owner still
     the account that registered it; the firing of the watch's current revision, not older
-    than a week; its source still live. None otherwise. Raises `WatchFeatureUnreadable` when
-    the feature read fails; the caller retries."""
+    than a week and of at most 20 events; its source still live. None otherwise. Raises
+    `WatchFeatureUnreadable` when the feature read fails; the caller retries."""
     firing = await get_firing(session, wake.idempotency_key)
     if firing is None:
         return None
@@ -914,7 +914,11 @@ async def watch_runs(
     )
     if principal is None or principal.account_id != watch.owner_account_id:
         return None
-    if watch.revision != firing.revision or firing.created_at < now - timedelta(days=7):
+    if (
+        watch.revision != firing.revision
+        or firing.created_at < now - timedelta(days=7)
+        or len(firing.events) > 20
+    ):
         return None
     capability = await session.scalar(
         select(WatchCapability.id).where(
@@ -976,8 +980,6 @@ async def watch_seed(
     if run is None:
         return None
     watch, firing = run.watch, run.firing
-    if len(firing.events) > 20:
-        return None
     # Quote-heavy payloads escape again here; keep the newest events within the
     # seed bound and count the oldest as omitted rather than dropping the report.
     events, omitted = list(firing.events), firing.omitted
