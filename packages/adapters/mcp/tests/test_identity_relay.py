@@ -8,6 +8,7 @@ import json
 import ssl
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from pathlib import Path
@@ -310,10 +311,12 @@ def _relay(
     turn_wait: TurnWait = QUICK,
     world: FakeWorld | None = None,
     *,
+    clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
     sessions: async_sessionmaker[AsyncSession] | None = None,
+    signer: IdentitySigner | None = None,
 ) -> httpx.AsyncClient:
     """The relay route for `server`. The relay reads through `sessions` (the token check
-    through `factory`)."""
+    through `factory`) and signs with `signer`, else with `key`."""
     app = Starlette()
     app.add_route(
         RELAY_ROUTE,
@@ -321,13 +324,13 @@ def _relay(
             servers={server.name: server},
             auth=DaimonJWTVerifier(secret=SECRET, sessionmaker=factory),
             sessionmaker=sessions or factory,
-            tokens=IdentitySigner(key) if key is not None else None,
+            tokens=signer or (IdentitySigner(key) if key is not None else None),
             bearers=bearers,
             anthropic=anthropic,
             clients={
                 server.name: httpx.AsyncClient(transport=httpx.MockTransport(upstream.handle))
             },
-            clock=lambda: dt.datetime.now(dt.UTC),
+            clock=clock,
             turn_wait=turn_wait,
             world=world,
         ),
