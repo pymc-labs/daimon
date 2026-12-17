@@ -75,8 +75,9 @@ wires the same two calls into FastMCP. Copy its `behind_the_door` and replace it
   Each Space carries its `settings` block for your server; what the keys open is yours to
   define. Spaces off (`Off`) and a call Daimon could not place (`Unplaced`) open no Space and no
   history.
-- **Which history it reads.** `place.history` lists the rooms, closed threads and open threads
-  Daimon opened. The contract says how to read a thread it does not list.
+- **Which history it reads.** `place.history` lists the whole rooms and every thread whose
+  history may show (`open_threads`). Read no other thread, even one your own copy of the chat
+  says is public under a listed room: a thread Daimon does not list stays closed.
 - **Who asked.** `call.document.caller.person.account` is the one id to key a person's saved
   data by.
 - **What a write answers.** A receipt only, built with `write_result`. When you cannot tell

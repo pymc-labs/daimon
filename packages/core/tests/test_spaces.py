@@ -390,6 +390,8 @@ def test_threads_follow_their_parent_room(hold: str) -> None:
 PUB, ANNOUNCED, PRIV = "730000000000000011", "730000000000000012", "730000000000000013"
 PUB_EXCLUDED, PUB_ACME = "730000000000000014", "730000000000000015"
 ORPHAN, NO_PARENT, UNSEEN = "730000000000000016", "730000000000000017", "730000000000000018"
+ARCHIVED = "730000000000000019"
+"""An archived public thread under `SMALL` that the current facts do not record."""
 THREADS = {
     PUB: (SMALL, 11),
     ANNOUNCED: (GENERAL, 10),
@@ -447,6 +449,13 @@ def test_a_thread_is_read_only_as_a_public_thread_under_a_room_read_here(hold: s
     # An excluded thread stays shut under a room that is read.
     excluding = {**facts, "policy": {**TEAM_POLICY, "excluded_room_ids": [EXCLUDED, PUB]}}
     assert _threads_read(ask(excluding, "alice", SMALL)) == {ANNOUNCED}
+    # An archived public thread under a room read here, excluded by the policy and unknown to
+    # the current facts, is in neither list. A receiver reads only the threads `open_threads`
+    # lists, so it stays shut there too.
+    archived = {**facts, "policy": {**TEAM_POLICY, "excluded_room_ids": [EXCLUDED, ARCHIVED]}}
+    got = ask(archived, "alice", SMALL)
+    assert _threads_read(got) == {PUB, ANNOUNCED}
+    assert key(ARCHIVED) not in got.open_threads + got.closed_threads
     # A thread limited by hand is read only from inside it, and the entry point may refuse one.
     limited = {**facts, "policy": {**TEAM_POLICY, "channel_rules": {PUB: {"readers": "inside"}}}}
     assert _threads_read(ask(limited, "alice", SMALL)) == {ANNOUNCED}

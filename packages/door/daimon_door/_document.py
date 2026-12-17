@@ -102,9 +102,9 @@ class Space:
 @dataclass(frozen=True, slots=True)
 class History:
     """Whose chat may show here, as history keys (`<platform>:<workspace>:<id>`): whole
-    `rooms`, threads that stay shut (`closed_threads`), and threads opened explicitly
-    (`open_threads`). Any other thread is read only when the server's own record says it is a
-    public thread of a listed room (CONTRACT section 3, "History")."""
+    `rooms`, threads Daimon shut (`closed_threads`), and every thread whose history may show
+    (`open_threads`, complete). A thread in neither list stays closed, whatever the server's own
+    copy of the chat says (CONTRACT section 3, "History")."""
 
     rooms: tuple[str, ...] = ()
     closed_threads: tuple[str, ...] = ()

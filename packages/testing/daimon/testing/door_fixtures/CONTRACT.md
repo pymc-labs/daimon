@@ -125,10 +125,11 @@ card's and `op` binds it to exactly this call (section 5).
 | `unplaced` | Daimon could not tie the call to a place: it `established` that there is none, or the evidence is `missing`. A routine with no destination is unplaced, never private. | Runs the call with nothing that depends on a place: no Space and no history. |
 | `unreadable` | Daimon could not read the facts it decides with. | Never runs the tool (`place_unreadable`); `retryable` says whether trying again may help. |
 
-**History.** A thread's history is read when the thread is in `open_threads`; never when it is
-in `closed_threads`; otherwise only when the server's own record says the thread is public and
-its parent room is in `rooms`. A thread whose kind or parent the server does not know stays
-closed.
+**History.** `rooms` lists the whole rooms whose history may show, and `open_threads` every
+thread whose history may show: the list is complete. A thread in `closed_threads`, and a thread
+in neither list, stays closed, whatever the server's own copy of the chat says about it (public,
+under a listed room, or unknown). `closed_threads` names threads Daimon looked at and shut; it
+is never the only thing that keeps a thread closed.
 
 **Not in version 2.** Version 2 carries no list of who will read the answer (`readers`), no
 grants of the caller's own beyond the place (`own`), no private coverage, no email, no caller
