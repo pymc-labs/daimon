@@ -148,7 +148,7 @@ def _rule(
     """A tool rule of `space`; with no Space, `agent`'s own one that no Space holds yet."""
     return AgentToolRuleRecord(
         tenant_id=tenant_id, agent_id=agent if space is None else str(space),
-        agent_name="helper", space_id=space, channel_id=room, tool_key=tool, server_url=url,
+        agent_name="researcher", space_id=space, channel_id=room, tool_key=tool, server_url=url,
         rule=value, scope="chat", revision=1, set_by="admin", set_at=NOW,
     )  # fmt: skip
 
