@@ -1201,10 +1201,11 @@ async def workflow_execution(
 
 
 async def execution_is_active(
-    session: AsyncSession, tenant_id: UUID, routine_id: UUID, execution_id: UUID
+    session: AsyncSession, tenant_id: UUID, routine_id: UUID, execution_id: UUID, *, now: datetime
 ) -> bool:
+    """Whether the routine fire `execution_id` of `routine_id` still runs at `now`."""
     row = await session.get(LeadIntakeExecution, (tenant_id, execution_id))
-    return row is not None and row.routine_id == routine_id and row.expires_at > datetime.now(UTC)
+    return row is not None and row.routine_id == routine_id and row.expires_at > now
 
 
 async def fire_revision(

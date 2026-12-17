@@ -18,9 +18,9 @@ from being `contained` only in mode `on` and only for a call signed for a person
 an internal role now (`_mark_counts`). For any other call the place is `contained`, as it
 was before the mark. Only Discord rooms have facts; any other platform sends no claim.
 
-A person's own running turn on Discord is signed from the one Spaces decision for the call
-(`daimon.core.place_decision`): Off keeps the claim above (`turn_room`), any other decision
-signs its own (`decided_room`).
+Every caller whose claim names a Discord room (`VerifiedCaller.signs_room`) is signed from
+the one Spaces decision for the call (`daimon.core.place_decision`): Off keeps the claim
+above (`legacy_room`), any other decision signs its own (`decided_room`).
 """
 
 from __future__ import annotations
@@ -28,11 +28,12 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Final, Literal
+from typing import Literal
 
 import structlog
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.audience_gate import read_audience_mode
+from daimon.core.caller import ROOM_PLATFORMS, VerifiedCaller
 from daimon.core.channel_audience import requester_standing
 from daimon.core.place_decision import Placed, Unplaced, Unreadable
 from daimon.core.stores.audience_facts import read_place_facts, settle_facts
@@ -47,15 +48,6 @@ log = structlog.get_logger(__name__)
 SignedRoom = Literal["dm", "team", "team_by_mark", "narrow", "contained"]
 """`team_by_mark` is a room an admin marked as a team room: signed as `team`, with the
 mark beside it (`daimon.core.mcp_identity.caller_claims`)."""
-#: Platforms whose rooms have facts, so a signed call there can name its room.
-ROOM_PLATFORMS: Final = frozenset({"discord"})
-
-
-def signs_room(origin: TurnOriginRow) -> bool:
-    """Whether a call of this turn names its room: on a platform whose rooms have facts,
-    with the channel the turn speaks in. Read from the turn record alone, before anything
-    else is read or decided."""
-    return origin.platform in ROOM_PLATFORMS and bool(origin.platform_channel_id)
 
 
 def decided_room(decision: Placed | Unplaced | Unreadable) -> SignedRoom:
@@ -221,6 +213,39 @@ async def turn_room(
         person=person,
         now=now,
     )
+
+
+async def legacy_room(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    caller: VerifiedCaller,
+    *,
+    tenant_id: uuid.UUID,
+    person: str | None,
+    now: datetime,
+) -> SignedRoom | None:
+    """The claim a caller signs without Spaces: its turn's room (`turn_room`), the room a
+    routine or continuation posts to judged as a routine there (`routine_room`), or `dm`
+    for a run posting to its owner's DM."""
+    if caller.turn:
+        assert caller.origin is not None
+        return await turn_room(sessionmaker, caller.origin, person=person, now=now)
+    posting = caller.posting
+    if posting.kind == "dm":
+        return "dm"
+    thread = posting.thread is not None
+    found = await routine_room(
+        sessionmaker,
+        tenant_id=tenant_id,
+        platform=posting.platform,
+        destination={
+            "place_type": "thread" if thread else "channel",
+            "channel_id": posting.channel,
+            "parent_channel_id": posting.room if thread else None,
+        },
+        person=person,
+        now=now,
+    )
+    return None if found is None else found[1]
 
 
 async def routine_room(

@@ -7,8 +7,9 @@ import uuid
 
 import pytest
 from daimon.core.audience_facts import UNKNOWN_FACTS, RoomFacts
+from daimon.core.caller import Posting, VerifiedCaller
 from daimon.core.mcp_identity import TurnPlace, caller_claims
-from daimon.core.signed_room import SignedRoom, room_of, signs_room, turn_room
+from daimon.core.signed_room import SignedRoom, room_of, turn_room
 from daimon.core.stores.domain import Role, TurnOriginRow
 
 NOW = dt.datetime(2026, 11, 26, 12, 0, tzinfo=dt.UTC)
@@ -53,18 +54,17 @@ async def test_a_turn_off_discord_has_no_room() -> None:
         ("web", "web", False),
     ],
 )
-def test_only_a_discord_turn_with_a_channel_signs_a_room(
+def test_only_a_discord_caller_with_a_channel_signs_a_room(
     platform: str, channel: str | None, signs: bool
 ) -> None:
-    """Decided from the turn record alone: a call that names no room reads nothing for one."""
-    origin = TurnOriginRow(
-        id=uuid.uuid4(), tenant_id=uuid.uuid4(), account_id=uuid.uuid4(), platform=platform,
-        parent_channel_id="C1", thread_id="C1", responder_ma_agent_id="agent_a",
-        responder_name="Helper", configuration_target_ma_agent_id=None,
-        configuration_target_name=None, role=Role.USER, created_at=NOW, expires_at=NOW,
-        platform_channel_id=channel,
-    )  # fmt: skip
-    assert signs_room(origin) is signs
+    """Decided from the verified caller alone: a call that names no room reads nothing for
+    one, whatever its kind."""
+    for kind in ("person", "helper", "turn", "routine", "continuation"):
+        caller = VerifiedCaller(
+            kind, "agent_a", uuid.uuid4(), "2", False, None, None, None,
+            Posting(platform, "channel", channel, "C1"), None,
+        )  # fmt: skip
+        assert caller.signs_room is signs, kind
 
 
 def test_a_room_is_signed_only_with_a_channel() -> None:

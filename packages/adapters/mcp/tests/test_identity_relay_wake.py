@@ -8,16 +8,18 @@ from __future__ import annotations
 import datetime as dt
 import json
 import uuid
-from types import SimpleNamespace
-from typing import Any, cast, get_args
+from typing import cast, get_args
 
 import pytest
 from daimon.core.config import SignedIdentityServer
+from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.mcp_identity import RelayBinding, generate_signing_key
-from daimon.core.stores.domain import ContinuationReason, Role
+from daimon.core.stores import watches
+from daimon.core.stores.domain import ContinuationReason, Role, WatchDelivery
 from daimon.core.stores.thread_sessions import create_thread_session
 from daimon.core.stores.turn_origins import bind_origin_session, create_origin
 from daimon.testing.factories import make_task_continuation, make_tenant
+from daimon.testing.watch_fixtures import install_poll_ports
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -367,80 +369,128 @@ async def test_the_two_settings_are_independent_and_never_combine(
 # A watch report, where it is posted
 
 
-def _report_world(
-    monkeypatch: pytest.MonkeyPatch,
+REPORT_PARENT, REPORT_THREAD, NEW_THREAD = "4241", "4242", "4250"
+
+
+async def _fired(
+    factory: async_sessionmaker[AsyncSession], person: _Person, delivery: str
+) -> tuple[uuid.UUID, uuid.UUID]:
+    """The person's poll watch in `REPORT_THREAD`, reporting by `delivery`, fired once: its
+    id and the firing's wake key, which names the queued report row."""
+    now = dt.datetime.now(dt.UTC)
+    async with factory() as db, db.begin():
+        await install_poll_ports(db)
+        await watches.set_watch_control(db, scope="global", enabled=True)
+        await create_thread_session(
+            db, id=uuid.uuid4(), tenant_id=person.tenant_id, platform="discord",
+            thread_id=REPORT_THREAD, account_id=person.account_id, ma_session_id="sess_thr",
+            ma_agent_id="agent_a", channel_id=REPORT_PARENT,
+        )  # fmt: skip
+        request = ContinuationRequest(
+            tenant_id=person.tenant_id, platform="discord", parent_channel_id=REPORT_PARENT,
+            thread_id=REPORT_THREAD, requester_account_id=person.account_id,
+            requester_external_user_id="user-1", target_ma_agent_id="agent_a",
+            target_name="Helper", requested_work=None, reason="watch_fired",
+            idempotency_key=uuid.uuid4(),
+        )  # fmt: skip
+        watch = await watches.register_poll_watch(
+            db, request, instructions="Summarize.", tool="read_thread",
+            arguments={"thread_id": "4343"}, projection=".", rule="change", interval=60,
+            expires_at=now + dt.timedelta(days=1), now=now,
+            delivery=cast("WatchDelivery", delivery),
+        )  # fmt: skip
+    async with factory() as db, db.begin():
+        lease = (await watches.claim_poll_watches(db))[0]["lease"]
+        key = await watches.finish_poll(db, watch, lease, value={"n": 1}, payload='{"n":1}')
+    assert key is not None
+    return watch.id, key
+
+
+async def _report_turn(
+    factory: async_sessionmaker[AsyncSession],
+    person: _Person,
+    key: uuid.UUID,
     *,
-    delivery: str,
-    thread: str | None = None,
-    session: str | None = None,
-    runs: bool = True,
-    owner: str = "user-1",
-) -> None:
-    """The watch behind a report row: its firing's recorded new thread or DM session, its
-    delivery and owner, and whether it still runs the report (`watch_seed`)."""
-    from daimon.adapters.mcp import identity_relay
+    dm: bool,
+    recorded: str | None = None,
+) -> str:
+    """The report row `key` names, claimed and running under its lease, and its turn: in the
+    owner's fresh DM scope (`dm`), on the session the firing recorded, or in `NEW_THREAD`,
+    the thread the firing recorded; `recorded` records another. Returns the credential: its
+    session and grant, and for a DM the DM opened before the turn."""
+    now = dt.datetime.now(dt.UTC)
+    owner, mapping = uuid.uuid4(), uuid.uuid4()
+    scope = f"dm:{uuid.uuid4()}" if dm else NEW_THREAD
+    async with factory() as db, db.begin():
+        await create_thread_session(
+            db, id=mapping, tenant_id=person.tenant_id, platform="discord", thread_id=scope,
+            account_id=person.account_id, ma_session_id="sess_report", ma_agent_id="agent_a",
+        )  # fmt: skip
+        if dm:
+            await watches.record_delivery_session(db, key, recorded or "sess_report")
+        else:
+            await watches.record_delivery_thread(db, key, recorded or NEW_THREAD)
+        origin = await create_origin(
+            db, tenant_id=person.tenant_id, account_id=person.account_id, platform="discord",
+            parent_channel_id=scope if dm else REPORT_PARENT, thread_id=scope,
+            responder_ma_agent_id="agent_a", responder_name="Helper",
+            configuration_target_ma_agent_id=None, configuration_target_name=None,
+            role=Role.USER, expires_at=now + dt.timedelta(hours=1), now=now,
+            sender_foreign=False, shared_channel=False, attended=False,
+            platform_channel_id=None if dm else scope, origin_id=owner,
+        )  # fmt: skip
+        await bind_origin_session(
+            db, origin_id=origin.id, chat_session_id="g-report", human_invocation=False
+        )
+        await db.execute(  # claimed and started under this owner's live lease
+            text(
+                "UPDATE task_continuations SET status = 'claimed', claimed_at = :now,"
+                " started_at = :now, lease_owner = :owner, lease_expires_at = :until,"
+                " attempts = 1 WHERE idempotency_key = :key"
+            ),
+            {"now": now, "owner": owner.hex, "until": now + dt.timedelta(minutes=5), "key": key},
+        )
+    binding = RelayBinding("Agent A", mapping, grant="g-report", dm_channel="555" if dm else None)
+    return await _token(factory, person, binding)
 
-    firing = SimpleNamespace(watch_id=uuid.uuid4(), delivery_thread_id=thread,
-                             delivery_session_id=session)  # fmt: skip
-    watch = SimpleNamespace(delivery=delivery, owner_external_id=owner)
 
-    async def get_firing(_session: object, _key: object) -> object:
-        return firing
-
-    async def get_watch(_session: object, _id: object) -> object:
-        return watch
-
-    async def watch_seed(_session: object, row: object, *, now: object) -> str | None:
-        return "seed" if runs else None
-
-    monkeypatch.setattr(identity_relay, "get_firing", get_firing)
-    monkeypatch.setattr("daimon.core.stores.watches.get_watch", get_watch)
-    monkeypatch.setattr(identity_relay, "watch_seed", watch_seed)
+@pytest.fixture
+def watches_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
 
 
-async def _new_thread_report(factory: async_sessionmaker[AsyncSession], person: _Person) -> str:
-    """A watch report's turn in thr-new, the thread its firing made under chan-1; its row
-    names the watch's own thread, thr-1."""
-    token = await _continuation(factory, person, reason="watch_report", thread="thr-1")
-    await _sql(
-        factory, "UPDATE turn_origins SET thread_id = 'thr-new', platform_channel_id = 'thr-new'"
-    )
-    await _sql(factory, "UPDATE thread_sessions SET thread_id = 'thr-new'")
-    return token
+#: A change that leaves a report's watch no longer running it.
+_STOPPED = "UPDATE watches SET expires_at = now() - interval '1 minute'"
 
 
+@pytest.mark.usefixtures("watches_on")
 async def test_a_watch_report_in_the_new_thread_its_firing_made_signs_wake_there(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """Finding: the lookup used the new thread while the row holds the watch's own, so a
     report in a new thread signed nothing and read nothing. Its room is the new thread."""
     person = await _person(db_session_factory)
-    await _facts(db_session_factory, person, {"chan-1": TEAM, "thr-new": NARROW})
-    token = await _new_thread_report(db_session_factory, person)
-    _report_world(monkeypatch, delivery="new_thread", thread="thr-new")
+    await _facts(db_session_factory, person, {REPORT_PARENT: TEAM, NEW_THREAD: NARROW})
+    _, key = await _fired(db_session_factory, person, "new_thread")
+    token = await _report_turn(db_session_factory, person, key, dm=False)
     on, off = await _today(db_session_factory, token, WAKE_SERVER)
-    assert (on["wake"], on["channel"], on["room"]) == ("watch_report", "thr-new", "narrow")
+    assert (on["wake"], on["channel"], on["room"]) == ("watch_report", NEW_THREAD, "narrow")
     assert not {"sub", "msg", "routine"} & set(on), "no person, message or routine"
     assert off["sub"] == "discord:user-1", "today it names the requester and reads nothing"
 
 
-@pytest.mark.parametrize(
-    ("case", "world"),
-    [
-        ("another-thread-recorded", {"delivery": "new_thread", "thread": "thr-other"}),
-        ("watch-stopped", {"delivery": "new_thread", "thread": "thr-new", "runs": False}),
-    ],
-)
+@pytest.mark.usefixtures("watches_on")
+@pytest.mark.parametrize("case", ["another-thread-recorded", "watch-stopped"])
 async def test_a_new_thread_report_its_firing_does_not_vouch_for_signs_no_wake(
-    db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-    case: str,
-    world: dict[str, Any],
+    db_session_factory: async_sessionmaker[AsyncSession], case: str
 ) -> None:
     person = await _person(db_session_factory)
-    await _facts(db_session_factory, person, {"chan-1": TEAM, "thr-new": TEAM})
-    token = await _new_thread_report(db_session_factory, person)
-    _report_world(monkeypatch, **world)
+    await _facts(db_session_factory, person, {REPORT_PARENT: TEAM, NEW_THREAD: TEAM})
+    _, key = await _fired(db_session_factory, person, "new_thread")
+    recorded = "4999" if case == "another-thread-recorded" else None
+    token = await _report_turn(db_session_factory, person, key, dm=False, recorded=recorded)
+    if case == "watch-stopped":
+        await _sql(db_session_factory, _STOPPED)
     on, off = await _today(db_session_factory, token, WAKE_SERVER)
     assert "wake" not in on and on == off, f"{case}: what it signs today"
 
@@ -450,33 +500,15 @@ DM_WAKE_SERVER = SERVER.model_copy(
 )
 
 
-async def _dm_report(factory: async_sessionmaker[AsyncSession], person: _Person) -> str:
-    """A watch report's turn in a fresh `dm:` scope of its owner, holding its session's
-    grant; the credential binds that session and the DM opened before the turn."""
-    scope = f"dm:{uuid.uuid4()}"
-    await _continuation(factory, person, reason="watch_report", thread="thr-1", grant="g-dm")
-    await _sql(
-        factory,
-        "UPDATE turn_origins SET thread_id = :s, parent_channel_id = :s,"
-        " platform_channel_id = NULL",
-        s=scope,
-    )
-    await _sql(factory, "UPDATE thread_sessions SET thread_id = :s", s=scope)
-    async with factory() as db:
-        mapping = (await db.execute(text("SELECT id FROM thread_sessions"))).scalar_one()
-    return await _token(
-        factory, person, RelayBinding("Agent A", mapping, grant="g-dm", dm_channel="555")
-    )
-
-
+@pytest.mark.usefixtures("watches_on")
 async def test_a_watch_report_in_its_owners_dm_signs_wake_the_owner_and_the_dm(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """Finding: a report to a DM signed nothing. Now it signs as a DM routine does: the
     owner as `sub`, the DM opened for it, room `dm`, with `wake` and no message."""
     person = await _person(db_session_factory)
-    token = await _dm_report(db_session_factory, person)
-    _report_world(monkeypatch, delivery="dm", session="sess_g-dm")
+    _, key = await _fired(db_session_factory, person, "dm")
+    token = await _report_turn(db_session_factory, person, key, dm=True)
     on, off = await _today(db_session_factory, token, DM_WAKE_SERVER)
     assert (on["wake"], on["sub"], on["channel"], on["room"]) == (
         "watch_report",
@@ -488,35 +520,30 @@ async def test_a_watch_report_in_its_owners_dm_signs_wake_the_owner_and_the_dm(
     assert "wake" not in off and "room" not in off, "without wake claims: today's claims"
 
 
+@pytest.mark.usefixtures("watches_on")
 @pytest.mark.parametrize(
-    ("case", "world", "server"),
+    ("case", "change", "server"),
     [
-        ("dm-claims-off", {}, WAKE_SERVER),
-        ("another-session", {"session": "sess_other"}, DM_WAKE_SERVER),
-        ("not-a-dm-watch", {"delivery": "new_thread"}, DM_WAKE_SERVER),
-        ("another-owner", {"owner": "user-9"}, DM_WAKE_SERVER),
-        ("watch-stopped", {"runs": False}, DM_WAKE_SERVER),
-        ("lease-lost", {"lease": True}, DM_WAKE_SERVER),
+        ("dm-claims-off", None, WAKE_SERVER),
+        ("another-session", None, DM_WAKE_SERVER),
+        ("not-a-dm-watch", "UPDATE watches SET delivery = 'new_thread'", DM_WAKE_SERVER),
+        ("another-owner", "UPDATE watches SET owner_external_id = 'user-9'", DM_WAKE_SERVER),
+        ("watch-stopped", _STOPPED, DM_WAKE_SERVER),
+        ("lease-lost", "UPDATE task_continuations SET lease_owner = 'other'", DM_WAKE_SERVER),
     ],
 )
 async def test_a_dm_report_any_check_fails_signs_what_it_signs_today(
     db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
     case: str,
-    world: dict[str, Any],
+    change: str | None,
     server: SignedIdentityServer,
 ) -> None:
     person = await _person(db_session_factory)
-    token = await _dm_report(db_session_factory, person)
-    if world.pop("lease", False):
-        await _sql(db_session_factory, "UPDATE task_continuations SET lease_owner = 'other'")
-    _report_world(
-        monkeypatch,
-        delivery=world.get("delivery", "dm"),
-        session=world.get("session", "sess_g-dm"),
-        runs=world.get("runs", True),
-        owner=world.get("owner", "user-1"),
-    )
+    _, key = await _fired(db_session_factory, person, "dm")
+    recorded = "sess_other" if case == "another-session" else None
+    token = await _report_turn(db_session_factory, person, key, dm=True, recorded=recorded)
+    if change is not None:
+        await _sql(db_session_factory, change)
     on = await _claims(db_session_factory, token, server)
     off = await _claims(db_session_factory, token, SERVER)
     assert "wake" not in on and on == off, f"{case}: what it signs today"

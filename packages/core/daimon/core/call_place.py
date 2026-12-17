@@ -156,6 +156,36 @@ def of_routine(
     )
 
 
+def of_posting(
+    tenant_id: uuid.UUID,
+    *,
+    platform: str,
+    kind: str | None,
+    person: uuid.UUID | None,
+    asker_user_id: str | None,
+    room: str | None,
+    thread: str | None,
+    held: str | None,
+    routine_id: uuid.UUID | None = None,
+) -> CallPlace:
+    """An unattended run posting to a room, a thread under it or a DM (a routine, a queued
+    continuation, a watch's report), for the person it runs for: decided as a routine posting
+    there (`spaces.PATHS`). A DM is that person's own place, with no room."""
+    own = kind == "dm"
+    return CallPlace(
+        tenant_id,
+        "routine",
+        platform,
+        kind,
+        person,
+        asker_user_id,
+        None if own else room,
+        None if own else thread,
+        held=held,
+        routine_id=routine_id,
+    )
+
+
 def of_bound_key(
     tenant_id: uuid.UUID, *, platform: str, person: uuid.UUID, room: str, held: str | None
 ) -> CallPlace:
@@ -168,4 +198,12 @@ def of_personal(tenant_id: uuid.UUID, *, person: uuid.UUID) -> CallPlace:
     return CallPlace(tenant_id, "handle", "mcp", "personal", person, None, None)
 
 
-__all__ = ["CallPlace", "Entry", "of_bound_key", "of_personal", "of_routine", "of_turn"]
+__all__ = [
+    "CallPlace",
+    "Entry",
+    "of_bound_key",
+    "of_personal",
+    "of_posting",
+    "of_routine",
+    "of_turn",
+]

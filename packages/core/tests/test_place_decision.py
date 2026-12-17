@@ -33,6 +33,16 @@ from daimon.core._models import (
 )
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.call_place import CallPlace
+from daimon.core.caller import (
+    FIRST,
+    RelayEvidence,
+    Signs,
+    VerifiedCaller,
+    place_of,
+    verify_caller,
+)
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_identity import RelayBinding
 from daimon.core.place_decision import (
     ROOM_READERS_UNKNOWN,
     Complete,
@@ -52,7 +62,10 @@ from daimon.core.spaces import WORKSPACE, from_yaml_spaces
 from daimon.core.stores import audience_facts
 from daimon.core.stores import discord_raw_facts as raw_facts
 from daimon.core.stores.access_policy import policy_revision, set_access_policy
+from daimon.core.stores.domain import Role
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
+from daimon.core.stores.thread_sessions import create_thread_session
+from daimon.core.stores.turn_origins import bind_origin_session, create_origin
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS
 from daimon.testing.db import DatabasePreflight, build_test_engine
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
@@ -100,9 +113,9 @@ def _clock(at: datetime = NOW) -> Any:
 
 
 async def _decide(
-    sessions: Sessions, caller: CallPlace, operation: Operation = OPERATION, *, at: datetime = NOW
+    sessions: Sessions, who: Who, operation: Operation = OPERATION, *, at: datetime = NOW
 ) -> place_decision.PlaceDecision:
-    return await decide_operation(sessions, caller, operation, clock=_clock(at))
+    return await decide_operation(sessions, *who, operation, clock=_clock(at))
 
 
 async def _switch(
@@ -125,22 +138,61 @@ async def _facts(session: AsyncSession, tenant_id: uuid.UUID, at: datetime = NOW
     return generation
 
 
-def _turn(
+Who = tuple[RelayEvidence, VerifiedCaller]
+
+
+async def _verified(
+    sessions: Sessions,
     tenant_id: uuid.UUID,
-    account: uuid.UUID | None,
+    account: uuid.UUID,
     kind: str = "channel",
     *,
-    room: str | None = GENERAL,
+    room: str = GENERAL,
     held: str | None = None,
     asker: str | None = ASKER,
-) -> CallPlace:
-    """A chat turn's place as the relay verified it (`call_place.of_turn`)."""
-    platform = "web" if kind == "web" else "discord"
-    own = kind in ("dm", "web")
-    return CallPlace(
-        tenant_id, "turn", platform, kind, account, None if platform == "web" else asker,
-        None if own else room, held=held, attended=True,
+    agent: str = AGENT,
+) -> Who:
+    """A person's chat turn as the relay verified it: the session's row and the turn holding
+    its grant, written, then the relay's own check (`verify_caller`)."""
+    web = kind == "web"
+    platform = "web" if web else "discord"
+    place = room if kind == "channel" else f"{'web' if web else 'dm'}:{uuid.uuid4()}"
+    mapping, grant = uuid.uuid4(), str(uuid.uuid4())
+    async with sessions.begin() as s:
+        await create_thread_session(
+            s, id=mapping, tenant_id=tenant_id, platform=platform, thread_id=place,
+            account_id=account, ma_session_id=f"sess_{grant}", ma_agent_id=agent,
+        )  # fmt: skip
+        origin = await create_origin(
+            s, tenant_id=tenant_id, account_id=account, platform=platform,
+            parent_channel_id=place, thread_id=place, responder_ma_agent_id=agent,
+            responder_name="Helper", configuration_target_ma_agent_id=None,
+            configuration_target_name=None, role=Role.USER,
+            expires_at=NOW + timedelta(hours=1), now=NOW, sender_foreign=False,
+            shared_channel=False, platform_message_id="msg-1",
+            platform_channel_id=None if web else "dm-channel" if kind == "dm" else place,
+        )  # fmt: skip
+        await bind_origin_session(
+            s, origin_id=origin.id, chat_session_id=grant, human_invocation=True
+        )
+    evidence = RelayEvidence(
+        tenant_id, account, platform, None if web else asker,
+        derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent), held, False,
+        RelayBinding("Helper", mapping, grant=grant), Signs(),
     )  # fmt: skip
+    async with sessions() as s:
+        found = await verify_caller(s, evidence, now=NOW, bound=FIRST)
+    assert isinstance(found, VerifiedCaller), found
+    return evidence, found
+
+
+async def _ended(sessions: Sessions, tenant_id: uuid.UUID, account: uuid.UUID) -> Who:
+    """A turn verified once whose record is gone before the decision checks it again: a call
+    the decision cannot place."""
+    who = await _verified(sessions, tenant_id, account)
+    async with sessions.begin() as s:
+        await s.execute(text("DELETE FROM turn_origins WHERE id = :id"), {"id": who[1].origin_id})
+    return who
 
 
 def _rule(
@@ -185,10 +237,13 @@ class World:
     tenant_id: uuid.UUID
     account: uuid.UUID
     workspace: uuid.UUID
+    who: Who
+    """The person's turn in `GENERAL`, as the relay verified it."""
 
     @property
     def turn(self) -> CallPlace:
-        return _turn(self.tenant_id, self.account)
+        """Its place, as every decision of it names it."""
+        return place_of(*self.who)
 
 
 @pytest_asyncio.fixture
@@ -200,7 +255,8 @@ async def world(committing_sessionmaker: Sessions) -> AsyncIterator[World]:
         ws = workspace_space_id(tenant.id)
         s.add(Space(id=ws, tenant_id=tenant.id, kind="workspace", label="workspace"))
         await _facts(s, tenant.id)
-    yield World(tenant.id, account, ws)
+    who = await _verified(committing_sessionmaker, tenant.id, account)
+    yield World(tenant.id, account, ws, who)
 
 
 async def _on(sessions: Sessions, world: World, *rules: AgentToolRuleRecord) -> None:
@@ -234,7 +290,7 @@ async def test_off_and_report_only_read_the_switch_alone(
         await db_session.execute(text("SELECT 1"))
     engine = cast("AsyncEngine", committing_sessionmaker.kw["bind"])
     with statements(engine) as seen:
-        found = await _decide(sessions, world.turn)
+        found = await _decide(sessions, world.who)
     assert found == Off(world.turn, OPERATION), found
     limit = f"SET LOCAL statement_timeout = {place_decision.SWITCH_STATEMENT_TIMEOUT_MS}"
     assert len(seen) == 3 and seen[0] == limit, seen
@@ -270,7 +326,7 @@ async def test_a_room_turn_is_placed_with_every_field_read_in_one_snapshot(
     async with committing_sessionmaker() as s:
         rev = await policy_revision(s, tenant_id=world.tenant_id)
 
-    found = await _decide(committing_sessionmaker, world.turn)
+    found = await _decide(committing_sessionmaker, world.who)
 
     assert snapshot_seen == [("repeatable read", "on")]
     assert isinstance(found, Placed), found
@@ -305,9 +361,18 @@ async def test_a_web_turn_is_the_person_s_own_place_found_by_their_linked_discor
         await _switch(s, tenant.id, "on")
         unlinked = (await make_account(s, tenant=tenant)).id
 
-    found = await _decide(committing_sessionmaker, _turn(tenant.id, account.id, "web"))
-    alone = await _decide(committing_sessionmaker, _turn(tenant.id, unlinked, "web"))
-    unnamed = await _decide(committing_sessionmaker, _turn(tenant.id, account.id, "dm", asker=None))
+    found = await _decide(
+        committing_sessionmaker,
+        await _verified(committing_sessionmaker, tenant.id, account.id, "web"),
+    )
+    alone = await _decide(
+        committing_sessionmaker,
+        await _verified(committing_sessionmaker, tenant.id, unlinked, "web"),
+    )
+    unnamed = await _decide(
+        committing_sessionmaker,
+        await _verified(committing_sessionmaker, tenant.id, account.id, "dm", asker=None),
+    )
 
     assert isinstance(found, Placed), found
     assert (found.classification, found.room_claim) == ("private", "dm")
@@ -335,7 +400,7 @@ async def test_a_dm_is_the_person_s_own_place(
     if named:
         async with committing_sessionmaker.begin() as s:
             await _name_spaces(s, world.tenant_id)
-    dm = _turn(world.tenant_id, world.account, "dm", asker=asker)
+    dm = await _verified(committing_sessionmaker, world.tenant_id, world.account, "dm", asker=asker)
 
     found = await _decide(committing_sessionmaker, dm)
 
@@ -356,7 +421,7 @@ async def test_a_factory_on_the_caller_s_open_transaction_keeps_it_as_it_was(
     await _on(committing_sessionmaker, world)
     await db_session.execute(text("SELECT 1"))  # the caller holds a transaction
 
-    found = await _decide(db_session_factory, world.turn)
+    found = await _decide(db_session_factory, world.who)
 
     assert isinstance(found, Placed), found
     assert snapshot_seen == [("repeatable read", "on")]
@@ -398,14 +463,14 @@ async def test_every_fact_is_of_the_moment_the_snapshot_began(
         times.append(NOW)
         return NOW
 
-    found = await decide_operation(committing_sessionmaker, world.turn, OPERATION, clock=clock)
+    found = await decide_operation(committing_sessionmaker, *world.who, OPERATION, clock=clock)
 
     assert isinstance(found, Placed), found
     assert found.release.facts_generation == before.generation
     assert rule_for(found, "tools/delete") is None
     assert len(times) == 1
     monkeypatch.undo()
-    assert isinstance(await _decide(committing_sessionmaker, world.turn), Off)
+    assert isinstance(await _decide(committing_sessionmaker, world.who), Off)
 
 
 async def test_a_switch_turned_off_before_the_snapshot_is_off(
@@ -429,7 +494,7 @@ async def test_a_switch_turned_off_before_the_snapshot_is_off(
         return seen[-1]
 
     monkeypatch.setattr(place_decision, "spaces_on", then_off)
-    assert await _decide(committing_sessionmaker, world.turn) == Off(world.turn, OPERATION)
+    assert await _decide(committing_sessionmaker, world.who) == Off(world.turn, OPERATION)
     assert seen == [True, False]
 
 
@@ -446,7 +511,7 @@ async def test_the_own_dm_comparison_holds_own_dm_reach(
         return decide(facts, call)
 
     monkeypatch.setattr(spaces, "decide", spy)
-    found = await _decide(committing_sessionmaker, world.turn)
+    found = await _decide(committing_sessionmaker, world.who)
 
     assert isinstance(found, Placed) and found.own is not None, found
     own = [c for c in calls if c.path == ("turn", "discord", "dm")]
@@ -464,10 +529,10 @@ async def test_a_room_whose_facts_went_stale_is_unplaced_for_now_and_placed_once
     await _on(committing_sessionmaker, world)
     later = NOW + timedelta(minutes=10)
 
-    stale = await _decide(committing_sessionmaker, world.turn, at=later)
+    stale = await _decide(committing_sessionmaker, world.who, at=later)
     async with committing_sessionmaker.begin() as s:
         await _facts(s, world.tenant_id, later)
-    fresh = await _decide(committing_sessionmaker, world.turn, at=later)
+    fresh = await _decide(committing_sessionmaker, world.who, at=later)
 
     assert isinstance(stale, Unplaced), stale
     assert (stale.reason, stale.established) == (spaces.STALE, False)
@@ -489,11 +554,22 @@ async def test_a_held_call_is_refused_only_when_its_room_s_facts_say_so(
     await _on(committing_sessionmaker, world)
     at = NOW + timedelta(minutes=10) if "stale" in caller else NOW
     held = {
-        "dm held to a stale room": _turn(world.tenant_id, world.account, "dm", held=SMALL),
-        "dm held to an unknown room": _turn(world.tenant_id, world.account, "dm", held="7"),
-        "room held to another room": _turn(world.tenant_id, world.account, held=SMALL),
-        "dm held to a room its person cannot view": _turn(
-            world.tenant_id, world.account, "dm", held=SMALL, asker="730000000000000002"
+        "dm held to a stale room": await _verified(
+            committing_sessionmaker, world.tenant_id, world.account, "dm", held=SMALL
+        ),
+        "dm held to an unknown room": await _verified(
+            committing_sessionmaker, world.tenant_id, world.account, "dm", held="7"
+        ),
+        "room held to another room": await _verified(
+            committing_sessionmaker, world.tenant_id, world.account, held=SMALL
+        ),
+        "dm held to a room its person cannot view": await _verified(
+            committing_sessionmaker,
+            world.tenant_id,
+            world.account,
+            "dm",
+            held=SMALL,
+            asker="730000000000000002",
         ),
     }[caller]
 
@@ -520,7 +596,10 @@ async def test_an_unknown_caller_keeps_the_workspace_space_s_deny_and_ask_only(
         _rule(world.tenant_id, north, "tools/move", "deny"),
     )  # fmt: skip
 
-    found = await _decide(committing_sessionmaker, CallPlace.unknown(world.tenant_id, "discord"))
+    found = await _decide(
+        committing_sessionmaker,
+        await _ended(committing_sessionmaker, world.tenant_id, world.account),
+    )
 
     assert isinstance(found, Unplaced), found
     assert found.established, found
@@ -532,6 +611,7 @@ async def test_unplaced_with_no_workspace_space_keeps_every_named_space_s_deny_a
 ) -> None:
     async with committing_sessionmaker.begin() as s:
         tenant = await make_tenant(s)
+        account = (await make_account(s, tenant=tenant)).id
         await _switch(s, tenant.id, "on")
         await _name_spaces(s, tenant.id)
         north, south = named_space_id(tenant.id, "north"), named_space_id(tenant.id, "south")
@@ -543,7 +623,9 @@ async def test_unplaced_with_no_workspace_space_keeps_every_named_space_s_deny_a
             ]
         )
 
-    found = await _decide(committing_sessionmaker, CallPlace.unknown(tenant.id, "discord"))
+    found = await _decide(
+        committing_sessionmaker, await _ended(committing_sessionmaker, tenant.id, account)
+    )
 
     assert isinstance(found, Unplaced), found
     assert _rules(found) == {("tools/delete", "deny"), ("tools/send", "ask")}
@@ -564,7 +646,10 @@ async def test_a_call_nothing_placed_reaches_no_space_even_where_resolve_place_o
         today = await resolve_place(s, unknown)
     assert today.place.standing is not None and today.place.standing.spaces == (WORKSPACE,)
 
-    found = await _decide(committing_sessionmaker, CallPlace.unknown(world.tenant_id, "discord"))
+    found = await _decide(
+        committing_sessionmaker,
+        await _ended(committing_sessionmaker, world.tenant_id, world.account),
+    )
 
     assert isinstance(found, Unplaced) and found.restrictions == (), found
 
@@ -582,9 +667,15 @@ async def test_a_dm_held_to_a_room_takes_that_room_s_rules(
         _rule(world.tenant_id, world.workspace, "tools/delete", "deny", room=GENERAL),
     )  # fmt: skip
 
-    alone = await _decide(committing_sessionmaker, _turn(world.tenant_id, world.account, "dm"))
+    alone = await _decide(
+        committing_sessionmaker,
+        await _verified(committing_sessionmaker, world.tenant_id, world.account, "dm"),
+    )
     found = await _decide(
-        committing_sessionmaker, _turn(world.tenant_id, world.account, "dm", held=GENERAL)
+        committing_sessionmaker,
+        await _verified(
+            committing_sessionmaker, world.tenant_id, world.account, "dm", held=GENERAL
+        ),
     )
 
     assert isinstance(alone, Placed) and isinstance(found, Placed), (alone, found)
@@ -614,10 +705,15 @@ async def test_an_agent_s_own_rule_no_space_holds_yet_narrows_everywhere(
         _rule(world.tenant_id, None, "tools/move", "deny", agent="agent_b"),
     )  # fmt: skip
 
-    placed = await _decide(committing_sessionmaker, world.turn)
-    nowhere = await _decide(committing_sessionmaker, CallPlace.unknown(world.tenant_id, "discord"))
+    placed = await _decide(committing_sessionmaker, world.who)
+    nowhere = await _decide(
+        committing_sessionmaker,
+        await _ended(committing_sessionmaker, world.tenant_id, world.account),
+    )
     other = await _decide(
-        committing_sessionmaker, world.turn, dataclasses.replace(OPERATION, agent="agent_c")
+        committing_sessionmaker,
+        await _verified(committing_sessionmaker, world.tenant_id, world.account, agent="agent_c"),
+        dataclasses.replace(OPERATION, agent="agent_c"),
     )
 
     assert isinstance(placed, Placed) and isinstance(nowhere, Unplaced), (placed, nowhere)
@@ -625,6 +721,16 @@ async def test_an_agent_s_own_rule_no_space_holds_yet_narrows_everywhere(
         assert _rules(found) == {("tools/delete", "deny"), ("tools/send", "ask")}
     assert isinstance(other, Placed), other
     assert _rules(other) == {("tools/delete", "allow")}
+
+
+async def test_an_operation_of_another_agent_than_the_verified_caller_s_is_refused(
+    world: World, committing_sessionmaker: Sessions
+) -> None:
+    """The relay builds the operation from the verified caller alone; one of another agent
+    is a programming error, never a decision."""
+    await _on(committing_sessionmaker, world)
+    with pytest.raises(ValueError, match="verified caller"):
+        await _decide(committing_sessionmaker, world.who, dataclasses.replace(OPERATION, agent="b"))
 
 
 async def test_a_renamed_tool_s_new_row_hides_its_old_one_before_anything_is_dropped(
@@ -641,13 +747,13 @@ async def test_a_renamed_tool_s_new_row_hides_its_old_one_before_anything_is_dro
         world,
         _rule(world.tenant_id, world.workspace, old_key, "deny", url=daimon),
     )
-    nowhere = CallPlace.unknown(world.tenant_id, "discord")
+    nowhere = await _ended(committing_sessionmaker, world.tenant_id, world.account)
 
-    kept = await _decide(committing_sessionmaker, world.turn, operation)
+    kept = await _decide(committing_sessionmaker, world.who, operation)
     kept_nowhere = await _decide(committing_sessionmaker, nowhere, operation)
     async with committing_sessionmaker.begin() as s:
         s.add(_rule(world.tenant_id, world.workspace, new_key, None, url=daimon))
-    cleared = await _decide(committing_sessionmaker, world.turn, operation)
+    cleared = await _decide(committing_sessionmaker, world.who, operation)
     cleared_nowhere = await _decide(committing_sessionmaker, nowhere, operation)
 
     for found in (kept, kept_nowhere):
@@ -675,7 +781,7 @@ async def test_rules_are_of_the_operation_s_server_alone(
         _rule(world.tenant_id, world.workspace, "tools/read", "deny", url=other),
         _rule(world.tenant_id, world.workspace, "other/move", "deny", url=other),
     )  # fmt: skip
-    found = await _decide(committing_sessionmaker, world.turn)
+    found = await _decide(committing_sessionmaker, world.who)
     assert isinstance(found, Placed), found
     assert _rules(found) == {("tools/delete", "deny"), ("tools/send", "ask")}
     assert rule_for(found, "tools/delete") == Restriction("tools/delete", "deny", "chat")
@@ -691,7 +797,7 @@ async def test_an_unreadable_policy_is_unreadable_and_not_retryable(
     async with committing_sessionmaker.begin() as s:
         s.add(TenantAccessPolicyRecord(tenant_id=world.tenant_id, policy={"spaces": "not a map"}))
 
-    found = await _decide(committing_sessionmaker, world.turn)
+    found = await _decide(committing_sessionmaker, world.who)
 
     assert found == Unreadable(world.turn, OPERATION, "policy", retryable=False)
 
@@ -730,8 +836,8 @@ async def test_a_refusal_at_checkout_is_unreadable_and_the_next_read_recovers(
 
     _connecting(engine, connect)
     try:
-        found = await _decide(async_sessionmaker(engine), world.turn)
-        again = await _decide(async_sessionmaker(engine), world.turn)
+        found = await _decide(async_sessionmaker(engine), world.who)
+        again = await _decide(async_sessionmaker(engine), world.who)
     finally:
         await engine.dispose()
     assert found == Unreadable(world.turn, OPERATION, "switch", retryable=True)
@@ -772,7 +878,7 @@ async def test_a_switch_row_held_for_update_is_read_as_committed(
              "AND key = 'spaces'"),
         {"t": world.tenant_id},
     )  # fmt: skip
-    found = await _decide(committing_sessionmaker, world.turn)
+    found = await _decide(committing_sessionmaker, world.who)
     await locker.rollback()
     assert found == Off(world.turn, OPERATION)
 
@@ -835,13 +941,13 @@ async def test_a_switch_statement_the_database_ends_is_unreadable_and_leaves_not
         if held == "table locked":
             await _lock(locker)
         async with asyncio.timeout(5):  # a guard only: the database ends it at the limit
-            found = await _decide(db_session_factory, world.turn)
+            found = await _decide(db_session_factory, world.who)
     await locker.rollback()
 
     assert found == Unreadable(world.turn, OPERATION, "switch", retryable=True)
     assert ended == ["57014"], ended
     assert await _connection_state(engine) == before
-    assert await _decide(db_session_factory, world.turn) == Off(world.turn, OPERATION)
+    assert await _decide(db_session_factory, world.who) == Off(world.turn, OPERATION)
     assert await _connection_state(engine) == before
     second = await make_tenant(db_session)
     await db_session.commit()
@@ -861,8 +967,8 @@ async def test_a_full_pool_is_unreadable_at_the_pool_s_timeout_and_the_next_read
     sessions = async_sessionmaker(engine)
     try:
         async with engine.connect():
-            found = await _decide(sessions, world.turn)
-        again = await _decide(sessions, world.turn)
+            found = await _decide(sessions, world.who)
+        again = await _decide(sessions, world.who)
     finally:
         await engine.dispose()
     assert found == Unreadable(world.turn, OPERATION, "switch", retryable=True)
@@ -882,7 +988,7 @@ async def test_a_switch_read_whose_session_fails_as_it_ends_is_unreadable(
 
     monkeypatch.setattr(AsyncSession, "close", failing)
     with capture_logs() as logs:
-        found = await _decide(committing_sessionmaker, world.turn)
+        found = await _decide(committing_sessionmaker, world.who)
     monkeypatch.undo()
     assert found == Unreadable(world.turn, OPERATION, "switch", retryable=True)
     assert [e.get("error_type") for e in logs if e["event"].startswith("place_decision.")] == [
@@ -901,7 +1007,7 @@ async def test_a_caller_cancelled_mid_read_is_cancelled_and_the_next_read_recove
     waited out."""
     monkeypatch.setattr(place_decision, "SWITCH_STATEMENT_TIMEOUT_MS", 30_000)
     await _lock(locker)
-    reading = asyncio.create_task(_decide(committing_sessionmaker, world.turn))
+    reading = asyncio.create_task(_decide(committing_sessionmaker, world.who))
     async with asyncio.timeout(5):  # until the read waits on the lock
         while not await locker.scalar(
             text("SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = "
@@ -912,7 +1018,7 @@ async def test_a_caller_cancelled_mid_read_is_cancelled_and_the_next_read_recove
     with pytest.raises(asyncio.CancelledError):
         await reading
     await locker.rollback()
-    assert isinstance(await _decide(committing_sessionmaker, world.turn), Off)
+    assert isinstance(await _decide(committing_sessionmaker, world.who), Off)
 
 
 # ---- What a decision is ---------------------------------------------------------------------
@@ -928,8 +1034,11 @@ async def test_a_decision_is_an_ordinary_frozen_value_holding_nothing_to_resolve
         committing_sessionmaker, world,
         _rule(world.tenant_id, world.workspace, "tools/delete", "deny"),
     )  # fmt: skip
-    found = await _decide(committing_sessionmaker, world.turn)
-    nowhere = await _decide(committing_sessionmaker, CallPlace.unknown(world.tenant_id))
+    found = await _decide(committing_sessionmaker, world.who)
+    nowhere = await _decide(
+        committing_sessionmaker,
+        await _ended(committing_sessionmaker, world.tenant_id, world.account),
+    )
     assert isinstance(found, Placed) and isinstance(nowhere, Unplaced), (found, nowhere)
 
     def held(value: object) -> None:

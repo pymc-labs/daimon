@@ -8,6 +8,7 @@ import json
 import ssl
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +34,7 @@ from daimon.adapters.mcp.identity_relay import (
     build_relay_clients,
 )
 from daimon.adapters.mcp.tools import _session_gate
+from daimon.core import caller
 from daimon.core.agent_chat_requester import EarlierTurn, record_driver
 from daimon.core.config import SignedIdentityServer
 from daimon.core.continuity.continuation import ContinuationRequest
@@ -309,6 +311,7 @@ def _relay(
     anthropic: AsyncAnthropic | None = None,
     turn_wait: TurnWait = QUICK,
     world: FakeWorld | None = None,
+    clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
 ) -> httpx.AsyncClient:
     app = Starlette()
     app.add_route(
@@ -323,7 +326,7 @@ def _relay(
             clients={
                 server.name: httpx.AsyncClient(transport=httpx.MockTransport(upstream.handle))
             },
-            clock=lambda: dt.datetime.now(dt.UTC),
+            clock=clock,
             turn_wait=turn_wait,
             world=world,
         ),
@@ -672,7 +675,7 @@ async def test_the_wait_for_a_turn_is_bounded_and_ends_in_a_retry(
         async def stalled(*_: object, **__: object) -> None:
             await asyncio.Event().wait()
 
-        monkeypatch.setattr(identity_relay, "get_thread_session_by_id", stalled)
+        monkeypatch.setattr(caller, "get_thread_session_by_id", stalled)
     upstream = _Upstream()
     async with _relay(db_session_factory, upstream, generate_signing_key()) as client:
         started = time.monotonic()

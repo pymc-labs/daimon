@@ -852,11 +852,23 @@ async def record_delivery_session(
     return stored == session_id
 
 
-async def watch_seed(
+@dataclass(frozen=True, slots=True)
+class WatchRun:
+    """A watch that still runs a wake, and the firing that queued it (`watch_runs`)."""
+
+    watch: WatchRow
+    firing: WatchFiringRow
+
+
+async def watch_runs(
     session: AsyncSession, wake: TaskContinuationRow, *, now: datetime
-) -> str | None:
-    """Recheck registration on every dispatch. Live policy/spend is checked by admission.
-    Raises `WatchFeatureUnreadable` when the feature read fails; the caller retries."""
+) -> WatchRun | None:
+    """The watch and firing behind `wake`, while the watch still runs it at `now` in the place
+    the wake names: active, unexpired and enabled; the wake's reason, workspace, owner, agent,
+    room and thread the watch's (a new-thread fire's own thread included); the owner still
+    the account that registered it; the firing of the watch's current revision, not older
+    than a week; its source still live. None otherwise. Raises `WatchFeatureUnreadable` when
+    the feature read fails; the caller retries."""
     firing = await get_firing(session, wake.idempotency_key)
     if firing is None:
         return None
@@ -952,6 +964,18 @@ async def watch_seed(
             or live.channel_id != watch.parent_channel_id
         ):
             return None
+    return WatchRun(watch, firing)
+
+
+async def watch_seed(
+    session: AsyncSession, wake: TaskContinuationRow, *, now: datetime
+) -> str | None:
+    """Recheck registration on every dispatch (`watch_runs`). Live policy/spend is checked by
+    admission. Raises `WatchFeatureUnreadable` when the feature read fails; the caller retries."""
+    run = await watch_runs(session, wake, now=now)
+    if run is None:
+        return None
+    watch, firing = run.watch, run.firing
     if len(firing.events) > 20:
         return None
     # Quote-heavy payloads escape again here; keep the newest events within the

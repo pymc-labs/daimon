@@ -21,6 +21,7 @@ from daimon.core import place_decision
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.call_place import CallPlace
+from daimon.core.caller import VerifiedCaller
 from daimon.core.channel_visibility import DISCORD_READ_HISTORY, DISCORD_VIEW_CHANNEL
 from daimon.core.config import SignedIdentityServer
 from daimon.core.mcp_identity import (
@@ -40,7 +41,7 @@ from daimon.core.stores.discord_raw_facts import (
     RawFacts,
     replace_raw_facts,
 )
-from daimon.core.stores.domain import FeatureTarget, TurnOriginRow
+from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.workspace_members import upsert_member
@@ -549,7 +550,7 @@ async def test_a_person_s_own_turn_on_discord_is_signed_from_the_spaces_decision
 
 def test_an_operation_is_named_as_the_agent_mounts_it() -> None:
     """The whole tool name, under the relay URL the agent mounts the server at."""
-    origin = cast(TurnOriginRow, SimpleNamespace(responder_ma_agent_id="agent_a"))
+    origin = cast(VerifiedCaller, SimpleNamespace(agent="agent_a"))
     tool = "t" * 70
     call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool}}
     found = identity_relay._operation(origin, SERVER, "https://d.test/mcp", call)
@@ -605,20 +606,26 @@ async def test_a_failed_switch_read_signs_a_person_s_discord_room_contained_and_
         assert after == {k: v for k, v in read[token].items() if k not in stable}
 
 
-async def test_a_turn_that_is_not_a_person_s_own_running_one_reads_no_switch(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(("switch", "room"), [("off", "team"), ("on", "contained")])
+async def test_a_turn_no_person_s_message_started_is_decided_where_on(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    switch: str,
+    room: str,
 ) -> None:
-    """A turn no person's message started (a continuation, a timer) keeps today's claim,
-    whatever the switch: every read of it would fail here."""
+    """A turn no person's message started (a continuation on a server that signs no wakes)
+    signs its own room from the one decision too: Off keeps today's claim, and where the
+    decision's reads fail it is `contained`, never today's room."""
     person = await _person(db_session_factory)
-    await _spaces(db_session_factory, person, "on")
+    await _spaces(db_session_factory, person, switch)
     token, _ = await _chat_session(db_session_factory, person, "chan-1", human=False)
 
     async def refused(*_: object) -> bool:
         raise asyncpg.TargetServerAttributeNotMatched("no primary server")
 
-    monkeypatch.setattr(place_decision, "spaces_on", refused)
-    assert await _room(db_session_factory, token) == ["team"]
+    if switch == "on":
+        monkeypatch.setattr(place_decision, "raw_facts_in", refused)
+    assert await _room(db_session_factory, token) == [room]
 
 
 async def test_the_decision_is_of_the_turn_that_holds_the_session_now(
@@ -626,8 +633,9 @@ async def test_the_decision_is_of_the_turn_that_holds_the_session_now(
 ) -> None:
     """Discord's facts make `chan-1` a team room; the room facts today's claim reads call it
     narrow. The person's turn is decided. Its grant moves to a turn no message started while
-    the switch is being read: that call is still the turn it was verified as, and the next
-    call is the new turn's, with today's claim."""
+    the switch is being read: checked again in the snapshot, that call's turn is not the one
+    it was verified as, so it is placed nowhere (`contained`) and never takes the new turn's
+    place. The next call is the new turn's, decided as its own."""
     person = await _person(db_session_factory)
     await _spaces(db_session_factory, person, "on", room=NARROW)
     token, _ = await _chat_session(db_session_factory, person, "chan-1", grant="g-1")
@@ -641,7 +649,7 @@ async def test_the_decision_is_of_the_turn_that_holds_the_session_now(
 
     monkeypatch.setattr(place_decision, "spaces_on", moved_while_read)
     during = await _room(db_session_factory, token)
-    assert (during, await _room(db_session_factory, token)) == (["team"], ["narrow"])
+    assert (during, await _room(db_session_factory, token)) == (["contained"], ["team"])
 
 
 async def test_a_decision_made_outside_the_relay_changes_no_claim(

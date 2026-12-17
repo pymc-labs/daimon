@@ -19,8 +19,11 @@ On, every fact is read in one read-only REPEATABLE READ transaction: the switch 
 Discord server's raw facts, the access policy with its revision, the hold mode with its room
 facts, the Space ids, the tool rules and, for a caller off Discord, their linked Discord
 account; on Discord the person's Discord id is the one the entry point verified. The clock
-is read once, after the switch. The caller is the evidence its entry point verified
-(`CallPlace`); the decision does not read who is calling a second time.
+is read once, after the switch. The caller is the one the relay verified
+(`daimon.core.caller.verify_caller`); inside the snapshot, at that one clock, the same check
+runs again bound to it, for the same turn, fire and destination. A binding that changed since
+places the call nowhere (`Unplaced`, established); a check that cannot be read is
+`Unreadable`. Neither takes the place the change points to.
 
 Each state is an ordinary frozen record of tuples, strings, numbers and enums: none holds a
 mapping, a `space_access.Place` or anything else a key or sign-in could be resolved from. A
@@ -40,6 +43,13 @@ from typing import Any, Final, Literal
 import structlog
 from daimon.core import spaces
 from daimon.core.call_place import CallPlace
+from daimon.core.caller import (
+    ReadFailed,
+    RelayEvidence,
+    VerifiedCaller,
+    place_of,
+    verify_caller,
+)
 from daimon.core.space_access import (
     NoRoom,
     Place,
@@ -272,31 +282,36 @@ def rule_for(decision: Placed | Unplaced, tool_key: str) -> Restriction | None:
 
 async def decide_operation(
     sessions: async_sessionmaker[AsyncSession],
-    caller: CallPlace,
+    evidence: RelayEvidence,
+    caller: VerifiedCaller,
     operation: Operation,
     *,
     clock: Callable[[], datetime],
 ) -> PlaceDecision:
-    """The one decision for `operation` by `caller`. The switch is read once; only On reads
-    more, in a snapshot of its own. Both read on connections of their own (`_own_factory`).
-    Any failure of a read, its checkout and cleanup included, is `Unreadable`, never Off; a
-    cancelled caller is cancelled."""
+    """The one decision for `operation` by `caller`, whom `verify_caller` verified from
+    `evidence`. The switch is read once; only On reads more, in a snapshot of its own, where
+    the caller is verified again, bound to `caller`, at the snapshot's one clock. Both read
+    on connections of their own (`_own_factory`). Any failure of a read, its checkout and
+    cleanup included, is `Unreadable`, never Off; a cancelled caller is cancelled."""
+    if operation.agent != caller.agent:
+        raise ValueError("an operation is of the verified caller's own agent")
+    place = place_of(evidence, caller)
     own = _own_factory(sessions)
     try:
-        on = await _switch_on(own, caller.tenant_id)
+        on = await _switch_on(own, place.tenant_id)
     except Exception as err:  # boundary: any failure of the switch read is Unreadable, never Off
         log.warning("place_decision.switch_unreadable", error_type=type(err).__name__)
-        return Unreadable(caller, operation, "switch", retryable=True)
+        return Unreadable(place, operation, "switch", retryable=True)
     if not on:
-        return Off(caller, operation)
+        return Off(place, operation)
     try:
         async with _snapshot(own) as session:
-            return await _decide_on(session, caller, operation, clock)
+            return await _decide_on(session, evidence, caller, place, operation, clock)
     except AccessPolicyUnreadable:
-        return Unreadable(caller, operation, "policy", retryable=False)
+        return Unreadable(place, operation, "policy", retryable=False)
     except Exception as err:  # boundary: any failure of the snapshot is Unreadable, never a place
         log.warning("place_decision.snapshot_unreadable", error_type=type(err).__name__)
-        return Unreadable(caller, operation, "snapshot", retryable=True)
+        return Unreadable(place, operation, "snapshot", retryable=True)
 
 
 def _own_factory(sessions: async_sessionmaker[AsyncSession]) -> async_sessionmaker[AsyncSession]:
@@ -329,6 +344,8 @@ async def _snapshot(sessions: async_sessionmaker[AsyncSession]) -> AsyncIterator
 
 async def _decide_on(
     session: AsyncSession,
+    evidence: RelayEvidence,
+    verified: VerifiedCaller,
     caller: CallPlace,
     operation: Operation,
     clock: Callable[[], datetime],
@@ -337,6 +354,14 @@ async def _decide_on(
     if not await spaces_on(session, tenant_id):  # turned Off since the first read
         return Off(caller, operation)
     now = clock()
+    # The caller again, bound to the first answer, at this one clock: a binding changed since
+    # places the call nowhere, and never where the change points.
+    again = await verify_caller(session, evidence, now=now, bound=verified)
+    if isinstance(again, ReadFailed):
+        log.warning("place_decision.caller_unreadable", reason=again.reason)
+        return Unreadable(caller, operation, "snapshot", retryable=True)
+    if not isinstance(again, VerifiedCaller):
+        return await _unplaced(session, caller, operation, again.reason)
     # An unknown place reads no room: `decide` finds it nowhere, whatever the facts say.
     raw = await raw_facts_in(session, tenant_id) if caller.known else None
     policy, base = await load_access_policy_and_revision(session, tenant_id=tenant_id)
@@ -365,22 +390,17 @@ async def _decide_on(
         raise AccessPolicyUnreadable(tenant_id=tenant_id)
     workspace = spaces_from(await space_ids(session, tenant_id=tenant_id), policy, on=True)
     room = _effective_room(caller)
-    place = Place(
-        tenant_id,
-        caller.platform,
-        Room.of(room, caller.platform) if room else NoRoom(caller.kind or "no place"),
-        caller.person,
-        known=caller.known,
-    )
+    place = _place(caller)
     kind = found.place
     if kind == "unknown":
-        nowhere = replace(place, standing=Standing((), found.reason), outside_room=True)
         return Unplaced(
             caller,
             operation,
             found.reason,
             established=found.reason not in _FOR_NOW,
-            restrictions=await _restrictions(session, nowhere, workspace, operation),
+            restrictions=await _restrictions(
+                session, _nowhere(place, found.reason), workspace, operation
+            ),
         )
     return Placed(
         caller,
@@ -396,6 +416,40 @@ async def _decide_on(
         await _restrictions(session, place.decided(found), workspace, operation),
         Release(base.rev, None if raw is None else raw.generation),
         found.reason,
+    )
+
+
+def _place(caller: CallPlace) -> Place:
+    room = _effective_room(caller)
+    return Place(
+        caller.tenant_id,
+        caller.platform,
+        Room.of(room, caller.platform) if room else NoRoom(caller.kind or "no place"),
+        caller.person,
+        known=caller.known,
+    )
+
+
+def _nowhere(place: Place, reason: str) -> Place:
+    """`place` where nothing is open: only rules that narrow hold there."""
+    return replace(place, standing=Standing((), reason), outside_room=True)
+
+
+async def _unplaced(
+    session: AsyncSession, caller: CallPlace, operation: Operation, reason: str
+) -> Unplaced:
+    """A caller whose binding changed since it was verified: nowhere, established, with the
+    rules that narrow where it was verified to be."""
+    policy, _ = await load_access_policy_and_revision(session, tenant_id=caller.tenant_id)
+    workspace = spaces_from(await space_ids(session, tenant_id=caller.tenant_id), policy, on=True)
+    return Unplaced(
+        caller,
+        operation,
+        reason,
+        established=True,
+        restrictions=await _restrictions(
+            session, _nowhere(_place(caller), reason), workspace, operation
+        ),
     )
 
 

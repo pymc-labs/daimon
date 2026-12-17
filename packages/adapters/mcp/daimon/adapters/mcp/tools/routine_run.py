@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -54,7 +54,9 @@ async def _report_routine_problem_impl(
     if routine_id is None or execution_id is None:
         raise ToolError(_NOT_A_RUN)
     async with runtime.session_factory() as session:
-        live = await execution_is_active(session, auth.tenant_id, routine_id, execution_id)
+        live = await execution_is_active(
+            session, auth.tenant_id, routine_id, execution_id, now=datetime.now(UTC)
+        )
         row = await get_routine(session, routine_id, tenant_id=auth.tenant_id) if live else None
     if row is None:
         raise ToolError(_NOT_A_RUN)
