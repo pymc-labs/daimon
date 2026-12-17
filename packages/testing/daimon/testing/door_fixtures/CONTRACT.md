@@ -464,8 +464,7 @@ Each of these is the server's to keep; the package's checks are those of section
   tool that acts as the person in another service refuses, and the other tools run.
 - That `all_readers_internal` false closes the room, or that true opens anything. False
   closes only what the server keeps for rooms where every reader is staff.
-- That `reader_emails` or `github_id` grants anything. Both are reserved, and Daimon sends null
-  (section 3).
+- That `reader_emails` or `github_id` grants anything by itself. Both are reserved (section 3).
 - That a caller names a person. A personal result requires a verified person and their private
   place. An eligible observer or unattended private read names that person. A live shared read
   with `own` may check private access for comparison and release only the withholding Boolean.
@@ -606,20 +605,37 @@ None of this is in Daimon yet. Each item lands with a written change to this fil
     execution. The card belongs to the run that asked for it, is consumed once in that run, and
     resumes that run after approval.
   - The caller's email only with imported evidence that passes section 3's rule, else two
-    nulls; `github_id` null; `reader_emails` null.
+    nulls; `reader_emails` null.
   - Each Space's real settings for this server and the asker's standing, `policy_rev` as
     decided, `public_only` for established Discord history with authorized rooms and known
     exclusions; `closed` otherwise, including empty and unavailable history. Preserve
     limited-parent and limited-thread exclusions even without current metadata, and every explicit
-    exclusion in `closed_threads`. `own` comes from the asker's real
+    exclusion in `closed_threads`. Every thread needs independently established evidence connecting
+    that exact thread to an authorized parent in the same workspace. The server may use its recorded
+    relationship or another authoritative relationship available to it. An entry in `open_threads`
+    establishes public type, not parentage, and supplies no parent id. If no authoritative
+    relationship establishes the parent, keep the thread closed; never infer it from the only
+    listed room or an unrelated call's destination. An unlisted thread additionally needs positive
+    public-type and matching-parent evidence from the copy. Explicit closure, private evidence and
+    contradictions always win. Apply this identically to the room and `own` scopes. `own` comes from
+    the asker's real
     direct-message decision (null when the route does not take part or the comparison failed),
     and `private_coverage` chosen `unsupported`, then `unlinked`, then `stale`, else `checked`.
     Member standing takes precedence when membership and guest access both apply. A guest's
-    access is pinned to the room for which it was verified. Failed identity lookup is an
-    unreadable decision, never an absent identity. Pending erasure cannot be treated as an
-    ordinary personal read. Stale private chat history gives `private_coverage: "stale"` only
+    access is pinned to the room for which it was verified. Stale private chat history gives
+    `private_coverage: "stale"` only
     after the private destination is established; failure to read the decision is `unreadable`.
     Apply the same history rule in the room and `own` scopes.
+  - Identity lookup and pending erasure have these distinct consequences:
+
+    | Condition | First sender's rule |
+    |---|---|
+    | Successful lookup establishes no eligible email evidence | Send two null email fields. Continue with independently established authority. |
+    | Required identity lookup fails | Stop the affected call before signing or dispatch. Return an unavailable decision, retryable for a transient lookup failure. Never substitute absent identity, anonymous authority or stale private coverage. If represented by the existing unreadable-place mechanism, use `place_unreadable` with the corresponding retryability. |
+    | Erasure pending | Refuse personal signing and any ordinary call that would name that person. No automatic retry of the personal call, new sign-in, link or release of personal results while pending. Continue the separate erasure protocol. Independently authorized anonymous room work may continue. |
+
+    A failed lookup during release also discards the affected read result. Neither condition
+    permits a blind repeat of an already dispatched write.
   - The examples are then regenerated from Daimon's own sender as well.
 - **The entry.** Daimon's settings for a door server: its registered name, its one workspace,
   its tools as reads and writes and the writes that need a person (from the reviewed tool

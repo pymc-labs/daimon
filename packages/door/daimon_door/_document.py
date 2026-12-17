@@ -182,7 +182,7 @@ class Person:
     evidence; one is never set without the other.
 
     `github_id` is reserved: their GitHub account number, in decimal, for a server Daimon
-    authorized to receive it. Daimon sends null, which grants nothing."""
+    authorized to receive it. The field grants nothing by itself."""
 
     account: str
     email: str | None = None
