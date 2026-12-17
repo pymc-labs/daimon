@@ -549,7 +549,7 @@ async def _watch_report(
     if row is None or row.reason != "watch_report":
         return None
     if not _runs_for(row, e, origin, now=now):
-        return Invalid("the watch report no longer runs this turn")
+        return Invalid("the watch report no longer runs here")
     firing = await watches.get_firing(session, row.idempotency_key)
     watch = None if firing is None else await watches.get_watch(session, firing.watch_id)
     mapping = await get_thread_session_by_id(session, id=b.session_key)
@@ -562,7 +562,7 @@ async def _watch_report(
         or firing.delivery_session_id != mapping.ma_session_id
         or (run := await _watch(session, row, now=now, strict=strict)) is None
     ):
-        return Invalid("the watch does not report to this DM on this session")
+        return Invalid("the watch no longer reports to this DM")
     return _caller(
         e,
         "watch_report",
@@ -601,7 +601,7 @@ async def _continuation(
     if row is None:
         return None
     if not _runs_for(row, e, origin, now=now) or row.parent_channel_id != origin.parent_channel_id:
-        return Invalid("the continuation no longer runs this turn")
+        return Invalid("the continuation no longer runs here")
     revision: str | None = None
     if row.thread_id != thread:
         if row.reason != "watch_report":
@@ -621,7 +621,7 @@ async def _continuation(
         key = e.binding.session_key
         mapping = None if key is None else await get_thread_session_by_id(session, id=key)
         if run is None or mapping is None or run.watch.session_id != mapping.ma_session_id:
-            return Invalid("the watch no longer runs its report on this session")
+            return Invalid("the watch no longer reports in this conversation")
     if e.platform not in ROOM_PLATFORMS:
         return None
     return _caller(
