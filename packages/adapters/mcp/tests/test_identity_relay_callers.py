@@ -465,8 +465,7 @@ async def _send(
                 (
                     await db.execute(
                         sql_text(
-                            "SELECT id::text AS id, owner_external_id, source, source_state, "
-                            "instructions, delivery, status, thread_id, session_id "
+                            "SELECT to_jsonb(watches) - 'created_at' AS row "
                             "FROM watches WHERE source = 'callback'"
                         )
                     )
@@ -487,9 +486,7 @@ async def _send(
                     (
                         await db.execute(
                             sql_text(
-                                "SELECT id::text AS id, watch_id::text AS watch_id, digest, "
-                                "key_id, generation, operation, expires_at::text AS expires_at "
-                                "FROM watch_capabilities"
+                                "SELECT to_jsonb(watch_capabilities) AS row FROM watch_capabilities"
                             )
                         )
                     )
@@ -497,8 +494,8 @@ async def _send(
                     .all()
                 )
             observed_row = {
-                "watch": [dict(row) for row in watch_rows],
-                "capabilities": [dict(row) for row in capabilities],
+                "watch": [row["row"] for row in watch_rows],
+                "capabilities": [row["row"] for row in capabilities],
             }
             assert observed_row == expected_row, "the wake write's stored values changed"
         else:
