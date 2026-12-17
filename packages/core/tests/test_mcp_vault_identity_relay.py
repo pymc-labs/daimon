@@ -256,8 +256,10 @@ async def test_refresh_keeps_a_routines_signed_owner_and_destination(
 
 
 @pytest.mark.usefixtures(fixed_row_ids.__name__)
+@pytest.mark.parametrize("add_destination", [False, True])
 async def test_refresh_keeps_the_binding_and_adds_a_relay_attached_since(
     db_session_factory: async_sessionmaker[AsyncSession],
+    add_destination: bool,
 ) -> None:
     key = uuid.UUID(int=42)
     account_id = await _account(db_session_factory)
@@ -322,15 +324,22 @@ async def test_refresh_keeps_the_binding_and_adds_a_relay_attached_since(
         )
 
     await _refresh(
-        db_session_factory, vault, account_id, agent_id, relay_urls=(RELAY, OTHER),
+        db_session_factory, vault, account_id, agent_id,
+        relay_urls=(RELAY, OTHER) if add_destination else (RELAY,),
         now=current,
     )  # fmt: skip
 
-    renewed, added = vault.by_url(RELAY), vault.by_url(OTHER)
+    renewed = vault.by_url(RELAY)
     assert renewed["auth"]["token"] != old, "a credential near expiry is re-minted"
-    assert added["auth"]["token"] == renewed["auth"]["token"], "the new relay gets the same one"
-    assert _signed(added)[RELAY_CLAIM]["session"] == str(key), "the binding survives a refresh"
-    assert _signed(added)[RELAY_CLAIM]["grant"] == "grant-1", "so does the execution grant"
+    if add_destination:
+        added = vault.by_url(OTHER)
+        assert added["auth"]["token"] == renewed["auth"]["token"], "the new relay gets the same one"
+        assert _signed(added)[RELAY_CLAIM]["session"] == str(key), "the binding survives a refresh"
+        assert _signed(added)[RELAY_CLAIM]["grant"] == "grant-1", "so does the execution grant"
+    else:
+        assert len(vault.creds) == 1, "renewal does not require adding a destination"
+        assert _signed(renewed)[RELAY_CLAIM]["session"] == str(key), "the binding survives renewal"
+        assert _signed(renewed)[RELAY_CLAIM]["grant"] == "grant-1", "so does the execution grant"
 
     signing_key = _PINNED_KEY
     upstream = _WireUpstream()
@@ -341,6 +350,7 @@ async def test_refresh_keeps_the_binding_and_adds_a_relay_attached_since(
         jwt_secret=SECRET,
         clock=lambda: _FIXED_NOW,
         signer=_PinnedSigner(signing_key),
+        expected_wire=[RENEWED_WIRE],
     ) as relay:
         response = await _post(relay, renewed["auth"]["token"], _tool_call())
     assert response.status_code == 200 and len(upstream.requests) == 1, (
