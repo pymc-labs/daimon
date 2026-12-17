@@ -564,12 +564,36 @@ def test_a_rotation_holds_both_keys_and_dropping_the_old_one_refuses_its_tokens(
         door(keys=both)
 
 
-PEM = KEY.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
-JWK = {
-    "kty": "OKP",
-    "crv": "Ed25519",
-    "x": b64(KEY.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)),
+def _pem(key: Ed25519PrivateKey) -> str:
+    return key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
+
+
+def _jwk(key: Ed25519PrivateKey) -> dict[str, str]:
+    raw = key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    return {"kty": "OKP", "crv": "Ed25519", "x": b64(raw)}
+
+
+def _printed(jwk: dict[str, str], pem: str) -> str:
+    """What `daimon mcp identity-public-key` prints: its JWK on a labelled line, then its PEM
+    block. (Its own output is fed to the examples in the MCP adapter's test of them.)"""
+    return f"Public key (JWK): {json.dumps(jwk)}\n{pem}"
+
+
+PEM, JWK = _pem(KEY), _jwk(KEY)
+PRINTED, OTHER_PRINTED = _printed(JWK, PEM), _printed(_jwk(OTHER), _pem(OTHER))
+KEY_FORMS: dict[str, Any] = {
+    "printed": PRINTED,
+    "printed-in-whitespace": f"\n  {PRINTED}\n\n",
+    "printed-twice-for-a-rotation": OTHER_PRINTED + PRINTED,
+    "pem-alone": PEM,
+    "pem-blocks-for-a-rotation": _pem(OTHER) + PEM,
+    "jwk-alone": json.dumps(JWK),
+    "jwk-list": json.dumps([_jwk(OTHER), JWK]),
+    "key-objects": [KEY.public_key()],
 }
+"""Daimon's public keys as a server is given them: the whole output of `daimon mcp
+identity-public-key` (one after another for a rotation), its PEM block alone (or several), its
+JWK alone (or a JSON list of them), or key objects."""
 NOT_KEYS: dict[str, Any] = {
     "not-a-key": "not a key",
     "empty": "",
@@ -585,26 +609,34 @@ NOT_KEYS: dict[str, Any] = {
     "pem-as-object": [PEM],
     "pem-bytes": PEM.encode(),
     "private-key-object": [KEY.public_key(), KEY],
+    "printed-with-two-keys": _printed(_jwk(OTHER), PEM),
+    "text-before-printed": "Public key for the server:\n" + PRINTED,
+    "text-between-printed": PRINTED.replace("\n-----BEGIN", "\nand its PEM:\n-----BEGIN"),
+    "text-after-printed": PRINTED + "done",
+    "printed-without-its-pem": PRINTED.split("\n", 1)[0],
+    "printed-then-another-pem": PRINTED + _pem(OTHER),
+    "printed-with-a-jwk-list": _printed([JWK], PEM),  # type: ignore[arg-type]
 }
 
 
-@pytest.mark.parametrize("keys", NOT_KEYS.values(), ids=NOT_KEYS.keys())
-def test_the_keys_are_read_as_daimon_prints_them_pem_or_jwk(keys: Any) -> None:
-    """PEM blocks one after another, one JWK or a list of JWKs, or Ed25519 public key objects:
-    each held key derived by its raw bytes, whatever label a JWK carries. Anything else, an
-    incomplete or extra part included, keeps the door from being built."""
-    pem = (
-        PEM
-        + OTHER.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
-    )
-    labelled = {**JWK, "kid": "admin-label"}
-    for good in (pem, json.dumps(JWK), json.dumps([labelled])):
-        assert asyncio.run(door(keys=good).token(sign(), TOOL_CALL)).token_id, good
+@pytest.mark.parametrize("keys", KEY_FORMS.values(), ids=KEY_FORMS.keys())
+def test_the_keys_are_read_in_each_form_daimon_prints_them(keys: Any) -> None:
+    """Each held key is derived by its raw bytes, whatever label a JWK carries: the label names
+    no key."""
+    assert asyncio.run(door(keys=keys).token(sign(), TOOL_CALL)).token_id
+    labelled = json.dumps([{**JWK, "kid": "admin-label"}])
     by_label = sign(headers={"kid": "admin-label"})
-    assert refusal(lambda: door(keys=json.dumps([labelled])).token(by_label, TOOL_CALL)) == (
-        "door",
-        "unknown_key",
-    ), "a JWK's own label names no key"
+    labelled_door = door(keys=labelled)
+    assert refusal(lambda: labelled_door.token(by_label, TOOL_CALL)) == ("door", "unknown_key"), (
+        "a label is no key"
+    )
+
+
+@pytest.mark.parametrize("keys", NOT_KEYS.values(), ids=NOT_KEYS.keys())
+def test_any_other_key_text_keeps_the_door_from_being_built(keys: Any) -> None:
+    """Anything but those forms, an incomplete or extra part included, text around the printed
+    output, or a printed JWK and PEM block of two different keys, keeps the door from being
+    built."""
     with pytest.raises(ValueError):
         Door(NAME, keys, workspace=WORKSPACE, spent=MemorySpentIds(), reads=(), writes=())
 

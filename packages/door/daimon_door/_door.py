@@ -183,8 +183,9 @@ class Door:
 
     `name` is the server's one registered name (the token's audience and the document's
     `server`); `workspace` is the one chat workspace it serves (`<platform>:<id>`, the token's
-    `ws`). `keys` are Daimon's public keys: PEM blocks or JWKs as text, or key objects; hold two
-    during a rotation. `spent` keeps each token id once (`SpentIds`). `reads` names every tool of
+    `ws`). `keys` are Daimon's public keys, as key objects or as text: the whole output of
+    `daimon mcp identity-public-key`, its PEM block alone or its JWK alone; hold two during a
+    rotation. `spent` keeps each token id once (`SpentIds`). `reads` names every tool of
     the server that only reads and `writes` every tool that may change something, the same lists
     the server gives Daimon: a tool in neither is refused."""
 
@@ -538,12 +539,21 @@ def _digest(text: str) -> str:
 
 
 _PEM: Final = re.compile(r"-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----", re.S)
+_PRINTED: Final = re.compile(
+    r"Public key \(JWK\): ([^\r\n]*)\r?\n(-----BEGIN PUBLIC KEY-----[^-]*-----END PUBLIC KEY-----)"
+)
+"""One key as `daimon mcp identity-public-key` prints it: its JWK on a labelled line, then its
+PEM block."""
 
 
 def _public_keys(text: str) -> list[object]:
-    """Daimon's public keys as `daimon mcp identity-public-key` prints them: whole PEM blocks one
-    after another with nothing else, or one JWK, or a JSON list of JWKs."""
+    """Daimon's public keys, in one of three forms, with nothing else but whitespace around:
+    the whole output of `daimon mcp identity-public-key`, its JWK line and its PEM block of the
+    same key (one output after another for a rotation); PEM blocks alone, one after another; or
+    a JWK alone, or a JSON list of JWKs."""
     try:
+        if _PRINTED.search(text):
+            return _printed_keys(text)
         if "-----BEGIN" in text:
             if _PEM.sub("", text).strip():
                 raise ValueError("text outside a whole PEM public key")
@@ -558,3 +568,25 @@ def _public_keys(text: str) -> list[object]:
         ]
     except (ValueError, TypeError, KeyError, jwt.PyJWTError):
         raise ValueError("Daimon's public key is not a PEM public key or a JWK") from None
+
+
+def _printed_keys(text: str) -> list[object]:
+    """The keys of whole `identity-public-key` outputs, one after another, whitespace aside: in
+    each, the JWK is one object and it and the PEM block are the same Ed25519 key."""
+    if _PRINTED.sub("", text).strip():
+        raise ValueError("text outside the printed public key")
+    keys: list[object] = []
+    for jwk_text, pem in _PRINTED.findall(text):
+        jwk = strict_json(jwk_text)
+        if not isinstance(jwk, dict):
+            raise ValueError("a JWK is an object")
+        from_jwk = jwt.PyJWK.from_dict(cast("dict[str, object]", jwk), algorithm="EdDSA").key
+        from_pem = load_pem_public_key(pem.encode())
+        if not (
+            isinstance(from_jwk, Ed25519PublicKey)
+            and isinstance(from_pem, Ed25519PublicKey)
+            and _raw(from_jwk) == _raw(from_pem)
+        ):
+            raise ValueError("the printed JWK and PEM block are not one Ed25519 key")
+        keys.append(from_pem)
+    return keys

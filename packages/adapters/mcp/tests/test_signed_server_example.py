@@ -268,11 +268,11 @@ def _plain_own(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
 
 
 def _serve_plain(
-    monkeypatch: pytest.MonkeyPatch, spent: SpentIds | None = None
+    monkeypatch: pytest.MonkeyPatch, spent: SpentIds | None = None, keys: str = PUBLIC_KEY
 ) -> tuple[ModuleType, Serve]:
     """The plain example with its own tools, on `spent` (a fresh store when None)."""
     module = _plain_own(monkeypatch)
-    door = module.make_door(PUBLIC_KEY, spent or MemorySpentIds(lambda: NOW), clock=lambda: NOW)
+    door = module.make_door(keys, spent or MemorySpentIds(lambda: NOW), clock=lambda: NOW)
 
     def serve(requests: Requests) -> list[tuple[int, Any]]:
         return [
@@ -283,22 +283,24 @@ def _serve_plain(
     return module, serve
 
 
-def _fastmcp_own(spent: SpentIds, *extra: Tool) -> tuple[ModuleType, FastMCP]:
+def _fastmcp_own(
+    spent: SpentIds, *extra: Tool, keys: str = PUBLIC_KEY
+) -> tuple[ModuleType, FastMCP]:
     """The FastMCP example with its own tools, and `extra` ones, on `spent`."""
     module = _load("fastmcp_server")
     server = module.behind_the_door(
-        OWN_NAME, PUBLIC_KEY, spent, [*module.TOOLS, *extra],
+        OWN_NAME, keys, spent, [*module.TOOLS, *extra],
         workspace=OWN_WORKSPACE, clock=lambda: NOW,
     )  # fmt: skip
     return module, server
 
 
 def _serve_fastmcp(
-    monkeypatch: pytest.MonkeyPatch, spent: SpentIds | None = None
+    monkeypatch: pytest.MonkeyPatch, spent: SpentIds | None = None, keys: str = PUBLIC_KEY
 ) -> tuple[ModuleType, Serve]:
     """The FastMCP example with its own tools through its real HTTP app, on `spent` (a fresh
     store when None)."""
-    module, server = _fastmcp_own(spent or MemorySpentIds(lambda: NOW))
+    module, server = _fastmcp_own(spent or MemorySpentIds(lambda: NOW), keys=keys)
     return module, lambda requests: _post(server, requests)
 
 
@@ -306,7 +308,25 @@ EXAMPLES_OWN = pytest.mark.parametrize(
     "example", [_serve_plain, _serve_fastmcp], ids=["plain", "fastmcp"]
 )
 """Each example as it serves its own tools."""
-Example = Callable[[pytest.MonkeyPatch], tuple[ModuleType, Serve]]
+Example = Callable[..., tuple[ModuleType, Serve]]
+
+
+@EXAMPLES_OWN
+def test_each_example_starts_from_the_public_key_as_daimon_prints_it(
+    example: Example, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The guide: the key text is what `daimon mcp identity-public-key` prints, pasted whole.
+    That command's own output, its JWK line and its PEM block, starts each example, and a token
+    signed with its key is accepted; the PEM block or the JWK alone are read in the door's own
+    tests."""
+    from daimon.adapters.cli.commands import mcp as mcp_command
+
+    mcp_command._print_identity_key(KEY, with_private=False)  # pyright: ignore[reportPrivateUsage]
+    printed = capsys.readouterr().out
+    assert printed.startswith("Public key (JWK): {") and "-----BEGIN PUBLIC KEY-----" in printed
+    _, serve = example(monkeypatch, keys=printed)
+    assert [status for status, _ in serve(_lifecycle([_token()]))] == [200]
+
 
 OWN_CALLS = [
     ("search_notes", {}, False),

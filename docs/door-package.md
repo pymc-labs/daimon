@@ -51,9 +51,12 @@ if method == "tools/call":
 erasure = await door.erasure(authorization, body)
 ```
 
-`public_key_text` is what `daimon mcp identity-public-key` prints. `workspace` is the one chat
-workspace your server serves. `reads` names every tool that changes nothing and `writes` every
-tool that may change something. A tool in neither list is refused, and no tool may be in both.
+`public_key_text` is Daimon's public key in one of three forms: the whole output of `daimon mcp
+identity-public-key`, its PEM block alone, or its JWK object alone, without its label. During a
+rotation, give both keys: two outputs or two PEM blocks one after another, or a JSON list of the
+two JWKs. `workspace` is the one chat workspace your server serves. `reads` names every tool that
+changes nothing and `writes` every tool that may change something. A tool in neither list is
+refused, and no tool may be in both.
 
 Call `door.token` on every MCP request, including initialization, notifications and tool
 listings. Pass the JSON-RPC method exactly as received, or `""` if you cannot read one. The
