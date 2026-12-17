@@ -1,9 +1,12 @@
 // Integrations: chat installs, GitHub, tool servers and API tokens for Fernhill Labs.
 import { http, HttpResponse, type HttpHandler } from "msw"
 
-import type { ApiToken, Github, Mcp, McpExpiry, Minted, Tokens, Workspaces } from "@/modules/integrations/types"
-import { forbidden, wait } from "./util"
-import { me } from "./world"
+import type {
+  AgentShares, ApiToken, Audience, AudienceOptions, Changes, Connection, ConnectionCall, ConnectionRequest, ConnectionRow, Connections, ConnectionSkill, ConnectionStatus, ConnectionTool,
+  Decision, Github, Mcp, McpExpiry, Minted, NewConnection, Ref, Share, ShareBody, SignIn, SkillsMode, Tokens, Workspaces,
+} from "@/modules/integrations/types"
+import { forbidden, notFound, wait } from "./util"
+import { AGENTS, connectionsMode, me, PEOPLE } from "./world"
 
 const ago = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString()
 const ahead = (d: number) => new Date(Date.now() + d * 86_400_000).toISOString()
@@ -69,7 +72,7 @@ const admin = () => me()?.capabilities.includes("integrations.view")
 const writer = () => me()?.capabilities.includes("integrations.manage")
 let n = 0
 
-export const integrationsHandlers: HttpHandler[] = [
+const tokenHandlers: HttpHandler[] = [
   http.get("/api/integrations/workspaces", async () => { await wait(); return admin() ? HttpResponse.json(workspaces) : forbidden() }),
   http.get("/api/integrations/github", async () => { await wait(); return admin() ? HttpResponse.json(github) : forbidden() }),
   http.get("/api/integrations/mcp", async () => { await wait(); return admin() ? HttpResponse.json(mcp) : forbidden() }),
@@ -101,3 +104,385 @@ export const integrationsHandlers: HttpHandler[] = [
     return new HttpResponse(null, { status: 204 })
   }),
 ]
+
+// Connections ---------------------------------------------------------------------------------------------------
+
+type Rec = {
+  id: string; name: string; url: string; sign_in: SignIn; signed_server: string | null; changes: Changes; requested_changes: Changes | null; skills: SkillsMode
+  paused: boolean; added_by: Ref; created_at: string; key: boolean; shares: Share[]; tools: ConnectionTool[]; skill_list: ConnectionSkill[]
+  knowledge: { uri: string; name: string }[]; agents: string[]; signed_in: Set<string>; calls: Omit<ConnectionCall, "id">[]
+}
+type Req = { id: string; kind: ConnectionRequest["kind"]; connection: string; by: Ref | null; created_at: string; detail: string; share?: string }
+
+const person = (id: string): Ref => ({ id, name: PEOPLE.find((p) => p.id === id)!.name })
+const SPACES: Ref[] = [{ id: "sp_data", name: "Data science" }, { id: "sp_field", name: "Field sales" }]
+/** The spaces each person is in. */
+const IN_SPACE: Record<string, string[]> = { p_priya: ["sp_data"], p_jonas: ["sp_data", "sp_field"], p_maya: ["sp_data"] }
+const tool = (name: string, description: string, suggested: "read" | "change", state: ConnectionTool["state"] = "approved", kind: "read" | "change" | null = suggested): ConnectionTool =>
+  ({ name, description, suggested, kind: state === "waiting" ? null : kind, state })
+let seq = 0
+const share = (audience: Audience, who?: Ref, state: Share["state"] = "approved"): Share => ({
+  id: `sh_${++seq}`, audience, person: audience === "person" ? who! : null, space: audience === "space" ? who! : null, state,
+})
+const call = (h: number, by: string, name: string, outcome: "ran" | "refused" = "ran", reason: string | null = null) => ({ at: ago(h), person: person(by), tool: name, outcome, reason })
+
+const recs: Rec[] = [
+  {
+    id: "cn_docs", name: "Docs search", url: "https://docs.example.com/mcp", sign_in: "none", signed_server: null, changes: "reads", requested_changes: null, skills: "review", paused: false,
+    added_by: person("p_jonas"), created_at: ago(24 * 40), key: false, shares: [share("everyone")],
+    tools: [tool("search_docs", "Search every page of the handbook and return the best matches.", "read"), tool("get_page", "Fetch one page by its path.", "read")],
+    skill_list: [{ uri: "skill://docs/style-guide", name: "Style guide", state: "approved" }, { uri: "skill://docs/release-notes", name: "Release notes", state: "approved" }],
+    knowledge: [{ uri: "docs://handbook", name: "Handbook" }, { uri: "docs://glossary", name: "Glossary" }], agents: ["ag_default"], signed_in: new Set(),
+    calls: [call(0.4, "p_priya", "search_docs"), call(2, "p_jonas", "get_page"), call(5, "p_maya", "search_docs"), call(30, "p_priya", "search_docs")],
+  },
+  {
+    id: "cn_warehouse", name: "Warehouse", url: "https://warehouse.example.com/mcp", sign_in: "signed", signed_server: "warehouse", changes: "ask", requested_changes: null, skills: "review", paused: false,
+    added_by: person("p_maya"), created_at: ago(24 * 18), key: false, shares: [share("space", SPACES[0])],
+    tools: [
+      tool("list_tables", "List the tables the warehouse exposes.", "read"), tool("describe_table", "Columns, types and row counts for one table.", "read"),
+      tool("run_query", "Run a read-only SQL query and return up to 1000 rows.", "read"), tool("refresh_view", "Rebuild a materialized view from its source tables.", "change"),
+      tool("export_csv", "Write a query result to a CSV file and return its link.", "change", "waiting"), tool("drop_table", "Remove a table.", "change", "off"),
+    ],
+    skill_list: [{ uri: "skill://warehouse/dashboards", name: "Dashboards", state: "waiting" }, { uri: "skill://warehouse/sql-style", name: "SQL style", state: "approved" }],
+    knowledge: [{ uri: "wh://schema", name: "Schema reference" }], agents: ["ag_mmm"], signed_in: new Set(),
+    calls: [call(0.2, "p_priya", "run_query"), call(1, "p_priya", "refresh_view", "refused", "Changes ask first"), call(3, "p_jonas", "describe_table"), call(26, "p_priya", "drop_table", "refused", "Switched off")],
+  },
+  {
+    id: "cn_tickets", name: "Ticket tracker", url: "https://tickets.example.com/mcp", sign_in: "person", signed_server: null, changes: "ask", requested_changes: "allowed", skills: "free", paused: false,
+    added_by: person("p_priya"), created_at: ago(24 * 9), key: false, shares: [share("space", SPACES[0]), share("person", person("p_jonas"))],
+    tools: [tool("find_tickets", "Search tickets by text, owner or status.", "read"), tool("open_ticket", "Open a new ticket.", "change"), tool("comment", "Add a comment to a ticket.", "change")],
+    skill_list: [{ uri: "skill://tickets/triage", name: "Triage", state: "approved" }], knowledge: [], agents: [], signed_in: new Set(["p_priya"]),
+    calls: [call(0.9, "p_priya", "find_tickets"), call(8, "p_jonas", "open_ticket")],
+  },
+  {
+    id: "cn_pricing", name: "Pricing notes", url: "https://notes.example.com/mcp", sign_in: "key", signed_server: null, changes: "reads", requested_changes: null, skills: "review", paused: false,
+    added_by: person("p_priya"), created_at: ago(30), key: true, shares: [share("everyone", undefined, "pending")],
+    tools: [tool("get_note", "Read one note by title.", "read", "waiting"), tool("search_notes", "Search all notes.", "read", "waiting"), tool("add_note", "Save a new note.", "change", "waiting")],
+    skill_list: [], knowledge: [{ uri: "notes://index", name: "Index" }], agents: [], signed_in: new Set(), calls: [call(0.5, "p_priya", "search_notes")],
+  },
+  {
+    id: "cn_calendar", name: "Team calendar", url: "https://calendar.example.com/mcp", sign_in: "person", signed_server: null, changes: "reads", requested_changes: null, skills: "review", paused: true,
+    added_by: person("p_jonas"), created_at: ago(24 * 60), key: false, shares: [share("everyone")],
+    tools: [tool("list_events", "Events between two dates.", "read"), tool("find_free_time", "Slots when several people are free.", "read")],
+    skill_list: [], knowledge: [], agents: [], signed_in: new Set(), calls: [call(72, "p_priya", "list_events")],
+  },
+]
+const reqs: Req[] = [
+  { id: "rq_1", kind: "share", connection: "cn_pricing", by: person("p_priya"), created_at: ago(4), detail: "Everyone", share: recs[3]!.shares[0]!.id },
+  { id: "rq_2", kind: "changes", connection: "cn_tickets", by: person("p_priya"), created_at: ago(20), detail: "Changes allowed" },
+  { id: "rq_3", kind: "tools", connection: "cn_warehouse", by: null, created_at: ago(30), detail: "export_csv" },
+  { id: "rq_4", kind: "skills", connection: "cn_warehouse", by: null, created_at: ago(31), detail: "Dashboards" },
+]
+
+const RANK: Record<Changes, number> = { reads: 0, ask: 1, allowed: 2 }
+const AUDIENCE_NAME = (s: Share) => (s.audience === "everyone" ? "Everyone" : (s.person ?? s.space)!.name)
+const find = (id: unknown) => recs.find((r) => r.id === id)
+const approved = (r: Rec) => r.shares.some((s) => s.state === "approved")
+const inSpace = (pid: string, sid: string | undefined) => !!sid && (IN_SPACE[pid] ?? []).includes(sid)
+const reaches = (r: Rec, pid: string) => !r.paused && r.shares.some((s) => s.state === "approved" && (s.audience === "everyone" || s.person?.id === pid || inSpace(pid, s.space?.id)))
+const visible = (r: Rec) => { const m = me()!; return writer() || r.added_by.id === m.id || reaches(r, m.id) }
+const entitled = () => me()?.capabilities.includes("connections.use")
+const openRequest = (r: Rec, kind: Req["kind"], detail: string, by: Ref | null, shareId?: string) =>
+  reqs.unshift({ id: `rq_${++seq}`, kind, connection: r.id, by, created_at: new Date().toISOString(), detail, share: shareId })
+const dropRequests = (r: Rec, kind: Req["kind"]) => { for (let i = reqs.length - 1; i >= 0; i--) if (reqs[i]!.connection === r.id && reqs[i]!.kind === kind) reqs.splice(i, 1) }
+
+/** The first approved share settles the review: waiting tools take their suggested kind and the skills are in. */
+function firstShare(r: Rec, skills?: SkillsMode) {
+  if (skills) r.skills = skills
+  for (const t of r.tools) if (t.state === "waiting") Object.assign(t, { state: "approved", kind: t.suggested })
+  for (const k of r.skill_list) k.state = "approved"
+  dropRequests(r, "tools"); dropRequests(r, "skills")
+}
+function approveShare(r: Rec, s: Share, skills?: SkillsMode) {
+  const first = !approved(r)
+  s.state = "approved"
+  if (first) firstShare(r, skills)
+}
+
+function status(r: Rec): ConnectionStatus {
+  if (r.paused) return "paused"
+  if (approved(r) && (r.tools.some((t) => t.state === "waiting") || r.skill_list.some((k) => k.state === "waiting"))) return "review"
+  return r.shares.some((s) => s.state === "pending") ? "waiting" : "ready"
+}
+const row = (r: Rec): ConnectionRow => ({
+  id: r.id, name: r.name, url: r.url, sign_in: r.sign_in, changes: r.changes, paused: r.paused, status: status(r), shares: r.shares, added_by: r.added_by, mine: r.added_by.id === me()!.id,
+})
+function detail(r: Rec): Connection {
+  const m = me()!
+  const mine = r.added_by.id === m.id
+  const all = writer() || (mine && !approved(r))
+  return {
+    ...row(r), signed_server: r.signed_server, skills: r.skills, created_at: r.created_at, requested_changes: r.requested_changes, has_key: r.key, signed_in: r.signed_in.has(m.id),
+    tools: all ? r.tools : r.tools.filter((t) => t.state === "approved"), skill_list: all ? r.skill_list : r.skill_list.filter((k) => k.state === "approved"),
+    knowledge: r.knowledge, agents: r.agents.map((id) => { const a = AGENTS.find((x) => x.id === id)!; return { id, name: a.name, avatar: a.avatar ?? null } }),
+    can: { edit: !!writer() || mine, resume: !!writer() || (mine && !approved(r)), review: !!writer() },
+  }
+}
+const invalid = (detail: string) => HttpResponse.json({ detail }, { status: 422 })
+const SIGNED = ["warehouse", "finance"]
+
+/** What a freshly added connection lists, so the adder can test it before anyone else sees it. */
+const NEW_TOOLS = [tool("list_items", "List what the server holds.", "read", "waiting"), tool("update_item", "Change one item.", "change", "waiting")]
+
+const agentShares: Record<string, Share[]> = { ag_mmm: [share("space", SPACES[0])], ag_default: [share("everyone")] }
+const refusal = (id: string) => {
+  const name = AGENTS.find((a) => a.id === id)?.name
+  if (id === "ag_review") return `${name} belongs to one channel and cannot be shared.`
+  if (id === "ag_sales") return `${name} is limited to certain roles and cannot be shared.`
+  return null
+}
+
+function addShare(into: Share[], b: ShareBody): Share | Response {
+  const who = b.audience === "person" ? PEOPLE.find((p) => p.id === b.person_id) : b.audience === "space" ? SPACES.find((s) => s.id === b.space_id) : null
+  if (b.audience !== "everyone" && !who) return invalid("Pick who to share with.")
+  const ref = who ? { id: who.id, name: who.name } : undefined
+  if (into.some((s) => s.audience === b.audience && (s.person ?? s.space)?.id === ref?.id)) return invalid("Already shared with that.")
+  const s = share(b.audience, ref, writer() ? "approved" : "pending")
+  into.push(s)
+  return s
+}
+
+const BASE = "/api/integrations/connections"
+const off = () => connectionsMode() === "off" || !entitled()
+
+export const connectionsHandlers: HttpHandler[] = [
+  http.get(BASE, async () => {
+    await wait()
+    if (off()) return forbidden("Ask an admin.")
+    if (connectionsMode() === "error") return HttpResponse.json({ detail: "Connections can't be reached right now." }, { status: 500 })
+    const list = connectionsMode() === "empty" ? [] : recs.filter(visible)
+    const body: Connections = { connections: list.map(row), pending: writer() ? reqs.length : 0, signed_servers: writer() ? SIGNED : [] }
+    return HttpResponse.json(body)
+  }),
+  http.post(BASE, async ({ request }) => {
+    await wait(350)
+    if (off()) return forbidden("Ask an admin.")
+    const b = (await request.json()) as NewConnection
+    if ((b.sign_in === "signed" || b.sign_in === "door") && !writer()) return forbidden("Ask an admin.")
+    if (!b.name.trim()) return invalid("Give it a name.")
+    if (!/^https:\/\/[^\s/]+/.test(b.url)) return invalid("Use an https address.")
+    if (recs.some((r) => r.url === b.url)) return invalid("That address is already a connection.")
+    if ((b.sign_in === "signed" || b.sign_in === "door") && !b.signed_server) return invalid("Pick a signed server.")
+    const m = me()!
+    const r: Rec = {
+      id: `cn_${Date.now()}`, name: b.name.trim(), url: b.url, sign_in: b.sign_in, signed_server: b.signed_server ?? null, changes: "reads", requested_changes: null, skills: "review", paused: false,
+      added_by: { id: m.id, name: m.name }, created_at: new Date().toISOString(), key: false, shares: [], tools: NEW_TOOLS.map((t) => ({ ...t })), skill_list: [], knowledge: [], agents: [], signed_in: new Set(), calls: [],
+    }
+    recs.unshift(r)
+    return HttpResponse.json(detail(r), { status: 201 })
+  }),
+  http.get(`${BASE}/requests`, async () => {
+    await wait()
+    if (!writer()) return forbidden("Ask an admin.")
+    const body: ConnectionRequest[] = reqs.map((q) => {
+      const r = find(q.connection)!
+      return { id: q.id, kind: q.kind, connection: { id: r.id, name: r.name, url: r.url }, requested_by: q.by, created_at: q.created_at, detail: q.detail, first_share: q.kind === "share" && !approved(r) }
+    })
+    return HttpResponse.json(body)
+  }),
+  http.post(`${BASE}/requests/:id/decision`, async ({ params, request }) => {
+    await wait(250)
+    if (!writer()) return forbidden("Ask an admin.")
+    const i = reqs.findIndex((q) => q.id === params.id)
+    if (i < 0) return notFound()
+    const q = reqs[i]!, r = find(q.connection)!
+    const d = (await request.json()) as Decision
+    reqs.splice(i, 1)
+    if (q.kind === "share") {
+      const s = r.shares.find((x) => x.id === q.share)
+      if (s && d.approve) approveShare(r, s, d.skills)
+      else if (s) r.shares.splice(r.shares.indexOf(s), 1)
+    } else if (q.kind === "changes") {
+      if (d.approve && r.requested_changes) r.changes = r.requested_changes
+      r.requested_changes = null
+    } else if (q.kind === "tools") {
+      for (const t of r.tools) if (t.state === "waiting") Object.assign(t, d.approve ? { state: "approved", kind: t.suggested } : { state: "off" })
+    } else {
+      for (const k of r.skill_list) if (k.state === "waiting") k.state = "approved"
+    }
+    return new HttpResponse(null, { status: 204 })
+  }),
+  http.get(`${BASE}/calls`, async ({ request }) => {
+    await wait()
+    if (!writer()) return forbidden("Ask an admin.")
+    const q = new URL(request.url).searchParams
+    const rows = recs.filter((r) => !q.get("connection") || r.id === q.get("connection")).flatMap((r) => r.calls.map((c, i) => ({ ...c, id: `${r.id}_${i}`, connection: r.name })))
+    const body: ConnectionCall[] = rows.filter((c) => !q.get("person") || c.person.id === q.get("person")).sort((a, b) => b.at.localeCompare(a.at)).slice(0, 50)
+    return HttpResponse.json(body)
+  }),
+  http.get(`${BASE}/audience`, async ({ request }) => {
+    await wait(120)
+    if (off()) return forbidden("Ask an admin.")
+    const needle = (new URL(request.url).searchParams.get("q") ?? "").toLowerCase()
+    const body: AudienceOptions = {
+      people: PEOPLE.filter((p) => p.role !== "visitor" && p.name.toLowerCase().includes(needle)).map((p) => ({ id: p.id, name: p.name })),
+      spaces: SPACES.filter((s) => s.name.toLowerCase().includes(needle)),
+    }
+    return HttpResponse.json(body)
+  }),
+  http.get(`${BASE}/:id`, async ({ params }) => {
+    await wait()
+    const r = find(params.id)
+    if (off()) return forbidden("Ask an admin.")
+    return r && visible(r) ? HttpResponse.json(detail(r)) : notFound()
+  }),
+  http.patch(`${BASE}/:id`, async ({ params, request }) => {
+    await wait(250)
+    const r = find(params.id)
+    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
+    if (!detail(r).can.edit) return forbidden("Ask an admin.")
+    const b = (await request.json()) as { changes?: Changes; skills?: SkillsMode }
+    if (b.skills) {
+      if (!writer()) return forbidden("Ask an admin.")
+      r.skills = b.skills
+    }
+    if (b.changes) {
+      if (RANK[b.changes] > RANK[r.changes] && !writer()) {
+        r.requested_changes = b.changes
+        dropRequests(r, "changes")
+        openRequest(r, "changes", { ask: "Changes ask first", allowed: "Changes allowed", reads: "Reads only" }[b.changes], person(me()!.id))
+      } else {
+        r.changes = b.changes
+        r.requested_changes = null
+        dropRequests(r, "changes")
+      }
+    }
+    return HttpResponse.json(detail(r))
+  }),
+  http.delete(`${BASE}/:id`, async ({ params }) => {
+    await wait(250)
+    const r = find(params.id)
+    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
+    if (!detail(r).can.edit) return forbidden("Ask an admin.")
+    recs.splice(recs.indexOf(r), 1)
+    for (let i = reqs.length - 1; i >= 0; i--) if (reqs[i]!.connection === r.id) reqs.splice(i, 1)
+    return new HttpResponse(null, { status: 204 })
+  }),
+  http.put(`${BASE}/:id/key`, async ({ params, request }) => {
+    await wait(300)
+    const r = find(params.id)
+    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
+    if (!detail(r).can.edit) return forbidden("Ask an admin.")
+    const b = (await request.json()) as { key: string }
+    if (!b.key.trim()) return invalid("Paste the key.")
+    r.key = true
+    return new HttpResponse(null, { status: 204 })
+  }),
+  http.post(`${BASE}/:id/pause`, async ({ params }) => {
+    await wait(200)
+    const r = find(params.id)
+    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
+    if (!detail(r).can.edit) return forbidden("Ask an admin.")
+    r.paused = true
+    return HttpResponse.json(detail(r))
+  }),
+  http.post(`${BASE}/:id/resume`, async ({ params }) => {
+    await wait(200)
+    const r = find(params.id)
+    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
+    if (!detail(r).can.resume) return forbidden("Ask an admin.")
+    r.paused = false
+    return HttpResponse.json(detail(r))
+  }),
+  http.post(`${BASE}/:id/shares`, async ({ params, request }) => {
+    await wait(250)
+    const r = find(params.id)
+    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
+    const s = addShare(r.shares, (await request.json()) as ShareBody)
+    if (s instanceof Response) return s
+    if (s.state === "approved") { if (r.shares.filter((x) => x.state === "approved").length === 1) firstShare(r) }
+    else openRequest(r, "share", AUDIENCE_NAME(s), person(me()!.id), s.id)
+    return HttpResponse.json(s, { status: 201 })
+  }),
+  http.delete(`${BASE}/:id/shares/:share`, async ({ params }) => {
+    await wait(200)
+    const r = find(params.id)
+    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
+    const i = r.shares.findIndex((s) => s.id === params.share)
+    if (i < 0) return notFound()
+    r.shares.splice(i, 1)
+    for (let j = reqs.length - 1; j >= 0; j--) if (reqs[j]!.share === params.share) reqs.splice(j, 1)
+    return new HttpResponse(null, { status: 204 })
+  }),
+  http.post(`${BASE}/:id/sign-in`, async ({ params }) => {
+    await wait(300)
+    const r = find(params.id)
+    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
+    r.signed_in.add(me()!.id)
+    return HttpResponse.json({ link: `https://auth.example.com/sign-in/${r.id}` })
+  }),
+  http.delete(`${BASE}/:id/sign-in`, async ({ params }) => {
+    await wait(200)
+    const r = find(params.id)
+    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
+    r.signed_in.delete(me()!.id)
+    return new HttpResponse(null, { status: 204 })
+  }),
+  http.put(`${BASE}/:id/tools/:name`, async ({ params, request }) => {
+    await wait(200)
+    const r = find(params.id)
+    if (off() || !r) return off() ? forbidden("Ask an admin.") : notFound()
+    if (!writer()) return forbidden("Ask an admin.")
+    const t = r.tools.find((x) => x.name === params.name)
+    if (!t) return notFound()
+    const b = (await request.json()) as { kind?: "read" | "change"; state: "approved" | "off" }
+    Object.assign(t, { state: b.state, kind: b.kind ?? t.kind ?? t.suggested })
+    if (!r.tools.some((x) => x.state === "waiting")) dropRequests(r, "tools")
+    return HttpResponse.json(t)
+  }),
+  http.put(`${BASE}/:id/skills/:uri`, async ({ params }) => {
+    await wait(200)
+    const r = find(params.id)
+    if (off() || !r) return off() ? forbidden("Ask an admin.") : notFound()
+    if (!writer()) return forbidden("Ask an admin.")
+    const k = r.skill_list.find((x) => x.uri === decodeURIComponent(String(params.uri)))
+    if (!k) return notFound()
+    k.state = "approved"
+    if (!r.skill_list.some((x) => x.state === "waiting")) dropRequests(r, "skills")
+    return HttpResponse.json(k)
+  }),
+  http.post(`${BASE}/:id/agents`, async ({ params, request }) => {
+    await wait(250)
+    const r = find(params.id)
+    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
+    const b = (await request.json()) as { agent_id: string }
+    const a = AGENTS.find((x) => x.id === b.agent_id)
+    if (!a) return notFound()
+    if ((agentShares[a.id] ?? []).some((s) => s.state === "approved") && !writer()) return forbidden("Ask an admin.")
+    if (!r.agents.includes(a.id)) r.agents.push(a.id)
+    return HttpResponse.json({ id: a.id, name: a.name, avatar: a.avatar ?? null }, { status: 201 })
+  }),
+  http.delete(`${BASE}/:id/agents/:agent`, async ({ params }) => {
+    await wait(200)
+    const r = find(params.id)
+    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
+    r.agents = r.agents.filter((a) => a !== params.agent)
+    return new HttpResponse(null, { status: 204 })
+  }),
+  // Agent shares: who else may use an agent, approved by an admin like a connection's.
+  http.get("/api/agents/:id/shares", async ({ params }) => {
+    await wait()
+    const id = String(params.id)
+    if (off()) return forbidden("Ask an admin.")
+    const body: AgentShares = { shares: agentShares[id] ?? [], refusal: refusal(id) }
+    return HttpResponse.json(body)
+  }),
+  http.post("/api/agents/:id/shares", async ({ params, request }) => {
+    await wait(250)
+    const id = String(params.id)
+    if (off()) return forbidden("Ask an admin.")
+    const no = refusal(id)
+    if (no) return invalid(no)
+    const s = addShare((agentShares[id] ??= []), (await request.json()) as ShareBody)
+    return s instanceof Response ? s : HttpResponse.json(s, { status: 201 })
+  }),
+  http.delete("/api/agents/:id/shares/:share", async ({ params }) => {
+    await wait(200)
+    const id = String(params.id)
+    if (off()) return forbidden("Ask an admin.")
+    agentShares[id] = (agentShares[id] ?? []).filter((s) => s.id !== params.share)
+    return new HttpResponse(null, { status: 204 })
+  }),
+]
+
+export const integrationsHandlers: HttpHandler[] = [...tokenHandlers, ...connectionsHandlers]
