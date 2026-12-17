@@ -1,0 +1,30 @@
+{
+  "description": [
+    "Sign the person in to a connection that asks each person to sign in, or sign them",
+    "out with sign_out. Signing in posts a card in this conversation for the asker alone:",
+    "when they press it, their private sign-in link is shown only to them and works for ten",
+    "minutes. The link never appears in chat. Signing out is done at once and posts",
+    "nothing. Needs an attended conversation."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "connection": {
+        "description": "The connection's handle from list_connections, or its name.",
+        "type": "string"
+      },
+      "origin_context_id": {
+        "type": "string"
+      },
+      "sign_out": {
+        "default": false,
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "origin_context_id",
+      "connection"
+    ],
+    "type": "object"
+  }
+}

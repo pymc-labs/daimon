@@ -1,0 +1,152 @@
+"""Chat tools for the two things that must never pass through a conversation: a connection's
+shared key and a person's sign-in link.
+
+Each posts a card only the asker can use. The key is typed into a private form; the sign-in
+link is shown to the asker alone when they press. The rules (who may set a key, who may sign
+in) are the core's; the Discord press calls them again as whoever pressed.
+"""
+
+from __future__ import annotations
+
+from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools.connections import (
+    Handle,
+    _asker,  # pyright: ignore[reportPrivateUsage]
+    _entry,  # pyright: ignore[reportPrivateUsage]
+)
+from daimon.adapters.mcp.tools.credential_requests import (
+    _REPLY_POINTS_AT_THE_FORM,  # pyright: ignore[reportPrivateUsage]
+    _mint_and_post,  # pyright: ignore[reportPrivateUsage]
+    _require_requestable_platform,  # pyright: ignore[reportPrivateUsage]
+)
+from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
+from daimon.core.connections import calls, keys
+from daimon.core.credential_requests import CredentialRequestKind
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mux_backend import resource_scope
+from daimon.core.mux_compat import retrieve_agent
+from daimon.core.stores.connections import ConnectionRow
+from fastmcp import Context, FastMCP
+from fastmcp.exceptions import ToolError
+
+
+async def _post_form(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    kind: CredentialRequestKind,
+    conn: ConnectionRow,
+    purpose: str,
+    origin_context_id: str | None,
+) -> str:
+    """Post the asker's card for this connection; what to tell them."""
+    requester = _require_requestable_platform(auth)
+    origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
+    if not origin.attended:
+        raise ToolError("Ask for this in your own conversation with me.")
+    ma_agent = await retrieve_agent(
+        runtime.client,
+        origin.responder_ma_agent_id,
+        scope=resource_scope(tenant_id=str(auth.tenant_id)),
+        records=runtime.session_factory,
+    )
+    await _mint_and_post(
+        runtime,
+        auth,
+        kind=kind,
+        # The name is what people read on the button; the exact address finds the connection
+        # again when the card is pressed, never anything typed.
+        target=conn.name,
+        mcp_server_url=conn.url,
+        agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(ma_agent.id)),
+        ma_agent=ma_agent,
+        requester_platform_user_id=requester,
+        agent_name=ma_agent.name,
+        purpose=purpose,
+        channel_id=origin.thread_id,
+        origin=origin,
+        requested_work=None,
+        changes_agent=False,
+    )
+    return _REPLY_POINTS_AT_THE_FORM
+
+
+async def set_connection_key_impl(
+    runtime: McpRuntime, auth: AuthIdentity, *, connection: str, origin_context_id: str | None
+) -> str:
+    deps, actor = await _asker(runtime, auth)
+    conn = (await _entry(deps, actor, connection)).connection
+    if (refusal := keys.key_refusal(actor, conn)) is not None:
+        raise ToolError(refusal.text)
+    return await _post_form(
+        runtime,
+        auth,
+        kind="connection_key",
+        conn=conn,
+        purpose=f"the shared key for {conn.name}",
+        origin_context_id=origin_context_id,
+    )
+
+
+async def sign_in_to_connection_impl(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    connection: str,
+    sign_out: bool,
+    origin_context_id: str | None,
+) -> str:
+    deps, actor = await _asker(runtime, auth)
+    conn = (await _entry(deps, actor, connection)).connection
+    if sign_out:
+        gone = await calls.end_sign_in(deps, actor.person, conn.id)
+        return (
+            f"You are signed out of {conn.name}."
+            if gone
+            else f"You were not signed in to {conn.name}."
+        )
+    if (refusal := await calls.sign_in_refusal(deps, actor, conn.id)) is not None:
+        raise ToolError(refusal.text)
+    return await _post_form(
+        runtime,
+        auth,
+        kind="connection_sign_in",
+        conn=conn,
+        purpose=f"your sign-in to {conn.name}",
+        origin_context_id=origin_context_id,
+    )
+
+
+def register_connection_form_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
+    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    async def set_connection_key(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context, origin_context_id: str, connection: Handle
+    ) -> str:
+        """Ask the person for a connection's shared key. Only the person who added the
+        connection, or an admin, may; the connection must use a shared key. Posts a card in
+        this conversation: only the asker can open its private form, and it expires in 30
+        minutes. The key is typed into that form, never into chat or tool arguments, and
+        everyone who uses the connection through Daimon then uses it. Needs an attended
+        conversation."""
+        return await set_connection_key_impl(
+            runtime, await _auth(ctx), connection=connection, origin_context_id=origin_context_id
+        )
+
+    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    async def sign_in_to_connection(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context, origin_context_id: str, connection: Handle, sign_out: bool = False
+    ) -> str:
+        """Sign the person in to a connection that asks each person to sign in, or sign them
+        out with sign_out. Signing in posts a card in this conversation for the asker alone:
+        when they press it, their private sign-in link is shown only to them and works for ten
+        minutes. The link never appears in chat. Signing out is done at once and posts
+        nothing. Needs an attended conversation."""
+        return await sign_in_to_connection_impl(
+            runtime,
+            await _auth(ctx),
+            connection=connection,
+            sign_out=sign_out,
+            origin_context_id=origin_context_id,
+        )

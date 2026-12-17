@@ -1,0 +1,27 @@
+{
+  "description": [
+    "Ask the person for a connection's shared key. Only the person who added the",
+    "connection, or an admin, may; the connection must use a shared key. Posts a card in",
+    "this conversation: only the asker can open its private form, and it expires in 30",
+    "minutes. The key is typed into that form, never into chat or tool arguments, and",
+    "everyone who uses the connection through Daimon then uses it. Needs an attended",
+    "conversation."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "connection": {
+        "description": "The connection's handle from list_connections, or its name.",
+        "type": "string"
+      },
+      "origin_context_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "origin_context_id",
+      "connection"
+    ],
+    "type": "object"
+  }
+}

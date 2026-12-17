@@ -91,6 +91,7 @@ from daimon.adapters.mcp.tools.channel_rules import register_channel_rule_tools
 from daimon.adapters.mcp.tools.channel_skills import register_channel_skill_tools
 from daimon.adapters.mcp.tools.channels import register_channel_tools
 from daimon.adapters.mcp.tools.cli_token import register_cli_token_tool
+from daimon.adapters.mcp.tools.connection_forms import register_connection_form_tools
 from daimon.adapters.mcp.tools.connections import register_connection_chat_tools
 from daimon.adapters.mcp.tools.credential_requests import register_credential_request_tools
 from daimon.adapters.mcp.tools.credit_reports import register_credit_report_tools
@@ -622,6 +623,7 @@ def create_mcp_app(
     register_credential_request_tools(mcp, runtime)
     register_secret_share_tools(mcp, runtime)
     register_connection_chat_tools(mcp, runtime)
+    register_connection_form_tools(mcp, runtime)
     register_setup_target_tools(mcp, runtime)
     register_task_continuity_tools(mcp, runtime)  # hand off a task / start fresh
     register_helper_tools(mcp, runtime)  # ask helper agents inside this turn

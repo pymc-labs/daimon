@@ -173,6 +173,11 @@ _REPLY_POINTS_AT_THE_FORM = (
 )
 
 
+CONNECTION_KINDS: frozenset[CredentialRequestKind] = frozenset(
+    {"connection_key", "connection_sign_in"}
+)
+
+
 class RequestCredentialResult(BaseModel):
     """Result of minting and posting a credential-request button."""
 
@@ -397,6 +402,7 @@ async def _supersede_live_siblings(
     origin_thread_id: str,
     now: datetime,
     kind: CredentialRequestKind,
+    mcp_server_url: str | None,
 ) -> list[CredentialRequestRow]:
     """Retire every form this person already has open here, and return them.
 
@@ -420,8 +426,13 @@ async def _supersede_live_siblings(
     )
     retired: list[CredentialRequestRow] = []
     for row in live:
-        # A watch key is the person's own, not the agent's: neither kind retires the other.
-        if (row.kind == "watch_credential") != (kind == "watch_credential"):
+        # A watch key and a connection's form are the person's own, not the agent's: none
+        # retires another kind. A connection's form is retired only by one for the same
+        # connection and kind.
+        if row.kind in CONNECTION_KINDS or kind in CONNECTION_KINDS:
+            if (row.kind, row.mcp_server_url) != (kind, mcp_server_url):
+                continue
+        elif (row.kind == "watch_credential") != (kind == "watch_credential"):
             continue
         if await supersede_credential_request(session, token=row.token, now=now) is not None:
             retired.append(row)
@@ -502,6 +513,7 @@ async def _mint_and_post(
             origin_thread_id=origin.thread_id,
             now=now,
             kind=kind,
+            mcp_server_url=mcp_server_url,
         )
         row = await create_credential_request(
             session,
