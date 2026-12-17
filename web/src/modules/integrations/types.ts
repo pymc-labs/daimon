@@ -97,7 +97,9 @@ export type RequestKind = "share" | "changes" | "tools" | "skills"
 export type ConnectionRequest = {
   id: string
   kind: RequestKind
-  connection: { id: string; name: string; url: string }
+  /** Null for a request to share an agent; `agent` names it then, and is null for the rest. */
+  connection: { id: string; name: string; url: string } | null
+  agent: Ref | null
   /** Null when Daimon raised it: new tools and skills. */
   requested_by: Ref | null
   created_at: string

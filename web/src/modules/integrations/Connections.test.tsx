@@ -15,13 +15,13 @@ const row = (id: string, name: string): ConnectionRow => ({
   shares: [], added_by: { id: "p1", name: "Ada" }, mine: true,
 })
 const list: Connections = { connections: [row("docs", "Docs search")], pending: 1, signed_servers: [] }
-const request = { id: "r1", kind: "share", connection: { id: "docs", name: "Docs search", url: "" }, requested_by: null, created_at: new Date().toISOString(), detail: "Everyone", first_share: false }
+const request = { id: "r1", kind: "share", connection: { id: "docs", name: "Docs search", url: "" }, agent: null, requested_by: null, created_at: new Date().toISOString(), detail: "Everyone", first_share: false }
 
-function show(capabilities: Capability[]) {
+function show(capabilities: Capability[], requests: unknown[] = [request]) {
   Element.prototype.scrollIntoView = () => {}
   vi.mocked(api.get).mockImplementation(async (path: string) =>
     (path === "/api/me" ? { capabilities, workspace: { name: "Acme" } }
-      : path.endsWith("/requests") ? [request]
+      : path.endsWith("/requests") ? requests
         : path.endsWith("/connections") ? list : { servers: [] }) as never)
   renderAt("/integrations/mcp", "/integrations/*", <TooltipProvider><Integrations /></TooltipProvider>)
 }
@@ -32,6 +32,11 @@ describe("Connections", () => {
     expect(await screen.findByText("Docs search")).toBeInTheDocument()
     expect(await screen.findByText("Requests (1)")).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Add connection" })).toBeInTheDocument()
+  })
+
+  it("names the agent on a request to share one", async () => {
+    show(["integrations.view", "integrations.manage", "connections.use"], [{ ...request, connection: null, agent: { id: "ag1", name: "Research agent" } }])
+    expect(await screen.findByText("Research agent")).toBeInTheDocument()
   })
 
   it("lists connections for a member without the other tabs", async () => {

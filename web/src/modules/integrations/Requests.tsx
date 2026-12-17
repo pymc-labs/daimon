@@ -35,9 +35,9 @@ export function Requests() {
         </TableHeader>
         <TableBody>
           {rows.map((r) => (
-            <TableRow key={r.id} {...rowProps(() => open(r.connection.id))}>
+            <TableRow key={r.id} {...(r.connection ? rowProps(() => open(r.connection!.id)) : {})}>
               <TableCell>
-                <span className="flex flex-col items-start gap-1 sm:flex-row sm:items-center sm:gap-2"><span className="max-w-full truncate font-medium">{r.connection.name}</span><Pill>{KIND[r.kind]}</Pill></span>
+                <span className="flex flex-col items-start gap-1 sm:flex-row sm:items-center sm:gap-2"><span className="max-w-full truncate font-medium">{(r.connection ?? r.agent)?.name}</span><Pill>{KIND[r.kind]}</Pill></span>
                 <span className="block max-w-36 truncate text-xs text-muted-foreground sm:max-w-sm">{r.detail}</span>
               </TableCell>
               <TableCell className="text-muted-foreground max-sm:hidden">{r.requested_by?.name ?? "Daimon"}</TableCell>

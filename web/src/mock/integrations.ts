@@ -112,7 +112,7 @@ type Rec = {
   paused: boolean; added_by: Ref; created_at: string; key: boolean; shares: Share[]; tools: ConnectionTool[]; skill_list: ConnectionSkill[]
   knowledge: { uri: string; name: string }[]; agents: string[]; signed_in: Set<string>; calls: Omit<ConnectionCall, "id">[]
 }
-type Req = { id: string; kind: ConnectionRequest["kind"]; connection: string; by: Ref | null; created_at: string; detail: string; share?: string }
+type Req = { id: string; kind: ConnectionRequest["kind"]; connection: string | null; agent?: Ref; by: Ref | null; created_at: string; detail: string; share?: string }
 
 const person = (id: string): Ref => ({ id, name: PEOPLE.find((p) => p.id === id)!.name })
 const SPACES: Ref[] = [{ id: "sp_data", name: "Data science" }, { id: "sp_field", name: "Field sales" }]
@@ -275,8 +275,8 @@ export const connectionsHandlers: HttpHandler[] = [
     await wait()
     if (!writer()) return forbidden("Ask an admin.")
     const body: ConnectionRequest[] = reqs.map((q) => {
-      const r = find(q.connection)!
-      return { id: q.id, kind: q.kind, connection: { id: r.id, name: r.name, url: r.url }, requested_by: q.by, created_at: q.created_at, detail: q.detail, first_share: q.kind === "share" && !approved(r) }
+      const r = find(q.connection)
+      return { id: q.id, kind: q.kind, connection: r ? { id: r.id, name: r.name, url: r.url } : null, agent: q.agent ?? null, requested_by: q.by, created_at: q.created_at, detail: q.detail, first_share: !!r && q.kind === "share" && !approved(r) }
     })
     return HttpResponse.json(body)
   }),
@@ -285,10 +285,15 @@ export const connectionsHandlers: HttpHandler[] = [
     if (!writer()) return forbidden("Ask an admin.")
     const i = reqs.findIndex((q) => q.id === params.id)
     if (i < 0) return notFound()
-    const q = reqs[i]!, r = find(q.connection)!
+    const q = reqs[i]!, r = find(q.connection)
     const d = (await request.json()) as Decision
     reqs.splice(i, 1)
-    if (q.kind === "share") {
+    if (!r) {
+      const held = agentShares[q.agent!.id] ?? []
+      const s = held.find((x) => x.id === q.share)
+      if (s && d.approve) s.state = "approved"
+      else if (s) held.splice(held.indexOf(s), 1)
+    } else if (q.kind === "share") {
       const s = r.shares.find((x) => x.id === q.share)
       if (s && d.approve) approveShare(r, s, d.skills)
       else if (s) r.shares.splice(r.shares.indexOf(s), 1)
@@ -474,7 +479,9 @@ export const connectionsHandlers: HttpHandler[] = [
     const no = refusal(id)
     if (no) return invalid(no)
     const s = addShare((agentShares[id] ??= []), (await request.json()) as ShareBody)
-    return s instanceof Response ? s : HttpResponse.json(s, { status: 201 })
+    if (s instanceof Response) return s
+    if (s.state === "pending") reqs.unshift({ id: `rq_${++seq}`, kind: "share", connection: null, agent: { id, name: AGENTS.find((a) => a.id === id)!.name }, by: person(me()!.id), created_at: new Date().toISOString(), detail: AUDIENCE_NAME(s), share: s.id })
+    return HttpResponse.json(s, { status: 201 })
   }),
   http.delete("/api/agents/:id/shares/:share", async ({ params }) => {
     await wait(200)
