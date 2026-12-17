@@ -7,10 +7,13 @@ Run:      SERVER_NAME=tools SERVER_WORKSPACE=discord:<guild id> \\
           SIGNED_SERVER_PUBLIC_KEY='<the public key Daimon gave you>' python fastmcp_server.py
 
 `behind_the_door` is the part to copy. FastMCP's bearer check runs `Door.token` on every request
-(a refusal is its 401), and a middleware runs `Door.call` on every tool call (a refusal is an
-error result, and the tool does not run). A tool reads the checked document from `DOCUMENT`; a
-write gets exactly the arguments Daimon approved and answers with a `receipt`. Which tools only
-read is taken from each tool's `readOnlyHint`, the same annotation Daimon sorts them by.
+and `Door.method` on the JSON-RPC method of its body (a refusal is a 401). A middleware runs
+`Door.call` on every tool call (a refusal is an error result, and the tool does not run). The
+method is read from the body because FastMCP answers `initialize` without its middleware and
+lists its tools through it while running a call. A tool reads the checked document from
+`DOCUMENT`; a write gets exactly the arguments Daimon approved and answers with a `receipt`.
+Which tools only read is taken from each tool's `readOnlyHint`, the same annotation Daimon sorts
+them by.
 FastMCP reads the JSON-RPC envelope itself, after the token is checked, so the answer to an
 envelope it cannot read is FastMCP's.
 
@@ -20,11 +23,12 @@ in one table every process shares (`daimon_door.SpentIds`).
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from collections.abc import Callable, Sequence
 from contextvars import ContextVar
-from typing import Literal
+from typing import Any, Literal
 
 from daimon_door import (
     Document,
@@ -45,6 +49,10 @@ from fastmcp.tools import Tool
 from fastmcp.tools.base import ToolResult
 from mcp.types import CallToolRequestParams, CallToolResult, ContentBlock, ToolAnnotations
 from pydantic import ConfigDict, InstanceOf
+from starlette.middleware import Middleware as HttpMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 DOCUMENT: ContextVar[Document] = ContextVar("document")
 """The checked audience document of the tool call running now."""
@@ -76,6 +84,46 @@ class DoorAuth(TokenVerifier):
             token=token, client_id=identity.issuer, scopes=[], expires_at=None, identity=identity
         )
 
+    def get_middleware(self) -> list[HttpMiddleware]:
+        return [*super().get_middleware(), HttpMiddleware(DoorMethod, door=self.door)]
+
+
+class DoorMethod:
+    """`Door.method` on every request, from the JSON-RPC method of its body, after FastMCP's
+    bearer check. A body whose method cannot be read is checked as no tool call."""
+
+    def __init__(self, app: ASGIApp, door: Door) -> None:
+        self.app = app
+        self.door = door
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        token = get_access_token()
+        if scope["type"] != "http" or not isinstance(token, DoorAccess):
+            await self.app(scope, receive, send)  # FastMCP's bearer check answered it
+            return
+        body = await Request(scope, receive).body()
+        try:
+            message = json.loads(body)
+        except (ValueError, RecursionError):
+            message = None
+        method = message.get("method") if isinstance(message, dict) else None
+        try:
+            self.door.method(token.identity, method if isinstance(method, str) else "")
+        except Refused:
+            refused = JSONResponse({"error": "The signed identity was not accepted."}, 401)
+            await refused(scope, receive, send)
+            return
+        sent = False
+
+        async def replay() -> Message:  # the body once, as read; then the client's own messages
+            nonlocal sent
+            if sent:
+                return await receive()
+            sent = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        await self.app(scope, replay, send)
+
 
 class DoorMiddleware(Middleware):
     """`Door.call` on every tool call, before the tool reads its arguments."""
@@ -94,11 +142,12 @@ class DoorMiddleware(Middleware):
             raise ToolError(CHECK_FAILED)
         request = context.fastmcp_context and context.fastmcp_context.request_context
         meta = request.meta if request else None
-        params = {
+        params: dict[str, Any] = {
             "name": context.message.name,
             "arguments": context.message.arguments,
-            "_meta": meta.model_extra if meta else None,
         }
+        if meta is not None:  # `_meta` only when the call sent one
+            params["_meta"] = meta.model_extra or {}
         try:
             call = self.door.call(token.identity, params)
         except Refused as refused:  # an error result; the tool does not run

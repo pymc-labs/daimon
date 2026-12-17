@@ -95,9 +95,29 @@ def sign(
     if text is not None:
         payload["aud_sha"] = digest(text)
     payload = {k: v for k, v in (payload | claims).items() if k not in drop}
-    header = {k: v for k, v in ({"kid": key_id(key.public_key())} | (headers or {})).items() if v}
+    # PyJWT writes `alg` and `typ`; a header given as None is left out.
+    header = {"kid": key_id(key.public_key())} | (headers or {})
     # Signed over the claims' JSON as given, so a claim PyJWT would not make can be signed too.
     return jwt.PyJWS().encode(json.dumps(payload).encode(), key, algorithm="EdDSA", headers=header)
+
+
+def sign_raw(header: str, payload: dict[str, Any]) -> str:
+    """A token over exactly the header text `header`, signed with `KEY`."""
+    signing_input = f"{b64(header.encode())}.{b64(json.dumps(payload).encode())}"
+    return f"{signing_input}.{b64(KEY.sign(signing_input.encode()))}"
+
+
+def claims(**change: Any) -> dict[str, Any]:
+    """The claims of a valid MCP-route token without a document; `change` replaces."""
+    return {
+        "iss": "daimon",
+        "aud": NAME,
+        "iat": NOW,
+        "exp": NOW + 120,
+        "jti": uuid.uuid4().hex,
+        "ws": WORKSPACE,
+        **change,
+    }
 
 
 def identity_of(token: str, *, now: int = NOW) -> Identity:
@@ -221,7 +241,26 @@ OTHER_CLAIMS = {
     ("token", "code"),
     [
         (lambda: sign(key=OTHER), "unknown_key"),
-        (lambda: sign(headers={"kid": None}), "unknown_key"),
+        (lambda: sign_raw('{"alg":"EdDSA","typ":"JWT"}', claims()), "unknown_key"),
+        # The header is exactly `alg` (EdDSA), `typ` (JWT) and `kid`, read as strict JSON.
+        (lambda: sign(headers={"typ": None}), "bad_token"),
+        (lambda: sign(headers={"typ": "at+jwt"}), "bad_token"),
+        (
+            lambda: sign_raw(
+                f'{{"alg":"HS256","typ":"JWT","kid":"{key_id(KEY.public_key())}"}}', claims()
+            ),
+            "bad_token",
+        ),
+        (lambda: sign(headers={"cty": "JWT"}), "bad_token"),
+        (lambda: sign_raw('{"alg":"EdDSA","typ":"JWT","kid":7}', claims()), "bad_token"),
+        (
+            lambda: sign_raw(
+                f'{{"alg":"EdDSA","typ":"JWT","typ":"JWT","kid":"{key_id(KEY.public_key())}"}}',
+                claims(),
+            ),
+            "bad_token",
+        ),
+        (lambda: sign_raw("[]", claims()), "bad_token"),
         (lambda: sign(iss="someone"), "bad_token"),
         # The issuer and the audience are compared whole, never as a substring or a list.
         (lambda: sign(iss="dai"), "bad_token"),
@@ -235,6 +274,8 @@ OTHER_CLAIMS = {
         (lambda: sign(jti=7), "bad_token"),
         (lambda: sign(ws=7), "bad_token"),
         (lambda: sign(aud_sha=7), "bad_token"),
+        # A token signs a document's hash or has no such claim: never a null one.
+        (lambda: sign(aud_sha=None), "bad_token"),
         (lambda: sign(exp="soon"), "bad_token"),
         (lambda: sign(iat=True), "bad_token"),
         (lambda: sign(exp=NOW + 120.0), "bad_token"),
@@ -254,6 +295,9 @@ OTHER_CLAIMS = {
         (lambda: sign(iat=NOW + LEEWAY + 1, exp=NOW + 126), "expired"),
         (lambda: sign(iat=10**400, exp=10**400), "expired"),
         (lambda: sign(exp=NOW + 121), "lives_too_long"),
+        # A token expires after it is issued: `0 < exp - iat`.
+        (lambda: sign(exp=NOW), "bad_token"),
+        (lambda: sign(iat=NOW + 1, exp=NOW), "bad_token"),
         (lambda: sign(exp=10**400), "lives_too_long"),
         (lambda: sign(purpose="erasure"), "other_route"),
         (lambda: sign(purpose=None), "bad_token"),
@@ -277,6 +321,16 @@ def test_a_verified_token_is_a_typed_identity_that_names_nobody() -> None:
     identity = identity_of(f"bearer {sign(text, jti='call-1')}")
     assert identity == Identity("call-1", "daimon", NOW + 120, digest(text)), "the token's own"
     assert identity_of(sign()).document_sha is None, "a handshake signs no document"
+
+
+@pytest.mark.parametrize("method", ["initialize", "notifications/initialized", "tools/list"])
+def test_only_a_tool_call_token_signs_a_document(method: str) -> None:
+    """Section 2: `aud_sha` is a claim of a `tools/call` token only. Any other request whose
+    token signs a document is refused at the door; a tool call's is checked by `Door.call`."""
+    door().method(identity_of(sign()), method)
+    signed = identity_of(sign(text_of(wire())))
+    assert refusal(lambda: door().method(signed, method)) == ("door", "bad_token")
+    door().method(signed, "tools/call")
 
 
 def test_a_rotation_holds_both_keys_and_dropping_the_old_one_refuses_its_tokens() -> None:
@@ -793,14 +847,6 @@ def _gives_up(*_: object, **__: object) -> NoReturn:
     raise RecursionError("forced")
 
 
-def test_a_token_header_the_reader_gives_up_on_is_refused_at_the_door(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The header is read before any signature is checked."""
-    monkeypatch.setattr(jwt, "get_unverified_header", _gives_up)
-    assert refusal(lambda: identity_of(sign())) == ("door", "bad_token")
-
-
 def _reader_gives_up_on(text: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """The package's strict JSON reader gives up on `text` only."""
     loads = json.loads
@@ -809,6 +855,15 @@ def _reader_gives_up_on(text: str, monkeypatch: pytest.MonkeyPatch) -> None:
         return _gives_up() if given == text else loads(given, **options)
 
     monkeypatch.setattr(_json, "json", SimpleNamespace(loads=read))
+
+
+def test_a_token_header_the_reader_gives_up_on_is_refused_at_the_door(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The header is read before any signature is checked."""
+    token = sign()
+    _reader_gives_up_on(base64.urlsafe_b64decode(token.split(".")[0] + "==").decode(), monkeypatch)
+    assert refusal(lambda: identity_of(token)) == ("door", "bad_token")
 
 
 def test_a_signed_string_the_reader_gives_up_on_is_refused_at_its_step(

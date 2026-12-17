@@ -18,9 +18,10 @@ pip install "daimon-door @ git+https://github.com/pymc-labs/daimon@<commit>#subd
 
 ## What it checks
 
-- **The token, on every request.** The key by its `kid`, with two keys held during a rotation.
-  The exact claims of its route, the issuer, your server's name and your workspace, and a
-  lifetime of at most 120 seconds. Each token id is accepted once.
+- **The token, on every request.** Its exact header, the key by its `kid`, with two keys held
+  during a rotation. The exact claims of its route, the issuer, your server's name and your
+  workspace, and a lifetime of more than 0 and at most 120 seconds. Each token id is accepted
+  once. Only a tool call's token signs a document's hash.
 - **The audience document, on every tool call.** The exact string the token signed, read
   strictly as audience document version 2, for your server. A document that breaks the
   contract in any way is refused before your tool runs.
@@ -40,6 +41,7 @@ door = Door(
 )
 
 identity = await door.token(authorization)   # every HTTP request: 401 on Refused
+door.method(identity, message["method"])     # every request, once its method is read: 401
 call = door.call(identity, params)           # every tools/call
 result = TOOLS[call.tool](call.document, call.arguments)
 ```

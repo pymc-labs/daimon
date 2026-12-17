@@ -7,6 +7,7 @@ It makes the checks that are the same for every server, and nothing that is a se
     door = Door("acme-records", public_key_text, workspace="discord:<guild id>",
                 spent=your_spent_ids, reads={"records_search"}, writes={"records_add"})
     identity = await door.token(request.headers["authorization"])   # every request
+    door.method(identity, message["method"])                          # every request
     call = door.call(identity, params)                                # every tools/call
     result = run(call.tool, call.document, call.arguments)
 

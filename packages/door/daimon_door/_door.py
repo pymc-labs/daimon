@@ -2,13 +2,14 @@
 (CONTRACT section 2), the audience document and the call (sections 3 and 4), a write's approval
 and the arguments it runs on (section 5), and the erasure request (section 8).
 
-The common path is two calls: `Door.token` on every request gives the verified `Identity`, and
-`Door.call` on every `tools/call` gives the verified `Call`: its document and the arguments to
-run on."""
+The common path is three calls: `Door.token` on every request gives the verified `Identity`,
+`Door.method` checks it against the request's method, and `Door.call` on every `tools/call`
+gives the verified `Call`: its document and the arguments to run on."""
 
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import re
@@ -21,6 +22,7 @@ from typing import Final, Literal, Protocol, cast
 import jwt
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_public_key
+from jwt.utils import base64url_decode
 
 from daimon_door._document import CardWrite, Document, Read, Unreadable, read_document
 from daimon_door._json import JsonValue, json_value, strict_json
@@ -36,8 +38,11 @@ UNCONFIRMED: Final[Mapping[str, str]] = MappingProxyType({"daimon/outcome": "unc
 """`_meta` of an error result whose write may have gone through: Daimon then says "Couldn't
 confirm" and never sends the same write again by itself."""
 
+_HEADER: Final = frozenset({"alg", "typ", "kid"})
+"""The fields of a token's header: `alg` is EdDSA and `typ` JWT."""
 _CALL_CLAIMS: Final = frozenset({"iss", "aud", "iat", "exp", "jti", "ws"})
 """The claims of every token on the MCP route; a `tools/call` token also has `aud_sha`."""
+_TOOL_CALL: Final = "tools/call"
 _ERASURE_CLAIMS: Final = frozenset({"iss", "aud", "iat", "exp", "jti", "purpose", "op", "body_sha"})
 """The claims of an erasure token. It names no workspace: the erasure request is bound to the
 workspace with the change that makes Daimon send it."""
@@ -193,6 +198,14 @@ class Door:
         identity, _ = await self._verified(credential, erasure=False)
         return identity
 
+    def method(self, identity: Identity, method: str) -> None:
+        """Checks the request's JSON-RPC `method` against its token: only a `tools/call` token
+        signs a document, so any other request whose token has `aud_sha` is `Refused` at stage
+        `door` (`bad_token`). Call it on EVERY request once its method is read; a tool call's
+        document is then checked by `Door.call`."""
+        if method != _TOOL_CALL and identity.document_sha is not None:
+            raise Refused("bad_token", f"a {method} token signs no audience document")
+
     def call(self, identity: Identity, params: Mapping[str, object]) -> Call:
         """The verified `Call` of a `tools/call`, from its `params` (`name`, `arguments`,
         `_meta`). Call it on EVERY `tools/call`, before the tool reads anything. It checks the
@@ -275,8 +288,17 @@ class Door:
         if not raw.isascii():  # a JWT is base64url and dots; PyJWT cannot encode a lone surrogate
             raise Refused("bad_token")
         try:
-            kid = jwt.get_unverified_header(raw).get("kid")
-            key = self._keys.get(kid) if isinstance(kid, str) else None
+            # The header is read with the door's own strict JSON reader before any signature is
+            # checked: exactly `alg` EdDSA, `typ` JWT and `kid`.
+            header = strict_json(base64url_decode(raw.partition(".")[0]).decode("utf-8"))
+            if not isinstance(header, dict) or not header.keys() <= _HEADER:
+                raise Refused("bad_token", "the token's header is not EdDSA, JWT and a key id")
+            if header.get("alg") != "EdDSA" or header.get("typ") != "JWT":
+                raise Refused("bad_token", "the token's header is not EdDSA, JWT and a key id")
+            kid = header.get("kid", "")
+            if not isinstance(kid, str):
+                raise Refused("bad_token", "the token's key id is not a string")
+            key = self._keys.get(kid)
             if key is None:
                 raise Refused("unknown_key")
             # The signature and the algorithm only (never the one the token names); the claims
@@ -284,9 +306,7 @@ class Door:
             signed = jwt.PyJWS().decode(raw, key, algorithms=["EdDSA"])  # pyright: ignore[reportUnknownMemberType]  # PyJWS types its **kwargs as nothing
             payload = cast("bytes", signed)
             claims = strict_json(payload.decode("utf-8"))
-        except (jwt.PyJWTError, RecursionError, UnicodeDecodeError, ValueError):
-            # PyJWT parses the header before any signature is checked. JSON nested deeper than
-            # this machine's reader goes raises RecursionError there.
+        except (jwt.PyJWTError, binascii.Error, UnicodeDecodeError, ValueError):
             raise Refused("bad_token") from None
         if not isinstance(claims, dict):
             raise Refused("bad_token")
@@ -304,13 +324,15 @@ class Door:
         if not isinstance(token_id, str) or not token_id:
             raise Refused("bad_token", "the token has no id")
         document_sha = claims.get("aud_sha")
-        if not (document_sha is None or isinstance(document_sha, str)):
-            raise Refused("bad_token")
+        if "aud_sha" in claims and not isinstance(document_sha, str):
+            raise Refused("bad_token", "the token's document hash is not a string")
         if not all(isinstance(claims[name], str) for name in required - {"iat", "exp"}):
             raise Refused("bad_token", "the token's names are not strings")
         now = self._clock()
         if expires_at + LEEWAY_S < now or issued_at - LEEWAY_S > now:
             raise Refused("expired")
+        if expires_at <= issued_at:
+            raise Refused("bad_token", "the token expires before it is issued")
         if expires_at - issued_at > MAX_LIFETIME_S:
             raise Refused("lives_too_long")
         if not erasure and claims["ws"] != self.workspace:

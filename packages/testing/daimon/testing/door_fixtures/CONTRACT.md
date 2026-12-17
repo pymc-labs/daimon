@@ -28,6 +28,7 @@ package:
 door = Door("acme-records", public_keys, workspace="discord:<guild id>",
             spent=spent_ids, reads={"records_search"}, writes={"records_add"})
 identity = await door.token(request.headers["authorization"])   # every request
+door.method(identity, message["method"])                          # every request
 call = door.call(identity, params)                                # every tools/call
 ```
 
@@ -41,10 +42,11 @@ An EdDSA JWT in `Authorization: Bearer ...` on every HTTP request Daimon makes t
 `initialize`, `notifications/initialized` and `tools/list` included. A server checks it, and
 spends its `jti`, on EVERY request, never only on `tools/call`.
 
-**Header.** `{"alg":"EdDSA","typ":"JWT","kid":<key id>}`. `kid` is the first 16 characters of
-the base64url SHA-256 of the signing key's 32 raw public bytes, so both sides derive it from the
-key. A token whose `kid` the server does not hold, or that has none, is refused. Only EdDSA is
-accepted, whatever the header names. To rotate without downtime the server holds the old and
+**Header.** Exactly `{"alg":"EdDSA","typ":"JWT","kid":<key id>}`, read as strict JSON: another
+`alg` or `typ`, another field, or a `kid` that is not a string refuses the token (`bad_token`).
+`kid` is the first 16 characters of the base64url SHA-256 of the signing key's 32 raw public
+bytes, so both sides derive it from the key. A token whose `kid` the server does not hold, or
+that has none, is refused (`unknown_key`). The signature is checked as EdDSA only. To rotate without downtime the server holds the old and
 the new public key at once, then drops the old one; its tokens are then refused.
 
 **Claims.** The claims are an exact set for each route: a claim missing, or one outside the
@@ -57,14 +59,18 @@ set, refuses the token. Claims are read as strict JSON (section 3).
 
 - `iss` is Daimon's issuer name and `aud` the server's registered name, each compared whole.
 - `iat` and `exp` are whole seconds (JSON integers). A token is accepted from 5 seconds before
-  `iat` to 5 seconds after `exp`, and lives at most 120 seconds (`exp - iat <= 120`). `nbf` is
-  not a claim of the door.
+  `iat` to 5 seconds after `exp`, and lives more than 0 and at most 120 seconds
+  (`0 < exp - iat <= 120`). `nbf` is not a claim of the door.
 - `jti` is a non-empty string, accepted once. Keep it until `exp + 5` (`retain_until`); after
   that the token is refused as expired anyway. With more than one server process the spent ids
   live in one shared table (`daimon_door.SpentIds`), and expired rows are removed by a bounded
   delete on a timer of the server's own, never inside a request.
 - `ws` is the chat workspace the call comes from, and must be the one the server serves.
-- `aud_sha` is the base64url (no padding) SHA-256 of the audience document's exact UTF-8 string.
+- `aud_sha` is the base64url (no padding) SHA-256 of the audience document's exact UTF-8 string,
+  a string. It is a claim of a `tools/call` token only: the token of any other request
+  (`initialize`, `notifications/initialized`, `tools/list`) has none, not even a null one, and
+  is refused when it has (`Door.method`, `bad_token`). A `tools/call` token without one is
+  refused at the call (`no_document`, section 4).
 - The erasure route names no workspace: the erasure request is bound to a workspace only when
   Daimon sends it (section 10). A token is for one route: one with `purpose` is refused on the
   MCP route, and one without it on the erasure route.
@@ -142,7 +148,8 @@ decision. Each of these is added, if at all, by a written change to this file.
 
 In this order, before the tool reads anything. The first that fails decides the refusal.
 
-1. The token (section 2). Refused: HTTP 401, stage `door`.
+1. The token (section 2), and that it is a `tools/call` token (`Door.method`). Refused: HTTP
+   401, stage `door`.
 2. `params.name` is a string and `params._meta`, when present, an object (`bad_call`).
 3. The token has an `aud_sha` (`no_document`); `_meta["daimon/audience"]` is a string
    (`document_not_string`) whose hash is `aud_sha` (`document_not_signed`).

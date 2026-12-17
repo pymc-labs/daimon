@@ -5,7 +5,8 @@ Run:      SERVER_NAME=tools SERVER_WORKSPACE=discord:<guild id> \
           SIGNED_SERVER_PUBLIC_KEY='<the public key Daimon gave you>' python signed_server.py
 
 `daimon_door` makes every check of Daimon's contract: the signed token on every request
-(`Door.token`), and on every tool call the audience document, the operation it authorizes and,
+(`Door.token`) against the request's method (`Door.method`: only a tool call signs a document),
+and on every tool call the audience document, the operation it authorizes and,
 for a write, its approval (`Door.call`), after which a write runs on exactly the arguments that
 were approved. What is left here is the server's own: its tools, whether each only reads
 (`readOnlyHint`, which Daimon sorts them by), and which notes a Space opens.
@@ -156,6 +157,12 @@ async def respond(door: Door, authorization: str, body: bytes) -> tuple[int, Res
     if not isinstance(message, dict) or not isinstance(params := message.get("params", {}), dict):
         return 400, {"error": "The request is not JSON-RPC."}
     method, request_id = message.get("method"), message.get("id")
+    if not isinstance(method, str):
+        return 400, {"error": "The request is not JSON-RPC."}
+    try:
+        door.method(identity, method)  # every request: only a tool call's token signs a document
+    except Refused:
+        return 401, {"error": "The signed identity was not accepted."}
     result: Result
     if method == "tools/call":
         result = call(door, identity, params)

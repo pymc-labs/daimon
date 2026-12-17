@@ -143,7 +143,7 @@ def _replay_fastmcp(fixture: dict[str, Any], times: int) -> Answer:
 def _post(server: FastMCP, requests: list[tuple[str, str]]) -> list[tuple[int, Any]]:
     """Each (token, body) posted in turn to the server's real HTTP app: status and answer. Of a
     tool's result only `content` and `isError` are kept: the contract reads text, and FastMCP adds
-    structured content to a plain read."""
+    structured content to a plain read. Any other result is kept whole."""
     app = server.http_app(path="/mcp", stateless_http=True, json_response=True)
 
     async def send() -> list[httpx.Response]:
@@ -169,7 +169,7 @@ def _post(server: FastMCP, requests: list[tuple[str, str]]) -> list[tuple[int, A
     answers: list[tuple[int, Any]] = []
     for response in asyncio.run(send()):
         body = response.json() if response.status_code == 200 else None
-        if body is not None and "result" in body:
+        if body is not None and "content" in body.get("result", {}):
             body["result"] = {key: body["result"][key] for key in ("content", "isError")}
         answers.append((response.status_code, body))
     return answers
@@ -305,6 +305,62 @@ def test_each_example_runs_its_own_read_and_its_own_write_only_on_its_approval(
     )
     assert no_text["isError"] is True, "a note without its text is refused"
     assert [note["text"] for note in notes][2:] == ["Call back on Monday."], "one note added"
+
+
+LIFECYCLE = [
+    ("initialize", {"protocolVersion": "2025-06-18", "capabilities": {},
+                    "clientInfo": {"name": "daimon", "version": "1"}}),
+    ("tools/list", {}),
+]  # fmt: skip
+"""The requests before any tool call: neither carries a document, so neither token signs one."""
+
+
+def _lifecycle_token(**document_hash: Any) -> str:
+    claims = {
+        "iss": "daimon", "aud": OWN_NAME, "iat": NOW, "exp": NOW + 120, "jti": uuid.uuid4().hex,
+        "ws": OWN_WORKSPACE, **document_hash,
+    }  # fmt: skip
+    return jwt.encode(claims, KEY, algorithm="EdDSA", headers={"kid": key_id(KEY.public_key())})
+
+
+def _lifecycle_plain(monkeypatch: pytest.MonkeyPatch, tokens: list[str]) -> list[tuple[int, Any]]:
+    module = _plain_own(monkeypatch)
+    door = module.make_door(PUBLIC_KEY, MemorySpentIds(lambda: NOW), clock=lambda: NOW)
+    return [
+        asyncio.run(module.respond(door, f"Bearer {token}", body.encode()))
+        for token, (method, params) in zip(tokens, LIFECYCLE * len(tokens), strict=False)
+        for body in [json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})]
+    ]
+
+
+def _lifecycle_fastmcp(monkeypatch: pytest.MonkeyPatch, tokens: list[str]) -> list[tuple[int, Any]]:
+    module = _load("fastmcp_server")
+    server = module.behind_the_door(
+        OWN_NAME, PUBLIC_KEY, MemorySpentIds(lambda: NOW), module.TOOLS,
+        workspace=OWN_WORKSPACE, clock=lambda: NOW,
+    )  # fmt: skip
+    bodies = [
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        for method, params in LIFECYCLE * len(tokens)
+    ]
+    return _post(server, list(zip(tokens, bodies, strict=False)))
+
+
+@pytest.mark.parametrize("serve", [_lifecycle_plain, _lifecycle_fastmcp], ids=["plain", "fastmcp"])
+def test_each_example_answers_initialize_and_listing_only_on_a_token_without_a_document(
+    serve: Callable[[pytest.MonkeyPatch, list[str]], list[tuple[int, Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CONTRACT section 2: `aud_sha` is a claim of a `tools/call` token only. Initialization and
+    the tool list run on a token without one; a token that signs a document, or names a null
+    one, is refused for them and lists nothing."""
+    initialized, listed = serve(monkeypatch, [_lifecycle_token(), _lifecycle_token()])
+    assert initialized[0] == 200 and initialized[1]["result"]["serverInfo"]["name"] == OWN_NAME
+    assert listed[0] == 200
+    assert {tool["name"] for tool in listed[1]["result"]["tools"]} == {"search_notes", "add_note"}
+    for document_hash in ({"aud_sha": _digest("{}")}, {"aud_sha": None}):
+        tokens = [_lifecycle_token(**document_hash), _lifecycle_token(**document_hash)]
+        assert [status for status, _ in serve(monkeypatch, tokens)] == [401, 401], document_hash
 
 
 def test_the_plain_example_answers_an_envelope_it_cannot_read_with_400(
