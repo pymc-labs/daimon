@@ -268,6 +268,22 @@ class DirectTransport:
             deadline=deadline,
         )
 
+    async def request_sessionless(
+        self, method: str, path: str, *, body: Mapping[str, JsonValue] | None = None
+    ) -> JsonValue:
+        """A `/v0/` call outside any session, such as `GET /v0/models`; a GET is retried."""
+        parsed = urlsplit(path)
+        if (
+            self._session_pool
+            or parsed.scheme
+            or parsed.netloc
+            or parsed.query
+            or parsed.fragment
+            or not parsed.path.startswith("/v0/")
+        ):
+            raise ValueError("session-less calls take a plain /v0/ path on a direct harness")
+        return await self._request(method, self._base_url + path, body, replay=method == "GET")
+
 
 class FoundryInvocationsTransport(DirectTransport):
     def __init__(
@@ -286,6 +302,11 @@ class FoundryInvocationsTransport(DirectTransport):
         if not agent_name.strip() or not api_version.strip():
             raise ValueError("Foundry agent name and API version are required")
         self._agent_name, self._api_version = agent_name, api_version
+
+    async def request_sessionless(
+        self, method: str, path: str, *, body: Mapping[str, JsonValue] | None = None
+    ) -> JsonValue:
+        raise ValueError("Foundry invocations carry session calls only")
 
     async def request(
         self,
