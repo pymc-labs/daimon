@@ -796,6 +796,15 @@ async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
     assert identity_relay._methods(many) == ",".join(  # pyright: ignore[reportPrivateUsage]
         [*(f"m{n}" + "x" * 46 for n in range(4)), "+5"]
     ), "a long batch is clipped"
+    oversized = b'{"jsonrpc":"2.0","id":18446744073709551616,"method":"tools/list"}'
+    with structlog.testing.capture_logs() as oversized_logs:
+        async with _relay(
+            db_session_factory, _Upstream(), None, BEARER_SERVER, bearers=_BEARERS
+        ) as client:
+            assert (await _post(client, pending, oversized)).status_code == 200
+    assert [
+        line["method"] for line in oversized_logs if line["event"] == "mcp_identity.request_relayed"
+    ] == ["tools/list"], "the oversized integer keeps the logged listing method"
     assert stream.status_code == 200, "a standing stream lists nothing and is not held"
     assert all("sub" not in _identity(r, key) for r in upstream.requests), "and names nobody"
     bearer = _Upstream()
