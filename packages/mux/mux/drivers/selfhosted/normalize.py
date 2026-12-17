@@ -84,7 +84,7 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
     item_id = identity(session.id, event.seq)
     if (
         event.type in {"model_request_started", "checkpoint_warning"}
-        or event.type in wire.OPEN_EVENT_TYPES
+        or event.type in wire.OPEN_EVENT_TYPES - {"user_input"}
         or event.type not in wire.DATA_MODELS
     ):
         return mux.Event(
@@ -185,6 +185,12 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
                 mux.UsageObservedPayload(
                     observation_id=observation.id, revision=observation.revision
                 ),
+            )
+        case wire.UserInputData():
+            # The event names the input only; its content is the sender's own message.
+            type_, payload = (
+                "user.message",
+                mux.UserMessagePayload(input_id=data.input_id, content=(), mode="steer"),
             )
         case wire.TurnEndedData():
             type_, payload = (

@@ -51,6 +51,7 @@ class Harness:
         self.executions = 0
         self.calls = []
         self.request = None
+        self.inputs = []
 
     def emit(self, type_, data):
         if type_ in ("agent_message", "agent_message_delta"):
@@ -155,6 +156,10 @@ class Harness:
             self.emit("status_running", {})
             self.finish()
             return httpx.Response(200, json={"ok": True})
+        if path.endswith("/input"):
+            self.inputs.append((path, body))
+            self.emit("user_input", {"input_id": body["input_id"]})
+            return httpx.Response(202, json={"input_id": body["input_id"], "state": "queued"})
         if path.endswith("/cancel"):
             self.finish("interrupted")
             return httpx.Response(200, json={"cancelled": True})
@@ -300,6 +305,40 @@ async def test_request_needing_an_unlisted_capability_is_refused_before_sending(
             await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
         assert refused.value.missing == ("steer",)
         assert fake.request is None, "nothing was sent"
+
+
+STEER = UserMessage(content=(TextPart(text="more"),), mode="steer")
+
+
+async def test_steer_is_refused_unless_the_harness_lists_it():
+    fake = Harness("running", capabilities=("open_events",))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+        driver, session = await setup(client, fake)
+        await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        with pytest.raises(UnsupportedCapability) as refused:
+            await driver.events.send(SCOPE, session.ref, [STEER], key="steer-1")
+    assert refused.value.missing == ("steer",)
+    assert fake.inputs == [], "nothing was sent"
+
+
+async def test_steer_reaches_the_running_turn_once_and_reads_as_a_user_message():
+    fake = Harness("running", capabilities=("open_events", "steer"))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+        driver, session = await setup(client, fake)
+        turn = await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        receipt = await driver.events.send(SCOPE, session.ref, [STEER], key="steer-1")
+        again = await driver.events.send(SCOPE, session.ref, [STEER], key="steer-1")
+        events, _ = await driver.events.replay(SCOPE, session.ref)
+        fake.finish()
+        with pytest.raises(ProviderError) as ended:
+            await driver.events.send(SCOPE, session.ref, [STEER], key="steer-2")
+    assert receipt == again and receipt.status == "queued"
+    assert (receipt.turn_id, receipt.input_ids) == (turn.turn_id, ("steer-1",))
+    body = {"input_id": "steer-1", "input": [{"type": "text", "text": "more"}]}
+    assert fake.inputs == [(f"/v0/turns/{turn.turn_id}/input", body)], "posted once"
+    (delivered,) = [event for event in events if event.type == "user.message"]
+    assert delivered.payload == {"input_id": "steer-1", "content": [], "mode": "steer"}
+    assert ended.value.native_code == "turn_not_running"
 
 
 async def test_approval_and_reconcile_after_lost_reader():

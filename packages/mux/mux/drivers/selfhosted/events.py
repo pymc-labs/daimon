@@ -322,6 +322,66 @@ class SelfHostedEvents:
             )
         return snapshot
 
+    def _parts(self, message: UserMessage) -> list[wire.Part]:
+        parts: list[wire.Part] = []
+        for part in message.content:
+            if isinstance(part, TextPart):
+                parts.append(wire.TextPart(text=part.text))
+            elif isinstance(part, ImagePart) and part.data_base64 is not None:
+                parts.append(wire.ImagePart(media_type=part.media_type, data_b64=part.data_base64))
+            else:
+                raise self._c.unsupported("input_part")
+        return parts
+
+    async def _steer(
+        self,
+        scope: Scope,
+        session: ResourceRef,
+        message: UserMessage,
+        key: str,
+        digest: str,
+        turn_id: str | None,
+        expected_turn: str | None,
+    ) -> SendReceipt:
+        """Queue `message` for the running turn; a retry keeps the first attempt's turn."""
+        if not message.content:
+            raise ProviderError("invalid_request", retryable=False, native_code="empty_input")
+        input_id = (
+            key
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,128}", key)
+            else "sh_input_" + str(uuid5(NAMESPACE_URL, session.model_dump_json() + key))
+        )
+        body = wire.SteerRequest(input_id=input_id, input=self._parts(message))
+        if missing := wire.required_capabilities(body) - await self.capabilities(session):
+            raise UnsupportedCapability(tuple(sorted(missing)), "selfhosted.loop")
+        turn_id = turn_id or (await self.reconcile(scope, session)).active_root_turn
+        if turn_id is None:
+            raise ProviderError("conflict", retryable=False, native_code="turn_not_running")
+        if expected_turn is not None and expected_turn != turn_id:
+            raise ProviderError("conflict", retryable=False, native_code="expected_turn_mismatch")
+        receipt = SendReceipt(
+            operation_id=key, status="outcome_unknown", input_ids=(input_id,), turn_id=turn_id
+        )
+        self._sends[session, key] = digest, receipt
+        raw = await self._c.transport.request(
+            "POST",
+            f"/v0/turns/{segment(turn_id)}/input?after_seq={await self.cursor(session)}",
+            session_id=session.id,
+            after_seq=await self.cursor(session),
+            body=body.model_dump(mode="json"),
+        )
+        try:
+            state = wire.SteerResponse.model_validate(raw).state
+        except ValidationError:
+            return receipt
+        if state == "undelivered":
+            raise ProviderError("conflict", retryable=False, native_code="turn_not_running")
+        receipt = receipt.model_copy(
+            update={"status": "processed" if state == "delivered" else "queued"}
+        )
+        self._sends[session, key] = digest, receipt
+        return receipt
+
     async def _request(
         self, scope: Scope, session: ResourceRef, message: UserMessage, key: str
     ) -> wire.TurnRequest:
@@ -351,14 +411,7 @@ class SelfHostedEvents:
         policy = agent_tool_policy(agent.spec)
         # The host sends the admitted model; the record's own is only its default.
         model = self._model or agent.spec.model.id
-        parts: list[wire.Part] = []
-        for part in message.content:
-            if isinstance(part, TextPart):
-                parts.append(wire.TextPart(text=part.text))
-            elif isinstance(part, ImagePart) and part.data_base64 is not None:
-                parts.append(wire.ImagePart(media_type=part.media_type, data_b64=part.data_base64))
-            else:
-                raise self._c.unsupported("input_part")
+        parts = self._parts(message)
         if self._tools_resolver is not None:
             tools = await self._tools_resolver(scope, agent.spec)
             servers, skills = list(tools.mcp_servers), list(tools.skills)
@@ -488,8 +541,9 @@ class SelfHostedEvents:
                 return prior[1]
         event = events[0]
         if isinstance(event, UserMessage):
-            if event.mode != "new_turn":
-                raise self._c.unsupported("steer")
+            if event.mode == "steer":
+                turn = prior[1].turn_id if prior else None
+                return await self._steer(scope, session, event, key, digest, turn, expected_turn)
             request = await self._request(scope, session, event, key)
             snapshot = await self.reconcile(scope, session)
             if (
