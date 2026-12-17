@@ -33,6 +33,7 @@ from daimon.adapters.teams.lifecycle import TEAMS_SEND_ERRORS
 from daimon.core.errors import DaimonError
 from daimon.core.media.attachments import AttachedFile, attachment_line
 from daimon.core.media.filenames import sanitize_title
+from daimon.core.media.files import MAX_FILE_BYTES, WorkspaceFile
 from daimon.core.media.vision import (
     MAX_DOWNSCALE_SOURCE_BYTES,
     MAX_VISION_IMAGE_DIMENSION,
@@ -141,6 +142,7 @@ class PreparedAttachments:
 
     image_blocks: list[BetaManagedAgentsImageBlockParam]
     prefix: str  # `[attachment]` lines, newline-terminated, for the user message
+    files: tuple[WorkspaceFile, ...] = ()  # every readable file, for a self-hosted workspace
 
 
 def _sharepoint_url(value: object) -> str | None:
@@ -334,6 +336,31 @@ async def prepare_attachments(
             host == service_host or host.endswith(_MEDIA_STORE_SUFFIX)
         )
 
+    async def access(file: InboundFile) -> tuple[Callable[[httpx.URL], bool], str | None]:
+        # Each token only ever goes to its own hosts; SharePoint URLs carry their own.
+        if file.kind == "graph_image":
+            token = await graph_token() if graph_token else None
+            if token is None:
+                raise FetchRefused("no Graph token")
+            return is_graph_url, token
+        if file.kind == "pasted_image":
+            return is_bot_framework, await bot_token()
+        return is_sharepoint_host, None
+
+    def reader(file: InboundFile) -> Callable[[], Awaitable[bytes | None]]:
+        async def read() -> bytes | None:
+            is_allowed, token = await access(file)
+            return await fetch_bytes(
+                http, file.url, is_allowed=is_allowed, token=token, max_bytes=MAX_FILE_BYTES
+            )
+
+        return read
+
+    workspace = tuple(
+        WorkspaceFile(file.name, None, reader(file))
+        for file in files
+        if file.kind not in ("refused", "unreachable") and file.url
+    )
     blocks: list[BetaManagedAgentsImageBlockParam] = []
     lines: list[str] = []
     if channel and channel_media is None and not unnamed:
@@ -376,15 +403,7 @@ async def prepare_attachments(
         try:
             if len(blocks) >= MAX_VISION_IMAGES:
                 raise FetchRefused(f"more than {MAX_VISION_IMAGES} images in one message")
-            # Each token only ever goes to its own hosts; SharePoint URLs carry their own.
-            if file.kind == "graph_image":
-                is_allowed, token = is_graph_url, await graph_token() if graph_token else None
-                if token is None:
-                    raise FetchRefused("no Graph token")
-            elif pasted:
-                is_allowed, token = is_bot_framework, await bot_token()
-            else:
-                is_allowed, token = is_sharepoint_host, None
+            is_allowed, token = await access(file)
             data = await fetch_bytes(
                 http,
                 file.url,
@@ -405,4 +424,8 @@ async def prepare_attachments(
             lines.append(f"[attachment] pasted image `{file.name}` was not inlined ({reason}).")
     if history_images:
         lines.append(await _inline_history(http, history_images, blocks, graph_token))
-    return PreparedAttachments(image_blocks=blocks, prefix="".join(f"{line}\n" for line in lines))
+    return PreparedAttachments(
+        image_blocks=blocks,
+        prefix="".join(f"{line}\n" for line in lines),
+        files=workspace,
+    )

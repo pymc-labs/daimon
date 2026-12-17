@@ -242,6 +242,7 @@ from daimon.adapters.slack.vision import (
     SlackFile,
     download_as_image_blocks,
     is_vision_image,
+    workspace_files,
 )
 from daimon.adapters.slack.watch_access import require_watch_post_access
 from daimon.adapters.slack.workflow_cards import (
@@ -3263,6 +3264,11 @@ class SlackApp:
                         reseed_user_message=_reseed_user_message,
                         recovery_lifecycle=_recovery_lifecycle,
                         image_blocks=image_blocks or None,
+                        workspace_files=workspace_files(
+                            files,
+                            token=web_client.token or "",
+                            http_client=self.runtime.http_client,
+                        ),
                         render_interval_s=2.0,
                         deadline=turn_deadline_at,
                         confirm_write=self._confirmations.hook(

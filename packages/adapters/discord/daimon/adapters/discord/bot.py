@@ -21,7 +21,11 @@ import structlog
 import structlog.contextvars
 from daimon.adapters.discord import workflow_asks, workflow_cards
 from daimon.adapters.discord.agent_setup.stale_picture import StalePictureChangeButton
-from daimon.adapters.discord.attachments import prepare_attachments, video_attachments
+from daimon.adapters.discord.attachments import (
+    prepare_attachments,
+    video_attachments,
+    workspace_files,
+)
 from daimon.adapters.discord.audience_rest import reader_from_settings
 from daimon.adapters.discord.audience_sync import AudienceSync, watch_gateway
 from daimon.adapters.discord.budget_notice import discord_budget_alerter, with_budget_notifier
@@ -6819,6 +6823,7 @@ class DaimonBot(commands.Bot):
                     recovery_lifecycle=_recovery_lifecycle,
                     image_blocks=image_blocks,
                     video_attachments=video_attachments(attachments),
+                    workspace_files=workspace_files(attachments),
                     render_interval_s=2.0,
                     deadline=turn_deadline_at,
                     confirm_write=discord_confirmation_hook(

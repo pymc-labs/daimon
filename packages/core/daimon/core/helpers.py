@@ -37,6 +37,7 @@ from daimon.core.context_prompt import TurnContext
 from daimon.core.errors import UserFacingError
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.media.filenames import sanitize_title
+from daimon.core.media.files import WorkspaceFile
 from daimon.core.media.video import VideoAttachment, looks_like_video
 from daimon.core.media.vision import (
     MAX_DOWNSCALE_SOURCE_BYTES,
@@ -171,11 +172,13 @@ def helper_message(
 @dataclass(frozen=True)
 class HelperMedia:
     """An ask's files a helper sees directly: images for every backend, videos where the
-    helper's backend watches them. Each file keeps its download line as well."""
+    helper's backend watches them, and every file for a self-hosted helper's workspace. Each
+    file keeps its download line as well."""
 
     image_blocks: tuple[BetaManagedAgentsImageBlockParam, ...] = ()
     image_names: tuple[str, ...] = ()
     videos: tuple[VideoAttachment, ...] = ()
+    files: tuple[WorkspaceFile, ...] = ()
 
     def note(self) -> str:
         if not self.image_names:
@@ -203,6 +206,9 @@ async def helper_media(
             )
         return None if row is None else row.content
 
+    shared = tuple(
+        WorkspaceFile(file.name, file.size, partial(read, file.id)) for file in ask.files
+    )
     for file in ask.files:
         media_type = mimetypes.guess_type(file.name)[0]
         if looks_like_video(file.name, media_type):
@@ -231,7 +237,7 @@ async def helper_media(
         if fitted is not None:
             images.append(build_image_block(*fitted))
             names.append(file.name)
-    return HelperMedia(tuple(images), tuple(names), tuple(videos))
+    return HelperMedia(tuple(images), tuple(names), tuple(videos), shared)
 
 
 def _price_of(profile: str, model: str) -> ProviderPrice | None:
@@ -472,6 +478,7 @@ class _Desk:
                 user_message=message,
                 image_blocks=media.image_blocks or None,
                 video_attachments=media.videos,
+                workspace_files=media.files,
                 request_text=ask.message,
                 lifecycle=lifecycle,
                 cancel=cancel,

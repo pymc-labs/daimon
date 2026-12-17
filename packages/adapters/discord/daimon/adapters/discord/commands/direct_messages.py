@@ -14,7 +14,11 @@ from weakref import WeakValueDictionary
 import anthropic
 import structlog
 from cachetools import TTLCache
-from daimon.adapters.discord.attachments import prepare_attachments, video_attachments
+from daimon.adapters.discord.attachments import (
+    prepare_attachments,
+    video_attachments,
+    workspace_files,
+)
 from daimon.adapters.discord.bot import (
     GLOBAL_CAP_NOTICE,
     DaimonBot,
@@ -1703,6 +1707,7 @@ class DirectMessageCog(commands.Cog):
                         reseed_prefix=reseed_prefix,
                         image_blocks=image_blocks,
                         video_attachments=video_attachments(files),
+                        workspace_files=workspace_files(files),
                         history_notes=[
                             *(f"[attachment: {a.filename}]" for a in files),
                             *(f"[attachment: {name}]" for name in forwards),

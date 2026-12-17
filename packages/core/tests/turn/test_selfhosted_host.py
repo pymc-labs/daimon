@@ -2132,3 +2132,108 @@ async def test_an_agent_turn_keeps_the_association_admission_stored(composed, or
         kept = await mux_state.config_origin(db, REVISION.channel, REVISION.local)
         retained = await mux_state.get_config_agent_revision(db, REVISION, agent_id=agent_id)
     assert (kept, retained) == (origin, linked), "the stored association is unchanged"
+
+
+KEYS_SECRET = "sk-keys-file-secret-value"
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+async def test_files_and_the_keys_file_reach_the_harness_and_nothing_else(composed, monkeypatch):
+    """A turn's files ride as file parts and its keys as a secret: neither is journaled."""
+    import base64
+
+    import structlog
+    from daimon.core.media.files import WorkspaceFile, kept
+    from daimon.core.stores.domain import AgentFileRow
+    from daimon.core.turn import provider_env
+    from daimon.core.turn.outcomes import drain_outcomes
+
+    request, wire, store, _ = composed
+    wire.capabilities += ["file_parts", "keys_file"]
+    now = datetime.now(UTC)
+
+    async def listed(_session, *, tenant_id, agent_id):
+        assert tenant_id == TENANT
+        return [
+            AgentFileRow(
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                key="API_KEY",
+                content=KEYS_SECRET,
+                created_at=now,
+                updated_at=now,
+            )
+        ]
+
+    monkeypatch.setattr(provider_env, "list_agent_files", listed)
+    pdf = b"%PDF-1.7 report body"
+    prepared = await prepare_selfhosted(request)
+    assert KEYS_SECRET not in repr(prepared) + repr(prepared.runtime)
+
+    async def reseed():
+        return "question"
+
+    with structlog.testing.capture_logs() as logs:
+        outcome = await run_prepared_turn(
+            request.deps,
+            prepared,
+            tenant_id=TENANT,
+            platform="slack",
+            thread_id="thread",
+            external_user_id="caller",
+            user_message="summarise the attached report",
+            workspace_files=[WorkspaceFile("report.pdf", len(pdf), kept(pdf))],
+            lifecycle=RecordingLifecycle(),
+            cancel=asyncio.Event(),
+            reseed_user_message=reseed,
+            recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+            render_interval_s=0.01,
+            operation_key="files-and-keys",
+        )
+        await drain_outcomes()
+    assert outcome.state.error is None, outcome.state.error
+    [body] = wire.turns.values()
+    assert body["secrets"]["keys_file"] == f"API_KEY={KEYS_SECRET}\n"
+    [file] = [part for part in body["input"] if part["type"] == "file"]
+    assert (file["filename"], file["media_type"]) == ("report.pdf", "application/pdf")
+    assert base64.b64decode(file["data_b64"]) == pdf
+    kept_text = (
+        repr(logs)
+        + repr(outcome.state)
+        + "".join(
+            event.model_dump_json() for event in await store.read_events(prepared.session_ref.id)
+        )
+    )
+    assert KEYS_SECRET not in kept_text, "a key never reaches a log, event or transcript"
+    assert file["data_b64"] not in kept_text, "file bytes never reach the journal"
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+async def test_a_turn_without_files_or_keys_sends_neither(composed):
+    from daimon.core.turn.outcomes import drain_outcomes
+
+    request, wire, _, _ = composed
+    prepared = await prepare_selfhosted(request)
+
+    async def reseed():
+        return "question"
+
+    await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="caller",
+        user_message="hello",
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        render_interval_s=0.01,
+        operation_key="plain",
+    )
+    await drain_outcomes()
+    [body] = wire.turns.values()
+    assert not body.get("secrets")
+    assert [part["type"] for part in body["input"]] == ["text"]

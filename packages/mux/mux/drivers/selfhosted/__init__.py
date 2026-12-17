@@ -33,6 +33,7 @@ from mux.drivers.selfhosted.events import (
 )
 from mux.drivers.selfhosted.models import SelfHostedModels
 from mux.drivers.selfhosted.options import (
+    FILE_NAMESPACE,
     Abilities,
     ModelAbilities,
     RepositoryCheckout,
@@ -51,6 +52,7 @@ from mux.errors import UnsupportedCapability
 from mux.profiles.selfhosted import LOOP
 
 __all__ = [
+    "FILE_NAMESPACE",
     "SESSION_POOL_AUDIENCE",
     "Abilities",
     "Authorization",

@@ -46,6 +46,7 @@ from daimon.core.features.eval_key import EvalKey
 from daimon.core.github_app_session import AppSessionAccess, token_scopes_for_tokens
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_hold import hold_key
+from daimon.core.media.files import WorkspaceFile
 from daimon.core.memory_resource import memory_scope
 from daimon.core.mux_backend import (
     TurnRuntime,
@@ -152,6 +153,9 @@ class ContinuityOutcome:
     system_blocks: tuple[BetaManagedAgentsSystemContentBlockParam, ...] = ()
     # The replaced session, whose framing may still wait for its first send.
     predecessor_session_id: str | None = None
+    # A moved conversation's files for a self-hosted workspace, sent with the first
+    # message (`daimon.core.media.files`). Held in memory, never stored.
+    files: tuple[WorkspaceFile, ...] = field(default=(), repr=False)
 
     def session_state(self) -> SessionState:
         """This bind as `<turn_controls>` facts.

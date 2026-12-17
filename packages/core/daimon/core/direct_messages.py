@@ -36,6 +36,7 @@ from daimon.core.handoff_context import TranscriptTurn, render_previous_session
 from daimon.core.ma import interrupt_orphaned_session
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.mcp_identity import DmRoutineRelay
+from daimon.core.media.files import WorkspaceFile
 from daimon.core.media.video import VideoAttachment
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.mux_backend import resource_scope
@@ -897,6 +898,7 @@ async def _run_admitted_dm_turn(
     platform_message_id: str | None = None,
     image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None = None,
     video_attachments: Sequence[VideoAttachment] = (),
+    workspace_files: Sequence[WorkspaceFile] = (),
     reseed_prompt: Callable[[], Awaitable[str]] | None = None,
     own_dm_reach: bool = False,
     may_end_empty: bool = False,
@@ -968,6 +970,7 @@ async def _run_admitted_dm_turn(
                 continues=watch_row,
                 image_blocks=image_blocks,
                 video_attachments=video_attachments,
+                workspace_files=workspace_files,
                 lifecycle=lifecycle,
                 cancel=cancel,
                 reseed_user_message=reseed,
@@ -1053,6 +1056,7 @@ async def reply_to_dm_result(
     reseed_prefix: Callable[[], Awaitable[str]] | None = None,
     image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None = None,
     video_attachments: Sequence[VideoAttachment] = (),
+    workspace_files: Sequence[WorkspaceFile] = (),
     history_notes: Sequence[str] = (),
     verified_membership: bool | None = None,
     on_agent: Callable[[str], Awaitable[None]] | None = None,
@@ -1241,6 +1245,7 @@ async def reply_to_dm_result(
                 platform_message_id=message_id if platform_channel_id is not None else None,
                 image_blocks=image_blocks,
                 video_attachments=video_attachments,
+                workspace_files=workspace_files,
                 reseed_prompt=(
                     reseed_whole
                     if reseed_prefix is None

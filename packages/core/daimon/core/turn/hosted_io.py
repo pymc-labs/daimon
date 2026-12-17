@@ -42,6 +42,7 @@ from mux.contracts.actions import InputEvent, UserMessage, UserToolConfirmation,
 from mux.contracts.events import (
     Event,
     ImagePart,
+    NativePart,
     NativeProvenance,
     RequiredAction,
     RequiresActionPayload,
@@ -54,7 +55,7 @@ from mux.contracts.ports import ManagedAgents
 from mux.contracts.receipts import CancelReceipt, OperationStatus, SendReceipt, StopObservation
 from mux.contracts.usage import UsageObservation
 from mux.drivers.openai import SCHEMA_DATE, OpenAIUsage
-from mux.drivers.selfhosted import SelfHostedUsage
+from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedUsage
 from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
 from pydantic import BaseModel, JsonValue, TypeAdapter
@@ -123,7 +124,7 @@ def _inputs(
             raw = event.get("content")
             if not isinstance(raw, list) or not raw:
                 raise UnsupportedCapability(("host_input_content",), profile)
-            parts: list[TextPart | ImagePart] = []
+            parts: list[TextPart | ImagePart | NativePart] = []
             for part in raw:
                 if not isinstance(part, dict):
                     raise UnsupportedCapability(("host_input_content",), profile)
@@ -139,6 +140,21 @@ def _inputs(
                                 "media_type": source.get("media_type"),
                                 "data_base64": source.get("data"),
                             }
+                        )
+                    )
+                elif part.get("type") == "file":
+                    source = part.get("source")
+                    if not isinstance(source, dict) or source.get("type") != "base64":
+                        raise UnsupportedCapability(("host_input_file",), profile)
+                    parts.append(
+                        NativePart(
+                            namespace=FILE_NAMESPACE,
+                            version=1,
+                            payload={
+                                "media_type": source.get("media_type"),
+                                "filename": part.get("filename"),
+                                "data_base64": source.get("data"),
+                            },
                         )
                     )
                 else:

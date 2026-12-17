@@ -53,6 +53,7 @@ from daimon.core.mcp_tool_annotations import (
     session_relay_token,
     tenant_relay_catalogues,
 )
+from daimon.core.media.files import WorkspaceFile, workspace_file_blocks
 from daimon.core.media.video import MediaBlockParam, VideoAttachment, with_native_videos
 from daimon.core.model_presets import model_choice_id
 from daimon.core.monitoring import (
@@ -1338,6 +1339,7 @@ async def run_prepared_turn(
     context_message_text: str | None = None,
     image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None = None,
     video_attachments: Sequence[VideoAttachment] = (),
+    workspace_files: Sequence[WorkspaceFile] = (),
     render_interval_s: float = 2.0,
     deadline: datetime | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -1466,6 +1468,11 @@ async def run_prepared_turn(
         # Read inside the `try`, so a cancelled or stalled read still runs the cleanup.
         user_message, media = await with_native_videos(
             profile, user_message, image_blocks, video_attachments
+        )
+        # A self-hosted agent gets files as bytes for its workspace: those that came with the
+        # message, and a moved conversation's own (`daimon.core.media.files`).
+        media.extend(
+            await workspace_file_blocks(profile, [*prepared.continuity.files, *workspace_files])
         )
         with observation.activate(), deps.running_turns.track():
             async with serve_helpers(

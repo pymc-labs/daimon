@@ -2115,6 +2115,7 @@ class TeamsApp:
                 reseed_user_message=reseed,
                 recovery_lifecycle=recovery_lifecycle,
                 image_blocks=attachments.image_blocks or None,
+                workspace_files=attachments.files,
                 deadline=deadline,
                 **turn_hooks(
                     self.confirmations,

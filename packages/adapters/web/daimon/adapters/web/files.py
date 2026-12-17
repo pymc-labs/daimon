@@ -12,12 +12,14 @@ import json
 import uuid
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Literal
 
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
 from cryptography.fernet import InvalidToken, MultiFernet
 from daimon.core.media.attachments import AttachedFile, attachment_lines
 from daimon.core.media.filenames import attachment_disposition
+from daimon.core.media.files import WorkspaceFile
 from daimon.core.media.vision import (
     MAX_DOWNSCALE_SOURCE_BYTES,
     MAX_VISION_IMAGES,
@@ -105,6 +107,26 @@ def download(name: str, data: bytes) -> Response:
             "Cache-Control": "private, no-store",
         },
     )
+
+
+def attachment_files(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    person_id: uuid.UUID,
+    files: Sequence[WebAttachment],
+) -> tuple[WorkspaceFile, ...]:
+    """The message's files, each read (as its own person's upload) only if the agent keeps files."""
+
+    async def read(handle_id: str) -> bytes | None:
+        async with sessionmaker() as session:
+            held = await file_uploads.get_person_uploads(
+                session, tenant_id=tenant_id, person_id=person_id, handle_ids=[handle_id]
+            )
+        upload = held.get(handle_id)
+        return upload.content if upload is not None else None
+
+    return tuple(WorkspaceFile(f.name, f.size, partial(read, f.id)) for f in files)
 
 
 async def attachment_prompt(

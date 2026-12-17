@@ -19,7 +19,12 @@ import structlog
 from daimon.adapters.web.cards import WebCards
 from daimon.adapters.web.control_cards import WebControlCards
 from daimon.adapters.web.credential_cards import WebCredentialCards
-from daimon.adapters.web.files import attachment_prompt, keep_output, seal_attachment
+from daimon.adapters.web.files import (
+    attachment_files,
+    attachment_prompt,
+    keep_output,
+    seal_attachment,
+)
 from daimon.adapters.web.lifecycle import WebTurnLifecycle
 from daimon.adapters.web.refusals import busy, failed, refusal_for
 from daimon.adapters.web.stream import StreamRegistry, TurnStream
@@ -605,6 +610,12 @@ class WebTurns:
                 reseed_user_message=reseed,
                 recovery_lifecycle=lambda fresh: self._recover(thread.id, fresh, lifecycle),
                 image_blocks=images or None,
+                workspace_files=attachment_files(
+                    self.sessionmaker,
+                    tenant_id=tenant_id,
+                    person_id=thread.person_id,
+                    files=message.blocks.attachments,
+                ),
                 render_interval_s=self.web.render_interval_s,
                 deadline=deadline,
                 confirm_write=self.cards.hook(

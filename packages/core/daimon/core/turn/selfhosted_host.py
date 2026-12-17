@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+import structlog
+from daimon.core.env_file import MAX_ENV_FILE_BYTES
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.media.files import UPLOADS_DIR
 from daimon.core.mux_backend import (
     TurnBackend,
     TurnBackendRequest,
@@ -39,9 +42,11 @@ from daimon.core.turn.prepare import (
     PreparedTurn,
     ProviderPreparationRequest,
 )
+from daimon.core.turn.provider_env import turn_env_file
 from daimon.core.turn.replace_binding import (
     BindingFacts,
     BindingField,
+    HeldFiles,
     OldSession,
     Replacement,
     binding_decision,
@@ -71,6 +76,7 @@ from mux.state.lease import Lease, LeaseBusy, Slot, StaleFence
 from mux.state.operations import request_digest
 from mux.state.store import StateStore
 
+log = structlog.get_logger(__name__)
 PROFILE = SELFHOSTED.profile
 
 
@@ -99,6 +105,8 @@ class SelfHostedHostRuntime(TurnRuntime):
     #: Whether the reply asks for web search: its agent and place want it and the model lists it
     #: with a known search price. An unattended reply sends none.
     web_search: bool = False
+    #: The agent's saved keys file for this reply, set per turn (`_prepare_selfhosted`).
+    keys_file: str | None = field(default=None, repr=False)
 
 
 def runtime_for(
@@ -179,7 +187,9 @@ def driver(
         deadline_s=runtime.deadline_s,
         tools_resolver=runtime.tools_resolver,
         high_water=high_water if binding is not None and store is not None else None,
-        turn=TurnOptions(effort=revision.effort, web_search=runtime.web_search),
+        turn=TurnOptions(
+            effort=revision.effort, web_search=runtime.web_search, keys_file=runtime.keys_file
+        ),
         abilities=runtime.abilities,
     )
 
@@ -271,6 +281,18 @@ async def _pin_planned_agent(
         # instructions no longer match it. The next message plans afresh.
         raise _busy(now, "agent_edited")
     return replace(runtime, agents=_PinnedAgents(runtime.agents, agent))
+
+
+async def _keys_file(request: ProviderPreparationRequest) -> str | None:
+    """The keys file this reply carries: the one rule OpenAI and Gemini replies follow
+    (`provider_env.turn_env_file`). One over the harness's cap is left out, never logged."""
+    env = await turn_env_file(request)
+    if env is None:
+        return None
+    if len(env.body) > MAX_ENV_FILE_BYTES:
+        log.warning("selfhosted.keys_file_too_large", sha256=env.sha256, size=len(env.body))
+        return None
+    return env.body.decode("utf-8")
 
 
 UPDATE_LEASE_TTL = timedelta(seconds=30)
@@ -430,6 +452,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         ):
             raise ScopeViolation(ref.id, "self-hosted plan contains a foreign resource")
     runtime = await _pin_planned_agent(runtime, scope, spec, request.now())
+    runtime = replace(runtime, keys_file=await _keys_file(request))
     store = request.deps.state_store or PostgresStateStore(request.deps.sessionmaker)
     if origin == "agent":
         # A generic write drops the agent's or the conversation's association and conflicts.
@@ -527,6 +550,8 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             now=request.now(),
             model_id=runtime.model,
             agent_name=current.agent.name,
+            target_artifacts=HeldFiles(),
+            files_dir=UPLOADS_DIR,
             clock=request.now,
             abandon=lambda lost: end_session(
                 scope,
@@ -557,7 +582,13 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
     )
     if binding is None:
         carried = await carry_on_adoption(
-            request, store=store, slot=slot, model_id=runtime.model, agent_name=current.agent.name
+            request,
+            store=store,
+            slot=slot,
+            model_id=runtime.model,
+            agent_name=current.agent.name,
+            target_artifacts=HeldFiles(),
+            files_dir=UPLOADS_DIR,
         )
         if carried is not None:
             continuity = carried.continuity
