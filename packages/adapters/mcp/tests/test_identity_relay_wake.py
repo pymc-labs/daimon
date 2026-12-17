@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import uuid
+from pathlib import Path
 from typing import cast, get_args
 
 import pytest
@@ -39,6 +41,9 @@ from .test_identity_relay import (
 from .test_identity_relay_room import NARROW, TEAM, _facts, _routine_claims
 
 REASONS: tuple[str, ...] = get_args(ContinuationReason)
+_DOCS = Path(__file__).resolve().parents[4] / "docs"
+#: The one docs table that lists every reason; the pages' other tables link to it.
+_REASON_LIST = "mcp-servers.md#let-a-server-verify-who-is-calling"
 #: Claims that differ on every token.
 _PER_TOKEN = {"iat", "exp", "jti"}
 
@@ -221,6 +226,41 @@ async def test_each_continuation_reason_signs_its_thread_as_a_routine_with_no_pe
     assert await _claims(db_session_factory, token) == _signed(
         person, wake=reason, channel="thr-1", room="narrow"
     ), "no person, no message, no routine"
+
+
+def _table_rows(page: str, heading: str) -> list[list[str]]:
+    """The cells of each table row in `heading`'s section of a docs page."""
+    lines = (_DOCS / page).read_text().splitlines()
+    rows: list[list[str]] = []
+    for line in lines[lines.index(heading) + 1 :]:
+        if line.startswith("#"):
+            break
+        if line.startswith("|") and not line.startswith("| ---"):
+            rows.append([cell.strip() for cell in line.strip("|").split("|")])
+    return rows
+
+
+def _named(text: str) -> set[str]:
+    return set(re.findall(r"`([^`]+)`", text)) & set(REASONS)
+
+
+def test_the_docs_list_every_continuation_reason_in_one_place() -> None:
+    """The `wake` table lists exactly the reasons the signer accepts for a queued turn. The
+    tables of queued turns on the unattended page link to it and name no reason in their
+    callers, so a reason added or removed changes one list."""
+    (listed,) = [
+        re.findall(r"`([^`]+)`", cell)
+        for row in _table_rows("mcp-servers.md", "## Let a server verify who is calling")
+        for cell in row
+        if cell.startswith("its reason:")
+    ]
+    assert sorted(listed) == sorted(REASONS), "docs/mcp-servers.md lists each reason once"
+    for heading in ("## Reads from a signed server", "### Upgrade a signed server"):
+        callers = [row[0] for row in _table_rows("unattended.md", heading)]
+        linked = [caller for caller in callers if f"]({_REASON_LIST})" in caller]
+        assert (len(linked), [c for c in callers if _named(c)]) == (1, []), heading
+    upgrade = _table_rows("unattended.md", "### Upgrade a signed server")
+    assert [cell for row in upgrade for cell in row if _named(cell)] == [], "no reason named"
 
 
 async def test_a_continuation_a_person_started_with_no_message_still_signs_its_reason(

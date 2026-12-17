@@ -193,7 +193,7 @@ turns apart:
 | --- | --- |
 | A routine that posts to a channel or thread, while its run is live | that routine, its room and its owner |
 | A Managed Agents routine that posts to its owner's DM, while its run is live | that routine, the owner and their DM, room `dm` |
-| A timer, watch firing, finished long job, hand-off or resumed form that runs in its own thread, or a watch report in the new thread it opened | its reason, read as a routine posting there: `watch_fired` for a firing in the watch's own thread, `watch_report` in the new thread |
+| Any eligible queued turn that runs in its own thread, or a watch report in the new thread it opened ([every reason](mcp-servers.md#let-a-server-verify-who-is-calling)) | its reason, read as a routine posting there: `watch_fired` for a firing in the watch's own thread, `watch_report` in the new thread |
 | A watch report to its owner's DM, while it runs | its reason, the owner and their DM, room `dm` |
 | A person's turn that their own message started, while it runs and holds its session's grant, from its first call | `wake: turn`, beside the person and message; a turn without that grant signs no `wake` |
 | A running Discord turn that a person's own message started, where `spaces` is On | its `room` from Spaces ([`room`](mcp-servers.md#let-a-server-verify-who-is-calling)); every other turn here signs its room as with `spaces` Off |
@@ -233,14 +233,14 @@ A new conversation's first tool listing waits up to 10 s for its driver to be re
 ### Upgrade a signed server
 
 Earlier releases sent these claims only to a server that set `routine_claims`,
-`wake_claims`, `dm_routine_claims` or `agent_chat_claims`. Those keys are gone. A signed
-server that set none of them gets these claims instead, beside `agent`, `ws` and the
-other claims every call carries:
+`wake_claims`, `dm_routine_claims` or `agent_chat_claims`. Those keys are gone. On
+Discord, a signed server that set none of them gets these claims instead, beside `agent`,
+`ws` and the other claims every call carries. Other platforms sign no `room`.
 
 | Call | Before | After |
 | --- | --- | --- |
 | A person's turn that holds its session's grant | `sub`, `channel`, `msg`, `room` | the same and `wake: turn` |
-| A timer, watch firing, finished job, hand-off or resumed form in its own thread, or a watch report in the new thread it opened | `sub`, `channel`, `room` | `wake`, `channel`, `room`, no `sub` |
+| Any eligible queued turn in its own thread, or a watch report in the new thread it opened ([every reason](mcp-servers.md#let-a-server-verify-who-is-calling)) | `sub`, `channel`, `room` | `wake`, `channel`, `room`, no `sub` |
 | A watch report in its owner's DM | `sub` | `wake`, `sub`, `channel`, `room: dm` |
 | A routine posting to a channel or thread | none | `routine`, `channel`, `room`, `owner` |
 | A routine posting to its owner's DM | `sub` | `routine`, `sub`, `channel`, `room: dm` |
@@ -252,6 +252,9 @@ other claims every call carries:
 Ignoring unknown claims is not enough, because `sub` changes too. A server that requires
 `sub` refuses a queued turn in its own thread, which named its requester before. A server
 that trusts `sub` admits an agent chat or a private workflow step that named nobody before.
+`room` can change for such a queued turn too. In a public thread Daimon has not sorted
+yet under a `team` channel, it signed `team` before and signs `narrow` after, as a routine
+posting there does.
 
 Before you upgrade Daimon, check how your server treats each changed call for reads,
 writes and tool listings. Then upgrade every Daimon process and delete the four keys. This
