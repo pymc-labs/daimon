@@ -501,7 +501,12 @@ async def _dm(
     that room."""
     token, mapping = await _chat_session(factory, person, "dm:user-1", dm=True)
     async with factory() as db, db.begin():
-        await db.execute(text("UPDATE turn_origins SET platform_channel_id = 'dm-channel-1'"))
+        await db.execute(
+            text(
+                "UPDATE turn_origins SET platform_channel_id = 'dm-channel-1'"
+                " WHERE thread_id = 'dm:user-1'"
+            )
+        )
     if held is None:
         return token
     hold = TurnHold("discord", held, client=False)
@@ -937,7 +942,9 @@ async def test_a_thread_opened_for_the_answer_signs_the_message_channel_and_the_
         )
     if spaces == "on":
         async with db_session_factory() as db, db.begin():
-            await db.execute(text("UPDATE turn_origins SET public_thread = false"))
+            await db.execute(
+                text("UPDATE turn_origins SET public_thread = false WHERE thread_id = 'thread-1'")
+            )
         assert (await _claims_of(db_session_factory, token, SERVER))["room"] == "contained"
 
 
