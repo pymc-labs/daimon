@@ -302,6 +302,21 @@ QUICK = TurnWait(timeout_s=0.05, poll_initial_s=0.01, poll_max_s=0.01)
 SLOW = TurnWait(timeout_s=5.0, poll_initial_s=0.01, poll_max_s=0.02)
 
 
+async def test_a_turn_not_written_yet_is_looked_up_again_only_after_a_pause() -> None:
+    """The wait for a session's turn pauses before every look after the first."""
+    loop = asyncio.get_running_loop()
+    looked: list[float] = []
+
+    async def lookup() -> bool:
+        looked.append(loop.time())
+        return len(looked) == 3
+
+    wait = TurnWait(timeout_s=1.0, poll_initial_s=0.02, poll_max_s=0.02)
+    found, waited = await identity_relay._await_turn(lookup, wait)
+    assert (found, waited is not None, len(looked)) == (True, True, 3)
+    assert all(later - earlier >= 0.015 for earlier, later in zip(looked, looked[1:], strict=False)), looked
+
+
 def _relay(
     factory: async_sessionmaker[AsyncSession],
     upstream: _Upstream,

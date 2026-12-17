@@ -239,10 +239,11 @@ async def _await_turn(
         async with asyncio.timeout(wait.timeout_s):
             if await lookup():
                 return True, None
-            while not await lookup():
+            while True:
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, wait.poll_max_s)
-            return True, loop.time() - start
+                if await lookup():
+                    return True, loop.time() - start
     except TimeoutError:
         return False, loop.time() - start
 
