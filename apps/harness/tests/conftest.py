@@ -43,6 +43,9 @@ class FakeModelAdapter:
                     "reasoning_tokens": 1,
                 },
             )
+        if mode == "worker":
+            await context.emit("thread_started", {"thread_id": "w1", "title": "helper"})
+            await context.emit("thread_ended", {"thread_id": "w1", "outcome": "completed"})
         self.started.set()
         if mode == "wait":
             await asyncio.Event().wait()

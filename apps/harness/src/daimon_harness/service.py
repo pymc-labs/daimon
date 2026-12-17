@@ -22,6 +22,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from mux.drivers.selfhosted.wire import (
     CLEANUP_EXHAUSTED,
+    OPEN_EVENT_TYPES,
     ActionRequest,
     CancelResponse,
     EventsResponse,
@@ -35,6 +36,7 @@ from mux.drivers.selfhosted.wire import (
     TurnRequest,
     URLSkill,
     output_route,
+    required_capabilities,
 )
 from pydantic import JsonValue, ValidationError
 from starlette.requests import Request
@@ -66,6 +68,9 @@ from .runtime import TurnContext
 from .storage_worker import StorageWorker
 
 T = TypeVar("T")
+
+# Listed by `/v0/healthz`; a loop adds a name only once the capability works for it.
+CAPABILITIES = frozenset({"open_events"})
 
 CHECKPOINT_SHUTDOWN_TIMEOUT = 5.0
 CLEANUP_TIMEOUT = 10.0
@@ -751,6 +756,8 @@ class Supervisor:
 
         async def emit(kind: EventType, data: dict[str, JsonValue]) -> None:
             nonlocal usage_count, failure
+            if kind in OPEN_EVENT_TYPES and not request.open_events:
+                return
             if kind == "usage":
                 usage_count += 1
             if kind == "error" and data.get("kind") != "checkpoint_warning":
@@ -1140,7 +1147,10 @@ def create_app(
     async def health() -> HealthResponse:
         if supervisor.unhealthy:
             raise HarnessError("workers_active", REPLACEMENT_REQUIRED)
-        return HealthResponse(version=os.environ.get("HARNESS_VERSION", "development"))
+        return HealthResponse(
+            version=os.environ.get("HARNESS_VERSION", "development"),
+            capabilities=sorted(CAPABILITIES),
+        )
 
     async def turns(
         request: TurnRequest,
@@ -1152,6 +1162,11 @@ def create_app(
     ) -> Response:
         if session_id is not None and session_id != request.session_id:
             raise HTTPException(status_code=409, detail="session_mismatch")
+        if missing := required_capabilities(request) - CAPABILITIES:
+            audit_logger.info(
+                json.dumps({"event": "harness.capability_refused", "missing": sorted(missing)})
+            )
+            raise HTTPException(status_code=422, detail="unsupported_capability")
         audit_logger.info(
             json.dumps(
                 {

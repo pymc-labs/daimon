@@ -32,6 +32,42 @@ async def test_health_and_auth(harness: tuple[httpx.AsyncClient, FakeModelAdapte
     assert (await client.post("/v0/turns", json={"bad": True})).status_code == 422
 
 
+async def test_health_lists_only_working_capabilities(
+    harness: tuple[httpx.AsyncClient, FakeModelAdapter, Path],
+) -> None:
+    client, _, _ = harness
+    assert (await client.get("/v0/healthz")).json()["capabilities"] == ["open_events"]
+
+
+async def test_request_needing_an_unlisted_capability_is_422_and_not_run(
+    harness: tuple[httpx.AsyncClient, FakeModelAdapter, Path],
+) -> None:
+    client, model, _ = harness
+    for extra in ({"effort": "low"}, {"model": "fake/m"}, {"workers": {"max_parallel": 2}}):
+        response = await client.post("/v0/turns", json={**turn(), **extra})
+        assert response.status_code == 422, extra
+        assert response.json()["detail"] == "unsupported_capability"
+    assert model.calls == 0, "a refused request never reaches the loop"
+
+
+async def test_worker_events_only_reach_a_turn_that_asked_for_them(
+    harness: tuple[httpx.AsyncClient, FakeModelAdapter, Path],
+) -> None:
+    client, _, _ = harness
+    plain = stream_events(await client.post("/v0/turns", json=turn("worker")))
+    asked = stream_events(
+        await client.post(
+            "/v0/turns",
+            json={**turn("worker", turn_id="turn-2", key="key-2"), "open_events": True},
+        )
+    )
+    assert "thread_started" not in {e.type for e in plain}
+    assert [e.type for e in asked if e.type.startswith("thread_")] == [
+        "thread_started",
+        "thread_ended",
+    ]
+
+
 async def test_tool_stream_replay_history_and_conflicts(
     harness: tuple[httpx.AsyncClient, FakeModelAdapter, Path],
 ) -> None:
