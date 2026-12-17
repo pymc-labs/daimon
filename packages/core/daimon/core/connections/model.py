@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Literal
+from urllib.parse import urlsplit
 
 from anthropic import AsyncAnthropic
 from cryptography.fernet import MultiFernet
@@ -35,6 +36,8 @@ ADMIN_ONLY_SIGN_IN: Final[frozenset[SignIn]] = frozenset({"signed", "door"})
 NOT_YOURS: Final = (
     "Only the person who added this connection, or an admin, can do this. Ask an admin."
 )
+#: What a refusal says where only an admin may act.
+ADMIN_ONLY: Final = "Only an admin can do this. Ask an admin."
 
 _CHANGE_PERMISSION: Final[dict[Changes, Permission]] = {
     "reads": "disabled",
@@ -124,6 +127,18 @@ def may_resume(actor: Actor, conn: ConnectionRow, *, shared: bool) -> bool:
     return actor.admin or (conn.added_by == actor.person.account_id and not shared)
 
 
+def shown_host(conn: ConnectionRow) -> str:
+    """Where a connection lives, as everyone who sees it reads it: the host of its address, or
+    the name an operator gave their own server, whose address is the operator's to know."""
+    return conn.signed_server or urlsplit(conn.url).hostname or conn.name
+
+
+def shown_address(actor: Actor, conn: ConnectionRow) -> str | None:
+    """The whole address, for whoever manages the connection. An address can carry a key, so
+    everyone else reads `shown_host`; nobody reads the address of an operator's server."""
+    return conn.url if conn.signed_server is None and manages(actor, conn) else None
+
+
 @dataclass(frozen=True, slots=True)
 class Reach:
     """A connection a person reaches. `tester` is the person who added it, before anyone
@@ -161,6 +176,7 @@ def tool_permission(changes: Changes, kind: ToolKind) -> Permission:
 
 
 __all__ = [
+    "ADMIN_ONLY",
     "ADMIN_ONLY_SIGN_IN",
     "Actor",
     "Audience",
@@ -184,5 +200,7 @@ __all__ = [
     "Waiting",
     "manages",
     "may_resume",
+    "shown_address",
+    "shown_host",
     "tool_permission",
 ]

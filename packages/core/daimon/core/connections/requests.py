@@ -21,6 +21,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.connections import agents, inbox
 from daimon.core.connections.access import shareable_agent
 from daimon.core.connections.model import (
+    ADMIN_ONLY,
     ADMIN_ONLY_SIGN_IN,
     NOT_YOURS,
     Actor,
@@ -65,7 +66,6 @@ ConnectionStatus = Literal["ready", "waiting", "review", "paused"]
 ToolChoice = Literal["read", "change", "off"]
 
 _ASK_ADMIN: Final = "Ask an admin."
-_ADMIN_ONLY: Final = "Only an admin can do this. Ask an admin."
 _DECIDED: Final = "Someone already decided this. Nothing changed."
 _LOOSENESS: Final[dict[Changes, int]] = {"reads": 0, "ask": 1, "allowed": 2}
 
@@ -116,13 +116,13 @@ async def add(
     actor: Actor,
     *,
     name: str,
-    url: str,
     sign_in: SignIn,
+    url: str | None = None,
     signed_server: str | None = None,
 ) -> Outcome:
     """Add a connection. Anyone may add one that needs no sign-in, a shared key or a personal
     sign-in, at a public https address. Only an admin adds a signed or door connection, which
-    names an operator's server and takes its address."""
+    names an operator's server and takes its address: any `url` given with it is ignored."""
     if not name.strip():
         return Refused("Give the connection a name.")
     if sign_in in ADMIN_ONLY_SIGN_IN:
@@ -139,6 +139,7 @@ async def add(
         url = entry.url
     else:
         signed_server = None
+        url = url or ""
         try:
             assert_public_https_url(url, what="address")
         except McpUrlError:
@@ -275,7 +276,7 @@ async def share(
     if problem is not None:
         return Refused(problem)
     if skills is not None and not actor.admin:
-        return Refused(_ADMIN_ONLY)
+        return Refused(ADMIN_ONLY)
     now, me = deps.clock(), actor.person.account_id
     async with deps.sessions.begin() as session:
         conn = await _connection(session, actor, connection_id)
@@ -383,7 +384,7 @@ async def set_skills_mode(
 ) -> Outcome:
     """Choose whether the connection's skills wait for review or are free. Admins only."""
     if not actor.admin:
-        return Refused(_ADMIN_ONLY)
+        return Refused(ADMIN_ONLY)
     async with deps.sessions.begin() as session:
         conn = await _connection(session, actor, connection_id)
         if conn is None:
@@ -399,7 +400,7 @@ async def review_tool(
 ) -> Outcome:
     """An admin sets one tool to read, change or off."""
     if not actor.admin:
-        return Refused(_ADMIN_ONLY)
+        return Refused(ADMIN_ONLY)
     async with deps.sessions.begin() as session:
         conn = await _connection(session, actor, connection_id)
         if conn is None:
@@ -422,7 +423,7 @@ async def review_tool(
 async def approve_skill(deps: Deps, actor: Actor, connection_id: uuid.UUID, uri: str) -> Outcome:
     """An admin approves one skill that waits."""
     if not actor.admin:
-        return Refused(_ADMIN_ONLY)
+        return Refused(ADMIN_ONLY)
     async with deps.sessions.begin() as session:
         conn = await _connection(session, actor, connection_id)
         if conn is None:
@@ -590,7 +591,7 @@ async def decide(
     """An admin decides a request. The request row is locked, so two admins who press together
     get one decision. `skills` is the mode chosen with a connection's first approved share."""
     if not actor.admin:
-        return Refused(_ADMIN_ONLY)
+        return Refused(ADMIN_ONLY)
     tenant_id, me, now = actor.person.tenant_id, actor.person.account_id, deps.clock()
     if approve and (refusal := await _agent_share_refusal(deps, tenant_id, request_id)):
         return Refused(refusal)

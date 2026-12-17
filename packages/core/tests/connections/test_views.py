@@ -6,18 +6,41 @@ from __future__ import annotations
 import uuid
 
 import pytest
-from daimon.core.connections.model import Actor
+from daimon.core.connections.model import Actor, Person, shown_address, shown_host
 from daimon.core.connections.views import detail, listing
 from daimon.core.stores import connection_requests as requests
 from daimon.core.stores import connections as store
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from .support import connection
 from .test_calls import NOW, SKILL_URI, Scene, Server
 
 
 @pytest.fixture
 def scene(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Scene:
     return Scene(committing_sessionmaker, Server())
+
+
+@pytest.mark.parametrize(
+    ("signed_server", "admin", "adder", "host", "whole"),
+    [
+        (None, False, False, "docs.example.com", False),
+        (None, False, True, "docs.example.com", True),
+        (None, True, False, "docs.example.com", True),
+        ("data", True, True, "data", False),
+    ],
+)
+def test_only_who_manages_reads_the_whole_address_and_nobody_an_operator_s(
+    signed_server: str | None, admin: bool, adder: bool, host: str, whole: bool
+) -> None:
+    """An address can carry a key, and an operator's server's address is the operator's."""
+    reader = Person(uuid.uuid4(), uuid.uuid4(), "discord", "u-1")
+    conn = connection(added_by=reader.account_id if adder else None).model_copy(
+        update={"signed_server": signed_server}
+    )
+
+    assert shown_host(conn) == host
+    assert shown_address(Actor(reader, admin), conn) == (conn.url if whole else None)
 
 
 async def _second_connection(scene: Scene) -> store.ConnectionRow:

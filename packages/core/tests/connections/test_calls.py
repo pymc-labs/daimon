@@ -13,21 +13,24 @@ from typing import get_args
 import httpx
 import pytest
 from daimon.core.config import McpIdentitySettings
-from daimon.core.connections import calls, review
+from daimon.core.connections import agents, calls, review
 from daimon.core.connections.access import reachable
 from daimon.core.connections.calls import (
+    NO_OWN_SIGN_IN,
     OPERATION,
     CallDeps,
     CallReason,
     call,
+    end_sign_in,
     list_knowledge,
     list_tools,
     read_knowledge,
     read_skill,
     recent,
     record,
+    start_sign_in,
 )
-from daimon.core.connections.model import Deps, Person
+from daimon.core.connections.model import Actor, Deps, Person
 from daimon.core.connections.personal_route import NotYetRoute
 from daimon.core.connections.upstream import NeedsSignIn, Refused, UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
@@ -300,6 +303,35 @@ async def test_every_way_to_use_a_connection_meets_the_gate_before_the_server(
     assert scene.server.methods == [], f"a refused use reached the server: {scene.server.methods}"
     label = "search" if path == "call" else path
     assert await scene.records() == [(f"docs/{label}", "not_shared"), (f"docs/{label}", "paused")]
+
+
+async def test_a_sign_in_starts_only_for_who_sees_a_connection_people_sign_in_to(
+    scene: Scene,
+) -> None:
+    await scene.build(sign_in="person")
+    adder, colleague = Actor(scene.adder, admin=False), Actor(scene.colleague, admin=False)
+    async with scene.sessions.begin() as session:
+        keyed = await store.create_connection(
+            session,
+            tenant_id=scene.conn.tenant_id,
+            key="wiki",
+            name="Wiki",
+            url="https://wiki.example.com/mcp",
+            sign_in="key",
+            signed_server=None,
+            added_by=scene.adder.account_id,
+        )
+
+    link = await start_sign_in(scene.deps, adder, scene.conn.id)
+    unseen = await start_sign_in(scene.deps, colleague, scene.conn.id)
+    admin = await start_sign_in(scene.deps, Actor(scene.colleague, admin=True), scene.conn.id)
+    no_sign_in = await start_sign_in(scene.deps, adder, keyed.id)
+
+    assert isinstance(link, str) and link.startswith("https://daimon.example.com/"), link
+    assert unseen == Refused(agents.GONE), "a connection they do not see reads as gone"
+    assert isinstance(admin, str), "an admin manages every connection"
+    assert no_sign_in == Refused(NO_OWN_SIGN_IN)
+    assert not await end_sign_in(scene.deps, scene.adder, scene.conn.id), "never signed in"
 
 
 async def test_a_listing_is_cached_for_the_person_and_offers_only_approved_tools(

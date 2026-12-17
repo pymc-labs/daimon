@@ -24,7 +24,7 @@ import structlog
 from daimon.core.connections import agents, review, sign_in
 from daimon.core.connections.access import reachable
 from daimon.core.connections.decide import Reason, decide_call, decide_read
-from daimon.core.connections.model import Deps, Offered, Person, Reach
+from daimon.core.connections.model import Actor, Deps, Offered, Person, Reach, manages
 from daimon.core.connections.upstream import (
     Channel,
     NeedsSignIn,
@@ -84,6 +84,9 @@ _TOOL_NAME_LIMIT: Final = 64
 #: What the record names for a read of a skill or of knowledge, which have no tool.
 READ_SKILL: Final = "read_skill"
 READ_KNOWLEDGE: Final = "read_knowledge"
+#: Why a sign-in was not started.
+NO_OWN_SIGN_IN: Final = "People do not sign in to this connection themselves. Use it as it is."
+SIGN_IN_NOT_SET_UP: Final = "Sign-in is not set up on this Daimon yet. Ask whoever runs Daimon."
 
 CallReason = Reason | Literal["failed"]
 """`ran`, a refusal code, or `failed`: the gate let it through and the server did not answer."""
@@ -221,13 +224,45 @@ async def sign_in_link(deps: CallDeps, person: Person, conn: ConnectionRow) -> s
         return await sign_in.begin(session, person, conn, deps.app_root_url, deps.upstream.clock())
 
 
+async def start_sign_in(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> str | Refused:
+    """A sign-in link for the asker alone, by the one rule every place that offers one follows:
+    they reach or manage the connection, and it is one each person signs in to."""
+    person = actor.person
+    async with deps.upstream.sessions() as session:
+        conn = await store.get_connection(
+            session, tenant_id=person.tenant_id, connection_id=connection_id
+        )
+    if conn is None or not (
+        manages(actor, conn)
+        or any(
+            reach.connection.id == conn.id
+            for reach in await reachable(deps.upstream.sessions, person, now=deps.upstream.clock())
+        )
+    ):
+        return Refused(agents.GONE)
+    if conn.sign_in != "person":
+        return Refused(NO_OWN_SIGN_IN)
+    link = await sign_in_link(deps, person, conn)
+    return Refused(SIGN_IN_NOT_SET_UP) if link is None else link
+
+
+async def end_sign_in(deps: CallDeps, person: Person, connection_id: uuid.UUID) -> bool:
+    """Sign this person out of a connection of their workspace, whether or not they still
+    reach it: only their own sign-in is deleted. False when they were not signed in."""
+    async with deps.upstream.sessions.begin() as session:
+        conn = await store.get_connection(
+            session, tenant_id=person.tenant_id, connection_id=connection_id
+        )
+        return conn is not None and await sign_in.end(session, person, conn)
+
+
 async def _told(deps: CallDeps, person: Person, stop: _Stop) -> str:
     if stop.sign_in is None:
         return stop.text
     name = stop.sign_in.name
     link = await sign_in_link(deps, person, stop.sign_in)
     if link is None:
-        return f"Sign in to {name} first. Ask an admin to finish setting up sign-in."
+        return f"{name} needs your sign-in. {SIGN_IN_NOT_SET_UP}"
     return f"Sign in to {name} first: {link}. Then call again."
 
 
@@ -537,14 +572,17 @@ async def read_knowledge(
 
 __all__ = [
     "KNOWLEDGE_MAX_BYTES",
+    "NO_OWN_SIGN_IN",
     "OPERATION",
     "READ_KNOWLEDGE",
     "READ_SKILL",
+    "SIGN_IN_NOT_SET_UP",
     "Call",
     "CallDeps",
     "CallReason",
     "Result",
     "call",
+    "end_sign_in",
     "list_knowledge",
     "list_skills",
     "list_tools",
@@ -553,4 +591,5 @@ __all__ = [
     "recent",
     "record",
     "sign_in_link",
+    "start_sign_in",
 ]
