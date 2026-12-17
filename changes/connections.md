@@ -1,9 +1,14 @@
-- **Connections feature, off by default.** Connections (Discord only, off until a
-  workspace admin or operator turns it on) keeps what a team needs to share an
-  outside server: each connection with its sign-in kind and changes setting, who it is
-  shared with, the tools and skills it lists with their review state, and the
-  requests admins decide. Erasing an account deletes the shares made to that
-  person and their open requests. The credential form's check accepts a
-  `connection_key` kind. A coding tool signed in to the
-  Discord hub lists and calls the tools of the connections its person reaches, and reads
-  their skills and knowledge, through one check that also records each use.
+- **Connections: share an outside server with a team (Discord, off by default).**
+  A connection is an outside server that carries tools, skills and knowledge. Anyone
+  adds one in chat or on the web app's Integrations page and tries it alone. An admin
+  approves each share with named people, a Space or everyone, on a card in chat or in
+  the web app. Each connection has a sign-in kind (none, a shared key, each person's
+  own sign-in, or signed by Daimon), a changes setting (reads only, ask first,
+  allowed), and tools and skills that wait for an admin's review. People reach their
+  connections from a coding tool signed in to the Discord hub, an agent can be given
+  one, and an agent can be shared the same way. Daimon records who used which tool and
+  when, never what was sent. Turn it on with
+  `daimon features set connections on --tier workspace`
+  ([Connections](docs/connections.md)). An operator opens a signed server to
+  connections with `direct_calls` in `DAIMON_MCP_IDENTITY__SERVERS`. The credential
+  form's check accepts the `connection_key` and `connection_sign_in` kinds.
