@@ -12,7 +12,7 @@
       },
       "everyone": {
         "default": false,
-        "description": "Everyone in this workspace.",
+        "description": "Everyone, not one person or one Space.",
         "type": "boolean"
       },
       "people": {
@@ -33,7 +33,7 @@
           }
         ],
         "default": null,
-        "description": "The name of one of this workspace's Spaces."
+        "description": "The name of a Space."
       }
     },
     "required": [

@@ -1,5 +1,5 @@
-"""Chat tools to manage connections: what the web's Connections screens change, a person can
-also ask Daimon for in Discord.
+"""Chat tools to manage connections: add one, share it, review its tools and skills, give it to
+an agent.
 
 Each tool works out who asks (fresh on every call), calls the core in
 `daimon.core.connections` and words the outcome. The rules (who may share, what waits for an
@@ -76,8 +76,8 @@ Handle = Annotated[
 People = Annotated[
     tuple[str, ...], Field(description="Discord user ids, digits only. Not mentions.")
 ]
-Everyone = Annotated[bool, Field(description="Everyone in this workspace.")]
-SpaceName = Annotated[str | None, Field(description="The name of one of this workspace's Spaces.")]
+Everyone = Annotated[bool, Field(description="Everyone, not one person or one Space.")]
+SpaceName = Annotated[str | None, Field(description="The name of a Space.")]
 ExpectedAgent = Annotated[
     str | None,
     Field(description="The agent's id from list_agents, so a namesake is never changed."),
@@ -259,7 +259,7 @@ async def _targets(
         if space is not None:
             named = (await space_ids(session, tenant_id=auth.tenant_id)).named
             if space not in named:
-                raise ToolError("This workspace has no Space by that name. Check the name.")
+                raise ToolError("No Space has that name. Check the name.")
             found.append(_Target(space, "space", space_id=named[space]))
     if not found:
         raise ToolError(_CHOOSE)

@@ -402,7 +402,7 @@ async def _supersede_live_siblings(
     origin_thread_id: str,
     now: datetime,
     kind: CredentialRequestKind,
-    mcp_server_url: str | None,
+    mcp_server_url: str | None = None,
 ) -> list[CredentialRequestRow]:
     """Retire every form this person already has open here, and return them.
 
