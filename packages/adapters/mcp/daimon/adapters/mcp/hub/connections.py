@@ -30,7 +30,6 @@ from daimon.adapters.mcp.hub.identity import (
     _hub_auth,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.core.capability_tools import CAPABILITY_TOOLS
 from daimon.core.connections import calls
 from daimon.core.connections.access import reachable
 from daimon.core.connections.calls import CallDeps
@@ -60,6 +59,11 @@ USE_TOOL: Final = "use_tool"
 _FOUND_AT_MOST: Final = 10
 _SEPARATOR: Final = "__"
 _INSTRUCTION: Final = "Call what_can_i_use to see connections."
+#: The hub's own tools for a person's connections. Kept apart from the chat server's
+#: capability tools: a name here can also be a chat tool that connections must not gate.
+CONNECTION_TOOLS: Final = frozenset(
+    {"what_can_i_use", "list_skills", "read_skill", "read_knowledge", FIND_TOOLS, USE_TOOL}
+)
 
 _Work = Callable[[dict[str, Any]], Awaitable[ToolResult]]
 
@@ -479,7 +483,7 @@ class ConnectionsListMiddleware(Middleware):
         ctx = context.fastmcp_context
         identity = await ctx.get_state(HUB_AUTH_STATE_KEY) if ctx is not None else None
         if isinstance(identity, HubIdentity) and not await self._hub.any_on(identity):
-            return [t for t in tools if t.name not in CAPABILITY_TOOLS["connections"]]
+            return [t for t in tools if t.name not in CONNECTION_TOOLS]
         return tools
 
 
@@ -532,6 +536,7 @@ def register_connection_tools(mcp: FastMCP, hub: ConnectionsHub) -> None:
 INSTRUCTION: Final = _INSTRUCTION
 
 __all__ = [
+    "CONNECTION_TOOLS",
     "INSTRUCTION",
     "NAME_LIMIT",
     "SEARCH_AFTER",

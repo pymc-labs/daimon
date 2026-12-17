@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from daimon.adapters.mcp.server import create_mcp_app
-from daimon.core.capability_tools import CAPABILITY_TOOLS, HUB_ONLY_TOOLS, WORKFLOW_STEP_TOOLS
+from daimon.core.capability_tools import CAPABILITY_TOOLS, WORKFLOW_STEP_TOOLS
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -36,9 +36,7 @@ async def test_capability_tools_are_the_registered_tools(
     registered = {tool.name for tool in await app.state.mcp.local_provider.list_tools()}
 
     for key, names in CAPABILITY_TOOLS.items():
-        assert names - HUB_ONLY_TOOLS <= registered, (
-            f"{key}: names no registered tool: {sorted(names - HUB_ONLY_TOOLS - registered)}"
-        )
+        assert names <= registered, f"{key}: names no registered tool: {sorted(names - registered)}"
     for key, belongs in _FAMILIES.items():
         family = {name for name in registered if belongs(name)}
         assert family <= CAPABILITY_TOOLS[key], (

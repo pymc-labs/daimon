@@ -14,9 +14,8 @@ import httpx
 import pytest
 from daimon.adapters.mcp.hub.app import build_hub_app
 from daimon.adapters.mcp.hub.claims import encode_hub_claims
-from daimon.adapters.mcp.hub.connections import NAME_LIMIT, SEARCH_AFTER
+from daimon.adapters.mcp.hub.connections import CONNECTION_TOOLS, NAME_LIMIT, SEARCH_AFTER
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.core.capability_tools import CONNECTION_TOOLS
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
