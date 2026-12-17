@@ -40,10 +40,12 @@ confirm" and never sends the same write again by itself."""
 
 _HEADER: Final = frozenset({"alg", "typ", "kid"})
 """The fields of a token's header: `alg` is EdDSA and `typ` JWT."""
-_CALL_CLAIMS: Final = frozenset({"iss", "aud", "iat", "exp", "jti", "ws"})
-"""The claims of every token on the MCP route; a `tools/call` token also has `aud_sha`."""
+_COMMON_CLAIMS: Final = frozenset({"iss", "aud", "iat", "exp", "jti"})
+"""The claims of every token, on either route."""
+_MCP_CLAIMS: Final = _COMMON_CLAIMS | {"ws"}
+"""The claims of every token on the MCP route; a `tools/call` token may also have `aud_sha`."""
 _TOOL_CALL: Final = "tools/call"
-_ERASURE_CLAIMS: Final = frozenset({"iss", "aud", "iat", "exp", "jti", "purpose", "op", "body_sha"})
+_ERASURE_CLAIMS: Final = _COMMON_CLAIMS | {"purpose", "op", "body_sha"}
 """The claims of an erasure token. It names no workspace: the erasure request is bound to the
 workspace with the change that makes Daimon send it."""
 
@@ -96,6 +98,22 @@ class Identity:
     issuer: str
     expires_at: int
     document_sha: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Token:
+    """A token's common claims, checked: its id, and the last second it is valid."""
+
+    token_id: str
+    expires_at: int
+
+
+@dataclass(frozen=True, slots=True)
+class _ErasureToken:
+    """An erasure token, checked and spent: the operation and the body digest it signs."""
+
+    op: str
+    body_sha: str
 
 
 @dataclass(frozen=True)
@@ -197,16 +215,28 @@ class Door:
         included. `credential` is the `Authorization` header or the bare token; `method` is the
         request's JSON-RPC method (`""` when the body names none). Only a `tools/call` token
         signs a document: on any other method a token with `aud_sha` is refused (`bad_token`)
-        before its id is spent. A tool call's document is then checked by `Door.call`."""
-        identity, _ = await self._verified(credential, method)
-        return identity
+        before its id is spent. A tool call's document is then checked by `Door.call`.
+
+        `method` must be a plain `str`: anything else, `None` included, is refused (`bad_token`)
+        before the token is read. No method value selects the erasure route."""
+        if type(method) is not str:
+            raise Refused("bad_token", "the request's method is not a string")
+        return await self._mcp_token(credential, method)
 
     def call(self, identity: Identity, params: Mapping[str, object]) -> Call:
         """The verified `Call` of a `tools/call`, from its `params` (`name`, `arguments`,
         `_meta`). Call it on EVERY `tools/call`, before the tool reads anything. It checks the
         signed document, that Daimon decided where the answer goes, and that the operation Daimon
         authorized is the tool's registered kind; a card write then runs on exactly the approved
-        arguments. `Refused` at stage `document` or `approval` otherwise."""
+        arguments. `Refused` at stage `document` or `approval` otherwise.
+
+        `identity` is the one `Door.token` returned for this same request: the package cannot
+        tell an identity made or kept elsewhere from it."""
+        # Checked as received: a server may pass anything here, whatever its annotations say.
+        if not isinstance(cast("object", identity), Identity) or not isinstance(
+            cast("object", params), Mapping
+        ):
+            raise Refused("bad_call", "the call is not an identity and a params object")
         tool, meta = params.get("name"), params.get("_meta", {})
         if not isinstance(tool, str):
             raise Refused("bad_call", "the call names no tool")
@@ -265,21 +295,19 @@ class Door:
     async def erasure(self, credential: str, body: bytes) -> Erasure:
         """The erasure request on `POST /daimon/v1/erasure`; `Refused` at stage `door` (answer
         401) unless its token is for erasure, signs exactly these body bytes and names the same
-        operation, and the body is a version 1 request with a `request_id`."""
-        _, claims = await self._verified(credential, None)
-        if not _same(claims["body_sha"], _b64(hashlib.sha256(body).digest())):
-            raise Refused("erasure_body_differs")
-        request = _erasure_request(body)
-        if claims["op"] != request.op:
-            raise Refused("erasure_malformed", "the token and the body name different operations")
-        return request
+        operation, and the body is a version 1 request with a `request_id`. `body` is the exact
+        request body as `bytes`; anything else is refused (`erasure_malformed`) before the
+        token is read."""
+        if type(body) is not bytes:
+            raise Refused("erasure_malformed", "the erasure body is not bytes")
+        token = await self._erasure_token(credential)
+        return _checked_erasure(token, body)
 
-    async def _verified(
-        self, credential: str, method: str | None
-    ) -> tuple[Identity, dict[str, JsonValue]]:
-        """The token's claims, checked for its route and its one use spent: the MCP route for the
-        request's `method`, or the erasure route when `method` is None."""
-        erasure = method is None
+    def _signed_claims(self, credential: str) -> dict[str, JsonValue]:
+        """The claims of the token in `credential`: its header and signature checked and its
+        claims read strictly, for neither route in particular."""
+        if type(credential) is not str:
+            raise Refused("bad_token", "the credential is not a string")
         scheme, _, rest = credential.strip().partition(" ")
         raw = rest.strip() if scheme.lower() == "bearer" else credential.strip()
         if not raw.isascii():  # a JWT is base64url and dots; PyJWT cannot encode a lone surrogate
@@ -301,18 +329,17 @@ class Door:
             # The signature and the algorithm only (never the one the token names); the claims
             # are read below with the door's own strict JSON reader and checked on its clock.
             signed = jwt.PyJWS().decode(raw, key, algorithms=["EdDSA"])  # pyright: ignore[reportUnknownMemberType]  # PyJWS types its **kwargs as nothing
-            payload = cast("bytes", signed)
-            claims = strict_json(payload.decode("utf-8"))
+            claims = strict_json(cast("bytes", signed).decode("utf-8"))
         except (jwt.PyJWTError, binascii.Error, UnicodeDecodeError, ValueError):
             raise Refused("bad_token") from None
         if not isinstance(claims, dict):
             raise Refused("bad_token")
-        if claims.get("purpose") != ("erasure" if erasure else None):
-            raise Refused("other_route")
-        required = _ERASURE_CLAIMS if erasure else _CALL_CLAIMS
-        allowed = required if erasure else required | {"aud_sha"}
-        if not required <= claims.keys() <= allowed:
-            raise Refused("bad_token", "the token's claims are not the ones of its route")
+        return claims
+
+    def _common(self, claims: dict[str, JsonValue]) -> _Token:
+        """The claims every token has, checked: this issuer, this server as the audience, an
+        id, and whole-second times that hold now and span at most `MAX_LIFETIME_S`. A time
+        outside the window is `expired` whatever the lifetime. Spends nothing."""
         issued_at, expires_at, token_id = claims["iat"], claims["exp"], claims["jti"]
         if claims["iss"] != self._issuer or claims["aud"] != self.name:
             raise Refused("bad_token", "the token is from another issuer or for another server")
@@ -320,6 +347,29 @@ class Door:
             raise Refused("bad_token", "the token's times are not whole seconds")
         if not isinstance(token_id, str) or not token_id:
             raise Refused("bad_token", "the token has no id")
+        now = self._clock()
+        if expires_at + LEEWAY_S < now or issued_at - LEEWAY_S > now:
+            raise Refused("expired")
+        if expires_at <= issued_at:
+            raise Refused("bad_token", "the token expires before it is issued")
+        if expires_at - issued_at > MAX_LIFETIME_S:
+            raise Refused("lives_too_long")
+        return _Token(token_id, expires_at)
+
+    async def _spend(self, token: _Token) -> None:
+        """The token's one use. The checks before it accept the token until `exp` and the
+        leeway: its id is kept that long. Called last, once every check passed."""
+        if not await self._spent.spend(token.token_id, token.expires_at + LEEWAY_S):
+            raise Refused("already_used")
+
+    async def _mcp_token(self, credential: str, method: str) -> Identity:
+        """A token on the MCP route for `method`: its claim set, `aud_sha` on the exact
+        `tools/call` only, and the served workspace; its id spent last."""
+        claims = self._signed_claims(credential)
+        if claims.get("purpose") is not None:
+            raise Refused("other_route")
+        if not _MCP_CLAIMS <= claims.keys() <= _MCP_CLAIMS | {"aud_sha"}:
+            raise Refused("bad_token", "the token's claims are not the ones of the MCP route")
         document_sha: str | None = None
         if "aud_sha" in claims:
             given_sha = claims["aud_sha"]
@@ -328,21 +378,38 @@ class Door:
             if method != _TOOL_CALL:
                 raise Refused("bad_token", "only a tools/call token signs an audience document")
             document_sha = given_sha
-        if not all(isinstance(claims[name], str) for name in required - {"iat", "exp"}):
-            raise Refused("bad_token", "the token's names are not strings")
-        now = self._clock()
-        if expires_at + LEEWAY_S < now or issued_at - LEEWAY_S > now:
-            raise Refused("expired")
-        if expires_at <= issued_at:
-            raise Refused("bad_token", "the token expires before it is issued")
-        if expires_at - issued_at > MAX_LIFETIME_S:
-            raise Refused("lives_too_long")
-        if not erasure and claims["ws"] != self.workspace:
+        workspace = claims["ws"]
+        if not isinstance(workspace, str):
+            raise Refused("bad_token", "the token's workspace is not a string")
+        token = self._common(claims)
+        if workspace != self.workspace:
             raise Refused("other_workspace")
-        # The checks above accept this token until `exp` and the leeway: its id is kept that long.
-        if not await self._spent.spend(token_id, expires_at + LEEWAY_S):
-            raise Refused("already_used")
-        return Identity(token_id, self._issuer, expires_at, document_sha), claims
+        await self._spend(token)
+        return Identity(token.token_id, self._issuer, token.expires_at, document_sha)
+
+    async def _erasure_token(self, credential: str) -> _ErasureToken:
+        """A token on the erasure route: its claim set, with the operation and the body digest
+        it signs; its id spent last. It names no workspace (CONTRACT section 8)."""
+        claims = self._signed_claims(credential)
+        if claims.get("purpose") != "erasure":
+            raise Refused("other_route")
+        if claims.keys() != _ERASURE_CLAIMS:
+            raise Refused("bad_token", "the token's claims are not the ones of the erasure route")
+        op, body_sha = claims["op"], claims["body_sha"]
+        if not isinstance(op, str) or not isinstance(body_sha, str):
+            raise Refused("bad_token", "the token's operation and body digest are not strings")
+        await self._spend(self._common(claims))
+        return _ErasureToken(op, body_sha)
+
+
+def _checked_erasure(token: _ErasureToken, body: bytes) -> Erasure:
+    """The erasure request `body`, which `token` signs, naming the token's operation."""
+    if not _same(token.body_sha, _b64(hashlib.sha256(body).digest())):
+        raise Refused("erasure_body_differs")
+    request = _erasure_request(body)
+    if token.op != request.op:
+        raise Refused("erasure_malformed", "the token and the body name different operations")
+    return request
 
 
 def _own_arguments(params: Mapping[str, object]) -> dict[str, JsonValue]:
