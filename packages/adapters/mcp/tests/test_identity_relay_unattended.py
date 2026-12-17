@@ -35,6 +35,7 @@ from .test_identity_relay import (
     SERVER,
     _call,
     _chat_session,
+    _colleague,
     _dm_fire,
     _identity,
     _owner,
@@ -346,3 +347,34 @@ async def test_a_failed_read_places_the_call_nowhere(
     expected = _contained(unchanged, journey)
     assert decisions == 1
     assert failed == expected, failed
+
+
+@pytest.mark.parametrize("switch", [None, "on"])
+async def test_a_routine_run_whose_credential_is_not_its_owner_s_is_placed_nowhere_where_on(
+    db_session_factory: Sessions, monkeypatch: pytest.MonkeyPatch, switch: str | None
+) -> None:
+    """A run's credential minted for a colleague of the routine's owner: today it signs the
+    routine's room. Where On, placing it needs the credential's person to be the owner the
+    routine runs for, so it is `contained`."""
+    factory = db_session_factory
+    owner = await _person(factory)
+    await _spaces(factory, owner, switch, guild=FACTS)
+    colleague = await _colleague(factory, owner)
+    routine_id = await _routine(factory, owner, destination_kind="channel", destination_id="chan-1")
+    async with factory() as db:
+        row = await get_routine(db, routine_id, tenant_id=owner.tenant_id)
+    assert row is not None
+    token = await _routine_token(
+        factory, colleague, routine_id, owner="user-1", destination=routine_destination_key(row)
+    )
+    clock = lambda: dt.datetime.now(dt.UTC)  # noqa: E731
+    claims, decisions = await _signed(
+        factory, _Journey(token, dm=False), clock=clock, monkeypatch=monkeypatch
+    )
+    assert decisions == 1
+    assert (claims["routine"], claims["channel"], claims["owner"]) == (
+        str(routine_id),
+        "chan-1",
+        "discord:user-1",
+    )
+    assert claims["room"] == ("contained" if switch == "on" else "team")
