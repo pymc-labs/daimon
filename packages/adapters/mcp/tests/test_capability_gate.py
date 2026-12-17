@@ -40,6 +40,7 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.own_tools import LEAD_INTAKE_STEP_TOOLS
 from daimon.core.repo_memory_tools import REPO_MEMORY_TOOLS
 from daimon.core.scope import DeploymentDefault
+from daimon.core.skill_loading import SKILL_LOADER_TOOLS
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
@@ -591,6 +592,33 @@ async def test_self_knowledge_tools_follow_the_feature_for_every_caller(
     assert "read_daimon_docs" not in chat_found_off, "Off: a chat credential's search skips it"
     assert "read_daimon_docs" in chat_found_on, "On: and finds it"
     assert not chat_after & SELF_KNOWLEDGE_TOOLS, "behind search: a pinned catalogue keeps"
+
+
+async def test_the_skill_loader_is_hidden_and_refuses_until_a_skill_is_dynamic(
+    sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inert: with no skill feature at Dynamic no list or search shows the loader and a call
+    refuses; Dynamic lets search find it. A chat credential's list never changes."""
+    mcp = await _app(sessionmaker)
+    tenant_id = await _tenant(sessionmaker)
+    search = {"query": "load_skill loadable skills this conversation loads only when needed"}
+    load: dict[str, object] = {"name": "load_skill", "arguments": {"name": "pdf"}}
+    _as(monkeypatch, tenant_id, platform="discord", chat_agent_id=str(uuid.uuid4()))
+    async with Client(mcp) as client:
+        chat_before = {t.name for t in await client.list_tools()}
+        hidden = str(await client.call_tool("search_tools", search))
+        refused = await _error(client, "call_tool", load)
+        await _set(sessionmaker, tenant_id, "channel_skills", "dynamic")
+        shown = str(await client.call_tool("search_tools", search))
+        chat_after = {t.name for t in await client.list_tools()}
+    _as(monkeypatch, tenant_id, platform="cli")
+    async with Client(mcp) as client:
+        listed = {t.name for t in await client.list_tools()}
+    assert "load_skill" not in hidden, "nothing Dynamic: search does not find it"
+    assert "no skills to load" in refused, f"and a call refuses: {refused!r}"
+    assert "load_skill" in shown, "Dynamic: search finds it"
+    assert chat_before == chat_after and not chat_after & SKILL_LOADER_TOOLS, "list left as is"
+    assert not listed & SKILL_LOADER_TOOLS, "behind search for every caller"
 
 
 _UNREADABLE = "Couldn't check whether this tool is turned on here. Nothing was done. Try again."

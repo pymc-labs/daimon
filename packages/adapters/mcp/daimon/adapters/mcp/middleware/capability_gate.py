@@ -35,7 +35,7 @@ from daimon.core.anthropic_guard import anthropic_disabled
 from daimon.core.config import Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.features.deployment import in_workspace
-from daimon.core.features.registry import FEATURES
+from daimon.core.features.registry import DYNAMIC, DYNAMIC_KEYS, FEATURES
 from daimon.core.features.snapshot import FeaturePlace, resolve_features, server_setup_met
 from daimon.core.features.surface import ask_to_turn_on
 from daimon.core.features.tool_gate import (
@@ -50,6 +50,7 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.own_tools import ACTION_STEP_TOOLS, candidate_old_names
 from daimon.core.rule_views import routine_feature_place
 from daimon.core.security_audit import record_denial
+from daimon.core.skill_loading import SKILL_LOADER_TOOLS
 from daimon.core.stores.domain import TurnOriginRow
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
@@ -442,18 +443,26 @@ class CapabilityGateMiddleware(Middleware):
         if _watchless(settings, auth):
             tools = [t for t in tools if t.name not in WATCH_TOOLS]
         if _lists_everything(auth) and not _SEARCHING.get():
+            # The skill loader is found by search only, so the catalogue stays as it was.
+            tools = [t for t in tools if t.name not in SKILL_LOADER_TOOLS]
             return [without_pages(t) for t in tools] if pageless else tools
         try:
             places = await caller_places(self._runtime, auth, None)
             found = [
                 await resolve_features(
-                    self._runtime.session_factory, self._runtime.settings, place, keys=GATED_KEYS
+                    self._runtime.session_factory,
+                    self._runtime.settings,
+                    place,
+                    keys=(*GATED_KEYS, *DYNAMIC_KEYS),
                 )
                 for place in places
             ]
         except Exception:  # named boundary: the list stays whole; every call is still checked
             log.warning("capability_gate.list_read_failed", exc_info=True)
             found = []
+        if not any(place.get(key).value == DYNAMIC for place in found for key in DYNAMIC_KEYS):
+            # No skill is Dynamic here, so there is nothing to load (`tools/skill_loading.py`).
+            tools = [t for t in tools if t.name not in SKILL_LOADER_TOOLS]
         # Where pages are absent or off, the watch tools never name pages, and off Discord
         # they are gone, as without pages.
         if pageless or any(hides_tools(place.get("artifacts")) for place in found):
