@@ -14,7 +14,7 @@ were approved. What is left here is the server's own: its tools, whether each on
 
 It is a demo. `serve` listens on HOST and PORT (default 127.0.0.1:8080) over plain HTTP: a real
 server is reached over HTTPS. It keeps spent token ids in memory: a real server keeps them in one
-table every process shares (`daimon_door.SpentIds`). Replace NOTES and the two tools with your
+table every process shares (`daimon_door.SpentIds`). Replace NOTES and the three tools with your
 own data and tools.
 """
 
@@ -155,6 +155,7 @@ def call(door: Door, identity: Identity, params: dict[str, JsonValue]) -> Result
     """A tool call: the signed document, and a write's approval, before anything runs."""
     try:
         checked = door.call(identity, params)  # refuses a tool that is not in TOOLS
+        checked = door.recheck(checked, checked.tool)
     except Refused as refused:  # an error result; the tool does not run
         if refused.stage == "approval":
             return answer("Nothing changed: this change was not approved as sent.", failed=True)

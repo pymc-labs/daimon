@@ -231,15 +231,22 @@ class Door:
         # Checked as given: a server may pass anything here, whatever its annotations say.
         for text, named in ((name, "name"), (workspace, "workspace"), (issuer, "issuer")):
             if not isinstance(cast("object", text), str):
-                raise TypeError(f"a door's {named} is a string")
+                raise ValueError(f"a door's {named} is a string")
         lists = ((reads, "reads"), (writes, "writes"), (needs_a_person, "needs_a_person"))
+        snapshots: list[tuple[str, ...]] = []
         for given, named in lists:
             if isinstance(given, str | bytes):
-                raise TypeError(f"{named} takes a collection of tool names, not one string")
-            if not all(isinstance(cast("object", tool), str) for tool in given):
-                raise TypeError(f"{named} takes tool names, each a string")
-            if not all(given):
+                raise ValueError(f"{named} takes a collection of tool names, not one string")
+            try:
+                snapshot = tuple(given)
+            except TypeError as error:
+                raise ValueError(f"{named} takes tool names") from error
+            if not all(isinstance(tool, str) for tool in snapshot):
+                raise ValueError(f"{named} takes tool names, each a string")
+            if not all(snapshot):
                 raise ValueError(f"{named} names a tool by an empty name")
+            snapshots.append(snapshot)
+        read_names, write_names, person_names = snapshots
         loaded = _public_keys(keys) if isinstance(keys, str) else list[object](keys)
         held = [key for key in loaded if isinstance(key, Ed25519PublicKey)]
         if len(held) != len(loaded):
@@ -248,15 +255,15 @@ class Door:
             raise ValueError(
                 "a door needs the server's name, the workspace it serves and a key of Daimon's"
             )
-        if both := sorted(set(reads) & set(writes)):
+        if both := sorted(set(read_names) & set(write_names)):
             raise ValueError(f"a tool only reads or may write, not both: {', '.join(both)}")
-        if others := sorted(set(needs_a_person) - set(writes)):
+        if others := sorted(set(person_names) - set(write_names)):
             raise ValueError(f"only a write can need a person: {', '.join(others)}")
         self.name = name
         self.workspace = workspace
-        self.reads = frozenset(reads)
-        self.writes = frozenset(writes)
-        self.needs_a_person = frozenset(needs_a_person)
+        self.reads = frozenset(read_names)
+        self.writes = frozenset(write_names)
+        self.needs_a_person = frozenset(person_names)
         self._keys: dict[str, Ed25519PublicKey] = {}
         for key in held:  # each key by the `kid` derived from it, whatever label it came with
             kid = key_id(key)
@@ -303,22 +310,27 @@ class Door:
         meta = cast("Mapping[str, object]", meta)
         document = self._document(identity, meta)
         # A write never reads `params.arguments`: the signed string replaces it.
-        approved = self._admitted(tool, document, meta.get(ARGUMENTS_KEY))
+        approved = self._admitted(tool, document, meta)
         if approved is None:
             return Call(tool, document, _own_arguments(params))
         text, arguments = approved
         return Call(tool, document, arguments, text)
 
-    def recheck(self, call: Call, tool: str) -> None:
+    def recheck(self, call: Call, tool: str) -> Call:
         """The second check of a server that runs its tools apart from where it called
         `Door.call`: `Refused` unless `call`, the one `Door.call` returned for this request,
         authorizes running `tool` now. It is `Door.call`'s own check of the operation, made
         again on the call's document and signed arguments string, and `tool` must be the tool
         the call named (`different_call` otherwise). Make it right before the tool runs, before
-        it takes a key or calls another service."""
+        it takes a key or calls another service. Run the returned call: for a write its
+        arguments are freshly parsed from the signed string."""
         if not isinstance(cast("object", call), Call) or call.tool != tool:
             raise Refused("different_call", "the call was verified for another tool")
-        self._admitted(tool, call.document, call.signed_arguments)
+        approved = self._admitted(tool, call.document, call.signed_arguments)
+        if approved is None:
+            return call
+        text, arguments = approved
+        return Call(tool, call.document, arguments, text)
 
     def _document(self, identity: Identity, meta: Mapping[str, object]) -> Document:
         """The document the call's token signed, read strictly."""
@@ -361,6 +373,8 @@ class Door:
                     raise Refused(
                         "needs_a_card", "this change needs a person to ask for it in chat"
                     )
+                if isinstance(signed, Mapping):
+                    signed = signed.get(ARGUMENTS_KEY)
                 return self._approved(tool, write.op, signed)
 
     def _approved(self, tool: str, op: str, text: object) -> tuple[str, dict[str, JsonValue]]:

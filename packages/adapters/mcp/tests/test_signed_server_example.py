@@ -3,7 +3,7 @@ of the contract (CONTRACT section 9).
 
 Every MCP request of the examples is replayed through the plain example's `respond` and through
 the FastMCP example's real HTTP app, with the key, issuer, workspace and clock the file gives.
-Each example is given the made-up server's names (`acme-records` and its two tools), as a company
+Each example is given the made-up server's names (`acme-records` and its three tools), as a company
 sets its own. The checks themselves are `daimon_door`'s and are tested with it
 (`packages/door/tests`); this file holds each example's wiring to them: a refused token is a 401
 and no data, a refused call an error result and no data (CONTRACT section 4), a read answers

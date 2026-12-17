@@ -873,21 +873,21 @@ def test_a_refused_key_text_survives_nowhere_in_the_error(text: str, secret: str
 
 
 NOT_A_DOOR: dict[str, tuple[dict[str, Any], type[Exception]]] = {
-    "writes-one-string": ({"writes": "records_add"}, TypeError),
-    "reads-bytes": ({"reads": b"records_search"}, TypeError),
+    "writes-one-string": ({"writes": "records_add"}, ValueError),
+    "reads-bytes": ({"reads": b"records_search"}, ValueError),
     "read-and-write": ({"reads": {"records_add"}, "writes": {"records_add"}}, ValueError),
-    "tool-name-number": ({"reads": {7}}, TypeError),
+    "tool-name-number": ({"reads": {7}}, ValueError),
     "empty-tool-name": ({"writes": [""]}, ValueError),
-    "name-number": ({"name": 7}, TypeError),
+    "name-number": ({"name": 7}, ValueError),
     "empty-name": ({"name": ""}, ValueError),
-    "workspace-null": ({"workspace": None}, TypeError),
+    "workspace-null": ({"workspace": None}, ValueError),
     "empty-workspace": ({"workspace": ""}, ValueError),
-    "issuer-number": ({"issuer": 7}, TypeError),
+    "issuer-number": ({"issuer": 7}, ValueError),
     "no-keys": ({"keys": []}, ValueError),
     "needs-a-person-a-read": ({"needs_a_person": {"records_search"}}, ValueError),
     "needs-a-person-unregistered": ({"needs_a_person": {"records_drop"}}, ValueError),
-    "needs-a-person-one-string": ({"needs_a_person": "records_add"}, TypeError),
-    "needs-a-person-number": ({"needs_a_person": {7}}, TypeError),
+    "needs-a-person-one-string": ({"needs_a_person": "records_add"}, ValueError),
+    "needs-a-person-number": ({"needs_a_person": {7}}, ValueError),
     "needs-a-person-empty-name": ({"needs_a_person": [""]}, ValueError),
 }
 
@@ -922,6 +922,23 @@ def test_a_door_keeps_its_own_copy_of_the_writes_that_need_a_person() -> None:
     )  # fmt: skip
     given.add("records_add")
     assert built.needs_a_person == frozenset({"records_share"})
+
+
+@pytest.mark.parametrize("registry", ["reads", "writes", "needs_a_person"])
+def test_each_registration_is_read_once_and_kept(registry: str) -> None:
+    declarations = {
+        "reads": ["records_search"],
+        "writes": ["records_add", "records_share"],
+        "needs_a_person": ["records_share"],
+    }
+    declarations[registry] = iter(declarations[registry])
+    built = Door(
+        NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(),
+        **declarations,
+    )
+    assert built.reads == READS
+    assert built.writes == WRITES
+    assert built.needs_a_person == NEEDS_A_PERSON
 
 
 # --- a token id is spent once, and kept as long as its token could be accepted -----------------
@@ -1595,6 +1612,39 @@ def test_a_write_needing_a_person_refuses_any_other_approval_before_its_argument
     assert (call.arguments, call.signed_arguments, ran) == ({}, "{}", ["records_share"])
 
 
+@pytest.mark.parametrize(
+    ("document", "tool", "expected"),
+    [
+        (TEXT, "records_search", None),
+        (card("{}", tool="records_share", proof="routine"), "records_share", "needs_a_card"),
+        (card("{}"), "records_add", None),
+    ],
+    ids=["read", "restricted-write", "ordinary-write"],
+)
+def test_arguments_field_is_accessed_only_for_an_admitted_write(
+    document: str, tool: str, expected: str | None
+) -> None:
+    class ObservedMeta(dict[str, object]):
+        def __init__(self) -> None:
+            super().__init__({"daimon/audience": document, "daimon/arguments": "{}"})
+            self.looked_up: list[str] = []
+
+        def get(self, key: str, default: object = None) -> object:
+            self.looked_up.append(key)
+            return super().get(key, default)
+
+    meta = ObservedMeta()
+    identity = Identity("t", "daimon", NOW + 120, digest(document))
+    if expected is None:
+        checked = door().call(identity, {"name": tool, "_meta": meta})
+        assert checked.tool == tool
+    else:
+        with pytest.raises(Refused) as caught:
+            door().call(identity, {"name": tool, "_meta": meta})
+        assert caught.value.code == expected
+    assert ("daimon/arguments" in meta.looked_up) == (tool == "records_add")
+
+
 # --- a card write, at the call -----------------------------------------------------------------
 
 
@@ -1754,11 +1804,27 @@ def test_a_hosts_second_check_is_the_door_s_own_check_of_the_operation(
     by the same check of the operation, its signed arguments string included."""
     checking, call, tool = given()
     if code is None:
-        assert checking.recheck(call, tool) is None  # pyright: ignore[reportArgumentType]
+        checked = checking.recheck(call, tool)  # pyright: ignore[reportArgumentType]
+        assert (checked.tool, checked.document, checked.arguments) == (
+            call.tool, call.document, call.arguments
+        )
         return
     with pytest.raises(Refused) as caught:
         checking.recheck(call, tool)  # pyright: ignore[reportArgumentType]
     assert (caught.value.stage, caught.value.code) == (STAGES[code], code)
+
+
+@pytest.mark.parametrize("proof", ["card", "routine"])
+def test_second_check_returns_fresh_signed_write_arguments(proof: str) -> None:
+    call = _verified(card('{"nested":{"n":1}}', proof=proof), "records_add", **{
+        "daimon/arguments": '{"nested":{"n":1}}',
+    })
+    nested = call.arguments["nested"]
+    assert isinstance(nested, dict)
+    nested["n"] = 2
+    checked = door().recheck(call, "records_add")
+    assert checked.arguments == {"nested": {"n": 1}}
+    assert call.arguments == {"nested": {"n": 2}}
 
 
 # --- the call itself -----------------------------------------------------------------------------

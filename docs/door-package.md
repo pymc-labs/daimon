@@ -77,9 +77,9 @@ approved arguments, even when the caller supplied different ones; `call.signed_a
 the exact string they were approved as.
 
 If your tool runs somewhere apart from where you called `door.call`, keep the `Call` for the
-request and call `door.recheck(call, tool)` right before the tool runs, before it takes a key or
-calls another service. It is the same check of the operation, and it refuses any tool but the
-one the call named.
+request and set `checked = door.recheck(call, tool)` right before the tool runs, before it takes a
+key or calls another service. Run `checked.arguments`; a write's arguments were freshly parsed
+from the signed string. The check refuses any tool but the one the call named.
 
 In your erasure handler, call `door.erasure` alone with the credential and the original body
 bytes.

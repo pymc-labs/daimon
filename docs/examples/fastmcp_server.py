@@ -168,6 +168,7 @@ class DoorMiddleware(Middleware):
             params["_meta"] = meta.model_extra or {}
         try:
             call = self.door.call(token.identity, params)
+            call = self.door.recheck(call, call.tool)
         except Refused as refused:  # an error result; the tool does not run
             raise ToolError(NOT_APPROVED if refused.stage == "approval" else CHECK_FAILED) from None
         # A write runs on exactly the approved arguments, whatever the request's own held.
