@@ -20,9 +20,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Final, Literal, cast, get_args
 
-from daimon_door._email_table import RANGES
 from daimon_door._json import JsonValue, json_value, strict_json
 from daimon_door._refused import Refused
+from daimon_door._unicode_table import EMAIL_RANGES, IDENTIFIER_RANGES
 
 VERSION: Final = 2
 """The only document version this package reads and writes."""
@@ -52,11 +52,20 @@ _DIGEST: Final = re.compile(r"[A-Za-z0-9_-]{43}")
 _GITHUB_ID: Final = re.compile(r"[1-9][0-9]{0,18}")
 """A GitHub account number as ASCII decimal digits, with no sign or leading zero."""
 _GITHUB_ID_MAX: Final = 9223372036854775807
-_EMAIL_RANGES: Final = tuple(
-    (int(first, 16), int(last, 16)) for first, last in (word.split("-") for word in RANGES.split())
-)
-"""The code points an email address may hold, by Unicode 16.0.0 (`_email_table`)."""
+
+
+def _ranges(words: str) -> tuple[tuple[int, int], ...]:
+    return tuple(
+        (int(first, 16), int(last, 16))
+        for first, last in (word.split("-") for word in words.split())
+    )
+
+
+_EMAIL_RANGES: Final = _ranges(EMAIL_RANGES)
+"""The code points an email address may hold, by Unicode 16.0.0."""
 _EMAIL_FIRSTS: Final = tuple(first for first, _ in _EMAIL_RANGES)
+_IDENTIFIER_RANGES: Final = _ranges(IDENTIFIER_RANGES)
+_IDENTIFIER_FIRSTS: Final = tuple(first for first, _ in _IDENTIFIER_RANGES)
 _EMAIL_HOW: Final[tuple[Literal["imported"]]] = ("imported",)
 """The one evidence that ties an email to an account: Daimon's identity import made the tie."""
 
@@ -80,7 +89,7 @@ def _text(value: object, where: str) -> str:
 def _identifier(value: object, where: str) -> str:
     text = _text(value, where)
     if not _is_identifier(text):
-        raise ValueError(f"{where} must be one word of printable characters")
+        raise ValueError(f"{where} must be a nonempty Unicode 16.0.0 identifier")
     return text
 
 
@@ -102,9 +111,13 @@ def _email(value: object, where: str) -> str:
 
 def _in_email_table(character: str) -> bool:
     """Whether `character` is a code point an email address may hold."""
+    return _in_table(character, _EMAIL_FIRSTS, _EMAIL_RANGES)
+
+
+def _in_table(character: str, firsts: tuple[int, ...], ranges: tuple[tuple[int, int], ...]) -> bool:
     code_point = ord(character)
-    at = bisect.bisect_right(_EMAIL_FIRSTS, code_point) - 1
-    return at >= 0 and code_point <= _EMAIL_RANGES[at][1]
+    at = bisect.bisect_right(firsts, code_point) - 1
+    return at >= 0 and code_point <= ranges[at][1]
 
 
 def _flag(value: object, where: str) -> bool:
@@ -117,6 +130,7 @@ def _count(value: object, where: str) -> int:
     """A whole number from 0 up, never a boolean, a float or a numeric string."""
     if type(value) is not int or value < 0:
         raise ValueError(f"{where} must be a whole number from 0 up")
+    str(value)  # reject integers Python cannot write as JSON under its configured digit limit
     return value
 
 
@@ -139,13 +153,15 @@ def _instance(value: object, kind: type | tuple[type, ...], where: str) -> None:
 
 
 def _is_identifier(value: str) -> bool:
-    """One word of printable characters: not empty, no space, no control or hidden character."""
-    return bool(value) and value.isprintable() and not any(c.isspace() for c in value)
+    """Nonempty, with every code point outside Unicode 16.0.0 categories Z and C."""
+    return bool(value) and all(
+        _in_table(character, _IDENTIFIER_FIRSTS, _IDENTIFIER_RANGES) for character in value
+    )
 
 
 def _is_history_key(value: str) -> bool:
     parts = value.split(":")
-    return _is_identifier(value) and len(parts) == 3 and all(parts)
+    return len(parts) == 3 and all(_is_identifier(part) for part in parts)
 
 
 def _is_uuid(value: str) -> bool:

@@ -42,7 +42,7 @@ from daimon_door import (
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from . import write_email_table
+from . import write_unicode_table
 from .support import (
     DIGESTS,
     EMAILS,
@@ -597,9 +597,9 @@ def contract_allows(caller: str, operation: str, place: str, own: bool, coverage
         "live": operation != "routine",
         "personal": read and place in ("off", "unreadable", "unplaced", "private"),
         "unattended": (read or (operation == "routine" and placed)) and named == private_read,
-    "observer": read and named == private_read and not (
-        caller.startswith("observer-handle") and (named or place == "private")
-    ),
+        "observer": read
+        and named == private_read
+        and not (caller.startswith("observer-handle") and (named or place == "private")),
         "agent": read and not placed,
     }[kind]
     if placed:
@@ -849,26 +849,112 @@ def test_the_own_scope_holds_exactly_spaces_and_history(own: object, expected: s
     assert _read({**ROOM, "own": own}) == expected
 
 
-EMAIL_TABLE = Path(daimon_door.__file__).parent / "_email_table.py"
-EMAIL_TABLE_SHA256 = "65433ff7004e69155e5b8db3b57fd6ff106afa515eaff418c024e3465aae7381"
-"""The SHA-256 of the table `write_email_table.py` writes, so an edit by hand fails here."""
+UNICODE_TABLE = Path(daimon_door.__file__).parent / "_unicode_table.py"
+UNICODE_TABLE_SHA256 = "b92680729590ef6907e1ecee03c3b4bd181602972a61485f5021cc1295786cb3"
+"""The SHA-256 of the table `write_unicode_table.py` writes, so an edit by hand fails here."""
 ON_UNICODE_16 = pytest.mark.skipif(
-    unicodedata.unidata_version != write_email_table.UNICODE_VERSION,
+    unicodedata.unidata_version != write_unicode_table.UNICODE_VERSION,
     reason="needs a Python whose Unicode database is 16.0.0 (Python 3.14)",
 )
 
 
-def test_the_email_table_is_the_generated_one() -> None:
-    """Section 3: the package's table of the code points an address may hold is exactly the
+def test_the_unicode_table_is_the_generated_one() -> None:
+    """Section 3: the package's table of the code points an address and identifier may hold is
+    exactly the
     generated one, on any Python."""
-    text = EMAIL_TABLE.read_text(encoding="utf-8")
-    assert hashlib.sha256(text.encode()).hexdigest() == EMAIL_TABLE_SHA256
+    text = UNICODE_TABLE.read_text(encoding="utf-8")
+    assert hashlib.sha256(text.encode()).hexdigest() == UNICODE_TABLE_SHA256
 
 
 @ON_UNICODE_16
-def test_the_email_table_is_written_again_unchanged() -> None:
-    """On Unicode 16.0.0, `write_email_table.py` writes the package's table again unchanged."""
-    assert write_email_table.written() == EMAIL_TABLE.read_text(encoding="utf-8")
+def test_the_unicode_table_is_written_again_unchanged() -> None:
+    """On Unicode 16.0.0, the generator writes the package's table again unchanged."""
+    assert write_unicode_table.written() == UNICODE_TABLE.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "character,allowed",
+    [
+        ("\U0002ebf0", True),
+        ("\U0001fae9", True),
+        ("A", True),
+        ("-", True),
+        (" ", False),
+        ("\u2028", False),
+        ("\n", False),
+        ("\ue000", False),
+        ("\u0378", False),
+    ],
+)
+@pytest.mark.parametrize(
+    "field",
+    [
+        "server",
+        "room",
+        "thread",
+        "space",
+        "own-space",
+        "rooms",
+        "closed_threads",
+        "open_threads",
+        "own-rooms",
+        "own-closed_threads",
+        "own-open_threads",
+        "card-id",
+    ],
+)
+def test_identifiers_follow_frozen_unicode_in_construction_and_reading(
+    field: str, character: str, allowed: bool
+) -> None:
+    wire = _valid()
+    place = wire["place"]
+    if field == "server":
+        wire["server"] = character
+    elif field == "room":
+        place["room"] = character
+    elif field == "thread":
+        place["thread"] = character
+    elif field == "space":
+        place["spaces"][0]["name"] = character
+    elif field == "card-id":
+        wire["operation"] = {"kind": "card_write", "id": character, "op": DIGEST}
+    elif field.startswith("own-"):
+        place["own"] = {
+            "spaces": [{"name": "own", "standing": "member", "settings": {}}],
+            "history": {
+                "rooms": [],
+                "closed_threads": [],
+                "open_threads": [],
+                "unlisted_threads": "closed",
+            },
+        }
+        if field == "own-space":
+            place["own"]["spaces"][0]["name"] = character
+        else:
+            place["own"]["history"][field.removeprefix("own-")] = [f"chat:w:{character}"]
+    else:
+        place["history"][field] = [f"chat:w:{character}"]
+    expected = "read" if allowed else "refused"
+    assert _reads(text_of(wire)) == expected
+    assert ("read" if _constructs(wire) else "refused") == expected
+
+
+def _constructs(wire: dict[str, Any]) -> bool:
+    try:
+        built = _typed(wire)
+    except ValueError:
+        return False
+    assert read_document(document_text(built)) == built
+    return True
+
+
+def test_history_colons_keep_exactly_three_nonempty_identifier_parts() -> None:
+    assert _constructs({**_valid(), "server": ":"})
+    for key in ("a:b", "a:b:c:d", "a::c", ":b:c", "a:b:"):
+        wire = _valid()
+        wire["place"]["history"]["rooms"] = [key]
+        assert _reads(text_of(wire)) == "refused"
+        assert not _constructs(wire)
 
 
 def _rule(address: str) -> str:
@@ -981,6 +1067,11 @@ BUILT_WRONG: dict[str, Callable[[], object]] = {
     "policy-rev-negative": lambda: Placed("space", "room-1", None, -1),
     "policy-rev-true": lambda: Placed("space", "room-1", None, True),
     "policy-rev-text": lambda: Placed("space", "room-1", None, "1"),
+    **(
+        {"policy-rev-long-integer": lambda: Placed("space", "room-1", None, 10**LIMIT)}
+        if LIMIT
+        else {}
+    ),
     "own-as-mapping": lambda: Placed("space", "room-1", None, 0, own={"spaces": []}),
     "own-spaces-list": lambda: Own([Space("alpha", "member")]),
     "own-space-twice": lambda: Own((Space("a", "member"), Space("a", "guest"))),
