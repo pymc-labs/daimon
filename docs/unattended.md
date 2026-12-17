@@ -198,9 +198,10 @@ turns apart:
 | A person's turn that their own message started, while it runs and holds its session's grant, from its first call | `wake: turn`, beside the person and message; a turn without that grant signs no `wake` |
 | A running Discord turn that a person's own message started, where `spaces` is On | its `room` from Spaces ([`room`](mcp-servers.md#let-a-server-verify-who-is-calling)); every other turn here signs its room as with `spaces` Off |
 
-Other turns sign none of these claims.
+Other turns sign no `routine` or `wake`.
 These include a routine with no destination or on OpenAI or Gemini, and a timer in a DM
-or channel. Watch polls, helpers, `daimon run` and checkpoints are the same.
+or channel. Watch polls, helpers, `daimon run` and checkpoints are the same: a helper
+signs only the asking person and place, as `sub`, `channel` and `room`.
 [An agent chat](#an-agent-chat) signs its own claims.
 
 ### A routine in its owner's DM
@@ -213,7 +214,8 @@ An agent that does not mount `daimon-mcp` never signs them.
 
 When a check fails, such as after a pause, an edit or a fire that ends while its turn
 still runs, the call names only the owner as `sub`, with no `routine`, `channel` or
-`room`.
+`room`. That needs the turn to still hold its session's grant and not be marked as
+another organisation's; otherwise the call names nobody.
 
 A server can then let a stored prompt read for its owner with nobody watching, as a fresh
 DM from the owner would. Whether such a call may write is the server's decision. The model
@@ -224,7 +226,8 @@ or an admin may have written that prompt; the answer still goes only to the owne
 An [agent-chat](#agent-chat-sessions) turn signs `chat: agent` with the person as `sub`,
 and no `channel`, `msg` or `room`. Daimon signs it only when a person signed in to the hub
 with their platform login drives the turn, on a conversation that carries no channel. A turn an agent, coding or CLI key drives signs
-nobody, as do the cases listed for
+nobody. So do a send while the conversation still runs another turn and the other cases
+listed for
 [`agent_chat_requester`](mcp-servers.md#servers-that-attribute-writes-to-the-requester).
 
 The server has no message to check, so it reads as that person on Daimon's sign-in alone.
@@ -246,7 +249,7 @@ Discord, a signed server that set none of them gets these claims instead, beside
 | A routine posting to its owner's DM | `sub` | `routine`, `sub`, `channel`, `room: dm` |
 | A workflow's agent step in a room | none | `workflow`, `channel`, `room`, `owner` |
 | A private workflow step in its person's DM | none | `workflow`, `sub`, `channel`, `room: dm` |
-| An agent chat a signed-in person drives, with no channel | none | `sub`, `chat: agent` |
+| An agent chat whose signed-in driver Daimon verified, with no channel | none | `sub`, `chat: agent` |
 | Any other call, including a run whose checks fail | unchanged | unchanged |
 
 Ignoring unknown claims is not enough, because `sub` changes too. A server that requires
@@ -254,7 +257,7 @@ Ignoring unknown claims is not enough, because `sub` changes too. A server that 
 that trusts `sub` admits an agent chat or a private workflow step that named nobody before.
 `room` can change for such a queued turn too. In a public thread Daimon has not sorted
 yet under a `team` channel, it signed `team` before and signs `narrow` after, as a routine
-posting there does.
+posting there does, without any `room_by: mark` it had.
 
 Before you upgrade Daimon, check how your server treats each changed call for reads,
 writes and tool listings. Then upgrade every Daimon process and delete the four keys. This

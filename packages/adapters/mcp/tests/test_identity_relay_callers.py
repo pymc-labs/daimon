@@ -150,8 +150,9 @@ async def _grantless_turn(factory: Sessions) -> _Journey:
 
 
 async def _helper(factory: Sessions, *, thread: str, channel: str) -> _Journey:
-    """A turn another agent asked for in `thread`, holding its own session's grant. Like
-    the asking turn's, its record names `channel`, without the asking message."""
+    """A turn another agent asked for in `thread`, holding its own session's grant. It
+    takes the asking person's admission, so a person invoked it, and like the asking turn's
+    its record names `channel`, without the asking message."""
     person = await _person(factory)
     token, _ = await _chat_session(
         factory, person, helper_thread_key(thread, "agent_a"), turn=False, grant="g-help"
@@ -167,7 +168,7 @@ async def _helper(factory: Sessions, *, thread: str, channel: str) -> _Journey:
             shared_channel=False, platform_channel_id=channel, helper_of=uuid.uuid4(),
         )  # fmt: skip
         await bind_origin_session(
-            db, origin_id=origin.id, chat_session_id="g-help", human_invocation=False
+            db, origin_id=origin.id, chat_session_id="g-help", human_invocation=True
         )
     return _Journey(person, token)
 
@@ -414,13 +415,13 @@ _EXPECTED: dict[str, tuple[dict[str, object], dict[str, object], bool]] = {
     ),
     "helper's turn": (
         {"sub": "discord:user-1", "channel": "chan-1", "room": "team"},
-        {"requester_platform_user_id": "user-1", "requester_kind": "routine",
+        {"requester_platform_user_id": "user-1", "requester_kind": "person",
          "requester_conversation": _CHANNEL_1},
         False,
     ),
     "helper's turn in a DM": (
         {"sub": "discord:user-1", "channel": DM_CHANNEL, "room": "dm"},
-        {"requester_platform_user_id": "user-1", "requester_kind": "routine",
+        {"requester_platform_user_id": "user-1", "requester_kind": "person",
          "requester_conversation": {**_UNOPENED_DM, "channel_id": DM_CHANNEL}},
         False,
     ),

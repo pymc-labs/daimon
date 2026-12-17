@@ -258,7 +258,10 @@ def test_the_docs_list_every_continuation_reason_in_one_place() -> None:
     for heading in ("## Reads from a signed server", "### Upgrade a signed server"):
         callers = [row[0] for row in _table_rows("unattended.md", heading)]
         linked = [caller for caller in callers if f"]({_REASON_LIST})" in caller]
-        assert (len(linked), [c for c in callers if _named(c)]) == (1, []), heading
+        queued = [caller for caller in callers if "queued turn" in caller]
+        assert (len(queued), linked, [c for c in callers if _named(c)]) == (1, queued, []), (
+            f"{heading}: the queued-turn row links to the list"
+        )
     upgrade = _table_rows("unattended.md", "### Upgrade a signed server")
     assert [cell for row in upgrade for cell in row if _named(cell)] == [], "no reason named"
 

@@ -130,8 +130,8 @@ the message's channel; a new public thread reads as its channel. A routine that 
 thread Daimon has not sorted yet, such as an archived one, signs `narrow`.
 
 Every signed server gets each claim that applies to a call, so it must ignore claims it
-does not use. A routine run that posts to a Discord room carries `routine`, that room as
-`channel`, its `room` and its `owner` while that run is live. A run in its owner's DM signs
+does not use. A live routine run posting to a Discord room signs `routine`, `channel`,
+`room` and `owner`. A run in its owner's DM signs
 [as the owner](unattended.md#a-routine-in-its-owners-dm). Outsiders name no person.
 
 <!-- knowledge: web -->
@@ -147,8 +147,8 @@ Daimon signs `wake` only for these turns:
 | A watch report in its owner's DM | `watch_report` | the owner as `sub`, their DM as `channel`, `room: dm`, no `msg` |
 | A person's turn without that grant, a helper, a timer in a DM or channel, a sender from another organisation | none | its other claims only |
 
-A claim describes the caller and grants nothing. Daimon forwards every call, writes
-included, and refuses none for its claims. The server decides what each caller may read,
+A claim describes the caller and grants nothing. Daimon refuses no call, writes
+included, for its claims. The server decides what each caller may read,
 write or list; [Upgrade a signed server](unattended.md#upgrade-a-signed-server) shows
 which calls carry different claims.
 
@@ -209,8 +209,9 @@ keys are removed under `_meta` of every method, not only tool calls.
 
 `"agent_chat"` carries no `requester_conversation` or wake link. Daimon sends it
 only to a server with `"agent_chat_requester": true`, off by default. Agent,
-coding and CLI keys name nobody. So does the turn after a send that failed with
-a server error, and an older conversation's first turn (logged as
+coding and CLI keys name nobody. So does a send while another turn still runs,
+the turn after a send that failed with a server error or timed out, and an older
+conversation's first turn (the last two logged as
 `agent_chat.requester_withheld`). Turn the option on only once every process
 runs this release: older ones send without clearing the record.
 
