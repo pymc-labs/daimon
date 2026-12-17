@@ -44,6 +44,7 @@ class SkillsServer:
     requests: list[tuple[str, dict[str, Any], httpx.Headers]] = field(
         default_factory=list[tuple[str, dict[str, Any], httpx.Headers]]
     )
+    raw_requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
 
     @staticmethod
     def uri(name: str, path: str = "SKILL.md") -> str:
@@ -83,6 +84,7 @@ class SkillsServer:
         return {"uri": uri, "mimeType": "text/markdown", "text": body.decode()}
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
+        self.raw_requests.append(request)
         body = json.loads(request.content)
         method, params = body["method"], body["params"]
         self.requests.append((method, params, request.headers))
