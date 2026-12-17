@@ -1,0 +1,22 @@
+{
+  "description": [
+    "Take a connection from an agent."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "agent": {
+        "type": "string"
+      },
+      "connection": {
+        "description": "The connection's handle from list_connections, or its name.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "connection",
+      "agent"
+    ],
+    "type": "object"
+  }
+}

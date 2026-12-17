@@ -1,0 +1,196 @@
+"""The chat tools that manage connections: who a person may name, what waits for an admin,
+and who may change an agent. The rules themselves are the core's and are tested there."""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
+from daimon.adapters.mcp.tools import connections as tool
+from daimon.core.config import McpIdentitySettings
+from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.model import Deps
+from daimon.core.connections.personal_route import NotYetRoute
+from daimon.core.connections.upstream import UpstreamDeps
+from daimon.core.connector_relay import ToolsCache
+from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
+from daimon.core.stores import connections as store
+from daimon.testing.crypto import make_fernet
+from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.ma_models import ma_agent
+from fastmcp.exceptions import ToolError
+from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+NOW = datetime(2030, 1, 1, tzinfo=UTC)
+URL = "https://docs.example.com/mcp"
+
+
+@dataclass
+class Scene:
+    runtime: Any
+    tenant_id: uuid.UUID
+    admin: AuthIdentity
+    member: AuthIdentity
+
+
+def _auth(tenant_id: uuid.UUID, account_id: uuid.UUID, user: str, *, admin: bool) -> AuthIdentity:
+    return AuthIdentity(
+        account_id=account_id,
+        tenant_id=tenant_id,
+        role=Role.ADMIN if admin else Role.USER,
+        platform="discord",
+        platform_user_id=user,
+        external_id="g-1",
+        is_admin=admin,
+        is_platform_admin=admin,
+    )
+
+
+@pytest.fixture
+async def scene(committing_sessionmaker: async_sessionmaker[AsyncSession]) -> Scene:
+    sessions = committing_sessionmaker
+    async with sessions.begin() as session:
+        tenant = await make_tenant(session)
+        admin = await make_account(session, tenant=tenant)
+        member = await make_account(session, tenant=tenant)
+    changes = Deps(
+        sessions=sessions,
+        client=build_fake_anthropic(make_fake_ma_handler(FakeMAState())),
+        fernet=make_fernet(),
+        identity=McpIdentitySettings(),
+        public_url=None,
+        clock=lambda: NOW,
+    )
+    deps = CallDeps(
+        upstream=UpstreamDeps(
+            sessions=sessions,
+            fernet=make_fernet(),
+            identity=McpIdentitySettings(),
+            route=NotYetRoute(),
+            clock=lambda: NOW,
+            wire=httpx.MockTransport(lambda _request: httpx.Response(500)),
+        ),
+        tools=ToolsCache(),
+        app_root_url=None,
+        changes=changes,
+    )
+    runtime = SimpleNamespace(session_factory=sessions, connections=deps)
+    return Scene(
+        runtime,
+        tenant.id,
+        _auth(tenant.id, admin.id, "1", admin=True),
+        _auth(tenant.id, member.id, "2", admin=False),
+    )
+
+
+async def _added_by(scene: Scene, who: AuthIdentity, name: str = "Docs") -> str:
+    async with scene.runtime.session_factory.begin() as session:
+        conn = await store.create_connection(
+            session,
+            tenant_id=scene.tenant_id,
+            key=name.lower(),
+            name=name,
+            url=f"https://{name.lower()}.example.com/mcp",
+            sign_in="none",
+            signed_server=None,
+            added_by=who.account_id,
+        )
+    return conn.key
+
+
+async def test_a_member_cannot_name_a_connection_they_do_not_reach(scene: Scene) -> None:
+    handle = await _added_by(scene, scene.admin)
+    shown = await tool.list_connections_impl(scene.runtime, scene.member)
+    assert shown.connections == [], "an unshared connection is not listed to a member"
+    with pytest.raises(ToolError, match="no connection by that name"):
+        await tool.show_connection_impl(scene.runtime, scene.member, handle)
+    with pytest.raises(ToolError, match="no connection by that name"):
+        await tool.remove_connection_impl(scene.runtime, scene.member, "Docs")
+
+
+async def test_a_members_share_waits_for_an_admin_and_an_admins_is_done(scene: Scene) -> None:
+    mine = await _added_by(scene, scene.member, "Wiki")
+    theirs = await _added_by(scene, scene.admin, "Docs")
+    kwargs: dict[str, Any] = {"people": (), "everyone": True, "space": None}
+
+    waiting = await tool.share_connection_impl(
+        scene.runtime, scene.member, connection=mine, **kwargs
+    )
+    done = await tool.share_connection_impl(scene.runtime, scene.admin, connection=theirs, **kwargs)
+    assert waiting == "Waiting for an admin."
+    assert done == "Shared."
+
+    seen = await tool.list_connections_impl(scene.runtime, scene.admin)
+    (asked,) = seen.open_requests
+    assert (asked.connection, asked.detail) == ("Wiki", "Everyone"), "the admin sees the request"
+    assert await tool.list_connections_impl(scene.runtime, scene.member) is not None
+    approved = await tool.decide_connection_request_impl(
+        scene.runtime, scene.admin, request=asked.id, approve=True, skills="review"
+    )
+    assert approved == "Approved."
+    assert (await tool.list_connections_impl(scene.runtime, scene.admin)).open_requests == []
+
+
+async def test_giving_is_refused_where_the_agent_change_decision_refuses(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handle = await _added_by(scene, scene.member)
+    agent = ma_agent(
+        id="agent_01Helper",
+        name="helper",
+        tenant_id=scene.tenant_id,
+        metadata={MA_METADATA_KEY_ACCOUNT: str(scene.admin.account_id)},
+    )
+
+    async def named(*_args: object, **_kwargs: object) -> object:
+        return agent
+
+    monkeypatch.setattr(tool, "_agent", named)
+    with pytest.raises(ToolError, match="platform admin or this agent's owner"):
+        await tool.give_connection_to_agent_impl(
+            scene.runtime, scene.member, connection=handle, agent="helper"
+        )
+    async with scene.runtime.session_factory() as session:
+        (conn,) = await store.list_connections(session, tenant_id=scene.tenant_id)
+        held = await store.list_agents(session, tenant_id=scene.tenant_id, connection_id=conn.id)
+    assert held == [], "a refused give changes nothing"
+
+
+async def test_an_admin_only_tool_refuses_a_member(scene: Scene) -> None:
+    handle = await _added_by(scene, scene.member)
+    with pytest.raises(ToolError, match="Only an admin"):
+        await tool.list_connection_calls_impl(scene.runtime, scene.member, None, None)
+    with pytest.raises(ToolError, match="Only an admin"):
+        await tool.review_connection_impl(
+            scene.runtime, scene.member, connection=handle, tool="search", kind="read", skill=None
+        )
+
+
+async def test_a_person_with_no_account_is_refused(scene: Scene) -> None:
+    handle = await _added_by(scene, scene.admin)
+    with pytest.raises(ToolError, match="not used Daimon here yet"):
+        await tool.share_connection_impl(
+            scene.runtime,
+            scene.admin,
+            connection=handle,
+            people=("999",),
+            everyone=False,
+            space=None,
+        )
+    nobody = _auth(scene.tenant_id, scene.admin.account_id, "1", admin=True)
+    object.__setattr__(nobody, "platform_user_id", None)
+    with pytest.raises(ToolError, match="from Discord by a person"):
+        await tool.list_connections_impl(scene.runtime, nobody)
+
+
+async def test_nothing_works_where_connections_are_not_set_up(scene: Scene) -> None:
+    scene.runtime.connections = None
+    with pytest.raises(ToolError, match="not set up on this Daimon yet"):
+        await tool.list_connections_impl(scene.runtime, scene.admin)

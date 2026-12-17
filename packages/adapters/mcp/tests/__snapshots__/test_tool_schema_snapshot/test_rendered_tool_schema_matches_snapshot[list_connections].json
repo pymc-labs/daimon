@@ -1,0 +1,13 @@
+{
+  "description": [
+    "List the connections you can use, each with its handle, status, how people sign in",
+    "and what it may change. An admin also gets the requests waiting for a decision. A",
+    "connection is an outside server people reach through Daimon; it carries tools,",
+    "skills and knowledge."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {},
+    "type": "object"
+  }
+}

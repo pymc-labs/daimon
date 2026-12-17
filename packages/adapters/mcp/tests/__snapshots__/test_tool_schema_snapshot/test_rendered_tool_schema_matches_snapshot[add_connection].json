@@ -1,0 +1,47 @@
+{
+  "description": [
+    "Add a connection. An admin shares it; anyone else adds it for their own use and",
+    "asks an admin to share it."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "name": {
+        "type": "string"
+      },
+      "sign_in": {
+        "description": "none, key (one shared key), person (each person signs in), or, for an admin, signed or door.",
+        "enum": [
+          "none",
+          "key",
+          "person",
+          "signed",
+          "door"
+        ],
+        "type": "string"
+      },
+      "signed_server": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "For signed or door: the operator's server name."
+      },
+      "url": {
+        "description": "The server's public https address.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "name",
+      "url",
+      "sign_in"
+    ],
+    "type": "object"
+  }
+}

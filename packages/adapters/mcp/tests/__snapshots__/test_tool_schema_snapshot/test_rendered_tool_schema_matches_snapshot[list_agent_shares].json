@@ -1,0 +1,17 @@
+{
+  "description": [
+    "List who an agent is shared with, so they can use it from their coding tool."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "agent": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "agent"
+    ],
+    "type": "object"
+  }
+}

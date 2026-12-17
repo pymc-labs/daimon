@@ -1,0 +1,19 @@
+{
+  "description": [
+    "Remove a connection: it is taken from its agents and people's sign-ins to it are",
+    "deleted."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "connection": {
+        "description": "The connection's handle from list_connections, or its name.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "connection"
+    ],
+    "type": "object"
+  }
+}

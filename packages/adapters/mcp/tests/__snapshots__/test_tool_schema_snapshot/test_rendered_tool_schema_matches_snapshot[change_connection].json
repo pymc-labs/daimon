@@ -1,0 +1,63 @@
+{
+  "description": [
+    "Change what a connection may do, how its skills are handled, or pause or resume it."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "changes": {
+        "anyOf": [
+          {
+            "enum": [
+              "reads",
+              "ask",
+              "allowed"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "reads, ask (changes ask first) or allowed. Looser waits for an admin."
+      },
+      "connection": {
+        "description": "The connection's handle from list_connections, or its name.",
+        "type": "string"
+      },
+      "paused": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "True stops all use; false resumes."
+      },
+      "skills": {
+        "anyOf": [
+          {
+            "enum": [
+              "review",
+              "free"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "review (new skills wait) or free. Admin only."
+      }
+    },
+    "required": [
+      "connection"
+    ],
+    "type": "object"
+  }
+}

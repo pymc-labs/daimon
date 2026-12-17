@@ -1,0 +1,19 @@
+{
+  "description": [
+    "Show one connection: its settings, tools, skills and knowledge, and, to whoever",
+    "manages it, who it is shared with and which agents hold it."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "connection": {
+        "description": "The connection's handle from list_connections, or its name.",
+        "type": "string"
+      }
+    },
+    "required": [
+      "connection"
+    ],
+    "type": "object"
+  }
+}

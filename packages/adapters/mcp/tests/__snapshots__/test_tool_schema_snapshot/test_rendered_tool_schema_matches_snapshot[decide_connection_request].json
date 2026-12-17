@@ -1,0 +1,39 @@
+{
+  "description": [
+    "Admin only: approve or decline a request to share a connection, loosen what it may",
+    "change, or share an agent."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "approve": {
+        "type": "boolean"
+      },
+      "request": {
+        "description": "A request id from list_connections.",
+        "type": "string"
+      },
+      "skills": {
+        "anyOf": [
+          {
+            "enum": [
+              "review",
+              "free"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "With a connection's first approved share: review or free."
+      }
+    },
+    "required": [
+      "request",
+      "approve"
+    ],
+    "type": "object"
+  }
+}
