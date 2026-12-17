@@ -121,7 +121,25 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "set_working_repo",
         }
     ),
-    "connections": frozenset(),
+    "connections": frozenset(
+        {
+            "list_connections",
+            "show_connection",
+            "list_connection_calls",
+            "list_agent_shares",
+            "add_connection",
+            "change_connection",
+            "remove_connection",
+            "share_connection",
+            "unshare_connection",
+            "review_connection",
+            "give_connection_to_agent",
+            "take_connection_from_agent",
+            "decide_connection_request",
+            "share_agent",
+            "unshare_agent",
+        }
+    ),
     "github_user_access": GITHUB_USER_ACCESS_TOOLS,
     "spaces": SPACES_TOOLS,
     "lead_intake": frozenset(

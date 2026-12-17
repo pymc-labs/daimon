@@ -409,6 +409,13 @@ PERMISSION_SETTER_TOOLS: Final[frozenset[str]] = frozenset(
     {
         "attach_mcp_server",
         "detach_mcp_server",
+        "give_connection_to_agent",
+        "take_connection_from_agent",
+        "share_connection",
+        "change_connection",
+        "review_connection",
+        "decide_connection_request",
+        "share_agent",
         "update_agent",
         "request_agent_key",
         "remove_agent_key",
