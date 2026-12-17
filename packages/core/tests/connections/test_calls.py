@@ -273,6 +273,35 @@ async def test_a_call_that_the_gate_refuses_never_reaches_the_server_and_is_reco
     assert reasons == ["no_such_tool", "paused", "tool_waiting"], f"recorded {reasons!r}"
 
 
+@pytest.mark.parametrize("path", ["call", "read_skill", "read_knowledge"])
+async def test_every_way_to_use_a_connection_meets_the_gate_before_the_server(
+    scene: Scene, path: str
+) -> None:
+    await scene.build()
+
+    async def use() -> object:
+        match path:
+            case "call":
+                return await call(scene.deps, scene.colleague, "docs", "search", {})
+            case "read_skill":
+                return await read_skill(scene.deps, scene.colleague, "docs", "notes")
+            case _:
+                return await read_knowledge(scene.deps, scene.colleague, "docs", "docs://faq")
+
+    unshared = await use()
+    await scene.share_with_everyone()
+    async with scene.sessions.begin() as session:
+        await store.set_paused(
+            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id, paused=True
+        )
+    paused = await use()
+
+    assert isinstance(unshared, Refused) and isinstance(paused, Refused), (unshared, paused)
+    assert scene.server.methods == [], f"a refused use reached the server: {scene.server.methods}"
+    label = "search" if path == "call" else path
+    assert await scene.records() == [(f"docs/{label}", "not_shared"), (f"docs/{label}", "paused")]
+
+
 async def test_a_listing_is_cached_for_the_person_and_offers_only_approved_tools(
     scene: Scene,
 ) -> None:
