@@ -16,6 +16,7 @@ from daimon.core.evals import billing
 from daimon.core.evals.access import Subject
 from daimon.core.evals.blind import new_run_id
 from daimon.core.evals.cost import estimate_run, priced
+from daimon.core.evals.eval_tenant import eval_tenant
 from daimon.core.evals.format import (
     Approval,
     Arm,
@@ -34,6 +35,7 @@ from daimon.core.evals.format import (
     SuitePin,
     to_document,
 )
+from daimon.core.evals.runner.harness import harness_price
 from daimon.core.evals.service import (
     BlindRun,
     EvalForbidden,
@@ -157,7 +159,15 @@ class RunService:
             arms.append(Arm.model_validate(row.document))
         if not any(a.kind == "live" and a.live is not None for a in arms):
             raise EvalRefused("Pick at least one arm to run.")
-        if any(a.live is not None and not priced(a.live) for a in arms):
+        harness = {a.live.model for a in arms if a.live is not None and a.live.backend == "harness"}
+        if harness:
+            tenant = await eval_tenant(self._sessions)
+            harness = {
+                model
+                for model in harness
+                if await harness_price(session, tenant, model, settings=self._settings) is not None
+            }
+        if any(a.live is not None and not priced(a.live, harness) for a in arms):
             raise EvalRefused("An arm's model has no known price, so a cap can't hold it. "
                               "Pick another model.")  # fmt: skip
         offered = {j.id: j for j in (pinned.defaults and pinned.defaults.judges) or []}
