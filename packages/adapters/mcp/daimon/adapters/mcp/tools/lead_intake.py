@@ -520,7 +520,11 @@ async def service(
                     auth.routine_id is not None
                     and auth.execution_id is not None
                     and await execution_is_active(
-                        session, auth.tenant_id, auth.routine_id, auth.execution_id
+                        session,
+                        auth.tenant_id,
+                        auth.routine_id,
+                        auth.execution_id,
+                        now=datetime.now(UTC),
                     )
                 )
             if (

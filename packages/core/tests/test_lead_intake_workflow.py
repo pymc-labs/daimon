@@ -909,15 +909,17 @@ async def test_execution_grant_is_live_tenant_bound_and_revoked(
         grant = current_intake_execution.get()
         assert grant is not None
         async with lead_sessions() as session:
-            assert await execution_is_active(session, tenant.id, routine.id, grant[1])
+            assert await execution_is_active(session, tenant.id, routine.id, grant[1], now=started)
             row = await session.get(LeadIntakeExecution, (tenant.id, grant[1]))
             assert row is not None, "the grant is stored"
             assert row.expires_at >= started + timedelta(seconds=lifetime_s), (
                 "the grant lasts as long as the fire may run, the longest time limit included"
             )
-            assert not await execution_is_active(session, uuid4(), routine.id, grant[1])
+            assert not await execution_is_active(
+                session, uuid4(), routine.id, grant[1], now=started
+            )
     async with lead_sessions() as session:
-        assert not await execution_is_active(session, tenant.id, routine.id, grant[1])
+        assert not await execution_is_active(session, tenant.id, routine.id, grant[1], now=started)
     assert current_intake_execution.get() is None
 
 
