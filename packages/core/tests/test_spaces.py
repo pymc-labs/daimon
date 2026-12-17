@@ -401,9 +401,13 @@ THREADS = {
 }
 
 
-def _reads_all(channel: str, parent: str | None, **_: bool) -> bool:
-    """An entry point that lets every read through."""
-    return True
+def _reads_but(*refused: str) -> spaces.ReadCheck:
+    """An entry point that lets every read through but those of `refused`."""
+
+    def reads(channel_id: str, parent_channel_id: str | None, **_: bool) -> bool:
+        return channel_id not in refused
+
+    return reads
 
 
 def _threads_read(got: Audience) -> set[str]:
@@ -430,8 +434,10 @@ def test_a_thread_is_read_only_as_a_public_thread_under_a_room_read_here(hold: s
         assert _threads_read(ask(facts, "alice", reach=reach)) == {PUB, ANNOUNCED}
     # A room reads the public threads of the rooms it reads; SMALL is not one of GENERAL's.
     assert _threads_read(ask(facts, "alice", GENERAL)) == {ANNOUNCED}
-    assert _threads_read(ask(facts, "alice", GENERAL, reach=True, reads=_reads_all)) == {ANNOUNCED}
-    assert _threads_read(ask(facts, "alice", ACME_ROOM, reads=_reads_all)) == {PUB_ACME}
+    assert _threads_read(ask(facts, "alice", GENERAL, reach=True, reads=_reads_but())) == {
+        ANNOUNCED
+    }
+    assert _threads_read(ask(facts, "alice", ACME_ROOM, reads=_reads_but())) == {PUB_ACME}
     for inside in (SMALL, PUB, PRIV):
         assert _threads_read(ask(facts, "alice", inside)) == {PUB, ANNOUNCED}, inside
     # The call's own thread the facts lack stays shut, though its parent is read here.
@@ -441,6 +447,11 @@ def test_a_thread_is_read_only_as_a_public_thread_under_a_room_read_here(hold: s
     # An excluded thread stays shut under a room that is read.
     excluding = {**facts, "policy": {**TEAM_POLICY, "excluded_room_ids": [EXCLUDED, PUB]}}
     assert _threads_read(ask(excluding, "alice", SMALL)) == {ANNOUNCED}
+    # A thread limited by hand is read only from inside it, and the entry point may refuse one.
+    limited = {**facts, "policy": {**TEAM_POLICY, "channel_rules": {PUB: {"readers": "inside"}}}}
+    assert _threads_read(ask(limited, "alice", SMALL)) == {ANNOUNCED}
+    assert _threads_read(ask(limited, "alice", PUB)) == {PUB, ANNOUNCED}
+    assert _threads_read(ask(facts, "alice", SMALL, reads=_reads_but(PUB))) == {ANNOUNCED}
 
 
 def test_a_thread_under_a_room_the_hold_limits_is_read_only_from_that_room() -> None:
