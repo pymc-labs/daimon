@@ -20,6 +20,7 @@ from daimon.core.mcp_skills.protocol import (
 )
 from daimon.core.skills.ingest import SkillIngestError
 from daimon.testing.mcp_skills import SkillsServer, skill_md
+from daimon.testing.wire import compare_wire
 
 URL = "https://skills.example.com/mcp"
 ENDPOINT = Endpoint(url=URL, bearer="tok-1")
@@ -54,11 +55,7 @@ async def test_a_skill_is_found_by_name_or_uri_and_every_file_verified(skill: st
 
     assert len(server.raw_requests) == len(RAW_FETCH) == 6, "six wire requests"
     for sent, recorded in zip(server.raw_requests, RAW_FETCH, strict=True):
-        assert str(sent.url) == recorded["url"], "the fetch URL changed"
-        assert sent.headers.raw == [
-            (name.encode("latin1"), value.encode("latin1")) for name, value in recorded["headers"]
-        ], "ordered fetch headers changed"
-        assert sent.content == recorded["body"].encode("latin1"), "fetch body bytes changed"
+        compare_wire(sent, recorded)
 
     assert fetched.files == {
         "SKILL.md": skill_md("triage"),
