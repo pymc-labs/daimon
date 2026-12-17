@@ -64,7 +64,9 @@ NOW = 1_800_000_000
 LEEWAY = 5
 """The seconds of leeway the contract states (section 2)."""
 READS = {"records_search"}
-WRITES = {"records_add"}
+WRITES = {"records_add", "records_share"}
+NEEDS_A_PERSON = {"records_share"}
+"""A write only a person asking in chat may approve: a card, never a write without one."""
 ACCOUNT = "00000000-0000-4000-8000-0000000000a2"
 NO_EMAIL = {"account": ACCOUNT, "email": None, "email_how": None, "github_id": None}
 TOOL_CALL = "tools/call"
@@ -121,6 +123,7 @@ def door(
         spent=spent or MemorySpentIds(lambda: now),
         reads=READS,
         writes=WRITES,
+        needs_a_person=NEEDS_A_PERSON,
         clock=lambda: now,
     )
 
@@ -313,11 +316,34 @@ TEXT = text_of(wire())
 VERSION_1 = text_of(wire(v=1))
 
 
-def card(arguments: str = "{}", *, tool: str = "records_add", server: str = NAME) -> str:
-    """A document whose card write approves `arguments` for `tool` on `server`: its `op` is
-    section 5's digest of the three."""
+UNATTENDED = {"kind": "unattended", "entry": "routine", "person": None}
+"""A routine that names nobody, as every routine in a room does."""
+PROOFS: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {
+    # How a write was approved: the caller, and the operation without its `op`.
+    "card": (wire()["caller"], {"kind": "card_write", "id": "p-1"}),
+    "operator": (wire()["caller"], {"kind": "gate_off", "by": "operator"}),
+    "rule": (wire()["caller"], {"kind": "gate_off", "by": "rule"}),
+    "admin": (wire()["caller"], {"kind": "gate_off", "by": "admin"}),
+    "routine": (UNATTENDED, {"kind": "gate_off", "by": "routine"}),
+}
+"""Each way a write is approved: a person's card, or Daimon's approval without one, for a live
+person by the operator's bypass, a saved allow or the approvals switch, or for a routine."""
+
+
+def card(
+    arguments: str = "{}",
+    *,
+    tool: str = "records_add",
+    server: str = NAME,
+    proof: str = "card",
+    place: dict[str, Any] | None = None,
+) -> str:
+    """A document whose write, approved by `proof`, is for `arguments` on `tool` on `server`:
+    its `op` is section 5's digest of the three."""
+    caller, operation = PROOFS[proof]
     op = digest(f"{server}\n{tool}\n{arguments}")
-    return text_of(wire(operation={"kind": "card_write", "id": "p-1", "op": op}))
+    changed = {"place": place} if place else {}
+    return text_of(wire(caller=caller, operation={**operation, "op": op}, **changed))
 
 
 def dispatching(send: Send, ran: list[str]) -> Send:
@@ -858,6 +884,11 @@ NOT_A_DOOR: dict[str, tuple[dict[str, Any], type[Exception]]] = {
     "empty-workspace": ({"workspace": ""}, ValueError),
     "issuer-number": ({"issuer": 7}, TypeError),
     "no-keys": ({"keys": []}, ValueError),
+    "needs-a-person-a-read": ({"needs_a_person": {"records_search"}}, ValueError),
+    "needs-a-person-unregistered": ({"needs_a_person": {"records_drop"}}, ValueError),
+    "needs-a-person-one-string": ({"needs_a_person": "records_add"}, TypeError),
+    "needs-a-person-number": ({"needs_a_person": {7}}, TypeError),
+    "needs-a-person-empty-name": ({"needs_a_person": [""]}, ValueError),
 }
 
 
@@ -866,8 +897,9 @@ def test_a_door_is_built_only_with_its_workspace_and_two_lists_of_tool_names(
     given: dict[str, Any], error: type[Exception]
 ) -> None:
     """A string is a collection of its letters: taken as a list, every real tool would be
-    unknown. A tool is a read or a write, never both, and has a name. The server's name, its
-    workspace and the issuer are strings, and a door holds at least one key."""
+    unknown. A tool is a read or a write, never both, and has a name; only a registered write
+    can need a person. The server's name, its workspace and the issuer are strings, and a door
+    holds at least one key."""
     built: dict[str, Any] = {
         "name": NAME,
         "keys": [KEY.public_key()],
@@ -878,6 +910,18 @@ def test_a_door_is_built_only_with_its_workspace_and_two_lists_of_tool_names(
     }
     with pytest.raises(error):
         Door(built.pop("name"), built.pop("keys"), spent=MemorySpentIds(), **built)
+
+
+def test_a_door_keeps_its_own_copy_of_the_writes_that_need_a_person() -> None:
+    """Section 4: the list is the server's declaration when the door is built; changing the
+    collection given afterwards changes nothing."""
+    given = {"records_share"}
+    built = Door(
+        NAME, [KEY.public_key()], workspace=WORKSPACE, spent=MemorySpentIds(),
+        reads=READS, writes=WRITES, needs_a_person=given,
+    )  # fmt: skip
+    given.add("records_add")
+    assert built.needs_a_person == frozenset({"records_share"})
 
 
 # --- a token id is spent once, and kept as long as its token could be accepted -----------------
@@ -1096,6 +1140,8 @@ def _params(tool: str, document: str) -> dict[str, Any]:
 
 UNREADABLE_OTHER = text_of(wire(server="x", place={"outcome": "unreadable", "retryable": True}))
 CARD_ON_A_READ = text_of(wire(operation={"kind": "card_write", "id": "p", "op": "A" * 43}))
+LIVE_BY_ROUTINE = text_of(wire(operation={"kind": "gate_off", "by": "routine", "op": "A" * 43}))
+ROUTINE_SHARE = card("{}", tool="records_share", proof="routine")
 FIRST_FAILED: dict[str, tuple[Send, Code, int]] = {
     # The token: its key, then its route, then its claims, its time, its lifetime, its
     # workspace and its one use, in that order.
@@ -1137,6 +1183,18 @@ FIRST_FAILED: dict[str, tuple[Send, Code, int]] = {
     "operation-before-approval": (
         _call(CARD_ON_A_READ, _params("records_search", CARD_ON_A_READ)),
         "wrong_operation",
+        1,
+    ),
+    # A write needing a person: the document before the registry, the registry before the
+    # arguments string.
+    "document-before-person": (
+        _call(LIVE_BY_ROUTINE, _params("records_share", LIVE_BY_ROUTINE)),
+        "document_unreadable",
+        1,
+    ),
+    "person-before-arguments": (
+        _call(ROUTINE_SHARE, _params("records_share", ROUTINE_SHARE)),
+        "needs_a_card",
         1,
     ),
 }
@@ -1462,42 +1520,79 @@ PLACES: dict[str, dict[str, Any]] = {
     "unreadable, final": {"outcome": "unreadable", "retryable": False},
     "placed": wire()["place"],
 }
-TOOLS = {"read": "records_search", "write": "records_add", "unknown": "records_drop", "unnamed": ""}
+TOOLS = {
+    "read": "records_search",
+    "write": "records_add",
+    "write-needing-a-person": "records_share",
+    "unknown": "records_drop",
+    "unnamed": "",
+}
 
 
-def contract_says(operation: str, tool: str, place: str) -> Code | None:
-    """Sections 3 and 4, in their words and order: an unreadable place refuses the call; a tool
-    the server did not register is refused; a read runs only a registered read and a card write
-    only a registered write. None: the tool runs."""
+def contract_says(proof: str, tool: str, place: str) -> Code | None:
+    """Sections 3, 4 and 5, in their words and order: a routine's write in no decided place is
+    no document; an unreadable place refuses the call; a tool the server did not register is
+    refused; a read runs only a registered read and a write only a registered write; a write
+    needing a person runs only on a card. None: the tool runs."""
+    if proof == "routine" and not place.startswith("placed"):
+        return "document_unreadable"
     if place.startswith("unreadable"):
         return "place_unreadable"
     if tool in ("unknown", "unnamed"):
         return "unknown_tool"
-    if operation == "read" and tool == "write":
+    if proof == "read" and tool != "read":
         return "needs_a_card"
-    if operation == "card_write" and tool == "read":
+    if proof != "read" and tool == "read":
         return "wrong_operation"
+    if proof not in ("read", "card") and tool == "write-needing-a-person":
+        return "needs_a_card"
     return None
 
 
 def test_an_operation_runs_only_on_its_registered_kind_of_tool_and_never_unreadable() -> None:
-    """Exhaustive: each operation, each kind of tool, each place."""
+    """Exhaustive: a read and each way a write is approved, each kind of tool, each place."""
     arguments = "{}"
-    for operation, tool, place in itertools.product(("read", "card_write"), TOOLS, PLACES):
+    for proof, tool, place in itertools.product(("read", *PROOFS), TOOLS, PLACES):
         name = TOOLS[tool]
-        op = {"kind": "read"}
-        if operation == "card_write":
-            op = {"kind": "card_write", "id": "p-1", "op": digest(f"{NAME}\n{name}\n{arguments}")}
-        text = text_of(wire(operation=op, place=PLACES[place]))
-        case = (operation, tool, place)
-        expected = contract_says(operation, tool, place)
+        text = text_of(wire(place=PLACES[place]))
+        if proof != "read":
+            text = card(arguments, tool=name, proof=proof, place=PLACES[place])
+        case = (proof, tool, place)
+        expected = contract_says(proof, tool, place)
         if expected is None:
             call, ran = run_tool(text, name, meta={"daimon/arguments": arguments})
             assert ran == [name] and call.tool == name, case
             continue
-        retryable = place == "unreadable, retryable"
+        retryable = place == "unreadable, retryable" and expected == "place_unreadable"
         send = calling(text, name, meta={"daimon/arguments": arguments})
         assert sent(send) == refused(expected, spent=1, retryable=retryable), case
+
+
+NOT_FOR_A_PERSON = {
+    "missing": ABSENT,
+    "not-a-string": {},
+    "another-call": '{"x":1}',
+    "not-json": "{",
+}
+"""What a write without a card on a write needing a person carries as its arguments string."""
+
+
+@pytest.mark.parametrize("proof", ["operator", "rule", "admin", "routine"])
+@pytest.mark.parametrize("given", NOT_FOR_A_PERSON.values(), ids=NOT_FOR_A_PERSON.keys())
+def test_a_write_needing_a_person_refuses_any_other_approval_before_its_arguments(
+    proof: str, given: object
+) -> None:
+    """Section 4: a write without a card on a tool that needs a person is `needs_a_card`, the
+    registry checked before the arguments string is read or compared: missing, malformed or
+    signed for another call, it is the same refusal. A card on that tool with the same string
+    is `different_call`, and with its own string it runs."""
+    meta = {} if given is ABSENT else {"daimon/arguments": given}
+    text = card("{}", tool="records_share", proof=proof)
+    assert sent(calling(text, "records_share", meta=meta)) == refused("needs_a_card", spent=1)
+    pressed = card("{}", tool="records_share")
+    assert sent(calling(pressed, "records_share", meta=meta)) == refused("different_call", spent=1)
+    call, ran = run_tool(pressed, "records_share", meta={"daimon/arguments": "{}"})
+    assert (call.arguments, call.signed_arguments, ran) == ({}, "{}", ["records_share"])
 
 
 # --- a card write, at the call -----------------------------------------------------------------
@@ -1509,19 +1604,22 @@ def test_an_operation_runs_only_on_its_registered_kind_of_tool_and_never_unreada
     own_call=st.booleans(),
     server=st.sampled_from([NAME, "another-server"]),
     signed_tool=st.sampled_from(["records_add", "records_publish"]),
+    proof=st.sampled_from(sorted(PROOFS)),
 )
-def test_a_card_write_runs_only_for_exactly_this_call_and_only_on_the_signed_arguments(
+def test_a_write_runs_only_for_exactly_this_call_and_only_on_the_signed_arguments(
     approved: dict[str, Any],
     given_arguments: dict[str, Any],
     own_call: bool,
     server: str,
     signed_tool: str,
+    proof: str,
 ) -> None:
-    """Oracle: section 5's digest, `op = SHA-256("<server>\\n<tool>\\n<arguments string>")`.
-    Whatever the call's own `arguments` hold, the write runs exactly when `op` is for this
-    server, this tool and this arguments string, and it runs on that string."""
+    """Oracle: section 5's digest, `op = SHA-256("<server>\\n<tool>\\n<arguments string>")`,
+    the same for a card and for a write without one. Whatever the call's own `arguments` hold,
+    the write runs exactly when `op` is for this server, this tool and this arguments string,
+    and it runs on that string."""
     text = json.dumps(approved, separators=(",", ":"), ensure_ascii=False)
-    document = card(text if own_call else text + " ", tool=signed_tool, server=server)
+    document = card(text if own_call else text + " ", tool=signed_tool, server=server, proof=proof)
     runs = own_call and server == NAME and signed_tool == "records_add"
     meta = {"daimon/arguments": text}
     if not runs:
@@ -1530,6 +1628,7 @@ def test_a_card_write_runs_only_for_exactly_this_call_and_only_on_the_signed_arg
         return
     call, _ = run_tool(document, "records_add", arguments=given_arguments, meta=meta)
     assert call.arguments == approved, "it runs on the signed string, always"
+    assert call.signed_arguments == text, "and keeps that string as received"
 
 
 NOT_ONE_OBJECT: dict[str, tuple[object, str]] = {
@@ -1544,18 +1643,122 @@ NOT_ONE_OBJECT: dict[str, tuple[object, str]] = {
 surrogate has no UTF-8 bytes, so nothing signed it."""
 
 
+@pytest.mark.parametrize("proof", ["card", "routine"])
 @pytest.mark.parametrize(("given", "approved"), NOT_ONE_OBJECT.values(), ids=NOT_ONE_OBJECT.keys())
-def test_a_card_write_without_one_approved_json_object_never_runs(
-    given: object, approved: str
+def test_a_write_without_one_approved_json_object_never_runs(
+    given: object, approved: str, proof: str
 ) -> None:
     """Section 5: a card write runs on `_meta["daimon/arguments"]`, one string of one JSON
     object with UTF-8 bytes to sign. Absent, null, an object instead of a string, or a string of
     another JSON value, the write does not run, and the call's own arguments never stand in.
     (Strict JSON inside it: `test_each_signed_json_value_has_one_meaning`.)"""
     meta = {} if given is ABSENT else {"daimon/arguments": given}
-    document = card(approved)
+    document = card(approved, proof=proof)
     send = calling(document, "records_add", arguments={}, meta=meta)
     assert sent(send) == refused("different_call", spent=1)
+
+
+# --- the host's second check -----------------------------------------------------------------
+
+
+def _verified(text: str, tool: str, **meta: Any) -> Call:
+    return run_tool(text, tool, arguments={"q": 1}, meta=meta)[0]
+
+
+WRITE = card('{"n":1}')
+RECHECK: dict[str, tuple[Callable[[], tuple[Door, object, object]], Code | None]] = {
+    # A door, the call it is given, the tool about to run; the refusal, or None: it may run.
+    "the-read-it-verified": (
+        lambda: (door(), _verified(TEXT, "records_search"), "records_search"),
+        None,
+    ),
+    "the-write-it-verified": (
+        lambda: (
+            door(),
+            _verified(WRITE, "records_add", **{"daimon/arguments": '{"n":1}'}),
+            "records_add",
+        ),
+        None,
+    ),
+    "another-tool": (
+        lambda: (
+            door(),
+            _verified(WRITE, "records_add", **{"daimon/arguments": '{"n":1}'}),
+            "records_share",
+        ),
+        "different_call",
+    ),
+    "another-read": (
+        lambda: (door(), _verified(TEXT, "records_search"), "records_list"),
+        "different_call",
+    ),
+    "a-tool-that-is-no-name": (
+        lambda: (door(), _verified(TEXT, "records_search"), None),
+        "different_call",
+    ),
+    "not-a-call": (
+        lambda: (door(), {"tool": "records_search"}, "records_search"),
+        "different_call",
+    ),
+    "arguments-changed-after": (
+        lambda: (
+            door(),
+            dataclasses.replace(
+                _verified(WRITE, "records_add", **{"daimon/arguments": '{"n":1}'}),
+                signed_arguments='{"n":2}',
+            ),
+            "records_add",
+        ),
+        "different_call",
+    ),
+    "another-servers-door": (
+        lambda: (
+            Door(
+                "other",
+                [KEY.public_key()],
+                workspace=WORKSPACE,
+                spent=MemorySpentIds(),
+                reads=READS,
+                writes=WRITES,
+            ),
+            _verified(TEXT, "records_search"),
+            "records_search",
+        ),
+        "other_server",
+    ),
+    "a-door-that-needs-a-person": (
+        lambda: (
+            Door(
+                NAME,
+                [KEY.public_key()],
+                workspace=WORKSPACE,
+                spent=MemorySpentIds(),
+                reads=READS,
+                writes=WRITES,
+                needs_a_person=WRITES,
+            ),
+            _verified(card("{}", proof="routine"), "records_add", **{"daimon/arguments": "{}"}),
+            "records_add",
+        ),
+        "needs_a_card",
+    ),
+}
+
+
+@pytest.mark.parametrize(("given", "code"), RECHECK.values(), ids=RECHECK.keys())
+def test_a_hosts_second_check_is_the_door_s_own_check_of_the_operation(
+    given: Callable[[], tuple[Door, object, object]], code: Code | None
+) -> None:
+    """Section 4: a server that runs a tool apart from where it called `Door.call` checks again,
+    right before the tool runs, with `Door.recheck`: the verified call, for exactly that tool,
+    by the same check of the operation, its signed arguments string included."""
+    checking, call, tool = given()
+    if code is None:
+        assert checking.recheck(call, tool) is None  # pyright: ignore[reportArgumentType]
+        return
+    with pytest.raises(Refused) as caught:
+        checking.recheck(call, tool)  # pyright: ignore[reportArgumentType]
+    assert (caught.value.stage, caught.value.code) == (STAGES[code], code)
 
 
 # --- the call itself -----------------------------------------------------------------------------

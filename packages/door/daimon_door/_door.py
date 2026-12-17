@@ -210,9 +210,10 @@ class Door:
     `ws`). `keys` are Daimon's public keys, as key objects or as text: whole keys one after
     another, each the output of `daimon mcp identity-public-key` or its PEM block alone, in any
     mix; or a JWK or a JSON list of JWKs alone. Hold two during a rotation. `spent` keeps each
-    token id once (`SpentIds`). `reads` names every tool of
-    the server that only reads and `writes` every tool that may change something, the same lists
-    the server gives Daimon: a tool in neither is refused."""
+    token id once (`SpentIds`). `reads` names every tool of the server that only reads and
+    `writes` every tool that may change something, the same lists the server gives Daimon: a
+    tool in neither is refused. `needs_a_person` names the writes that only a person asking in
+    chat may approve, on a card: Daimon's approval without one is refused for them."""
 
     def __init__(
         self,
@@ -223,6 +224,7 @@ class Door:
         spent: SpentIds,
         reads: Collection[str],
         writes: Collection[str],
+        needs_a_person: Collection[str] = (),
         issuer: str = "daimon",
         clock: Callable[[], float] = time.time,
     ) -> None:
@@ -230,7 +232,8 @@ class Door:
         for text, named in ((name, "name"), (workspace, "workspace"), (issuer, "issuer")):
             if not isinstance(cast("object", text), str):
                 raise TypeError(f"a door's {named} is a string")
-        for given, named in ((reads, "reads"), (writes, "writes")):
+        lists = ((reads, "reads"), (writes, "writes"), (needs_a_person, "needs_a_person"))
+        for given, named in lists:
             if isinstance(given, str | bytes):
                 raise TypeError(f"{named} takes a collection of tool names, not one string")
             if not all(isinstance(cast("object", tool), str) for tool in given):
@@ -247,10 +250,13 @@ class Door:
             )
         if both := sorted(set(reads) & set(writes)):
             raise ValueError(f"a tool only reads or may write, not both: {', '.join(both)}")
+        if others := sorted(set(needs_a_person) - set(writes)):
+            raise ValueError(f"only a write can need a person: {', '.join(others)}")
         self.name = name
         self.workspace = workspace
         self.reads = frozenset(reads)
         self.writes = frozenset(writes)
+        self.needs_a_person = frozenset(needs_a_person)
         self._keys: dict[str, Ed25519PublicKey] = {}
         for key in held:  # each key by the `kid` derived from it, whatever label it came with
             kid = key_id(key)
@@ -279,7 +285,7 @@ class Door:
         """The verified `Call` of a `tools/call`, from its `params` (`name`, `arguments`,
         `_meta`). Call it on EVERY `tools/call`, before the tool reads anything. It checks the
         signed document, that Daimon decided where the answer goes, and that the operation Daimon
-        authorized is the tool's registered kind; a card write then runs on exactly the approved
+        authorized is the tool's registered kind; a write then runs on exactly the approved
         arguments. `Refused` at stage `document` or `approval` otherwise.
 
         `identity` is the one `Door.token` returned for this same request: the package cannot
@@ -296,25 +302,26 @@ class Door:
             raise Refused("bad_call", "the call's _meta is not an object")
         meta = cast("Mapping[str, object]", meta)
         document = self._document(identity, meta)
-        if isinstance(document.place, Unreadable):
-            raise Refused("place_unreadable", retryable=document.place.retryable)
-        registered_read = tool in self.reads
-        if not registered_read and tool not in self.writes:
-            raise Refused("unknown_tool")
-        match document.operation:
-            case Read():
-                if not registered_read:
-                    raise Refused("needs_a_card")
-                return Call(tool, document, _own_arguments(params))
-            case CardWrite() | GateOff() as write:
-                if registered_read:
-                    raise Refused("wrong_operation")
-                # A write never reads `params.arguments`: the signed string replaces it.
-                text, arguments = self._approved(tool, write.op, meta.get(ARGUMENTS_KEY))
-                return Call(tool, document, arguments, text)
+        # A write never reads `params.arguments`: the signed string replaces it.
+        approved = self._admitted(tool, document, meta.get(ARGUMENTS_KEY))
+        if approved is None:
+            return Call(tool, document, _own_arguments(params))
+        text, arguments = approved
+        return Call(tool, document, arguments, text)
+
+    def recheck(self, call: Call, tool: str) -> None:
+        """The second check of a server that runs its tools apart from where it called
+        `Door.call`: `Refused` unless `call`, the one `Door.call` returned for this request,
+        authorizes running `tool` now. It is `Door.call`'s own check of the operation, made
+        again on the call's document and signed arguments string, and `tool` must be the tool
+        the call named (`different_call` otherwise). Make it right before the tool runs, before
+        it takes a key or calls another service."""
+        if not isinstance(cast("object", call), Call) or call.tool != tool:
+            raise Refused("different_call", "the call was verified for another tool")
+        self._admitted(tool, call.document, call.signed_arguments)
 
     def _document(self, identity: Identity, meta: Mapping[str, object]) -> Document:
-        """The document the call's token signed, read strictly, for this server."""
+        """The document the call's token signed, read strictly."""
         if identity.document_sha is None:
             raise Refused("no_document")
         text = meta.get(AUDIENCE_KEY)
@@ -324,10 +331,37 @@ class Door:
         # again.
         if not _signs(identity.document_sha, text):
             raise Refused("document_not_signed")
-        document = read_document(text)
+        return read_document(text)
+
+    def _admitted(
+        self, tool: str, document: Document, signed: object
+    ) -> tuple[str, dict[str, JsonValue]] | None:
+        """Whether `document` authorizes running `tool` on this server: for this server, in a
+        place Daimon could read, the operation of the tool's registered kind, a write a person
+        must approve approved on a card, and a write's `signed` arguments string the one its
+        `op` signs (CONTRACT sections 4 and 5). A write gives that string and it parsed; a read
+        gives None. The one check of the operation: `Door.call` and `Door.recheck` both make
+        it."""
         if document.server != self.name:
             raise Refused("other_server")
-        return document
+        if isinstance(document.place, Unreadable):
+            raise Refused("place_unreadable", retryable=document.place.retryable)
+        registered_read = tool in self.reads
+        if not registered_read and tool not in self.writes:
+            raise Refused("unknown_tool")
+        match document.operation:
+            case Read():
+                if not registered_read:
+                    raise Refused("needs_a_card")
+                return None
+            case CardWrite() | GateOff() as write:
+                if registered_read:
+                    raise Refused("wrong_operation")
+                if isinstance(write, GateOff) and tool in self.needs_a_person:
+                    raise Refused(
+                        "needs_a_card", "this change needs a person to ask for it in chat"
+                    )
+                return self._approved(tool, write.op, signed)
 
     def _approved(self, tool: str, op: str, text: object) -> tuple[str, dict[str, JsonValue]]:
         """`text`, the `daimon/arguments` string a write's `op` signs for this server and tool,
