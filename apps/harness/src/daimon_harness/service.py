@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, TypeVar, cast
 
+import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from mux.drivers.selfhosted.wire import (
@@ -29,6 +30,7 @@ from mux.drivers.selfhosted.wire import (
     EventType,
     HealthResponse,
     InvocationEnvelope,
+    ModelsResponse,
     OutputContent,
     OutputDeleted,
     OutputsResponse,
@@ -42,6 +44,7 @@ from pydantic import JsonValue, ValidationError
 from starlette.requests import Request
 
 from .auth import Authenticator
+from .catalog import Catalog, ModelsUnavailableError
 from .checkpoints import Checkpoints, Snapshot, configured_checkpoints, sync_directory
 from .codex_adapter import CodexModelAdapter
 from .credentials import (
@@ -64,6 +67,7 @@ from .journal import MAX_CURSOR, ConflictError, Journal, identifier
 from .model_adapter import AzureModelAdapter, ModelAdapter
 from .outputs import content, listing
 from .outputs import operate as output_operation
+from .providers import UnknownModelError, load_registry
 from .runtime import TurnContext
 from .storage_worker import StorageWorker
 
@@ -71,6 +75,7 @@ T = TypeVar("T")
 
 # Listed by `/v0/healthz`; a loop adds a name only once the capability works for it.
 CAPABILITIES = frozenset({"open_events"})
+MODELS_TIMEOUT_S = 15.0
 
 CHECKPOINT_SHUTDOWN_TIMEOUT = 5.0
 CLEANUP_TIMEOUT = 10.0
@@ -1042,6 +1047,7 @@ def create_app(
     token: str | None = None,
     adapter: ModelAdapter | None = None,
     checkpoints: Checkpoints | None = None,
+    models_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
     """One worker per session sandbox; the HOME lease rejects accidental replicas."""
     root = home or Path.home()
@@ -1102,6 +1108,19 @@ def create_app(
         else None
     )
     supervisor = Supervisor(root, selected, session_mode, auth.token, configured)
+    try:
+        registry = load_registry(os.environ)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+    catalog = Catalog(
+        registry,
+        supervisor.journal.root / "models-cache.json",
+        models_client or httpx.AsyncClient(timeout=MODELS_TIMEOUT_S),
+        ttl_s=float(os.environ.get("HARNESS_MODELS_TTL_S", "3600")),
+    )
+    # Qualified ids and `/v0/models` are served for any loop that has a provider. The
+    # agents_sdk and codex loops reach Azure only, so they accept `azure/<deployment>`.
+    capabilities = CAPABILITIES | ({"providers"} if registry.providers else frozenset[str]())
     if not test_mode:
         prepare_service(root)
         protect_process()
@@ -1130,6 +1149,7 @@ def create_app(
             try:
                 yield
             finally:
+                await catalog.close()
                 await supervisor.close()
                 fcntl.flock(lease, fcntl.LOCK_UN)
 
@@ -1149,8 +1169,16 @@ def create_app(
             raise HarnessError("workers_active", REPLACEMENT_REQUIRED)
         return HealthResponse(
             version=os.environ.get("HARNESS_VERSION", "development"),
-            capabilities=sorted(CAPABILITIES),
+            capabilities=sorted(capabilities),
         )
+
+    async def models() -> ModelsResponse:
+        if "providers" not in capabilities:
+            raise HTTPException(status_code=404, detail="unsupported_capability")
+        try:
+            return await catalog.get()
+        except ModelsUnavailableError:
+            raise HTTPException(status_code=503, detail="models_unavailable") from None
 
     async def turns(
         request: TurnRequest,
@@ -1162,11 +1190,17 @@ def create_app(
     ) -> Response:
         if session_id is not None and session_id != request.session_id:
             raise HTTPException(status_code=409, detail="session_mismatch")
-        if missing := required_capabilities(request) - CAPABILITIES:
+        if missing := required_capabilities(request) - capabilities:
             audit_logger.info(
                 json.dumps({"event": "harness.capability_refused", "missing": sorted(missing)})
             )
             raise HTTPException(status_code=422, detail="unsupported_capability")
+        if "/" in request.model:
+            try:
+                if registry.resolve(request.model).provider.id != "azure":
+                    raise UnknownModelError
+            except UnknownModelError:
+                raise HTTPException(status_code=422, detail="unknown_model") from None
         audit_logger.info(
             json.dumps(
                 {
@@ -1420,6 +1454,8 @@ def create_app(
         try:
             if method == "GET" and path == "/v0/healthz":
                 return JSONResponse((await health()).model_dump())
+            if method == "GET" and path == "/v0/models":
+                return JSONResponse((await models()).model_dump(mode="json"))
             if method == "POST" and path == "/v0/turns":
                 return await turns(
                     TurnRequest.model_validate(route.body),
@@ -1484,6 +1520,7 @@ def create_app(
         return {"ready": True}
 
     app.add_api_route("/v0/healthz", health, methods=["GET"], dependencies=secured)
+    app.add_api_route("/v0/models", models, methods=["GET"], dependencies=secured)
     app.add_api_route("/v0/turns", turns, methods=["POST"], dependencies=secured)
     app.add_api_route(
         "/v0/turns/{turn_id}/actions", actions, methods=["POST"], dependencies=secured

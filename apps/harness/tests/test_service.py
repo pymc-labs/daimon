@@ -10,7 +10,7 @@ from daimon_harness.journal import Journal
 from daimon_harness.service import create_app
 from mux.drivers.selfhosted.wire import Event, TurnRequest
 
-from .conftest import FakeModelAdapter, turn
+from .conftest import FakeModelAdapter, serve_harness, turn
 
 
 def stream_events(response: httpx.Response) -> list[Event]:
@@ -371,3 +371,75 @@ async def test_multi_session_fake_mode_accepts_two_sessions(tmp_path, monkeypatc
     monkeypatch.setenv("HARNESS_SESSION_MODE", "single")
     with pytest.raises(RuntimeError, match="multi-session state"):
         create_app(home=tmp_path, token="test", adapter=FakeModelAdapter())
+
+
+def models_client(*, failing: bool = False) -> httpx.AsyncClient:
+    def answer(_request: httpx.Request) -> httpx.Response:
+        if failing:
+            return httpx.Response(500)
+        return httpx.Response(200, json={"data": [{"id": "m1"}]})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(answer))
+
+
+async def test_models_are_served_and_providers_listed_only_with_a_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with serve_harness(tmp_path / "none", FakeModelAdapter()) as (client, _, _):
+        assert (await client.get("/v0/healthz")).json()["capabilities"] == ["open_events"]
+        assert (await client.get("/v0/models")).status_code == 404
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    async with serve_harness(tmp_path / "one", FakeModelAdapter(), models_client()) as (
+        client,
+        _,
+        _,
+    ):
+        assert (await client.get("/v0/healthz")).json()["capabilities"] == [
+            "open_events",
+            "providers",
+        ]
+        listed = await client.get("/v0/models")
+        assert [m["id"] for m in listed.json()["models"]] == ["openrouter/m1"]
+        assert listed.json()["stale"] is False
+        assert (await client.get("/v0/models", headers={"Authorization": "x"})).status_code == 401
+        envelope = {"c3": {"method": "GET", "path": "/v0/models", "query": {}, "body": None}}
+        assert (await client.post("/invocations", json=envelope)).json() == listed.json()
+
+
+async def test_models_unavailable_when_nothing_was_ever_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    async with serve_harness(tmp_path, FakeModelAdapter(), models_client(failing=True)) as (
+        client,
+        _,
+        _,
+    ):
+        response = await client.get("/v0/models")
+
+    assert (response.status_code, response.json()["detail"]) == (503, "models_unavailable")
+
+
+async def test_qualified_turn_ids_reach_azure_only_on_these_loops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    file = tmp_path / "providers.toml"
+    file.write_text(
+        '[[provider]]\nid = "azure"\napi = "responses"\nbase_url = "http://azure.example/v1"\n'
+        '[[provider]]\nid = "other"\napi = "responses"\nbase_url = "http://other.example/v1"\n'
+    )
+    monkeypatch.setenv("HARNESS_PROVIDERS_FILE", str(file))
+    async with serve_harness(tmp_path / "home", FakeModelAdapter()) as (client, model, _):
+        refused = [
+            await client.post("/v0/turns", json={**turn(), "model": name})
+            for name in ("other/m", "nowhere/m")
+        ]
+        accepted = await client.post("/v0/turns", json={**turn(), "model": "azure/gpt-x"})
+
+        assert [r.status_code for r in refused] == [422, 422]
+        assert {r.json()["detail"] for r in refused} == {"unknown_model"}
+        assert {e.data.get("model") for e in stream_events(accepted) if e.type == "usage"} == {
+            "azure/gpt-x"
+        }, "events carry the id as requested"
+        assert model.calls == 1

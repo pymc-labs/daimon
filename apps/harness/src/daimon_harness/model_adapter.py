@@ -38,6 +38,7 @@ from .errors import HarnessError, ToolErrorResult
 from .identity import AsyncIdentity, CapturedIdentity
 from .isolation import validate_credential_sources
 from .outputs import outputs_note
+from .providers import upstream_model
 from .runtime import TurnContext
 
 JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
@@ -63,7 +64,7 @@ class ModelAdapter(Protocol):
 
 class MeteredResponsesModel(OpenAIResponsesModel):
     def __init__(self, context: TurnContext, client: AsyncOpenAI) -> None:
-        super().__init__(model=context.request.model, openai_client=client)
+        super().__init__(model=upstream_model(context.request.model), openai_client=client)
         self.context = context
         self.response_error: HarnessError | None = None
 

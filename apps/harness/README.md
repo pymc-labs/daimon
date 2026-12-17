@@ -42,6 +42,11 @@ mode platform checks only with its mandatory fake adapter and no credentials.
 | `HARNESS_LOOP` | `agents_sdk` (default) or experimental `codex` |
 | `HARNESS_LIVE_PROBE` | Unset by default; `openai` is an explicit Luna-only paid probe override, never a production provider default |
 | `HARNESS_CODEX_BINARY` | Codex executable path; defaults to `codex` on PATH, version 0.162.1 required |
+| `OPENROUTER_API_KEY` | Enables the `openrouter` provider (reported prices, models discovered from its list) |
+| `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_KEY` | Enable the `azure` provider (Responses API, key auth) |
+| `HARNESS_PROVIDERS_FILE` | TOML file that adds or overrides providers; keys only by `key_env`, never inline |
+| `HARNESS_DEFAULT_PROVIDER` | Provider a bare model id belongs to; default `azure` when enabled, else the only provider |
+| `HARNESS_MODELS_TTL_S` | Seconds a discovered model list stays fresh (default 3600) |
 | `HARNESS_SESSION_MODE` | `single` (default, persistent session binding) or `multi` (verified proc/tmp/UID isolation required) |
 | `HARNESS_AUTH_MODE` | `bearer` (default) or `entra`; `foundry_gateway` refuses startup |
 | `HARNESS_TOKEN` | Local/direct HTTP bearer secret; no default |
