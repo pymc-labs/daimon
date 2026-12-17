@@ -871,12 +871,13 @@ async def test_malformed_outgoing_token_fails_the_record_before_receiver_parsing
         db_session_factory,
         upstream,
         _PINNED_KEY,
+        ALL,
         clock=lambda: _FIXED_NOW,
         signer=MalformedSigner(_PINNED_KEY),
         expected_wire=[_SPECIAL_WIRE["old credential"]],
     ) as client:
         with pytest.raises(AssertionError, match="ordered request headers changed"):
-            await _post(client, token, _LIST)
+            await _post(client, token, _tool_call())
     assert upstream.requests == [], "the receiver did not parse the malformed credential"
 
 

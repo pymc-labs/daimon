@@ -200,6 +200,8 @@ def _rig(
     expected_wire: list[dict[str, object]] | None = None,
     **settings: object,
 ) -> Rig:
+    if transport is not None and expected_wire is not None:
+        raise ValueError("transport and expected_wire cannot both be supplied")
     server = server or FakeServer()
     loader = loader or Loader()
     memo = memo or ContextMemo()
@@ -221,6 +223,11 @@ def _rig(
 
 def _thread_id(url: str = URL, *, key: bytes = KEY, scope: str = SCOPE) -> str:
     return thread_session_id(url, key=key, tenant_id=TENANT, platform="slack", thread_scope=scope)
+
+
+def test_context_rig_rejects_transport_with_expected_wire() -> None:
+    with pytest.raises(ValueError, match="transport and expected_wire cannot both be supplied"):
+        _rig(transport=httpx.MockTransport(FakeServer().handle), expected_wire=[])
 
 
 def test_context_tool_offered_only_for_a_prompt_and_a_session() -> None:

@@ -1656,6 +1656,7 @@ async def test_a_relay_server_is_asked_for_the_person_and_the_channel(
 
     with (
         patch.object(skill_uploads, "datetime", Clock),
+        patch("daimon.adapters.mcp.tools._channel_policy.datetime", Clock),
         patch.object(jwt.api_jwt, "datetime", Clock),
         patch.object(mcp_identity.uuid, "uuid4", return_value=uuid.UUID(int=42)),
     ):

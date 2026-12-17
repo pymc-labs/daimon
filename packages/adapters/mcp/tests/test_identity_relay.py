@@ -2184,7 +2184,7 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
                 turn_wait=wait,
                 clock=lambda: fixed_now,
                 signer=PinnedSigner(key),
-                expected_wire=[AGENT_CHAT_WIRE[grant]] if signed_in is not None else None,
+                expected_wire=[AGENT_CHAT_WIRE[grant]] if signed_in is not None else [],
             ) as client:
                 listing = asyncio.create_task(_post(client, token, _LIST))
                 await asyncio.wait_for(looked.wait(), 1)
