@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Literal
 
 import structlog
@@ -44,6 +45,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import (
     _admission_recheck,  # pyright: ignore[reportPrivateUsage]
     _admit,  # pyright: ignore[reportPrivateUsage]
+    _shared_with,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools._pagination import Page
 from daimon.adapters.mcp.tools._session_access import (
@@ -74,7 +76,10 @@ from daimon.adapters.mcp.tools.sessions import SessionEventOut, SessionInfo
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.billing import BillingConfig
+from daimon.core.connections.access import agents_shared, shareable_agent
+from daimon.core.connections.model import Person
 from daimon.core.defaults.ma_index import list_agents_by_tenants
+from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.hub_identity import HubTenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.membership_subject import resolve_subject
@@ -161,6 +166,12 @@ async def _agents_by_tenant(
                     context=ScopeContext(tenant_id=tenant.tenant_id),
                     default=runtime.deployment_default,
                 )
+                shares_on = await feature_in(
+                    session,
+                    runtime.settings,
+                    FeaturePlace(tenant_id=tenant.tenant_id, platform=hub.platform),
+                    "connections",
+                )
         except AccessPolicyUnreadable:
             log.warning("hub.tenant_skipped.policy_unreadable", tenant_id=str(tenant.tenant_id))
             continue
@@ -175,9 +186,24 @@ async def _agents_by_tenant(
             if hub.platform == "discord"
             else stored.subject()
         )
-        agents = by_id[tenant.tenant_id]
+        shared = frozenset[uuid.UUID]()
+        if shares_on.on:
+            person = Person(tenant.tenant_id, tenant.account_id, hub.platform, hub.platform_user_id)
+            shared = await agents_shared(runtime.session_factory, person, now=datetime.now(UTC))
         out.append(
-            (tenant, [a for a in agents if _hub_sees(policy, subject, a, config.agent_name)])
+            (
+                tenant,
+                [
+                    a
+                    for a in by_id[tenant.tenant_id]
+                    if _hub_sees(policy, subject, a, config.agent_name)
+                    or (
+                        derive_agent_uuid(tenant_id=tenant.tenant_id, ma_agent_id=str(a.id))
+                        in shared
+                        and shareable_agent(policy, a) is None
+                    )
+                ],
+            )
         )
     return out
 
@@ -321,7 +347,8 @@ def register_hub_tools(
         async def names() -> tuple[str | None, ...]:
             return agent_pin_names(agent)
 
-        hub_exempt = subject.is_admin
+        # The pin gives way only to an admin, or to a person this agent is shared with.
+        hub_exempt = subject.is_admin or await _shared_with(runtime.session_factory, auth)
 
         admitted = await _admit(
             auth,
