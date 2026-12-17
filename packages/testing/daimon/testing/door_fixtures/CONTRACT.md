@@ -42,24 +42,43 @@ package:
 ```python
 door = Door("acme-records", public_keys, workspace="discord:<guild id>",
             spent=spent_ids, reads={"records_search"}, writes={"records_add"})
-identity = await door.token(request.headers["authorization"], message["method"])  # every MCP request
-call = door.call(identity, message["params"])                                     # every tools/call
-erasure = await door.erasure(request.headers["authorization"], body)  # erasure route only, alone
+
+# On the MCP route
+identity = await door.token(authorization, method)
+if method == "tools/call":
+    call = door.call(identity, params)
+    result = run(call.tool, call.document, call.arguments)
+
+# In the separate erasure handler
+erasure = await door.erasure(authorization, body)
 ```
+
+The HTTP route determines which check the server calls. On the MCP route, pass the identity
+returned by `Door.token` for this request to `Door.call`. Never construct an identity for a
+request or reuse one from another request. On the erasure route, call `Door.erasure` alone.
 
 `call.document` is the verified document and `call.arguments` what the tool runs on. Each
 method raises `Refused` with a stable `code`, a `stage` that says how to answer (section 4) and,
-for an unreadable place, `retryable`. The server must make these calls where the comments say,
-and run a tool only on a `Call` the package returned.
+for an unreadable place, `retryable`. The server must make these calls on these routes, and run
+a tool only on a `Call` the package returned.
 
 ## 2. The token
 
 An EdDSA JWT in `Authorization: Bearer ...` on every HTTP request Daimon makes to the server.
-On the MCP route, `initialize`, `notifications/initialized` and `tools/list` included, the
-package checks it for the request's JSON-RPC method and spends its `jti` (`Door.token`), and the
-server must call it on EVERY MCP request, never only on `tools/call`. On the erasure route the
-server calls `Door.erasure` alone (section 8), never `Door.token`: each refuses the other
-route's token (`other_route`).
+The server must call `Door.token` on EVERY MCP request, `initialize`,
+`notifications/initialized` and `tools/list` included, never only on `tools/call`. On the
+erasure route it calls `Door.erasure` alone (section 8), never `Door.token`: each refuses the
+other route's token (`other_route`).
+
+`Door.token` takes the credential and the request's JSON-RPC method. The method is a required
+plain Python string. Pass `""` when the envelope supplies no readable method. `None` and other
+values that are not plain strings are refused with `bad_token` before the token id is spent.
+Every method value belongs to the MCP route.
+
+Only the exact string `tools/call` permits an `aud_sha` claim. The package compares the method
+as received, including case and whitespace. A token carrying `aud_sha` on any other method is
+refused with `bad_token` before its id is spent. A tool call whose token lacks `aud_sha` is
+refused by `Door.call` with `no_document`.
 
 **Header.** Exactly `{"alg":"EdDSA","typ":"JWT","kid":<key id>}`, read as strict JSON: another
 `alg` or `typ`, another field, or a `kid` that is not a string refuses the token (`bad_token`).
@@ -67,7 +86,9 @@ route's token (`other_route`).
 bytes, so both sides derive it from the key. A token whose `kid` the server does not hold, or
 that has none, is refused (`unknown_key`). The signature is checked as EdDSA only. To rotate
 without downtime the server holds the old and the new public key at once, then drops the old
-one; its tokens are then refused.
+one; its tokens are then refused. The package accepts a bare token or one `Bearer` prefix
+followed by one or more ASCII spaces. The scheme is case-insensitive. The token consists of
+three nonempty, unpadded base64url strings, each in its canonical encoding.
 
 **Claims.** The claims are an exact set for each route: a claim missing, or one outside the
 set, refuses the token. Claims are read as strict JSON (section 3).
@@ -81,17 +102,15 @@ set, refuses the token. Claims are read as strict JSON (section 3).
 - `iat` and `exp` are whole seconds (JSON integers). A token is accepted from 5 seconds before
   `iat` to 5 seconds after `exp`, and lives more than 0 and at most 120 seconds
   (`0 < exp - iat <= 120`). `nbf` is not a claim of the door.
-- `jti` is a non-empty string, accepted once. The package asks the server's store
-  (`daimon_door.SpentIds`) to keep it until `exp + 5` (`retain_until`); after that the token is
-  refused as expired anyway. The store is the server's: with more than one server process the
-  spent ids live in one shared table, and the server removes expired rows by a bounded delete on
-  a timer of its own, never inside a request.
+- `jti` is a non-empty string. Both routes accept each nonempty token id once. The package
+  spends the id after all token checks succeed and keeps it through `exp + 5`, inclusive. A
+  subsequent refusal of the call or erasure body leaves the id spent. The store is the server's
+  (`daimon_door.SpentIds`, given `retain_until`): with more than one server process the spent
+  ids live in one shared table, and the server removes expired rows by a bounded delete on a
+  timer of its own, never inside a request.
 - `ws` is the chat workspace the call comes from, and must be the one the server serves.
 - `aud_sha` is the base64url (no padding) SHA-256 of the audience document's exact UTF-8 string,
-  a string. It is a claim of a `tools/call` token only: the token of any other request
-  (`initialize`, `notifications/initialized`, `tools/list`) has none, not even a null one, and
-  is refused when it has (`bad_token`), before its `jti` is spent. A `tools/call` token without
-  one is refused at the call (`no_document`, section 4).
+  a string, never null, on a `tools/call` token only (above).
 - The erasure route names no workspace: the erasure request is bound to a workspace only when
   Daimon sends it (section 10). A token is for one route: one with `purpose` is refused on the
   MCP route, and one without it on the erasure route.
@@ -113,8 +132,10 @@ read anywhere: an unknown key is refused, not ignored. The one exception is a Sp
 strict JSON, and the server must validate what its fields mean, their types and any identifiers
 in them. A repeated key, `NaN`, `Infinity` and a number too large to be finite (`1e400`) are
 refused anywhere, inside `settings` too; outside it, so are a value of the wrong JSON type and a
-malformed identifier. `v` must be exactly the integer 2; anything else, or no `v`, is refused as
-an unknown version.
+malformed identifier. Every string and object key must be encodable as UTF-8. The package refuses
+a value its JSON reader cannot represent, including an integer beyond the interpreter's
+conversion limit or nesting beyond the reader's limit. `v` must be exactly the integer 2;
+anything else, or no `v`, is refused as an unknown version.
 
 ```
 Document  = {"v": 2, "server": Identifier, "caller": Caller, "operation": Operation,
@@ -130,7 +151,7 @@ Place     = {"outcome": "off"}
              "spaces": [{"name": Identifier, "settings": {...}}],
              "history": {"rooms": [Key], "closed_threads": [Key], "open_threads": [Key]}}
 Key        = "<platform>:<workspace>:<id>", three non-empty parts
-Identifier = a non-empty string with no whitespace and no control character
+Identifier = a nonempty string of printable characters without whitespace
 ```
 
 **Impossible combinations are refused.** A `private` place with a room or a thread; a `space`
@@ -177,7 +198,8 @@ fails decides the refusal. The server must answer each refusal as the table belo
 
 1. The token (section 2), for the method `tools/call` (`Door.token`). Refused: HTTP 401, stage
    `door`.
-2. `params.name` is a string and `params._meta`, when present, an object (`bad_call`).
+2. `params` is an object, `params.name` is a string and `params._meta`, when present, is an
+   object. An explicit null `_meta` is refused (`bad_call`).
 3. The token has an `aud_sha` (`no_document`); `_meta["daimon/audience"]` is a string
    (`document_not_string`) whose hash is `aud_sha` (`document_not_signed`).
 4. The string is a version-2 document (`unknown_version`, `document_unreadable`) for this
@@ -186,8 +208,9 @@ fails decides the refusal. The server must answer each refusal as the table belo
 6. The tool is listed as a read or a write (`unknown_tool`).
 7. The operation fits the tool: a `read` runs only a read (a write without a card:
    `needs_a_card`), and a `card_write` only a write (`wrong_operation`).
-8. A read runs on `params.arguments`, an object or none (`{}`; otherwise `bad_call`). A card
-   write runs on its approved arguments (section 5; `different_call`).
+8. A read runs on its own arguments. Omitted or null arguments mean `{}`. The Python package
+   accepts a mapping and returns an independent copy made of plain JSON values. Other arguments
+   are refused (`bad_call`). A card write runs on its approved arguments alone (section 5).
 
 | Stage | Codes | The server answers |
 |---|---|---|
@@ -258,9 +281,13 @@ Each of these is the server's to keep; the package's checks are those of section
 
 `POST <origin of the server's url>/daimon/v1/erasure`, with a token for the erasure route
 (section 2): `op` is `preview` or `erase` and `body_sha` the base64url SHA-256 of the exact body
-bytes. `Door.erasure(credential, body)`, the one call the server makes on this route, checks the
-token, that `body_sha` matches the body and that the token and the body name the same `op`, then
-reads the body:
+bytes.
+
+The server passes the credential and the exact request body as bytes to `Door.erasure`. The
+package verifies and spends the erasure token, compares `body_sha` with the digest of those
+bytes, reads the body as strict UTF-8 JSON and checks that its operation agrees with the token.
+A different body gives `erasure_body_differs`. A malformed request or a different operation
+gives `erasure_malformed`. Both are HTTP 401. The body:
 
 ```json
 {"v":1,"op":"preview","request_id":"<uuid>",
@@ -268,9 +295,10 @@ reads the body:
            "emails":["a@b.c"],"github_ids":["456"]}}
 ```
 
-The package checks that the body is strict JSON with `v: 1` and a non-empty `request_id`, that
-each chat user has a `platform` and a `user_id` (and may have a `workspace`), and that every id
-is a string. A refusal is HTTP 401.
+Version 1 requires a `person` object and a nonblank string `request_id`. The account id is
+optional. An absent or null collection of chat users, emails or GitHub ids means an empty
+collection. The package reads the fields shown here and ignores additional body fields. Each
+chat user has a `platform` and a `user_id` and may have a `workspace`, and every id is a string.
 
 Everything after that is the server's, and the package neither does it nor checks it: it does
 not remember requests, and it does not see the answer. The server finds the person's rows (by

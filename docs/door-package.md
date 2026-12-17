@@ -41,22 +41,30 @@ door = Door(
     reads={"search_notes"}, writes={"add_note"},
 )
 
-identity = await door.token(authorization, message["method"])  # every MCP request: 401 on Refused
-call = door.call(identity, message["params"])                  # every tools/call
-result = TOOLS[call.tool](call.document, call.arguments)
+# On the MCP route
+identity = await door.token(authorization, method)
+if method == "tools/call":
+    call = door.call(identity, params)
+    result = TOOLS[call.tool](call.document, call.arguments)
 
-erasure = await door.erasure(authorization, body)  # the erasure route only, alone: 401 on Refused
+# In the separate erasure handler
+erasure = await door.erasure(authorization, body)
 ```
 
 `public_key_text` is what `daimon mcp identity-public-key` prints. `workspace` is the one chat
 workspace your server serves. `reads` names every tool that changes nothing and `writes` every
 tool that may change something. A tool in neither list is refused, and no tool may be in both.
 
-`door.token` returns the verified `Identity`. It takes the request's JSON-RPC method, because
-only a tool call's token signs a document: a token that signs one on any other request is
-refused before its id is spent. `door.call` checks the document, the place and the
-operation, and returns the verified `Call`. Its `document` is Daimon's decision for this call,
-and its `arguments` are what the tool runs on.
+Call `door.token` on every MCP request, including initialization, notifications and tool
+listings. Pass the JSON-RPC method exactly as received, or `""` if you cannot read one. The
+method must be a plain string. Only `tools/call` permits a document hash.
+
+For each `tools/call`, pass that request's returned identity and parameters to `door.call`. Run
+the tool named by `call.tool` on `call.document` and `call.arguments`. A write runs on the
+approved arguments, even when the caller supplied different ones.
+
+In your erasure handler, call `door.erasure` alone with the credential and the original body
+bytes.
 
 Each check raises `Refused`. Its `code` says why and never changes, so key your own messages by
 it. Its `stage` says how to answer:
@@ -69,11 +77,16 @@ it. Its `stage` says how to answer:
 
 `place_unreadable` also carries `retryable`: whether trying again may help.
 
-Two examples show the package in a running server. The
-[plain example](https://github.com/pymc-labs/daimon/blob/main/docs/examples/signed_server.py)
-uses only the standard library, with one read and one write. The
-[FastMCP example](https://github.com/pymc-labs/daimon/blob/main/docs/examples/fastmcp_server.py)
-wires the same two calls into FastMCP. Copy its `behind_the_door` and replace its tools.
+The
+[plain](https://github.com/pymc-labs/daimon/blob/main/docs/examples/signed_server.py) and
+[FastMCP](https://github.com/pymc-labs/daimon/blob/main/docs/examples/fastmcp_server.py)
+examples read at most 1,000,000 body bytes before checking the token. They stop on an oversized
+upload or a disconnect. If your framework needs the body to find the method, bound the read,
+check the token before dispatch and pass the accepted bytes to the framework unchanged.
+
+For FastMCP, copy `behind_the_door` together with its HTTP middleware, bearer verifier and tool
+middleware. The HTTP middleware reads the method, the bearer verifier checks every request, and
+the tool middleware checks every call before the tool runs.
 
 ## What your server decides
 
@@ -97,9 +110,10 @@ Those are plain JSON objects from that one call, so you can store a copy as it i
 
 ## Keep spent token ids
 
-Each token is good once. `door.token` hands each token id to `spent` with `retain_until`, the
-first whole second at or after the last moment the door accepts that token. Keep the id at least
-that long. After it, the token is refused as expired anyway.
+`door.token` and `door.erasure` use the same spent-id store. Keep each id through
+`retain_until`, including that second. A token that passed verification stays spent if a later
+document, approval or erasure-body check fails. `retain_until` is the first whole second at or
+after the last moment the door accepts the token; after it, the token is refused as expired.
 
 Keep the ids in one table that every process of your server shares. `SpentIds` has one method,
 `spend`, which is one insert that reports whether it inserted:
