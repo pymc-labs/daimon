@@ -28,7 +28,7 @@ from daimon_door import (
 from hypothesis import given
 from hypothesis import strategies as st
 
-from .support import NAME, Drawn, documents, text_of
+from .support import NAME, Drawn, add_a_key, documents, remove_a_key, retype_a_value, text_of
 
 ACCOUNT = "00000000-0000-4000-8000-0000000000a2"
 DIGEST = "A" * 43
@@ -51,99 +51,31 @@ def test_a_valid_document_reads_as_the_value_it_means_and_is_written_as_its_exac
     assert document_text(meant) == text_of(wire), "written as the one exact string"
 
 
-def _objects(value: Any, path: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
-    """The path of every object of the document's own shape: never inside a Space's settings,
-    the one object whose keys are the server's."""
-    found: list[tuple[Any, ...]] = []
-    if isinstance(value, dict):
-        found.append(path)
-        for key, item in value.items():
-            if key != "settings":
-                found += _objects(item, (*path, key))
-    elif isinstance(value, list):
-        for at, item in enumerate(value):
-            found += _objects(item, (*path, at))
-    return found
-
-
-def _values(value: Any, path: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
-    """The path of every value of the document's own shape, objects and lists included, the
-    settings objects themselves too but nothing inside them."""
-    found: list[tuple[Any, ...]] = [path] if path else []
-    if isinstance(value, dict):
-        for key, item in value.items():
-            found += [(*path, key)] if key == "settings" else _values(item, (*path, key))
-    elif isinstance(value, list):
-        for at, item in enumerate(value):
-            found += _values(item, (*path, at))
-    return found
-
-
-def _at(wire: Any, path: tuple[Any, ...]) -> Any:
-    for part in path:
-        wire = wire[part]
-    return wire
-
-
-def _expected_code(path: tuple[Any, ...]) -> str:
-    return "unknown_version" if path == ("v",) else "document_unreadable"
-
-
 @given(documents(), st.data())
 def test_a_document_without_one_of_its_keys_is_refused(drawn: Drawn, data: st.DataObject) -> None:
     """Oracle: section 3, "every key is required"."""
     wire, _ = drawn
-    path = data.draw(st.sampled_from(_objects(wire)))
-    target = _at(wire, path)
-    key = data.draw(st.sampled_from(sorted(target)))
-    del target[key]
-    assert refusal(text_of(wire)) == _expected_code((*path, key)), (path, key)
+    code = remove_a_key(wire, data)
+    assert refusal(text_of(wire)) == code
 
 
-@given(documents(), st.data(), st.text(max_size=8), st.none() | st.integers() | st.text())
+@given(documents(), st.data())
 def test_a_document_with_a_key_it_does_not_define_is_refused(
-    drawn: Drawn, data: st.DataObject, key: str, value: Any
+    drawn: Drawn, data: st.DataObject
 ) -> None:
     """Oracle: section 3, "no other key is read": an unknown authority field is refused, at any
     level of the document's own shape."""
     wire, _ = drawn
-    path = data.draw(st.sampled_from(_objects(wire)))
-    target = _at(wire, path)
-    if key in target:
-        return
-    target[key] = value
-    assert refusal(text_of(wire)) == "document_unreadable", (path, key)
-
-
-OTHER_TYPES = [True, 7, 1.5, "x", [], {}, ["x"], {"x": 1}]
-"""A value of each JSON type but null."""
-
-
-def _json_type(value: Any) -> str:
-    return "null" if value is None else type(value).__name__
+    code = add_a_key(wire, data)
+    assert refusal(text_of(wire)) == code
 
 
 @given(documents(), st.data())
 def test_a_value_of_another_json_type_is_refused(drawn: Drawn, data: st.DataObject) -> None:
-    """Oracle: section 3's types, never coerced. A value is replaced with one of another JSON
-    type that the field can never hold: a string or null field never takes a list, an object, a
-    number or a boolean, and a null `room` or `thread` never becomes a number. (Null is not
-    drawn: a `thread` may be null.)"""
+    """Oracle: section 3's types, never coerced (`retype_a_value`)."""
     wire, _ = drawn
-    path = data.draw(st.sampled_from(_values(wire)))
-    *parents, last = path
-    current = _at(wire, path)
-    others = [
-        other
-        for other in OTHER_TYPES
-        if _json_type(other) != _json_type(current)
-        and not (current is None and isinstance(other, str))
-        and not (isinstance(current, list) and other == [])
-        and not (isinstance(current, dict) and other == {})
-    ]
-    replaced = data.draw(st.sampled_from(others))
-    _at(wire, tuple(parents))[last] = replaced
-    assert refusal(text_of(wire)) == _expected_code(path), (path, replaced)
+    code = retype_a_value(wire, data)
+    assert refusal(text_of(wire)) == code
 
 
 @pytest.mark.parametrize("version", [1, 3, 2.0, "2", True, None, [2]], ids=lambda v: f"v={v!r}")

@@ -1,23 +1,21 @@
 """daimon-door: the receiving side of Daimon's door, for a server Daimon calls with a signed token
-and an audience document.
+and an audience document, and the one model of that document both sides use.
 
 It makes the checks that are the same for every server, and nothing that is a server's own
-(what a Space opens, what a tool does)::
+(what a Space's settings open, what a tool does)::
 
-    door = Door("acme-records", public_key_text, spent=your_spent_ids,
-                writes={"records_add", "records_publish"}, needs_a_person={"records_publish"})
+    door = Door("acme-records", public_key_text, workspace="discord:<guild id>",
+                spent=your_spent_ids, reads={"records_search"}, writes={"records_add"})
     identity = await door.token(request.headers["authorization"])   # every request
     call = door.call(identity, params)                                # every tools/call
-    result = run(call.tool, call.audience, call.arguments)
+    result = run(call.tool, call.document, call.arguments)
 
 Each raises `Refused`, whose `code` says why and whose `stage` says how to answer. The contract is
-`CONTRACT.md` beside Daimon's recorded examples (`daimon/testing/door_fixtures/` in the Daimon
-repository); this package is its reference receiver.
+`CONTRACT.md` beside its examples (`daimon/testing/door_fixtures/` in the Daimon repository).
 """
 
 from importlib.metadata import version
 
-from daimon_door._audience import Audience, JsonValue, Own, Private, Proof
 from daimon_door._document import (
     VERSION,
     Caller,
@@ -47,16 +45,17 @@ from daimon_door._door import (
     Identity,
     MemorySpentIds,
     SpentIds,
-    VerifiedAudience,
     key_id,
     write_result,
 )
-from daimon_door._refused import Code, ProofKind, Refused, Stage, accepts
+from daimon_door._json import JsonValue
+from daimon_door._refused import Code, Refused, Stage
 
 __version__ = version("daimon-door")
 
 __all__ = [
-    "Audience",
+    "UNCONFIRMED",
+    "VERSION",
     "Call",
     "Caller",
     "CardWrite",
@@ -72,26 +71,18 @@ __all__ = [
     "MemorySpentIds",
     "Off",
     "Operation",
-    "Own",
     "Person",
     "Place",
     "PlaceKind",
     "Placed",
-    "Private",
-    "Proof",
-    "ProofKind",
     "Read",
     "Refused",
     "Space",
     "SpentIds",
     "Stage",
-    "UNCONFIRMED",
     "Unplaced",
     "Unreadable",
-    "VERSION",
-    "VerifiedAudience",
     "__version__",
-    "accepts",
     "document_text",
     "key_id",
     "read_document",

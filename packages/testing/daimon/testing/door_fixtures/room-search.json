@@ -1,41 +1,58 @@
 {
-  "aud_sha": "mulIp_CjsHatBBs03QLmKxyrLYUYfb-J6cnj2W6ySy8",
-  "audience": "acme-records",
   "claims": {
-    "agent": "00000000-0000-4000-8000-0000000000a3",
-    "agent_name": "Helper",
     "aud": "acme-records",
-    "aud_sha": "mulIp_CjsHatBBs03QLmKxyrLYUYfb-J6cnj2W6ySy8",
-    "channel": "room-1",
+    "aud_sha": "2Gq8V3IchFuUL8HKiwA2MgBuedZTL4QOKehYCayiTtI",
     "exp": 1797206520,
     "iat": 1797206400,
     "iss": "daimon-examples",
-    "jti": "example-001",
-    "msg": "msg-1",
-    "policy_rev": 1,
-    "room": "team",
-    "spaces": [
-      "alpha"
-    ],
-    "sub": "chat:user-1",
+    "jti": "example-v2-001",
     "ws": "chat:workspace-1"
   },
-  "document": "{\"attended\":true,\"chat_rooms\":[\"chat:workspace-1:room-1\"],\"closed_threads\":[],\"entry\":\"turn\",\"facts_generation\":1,\"open_threads\":null,\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":\"ana@example.test\",\"email_how\":\"imported\",\"sub\":\"chat:user-1\"},\"place\":\"space\",\"policy_rev\":1,\"proof\":{\"kind\":\"none\"},\"readers\":[\"user-1\"],\"reason\":\"every viewer holds this Space's roles\",\"room\":\"room-1\",\"server\":\"acme-records\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"}],\"thread\":null,\"unlisted_threads\":\"open\",\"v\":1}",
+  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\"}},\"operation\":{\"kind\":\"read\"},\"place\":{\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[\"chat:workspace-1:room-1\"]},\"kind\":\"space\",\"outcome\":\"placed\",\"room\":\"room-1\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]}}],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
   "expected": {
-    "outcome": "accepted",
-    "place": "space",
-    "proof": "none",
-    "spaces": [
-      "alpha"
-    ]
+    "arguments": {
+      "query": "launch"
+    },
+    "outcome": "ran",
+    "reading": {
+      "account": "00000000-0000-4000-8000-0000000000a2",
+      "card": null,
+      "closed_threads": [],
+      "kind": "space",
+      "open_threads": [],
+      "operation": "read",
+      "place": "placed",
+      "room": "room-1",
+      "rooms": [
+        "chat:workspace-1:room-1"
+      ],
+      "server": "acme-records",
+      "spaces": {
+        "alpha": {
+          "folders": [
+            "folder-a"
+          ]
+        }
+      },
+      "thread": null
+    },
+    "tool": "records_search",
+    "tools_run": 1
   },
   "issuer": "daimon-examples",
   "name": "room-search",
   "path": "/mcp",
   "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
-  "request_body": "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":1,\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\",\"limit\":5},\"_meta\":{\"daimon/audience\":\"{\\\"attended\\\":true,\\\"chat_rooms\\\":[\\\"chat:workspace-1:room-1\\\"],\\\"closed_threads\\\":[],\\\"entry\\\":\\\"turn\\\",\\\"facts_generation\\\":1,\\\"open_threads\\\":null,\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":\\\"ana@example.test\\\",\\\"email_how\\\":\\\"imported\\\",\\\"sub\\\":\\\"chat:user-1\\\"},\\\"place\\\":\\\"space\\\",\\\"policy_rev\\\":1,\\\"proof\\\":{\\\"kind\\\":\\\"none\\\"},\\\"readers\\\":[\\\"user-1\\\"],\\\"reason\\\":\\\"every viewer holds this Space's roles\\\",\\\"room\\\":\\\"room-1\\\",\\\"server\\\":\\\"acme-records\\\",\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]},\\\"standing\\\":\\\"member\\\"}],\\\"thread\\\":null,\\\"unlisted_threads\\\":\\\"open\\\",\\\"v\\\":1}\"}}}",
+  "reads": [
+    "records_search"
+  ],
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"live\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\"}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[\\\"chat:workspace-1:room-1\\\"]},\\\"kind\\\":\\\"space\\\",\\\"outcome\\\":\\\"placed\\\",\\\"room\\\":\\\"room-1\\\",\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]}}],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
   "server_name": "acme-records",
-  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJhdWQiOiJhY21lLXJlY29yZHMiLCJpYXQiOjE3OTcyMDY0MDAsImV4cCI6MTc5NzIwNjUyMCwiYWdlbnQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwYTMiLCJhZ2VudF9uYW1lIjoiSGVscGVyIiwic3ViIjoiY2hhdDp1c2VyLTEiLCJ3cyI6ImNoYXQ6d29ya3NwYWNlLTEiLCJjaGFubmVsIjoicm9vbS0xIiwibXNnIjoibXNnLTEiLCJyb29tIjoidGVhbSIsImF1ZF9zaGEiOiJtdWxJcF9DanNIYXRCQnMwM1FMbUt4eXJMWVVZZmItSjZjbmoyVzZ5U3k4Iiwic3BhY2VzIjpbImFscGhhIl0sInBvbGljeV9yZXYiOjEsImp0aSI6ImV4YW1wbGUtMDAxIn0.bT6mMSeRLrpTZMytRxF1EeesxcDRpjmI8JQ1A4skew1-zVrJ64ENZ9Ci_naLwF9mRN6BAUipBt5UjN-b3smjDw",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiMkdxOFYzSWNoRnVVTDhIS2l3QTJNZ0J1ZWRaVEw0UU9LZWhZQ2F5aVR0SSIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAwMSIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.Uv3zTmX2XTIoySltR790XArP9KQeX8L9OEQ1eCs5QTpGV_8jL6wivaXoe8WWw2C4BHwR1x_Ag_b4-T7_d-0UAg",
   "verify_at": 1797206401,
-  "why": "a read from a team room: place space, one Space"
+  "why": "a read in a room of a Space",
+  "workspace": "chat:workspace-1",
+  "writes": [
+    "records_add"
+  ]
 }

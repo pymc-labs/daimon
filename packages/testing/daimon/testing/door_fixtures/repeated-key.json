@@ -1,0 +1,35 @@
+{
+  "claims": {
+    "aud": "acme-records",
+    "aud_sha": "gBmONuX32UnCOyUCcGl1rfi4afQq3bLJwDMHXFGzx2w",
+    "exp": 1797206520,
+    "iat": 1797206400,
+    "iss": "daimon-examples",
+    "jti": "example-v2-023",
+    "ws": "chat:workspace-1"
+  },
+  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\"}},\"operation\":{\"kind\":\"read\"},\"place\":{\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[\"chat:workspace-1:room-1\"]},\"kind\":\"space\",\"outcome\":\"placed\",\"room\":\"room-1\",\"room\":\"room-9\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]}}],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
+  "expected": {
+    "code": "document_unreadable",
+    "outcome": "refused",
+    "retryable": false,
+    "stage": "document",
+    "tools_run": 0
+  },
+  "issuer": "daimon-examples",
+  "name": "repeated-key",
+  "path": "/mcp",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
+  "reads": [
+    "records_search"
+  ],
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"live\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\"}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[\\\"chat:workspace-1:room-1\\\"]},\\\"kind\\\":\\\"space\\\",\\\"outcome\\\":\\\"placed\\\",\\\"room\\\":\\\"room-1\\\",\\\"room\\\":\\\"room-9\\\",\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]}}],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
+  "server_name": "acme-records",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiZ0JtT051WDMyVW5DT3lVQ2NHbDFyZmk0YWZRcTNiTEp3RE1IWEZHengydyIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAyMyIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.106deyPfFB84br0HDq5n01c7iMTM_c2yUQFVdCwnwnBrkqqUhdPXEmSW7_Ars-ZK6QshAtZ5M6VM_NYj_FAQDw",
+  "verify_at": 1797206401,
+  "why": "a document with one key twice, which has no single meaning",
+  "workspace": "chat:workspace-1",
+  "writes": [
+    "records_add"
+  ]
+}

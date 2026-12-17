@@ -1,0 +1,35 @@
+{
+  "claims": {
+    "aud": "acme-records",
+    "aud_sha": "RQ7MJs9lnLGkc0AlGHR9zae_Ww4Ll-S-CFDtHlLj6-0",
+    "exp": 1797206520,
+    "iat": 1797206400,
+    "iss": "daimon-examples",
+    "jti": "example-v2-026",
+    "ws": "chat:workspace-1"
+  },
+  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\"}},\"operation\":{\"kind\":\"read\"},\"place\":{\"history\":{\"closed_threads\":[],\"open_threads\":null,\"rooms\":[\"chat:workspace-1:room-1\"]},\"kind\":\"space\",\"outcome\":\"placed\",\"room\":\"room-1\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]}}],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
+  "expected": {
+    "code": "document_unreadable",
+    "outcome": "refused",
+    "retryable": false,
+    "stage": "document",
+    "tools_run": 0
+  },
+  "issuer": "daimon-examples",
+  "name": "null-history",
+  "path": "/mcp",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
+  "reads": [
+    "records_search"
+  ],
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"live\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\"}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":null,\\\"rooms\\\":[\\\"chat:workspace-1:room-1\\\"]},\\\"kind\\\":\\\"space\\\",\\\"outcome\\\":\\\"placed\\\",\\\"room\\\":\\\"room-1\\\",\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]}}],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
+  "server_name": "acme-records",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiUlE3TUpzOWxuTEdrYzBBbEdIUjl6YWVfV3c0TGwtUy1DRkR0SGxMajYtMCIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAyNiIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.7yr0Q77OFvs2_Tide7SX5oImcVBpyyvD0EnkF-5mQm3wKMm7B5cdAWohoKY98oLLAWHIOkLvPv3sZnVkRPodCQ",
+  "verify_at": 1797206401,
+  "why": "a history list that is null instead of empty",
+  "workspace": "chat:workspace-1",
+  "writes": [
+    "records_add"
+  ]
+}

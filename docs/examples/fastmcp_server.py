@@ -3,16 +3,16 @@ wired into a framework.
 
 Install:  pip install fastmcp \\
           "daimon-door @ git+https://github.com/pymc-labs/daimon@<commit>#subdirectory=packages/door"
-Run:      SERVER_NAME=tools SIGNED_SERVER_PUBLIC_KEY='<the public key Daimon gave you>' \\
-          python fastmcp_server.py
+Run:      SERVER_NAME=tools SERVER_WORKSPACE=discord:<guild id> \\
+          SIGNED_SERVER_PUBLIC_KEY='<the public key Daimon gave you>' python fastmcp_server.py
 
 `behind_the_door` is the part to copy. FastMCP's bearer check runs `Door.token` on every request
 (a refusal is its 401), and a middleware runs `Door.call` on every tool call (a refusal is an
-error result, and the tool does not run). A tool reads the checked audience from `AUDIENCE`; a
-write gets exactly the arguments Daimon approved and answers with a `receipt`. Which tools write
-is read from each tool's `readOnlyHint`, the same annotation Daimon sorts them by. FastMCP reads
-the JSON-RPC envelope itself, after the token is checked, so the answer to an envelope it cannot
-read is FastMCP's.
+error result, and the tool does not run). A tool reads the checked document from `DOCUMENT`; a
+write gets exactly the arguments Daimon approved and answers with a `receipt`. Which tools only
+read is taken from each tool's `readOnlyHint`, the same annotation Daimon sorts them by.
+FastMCP reads the JSON-RPC envelope itself, after the token is checked, so the answer to an
+envelope it cannot read is FastMCP's.
 
 It keeps spent token ids in memory, which is for a demonstration only: a real server keeps them
 in one table every process shares (`daimon_door.SpentIds`).
@@ -22,15 +22,16 @@ from __future__ import annotations
 
 import os
 import time
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from typing import Literal
 
 from daimon_door import (
-    Audience,
+    Document,
     Door,
     Identity,
     MemorySpentIds,
+    Placed,
     Refused,
     SpentIds,
     write_result,
@@ -45,8 +46,8 @@ from fastmcp.tools.base import ToolResult
 from mcp.types import CallToolRequestParams, CallToolResult, ContentBlock, ToolAnnotations
 from pydantic import ConfigDict, InstanceOf
 
-AUDIENCE: ContextVar[Audience] = ContextVar("audience")
-"""The checked audience of the tool call running now."""
+DOCUMENT: ContextVar[Document] = ContextVar("document")
+"""The checked audience document of the tool call running now."""
 CHECK_FAILED = "Nothing was done: Daimon's signed call could not be checked."
 NOT_APPROVED = "Nothing changed: this change was not approved as sent."
 
@@ -104,11 +105,11 @@ class DoorMiddleware(Middleware):
             raise ToolError(NOT_APPROVED if refused.stage == "approval" else CHECK_FAILED) from None
         # A write runs on exactly the approved arguments, whatever the request's own held.
         message = context.message.model_copy(update={"arguments": call.arguments})
-        reset = AUDIENCE.set(call.audience)
+        reset = DOCUMENT.set(call.document)
         try:
             return await call_next(context.copy(message=message))
         finally:
-            AUDIENCE.reset(reset)
+            DOCUMENT.reset(reset)
 
 
 class Receipt(ToolResult):
@@ -142,20 +143,20 @@ def behind_the_door(
     spent: SpentIds,
     tools: Sequence[Tool],
     *,
-    needs_a_person: Collection[str] = (),
+    workspace: str,
     issuer: str = "daimon",
     clock: Callable[[], float] = time.time,
 ) -> FastMCP:
-    """A FastMCP server named `name` with `tools`, every call checked by Daimon's door."""
-    writes = {
-        tool.name for tool in tools if not (tool.annotations and tool.annotations.readOnlyHint)
-    }
+    """A FastMCP server named `name` with `tools`, serving the chat workspace `workspace`, every
+    call checked by Daimon's door."""
+    reads = {tool.name for tool in tools if tool.annotations and tool.annotations.readOnlyHint}
     door = Door(
         name,
         keys,
+        workspace=workspace,
         spent=spent,
-        writes=writes,
-        needs_a_person=needs_a_person,
+        reads=reads,
+        writes={tool.name for tool in tools} - reads,
         issuer=issuer,
         clock=clock,
     )
@@ -170,16 +171,23 @@ NOTES = [
 ]
 
 
+def open_spaces() -> set[str]:
+    """The Spaces Daimon opened for this call: only a placed call opens any. Spaces off, a call
+    Daimon could not place, and a room outside every Space open none."""
+    place = DOCUMENT.get().place
+    return {space.name for space in place.spaces} if isinstance(place, Placed) else set()
+
+
 def search_notes() -> str:
     """Search the notes your Spaces open to you."""
-    opened = {space.name for space in AUDIENCE.get().open_spaces}  # your rule
+    opened = open_spaces()  # your own rule: a note opens with its Space
     found = [note["text"] for note in NOTES if note["space"] in opened]
     return "\n".join(found) or "Nothing in the Spaces open to you here."
 
 
 def add_note(space: str, text: str) -> Receipt:
     """Add a note to one of your Spaces: its name and the text."""
-    if space not in {s.name for s in AUDIENCE.get().open_spaces}:
+    if space not in open_spaces():
         return receipt("Nothing changed: that Space is not open to you here.", outcome="failed")
     NOTES.append({"space": space, "text": text})
     # When a write's outcome cannot be known (a service's answer was lost), answer
@@ -197,6 +205,10 @@ TOOLS = [
 
 if __name__ == "__main__":
     server = behind_the_door(
-        os.environ["SERVER_NAME"], os.environ["SIGNED_SERVER_PUBLIC_KEY"], MemorySpentIds(), TOOLS
+        os.environ["SERVER_NAME"],
+        os.environ["SIGNED_SERVER_PUBLIC_KEY"],
+        MemorySpentIds(),
+        TOOLS,
+        workspace=os.environ["SERVER_WORKSPACE"],
     )
     server.run(transport="http", port=int(os.environ.get("PORT", "8080")), stateless_http=True)

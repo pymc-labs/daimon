@@ -1,0 +1,44 @@
+{
+  "claims": {
+    "aud": "acme-records",
+    "aud_sha": "zMK0Jm_TbcCxyAtGH3baFuAEfSeSmT9aQjMb0dU-JPs",
+    "exp": 1797206520,
+    "iat": 1797206400,
+    "iss": "daimon-examples",
+    "jti": "example-v2-007",
+    "ws": "chat:workspace-1"
+  },
+  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\"}},\"operation\":{\"kind\":\"read\"},\"place\":{\"evidence\":\"missing\",\"outcome\":\"unplaced\"},\"server\":\"acme-records\",\"v\":2}",
+  "expected": {
+    "arguments": {
+      "query": "launch"
+    },
+    "outcome": "ran",
+    "reading": {
+      "account": "00000000-0000-4000-8000-0000000000a2",
+      "card": null,
+      "evidence": "missing",
+      "operation": "read",
+      "place": "unplaced",
+      "server": "acme-records"
+    },
+    "tool": "records_search",
+    "tools_run": 1
+  },
+  "issuer": "daimon-examples",
+  "name": "routine-without-a-destination",
+  "path": "/mcp",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
+  "reads": [
+    "records_search"
+  ],
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"live\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\"}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"evidence\\\":\\\"missing\\\",\\\"outcome\\\":\\\"unplaced\\\"},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
+  "server_name": "acme-records",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiek1LMEptX1RiY0N4eUF0R0gzYmFGdUFFZlNlU21UOWFRak1iMGRVLUpQcyIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAwNyIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.zuvprIItrQAhE3HNdaXz8Mrkiw3cs2FxHeo1o-0FSBjK0bDLLL80Nz3XAii2DUTSOYdzWqqWSYiL14DFGBviCg",
+  "verify_at": 1797206401,
+  "why": "a routine with no destination: unplaced, never private",
+  "workspace": "chat:workspace-1",
+  "writes": [
+    "records_add"
+  ]
+}

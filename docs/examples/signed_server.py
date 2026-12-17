@@ -1,18 +1,14 @@
 """A small demo MCP server behind Daimon's door, on the standard library and `daimon-door` only.
 
 Install:  pip install "daimon-door @ git+https://github.com/pymc-labs/daimon@<commit>#subdirectory=packages/door"
-Name:     export SERVER_NAME=tools      # the one name; `request` and `serve` both read it
-Run:      SIGNED_SERVER_PUBLIC_KEY='<the public key Daimon gave you>' python signed_server.py serve
-Request:  python signed_server.py request --url https://tools.example.com/mcp
-          (add --workspace discord:<guild id> to name the workspace, and --coding-tools to let
-          people's own coding tools use the server)
+Run:      SERVER_NAME=tools SERVER_WORKSPACE=discord:<guild id> \
+          SIGNED_SERVER_PUBLIC_KEY='<the public key Daimon gave you>' python signed_server.py
 
 `daimon_door` makes every check of Daimon's contract: the signed token on every request
-(`Door.token`), and on every tool call the audience document and, for a write, its approval
-(`Door.call`), after which a write runs on exactly the arguments that were approved. What is left
-here is the server's own: its tools, whether each only reads (`readOnlyHint`, which Daimon sorts
-them by), which writes need a person, and which notes a Space opens. `request` prints what
-Daimon's operator gives `daimon mcp identity-entry`.
+(`Door.token`), and on every tool call the audience document, the operation it authorizes and,
+for a write, its approval (`Door.call`), after which a write runs on exactly the arguments that
+were approved. What is left here is the server's own: its tools, whether each only reads
+(`readOnlyHint`, which Daimon sorts them by), and which notes a Space opens.
 
 It is a demo. `serve` listens on HOST and PORT (default 127.0.0.1:8080) over plain HTTP: a real
 server is reached over HTTPS. It keeps spent token ids in memory: a real server keeps them in one
@@ -31,17 +27,19 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from daimon_door import (
-    Audience,
+    Document,
     Door,
     Identity,
     JsonValue,
     MemorySpentIds,
+    Placed,
     Refused,
     SpentIds,
     write_result,
 )
 
 NAME = os.environ.get("SERVER_NAME", "")
+WORKSPACE = os.environ.get("SERVER_WORKSPACE", "")
 MAX_BODY = 1_000_000
 """The largest request body read, in bytes: a demo's guard against a body without end."""
 NOT_OPEN = "Nothing changed: that Space is not open to you here."
@@ -51,25 +49,31 @@ NOTES = [
 ]
 
 Result = dict[str, JsonValue]
-Tool = Callable[[Audience, dict[str, JsonValue]], Result]
+Tool = Callable[[Document, dict[str, JsonValue]], Result]
 
 
 def answer(text: str, *, failed: bool = False) -> Result:
     return {"content": [{"type": "text", "text": text}], "isError": failed}
 
 
-def search_notes(audience: Audience, arguments: dict[str, JsonValue]) -> Result:
+def open_spaces(document: Document) -> set[str]:
+    """The Spaces Daimon opened for this call: only a placed call opens any. Spaces off, a call
+    Daimon could not place, and a room outside every Space open none."""
+    place = document.place
+    return {space.name for space in place.spaces} if isinstance(place, Placed) else set()
+
+
+def search_notes(document: Document, arguments: dict[str, JsonValue]) -> Result:
     """Search the notes your Spaces open to you."""
-    # Your own rule: a note opens with its Space.
-    opened = {space.name for space in audience.open_spaces}
+    opened = open_spaces(document)  # your own rule: a note opens with its Space
     found = [note["text"] for note in NOTES if note["space"] in opened]
     return answer("\n".join(found) or "Nothing in the Spaces open to you here.")
 
 
-def add_note(audience: Audience, arguments: dict[str, JsonValue]) -> Result:
+def add_note(document: Document, arguments: dict[str, JsonValue]) -> Result:
     """Add a note to one of your Spaces: its name and the text."""
     space, text = arguments.get("space"), arguments.get("text")
-    if not isinstance(space, str) or space not in {s.name for s in audience.open_spaces}:
+    if not isinstance(space, str) or space not in open_spaces(document):
         return write_result(NOT_OPEN, outcome="failed")
     if not isinstance(text, str):
         return write_result("Nothing changed: a note needs its text.", outcome="failed")
@@ -92,20 +96,21 @@ TOOLS: dict[str, tuple[Tool, bool, dict[str, JsonValue]]] = {
         },
     ),
 }
-NEEDS_A_PERSON: set[str] = set()  # writes that run only on a person's press of a card
 
 
 def make_door(
     keys: str, spent: SpentIds, *, issuer: str = "daimon", clock: Callable[[], float] = time.time
 ) -> Door:
-    """This server's door: its one name, Daimon's public keys, and which of its tools write."""
-    writes = {name for name, (_, read_only, _) in TOOLS.items() if not read_only}
+    """This server's door: its one name and workspace, Daimon's public keys, and which of its
+    tools only read and which write."""
+    reads = {name for name, (_, read_only, _) in TOOLS.items() if read_only}
     return Door(
         NAME,
         keys,
+        workspace=WORKSPACE,
         spent=spent,
-        writes=writes,
-        needs_a_person=NEEDS_A_PERSON,
+        reads=reads,
+        writes=TOOLS.keys() - reads,
         issuer=issuer,
         clock=clock,
     )
@@ -129,15 +134,13 @@ def tools() -> list[JsonValue]:
 def call(door: Door, identity: Identity, params: dict[str, JsonValue]) -> Result:
     """A tool call: the signed document, and a write's approval, before anything runs."""
     try:
-        checked = door.call(identity, params)
+        checked = door.call(identity, params)  # refuses a tool that is not in TOOLS
     except Refused as refused:  # an error result; the tool does not run
         if refused.stage == "approval":
             return answer("Nothing changed: this change was not approved as sent.", failed=True)
         return answer("Nothing was done: Daimon's signed call could not be checked.", failed=True)
-    if checked.tool not in TOOLS:
-        return answer("Unknown tool.", failed=True)
     run, _, _ = TOOLS[checked.tool]
-    return run(checked.audience, checked.arguments)
+    return run(checked.document, checked.arguments)
 
 
 async def respond(door: Door, authorization: str, body: bytes) -> tuple[int, Result | None]:
@@ -191,22 +194,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
-def request(argv: list[str]) -> None:
-    """What Daimon's operator types: the name and the address. Daimon reads the tools itself."""
-    given = dict(zip(argv, argv[1:], strict=False))
-    entry: Result = {"name": NAME, "url": given.get("--url", "https://tools.example.com/mcp")}
-    if "--workspace" in given:
-        entry["workspaces"] = [given["--workspace"]]
-    if "--coding-tools" in argv:
-        entry["personal_claims"] = True
-    print(json.dumps(entry, indent=2))
-
-
 def main() -> None:
-    if not NAME:
-        sys.exit("Set SERVER_NAME to the name this server is registered under in Daimon.")
-    if sys.argv[1:2] == ["request"]:
-        return request(sys.argv[2:])
+    if not NAME or not WORKSPACE:
+        sys.exit(
+            "Set SERVER_NAME to the name this server is registered under in Daimon, and "
+            "SERVER_WORKSPACE to the chat workspace it serves (<platform>:<id>)."
+        )
     Handler.door = make_door(os.environ["SIGNED_SERVER_PUBLIC_KEY"], MemorySpentIds())
     host, port = os.environ.get("HOST", "127.0.0.1"), int(os.environ.get("PORT", "8080"))
     print(f"Demo listening on http://{host}:{port}")

@@ -1,0 +1,168 @@
+"""The receiver's replay of the contract's examples (CONTRACT section 9).
+
+Every request in the examples folder is sent through `Door` with the key, issuer, server name,
+workspace, tools and clock its file gives, to a server that runs a tool only on a verified call.
+Each ends exactly as its hand-written `expected` says: a call that runs is read as the flat
+`reading` says and runs once, on the `arguments` given; a refused one is refused at its stage
+with its code, and runs nothing. The erasure examples are replayed through `Door.erasure`."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from daimon_door import (
+    Call,
+    CardWrite,
+    Document,
+    Door,
+    Erasure,
+    MemorySpentIds,
+    Placed,
+    Refused,
+    Unplaced,
+)
+
+from . import write_examples
+from .support import FOLDER
+
+EXAMPLES = sorted(FOLDER.glob("*.json"))
+CALLS = [path for path in EXAMPLES if not path.stem.startswith("erasure-")]
+
+
+def _load(path: Path) -> dict[str, Any]:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _door(example: dict[str, Any]) -> Door:
+    def clock() -> float:
+        return float(example["verify_at"])
+
+    return Door(
+        example["server_name"],
+        example["public_key_pem"],
+        # The erasure route names no workspace (CONTRACT section 8): any one serves.
+        workspace=example.get("workspace", "chat:workspace-1"),
+        issuer=example["issuer"],
+        spent=MemorySpentIds(clock),
+        reads=example.get("reads", ()),
+        writes=example.get("writes", ()),
+        clock=clock,
+    )
+
+
+async def _send(example: dict[str, Any], door: Door, ran: list[Call]) -> Call | Erasure:
+    """The request as Daimon sends it, to a server that runs the tool only on a verified call."""
+    if example["path"] != "/mcp":
+        return await door.erasure(example["token"], example["request_body"].encode())
+    identity = await door.token(f"Bearer {example['token']}")
+    call = door.call(identity, json.loads(example["request_body"])["params"])
+    ran.append(call)
+    return call
+
+
+def _replay(example: dict[str, Any], ran: list[Call], times: int = 1) -> Call | Erasure:
+    """The request sent `times` times through one door: what the server reads the last time.
+    Each verified call's tool runs, recorded in `ran`."""
+    door = _door(example)
+    for _ in range(times - 1):
+        asyncio.run(_send(example, door, ran))
+    return asyncio.run(_send(example, door, ran))
+
+
+def reading(document: Document) -> dict[str, Any]:
+    """The typed document, flat, in the examples' words."""
+    operation, place = document.operation, document.place
+    read: dict[str, Any] = {
+        "server": document.server,
+        "account": document.caller.person.account,
+        "operation": "card_write" if isinstance(operation, CardWrite) else "read",
+        "card": {"id": operation.id, "op": operation.op}
+        if isinstance(operation, CardWrite)
+        else None,
+        "place": {"Off": "off", "Unplaced": "unplaced", "Placed": "placed"}[type(place).__name__],
+    }
+    if isinstance(place, Placed):
+        read |= {
+            "kind": place.kind,
+            "room": place.room,
+            "thread": place.thread,
+            "spaces": {space.name: space.settings for space in place.spaces},
+            "rooms": list(place.history.rooms),
+            "closed_threads": list(place.history.closed_threads),
+            "open_threads": list(place.history.open_threads),
+        }
+    elif isinstance(place, Unplaced):
+        read["evidence"] = place.evidence
+    return read
+
+
+def test_the_examples_are_exactly_what_their_writer_writes() -> None:
+    """The files are `write_examples.py`'s output: an example changes only there."""
+    files = {path.name: path.read_text(encoding="utf-8") for path in CALLS}
+    assert files == write_examples.written(), "run packages/door/tests/write_examples.py"
+
+
+@pytest.mark.parametrize("path", CALLS, ids=lambda path: path.stem)
+def test_every_example_call_ends_where_the_example_says(path: Path) -> None:
+    example = _load(path)
+    expected = example["expected"]
+    ran: list[Call] = []
+    if expected["outcome"] == "refused":
+        times = 2 if expected.get("sent_twice") else 1
+        with pytest.raises(Refused) as refused:
+            _replay(example, ran, times)
+        got = (refused.value.stage, refused.value.code, refused.value.retryable)
+        assert got == (expected["stage"], expected["code"], expected["retryable"]), "its refusal"
+        # A request sent twice ran its tool the first time; the refused one ran nothing.
+        assert len(ran) == times - 1 + expected["tools_run"], "the refused call ran no tool"
+        return
+    call = _replay(example, ran)
+    assert isinstance(call, Call) and len(ran) == expected["tools_run"] == 1, "it ran once"
+    assert call.tool == expected["tool"], "the tool it named"
+    assert call.arguments == expected["arguments"], "on exactly these arguments"
+    assert reading(call.document) == expected["reading"], "reading the document as the example"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [path for path in EXAMPLES if _load(path)["expected"]["outcome"] in ("ran", "accepted")],
+    ids=lambda path: path.stem,
+)
+def test_any_example_that_runs_is_refused_when_its_token_is_sent_again(path: Path) -> None:
+    """CONTRACT section 4: a token's id is used once, on either route."""
+    example = _load(path)
+    door, ran = _door(example), []
+    asyncio.run(_send(example, door, ran))
+    with pytest.raises(Refused) as refused:
+        asyncio.run(_send(example, door, ran))
+    assert (refused.value.stage, refused.value.code) == ("door", "already_used"), "used once"
+
+
+@pytest.mark.parametrize("name", ["erasure-preview", "erasure-erase"])
+def test_each_erasure_example_reads_as_its_body_says(name: str) -> None:
+    example = _load(FOLDER / f"{name}.json")
+    erasure = _replay(example, [])
+    assert isinstance(erasure, Erasure), "an erasure request"
+    body, expected = json.loads(example["request_body"]), example["expected"]
+    assert expected["outcome"] == "accepted", "both erasure examples are accepted"
+    assert (erasure.op, erasure.request_id) == (expected["op"], body["request_id"]), "its op"
+    person = body["person"]
+    assert erasure.account_id == person["account_id"], "the one id to find the person by"
+    assert [dict(user) for user in erasure.chat_users] == person["chat_users"], "its chat users"
+    assert erasure.emails == tuple(person["emails"]), "its emails"
+    assert erasure.github_ids == tuple(person["github_ids"]), "its GitHub ids"
+
+
+def test_an_erasure_token_on_the_call_route_and_a_call_token_on_erasure_are_refused() -> None:
+    """The erasure route's token check is its own: a token is for one route only."""
+    erasure, call = _load(FOLDER / "erasure-erase.json"), _load(FOLDER / "room-search.json")
+    with pytest.raises(Refused) as refused:
+        asyncio.run(_door(call).token(erasure["token"]))
+    assert refused.value.code == "other_route", "an erasure token opens no tool call"
+    with pytest.raises(Refused) as refused:
+        asyncio.run(_door(call).erasure(call["token"], erasure["request_body"].encode()))
+    assert refused.value.code == "other_route", "a call token erases nothing"

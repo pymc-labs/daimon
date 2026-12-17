@@ -134,3 +134,93 @@ def documents(draw: st.DrawFn, *, server: str = NAME, readable: bool = False) ->
         "place": place_wire,
     }
     return wire, Document(server, LiveCaller(Person(account)), operation, place)
+
+
+# ---- breaking a document by rule ------------------------------------------------------------
+# Each change below is one the contract forbids, made to a valid document's wire JSON in place.
+# Each returns the code the contract gives the result.
+
+
+def _objects(value: Any, path: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+    """The path of every object of the document's own shape: never inside a Space's settings,
+    the one object whose keys are the server's."""
+    found: list[tuple[Any, ...]] = []
+    if isinstance(value, dict):
+        found.append(path)
+        for key, item in value.items():
+            if key != "settings":
+                found += _objects(item, (*path, key))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found += _objects(item, (*path, index))
+    return found
+
+
+def _values(value: Any, path: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+    """The path of every value of the document's own shape, a settings object itself included
+    but nothing inside it."""
+    found: list[tuple[Any, ...]] = [path] if path else []
+    if isinstance(value, dict):
+        for key, item in value.items():
+            found += [(*path, key)] if key == "settings" else _values(item, (*path, key))
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            found += _values(item, (*path, index))
+    return found
+
+
+def _at(wire: Any, path: tuple[Any, ...]) -> Any:
+    for part in path:
+        wire = wire[part]
+    return wire
+
+
+def _code(path: tuple[Any, ...]) -> str:
+    return "unknown_version" if path == ("v",) else "document_unreadable"
+
+
+def remove_a_key(wire: dict[str, Any], data: st.DataObject) -> str:
+    """Section 3: every key is required."""
+    path = data.draw(st.sampled_from(_objects(wire)))
+    target = _at(wire, path)
+    key = data.draw(st.sampled_from(sorted(target)))
+    del target[key]
+    return _code((*path, key))
+
+
+def add_a_key(wire: dict[str, Any], data: st.DataObject) -> str:
+    """Section 3: no other key is read, at any level of the document's own shape."""
+    target = _at(wire, data.draw(st.sampled_from(_objects(wire))))
+    key = data.draw(st.text(max_size=8).filter(lambda key: key not in target))
+    target[key] = data.draw(st.none() | st.integers() | st.text(max_size=4))
+    return "document_unreadable"
+
+
+OTHER_TYPES = [True, 7, 1.5, "x", [], {}, ["x"], {"x": 1}]
+"""A value of each JSON type but null."""
+
+
+def _json_type(value: Any) -> str:
+    return "null" if value is None else type(value).__name__
+
+
+def retype_a_value(wire: dict[str, Any], data: st.DataObject) -> str:
+    """Section 3's types, never coerced: a value is replaced with one of another JSON type that
+    its field can never hold. A string or null field never takes a list, an object, a number or a
+    boolean, and a null `room` or `thread` never becomes a number. (Null is never drawn: a
+    `thread` may be null.)"""
+    path = data.draw(st.sampled_from(_values(wire)))
+    *parents, last = path
+    current = _at(wire, path)
+    others = [
+        other
+        for other in OTHER_TYPES
+        if _json_type(other) != _json_type(current)
+        and not (current is None and isinstance(other, str))
+    ]
+    _at(wire, tuple(parents))[last] = data.draw(st.sampled_from(others))
+    return _code(path)
+
+
+BREAKS = (remove_a_key, add_a_key, retype_a_value)
+"""Every way of breaking a document by rule."""

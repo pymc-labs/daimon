@@ -1,35 +1,33 @@
 """The checks every server behind Daimon's door makes, the same for every server: the token
-(CONTRACT section 2), the audience document (sections 3 and 4), the proof of a write (sections 5
-and 10) and the erasure request (section 8).
+(CONTRACT section 2), the audience document and the call (sections 3 and 4), a write's approval
+and the arguments it runs on (section 5), and the erasure request (section 8).
 
 The common path is two calls: `Door.token` on every request gives the verified `Identity`, and
-`Door.call` on every `tools/call` gives the verified `Call` (its audience and the arguments to run
-on). `Door.audience` and `Door.write` are the two halves of `call`, for a framework that needs
-them apart."""
+`Door.call` on every `tools/call` gives the verified `Call`: its document and the arguments to
+run on."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
-import json
-import math
 import re
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, Literal, NewType, NoReturn, Protocol, cast
+from typing import Final, Literal, Protocol, cast
 
 import jwt
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_public_key
 
-from daimon_door._audience import CLOSED, Audience, JsonValue, json_value
+from daimon_door._document import CardWrite, Document, Read, Unreadable, read_document
+from daimon_door._json import JsonValue, json_value, strict_json
 from daimon_door._refused import Refused
 
-MAX_LIFETIME_S: Final = 300
-"""The most seconds between `iat` and `exp` a token may span (Daimon signs 120)."""
+MAX_LIFETIME_S: Final = 120
+"""The most seconds between `iat` and `exp` a token may span: what Daimon signs."""
 LEEWAY_S: Final = 5
 """The seconds a token is still accepted after its `exp`, and before its `iat`."""
 AUDIENCE_KEY: Final = "daimon/audience"
@@ -38,9 +36,11 @@ UNCONFIRMED: Final[Mapping[str, str]] = MappingProxyType({"daimon/outcome": "unc
 """`_meta` of an error result whose write may have gone through: Daimon then says "Couldn't
 confirm" and never sends the same write again by itself."""
 
-VerifiedAudience = NewType("VerifiedAudience", Audience)
-"""An `Audience` read from the document the call's token signed (`Door.audience`). A document
-read without its token (`Audience.read`) is a plain `Audience`, which `Door.write` does not take."""
+_CALL_CLAIMS: Final = frozenset({"iss", "aud", "iat", "exp", "jti", "ws"})
+"""The claims of every token on the MCP route; a `tools/call` token also has `aud_sha`."""
+_ERASURE_CLAIMS: Final = frozenset({"iss", "aud", "iat", "exp", "jti", "purpose", "op", "body_sha"})
+"""The claims of an erasure token. It names no workspace: the erasure request is bound to the
+workspace with the change that makes Daimon send it."""
 
 
 class SpentIds(Protocol):
@@ -82,28 +82,26 @@ class MemorySpentIds:
 
 @dataclass(frozen=True)
 class Identity:
-    """The token of one request, as `Door.token` verified it, its one use spent. `sub` names the
-    person (`<platform>:<user id>`), None for the agent alone; `token_id` is the token's `jti`,
-    fresh for every request (a request id for your logs). `claims` holds every claim as signed,
-    read only. Who asked and where comes from the call's audience, never from here."""
+    """The token of one request, as `Door.token` verified it, its one use spent. `token_id` is
+    its `jti`, fresh for every request (a request id for your logs); `document_sha` is the hash
+    of the audience document it signs, on a `tools/call` only. Who is calling, and where, comes
+    from the call's document, never from here."""
 
     token_id: str
     issuer: str
-    sub: str | None
-    expires_at: float
-    claims: Mapping[str, JsonValue]
+    expires_at: int
+    document_sha: str | None
 
 
 @dataclass(frozen=True)
 class Call:
-    """One `tools/call`, as `Door.call` verified it. `audience` is Daimon's decision for it.
-    `arguments` are what the tool runs on: for a write, exactly the approved arguments (whatever
-    the call's own `arguments` held); for a read, the call's own. `writes` says which it is."""
+    """One `tools/call`, as `Door.call` verified it: Daimon's `document` for it, and the
+    `arguments` the tool runs on. For a read they are the call's own; for a card write exactly
+    the approved arguments, whatever the call's own `arguments` held."""
 
     tool: str
-    audience: VerifiedAudience
+    document: Document
     arguments: dict[str, JsonValue]
-    writes: bool
 
 
 @dataclass(frozen=True)
@@ -134,9 +132,8 @@ def write_result(
     link: str | None = None,
 ) -> dict[str, JsonValue]:
     """A write's MCP tool result. Its text is a receipt only (ids, a status, the caller's own
-    arguments), never data read from storage: Daimon delivers a write's answer whatever moved.
-    `unconfirmed`: the write was sent and its outcome is not known. `link`: an address Daimon
-    shows as "Open it" on a done card."""
+    arguments), never data read from storage. `unconfirmed`: the write was sent and its outcome
+    is not known. `link`: an address a done card may show as "Open it"."""
     result: dict[str, JsonValue] = {
         "content": [{"type": "text", "text": text}],
         "isError": outcome != "done",
@@ -152,33 +149,38 @@ class Door:
     """The receiving side of Daimon's door for one server.
 
     `name` is the server's one registered name (the token's audience and the document's
-    `server`). `keys` are Daimon's public keys: PEM blocks or JWKs as text, or key objects; hold
-    two during a rotation. `spent` keeps each token id once (`SpentIds`). `writes` names every
-    tool of the server that changes something, and `needs_a_person` those of them that run only
-    on a person's press of a card: the same lists the server gives Daimon."""
+    `server`); `workspace` is the one chat workspace it serves (`<platform>:<id>`, the token's
+    `ws`). `keys` are Daimon's public keys: PEM blocks or JWKs as text, or key objects; hold two
+    during a rotation. `spent` keeps each token id once (`SpentIds`). `reads` names every tool of
+    the server that only reads and `writes` every tool that may change something, the same lists
+    the server gives Daimon: a tool in neither is refused."""
 
     def __init__(
         self,
         name: str,
         keys: str | Iterable[Ed25519PublicKey],
         *,
+        workspace: str,
         spent: SpentIds,
+        reads: Collection[str],
         writes: Collection[str],
-        needs_a_person: Collection[str] = (),
         issuer: str = "daimon",
         clock: Callable[[], float] = time.time,
     ) -> None:
-        for given, named in ((writes, "writes"), (needs_a_person, "needs_a_person")):
+        for given, named in ((reads, "reads"), (writes, "writes")):
             if isinstance(given, str | bytes):
                 raise TypeError(f"{named} takes a collection of tool names, not one string")
         held = _public_keys(keys) if isinstance(keys, str) else list(keys)
-        if not name or not held:
-            raise ValueError("a door needs the server's name and at least one of Daimon's keys")
-        if stray := sorted(set(needs_a_person) - set(writes)):
-            raise ValueError(f"needs_a_person must name writes: {', '.join(stray)}")
+        if not name or not workspace or not held:
+            raise ValueError(
+                "a door needs the server's name, the workspace it serves and a key of Daimon's"
+            )
+        if both := sorted(set(reads) & set(writes)):
+            raise ValueError(f"a tool only reads or may write, not both: {', '.join(both)}")
         self.name = name
+        self.workspace = workspace
+        self.reads = frozenset(reads)
         self.writes = frozenset(writes)
-        self.needs_a_person = frozenset(needs_a_person)
         self._keys = {key_id(key): key for key in held}
         self._spent = spent
         self._issuer = issuer
@@ -188,99 +190,64 @@ class Door:
         """The verified `Identity` of the token on this request, its one use spent; `Refused` at
         stage `door` otherwise. Call it on EVERY request, `initialize` and `tools/list` included.
         `credential` is the `Authorization` header or the bare token."""
-        return await self._verified(credential, purpose=None)
+        identity, _ = await self._verified(credential, erasure=False)
+        return identity
 
     def call(self, identity: Identity, params: Mapping[str, object]) -> Call:
         """The verified `Call` of a `tools/call`, from its `params` (`name`, `arguments`,
         `_meta`). Call it on EVERY `tools/call`, before the tool reads anything. It checks the
-        signed document and, for a tool in `writes`, the approval; a write then runs on exactly
-        the approved arguments. `Refused` at stage `document` or `approval` otherwise."""
+        signed document, that Daimon decided where the answer goes, and that the operation Daimon
+        authorized is the tool's registered kind; a card write then runs on exactly the approved
+        arguments. `Refused` at stage `document` or `approval` otherwise."""
         tool, meta = params.get("name"), params.get("_meta")
         if not isinstance(tool, str):
             raise Refused("bad_call", "the call names no tool")
         if not (meta is None or isinstance(meta, Mapping)):
             raise Refused("bad_call", "the call's _meta is not an object")
-        meta = cast("Mapping[str, object] | None", meta)
-        audience = self.audience(identity, meta)
-        if tool in self.writes:
-            # A write never reads `params.arguments`: the signed string replaces it (section 5).
-            return Call(tool, audience, self.write(tool, audience, meta), writes=True)
-        try:
-            given = json_value(params.get("arguments"), "the call's arguments")
-        except Refused:
-            raise Refused("bad_call") from None
-        arguments = {} if given is None else given
-        if not isinstance(arguments, dict):  # MCP's `arguments` is an object
-            raise Refused("bad_call")
-        return Call(tool, audience, arguments, writes=False)
+        meta = cast("Mapping[str, object]", meta or {})
+        document = self._document(identity, meta)
+        if isinstance(document.place, Unreadable):
+            raise Refused("place_unreadable", retryable=document.place.retryable)
+        registered_read = tool in self.reads
+        if not registered_read and tool not in self.writes:
+            raise Refused("unknown_tool")
+        match document.operation:
+            case Read():
+                if not registered_read:
+                    raise Refused("needs_a_card")
+                return Call(tool, document, _own_arguments(params))
+            case CardWrite() as card:
+                if registered_read:
+                    raise Refused("wrong_operation")
+                # A write never reads `params.arguments`: the signed string replaces it.
+                return Call(tool, document, self._approved_arguments(tool, card, meta))
 
-    def audience(self, identity: Identity, meta: Mapping[str, object] | None) -> VerifiedAudience:
-        """The `Audience` of a `tools/call`, from its `params._meta` (the first half of `call`):
-        `Refused` at stage `document` unless the document is exactly the string the token signed,
-        for this server, naming the token's person, Spaces and policy revision. A token without
-        `aud_sha` is the agent alone, the closed audience, whatever the call sends; so is a
-        version this server does not know."""
-        claims = identity.claims
-        text = (meta or {}).get(AUDIENCE_KEY)
-        signed = claims.get("aud_sha")
-        if signed is None:
-            return VerifiedAudience(CLOSED)
+    def _document(self, identity: Identity, meta: Mapping[str, object]) -> Document:
+        """The document the call's token signed, read strictly, for this server."""
+        if identity.document_sha is None:
+            raise Refused("no_document")
+        text = meta.get(AUDIENCE_KEY)
         if not isinstance(text, str):
             raise Refused("document_not_string")
-        # The string as received is the one thing hashed: it is never parsed first, and never
-        # serialised again.
-        if not _signs(signed, text):
+        # The string as received is the one thing hashed: never parsed first, never serialised
+        # again.
+        if not _signs(identity.document_sha, text):
             raise Refused("document_not_signed")
-        try:
-            document = _strict_json(text)
-        except ValueError:
-            raise Refused("document_unreadable", "the audience document is not JSON") from None
-        if not isinstance(document, dict):
-            raise Refused("document_unreadable", "the audience document is not an object")
-        version = document.get("v")
-        if type(version) is not int or version != 1:
-            # Section 3: a version this reader does not know is closed; it does not guess where
-            # that version keeps the fields the checks below compare.
-            return VerifiedAudience(CLOSED)
-        # Read whole under the strict types first (`document_unreadable` on a misfit); only a
-        # document that fits is compared with the token.
-        audience = Audience.read(document)
-        if audience.server != self.name:
+        document = read_document(text)
+        if document.server != self.name:
             raise Refused("other_server")
-        if identity.sub is not None and identity.sub != audience.person.sub:
-            raise Refused("other_person")
-        if claims.get("spaces") != [space.name for space in audience.spaces]:
-            raise Refused("other_spaces")
-        if claims.get("policy_rev") != audience.policy_rev:
-            raise Refused("other_policy_rev")
-        return VerifiedAudience(audience)
+        return document
 
-    def write(
-        self, tool: str, audience: VerifiedAudience, meta: Mapping[str, object] | None
+    def _approved_arguments(
+        self, tool: str, card: CardWrite, meta: Mapping[str, object]
     ) -> dict[str, JsonValue]:
-        """The arguments a write runs on (the second half of `call`); `Refused` at stage
-        `approval` when it must not run.
-
-        The proof must be one section 10 accepts (for a tool in `needs_a_person`, only a person's
-        press of a card). Its `op` must be the digest of this server, this tool and the
-        `daimon/arguments` string, which is then parsed (one JSON object, no repeated key, no NaN)
-        and REPLACES whatever `params.arguments` held: the tool runs on exactly what was
-        approved."""
-        proof = audience.proof
-        refused = Refused.of_proof(
-            proof.kind,
-            proof.by,
-            attended=audience.attended,
-            placed=audience.placed,
-            needs_a_person=tool in self.needs_a_person,
-        )
-        if refused is not None:
-            raise refused
-        text = (meta or {}).get(ARGUMENTS_KEY)
-        if not isinstance(text, str) or not _signs(proof.op, f"{self.name}\n{tool}\n{text}"):
+        """The `daimon/arguments` string the card's `op` signs for this server and tool, parsed
+        as one strict JSON object (CONTRACT section 5)."""
+        text = meta.get(ARGUMENTS_KEY)
+        if not isinstance(text, str) or not _signs(card.op, f"{self.name}\n{tool}\n{text}"):
             raise Refused("different_call")
         try:
-            arguments = _strict_json(text)
+            arguments = strict_json(text)
         except ValueError:
             arguments = None
         if not isinstance(arguments, dict):
@@ -291,15 +258,18 @@ class Door:
         """The erasure request on `POST /daimon/v1/erasure`; `Refused` at stage `door` (answer
         401) unless its token is for erasure, signs exactly these body bytes and names the same
         operation, and the body is a version 1 request with a `request_id`."""
-        claims = (await self._verified(credential, purpose="erasure")).claims
-        if not _same(claims.get("body_sha"), _b64(hashlib.sha256(body).digest())):
+        _, claims = await self._verified(credential, erasure=True)
+        if not _same(claims["body_sha"], _b64(hashlib.sha256(body).digest())):
             raise Refused("erasure_body_differs")
         request = _erasure_request(body)
-        if claims.get("op") != request.op:
+        if claims["op"] != request.op:
             raise Refused("erasure_malformed", "the token and the body name different operations")
         return request
 
-    async def _verified(self, credential: str, *, purpose: Literal["erasure"] | None) -> Identity:
+    async def _verified(
+        self, credential: str, *, erasure: bool
+    ) -> tuple[Identity, dict[str, JsonValue]]:
+        """The token's claims, checked for its route and its one use spent."""
         scheme, _, rest = credential.strip().partition(" ")
         raw = rest.strip() if scheme.lower() == "bearer" else credential.strip()
         if not raw.isascii():  # a JWT is base64url and dots; PyJWT cannot encode a lone surrogate
@@ -309,60 +279,64 @@ class Door:
             key = self._keys.get(kid) if isinstance(kid, str) else None
             if key is None:
                 raise Refused("unknown_key")
-            # PyJWT checks the signature, the algorithm, the issuer (equal, never a substring:
-            # 2.10.1 and later), the audience (`strict_aud`: one string, equal) and that the
-            # claims are present. Its time checks are switched off (`verify_exp`, `verify_iat`
-            # and `verify_nbf` False) because it reads only this machine's clock: `exp`, `iat`
-            # and `nbf` are checked below on the door's clock, the one that also decides how long
-            # the token's id is kept. Daimon signs no `nbf`; one that a token carries is honoured
-            # (RFC 7519, which the contract's "Standard" claims follow), with `iat`'s leeway.
-            claims = jwt.decode(
-                raw,
-                key,
-                algorithms=["EdDSA"],  # never the algorithm the token names
-                audience=self.name,
-                issuer=self._issuer,
-                options={
-                    "require": ["exp", "iat", "iss", "aud", "jti"],
-                    "strict_aud": True,
-                    "verify_exp": False,
-                    "verify_iat": False,
-                    "verify_nbf": False,
-                },
-            )
-        except (jwt.PyJWTError, RecursionError):
-            # PyJWT parses the header before any signature is checked, and the payload after.
-            # JSON nested deeper than this machine's reader goes (the depth follows its stack)
-            # raises RecursionError from either; a token whose JSON is read is checked as any other.
+            # The signature and the algorithm only (never the one the token names); the claims
+            # are read below with the door's own strict JSON reader and checked on its clock.
+            signed = jwt.PyJWS().decode(raw, key, algorithms=["EdDSA"])  # pyright: ignore[reportUnknownMemberType]  # PyJWS types its **kwargs as nothing
+            payload = cast("bytes", signed)
+            claims = strict_json(payload.decode("utf-8"))
+        except (jwt.PyJWTError, RecursionError, UnicodeDecodeError, ValueError):
+            # PyJWT parses the header before any signature is checked. JSON nested deeper than
+            # this machine's reader goes raises RecursionError there.
             raise Refused("bad_token") from None
-        expires_at, issued_at, token_id = claims["exp"], claims["iat"], claims["jti"]
-        not_before, sub = claims.get("nbf", issued_at), claims.get("sub")
-        if not (_seconds(expires_at) and _seconds(issued_at) and _seconds(not_before)):
-            raise Refused("bad_token", "the token's times are not numbers")
+        if not isinstance(claims, dict):
+            raise Refused("bad_token")
+        if claims.get("purpose") != ("erasure" if erasure else None):
+            raise Refused("other_route")
+        required = _ERASURE_CLAIMS if erasure else _CALL_CLAIMS
+        allowed = required if erasure else required | {"aud_sha"}
+        if not required <= claims.keys() <= allowed:
+            raise Refused("bad_token", "the token's claims are not the ones of its route")
+        issued_at, expires_at, token_id = claims["iat"], claims["exp"], claims["jti"]
+        if claims["iss"] != self._issuer or claims["aud"] != self.name:
+            raise Refused("bad_token", "the token is from another issuer or for another server")
+        if type(issued_at) is not int or type(expires_at) is not int:
+            raise Refused("bad_token", "the token's times are not whole seconds")
         if not isinstance(token_id, str) or not token_id:
             raise Refused("bad_token", "the token has no id")
-        if not (sub is None or isinstance(sub, str)):
+        document_sha = claims.get("aud_sha")
+        if not (document_sha is None or isinstance(document_sha, str)):
             raise Refused("bad_token")
+        if not all(isinstance(claims[name], str) for name in required - {"iat", "exp"}):
+            raise Refused("bad_token", "the token's names are not strings")
         now = self._clock()
-        if expires_at + LEEWAY_S < now or max(issued_at, not_before) - LEEWAY_S > now:
+        if expires_at + LEEWAY_S < now or issued_at - LEEWAY_S > now:
             raise Refused("expired")
         if expires_at - issued_at > MAX_LIFETIME_S:
             raise Refused("lives_too_long")
-        if claims.get("purpose") != purpose:
-            raise Refused("other_route")
-        # The check above accepts this token until `exp` and the leeway: its id is kept until the
-        # first whole second at or after that.
-        if not await self._spent.spend(token_id, math.ceil(expires_at + LEEWAY_S)):
+        if not erasure and claims["ws"] != self.workspace:
+            raise Refused("other_workspace")
+        # The checks above accept this token until `exp` and the leeway: its id is kept that long.
+        if not await self._spent.spend(token_id, expires_at + LEEWAY_S):
             raise Refused("already_used")
-        # PyJWT parsed the claims from JSON, so every value is a JSON value.
-        signed = cast("dict[str, JsonValue]", claims)
-        return Identity(token_id, self._issuer, sub, expires_at, MappingProxyType(signed))
+        return Identity(token_id, self._issuer, expires_at, document_sha), claims
+
+
+def _own_arguments(params: Mapping[str, object]) -> dict[str, JsonValue]:
+    """A read's own arguments: one JSON object, `{}` when there are none."""
+    try:
+        given = json_value(params.get("arguments"))
+    except ValueError:
+        raise Refused("bad_call") from None
+    arguments = {} if given is None else given
+    if not isinstance(arguments, dict):  # MCP's `arguments` is an object
+        raise Refused("bad_call")
+    return arguments
 
 
 def _erasure_request(body: bytes) -> Erasure:
     """The erasure body (CONTRACT section 8), or `Refused` (`erasure_malformed`)."""
     try:
-        request = _strict_json(body.decode("utf-8"))
+        request = strict_json(body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         raise Refused("erasure_malformed", "the erasure request is not JSON") from None
     if not isinstance(request, dict) or not isinstance(person := request.get("person"), dict):
@@ -413,15 +387,6 @@ def _chat_user(user: JsonValue) -> Mapping[str, str]:
     return MappingProxyType(cast("dict[str, str]", found))
 
 
-def _seconds(value: object) -> bool:
-    """A JWT time: a finite number of seconds (RFC 7519's NumericDate), never a boolean. An
-    integer of any size is finite (and compares exactly); a float may be NaN or infinite, which
-    Python's JSON reads from `NaN`, `Infinity` or `1e400`."""
-    if isinstance(value, bool):
-        return False
-    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
-
-
 def _signs(digest: object, text: str) -> bool:
     """Whether `digest` is the `_digest` of `text`. A text with a lone surrogate has no UTF-8
     bytes, so nothing signed it."""
@@ -435,26 +400,6 @@ def _signs(digest: object, text: str) -> bool:
 def _same(digest: object, expected: str) -> bool:
     """`digest` is the string `expected`, compared in constant time (which takes ASCII only)."""
     return isinstance(digest, str) and digest.isascii() and hmac.compare_digest(digest, expected)
-
-
-def _strict_json(text: str) -> JsonValue:
-    """`text` as JSON with one meaning in every language: no repeated key, no NaN or Infinity.
-    Raises `ValueError` otherwise, and for a nesting deeper than this machine's reader goes."""
-    try:
-        return json.loads(text, object_pairs_hook=_no_repeats, parse_constant=_no_constant)
-    except RecursionError:
-        raise ValueError("nested too deep") from None
-
-
-def _no_repeats(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
-    found = dict(pairs)
-    if len(found) != len(pairs):
-        raise ValueError("a repeated key")
-    return found
-
-
-def _no_constant(name: str) -> NoReturn:
-    raise ValueError(f"{name} has no single meaning")
 
 
 def _b64(raw: bytes) -> str:
@@ -477,7 +422,7 @@ def _public_keys(text: str) -> list[Ed25519PublicKey]:
         if "-----BEGIN" in text:
             loaded = [load_pem_public_key(block.encode()) for block in _PEM.findall(text)]
         else:
-            given = json.loads(text)
+            given = strict_json(text)
             jwks = cast("list[dict[str, object]]", given if isinstance(given, list) else [given])
             loaded = [jwt.PyJWK.from_dict(dict(jwk), algorithm="EdDSA").key for jwk in jwks]
     except (ValueError, TypeError, KeyError, jwt.PyJWTError):
