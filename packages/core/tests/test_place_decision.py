@@ -1,8 +1,9 @@
 """`decide_operation`, the one Spaces decision for one operation: four states.
 
-Off and Report only cost one bounded read of the switch and decide nothing. On, every fact
-is read in one read-only REPEATABLE READ transaction of the decision's own, so a caller's
-factory bound to its open connection keeps its transaction as it was. A failed read is
+Off and Report only cost one read of the switch, whose statements the database limits, and
+decide nothing. On, every fact is read in one read-only REPEATABLE READ transaction of the
+decision's own, so a caller's factory bound to its open connection keeps its transaction as
+it was. A failed read is
 `Unreadable` and never Off; a place not known for now is `Unplaced` and never a refusal
 that stays. A decision is an ordinary frozen value. `daimon.core.spaces` itself is tested
 on its own, and where each caller's place comes from in `test_call_place.py`.
@@ -13,12 +14,11 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import pickle
-import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
-from typing import Any, ClassVar, cast
+from typing import Any, cast
 
 import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import pytest
@@ -49,7 +49,7 @@ from daimon.core.place_decision import (
 )
 from daimon.core.space_access import NoRoom, Place, Spaces, Standing, resolve_place
 from daimon.core.spaces import WORKSPACE, from_yaml_spaces
-from daimon.core.stores import audience_facts, tenants
+from daimon.core.stores import audience_facts
 from daimon.core.stores import discord_raw_facts as raw_facts
 from daimon.core.stores.access_policy import policy_revision, set_access_policy
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
@@ -57,7 +57,7 @@ from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS
 from daimon.testing.db import DatabasePreflight, build_test_engine
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy import event, select, text
-from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -74,12 +74,8 @@ OUTSIDER = "730000000000000009"
 TOOLS = "https://tools.example.com/mcp"
 AGENT = "agent_a"
 OPERATION = Operation(AGENT, "tools", TOOLS, "delete")
-#: Short enough that no test waits out the real limit; how much later than it a caller may
-#: return (scheduling); how long a slow connection takes to close.
-LIMIT = 0.4
-NOISE = 0.1
-SLOW_CLEANUP = 0.5
-GRACE = 0.3
+#: The switch statements' limit in the tests that reach it: short, so none waits long.
+LIMIT_MS = 45
 
 Sessions = async_sessionmaker[AsyncSession]
 
@@ -240,7 +236,8 @@ async def test_off_and_report_only_read_the_switch_alone(
     with statements(engine) as seen:
         found = await _decide(sessions, world.turn)
     assert found == Off(world.turn, OPERATION), found
-    assert len(seen) == 3 and seen[0].startswith("SET LOCAL statement_timeout"), seen
+    limit = f"SET LOCAL statement_timeout = {place_decision.SWITCH_STATEMENT_TIMEOUT_MS}"
+    assert len(seen) == 3 and seen[0] == limit, seen
 
 
 # ---- On: placed, in the decision's own snapshot -----------------------------------------------
@@ -415,9 +412,7 @@ async def test_a_switch_turned_off_before_the_snapshot_is_off(
     world: World, committing_sessionmaker: Sessions, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The switch read sees On; another transaction turns it Off before the snapshot reads it
-    again: the decision is Off, decided on nothing it read before. (The limit is long so a
-    busy machine does not make the read fail; it is never waited out.)"""
-    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", 5.0)
+    again: the decision is Off, decided on nothing it read before."""
     await _on(committing_sessionmaker, world)
     read = place_decision.spaces_on
     seen: list[bool] = []
@@ -746,7 +741,7 @@ async def test_a_refusal_at_checkout_is_unreadable_and_the_next_read_recovers(
 @pytest_asyncio.fixture
 async def locker(db_preflight: DatabasePreflight, db_schema: str) -> AsyncIterator[AsyncSession]:
     """Another transaction, on a connection outside the test pool, that will lock the
-    switch's table and can watch who waits for it."""
+    switch's table or row and can watch who waits for it."""
     engine = build_test_engine(db_preflight.url, db_schema, poolclass=NullPool)
     try:
         async with AsyncSession(engine) as session, session.begin():
@@ -759,206 +754,125 @@ async def _lock(locker: AsyncSession) -> None:
     await locker.execute(text(f"LOCK TABLE {FeatureValue.__tablename__} IN ACCESS EXCLUSIVE MODE"))
 
 
-class _Slow(asyncpg.Connection):  # pyright: ignore[reportUntypedBaseClass]
-    """A connection whose close waits first, as a graceful close to a slow server can; with
-    `late` set, the answer to the switch read's first statement comes that many seconds late."""
-
-    late: ClassVar[list[float]] = []
-
-    async def prepare(self, query: str, *args: Any, **kwargs: Any) -> Any:
-        if self.late and "statement_timeout" in query:
-            await asyncio.sleep(self.late.pop())
-        return await super().prepare(query, *args, **kwargs)
-
-    async def close(self, *, timeout: float | None = None) -> None:
-        await asyncio.sleep(SLOW_CLEANUP)
-        await super().close(timeout=timeout)
-
-
-def _reads() -> set[asyncio.Task[None]]:
-    return {r.task for r in place_decision._READS}  # pyright: ignore[reportPrivateUsage]
-
-
-async def _settled() -> None:
-    """Every read the caller stopped waiting for has ended by itself, and none of them
-    raised: a read's failures are its caller's or logged, never left to the loop."""
-    reads = _reads()
-    if reads:
-        await asyncio.wait(reads, timeout=5)
-    assert not _reads(), "a read never ended"
-    assert [t.exception() for t in reads if not t.cancelled() and t.exception()] == []
-
-
-@pytest.mark.parametrize(
-    "held",
-    [
-        "full pool",
-        "slow checkout, blocked statement, slow cleanup",
-        # The statement is still out when the limit passes; it is answered after that.
-        "late answer, slow cleanup",
-    ],
-)
-async def test_the_caller_waits_no_longer_than_the_limit_and_the_next_read_recovers(
+async def test_a_switch_row_held_for_update_is_read_as_committed(
     world: World,
-    db_preflight: DatabasePreflight,
-    db_schema: str,
+    committing_sessionmaker: Sessions,
+    locker: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another transaction holds the switch's row `FOR UPDATE` and has turned it On without
+    committing. A plain read waits for no row lock: the decision is the committed Off."""
+    monkeypatch.setattr(place_decision, "SWITCH_STATEMENT_TIMEOUT_MS", LIMIT_MS)
+    async with committing_sessionmaker.begin() as s:
+        await _switch(s, world.tenant_id, "off")
+    row = f"FROM {FeatureValue.__tablename__} WHERE tenant_id = :t AND key = 'spaces'"
+    await locker.execute(text(f"SELECT 1 {row} FOR UPDATE"), {"t": world.tenant_id})
+    await locker.execute(
+        text(f"UPDATE {FeatureValue.__tablename__} SET value = 'on' WHERE tenant_id = :t "
+             "AND key = 'spaces'"),
+        {"t": world.tenant_id},
+    )  # fmt: skip
+    found = await _decide(committing_sessionmaker, world.turn)
+    await locker.rollback()
+    assert found == Off(world.turn, OPERATION)
+
+
+@contextmanager
+def _sleeping_in(engine: AsyncEngine, table: str) -> Iterator[None]:
+    """Every statement on `engine` that reads `table` sleeps half a second in the database."""
+
+    def slow(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> Any:
+        return statement.replace(f"FROM {table}", f"FROM pg_sleep(0.5), {table}", 1), parameters
+
+    event.listen(engine.sync_engine, "before_cursor_execute", slow, retval=True)
+    try:
+        yield
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", slow)
+
+
+async def _connection_state(engine: AsyncEngine) -> tuple[object, object]:
+    """The statement limit and server process of the connection the pool hands out next."""
+    async with engine.connect() as c:
+        return await c.scalar(text("SHOW statement_timeout")), await c.scalar(
+            text("SELECT pg_backend_pid()")
+        )
+
+
+@pytest.mark.parametrize("held", ["table locked", "statement sleeps"])
+async def test_a_switch_statement_the_database_ends_is_unreadable_and_leaves_nothing_changed(
+    world: World,
+    committing_sessionmaker: Sessions,
+    db_session: AsyncSession,
+    db_session_factory: Sessions,
     locker: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
     held: str,
 ) -> None:
-    """Whatever the checkout, a statement or the connection's cleanup takes, the caller has
-    `Unreadable` within the limit, never the pool's own 30 s timeout. The read's own cleanup
-    may end after that, and closes every connection it opened. The same engine then reads."""
-    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", LIMIT)
-    monkeypatch.setattr(_Slow, "late", [LIMIT * 2] if held.startswith("late") else [])
-    opened: list[_Slow] = []
-    if held == "full pool":
-        engine = build_test_engine(db_preflight.url, db_schema, pool_size=1, max_overflow=0)
-    else:
-        engine = build_test_engine(db_preflight.url, db_schema, poolclass=NullPool)
-        # Most of the limit: the database is still told to give up on the blocked statement
-        # before the caller's limit, on what is left once the connection is in hand.
-        checkout = LIMIT * 3 / 4 if "slow checkout" in held else 0
+    """The switch's table is locked `ACCESS EXCLUSIVE` by another transaction, or the
+    workspace read sleeps in the database: the database ends the statement at the limit
+    (`57014`, a statement timeout) and the decision is retryable `Unreadable`. The caller's
+    factory is bound to its open transaction, which holds a write not yet committed, so the
+    read ran on the pool's one other connection. That connection comes back with its own
+    statement limit, the next decision on the same pool reads, and the caller writes again
+    and commits both."""
+    monkeypatch.setattr(place_decision, "SWITCH_STATEMENT_TIMEOUT_MS", LIMIT_MS)
+    engine = cast("AsyncEngine", committing_sessionmaker.kw["bind"])
+    first = await make_tenant(db_session)
+    before = await _connection_state(engine)
+    read = place_decision.spaces_on
+    ended: list[object] = []
 
-        async def slow(*args: Any, **kwargs: Any) -> object:
-            await asyncio.sleep(checkout)
-            opened.append(await asyncpg.connect(*args, connection_class=_Slow, **kwargs))
-            return opened[-1]
+    async def watched(session: AsyncSession, tenant_id: uuid.UUID) -> bool:
+        try:
+            return await read(session, tenant_id)
+        except DBAPIError as err:
+            ended.append(getattr(err.orig, "sqlstate", None))
+            raise
 
-        _connecting(engine, slow)
-    if "blocked" in held:
-        await _lock(locker)
+    monkeypatch.setattr(place_decision, "spaces_on", watched)
+    with _sleeping_in(engine, "tenants") if held == "statement sleeps" else nullcontext():
+        if held == "table locked":
+            await _lock(locker)
+        async with asyncio.timeout(5):  # a guard only: the database ends it at the limit
+            found = await _decide(db_session_factory, world.turn)
+    await locker.rollback()
+
+    assert found == Unreadable(world.turn, OPERATION, "switch", retryable=True)
+    assert ended == ["57014"], ended
+    assert await _connection_state(engine) == before
+    assert await _decide(db_session_factory, world.turn) == Off(world.turn, OPERATION)
+    second = await make_tenant(db_session)
+    await db_session.commit()
+    async with committing_sessionmaker() as s:
+        kept = await s.scalars(select(Tenant.id).where(Tenant.id.in_([first.id, second.id])))
+        assert set(kept) == {first.id, second.id}
+
+
+async def test_a_full_pool_is_unreadable_at_the_pool_s_timeout_and_the_next_read_recovers(
+    world: World, db_preflight: DatabasePreflight, db_schema: str
+) -> None:
+    """No connection comes free before the pool's own timeout: `Unreadable`, never Off. Once
+    one is free, the same pool reads."""
+    engine = build_test_engine(
+        db_preflight.url, db_schema, pool_size=1, max_overflow=0, pool_timeout=0.05
+    )
     sessions = async_sessionmaker(engine)
     try:
-        async with AsyncExitStack() as stack:
-            if held == "full pool":
-                await stack.enter_async_context(engine.connect())
-            started = time.monotonic()
-            with capture_logs() as logs:
-                found = await _decide(sessions, world.turn)
-            elapsed = time.monotonic() - started
-        await locker.rollback()
-        assert found == Unreadable(world.turn, OPERATION, "switch", retryable=True)
-        assert elapsed < LIMIT + NOISE, elapsed
-        if "blocked" in held:
-            failed = [
-                e["error_type"] for e in logs if e["event"] == "place_decision.switch_unreadable"
-            ]
-            assert failed == ["DBAPIError"], "the database gave up first, not the caller"
-        await _settled()
-        assert all(c.is_closed() for c in opened), "the read closed what it opened"
-        assert await _decide(sessions, world.turn) == Off(world.turn, OPERATION)
-        await _settled()
+        async with engine.connect():
+            found = await _decide(sessions, world.turn)
+        again = await _decide(sessions, world.turn)
     finally:
         await engine.dispose()
+    assert found == Unreadable(world.turn, OPERATION, "switch", retryable=True)
+    assert again == Off(world.turn, OPERATION)
 
 
-class _Relay:
-    """A TCP relay in front of the database that stops answering, as a network does when it
-    breaks, once a client sends `cut`, until `going` is set again. Stopped, it holds every
-    connection open and forwards nothing, a driver's request to cancel a statement too."""
-
-    def __init__(self, upstream: tuple[str, int], cut: bytes) -> None:
-        self.upstream = upstream
-        self.cut: bytes | None = cut
-        self.going = asyncio.Event()
-        self.going.set()
-        self.pipes: set[asyncio.Task[None]] = set()
-
-    async def __aenter__(self) -> tuple[str, int]:
-        self.server = await asyncio.start_server(self._client, "127.0.0.1", 0)
-        return self.server.sockets[0].getsockname()[:2]
-
-    async def __aexit__(self, *_: object) -> None:
-        self.going.set()
-        self.server.close()
-        for pipe in self.pipes:
-            pipe.cancel()
-        await asyncio.gather(*self.pipes, return_exceptions=True)
-
-    async def _client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        await self.going.wait()
-        up_reader, up_writer = await asyncio.open_connection(*self.upstream)
-        for source, sink, watch in ((reader, up_writer, True), (up_reader, writer, False)):
-            pipe = asyncio.create_task(self._pipe(source, sink, watch))
-            self.pipes.add(pipe)
-            pipe.add_done_callback(self.pipes.discard)
-
-    async def _pipe(
-        self, source: asyncio.StreamReader, sink: asyncio.StreamWriter, watch: bool
-    ) -> None:
-        try:
-            while data := await source.read(65536):
-                if watch and self.cut is not None and self.cut in data:
-                    self.cut = None
-                    self.going.clear()
-                await self.going.wait()
-                sink.write(data)
-                await sink.drain()
-        except OSError:
-            pass
-        finally:
-            sink.close()
-
-
-@pytest.mark.parametrize("ended_by", ["the read itself", "shutdown"])
-async def test_a_read_the_database_stops_answering_frees_its_connection_and_nothing_is_left(
-    world: World,
-    db_preflight: DatabasePreflight,
-    db_schema: str,
-    monkeypatch: pytest.MonkeyPatch,
-    ended_by: str,
-) -> None:
-    """The network breaks with the read's first statement on the wire, and nothing gets
-    through, a request to cancel it neither. The caller has `Unreadable` within the limit.
-    The read is ended without waiting on the database, past the grace or at shutdown: the
-    pool's only connection is free again and no read is left. Once the network is back, the
-    next read recovers."""
-    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", LIMIT)
-    monkeypatch.setattr(place_decision, "SWITCH_READ_GRACE", GRACE, raising=False)
-    url = make_url(db_preflight.url)
-    relay = _Relay((url.host or "", url.port or 5432), b"statement_timeout")
-    engine = build_test_engine(
-        db_preflight.url, db_schema, pool_size=1, max_overflow=0, pool_pre_ping=True
-    )
-    async with relay as (host, port):
-
-        def through(_dialect: Any, _record: Any, _args: Any, params: dict[str, Any]) -> None:
-            params.update(host=host, port=port)
-
-        event.listen(engine.sync_engine, "do_connect", through)
-        sessions = async_sessionmaker(engine)
-        try:
-            async with engine.connect() as warm:  # the pool's one connection, open and idle
-                await warm.execute(text("SELECT 1"))
-            started = time.monotonic()
-            found = await _decide(sessions, world.turn)
-            elapsed = time.monotonic() - started
-            assert found == Unreadable(world.turn, OPERATION, "switch", retryable=True)
-            assert elapsed < LIMIT + NOISE, elapsed
-            if ended_by == "shutdown":
-                await place_decision.end_switch_reads()
-                assert time.monotonic() - started < LIMIT + NOISE * 2, "shutdown waited"
-            else:
-                await asyncio.sleep(GRACE)
-                async with asyncio.timeout(NOISE * 3):
-                    while _reads():
-                        await asyncio.sleep(0.01)
-            assert not _reads(), "a read is left"
-            assert engine.pool.checkedout() == 0, "the read still holds the pool's connection"
-            relay.going.set()
-            assert await _decide(sessions, world.turn) == Off(world.turn, OPERATION)
-        finally:
-            relay.going.set()
-            await _settled()
-            await engine.dispose()
-
-
-async def test_a_failed_cleanup_after_the_answer_is_logged_and_never_raised(
+async def test_a_switch_read_whose_session_fails_as_it_ends_is_unreadable(
     world: World, committing_sessionmaker: Sessions, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The read's session fails as it closes, after the switch was read: the caller has its
-    answer, and the failure is logged by its type."""
+    """The read's session fails as it closes, after the switch was read: the read failed, so
+    the decision is retryable `Unreadable`, logged by the failure's type and never raised."""
     close = AsyncSession.close
 
     async def failing(self: AsyncSession) -> None:
@@ -968,50 +882,11 @@ async def test_a_failed_cleanup_after_the_answer_is_logged_and_never_raised(
     monkeypatch.setattr(AsyncSession, "close", failing)
     with capture_logs() as logs:
         found = await _decide(committing_sessionmaker, world.turn)
-        await _settled()
     monkeypatch.undo()
-    assert found == Off(world.turn, OPERATION)
+    assert found == Unreadable(world.turn, OPERATION, "switch", retryable=True)
     assert [e.get("error_type") for e in logs if e["event"].startswith("place_decision.")] == [
         "OSError"
     ]
-
-
-async def test_a_failed_switch_read_leaves_the_caller_s_open_write_to_commit(
-    world: World,
-    committing_sessionmaker: Sessions,
-    db_session: AsyncSession,
-    db_session_factory: Sessions,
-    locker: AsyncSession,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The caller's factory is bound to its own open transaction, which holds a write not yet
-    committed. The switch's table is locked and its first statement is slow, so the read's
-    time runs out during its second: the decision is `Unreadable`, and the caller's
-    transaction is untouched. It writes again and commits both; the next read recovers."""
-    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", LIMIT)
-    first = await make_tenant(db_session)
-    read_tenant = tenants.get_tenant
-
-    async def slow_tenant(session: AsyncSession, tenant_id: uuid.UUID) -> Any:
-        await asyncio.sleep(LIMIT / 2)
-        return await read_tenant(session, tenant_id)
-
-    monkeypatch.setattr(tenants, "get_tenant", slow_tenant)
-    await _lock(locker)
-    with statements(cast("AsyncEngine", committing_sessionmaker.kw["bind"])) as seen:
-        found = await _decide(db_session_factory, world.turn)
-    await locker.rollback()
-    assert found == Unreadable(world.turn, OPERATION, "switch", retryable=True)
-    assert any(FeatureValue.__tablename__ in statement for statement in seen), "it was blocked"
-
-    second = await make_tenant(db_session)
-    await db_session.commit()
-    async with committing_sessionmaker() as s:
-        kept = await s.scalars(select(Tenant.id).where(Tenant.id.in_([first.id, second.id])))
-        assert set(kept) == {first.id, second.id}
-    monkeypatch.undo()
-    assert await _decide(db_session_factory, world.turn) == Off(world.turn, OPERATION)
-    await _settled()
 
 
 async def test_a_caller_cancelled_mid_read_is_cancelled_and_the_next_read_recovers(
@@ -1023,7 +898,7 @@ async def test_a_caller_cancelled_mid_read_is_cancelled_and_the_next_read_recove
     """Cancelling the caller is not a failed read: it is never swallowed into a decision.
     The limit is long so the read is still waiting when the test cancels it; it is never
     waited out."""
-    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", 30.0)
+    monkeypatch.setattr(place_decision, "SWITCH_STATEMENT_TIMEOUT_MS", 30_000)
     await _lock(locker)
     reading = asyncio.create_task(_decide(committing_sessionmaker, world.turn))
     async with asyncio.timeout(5):  # until the read waits on the lock

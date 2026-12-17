@@ -560,15 +560,16 @@ def test_an_operation_is_named_as_the_agent_mounts_it() -> None:
     assert (listing.tool, listing.listing) == (None, True)
 
 
-@pytest.mark.parametrize("failure", ["no time", "driver refusal"])
+@pytest.mark.parametrize("failure", ["statement timeout", "driver refusal"])
 async def test_a_failed_switch_read_signs_a_person_s_discord_room_contained_and_drops_the_mark(
     db_session_factory: async_sessionmaker[AsyncSession],
     audience_mode: list[str],
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
-    """Every read of the switch fails: there is no time at all, or the driver refuses the
-    connection with an error of its own (no primary server during a failover). Off is never
+    """Every read of the switch fails: the database ends a statement of it at the limit, or
+    the driver refuses the connection with an error of its own (no primary server during a
+    failover). Off is never
     inferred from that: a room, marked or not, and a DM are `contained`, and nothing else of
     the claims changes. The next call reads again and signs as before."""
     person = await _person(db_session_factory)
@@ -582,9 +583,14 @@ async def test_a_failed_switch_read_signs_a_person_s_discord_room_contained_and_
     async def refused(*_: object) -> bool:
         raise asyncpg.TargetServerAttributeNotMatched("no primary server")
 
+    async def slow(session: AsyncSession, _tenant_id: uuid.UUID) -> bool:
+        await session.execute(text("SELECT pg_sleep(1)"))
+        return False
+
     with monkeypatch.context() as failing:
-        if failure == "no time":
-            failing.setattr(place_decision, "SWITCH_READ_LIMIT", 0.0)
+        if failure == "statement timeout":
+            failing.setattr(place_decision, "SWITCH_STATEMENT_TIMEOUT_MS", 20)
+            failing.setattr(place_decision, "spaces_on", slow)
         else:
             failing.setattr(place_decision, "spaces_on", refused)
         failed = {token: await _signed_calls(db_session_factory, token) for token in (room, dm)}
@@ -607,7 +613,11 @@ async def test_a_turn_that_is_not_a_person_s_own_running_one_reads_no_switch(
     person = await _person(db_session_factory)
     await _spaces(db_session_factory, person, "on")
     token, _ = await _chat_session(db_session_factory, person, "chan-1", human=False)
-    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", 0.0)
+
+    async def refused(*_: object) -> bool:
+        raise asyncpg.TargetServerAttributeNotMatched("no primary server")
+
+    monkeypatch.setattr(place_decision, "spaces_on", refused)
     assert await _room(db_session_factory, token) == ["team"]
 
 
@@ -629,7 +639,6 @@ async def test_the_decision_is_of_the_turn_that_holds_the_session_now(
             await _start_turn(db, person, "chan-1", grant="g-1", message="msg-b", human=False)
         return await read(session, tenant_id)
 
-    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", 5.0)  # the move is not timed
     monkeypatch.setattr(place_decision, "spaces_on", moved_while_read)
     during = await _room(db_session_factory, token)
     assert (during, await _room(db_session_factory, token)) == (["team"], ["narrow"])

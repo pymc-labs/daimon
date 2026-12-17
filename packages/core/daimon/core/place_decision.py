@@ -4,8 +4,8 @@
 the decision needs:
 
 - `Off`: the switch is Off or Report only (`shadow`), or was never set. The caller keeps
-  today's behaviour. It costs one read of the switch, waited for no longer than
-  `SWITCH_READ_LIMIT`, and nothing else.
+  today's behaviour. It costs one read of the switch, whose statements the database ends
+  after `SWITCH_STATEMENT_TIMEOUT_MS` each, and nothing else.
 - `Placed`: Daimon knows where the answer goes and who reads it there: a private place, a
   place in a Space, or a place outside every Space.
 - `Unplaced`: no destination Daimon can stand behind. Either that is established (a held call
@@ -29,14 +29,13 @@ record made by hand is only a value: nothing accepts one as permission.
 
 from __future__ import annotations
 
-import asyncio
 import uuid
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Final, Literal, Protocol
+from typing import Any, Final, Literal
 
 import structlog
 from daimon.core import spaces
@@ -68,16 +67,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionm
 
 log = structlog.get_logger(__name__)
 
-SWITCH_READ_LIMIT: Final = 0.25
-"""Seconds a caller waits for one read of the switch, from asking the pool for a connection
-to the last row. An engineering limit to be measured in production, not a setting: past it
-the decision is `Unreadable`."""
-
-SWITCH_READ_GRACE: Final = 1.0
-"""Seconds past `SWITCH_READ_LIMIT` a switch read may keep its connection. The database ends
-the read's statements by the limit, so a read still out after this has not heard from it: its
-connection is terminated at once and the read ends. An engineering limit to be measured in
-production, not a setting."""
+#: Each switch statement's limit, lock waits included. An engineering limit to measure.
+SWITCH_STATEMENT_TIMEOUT_MS: Final = 250
 
 
 class Unknown(StrEnum):
@@ -286,10 +277,10 @@ async def decide_operation(
     *,
     clock: Callable[[], datetime],
 ) -> PlaceDecision:
-    """The one decision for `operation` by `caller`. The switch is read once, within
-    `SWITCH_READ_LIMIT`; only On reads more, in a snapshot of its own. Both read on
-    connections of their own (`_own_factory`). Any failure of a read is `Unreadable`, never Off;
-    a cancelled caller is cancelled."""
+    """The one decision for `operation` by `caller`. The switch is read once; only On reads
+    more, in a snapshot of its own. Both read on connections of their own (`_own_factory`).
+    Any failure of a read, its checkout and cleanup included, is `Unreadable`, never Off; a
+    cancelled caller is cancelled."""
     own = _own_factory(sessions)
     try:
         on = await _switch_on(own, caller.tenant_id)
@@ -320,91 +311,12 @@ def _own_factory(sessions: async_sessionmaker[AsyncSession]) -> async_sessionmak
 
 
 async def _switch_on(sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> bool:
-    """Whether the switch is On. The caller waits for the read until `SWITCH_READ_LIMIT` has
-    passed, whatever the checkout, a statement or the connection's cleanup takes, and is
-    never held by the read's end. Cancelling the caller does not cancel the read."""
-    read = _SwitchRead(sessions, tenant_id)
-    async with asyncio.timeout_at(read.deadline):
-        return await asyncio.shield(read.answer)
-
-
-class _Wire(Protocol):
-    def terminate(self) -> None:
-        """Close the connection now, without waiting for the database."""
-
-
-class _SwitchRead:
-    """One read of the switch, on a connection of its own, that ends by itself. Nothing
-    cancels a statement of it from this side, which would leave the driver waiting on the
-    database to acknowledge that: the database is told to end each statement by the limit.
-    A read still out `SWITCH_READ_GRACE` later has not heard from the database, and `end`
-    terminates its connection. `_READS` holds every read until it ends."""
-
-    __slots__ = ("_timer", "answer", "deadline", "task", "wire")
-
-    def __init__(self, sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> None:
-        loop = asyncio.get_running_loop()
-        self.deadline = loop.time() + SWITCH_READ_LIMIT
-        self.answer: asyncio.Future[bool] = loop.create_future()
-        self.wire: _Wire | None = None
-        self.task = loop.create_task(self._run(sessions, tenant_id))
-        self._timer = loop.call_at(self.deadline + SWITCH_READ_GRACE, self.end)
-        _READS.add(self)
-        self.task.add_done_callback(self._ended)
-
-    async def _run(self, sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> None:
-        """Once the connection is in hand, the database is told to give up on each of the two
-        statements after a third of the time left. The answer is handed over before the
-        session is closed."""
-        session = sessions()
-        try:
-            connection = await session.connection()
-            self.wire = (await connection.get_raw_connection()).driver_connection
-            third = int((self.deadline - asyncio.get_running_loop().time()) * 1000 / 3)
-            await session.execute(text(f"SET LOCAL statement_timeout = {max(1, third)}"))
-            self.answer.set_result(await spaces_on(session, tenant_id))
-        except Exception as err:  # boundary: the caller reports it, while it still waits
-            self.answer.set_exception(err)
-        finally:
-            try:
-                await session.close()
-            except Exception as err:  # boundary: the end of a read is reported, never raised
-                log.warning("place_decision.switch_cleanup_failed", error_type=type(err).__name__)
-
-    def end(self) -> None:
-        """End the read now, without waiting on the database. With its connection in hand,
-        the connection is terminated: whatever the read waits on fails at once, and the read
-        ends as on any failure, handing the connection back. Before that, the checkout is
-        cancelled, which ends a wait for the pool or a connection being opened at once. The
-        pool's own check of a pooled connection (`pool_pre_ping`) the read cannot reach: a
-        checkout cancelled there ends when the driver hears back about the cancel."""
-        if self.wire is not None:
-            self.wire.terminate()
-        else:
-            self.task.cancel()
-
-    def _ended(self, _task: asyncio.Task[None]) -> None:
-        self._timer.cancel()
-        _READS.discard(self)
-        if not self.answer.done():
-            self.answer.set_exception(ConnectionAbortedError("the switch read was ended"))
-        if not self.answer.cancelled():
-            self.answer.exception()  # the caller's to report; it may have stopped waiting
-
-
-_READS: Final[set[_SwitchRead]] = set()
-
-
-async def end_switch_reads() -> None:
-    """End every switch read still out, as the process shuts down, and wait for them for up
-    to `SWITCH_READ_GRACE`. A read still out after that is logged."""
-    reads = tuple(_READS)
-    for read in reads:
-        read.end()
-    if reads:
-        await asyncio.wait([r.task for r in reads], timeout=SWITCH_READ_GRACE)
-    if _READS:
-        log.warning("place_decision.switch_reads_left", count=len(_READS))
+    """Whether the switch is On, read in a transaction of its own that ends before the answer
+    is returned. The database ends each statement after `SWITCH_STATEMENT_TIMEOUT_MS`; `SET
+    LOCAL` ends with the transaction, so the connection goes back to the pool as it came."""
+    async with sessions() as session, session.begin():
+        await session.execute(text(f"SET LOCAL statement_timeout = {SWITCH_STATEMENT_TIMEOUT_MS}"))
+        return await spaces_on(session, tenant_id)
 
 
 @asynccontextmanager
@@ -586,8 +498,7 @@ async def _asker_discord(session: AsyncSession, caller: CallPlace) -> str | None
 __all__ = [
     "NO_ROOM_FACTS",
     "ROOM_READERS_UNKNOWN",
-    "SWITCH_READ_GRACE",
-    "SWITCH_READ_LIMIT",
+    "SWITCH_STATEMENT_TIMEOUT_MS",
     "Complete",
     "Destination",
     "History",
@@ -606,7 +517,6 @@ __all__ = [
     "Unplaced",
     "Unreadable",
     "decide_operation",
-    "end_switch_reads",
     "room_facts_for",
     "rule_for",
 ]

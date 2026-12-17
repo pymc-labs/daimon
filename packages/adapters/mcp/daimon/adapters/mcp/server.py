@@ -167,7 +167,6 @@ from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.observability import init_sentry
 from daimon.core.operator_tokens import scope_tag
 from daimon.core.ops_events import drain_ops_events
-from daimon.core.place_decision import end_switch_reads
 from daimon.core.runtime_health import current_turn_counts, runtime_health
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.stores.agent_avatars import get_avatar_by_token
@@ -500,7 +499,6 @@ def create_mcp_app(
             try:
                 pass
             finally:
-                await end_switch_reads()
                 await identity_middleware.drain_audit()
                 await drain_ops_events()
                 await slack_http.close()
