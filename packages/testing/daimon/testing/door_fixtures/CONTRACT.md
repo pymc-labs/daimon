@@ -608,9 +608,10 @@ None of this is in Daimon yet. Each item lands with a written change to this fil
   - The caller's email only with imported evidence that passes section 3's rule, else two
     nulls; `github_id` null; `reader_emails` null.
   - Each Space's real settings for this server and the asker's standing, `policy_rev` as
-    decided, `public_only` only for chat history whose rooms and exclusions it established
-    (`closed` otherwise, empty or unavailable history included), every explicit exclusion in
-    `closed_threads` even when the chat platform no longer lists it, `own` from the asker's real
+    decided, `public_only` for established Discord history with authorized rooms and known
+    exclusions; `closed` otherwise, including empty and unavailable history. Preserve
+    limited-parent and limited-thread exclusions even without current metadata, and every explicit
+    exclusion in `closed_threads`. `own` comes from the asker's real
     direct-message decision (null when the route does not take part or the comparison failed),
     and `private_coverage` chosen `unsupported`, then `unlinked`, then `stale`, else `checked`.
     Member standing takes precedence when membership and guest access both apply. A guest's
@@ -627,8 +628,10 @@ None of this is in Daimon yet. Each item lands with a written change to this fil
 - **Approval cards.** The card a person presses for a write, its limits and plain words, and the
   refusals before any card (`card/`).
 - **Answers.** Record a write before returning its receipt; after a lost answer, never repeat
-  the write blindly. Read `daimon/outcome` and `daimon/link` on a write's answer. Check release
-  authority before consuming `daimon/withheld`, then remove that mark before showing the answer.
+  the write blindly. Read `daimon/outcome` and `daimon/link` on a write's answer. Recompute
+  authority before releasing every read, including one without withholding metadata; discard a
+  changed answer in full. Check release authority before consuming `daimon/withheld`, then remove
+  that mark before showing the answer.
   A private offer starts a freshly authorized answer.
 - **Every reader's email.** Whether Daimon collects and sends the verified addresses of everyone
   who can read an answer is not decided. Its form is reserved as `reader_emails` (section 3);

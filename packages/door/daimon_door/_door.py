@@ -315,7 +315,7 @@ class Door:
         meta = cast("Mapping[str, object]", meta)
         document = self._document(identity, meta)
         # A write never reads `params.arguments`: the signed string replaces it.
-        approved = self._admitted(tool, document, meta)
+        approved = self._admitted(tool, document, lambda: meta.get(ARGUMENTS_KEY))
         if approved is None:
             return Call(tool, document, _own_arguments(params))
         text, arguments = approved
@@ -331,7 +331,7 @@ class Door:
         arguments are freshly parsed from the signed string."""
         if not isinstance(cast("object", call), Call) or call.tool != tool:
             raise Refused("different_call", "the call was verified for another tool")
-        approved = self._admitted(tool, call.document, call.signed_arguments)
+        approved = self._admitted(tool, call.document, lambda: call.signed_arguments)
         if approved is None:
             return call
         text, arguments = approved
@@ -351,11 +351,11 @@ class Door:
         return read_document(text)
 
     def _admitted(
-        self, tool: str, document: Document, signed: object
+        self, tool: str, document: Document, signed_arguments: Callable[[], object]
     ) -> tuple[str, dict[str, JsonValue]] | None:
         """Whether `document` authorizes running `tool` on this server: for this server, in a
         place Daimon could read, the operation of the tool's registered kind, a write a person
-        must approve approved on a card, and a write's `signed` arguments string the one its
+        must approve approved on a card, and a write's signed arguments string the one its
         `op` signs (CONTRACT sections 4 and 5). A write gives that string and it parsed; a read
         gives None. The one check of the operation: `Door.call` and `Door.recheck` both make
         it."""
@@ -378,10 +378,7 @@ class Door:
                     raise Refused(
                         "needs_a_card", "this change needs a person to ask for it in chat"
                     )
-                if isinstance(signed, Mapping):
-                    meta = cast("Mapping[str, object]", signed)
-                    signed = meta.get(ARGUMENTS_KEY)
-                return self._approved(tool, write.op, signed)
+                return self._approved(tool, write.op, signed_arguments())
 
     def _approved(self, tool: str, op: str, text: object) -> tuple[str, dict[str, JsonValue]]:
         """`text`, the `daimon/arguments` string a write's `op` signs for this server and tool,

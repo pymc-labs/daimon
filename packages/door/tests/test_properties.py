@@ -1839,6 +1839,17 @@ RECHECK: dict[str, tuple[Callable[[], tuple[Door, object, object]], Code | None]
         ),
         "different_call",
     ),
+    "signed-arguments-not-a-string": (
+        lambda: (
+            door(),
+            dataclasses.replace(
+                _verified(WRITE, "records_add", **{"daimon/arguments": '{"n":1}'}),
+                signed_arguments={"daimon/arguments": '{"n":1}'},
+            ),
+            "records_add",
+        ),
+        "different_call",
+    ),
     "another-servers-door": (
         lambda: (
             Door(

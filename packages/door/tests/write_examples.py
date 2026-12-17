@@ -615,19 +615,10 @@ def written() -> dict[str, str]:
 
 
 def written_sums() -> str:
-    """The frozen contract, cards and erasure examples in sha256sum format."""
-    names = (
-        "CONTRACT.md",
-        "card/confirmation-card.json",
-        "card/dropped-read.json",
-        "card/personal-write-refused.json",
-        "card/result-link.json",
-        "erasure-erase.json",
-        "erasure-preview.json",
-    )
-    return "".join(
-        f"{hashlib.sha256((FOLDER / name).read_bytes()).hexdigest()}  {name}\n" for name in names
-    )
+    """Revise the contract hash; preserve the independent freezes of cards and erasure."""
+    lines = (FOLDER / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    contract = f"{hashlib.sha256((FOLDER / 'CONTRACT.md').read_bytes()).hexdigest()}  CONTRACT.md"
+    return "\n".join(contract if line.endswith("  CONTRACT.md") else line for line in lines) + "\n"
 
 
 if __name__ == "__main__":
