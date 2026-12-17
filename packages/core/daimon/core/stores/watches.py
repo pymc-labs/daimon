@@ -852,11 +852,27 @@ async def record_delivery_session(
     return stored == session_id
 
 
-async def watch_seed(
+@dataclass(frozen=True)
+class WatchRun:
+    """A watch that still runs the wake its firing queued, and that firing."""
+
+    watch: WatchRow
+    firing: WatchFiringRow
+
+
+async def watch_runs(
     session: AsyncSession, wake: TaskContinuationRow, *, now: datetime
-) -> str | None:
-    """Recheck registration on every dispatch. Live policy/spend is checked by admission.
-    Raises `WatchFeatureUnreadable` when the feature read fails; the caller retries."""
+) -> WatchRun | None:
+    """The watch whose firing queued `wake`, while its registration still runs it, or None.
+
+    Checked on every dispatch and every relayed call of a report: the watch is active,
+    unexpired and enabled; the wake's reason fits the watch's delivery; the wake's workspace,
+    owner, platform, room, agent and thread are the watch's (a new-thread fire's own thread
+    included); the workspace is ready; the owner is still the account that registered it;
+    the firing is of the watch's current revision and not older than a week; its source is
+    still live; a thread watch's conversation is still its live session; and the firing
+    holds at most 20 events. Live policy and spend are checked by admission. Raises
+    `WatchFeatureUnreadable` when the feature read fails; the caller retries."""
     firing = await get_firing(session, wake.idempotency_key)
     if firing is None:
         return None
@@ -954,6 +970,18 @@ async def watch_seed(
             return None
     if len(firing.events) > 20:
         return None
+    return WatchRun(watch, firing)
+
+
+async def watch_seed(
+    session: AsyncSession, wake: TaskContinuationRow, *, now: datetime
+) -> str | None:
+    """The opening text of the turn `wake` runs, while its watch still runs it (`watch_runs`),
+    or None. Raises `WatchFeatureUnreadable` when the feature read fails; the caller retries."""
+    run = await watch_runs(session, wake, now=now)
+    if run is None:
+        return None
+    watch, firing = run.watch, run.firing
     # Quote-heavy payloads escape again here; keep the newest events within the
     # seed bound and count the oldest as omitted rather than dropping the report.
     events, omitted = list(firing.events), firing.omitted
