@@ -134,7 +134,8 @@ guarantees are in the
   row's `max_tool_calls` and `deadline_s`. Routines do not run on it.
   Daimon's page-reading tool is available.
 - **Connectors.** The agent's own connectors run through Daimon's relay, with
-  the person's sign-in; the harness never sees it. A server with a
+  the person's sign-in, and `github` with App tokens for that reply. The harness
+  never sees either. A server with a
   `credential_ref` keeps the operator's own credential and is called directly.
   Outside a shared thread, the harness asks the person about `ask` rules itself;
   Daimon trusts the operator's harness to have asked and runs the call.

@@ -147,9 +147,9 @@ Memory settings show as needing setup.
   credential for that reply only, and the provider never sees a sign-in. Each tool keeps the
   agent's permission. Sign-ins and pasted tokens keep working after a switch,
   except one made before this release for an agent on Claude, which needs one
-  last Reconnect. On OpenAI and Gemini, `github` reaches the agent's repositories
-  with App tokens for that reply. Self-hosted agents get the others, and their
-  harness asks before an `ask` tool.
+  last Reconnect. `github` reaches the agent's repositories with App tokens for
+  that reply. Self-hosted agents get them too, and their harness asks before an
+  `ask` tool.
   The provider receives what the connectors return; turn the
   `mcp_connector_relay` feature off to keep them out.
 - **Keys.** The agent's saved keys go with it as a `.env` file at
