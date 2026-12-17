@@ -1,29 +1,22 @@
-"""An operator's deployment names; no public model catalogue is consulted."""
+"""Self-hosted models are open: any well-formed id; the host decides which are offered."""
 
 from mux.contracts.ids import ModelRef, Provider, Scope
 from mux.contracts.resources import ModelAdmission, ModelInfo
+from mux.profiles import valid_model_id
 
 
 class SelfHostedModels:
-    def __init__(self, deployments: tuple[str, ...]) -> None:
-        if not deployments or any(not name.strip() for name in deployments):
-            raise ValueError("at least one deployment name is required")
-        self._deployments = deployments
+    def __init__(self, model: str | None = None) -> None:
+        self._model = model
 
     async def list(self, scope: Scope, provider: Provider) -> tuple[ModelInfo, ...]:
-        return (
-            tuple(
-                ModelInfo(model=ModelRef(provider="selfhosted", id=name))
-                for name in self._deployments
-            )
-            if provider == "selfhosted"
-            else ()
-        )
+        """The admitted model only: the catalog of what a harness offers is the host's."""
+        if provider != "selfhosted" or self._model is None:
+            return ()
+        return (ModelInfo(model=ModelRef(provider="selfhosted", id=self._model)),)
 
     async def validate(self, scope: Scope, model: ModelRef) -> ModelAdmission:
-        allowed = (
-            model.provider == "selfhosted" and model.id in self._deployments and not model.options
-        )
+        allowed = model.provider == "selfhosted" and valid_model_id(model.id) and not model.options
         return ModelAdmission(
-            model=model, admitted=allowed, reason=None if allowed else "deployment not configured"
+            model=model, admitted=allowed, reason=None if allowed else "model_id_invalid"
         )

@@ -214,7 +214,7 @@ async def setup(client, harness, **options):
         if harness.foundry
         else DirectTransport(client, base_url="https://harness", token="test-token")
     )
-    options.setdefault("deployment", "gpt-6-luna")
+    options.setdefault("model", "gpt-6-luna")
     driver = SelfHostedDriver(
         transport,
         account_scope_id="tenant",
@@ -412,19 +412,28 @@ async def test_usage_unavailable_stays_unknown_and_preserves_request_id():
         assert observations[0].id.endswith(":request:failed-request")
 
 
-async def test_models_only_admit_configured_deployment():
+async def test_models_admit_any_well_formed_selfhosted_id():
+    """Self-hosted is open: membership is the host's offer, the driver checks only the shape."""
     fake = Harness()
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
         driver, _ = await setup(client, fake)
-        assert (
-            await driver.models.validate(SCOPE, ModelRef(provider="selfhosted", id="gpt-6-luna"))
-        ).admitted
+        for model_id, admitted in (
+            ("gpt-6-luna", True),
+            ("openrouter/anthropic/claude-x", True),
+            ("Bad Provider/model", False),
+            ("with space", False),
+            ("x" * 201, False),
+        ):
+            result = await driver.models.validate(
+                SCOPE, ModelRef(provider="selfhosted", id=model_id)
+            )
+            assert result.admitted is admitted, f"{model_id!r} should be admitted={admitted}"
         assert not (
             await driver.models.validate(SCOPE, ModelRef(provider="openai", id="gpt-6-luna"))
-        ).admitted
-        assert not (
-            await driver.models.validate(SCOPE, ModelRef(provider="selfhosted", id="unknown"))
-        ).admitted
+        ).admitted, "another provider's model is never a self-hosted one"
+        assert [m.model.id for m in await driver.models.list(SCOPE, "selfhosted")] == [
+            "gpt-6-luna"
+        ], "the driver lists only the model it was given"
 
 
 async def test_unmatched_request_start_remains_pending_then_measured_revision_supersedes():
@@ -727,37 +736,15 @@ async def test_accepted_turn_with_lost_ack_replays_without_second_execution_or_c
 
 
 @pytest.mark.parametrize(
-    "override, deployment, expected",
-    [(None, None, "gpt-6-luna"), ("gpt-6-luna", "gpt-6-luna", "gpt-6-luna"), (None, "wrong", None)],
+    "override, expected", [(None, "gpt-6-luna"), ("other-model", "other-model")]
 )
-async def test_agent_deployment_is_honored_and_environment_mismatch_refuses(
-    override, deployment, expected
-):
-    from mux.errors import UnsupportedCapability
-
+async def test_turn_carries_admitted_model_over_record_default(override, expected):
+    """The host's admitted model wins; the record's model is only a default."""
     fake = Harness()
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
-        driver, session = await setup(client, fake, model=override, deployment=deployment)
-        resources = driver.agents
-        resources.value = resources.value.model_copy(
-            update={
-                "spec": resources.value.spec.model_copy(
-                    update={
-                        "model": ModelRef(
-                            provider="selfhosted",
-                            id="agent-deployment" if override else "gpt-6-luna",
-                        )
-                    }
-                )
-            }
-        )
-        if expected is None:
-            with pytest.raises(UnsupportedCapability, match="model_deployment_mismatch"):
-                await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
-            assert fake.executions == 0
-        else:
-            await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
-            assert fake.request["model"] == expected
+        driver, session = await setup(client, fake, model=override)
+        await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        assert fake.request["model"] == expected, "the turn should name the admitted model"
 
 
 async def test_multiple_message_deltas_and_snapshot_share_identity():

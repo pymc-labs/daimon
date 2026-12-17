@@ -20,7 +20,7 @@ from daimon.core.tenant_summary import ChannelSummary
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef, Provider
 from mux.contracts.profile import Effort
-from mux.profiles import PROFILES, backend_selection
+from mux.profiles import PROFILES, backend_profile
 from pydantic import BaseModel
 
 _FAST = "-fast"
@@ -47,7 +47,7 @@ def provider_efforts(provider: Provider) -> tuple[Effort, ...]:
     """
     if provider == DEFAULT_BACKEND or provider in NAMED_AGENT_BACKENDS:
         return ()
-    profile = PROFILES.get(backend_selection(provider).profile)
+    profile = PROFILES.get(backend_profile(provider))
     if profile is None:
         return ()
     return tuple(e for e in _EFFORT_ORDER if e in profile.effort_map)

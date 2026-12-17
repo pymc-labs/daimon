@@ -35,7 +35,7 @@ from mux.contracts.ids import Provider
 from mux.drivers.selfhosted import DirectTransport
 from mux.drivers.selfhosted.wire import ModelEntry, ModelsResponse
 from mux.errors import ProviderError
-from mux.profiles import selectable_models
+from mux.profiles import selectable_models, valid_model_id
 from mux.profiles.selfhosted import LOOP
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -48,7 +48,6 @@ CATALOG_TTL = timedelta(hours=6)
 
 _SELFHOSTED: Provider = LOOP.provider
 TOKEN_PREFIX = "DAIMON_SELFHOSTED__HARNESS_TOKEN_"
-_MODEL_ID = re.compile(r"[a-z0-9-]+/[^\s\x00-\x1f\x7f]+|[^\s\x00-\x1f\x7f/]+")
 _INPUT_KINDS = frozenset({"text", "image", "file", "audio", "video"})
 _INT_MAX = 2**31 - 1
 _MAX_RATE = Decimal(10**6)
@@ -60,11 +59,6 @@ class CatalogRefreshFailed(DaimonError):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
-
-
-def valid_model_id(value: str) -> bool:
-    """`<provider-id>/<upstream model id>` or a bare id, at most 200 characters."""
-    return len(value) <= 200 and _MODEL_ID.fullmatch(value) is not None
 
 
 def harness_origin(url: str) -> str:

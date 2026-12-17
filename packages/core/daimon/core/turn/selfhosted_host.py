@@ -159,7 +159,7 @@ def driver(
         environments=runtime.environments,
         authorization=runtime.authorization,
         binding_lookup=lookup,
-        deployment=runtime.model,
+        model=runtime.model,
         max_tool_calls=runtime.max_tool_calls,
         deadline_s=runtime.deadline_s,
         tools_resolver=runtime.tools_resolver,

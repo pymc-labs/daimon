@@ -62,7 +62,7 @@ from daimon.core.workflows.taint import catalog_of
 from daimon.core.workflows.validate import Grant, validate_spec
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
-from mux.profiles import PROVIDER_LABELS, backend_selection, selectable_models
+from mux.profiles import PROVIDER_LABELS, backend_profile, selectable_models
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -455,7 +455,7 @@ def _step_refusal(
     # A test run's turn refuses the one step instead (`ProviderLaneTurn`).
     granted = place.mode == "test" or node.builtins not in (None, "none")
     try:
-        require_explicit_execution(backend_selection(provider).profile, sandbox=granted)
+        require_explicit_execution(backend_profile(provider), sandbox=granted)
     except AdmissionDenied:
         return Refusal(
             "backend_unsupported",
@@ -543,7 +543,7 @@ def _provider_configured(tenant_id: uuid.UUID, provider: Provider) -> bool:
     unreadable manifest is left to the turn, which refuses it."""
     if provider not in DEFAULT_KEY_ENV or provider_key_present(provider):
         return True
-    profile = backend_selection(provider).profile
+    profile = backend_profile(provider)
     try:
         rows = manifest_rows()
     except ManifestUnreadable:

@@ -119,7 +119,6 @@ class SelfHostedEvents:
         sessions: SelfHostedSessions,
         *,
         model: str | None = None,
-        deployment: str | None = None,
         max_tool_calls: int = 100,
         deadline_s: float = 300,
         skill_resolver: SkillResolver | None = None,
@@ -127,7 +126,6 @@ class SelfHostedEvents:
         high_water: HighWater | None = None,
     ) -> None:
         self._c, self._sessions = context, sessions
-        self._deployment = deployment
         self._normalized: dict[ResourceRef, dict[int, Event]] = {}
         self.unresolved_turns: dict[ResourceRef, set[str]] = {}
         self._skill_resolver = skill_resolver
@@ -351,9 +349,8 @@ class SelfHostedEvents:
         if agent.spec.model.options or agent.spec.extensions:
             raise self._c.unsupported("agent_options_or_extensions")
         policy = agent_tool_policy(agent.spec)
+        # The host sends the admitted model; the record's own is only its default.
         model = self._model or agent.spec.model.id
-        if self._deployment is not None and model != self._deployment:
-            raise self._c.unsupported("model_deployment_mismatch")
         parts: list[wire.Part] = []
         for part in message.content:
             if isinstance(part, TextPart):

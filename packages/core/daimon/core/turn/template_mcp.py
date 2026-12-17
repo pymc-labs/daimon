@@ -306,9 +306,9 @@ def lost_tools(agent: BetaManagedAgentsAgent, provider: Provider) -> tuple[str, 
     from anthropic.types.beta import BetaManagedAgentsMCPToolset
     from daimon.core.channel_backend import compatibility_missing, spec_compatibility_items
     from mux.contracts.config import DEFAULT_BACKEND
-    from mux.profiles import backend_selection, get_profile
+    from mux.profiles import backend_profile, get_profile
 
-    profile = get_profile(backend_selection(provider).profile)
+    profile = get_profile(backend_profile(provider))
     skills, mcps = spec_compatibility_items(agent)
     lost = [i.name for i in mcps if compatibility_missing(i, provider, profile)]
     if provider != DEFAULT_BACKEND:

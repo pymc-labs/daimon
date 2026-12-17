@@ -14,6 +14,7 @@ from mux.profiles import (
     MANAGED_AGENTS,
     PROFILES,
     backend_selection,
+    open_models,
     runnable_selection,
     selectable_models,
 )
@@ -109,8 +110,11 @@ def agent_catalog() -> tuple[AgentModel, ...]:
         if not name.endswith("-fast")
     ]
     for provider in PROVIDERS:
-        if provider == MANAGED_AGENTS.provider or not any(
-            profile.provider == provider for profile in PROFILES.values()
+        # An open backend's models are its host offer, never a static table.
+        if (
+            provider == MANAGED_AGENTS.provider
+            or not any(profile.provider == provider for profile in PROFILES.values())
+            or open_models(provider)
         ):
             continue
         selection = backend_selection(provider)

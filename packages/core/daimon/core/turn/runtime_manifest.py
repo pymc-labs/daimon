@@ -52,7 +52,7 @@ from mux.errors import InvalidConfig, MuxError, UnsupportedCapability
 from mux.profiles import (
     DAIMON_RECORD_PROVIDERS,
     PROFILES,
-    backend_selection,
+    backend_profile,
     get_profile,
     native_agent_tools,
 )
@@ -254,7 +254,7 @@ class SourceCapabilities(BaseModel):
 
     @model_validator(mode="after")
     def _unique(self) -> Self:
-        profile = get_profile(backend_selection(self.model.provider).profile)
+        profile = get_profile(backend_profile(self.model.provider))
         if (
             len({item.source.id for item in self.skills}) != len(self.skills)
             or len({item.target.id for item in self.skills}) != len(self.skills)
@@ -1275,7 +1275,7 @@ def _source_extension_obligation(
             model_id = native.model if isinstance(native.model, str) else native.model.id
             if model_id != native_target.model.id:
                 return ("source_definition",)
-            profile = get_profile(backend_selection(native_target.model.provider).profile)
+            profile = get_profile(backend_profile(native_target.model.provider))
             if any(
                 offered.namespace == extension.namespace and offered.version == extension.version
                 for offered in profile.extensions
@@ -1323,7 +1323,7 @@ def source_translations(source: BackendAgent, profile_id: str) -> tuple[Capabili
     if (
         spec is None
         or source.source is None
-        or profile_id == backend_selection(spec.model.provider).profile
+        or profile_id == backend_profile(spec.model.provider)
         or not translates_self_roster(profile_id)
     ):
         return ()
@@ -1465,7 +1465,7 @@ def classify_source_obligations(
     from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE, agent_tools
 
     translated = (
-        source_translations(source, backend_selection(target.model.provider).profile)
+        source_translations(source, backend_profile(target.model.provider))
         if target is not None
         else ()
     )
@@ -1503,7 +1503,7 @@ def classify_source_obligations(
                     and (obligation in drops or FINER_DROPS[obligation] in drops)
                 ):
                     missing.add(obligation)
-    profile = get_profile(backend_selection(spec.model.provider).profile)
+    profile = get_profile(backend_profile(spec.model.provider))
     tools_required = bool(
         spec.tools or any(item.value.get("tools") for item in spec.extensions or ())
     )
@@ -1710,7 +1710,7 @@ def preview_source_drops(
     from daimon.core.channel_backend import loss_names
 
     spec = source.effective_spec
-    profile = backend_selection(model.provider).profile
+    profile = backend_profile(model.provider)
     if (
         spec is None
         or source.source is None
@@ -1722,7 +1722,7 @@ def preview_source_drops(
         or model.options
     ):
         raise UnsupportedCapability(("source_context",), profile)
-    if profile == backend_selection(spec.model.provider).profile and not _host_supplies_tools(
+    if profile == backend_profile(spec.model.provider) and not _host_supplies_tools(
         source
     ):
         target = spec.model_copy(
@@ -2025,7 +2025,7 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
     if spec is None:
         raise UnsupportedCapability(("source_definition",), revision.profile)
     target = None
-    native = revision.profile == backend_selection(spec.model.provider).profile
+    native = revision.profile == backend_profile(spec.model.provider)
     # A Daimon record born on this profile runs there with no switch.
     born_native = setting is None and owned and native
     if born_native:

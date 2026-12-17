@@ -8,10 +8,18 @@ admission; the conformance suite is what moves a capability out of
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from mux.contracts.config import BackendConfig, ResolvedBackend, ThreadMode, resolve_default
+from mux.contracts.config import (
+    DEFAULT_BACKEND,
+    DEFAULT_PROFILES,
+    BackendConfig,
+    ResolvedBackend,
+    ThreadMode,
+    resolve_default,
+)
 from mux.contracts.errors import InvalidConfig
 from mux.contracts.ids import Provider
 from mux.contracts.profile import SUPPORTED, AccountingMode, Profile
@@ -230,6 +238,7 @@ __all__ = [
     "PACKAGE_MANAGERS",
     "PROFILES",
     "PROVIDER_LABELS",
+    "backend_profile",
     "carried_environment",
     "get_profile",
     "meters_cache_writes_for",
@@ -238,6 +247,8 @@ __all__ = [
     "network_effect",
     "neutral_catalog_profile_for",
     "accounting_mode_for",
+    "open_models",
+    "valid_model_id",
 ]
 
 
@@ -248,6 +259,8 @@ class BackendSelection:
     allowed_models: tuple[str, ...] | None = None
     # Allowed models admitted only while the host holds a current dated tariff.
     tariff_gated_models: tuple[str, ...] = ()
+    # No model of its own: any well-formed id runs; the host decides which are offered.
+    open_models: bool = False
 
 
 #: Control-plane hosts a provider's self-hosted environment worker dials; selfhosted brings its own.
@@ -270,8 +283,9 @@ _BACKEND_SELECTIONS: Mapping[Provider, BackendSelection] = {
         allowed_models=(ASTRA_MODEL, ASTRA_6_2_MODEL, ASTRA_6_3_MODEL, SOL_MODEL),
     ),
     "selfhosted": BackendSelection(
-        BackendConfig(backend="selfhosted", profile="selfhosted.loop", model="gpt-6.1-sol"),
+        BackendConfig(backend="selfhosted", profile="selfhosted.loop"),
         ("per_caller", "shared"),
+        open_models=True,
     ),
     "gemini": BackendSelection(
         BackendConfig(backend="gemini", profile="gemini.inline_reuse", model="gemini-3.8-flash"),
@@ -280,25 +294,50 @@ _BACKEND_SELECTIONS: Mapping[Provider, BackendSelection] = {
         tariff_gated_models=OPT_IN_MODELS,
     ),
 }
-RUNNABLE_PROFILES: frozenset[str] = frozenset(
-    profile
-    for selection in _BACKEND_SELECTIONS.values()
-    for profile in (resolve_default(selection.config).profile,)
-)
+_MODEL_ID = re.compile(r"[a-z0-9-]+/[^\s\x00-\x1f\x7f]+|[^\s\x00-\x1f\x7f/]+")
+
+
+def valid_model_id(value: str) -> bool:
+    """`<provider-id>/<upstream model id>` or a bare id, at most 200 characters."""
+    return len(value) <= 200 and _MODEL_ID.fullmatch(value) is not None
+
+
+def _declared(backend: Provider) -> BackendSelection:
+    try:
+        return _BACKEND_SELECTIONS[backend]
+    except KeyError:
+        raise InvalidConfig("unknown backend selection") from None
+
+
+def backend_profile(backend: Provider) -> str:
+    """The profile a selection on `backend` runs; unlike `backend_selection`, needs no model."""
+    config = _declared(backend).config
+    return config.profile or DEFAULT_PROFILES[config.backend or DEFAULT_BACKEND]
+
+
+def open_models(backend: Provider) -> bool:
+    """Whether `backend` runs any well-formed model id the host offers (no default model)."""
+    return _declared(backend).open_models
+
+
+RUNNABLE_PROFILES: frozenset[str] = frozenset(map(backend_profile, _BACKEND_SELECTIONS))
 
 
 def backend_selection(backend: Provider) -> ResolvedBackend:
-    """The supported admin selection; provider choices stay in the profile seam."""
-    try:
-        selection = _BACKEND_SELECTIONS[backend]
-    except KeyError:
-        raise InvalidConfig("unknown backend selection") from None
-    return resolve_default(selection.config)
+    """The supported admin selection; provider choices stay in the profile seam.
+
+    An open backend has no default model: `InvalidConfig("model_required")`.
+    """
+    return resolve_default(_declared(backend).config)
 
 
 def selectable_models(backend: Provider) -> tuple[str, ...]:
-    """The models an admin may select for an agent on `backend`, its default first."""
+    """The models an admin may select for an agent on `backend`, its default first.
+
+    None for an open backend: its models are the host's offer."""
     declared = _BACKEND_SELECTIONS[backend]
+    if declared.open_models:
+        return ()
     default = resolve_default(declared.config).model
     return tuple(
         dict.fromkeys(
@@ -315,14 +354,15 @@ def shared_threads_available(backend: Provider) -> bool:
 def runnable_selection(selection: ResolvedBackend) -> bool:
     """One release constraint table for profile, model and thread mode."""
     declared = _BACKEND_SELECTIONS[selection.backend]
-    resolved = resolve_default(declared.config)
-    return (
-        selection.profile == resolved.profile
-        and (
-            selection.model == resolved.model
-            or selection.model in (declared.allowed_models or ())
-            or (selection.backend == "selfhosted" and selection.model is not None)
+    if declared.open_models:
+        model_ok = selection.model is not None and valid_model_id(selection.model)
+    else:
+        model_ok = selection.model == resolve_default(declared.config).model or (
+            selection.model in (declared.allowed_models or ())
         )
+    return (
+        selection.profile == backend_profile(selection.backend)
+        and model_ok
         and selection.thread_mode in declared.thread_modes
     )
 

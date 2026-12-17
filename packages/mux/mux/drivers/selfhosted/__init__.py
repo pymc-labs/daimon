@@ -80,7 +80,6 @@ class SelfHostedDriver:
         authorization: Authorization,
         binding_lookup: BindingLookup | None = None,
         model: str | None = None,
-        deployment: str | None = None,
         max_tool_calls: int = 100,
         deadline_s: float = 300,
         skill_resolver: SkillResolver | None = None,
@@ -97,7 +96,6 @@ class SelfHostedDriver:
             context,
             self.sessions,
             model=model,
-            deployment=deployment,
             max_tool_calls=max_tool_calls,
             deadline_s=deadline_s,
             skill_resolver=skill_resolver,
@@ -107,7 +105,7 @@ class SelfHostedDriver:
         self.sessions.events = self.events
         self.usage = SelfHostedUsage(self.events)
         self._artifacts = SelfHostedArtifacts(context, self.events)
-        self.models = SelfHostedModels((deployment or model or "gpt-6.1-sol",))
+        self.models = SelfHostedModels(model)
 
     @property
     def artifacts(self) -> Artifacts:
