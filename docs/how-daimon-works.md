@@ -70,7 +70,8 @@ a channel can add its own.
 Each skill feature (platform, agent and channel skills, and a capability with its own
 skill, such as artifacts) is On, Dynamic or Off. Dynamic keeps the skills off the
 conversation: a Claude agent in a chat is told their names and loads one only when a
-task needs it. Built-in skills stay attached. Elsewhere, Dynamic works as On.
+task needs it. It loads text files up to 200,000 bytes; larger or binary files are
+listed but not loaded. Built-in skills stay attached. Elsewhere, Dynamic works as On.
 
 See [Defaults](defaults.md#skills), [GitHub](github.md) and
 [MCP servers](mcp-servers.md#add-a-skill-a-server-serves).
