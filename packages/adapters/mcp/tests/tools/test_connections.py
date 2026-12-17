@@ -138,6 +138,17 @@ async def test_a_members_share_waits_for_an_admin_and_an_admins_is_done(scene: S
     assert (await tool.list_connections_impl(scene.runtime, scene.admin)).open_requests == []
 
 
+async def test_only_who_manages_a_connection_reads_its_address(scene: Scene) -> None:
+    handle = await _added_by(scene, scene.admin)
+    await tool.share_connection_impl(
+        scene.runtime, scene.admin, connection=handle, people=(), everyone=True, space=None
+    )
+    seen = await tool.show_connection_impl(scene.runtime, scene.member, handle)
+    assert (seen.server, seen.address) == ("docs.example.com", None)
+    managed = await tool.show_connection_impl(scene.runtime, scene.admin, handle)
+    assert managed.address == "https://docs.example.com/mcp"
+
+
 async def test_giving_is_refused_where_the_agent_change_decision_refuses(
     scene: Scene, monkeypatch: pytest.MonkeyPatch
 ) -> None:

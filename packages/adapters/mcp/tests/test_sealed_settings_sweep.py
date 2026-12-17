@@ -140,16 +140,16 @@ SWEPT: dict[str, tuple[dict[str, Any], str]] = {
         SEALED_REFUSAL,
     ),
     "give_connection_to_agent": (
-        {"connection": "docs", "agent": NAME},
+        {"connection": "docs", "agent": NAME, **_EXP},
         SEALED_REFUSAL,
     ),
     "take_connection_from_agent": (
-        {"connection": "docs", "agent": NAME},
+        {"connection": "docs", "agent": NAME, **_EXP},
         SEALED_REFUSAL,
     ),
-    "share_agent": ({"agent": NAME, "everyone": True}, SEALED_REFUSAL),
-    "unshare_agent": ({"agent": NAME, "everyone": True}, SEALED_REFUSAL),
-    "list_agent_shares": ({"agent": NAME}, SEALED_REFUSAL),
+    "share_agent": ({"agent": NAME, "everyone": True, **_EXP}, SEALED_REFUSAL),
+    "unshare_agent": ({"agent": NAME, "everyone": True, **_EXP}, SEALED_REFUSAL),
+    "list_agent_shares": ({"agent": NAME, **_EXP}, SEALED_REFUSAL),
     "remove_agent_key": ({"agent_name": NAME, "key": "K", **_EXP}, SEALED_REFUSAL),
     "remove_skill": ({"agent_name": NAME, "skill_id": "sk", **_EXP}, SEALED_REFUSAL),
     "set_agent_builtin_tool": (

@@ -20,16 +20,18 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._admin import current_admin
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._owner import caller_owns_agent, may_own
-from daimon.adapters.mcp.tools._pin_guard import require_pin_write_access
-from daimon.adapters.mcp.tools.agents import (
-    _reject_system_agent,  # pyright: ignore[reportPrivateUsage]
-    _require_connection_editor,  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.mcp.tools.agent_removal import require_mcp_detach_allowed
+from daimon.adapters.mcp.tools.agents import require_agent_setup_change
+from daimon.adapters.mcp.tools.reachability import admin_caller
+from daimon.adapters.mcp.tools.setup_target import (
+    get_chat_origin,
+    origin_channel_id,
+    resolve_setup_agent,
 )
-from daimon.adapters.mcp.tools.reachability import admin_caller, require_admin_for_reachable_agent
-from daimon.adapters.mcp.tools.setup_target import resolve_setup_agent
 from daimon.core.connections import agents, calls, inbox, requests, views, words
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import (
+    ADMIN_ONLY,
     NOT_YOURS,
     Actor,
     Audience,
@@ -42,11 +44,12 @@ from daimon.core.connections.model import (
     SkillsMode,
     Waiting,
     manages,
+    shown_address,
+    shown_host,
 )
 from daimon.core.credential_requests import mcp_permission_message
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_attach import decide_mcp_connect
-from daimon.core.operation_policy import TargetFacts, decide_operation
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.identity import find_platform_principal, platform_external_ids
@@ -55,12 +58,16 @@ from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import BaseModel, Field
 
-_NOT_SET_UP = "Connections are not set up on this Daimon yet. Ask whoever runs this Daimon."
+_NOT_SET_UP = "Connections are not set up on this Daimon yet. Ask whoever runs Daimon."
 _NOT_HERE = "Connections can only be managed from Discord by a person."
 _NOBODY = "They have not used Daimon here yet. Ask them to message Daimon first."
 _CHOOSE = "Choose who to share with."
-_ADMIN_ONLY = "Only an admin can do this. Ask an admin."
 _CALLS_SHOWN = 30
+_SIGN_IN_HELP = (
+    ", ".join(f"{key} ({words.SIGN_IN[key]})" for key in ("none", "key", "person"))
+    + f", or, for an admin, signed ({words.SIGN_IN['signed']}) "
+    + f"or door ({words.SIGN_IN['door']})."
+)
 
 Handle = Annotated[
     str,
@@ -71,11 +78,19 @@ People = Annotated[
 ]
 Everyone = Annotated[bool, Field(description="Everyone in this workspace.")]
 SpaceName = Annotated[str | None, Field(description="The name of one of this workspace's Spaces.")]
+ExpectedAgent = Annotated[
+    str | None,
+    Field(description="The agent's id from list_agents, so a namesake is never changed."),
+]
+OriginContext = Annotated[
+    str | None, Field(description="This turn's origin_context_id, so its channel counts.")
+]
 
 
 class ConnectionLine(BaseModel):
     name: str
     handle: str
+    server: str
     status: str
     sign_in: str
     changes: str
@@ -114,6 +129,8 @@ class SkillLine(BaseModel):
 class ConnectionDetail(BaseModel):
     name: str
     handle: str
+    server: str
+    address: str | None
     status: str
     sign_in: str
     changes: str
@@ -274,18 +291,34 @@ async def _share_lines(
     return [ShareLine(who=who(s), state=s.state) for s in shares]
 
 
-async def _agent(runtime: McpRuntime, auth: AuthIdentity, name: str) -> BetaManagedAgentsAgent:
-    return await resolve_setup_agent(runtime, auth, name=name, require_identity=False)
+async def _agent(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    name: str,
+    expected_ma_agent_id: str | None,
+    origin_context_id: str | None,
+) -> BetaManagedAgentsAgent:
+    """The agent as every agent-setup tool finds it, from the turn's own channel."""
+    origin = await get_chat_origin(runtime, auth, origin_context_id)
+    return await resolve_setup_agent(
+        runtime,
+        auth,
+        name=name,
+        expected_ma_agent_id=expected_ma_agent_id,
+        location_channel_id=origin_channel_id(origin),
+    )
 
 
 async def _agent_to_edit(
-    runtime: McpRuntime, auth: AuthIdentity, name: str
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    name: str,
+    expected_ma_agent_id: str | None,
+    origin_context_id: str | None,
 ) -> BetaManagedAgentsAgent:
     """The agent, when the asker may change its settings: what `update_agent` requires."""
-    agent = await _agent(runtime, auth, name)
-    _reject_system_agent(agent)
-    await require_pin_write_access(runtime, auth, ma_agent=agent, origin=None)
-    await require_admin_for_reachable_agent(runtime, auth, agent_name=name, agent=agent)
+    agent = await _agent(runtime, auth, name, expected_ma_agent_id, origin_context_id)
+    await require_agent_setup_change(runtime, auth, agent, agent_name=name, connection_editor=False)
     return agent
 
 
@@ -296,6 +329,7 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
         ConnectionLine(
             name=e.connection.name,
             handle=e.connection.key,
+            server=shown_host(e.connection),
             status=words.STATUS[e.status],
             sign_in=words.SIGN_IN[e.connection.sign_in],
             changes=words.CHANGES[e.connection.changes],
@@ -350,6 +384,8 @@ async def show_connection_impl(
     return ConnectionDetail(
         name=conn.name,
         handle=conn.key,
+        server=shown_host(conn),
+        address=shown_address(actor, conn),
         status=words.STATUS[entry.status],
         sign_in=words.SIGN_IN[conn.sign_in],
         changes=words.CHANGES[conn.changes],
@@ -372,7 +408,7 @@ async def list_connection_calls_impl(
 ) -> list[CallLine]:
     deps, actor = await _asker(runtime, auth)
     if not actor.admin:
-        raise ToolError(_ADMIN_ONLY)
+        raise ToolError(ADMIN_ONLY)
     key = None if connection is None else (await _entry(deps, actor, connection)).connection.key
     account_id: uuid.UUID | None = None
     if person is not None:
@@ -399,10 +435,14 @@ async def list_connection_calls_impl(
 
 
 async def list_agent_shares_impl(
-    runtime: McpRuntime, auth: AuthIdentity, agent: str
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    agent: str,
+    expected_ma_agent_id: str | None = None,
+    origin_context_id: str | None = None,
 ) -> AgentShareList:
     deps, actor = await _asker(runtime, auth)
-    target = await _agent_to_edit(runtime, auth, agent)
+    target = await _agent_to_edit(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
     found = await views.agent_shares(deps.upstream.sessions, actor.person.tenant_id, target)
     return AgentShareList(
         cannot_be_shared=found.refusal,
@@ -415,7 +455,7 @@ async def add_connection_impl(
     auth: AuthIdentity,
     *,
     name: str,
-    url: str,
+    url: str | None,
     sign_in: SignIn,
     signed_server: str | None,
 ) -> str:
@@ -566,15 +606,20 @@ async def _agent_change_refusal(
 
 
 async def give_connection_to_agent_impl(
-    runtime: McpRuntime, auth: AuthIdentity, *, connection: str, agent: str
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    connection: str,
+    agent: str,
+    expected_ma_agent_id: str | None = None,
+    origin_context_id: str | None = None,
 ) -> str:
     deps, actor = await _asker(runtime, auth)
     # The agent first: a private channel's own agent refuses before anything else is looked up.
-    target = await _agent(runtime, auth, agent)
-    _reject_system_agent(target)
-    await _require_connection_editor(runtime, auth, target)
-    await require_pin_write_access(runtime, auth, ma_agent=target, origin=None)
-    await require_admin_for_reachable_agent(runtime, auth, agent_name=agent, agent=target)
+    target = await _agent(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
+    await require_agent_setup_change(
+        runtime, auth, target, agent_name=agent, connection_editor=True
+    )
     conn = (await _entry(deps, actor, connection)).connection
     if (refusal := await _agent_change_refusal(runtime, auth, target, conn)) is not None:
         raise ToolError(refusal)
@@ -582,18 +627,20 @@ async def give_connection_to_agent_impl(
 
 
 async def take_connection_from_agent_impl(
-    runtime: McpRuntime, auth: AuthIdentity, *, connection: str, agent: str
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    connection: str,
+    agent: str,
+    expected_ma_agent_id: str | None = None,
+    origin_context_id: str | None = None,
 ) -> str:
     deps, actor = await _asker(runtime, auth)
-    target = await _agent(runtime, auth, agent)
-    await require_pin_write_access(runtime, auth, ma_agent=target, origin=None, action=None)
-    facts = TargetFacts(
-        is_daimon_managed=False,
-        is_reachable_in_tenant=False,
-        owned_by_caller=await caller_owns_agent(runtime, auth, target.id),
+    # The agent first, as for giving: a private channel's own agent refuses before a lookup.
+    target = await _agent(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
+    await require_mcp_detach_allowed(
+        runtime, auth, target, agent_name=agent, server_name=connection
     )
-    if decide_operation("mcp_remove", is_admin=auth.admin_for(), target=facts) != "allow":
-        raise ToolError(f"Only an admin can take a connection from '{target.name}'. Ask an admin.")
     conn = (await _entry(deps, actor, connection)).connection
     return _say(await agents.take(deps.changes, actor, conn.id, target.id))
 
@@ -627,9 +674,11 @@ async def _agent_audience_impl(
     everyone: bool,
     space: str | None,
     share: bool,
+    expected_ma_agent_id: str | None,
+    origin_context_id: str | None,
 ) -> str:
     deps, actor = await _asker(runtime, auth)
-    target = await _agent_to_edit(runtime, auth, agent)
+    target = await _agent_to_edit(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
     targets = await _targets(runtime, auth, people=people, everyone=everyone, space=space)
     held: Sequence[store.ShareRow] = (
         ()
@@ -684,22 +733,28 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         return await list_connection_calls_impl(runtime, await _auth(ctx), connection, person)
 
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
-    async def list_agent_shares(ctx: Context, agent: str) -> AgentShareList:  # pyright: ignore[reportUnusedFunction]
+    async def list_agent_shares(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context,
+        agent: str,
+        expected_ma_agent_id: ExpectedAgent = None,
+        origin_context_id: OriginContext = None,
+    ) -> AgentShareList:
         """List who an agent is shared with, so they can use it from their coding tool."""
-        return await list_agent_shares_impl(runtime, await _auth(ctx), agent)
+        return await list_agent_shares_impl(
+            runtime, await _auth(ctx), agent, expected_ma_agent_id, origin_context_id
+        )
 
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
     async def add_connection(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         name: str,
-        url: Annotated[str, Field(description="The server's public https address.")],
-        sign_in: Annotated[
-            SignIn,
+        sign_in: Annotated[SignIn, Field(description=_SIGN_IN_HELP)],
+        url: Annotated[
+            str | None,
             Field(
-                description="none, key (one shared key), person (each person signs in), "
-                "or, for an admin, signed or door."
+                description="The server's public https address. Leave it out for signed and door."
             ),
-        ],
+        ] = None,
         signed_server: Annotated[
             str | None, Field(description="For signed or door: the operator's server name.")
         ] = None,
@@ -805,22 +860,40 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
     async def give_connection_to_agent(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, connection: Handle, agent: str
+        ctx: Context,
+        connection: Handle,
+        agent: str,
+        expected_ma_agent_id: ExpectedAgent = None,
+        origin_context_id: OriginContext = None,
     ) -> str:
         """Give a connection to an agent, so the agent can use its approved tools. Only the
         person who added the connection or an admin may, and only where they may change that
         agent."""
         return await give_connection_to_agent_impl(
-            runtime, await _auth(ctx), connection=connection, agent=agent
+            runtime,
+            await _auth(ctx),
+            connection=connection,
+            agent=agent,
+            expected_ma_agent_id=expected_ma_agent_id,
+            origin_context_id=origin_context_id,
         )
 
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
     async def take_connection_from_agent(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context, connection: Handle, agent: str
+        ctx: Context,
+        connection: Handle,
+        agent: str,
+        expected_ma_agent_id: ExpectedAgent = None,
+        origin_context_id: OriginContext = None,
     ) -> str:
         """Take a connection from an agent."""
         return await take_connection_from_agent_impl(
-            runtime, await _auth(ctx), connection=connection, agent=agent
+            runtime,
+            await _auth(ctx),
+            connection=connection,
+            agent=agent,
+            expected_ma_agent_id=expected_ma_agent_id,
+            origin_context_id=origin_context_id,
         )
 
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
@@ -846,6 +919,8 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         people: People = (),
         everyone: Everyone = False,
         space: SpaceName = None,
+        expected_ma_agent_id: ExpectedAgent = None,
+        origin_context_id: OriginContext = None,
     ) -> str:
         """Share an agent so people can use it from their coding tool. An admin's share
         applies at once; anyone else's waits for an admin."""
@@ -857,6 +932,8 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             everyone=everyone,
             space=space,
             share=True,
+            expected_ma_agent_id=expected_ma_agent_id,
+            origin_context_id=origin_context_id,
         )
 
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
@@ -866,6 +943,8 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         people: People = (),
         everyone: Everyone = False,
         space: SpaceName = None,
+        expected_ma_agent_id: ExpectedAgent = None,
+        origin_context_id: OriginContext = None,
     ) -> str:
         """Stop sharing an agent with people, everyone or a Space."""
         return await _agent_audience_impl(
@@ -876,4 +955,6 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             everyone=everyone,
             space=space,
             share=False,
+            expected_ma_agent_id=expected_ma_agent_id,
+            origin_context_id=origin_context_id,
         )

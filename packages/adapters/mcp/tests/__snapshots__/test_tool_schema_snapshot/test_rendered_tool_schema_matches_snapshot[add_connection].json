@@ -10,7 +10,7 @@
         "type": "string"
       },
       "sign_in": {
-        "description": "none, key (one shared key), person (each person signs in), or, for an admin, signed or door.",
+        "description": "none (None), key (Shared key), person (Each person signs in), or, for an admin, signed (Signed by Daimon) or door (Signed by Daimon, with Spaces).",
         "enum": [
           "none",
           "key",
@@ -33,13 +33,20 @@
         "description": "For signed or door: the operator's server name."
       },
       "url": {
-        "description": "The server's public https address.",
-        "type": "string"
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The server's public https address. Leave it out for signed and door."
       }
     },
     "required": [
       "name",
-      "url",
       "sign_in"
     ],
     "type": "object"

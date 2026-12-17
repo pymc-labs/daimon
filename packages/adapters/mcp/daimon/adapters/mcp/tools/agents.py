@@ -1229,6 +1229,26 @@ async def _require_connection_editor(
     raise ToolError("Connections require a platform admin or this agent's owner.")
 
 
+async def require_agent_setup_change(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    agent: BetaManagedAgentsAgent,
+    *,
+    agent_name: str,
+    connection_editor: bool,
+) -> None:
+    """The checks before a chat tool changes an agent's setup: not a seeded agent, the
+    asker may edit connections when `connection_editor` (attaching one), the agent is not
+    pinned against them, and it is not reachable beyond what they may change."""
+    _reject_system_agent(agent)
+    if connection_editor:
+        await _require_connection_editor(runtime, auth, agent)
+    await require_pin_write_access(runtime, auth, ma_agent=agent, origin=None)
+    await reachability.require_admin_for_reachable_agent(
+        runtime, auth, agent_name=agent_name, agent=agent
+    )
+
+
 async def _require_mcp_replace_allowed(
     runtime: McpRuntime,
     auth: AuthIdentity,
@@ -1297,11 +1317,8 @@ async def _attach_mcp_server_impl(
         expected_ma_agent_id=expected_ma_agent_id,
         location_channel_id=origin_channel_id(origin),
     )
-    _reject_system_agent(agent)
-    await _require_connection_editor(runtime, auth, agent)
-    await require_pin_write_access(runtime, auth, ma_agent=agent, origin=None)
-    await reachability.require_admin_for_reachable_agent(
-        runtime, auth, agent_name=agent_name, agent=agent
+    await require_agent_setup_change(
+        runtime, auth, agent, agent_name=agent_name, connection_editor=True
     )
 
     existing = list(agent.mcp_servers or [])

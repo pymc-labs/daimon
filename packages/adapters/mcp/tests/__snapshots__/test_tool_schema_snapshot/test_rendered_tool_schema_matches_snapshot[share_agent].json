@@ -14,6 +14,30 @@
         "description": "Everyone in this workspace.",
         "type": "boolean"
       },
+      "expected_ma_agent_id": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "The agent's id from list_agents, so a namesake is never changed."
+      },
+      "origin_context_id": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "This turn's origin_context_id, so its channel counts."
+      },
       "people": {
         "default": [],
         "description": "Discord user ids, digits only. Not mentions.",
