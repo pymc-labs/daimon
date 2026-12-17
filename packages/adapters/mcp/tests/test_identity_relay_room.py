@@ -629,14 +629,18 @@ async def test_a_turn_no_person_s_message_started_is_decided_where_on(
     assert await _room(db_session_factory, token) == [room]
 
 
+@pytest.mark.parametrize("human", [False, True], ids=["no message", "a person's message"])
 async def test_the_decision_is_of_the_turn_that_holds_the_session_now(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    human: bool,
 ) -> None:
     """Discord's facts make `chan-1` a team room; the room facts today's claim reads call it
-    narrow. The person's turn is decided. Its grant moves to a turn no message started while
-    the switch is being read: checked again in the snapshot, that call's turn is not the one
-    it was verified as, so it is placed nowhere (`contained`) and never takes the new turn's
-    place. The next call is the new turn's, decided as its own."""
+    narrow. The person's turn is decided. Its grant moves to another turn while the switch
+    is being read, one no message started or another of the person's own: checked again in
+    the snapshot, that call's turn is not the one it was verified as, so it is placed
+    nowhere (`contained`) and never takes the new turn's place. The next call is the new
+    turn's, decided as its own."""
     person = await _person(db_session_factory)
     await _spaces(db_session_factory, person, "on", room=NARROW)
     token, _ = await _chat_session(db_session_factory, person, "chan-1", grant="g-1")
@@ -645,7 +649,7 @@ async def test_the_decision_is_of_the_turn_that_holds_the_session_now(
     async def moved_while_read(session: AsyncSession, tenant_id: uuid.UUID) -> bool:
         monkeypatch.setattr(place_decision, "spaces_on", read)
         async with db_session_factory() as db, db.begin():
-            await _start_turn(db, person, "chan-1", grant="g-1", message="msg-b", human=False)
+            await _start_turn(db, person, "chan-1", grant="g-1", message="msg-b", human=human)
         return await read(session, tenant_id)
 
     monkeypatch.setattr(place_decision, "spaces_on", moved_while_read)
