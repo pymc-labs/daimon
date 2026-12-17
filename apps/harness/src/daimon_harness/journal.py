@@ -359,7 +359,11 @@ class Journal:
                 with db:
                     db.execute(
                         "INSERT OR REPLACE INTO pending_usage VALUES (?, ?, ?)",
-                        (data["request_id"], request.turn_id, json.dumps(data)),
+                        (
+                            data["request_id"],
+                            request.turn_id,
+                            json.dumps({"data": data, "thread_id": thread_id}),
+                        ),
                     )
             raise
         remote_attempted = pending_committed = False
@@ -604,7 +608,14 @@ class Journal:
                 event.type == "usage" and event.data.get("request_id") == request_id
                 for event in self.events(session_id, include_pending=True)
             ):
-                self.append(request, "usage", json.loads(body))
+                record = json.loads(body)
+                # A row written before worker threads holds the usage data alone.
+                data, thread_id = (
+                    (record["data"], record["thread_id"])
+                    if "thread_id" in record
+                    else (record, None)
+                )
+                self.append(request, "usage", data, thread_id)
             with db:
                 db.execute("DELETE FROM pending_usage WHERE request_id=?", (request_id,))
 
