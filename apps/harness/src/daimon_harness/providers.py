@@ -1,12 +1,13 @@
 """The provider registry: which model endpoints the harness may reach, and how a model id picks one.
 
-Presets switch on from the environment alone; one optional TOML file adds or
-overrides providers. A key is only ever named by the environment variable that
-holds it, never written in the file.
+Presets switch on from the environment alone; one optional TOML file (or JSON, by its
+`.json` suffix, as the pool manager writes) adds or overrides providers. A key is only
+ever named by the environment variable that holds it, never written in the file.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import tomllib
@@ -273,7 +274,9 @@ def load_registry(environ: Mapping[str, str], now: datetime | None = None) -> Pr
     file_default: str | None = None
     if path := environ.get("HARNESS_PROVIDERS_FILE"):
         try:
-            parsed = ProvidersFile.model_validate(tomllib.loads(Path(path).read_text("utf-8")))
+            text = Path(path).read_text("utf-8")
+            raw = json.loads(text) if path.endswith(".json") else tomllib.loads(text)
+            parsed = ProvidersFile.model_validate(raw)
         except ValidationError as exc:
             # Pydantic's own text quotes the input, which could be a literal key.
             problems = "; ".join(
@@ -281,7 +284,7 @@ def load_registry(environ: Mapping[str, str], now: datetime | None = None) -> Pr
                 for e in exc.errors(include_input=False, include_url=False, include_context=False)
             )
             raise ProviderConfigError(f"invalid providers file: {problems}") from None
-        except (OSError, tomllib.TOMLDecodeError) as exc:
+        except (OSError, ValueError) as exc:  # the decoders' errors name a position, not text
             raise ProviderConfigError(f"invalid providers file: {exc}") from exc
         file_default = parsed.default
         seen: set[str] = set()

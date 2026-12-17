@@ -13,6 +13,7 @@ import asyncio
 import hmac
 import json
 import logging
+import os
 import secrets
 import socket
 from abc import ABC, abstractmethod
@@ -462,6 +463,13 @@ async def forward(
                 usage = replace(usage, cost_usd="0")
             data = cast(dict[str, JsonValue], asdict(usage))
             await settle(emit("usage", {"request_id": request_id, "model": model, **data}))
+
+
+def upstream_transport() -> httpx.AsyncHTTPTransport | None:
+    """In a pool container (`HARNESS_POOL_SOCKET` set) every model request goes to the
+    manager's socket, which adds the key; the URL host `pool` is never resolved."""
+    path = os.environ.get("HARNESS_POOL_SOCKET")
+    return httpx.AsyncHTTPTransport(uds=path) if path else None
 
 
 def provider_auth(

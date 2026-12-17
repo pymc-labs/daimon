@@ -45,7 +45,7 @@ from .providers import (
     UnknownModelError,
     upstream_model,
 )
-from .relay import ModelRelay, settle
+from .relay import ModelRelay, settle, upstream_transport
 from .runtime import PendingInput, TurnContext
 from .tools import HarnessTool, harness_tools
 
@@ -480,6 +480,7 @@ class PiModelAdapter:
             tools = {tool.name: tool for tool in await harness_tools(context, stack)}
             client = await stack.enter_async_context(
                 httpx.AsyncClient(
+                    transport=upstream_transport(),
                     timeout=httpx.Timeout(30, read=request.limits.deadline_s),
                     follow_redirects=False,
                 )

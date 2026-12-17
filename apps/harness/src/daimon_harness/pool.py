@@ -5,12 +5,17 @@ conversation key itself from the `session_id` query, starts that conversation's 
 demand and forwards the request over the container's Unix socket with the container's own bearer.
 The manager serves the session-less routes itself. Containers come from the runtime's fixed
 template: nothing a request carries reaches it.
+
+Provider keys stay in the manager. A container's provider file points each provider at the
+manager's pass-through, which takes the container's own derived token, allows only the provider's
+one model route and adds the key on the way upstream.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import json
 import logging
 import os
@@ -20,6 +25,7 @@ import signal
 import socket
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal
@@ -28,17 +34,28 @@ from urllib.parse import urlsplit
 import httpx
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Path as PathParam
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from mux.drivers.selfhosted.transport import sandbox_id
-from mux.drivers.selfhosted.wire import HealthResponse, ModelsResponse
+from mux.drivers.selfhosted.wire import (
+    CompleteRequest,
+    CompleteResponse,
+    HealthResponse,
+    ModelEntry,
+    ModelsResponse,
+)
+from pydantic import JsonValue
 from starlette.background import BackgroundTask
 from starlette.requests import Request
 
 from .__main__ import DEFAULT_LISTEN, listen_options
 from .auth import Authenticator
 from .catalog import Catalog, ModelsUnavailableError
+from .completions import CompleteRefused, Completions
 from .egress_forward import EGRESS_PORT
+from .errors import HarnessError
 from .isolation import can_switch_uid, protect_process
+from .pool_egress import Destination, allowlist, serve_egress
 from .pool_keys import derive, load_secret
 from .pool_runtime import (
     CHECKPOINT_MOUNT,
@@ -53,8 +70,9 @@ from .pool_runtime import (
     check_key,
     docker_client_from_env,
 )
-from .providers import ProviderRegistry, load_registry
-from .service import MODELS_TIMEOUT_S, capabilities
+from .providers import Provider, ProviderRegistry, load_registry
+from .relay import LOOP_HEADERS, MAX_BODY_BYTES, ROUTES, forward, parse, provider_auth
+from .service import COMPLETE_TIMEOUT, MODELS_TIMEOUT_S, capabilities
 
 logger = logging.getLogger("daimon_harness.pool")
 
@@ -70,6 +88,7 @@ RETRY_AFTER_S: Final = "30"
 PROXY: Final = f"http://127.0.0.1:{EGRESS_PORT}"
 REQUEST_HEADERS: Final = ("accept", "content-type", "x-daimon-mcp-authorization")
 RESPONSE_HEADERS: Final = ("content-type", "cache-control", "retry-after", "x-accel-buffering")
+REGISTRY_NAME: Final = "providers.json"
 
 State = Literal["idle", "busy", "broken"]
 
@@ -98,9 +117,14 @@ class PoolConfig:
     checkpoint_root: Path = Path(CHECKPOINT_MOUNT)
     start_timeout_s: float = 60.0
     poll_s: float = 0.2
+    egress_allow: frozenset[Destination] = frozenset()
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str]) -> PoolConfig:
+        try:
+            allow = allowlist(environ.get("HARNESS_POOL_EGRESS_ALLOW", ""))
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from None
         return cls(
             idle_s=_setting(environ, "HARNESS_POOL_IDLE_S", 900),
             max_running=int(_setting(environ, "HARNESS_POOL_MAX_RUNNING", 4, whole=True)),
@@ -108,6 +132,7 @@ class PoolConfig:
             cpus=_setting(environ, "HARNESS_POOL_CPUS", 1.0),
             pids=int(_setting(environ, "HARNESS_POOL_PIDS", 512, whole=True)),
             keep_days=_setting(environ, "HARNESS_POOL_KEEP_DAYS", 30),
+            egress_allow=allow,
         )
 
 
@@ -144,10 +169,58 @@ def container_env(secret: bytes, key: str, nonce: str, passed: Mapping[str, str]
     }
 
 
-def write_registry(directory: Path, registry: ProviderRegistry) -> dict[str, str]:
-    """Write the conversation's provider file into `directory` and return the variables naming
-    it. Nothing is written yet, so a conversation starts with no provider."""
-    return {}
+def upstream_base(provider: Provider) -> str:
+    """The upstream host and path, which a container's base URL ends with: pi's compatibility
+    checks match on them, as they do outside the pool."""
+    upstream = urlsplit(provider.base_url)
+    return upstream.netloc.rpartition("@")[2] + upstream.path.rstrip("/")
+
+
+def derived_provider(provider: Provider, models: list[ModelEntry], key: str) -> JsonValue:
+    """`provider` as a conversation sees it: the manager's pass-through for its base URL, the
+    conversation's pool token for its key, the manager's model list, no headers."""
+    listed: list[JsonValue] = [
+        entry.model_dump(mode="json", exclude={"provider", "price"}, exclude_none=True)
+        | {
+            "id": entry.id.partition("/")[2],
+            "price": None
+            if entry.price is None
+            else entry.price.model_dump(mode="json", exclude={"source"}, exclude_none=True),
+        }
+        for entry in models
+        if entry.provider == provider.id
+    ]
+    return {
+        "id": provider.id,
+        "api": provider.api,
+        "base_url": f"http://pool/p/{key}/{provider.id}/{upstream_base(provider)}",
+        "key_env": "HARNESS_POOL_TOKEN",
+        "auth": "bearer",
+        "headers": {},
+        "price": provider.price,
+        "model": listed,
+        "defaults": provider.defaults.model_dump(mode="json", exclude_none=True),
+        "routing": {name: dict(fragment) for name, fragment in provider.routing.items()},
+        "web_search_tool": dict(provider.web_search_tool) if provider.web_search_tool else None,
+        "web_search_price": provider.web_search_price,
+    }
+
+
+def write_registry(
+    directory: Path, key: str, registry: ProviderRegistry, models: list[ModelEntry]
+) -> dict[str, str]:
+    """Write the conversation's provider file into `directory` (a directory its container can
+    write, so never through a link it may have left there) and return the variable naming it."""
+    document = {
+        "default": registry.default,
+        "provider": [derived_provider(p, models, key) for p in registry.providers.values()],
+    }
+    path = directory / REGISTRY_NAME
+    path.unlink(missing_ok=True)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+        json.dump(document, file)
+    return {"HARNESS_PROVIDERS_FILE": f"{CONV_TARGET}/{REGISTRY_NAME}"}
 
 
 def _keys(directory: Path) -> set[str]:
@@ -176,14 +249,19 @@ class Pool:
         runtime: Runtime,
         config: PoolConfig,
         secret: bytes,
-        registry: ProviderRegistry,
+        catalog: Catalog,
         passed: Mapping[str, str],
         clock: Callable[[], float],
+        upstream: httpx.AsyncClient,
+        keys: Mapping[str, Mapping[str, str]],
     ) -> None:
         self.runtime = runtime
         self.config = config
         self.secret = secret
-        self.registry = registry
+        self.catalog = catalog
+        self.registry = catalog.registry
+        self.upstream = upstream  # the pass-through's client to the real providers
+        self.keys = keys  # each provider's key headers
         self.passed = dict(passed)
         self.clock = clock
         self.limits = Limits(config.memory_mb, config.cpus, config.pids)
@@ -248,7 +326,11 @@ class Pool:
                 os.utime(directory)
             nonce = secrets.token_hex(16)
             env = container_env(self.secret, key, nonce, self.passed)
-            env |= write_registry(self.directories(key)[0], self.registry)
+            try:
+                models = (await self.catalog.get()).models
+            except ModelsUnavailableError:
+                models = []  # the container then uses each provider's defaults
+            env |= write_registry(self.directories(key)[0], key, self.registry, models)
             try:
                 await self.runtime.start(key, nonce, env, self.limits)
             except (PoolRuntimeError, httpx.HTTPError) as exc:
@@ -418,13 +500,97 @@ class Pool:
             background=BackgroundTask(close),
         )
 
+    async def pass_through(self, request: Request, key: str, provider: str, rest: str) -> Response:
+        """Send a container's model request to its provider with the provider's key, and stream
+        the answer back. One audit line per request; nothing here bills (the container's own
+        usage events do)."""
+        conversation = self.conversations.get(key)
+        presented = request.headers.get("authorization", "").removeprefix("Bearer ")
+        if (
+            conversation is None
+            or conversation.nonce is None
+            or not hmac.compare_digest(
+                derive(self.secret, "pool", key, conversation.nonce).encode(), presented.encode()
+            )
+        ):
+            raise HTTPException(status_code=401, detail="unauthorized")
+        target = self.registry.providers.get(provider)
+        if target is None or rest != f"{upstream_base(target)}/{ROUTES[target.api]}":
+            raise HTTPException(status_code=404, detail="not_found")
+        body = bytearray()
+        async for chunk in request.stream():
+            body += chunk
+            if len(body) > MAX_BODY_BYTES:
+                raise HTTPException(status_code=413, detail="request_too_large")
+        found = (parse(bytes(body)) or {}).get("model")
+        model = found if isinstance(found, str) else ""
+        usage: list[Mapping[str, JsonValue]] = []
+
+        async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+            if kind == "usage":
+                usage.append(data)
+
+        def audit(status: int) -> None:
+            data: Mapping[str, JsonValue] = usage[0] if usage else {}
+            logger.info(
+                "pool.model_request key=%s provider=%s model=%r status=%s input_tokens=%s "
+                "cached_input_tokens=%s output_tokens=%s cost_usd=%s",
+                key,
+                target.id,
+                model[:128],
+                status,
+                *(data.get(f) for f in ("input_tokens", "cached_input_tokens", "output_tokens")),
+                data.get("cost_usd"),
+            )
+
+        stack = AsyncExitStack()
+        try:
+            reply = await stack.enter_async_context(
+                forward(
+                    self.upstream,
+                    target,
+                    self.keys.get(target.id, {}),
+                    model,
+                    bytes(body),
+                    emit,
+                    query=request.url.query,
+                    headers={n: v for n in LOOP_HEADERS if (v := request.headers.get(n))},
+                )
+            )
+        except HarnessError:
+            audit(502)
+            raise HTTPException(status_code=502, detail="upstream_unavailable") from None
+        closed = False
+
+        async def close() -> None:
+            nonlocal closed
+            if not closed:
+                closed = True
+                await stack.aclose()
+                audit(reply.status)
+
+        async def answer() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in reply.chunks():
+                    yield chunk
+            except httpx.HTTPError:
+                pass  # cut short: the container's own meter finds no usage and says so
+            finally:
+                await close()
+
+        return StreamingResponse(
+            answer(),
+            status_code=reply.status,
+            headers={"content-type": reply.content_type},
+            background=BackgroundTask(close),
+        )
+
 
 def create_pool_apps(
-    pool: Pool, catalog: Catalog, auth: Authenticator, version: str
+    pool: Pool, completions: Completions, auth: Authenticator, version: str
 ) -> tuple[FastAPI, FastAPI]:
     """The host app (C3, for Daimon) and the conversation app (served to containers)."""
-    # As a fresh conversation container lists them, less `complete`, which the pool does not serve.
-    listed = sorted(capabilities("pi", pool.registry) - {"complete"})
+    listed = sorted(capabilities("pi", pool.registry))  # as a fresh conversation container
 
     async def authenticate(authorization: Annotated[str | None, Header()] = None) -> None:
         await auth.verify(authorization)
@@ -453,13 +619,22 @@ def create_pool_apps(
         if "providers" not in listed:
             raise HTTPException(status_code=404, detail="unsupported_capability")
         try:
-            return await catalog.get()
+            return await pool.catalog.get()
         except ModelsUnavailableError:
             raise HTTPException(status_code=503, detail="models_unavailable") from None
 
-    async def complete() -> None:
-        """Stateless completions are not served by the pool yet, and `complete` is not listed."""
-        raise HTTPException(status_code=404, detail="unsupported_capability")
+    async def complete(request: CompleteRequest) -> CompleteResponse:
+        try:
+            return await completions.complete(request)
+        except CompleteRefused as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from None
+
+    async def complete_state(
+        request_id: Annotated[str, PathParam(pattern=r"^[A-Za-z0-9_-]{1,128}$")],
+    ) -> CompleteResponse:
+        if (known := completions.lookup(request_id)) is None:
+            raise HTTPException(status_code=404, detail="unknown_request")
+        return known
 
     async def conversation_route(request: Request) -> Response:
         conversation = await pool.acquire(key_of(request))
@@ -474,7 +649,9 @@ def create_pool_apps(
     host.add_api_route("/v0/healthz", health, methods=["GET"], dependencies=secured)
     host.add_api_route("/v0/models", models, methods=["GET"], dependencies=secured)
     host.add_api_route("/v0/complete", complete, methods=["POST"], dependencies=secured)
-    host.add_api_route("/v0/complete/{call_id}", complete, methods=["GET"], dependencies=secured)
+    host.add_api_route(
+        "/v0/complete/{request_id}", complete_state, methods=["GET"], dependencies=secured
+    )
     for path, method in (
         ("/v0/turns", "POST"),
         ("/v0/turns/{turn_id}/actions", "POST"),
@@ -488,6 +665,9 @@ def create_pool_apps(
         host.add_api_route(path, conversation_route, methods=[method], dependencies=secured)
     host.add_api_route("/readiness", readiness, methods=["GET"])
     conversations = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    conversations.add_api_route(
+        "/p/{key}/{provider}/{rest:path}", pool.pass_through, methods=["POST"]
+    )
     return host, conversations
 
 
@@ -528,14 +708,21 @@ async def _every(seconds: float, name: str, job: Callable[[], Awaitable[None]]) 
 
 
 async def serve(
-    pool: Pool, catalog: Catalog, auth: Authenticator, version: str, listen: Mapping[str, Any]
+    pool: Pool,
+    completions: Completions,
+    auth: Authenticator,
+    version: str,
+    listen: Mapping[str, Any],
 ) -> None:
-    """Adopt what a previous manager left running, serve both apps, and on SIGTERM or SIGINT
-    remove every conversation container."""
+    """Adopt what a previous manager left running, serve both apps and the egress proxy, and on
+    SIGTERM or SIGINT remove every conversation container."""
     await pool.runtime.self_info()  # refuses an Engine that is too old before anything listens
     await pool.adopt()
-    host, conversations = create_pool_apps(pool, catalog, auth, version)
-    pool_socket = pool.config.run_root / "shared" / "pool.sock"
+    completions.recover()
+    host, conversations = create_pool_apps(pool, completions, auth, version)
+    shared = pool.config.run_root / "shared"
+    egress = await serve_egress(shared / "egress.sock", pool.config.egress_allow)
+    pool_socket = shared / "pool.sock"
     pool_socket.unlink(missing_ok=True)
     servers = [
         _Server(uvicorn.Config(host, access_log=False, timeout_graceful_shutdown=10, **listen)),
@@ -559,8 +746,12 @@ async def serve(
     finally:
         for job in jobs:
             job.cancel()
+        egress.close()
         await pool.stop()
-        await catalog.close()
+        await pool.catalog.close()
+        await pool.upstream.aclose()
+        await completions.close()
+        await egress.wait_closed()
 
 
 def main() -> None:
@@ -590,5 +781,15 @@ def main() -> None:
         httpx.AsyncClient(timeout=MODELS_TIMEOUT_S),
         environ=keys,
     )
-    pool = Pool(runtime, config, secret, registry, passed, clock=time.time)
-    asyncio.run(serve(pool, catalog, auth, version, listen))
+    headers = provider_auth(registry, keys)
+    completions = Completions(
+        HOME,
+        registry,
+        httpx.AsyncClient(timeout=COMPLETE_TIMEOUT),
+        headers,
+        capabilities("pi", registry),
+    )
+    # No read timeout: the container's relay holds each request to its turn's deadline.
+    upstream = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10.0))
+    pool = Pool(runtime, config, secret, catalog, passed, time.time, upstream, headers)
+    asyncio.run(serve(pool, completions, auth, version, listen))
