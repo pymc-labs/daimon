@@ -57,6 +57,7 @@ from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS
 from daimon.testing.db import DatabasePreflight, build_test_engine
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from sqlalchemy import event, select, text
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -78,6 +79,7 @@ OPERATION = Operation(AGENT, "tools", TOOLS, "delete")
 LIMIT = 0.4
 NOISE = 0.1
 SLOW_CLEANUP = 0.5
+GRACE = 0.3
 
 Sessions = async_sessionmaker[AsyncSession]
 
@@ -773,12 +775,15 @@ class _Slow(asyncpg.Connection):  # pyright: ignore[reportUntypedBaseClass]
         await super().close(timeout=timeout)
 
 
+def _reads() -> set[asyncio.Task[None]]:
+    return {r.task for r in place_decision._READS}  # pyright: ignore[reportPrivateUsage]
+
+
 async def _settled() -> None:
-    """Every read and cleanup the caller stopped waiting for has ended."""
-    pending = set(place_decision._PENDING)  # pyright: ignore[reportPrivateUsage]
-    if pending:
-        await asyncio.wait(pending, timeout=5)
-    assert not place_decision._PENDING, "a read or its cleanup never ended"  # pyright: ignore[reportPrivateUsage]
+    """Every read the caller stopped waiting for has ended by itself."""
+    if _reads():
+        await asyncio.wait(_reads(), timeout=5)
+    assert not _reads(), "a read never ended"
 
 
 @pytest.mark.parametrize(
@@ -786,8 +791,7 @@ async def _settled() -> None:
     [
         "full pool",
         "slow checkout, blocked statement, slow cleanup",
-        # The statement is still out when the limit passes, so the read is cancelled with it
-        # and the driver closes the connection, shielded, for up to two seconds.
+        # The statement is still out when the limit passes; it is answered after that.
         "late answer, slow cleanup",
     ],
 )
@@ -844,6 +848,107 @@ async def test_the_caller_waits_no_longer_than_the_limit_and_the_next_read_recov
         await _settled()
     finally:
         await engine.dispose()
+
+
+class _Relay:
+    """A TCP relay in front of the database that stops answering, as a network does when it
+    breaks, once a client sends `cut`, until `going` is set again. Stopped, it holds every
+    connection open and forwards nothing, a driver's request to cancel a statement too."""
+
+    def __init__(self, upstream: tuple[str, int], cut: bytes) -> None:
+        self.upstream = upstream
+        self.cut: bytes | None = cut
+        self.going = asyncio.Event()
+        self.going.set()
+        self.pipes: set[asyncio.Task[None]] = set()
+
+    async def __aenter__(self) -> tuple[str, int]:
+        self.server = await asyncio.start_server(self._client, "127.0.0.1", 0)
+        return self.server.sockets[0].getsockname()[:2]
+
+    async def __aexit__(self, *_: object) -> None:
+        self.going.set()
+        self.server.close()
+        for pipe in self.pipes:
+            pipe.cancel()
+        await asyncio.gather(*self.pipes, return_exceptions=True)
+
+    async def _client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await self.going.wait()
+        up_reader, up_writer = await asyncio.open_connection(*self.upstream)
+        for source, sink, watch in ((reader, up_writer, True), (up_reader, writer, False)):
+            pipe = asyncio.create_task(self._pipe(source, sink, watch))
+            self.pipes.add(pipe)
+            pipe.add_done_callback(self.pipes.discard)
+
+    async def _pipe(
+        self, source: asyncio.StreamReader, sink: asyncio.StreamWriter, watch: bool
+    ) -> None:
+        try:
+            while data := await source.read(65536):
+                if watch and self.cut is not None and self.cut in data:
+                    self.cut = None
+                    self.going.clear()
+                await self.going.wait()
+                sink.write(data)
+                await sink.drain()
+        except OSError:
+            pass
+        finally:
+            sink.close()
+
+
+@pytest.mark.parametrize("ended_by", ["the read itself", "shutdown"])
+async def test_a_read_the_database_stops_answering_frees_its_connection_and_nothing_is_left(
+    world: World,
+    db_preflight: DatabasePreflight,
+    db_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+    ended_by: str,
+) -> None:
+    """The network breaks with the read's first statement on the wire, and nothing gets
+    through, a request to cancel it neither. The caller has `Unreadable` within the limit.
+    The read is ended without waiting on the database, past the grace or at shutdown: the
+    pool's only connection is free again and no read is left. Once the network is back, the
+    next read recovers."""
+    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", LIMIT)
+    monkeypatch.setattr(place_decision, "SWITCH_READ_GRACE", GRACE, raising=False)
+    url = make_url(db_preflight.url)
+    relay = _Relay((url.host or "", url.port or 5432), b"statement_timeout")
+    engine = build_test_engine(
+        db_preflight.url, db_schema, pool_size=1, max_overflow=0, pool_pre_ping=True
+    )
+    async with relay as (host, port):
+
+        def through(_dialect: Any, _record: Any, _args: Any, params: dict[str, Any]) -> None:
+            params.update(host=host, port=port)
+
+        event.listen(engine.sync_engine, "do_connect", through)
+        sessions = async_sessionmaker(engine)
+        try:
+            async with engine.connect() as warm:  # the pool's one connection, open and idle
+                await warm.execute(text("SELECT 1"))
+            started = time.monotonic()
+            found = await _decide(sessions, world.turn)
+            elapsed = time.monotonic() - started
+            assert found == Unreadable(world.turn, OPERATION, "switch", retryable=True)
+            assert elapsed < LIMIT + NOISE, elapsed
+            if ended_by == "shutdown":
+                await place_decision.end_switch_reads()
+                assert time.monotonic() - started < LIMIT + NOISE * 2, "shutdown waited"
+            else:
+                await asyncio.sleep(GRACE)
+                async with asyncio.timeout(NOISE * 3):
+                    while _reads():
+                        await asyncio.sleep(0.01)
+            assert not _reads(), "a read is left"
+            assert engine.pool.checkedout() == 0, "the read still holds the pool's connection"
+            relay.going.set()
+            assert await _decide(sessions, world.turn) == Off(world.turn, OPERATION)
+        finally:
+            relay.going.set()
+            await _settled()
+            await engine.dispose()
 
 
 async def test_a_failed_switch_read_leaves_the_caller_s_open_write_to_commit(

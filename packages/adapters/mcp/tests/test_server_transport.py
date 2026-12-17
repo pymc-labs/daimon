@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator
 
 import httpx
 import pytest
+from daimon.adapters.mcp import server
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.stores import accounts
@@ -72,6 +73,22 @@ async def _tokens(sessionmaker: async_sessionmaker[AsyncSession]) -> tuple[str, 
     return await registered_account_token(
         sessionmaker, account_id=admin.id
     ), await registered_account_token(sessionmaker, account_id=member.id)
+
+
+async def test_shutdown_ends_the_switch_reads_still_out(
+    sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Spaces switch read still out when the server stops is ended then, not left behind
+    (`place_decision.end_switch_reads`)."""
+    ended: list[bool] = []
+
+    async def end() -> None:
+        ended.append(True)
+
+    monkeypatch.setattr(server, "end_switch_reads", end)
+    async with asgi_lifespan(_app(sessionmaker)):
+        assert not ended
+    assert ended == [True]
 
 
 async def test_admin_visibility_does_not_carry_over_on_a_shared_session_id(
