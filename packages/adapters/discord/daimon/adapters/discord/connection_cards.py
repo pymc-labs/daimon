@@ -17,7 +17,6 @@ from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import is_member_guild_admin
 from daimon.adapters.discord.posted_controls.view import build_card_view
 from daimon.adapters.discord.runtime import DiscordRuntime
-from daimon.adapters.discord.workflow_cards import web_at
 from daimon.core.connections import chat_cards
 from daimon.core.connections.model import Actor, Person, Refused
 from daimon.core.stores import connection_requests as queue
@@ -113,10 +112,7 @@ async def press_card(interaction: discord.Interaction, custom_id: str) -> None:
         if deps is None or actor is None:
             await _say(interaction, chat_cards.UNAVAILABLE)
             return
-        web = await web_at(runtime, bot._channel_by_id)(  # pyright: ignore[reportPrivateUsage]
-            actor.person.tenant_id, None, None
-        )
-        pressed = await chat_cards.press(deps.changes, runtime.settings, actor, custom_id, web=web)
+        pressed = await chat_cards.press(deps.changes, runtime.settings, actor, custom_id)
     except Exception:
         # Boundary: a failed press must answer the presser, not leave the click hanging.
         log.exception("connection_card.press_failed", custom_id=custom_id)
