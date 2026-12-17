@@ -31,6 +31,7 @@ from mux.drivers.selfhosted.events import (
     agent_tool_policy,
 )
 from mux.drivers.selfhosted.models import SelfHostedModels
+from mux.drivers.selfhosted.options import RepositoryCheckout, TurnOptions
 from mux.drivers.selfhosted.sessions import SelfHostedSessions
 from mux.drivers.selfhosted.transport import (
     DirectTransport,
@@ -51,6 +52,7 @@ __all__ = [
     "FoundryInvocationsTransport",
     "HarnessConfig",
     "HighWater",
+    "RepositoryCheckout",
     "SelfHostedArtifacts",
     "SelfHostedDriver",
     "SelfHostedEvents",
@@ -61,6 +63,7 @@ __all__ = [
     "TokenProvider",
     "ToolsResolver",
     "Transport",
+    "TurnOptions",
     "TurnTools",
     "agent_tool_policy",
     "validate_resource_spec",
@@ -85,6 +88,7 @@ class SelfHostedDriver:
         skill_resolver: SkillResolver | None = None,
         tools_resolver: ToolsResolver | None = None,
         high_water: HighWater | None = None,
+        turn: TurnOptions | None = None,
     ) -> None:
         self._profile = LOOP
         self.agents, self.environments = agents, environments
@@ -101,6 +105,7 @@ class SelfHostedDriver:
             skill_resolver=skill_resolver,
             tools_resolver=tools_resolver,
             high_water=high_water,
+            turn=turn,
         )
         self.sessions.events = self.events
         self.usage = SelfHostedUsage(self.events)

@@ -49,7 +49,7 @@ def _selection(model: str) -> ResolvedBackend:
 
 def test_selfhosted_refuses_profiles_without_usage() -> None:
     profile = get_profile("selfhosted.loop")
-    assert not profile.core
+    assert profile.core
     for capability in (
         "steer",
         "multiagent",

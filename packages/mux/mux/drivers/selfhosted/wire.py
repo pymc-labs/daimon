@@ -35,6 +35,7 @@ from pydantic import (
 )
 
 __all__ = [
+    "BUILTIN_TOOLS",
     "CAPABILITIES",
     "CLEANUP_EXHAUSTED",
     "DATA_MODELS",
@@ -283,6 +284,8 @@ class Limits(WireModel):
     max_cost_usd: DecimalString | None = Field(default=None, exclude_if=not_set)
 
 
+# Names a host tool may not take: the harness's own tools.
+BUILTIN_TOOLS = frozenset({"bash", "read", "write", "edit", "glob", "grep", "delegate"})
 REPOSITORY_URL = re.compile(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9._-]+){2,}")
 REPOSITORIES_MAX = 10
 KEYS_FILE_MAX_BYTES = 64 * 1024
@@ -383,15 +386,9 @@ class TurnRequest(WireModel):
     ) -> dict[str, Literal["auto", "ask", "deny"]]:
         """Exact tools override server/*; unspecified tools default to auto."""
         for name in policy:
-            if name not in {
-                "bash",
-                "read",
-                "write",
-                "edit",
-                "glob",
-                "grep",
-                "delegate",
-            } and not re.fullmatch(r"[A-Za-z0-9_.-]+/(?:[A-Za-z0-9_.-]+|\*)", name):
+            if name not in BUILTIN_TOOLS and not re.fullmatch(
+                r"[A-Za-z0-9_.-]+/(?:[A-Za-z0-9_.-]+|\*)", name
+            ):
                 raise ValueError("tool policy keys must be built-ins, server/tool, or server/*")
         return policy
 
@@ -411,7 +408,7 @@ class TurnRequest(WireModel):
     @model_validator(mode="after")
     def validate_host_tools(self) -> TurnRequest:
         names = [tool.name for tool in self.host_tools]
-        if len(set(names)) != len(names) or {"bash", "read", "write", "edit"} & set(names):
+        if len(set(names)) != len(names) or BUILTIN_TOOLS & set(names):
             raise ValueError("host tool names must be unique and not built-ins")
         return self
 

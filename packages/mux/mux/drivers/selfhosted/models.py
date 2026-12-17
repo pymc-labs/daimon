@@ -3,6 +3,7 @@
 from mux.contracts.ids import ModelRef, Provider, Scope
 from mux.contracts.resources import ModelAdmission, ModelInfo
 from mux.profiles import valid_model_id
+from mux.profiles.selfhosted import LOOP
 
 
 class SelfHostedModels:
@@ -16,7 +17,13 @@ class SelfHostedModels:
         return (ModelInfo(model=ModelRef(provider="selfhosted", id=self._model)),)
 
     async def validate(self, scope: Scope, model: ModelRef) -> ModelAdmission:
-        allowed = model.provider == "selfhosted" and valid_model_id(model.id) and not model.options
+        effort = model.options.get("effort")
+        allowed = (
+            model.provider == "selfhosted"
+            and valid_model_id(model.id)
+            and not LOOP.undeclared_model_options(model.options)
+            and (effort is None or effort in LOOP.effort_map)
+        )
         return ModelAdmission(
             model=model, admitted=allowed, reason=None if allowed else "model_id_invalid"
         )

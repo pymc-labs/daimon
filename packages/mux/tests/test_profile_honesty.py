@@ -798,6 +798,16 @@ class StaticResource:
         return self.value
 
 
+async def _selfhosted_tools(scope: Scope, spec: AgentSpec) -> Any:
+    """Every turn carries one skill bundle."""
+    from types import SimpleNamespace
+
+    from mux.drivers.selfhosted import wire
+
+    skill = wire.InlineSkill(name="probe", files={"SKILL.md": "---\nname: probe\n---\nbody\n"})
+    return SimpleNamespace(mcp_servers=[], skills=[skill])
+
+
 def selfhosted_rig_for(mode: str) -> Callable[[], AbstractAsyncContextManager[Rig]]:
     @asynccontextmanager
     async def rig() -> AsyncIterator[Rig]:
@@ -833,6 +843,7 @@ def selfhosted_rig_for(mode: str) -> Callable[[], AbstractAsyncContextManager[Ri
                 environments=StaticResource(environment),  # type: ignore[arg-type]
                 authorization=lambda scope, kind, id_: scope == SCOPE,
                 model="gpt-6-luna",
+                tools_resolver=_selfhosted_tools,
             )
             session = await driver.sessions.create(
                 SCOPE,
@@ -912,7 +923,23 @@ async def _selfhosted_usage(rig: Rig) -> object:
     return observations
 
 
+async def _selfhosted_persistence(rig: Rig) -> object:
+    await _selfhosted_send(rig, MESSAGE)
+    await rig.driver.events.send(rig.scope, rig.session, (MESSAGE,), key="again")
+    assert {body["session_id"] for body in rig.harness.requests.values()} == {rig.session.id}
+    return rig.harness.requests
+
+
+async def _selfhosted_skills(rig: Rig) -> object:
+    await _selfhosted_send(rig, MESSAGE)
+    (body,) = rig.harness.requests.values()
+    assert [skill["name"] for skill in body["skills"]] == ["probe"]
+    return body
+
+
 SELFHOSTED_PROBES: dict[Capability, Probe] = {
+    "thread_workspace_persistence": _selfhosted_persistence,
+    "skills_bundle": _selfhosted_skills,
     "turn_lifecycle": lambda r: _selfhosted_send(r, MESSAGE),
     "cancel": _selfhosted_cancel,
     "tool_loop": _selfhosted_tool_loop,
