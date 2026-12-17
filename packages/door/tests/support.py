@@ -230,7 +230,8 @@ def documents(draw: st.DrawFn, *, server: str = NAME, readable: bool = False) ->
         caller_wire["person"] = person_wire
         caller = (LiveCaller if kind == "live" else PersonalCaller)(person)
     elif kind in ENTRIES:
-        entry = draw(st.sampled_from(ENTRIES[kind]))
+        entries = ("turn", "run") if kind == "observer" and private_read else ENTRIES[kind]
+        entry = draw(st.sampled_from(entries))
         person_wire, person = draw(_person()) if private_read else (None, None)
         caller_wire |= {"entry": entry, "person": person_wire}
         caller = (UnattendedCaller if kind == "unattended" else ObserverCaller)(entry, person)

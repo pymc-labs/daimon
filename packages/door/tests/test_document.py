@@ -597,7 +597,9 @@ def contract_allows(caller: str, operation: str, place: str, own: bool, coverage
         "live": operation != "routine",
         "personal": read and place in ("off", "unreadable", "unplaced", "private"),
         "unattended": (read or (operation == "routine" and placed)) and named == private_read,
-        "observer": read and named == private_read,
+    "observer": read and named == private_read and not (
+        caller.startswith("observer-handle") and (named or place == "private")
+    ),
         "agent": read and not placed,
     }[kind]
     if placed:

@@ -250,8 +250,8 @@ class UnattendedCaller:
 @dataclass(frozen=True, slots=True)
 class ObserverCaller:
     """A caller that only reads: a reporting watch (`turn`), a credential held to a room
-    (`handle`), or a workflow's poll or test (`run`). It names a person only on a read in that
-    person's own private place."""
+    (`handle`), or a workflow's poll or test (`run`). A held room credential names nobody;
+    the other entries name a person only on a read in that person's own private place."""
 
     entry: Literal["turn", "handle", "run"]
     person: Person | None = None
@@ -259,6 +259,8 @@ class ObserverCaller:
     def __post_init__(self) -> None:
         _choice(self.entry, "caller.entry", get_args(_ObserverEntry))
         _optional_person(self.person, "caller.person")
+        if self.entry == "handle" and self.person is not None:
+            raise ValueError("a room-bound observer names no person")
 
     @property
     def attended(self) -> bool:
@@ -545,6 +547,8 @@ def _caller_fits(caller: Caller, operation: Operation, place: Place) -> None:
                 raise ValueError("only a person asking now can press a card")
             if isinstance(operation, GateOff) and (operation.by != "routine" or placed is None):
                 raise ValueError("an unattended write is a routine's, in a place Daimon decided")
+            if isinstance(caller, ObserverCaller) and caller.entry == "handle" and private_read:
+                raise ValueError("a room-bound observer is never a private reader")
             if (caller.person is not None) != private_read:
                 raise ValueError("a run names a person exactly on a read in their private place")
         case AgentCaller():
