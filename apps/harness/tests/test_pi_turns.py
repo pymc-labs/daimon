@@ -68,7 +68,7 @@ class Fake:
     """The fake pi's script and log, next to its executable."""
 
     def __init__(self, directory: Path) -> None:
-        directory.mkdir()
+        directory.mkdir(exist_ok=True)  # a restarted harness keeps the script and log
         self.directory = directory
         self.binary = directory / "fake-pi"
         self.binary.write_text(f"#!{sys.executable}\n" + FAKE.read_text())

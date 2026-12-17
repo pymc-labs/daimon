@@ -27,6 +27,7 @@ from pydantic import JsonValue
 
 from .catalog import DEFAULT_CONTEXT_WINDOW, Catalog, ModelsUnavailableError
 from .errors import HarnessError, ToolErrorResult
+from .journal import Parked
 from .model_adapter import placeholder
 from .outputs import outputs_note
 from .pi_history import (
@@ -35,6 +36,7 @@ from .pi_history import (
     from_jsonl,
     from_responses_items,
     is_pi_history,
+    open_tool_calls,
     to_jsonl,
 )
 from .providers import (
@@ -46,8 +48,8 @@ from .providers import (
     upstream_model,
 )
 from .relay import ModelRelay, settle, upstream_transport
-from .runtime import PendingInput, TurnContext, thread_emit
-from .tools import HarnessTool, delegate_tool, harness_tools
+from .runtime import PendingInput, TurnContext, current_thread, thread_emit
+from .tools import HarnessTool, ToolOutput, delegate_tool, harness_tools
 
 PI_VERSION = "1.10.0"
 # Outside the tool range (10001-60000), next to the export UID and the proc GID.
@@ -69,6 +71,7 @@ PI_SETTINGS: dict[str, JsonValue] = {
 
 # Dialog methods pi waits on; the others (notify, status, widgets, titles) need no answer.
 DIALOGS = frozenset({"select", "confirm", "input", "editor"})
+RESUME = "/daimon-continue"  # the bridge's command: continue after the tool results
 
 Effort = Literal["low", "medium", "high"]
 Message = dict[str, JsonValue]
@@ -388,6 +391,14 @@ def pi_message(parts: Sequence[Part]) -> Message:
     return {**message, "images": images} if images else message
 
 
+def tool_content(output: ToolOutput) -> list[JsonValue]:
+    """A tool's output as pi reads it: the text, then the images."""
+    return [
+        {"type": "text", "text": output.plain},
+        *({"type": "image", "data": data, "mimeType": media} for media, data in output.images),
+    ]
+
+
 def take(sent: list[PendingInput], text: str) -> list[PendingInput]:
     """The first input sent with `text`, removed from `sent`; none when no text matches."""
     for item in sent:
@@ -513,11 +524,21 @@ class PiModelAdapter:
                     bridge_manifest(context.work, granted.values()),
                     system,
                 )
+                nonlocal session
                 with process_directory(self.root, files, self.uid, history) as directory:
                     argv = pi_argv(directory, provider.id, upstream, request.effort)
                     pi = await PiProcess.start(self.binary, directory, argv, self.uid)
+                    if thread_id is None:
+                        session = directory / "session.jsonl"
                     try:
-                        last = await self.converse(context, pi, granted, prompt, thread_id)
+                        last = await self.converse(
+                            context,
+                            pi,
+                            granted,
+                            prompt,
+                            thread_id,
+                            held if thread_id is None else [],
+                        )
                     except asyncio.CancelledError:
                         # Cancel or deadline: the turn ends interrupted, whatever the relay saw.
                         await settle(self.abort(pi))
@@ -532,10 +553,10 @@ class PiModelAdapter:
                         raise HarnessError("pi_protocol", "pi aborted a turn nobody stopped")
                     if thread_id is not None:
                         return last, []  # a worker's session is discarded
-                    session = directory / "session.jsonl"
-                    if not session.is_file():
+                    path = directory / "session.jsonl"
+                    if not path.is_file():
                         raise HarnessError("pi_history", "pi wrote no session file")
-                    return last, from_jsonl(session.read_bytes())
+                    return last, from_jsonl(path.read_bytes())
 
             if request.workers is not None and context.permission("delegate") != "deny":
                 helpers = dict(tools)  # a worker gets every tool but `delegate`
@@ -550,9 +571,56 @@ class PiModelAdapter:
                     return message_text(last)
 
                 tools["delegate"] = delegate_tool(context, request.workers.max_parallel, worker)
-            _, entries = await launch(None, pi_message(request.input), tools, history)
+            # The history an approval parks with: in memory until pi runs, then pi's file.
+            snapshot: list[JsonValue] = history
+            session: Path | None = None
+
+            async def on_ask(action_id: str, call_id: str) -> bool:
+                if current_thread.get() is not None:
+                    return False  # a worker's approval never outlives the process
+                try:
+                    entries = from_jsonl(session.read_bytes()) if session else snapshot
+                except (OSError, HarnessError):
+                    return False
+                if call_id not in {str(call.get("id")) for call in open_tool_calls(entries)}:
+                    return False
+                await context.park(entries, Parked(action_id, call_id))
+                return True
+
+            context.on_ask = on_ask
+            initial = pi_message(request.input)
+            held: list[PendingInput] = []
+            if context.resume:
+                # The parked call first, by its recorded decision, then the later ones through
+                # the gate; one that asks parks with the results so far.
+                calls = open_tool_calls(history)
+                if not calls or str(calls[0].get("id")) not in context.resume:
+                    raise HarnessError("pi_history", "The parked history does not wait on it")
+                for call in calls:
+                    history = snapshot = append_message(history, await self.answered(tools, call))
+                while not context.inputs.empty():
+                    held.append(context.inputs.get_nowait())
+                parts = [part for item in held for part in item.parts]
+                initial = pi_message(parts) if held else cast(Message, {"message": RESUME})
+            _, entries = await launch(None, initial, tools, history)
             return entries
         raise AssertionError("unreachable")
+
+    async def answered(self, tools: Mapping[str, HarnessTool], call: Message) -> Message:
+        """Run a call of the parked history through the gate: its `toolResult` message."""
+        call_id, name, arguments = str(call.get("id")), str(call.get("name")), call.get("arguments")
+        tool = tools.get(name)
+        if tool is None or not isinstance(arguments, dict):
+            raise HarnessError("pi_history", "The parked history calls a tool it was not given")
+        output = await tool.invoke(call_id, arguments)
+        return {
+            "role": "toolResult",
+            "toolCallId": call_id,
+            "toolName": name,
+            "content": tool_content(output),
+            "isError": output.is_error,
+            "timestamp": int(time.time() * 1000),
+        }
 
     async def converse(
         self,
@@ -561,6 +629,7 @@ class PiModelAdapter:
         tools: Mapping[str, HarnessTool],
         initial: Message,
         thread_id: str | None = None,
+        held: Sequence[PendingInput] = (),
     ) -> Message:
         """Prompt pi, map its events to harness events and answer its tool calls until it
         settles with no steer input left. Returns the last assistant message.
@@ -574,7 +643,7 @@ class PiModelAdapter:
         steers = context.inputs if thread_id is None else asyncio.Queue[PendingInput]()
         await pi.command({"type": "prompt", **initial})
         # Each prompt sent and not yet started: its text and the inputs it delivers.
-        prompts: list[tuple[JsonValue, list[PendingInput]]] = [(initial["message"], [])]
+        prompts: list[tuple[JsonValue, list[PendingInput]]] = [(initial["message"], list(held))]
         sent: list[PendingInput] = []  # steers pi holds and has not started
         forwarder = asyncio.create_task(self.forward(steers, pi, sent))
         count, message_id, last = 0, "", cast(Message, {})
@@ -663,11 +732,10 @@ class PiModelAdapter:
             raise HarnessError("pi_protocol", "pi called a tool it was not given")
         calls.add(call_id)
         output = await tool.invoke(call_id, arguments)
-        content: list[JsonValue] = [
-            {"type": "text", "text": output.plain},
-            *({"type": "image", "data": data, "mimeType": media} for media, data in output.images),
-        ]
-        await pi.reply(request_id, json.dumps({"content": content, "is_error": output.is_error}))
+        await pi.reply(
+            request_id,
+            json.dumps({"content": tool_content(output), "is_error": output.is_error}),
+        )
 
     async def abort(self, pi: PiProcess) -> None:
         """Ask pi to stop; it answers once settled. A pi that does not is closed anyway."""

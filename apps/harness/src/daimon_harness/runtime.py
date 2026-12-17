@@ -34,7 +34,7 @@ from .credentials import redact
 from .errors import HarnessError, ToolErrorResult
 from .file_exec import SEARCH_TIMEOUT, SEARCHES
 from .isolation import can_switch_uid, tool_identity
-from .journal import identifier
+from .journal import Parked, identifier
 
 CLEANUP_WAIT_TIMEOUT = 2.0
 VERIFY_WAIT_TIMEOUT = 9.0
@@ -52,6 +52,10 @@ async def discard_event(kind: EventType, data: dict[str, JsonValue]) -> None:
 
 async def discard_input(input_id: str) -> None:
     """No-op delivery sink for contexts that take no steer inputs."""
+
+
+async def discard_park(history: list[JsonValue], parked: Parked) -> None:
+    """No-op park sink for contexts whose approvals never outlive the process."""
 
 
 def thread_emit(emit: Emit, thread_id: str | None) -> Emit:
@@ -115,6 +119,13 @@ class TurnContext:
         default_factory=asyncio.Queue[PendingInput], repr=False
     )
     deliver: Callable[[str], Awaitable[None]] = discard_input
+    # Approvals that outlive the process: the loop's `on_ask(action_id, call_id)` parks one
+    # through `park` and says whether it did; `resume` holds decisions taken after a restart.
+    park: Callable[[list[JsonValue], Parked], Awaitable[None]] = discard_park
+    on_ask: Callable[[str, str], Awaitable[bool]] | None = None
+    resume: dict[str, ActionRequest] = field(default_factory=dict[str, ActionRequest])
+    parked_call: str | None = None  # the parked call awaiting its decision
+    suspended: str | None = None  # the parked call a shutdown stopped: it stays unanswered
 
     async def verify_processes(self) -> None:
         # Shield the actual thread future: timeout/cancellation is not evidence
@@ -208,8 +219,13 @@ class TurnContext:
         mcp: bool,
         host: bool,
     ) -> JsonValue:
-        """Observe and authorize tools before any side effect, including MCP calls."""
-        self.tool_calls += 1
+        """Observe and authorize tools before any side effect, including MCP calls.
+
+        A call resumed after a restart was counted, observed and asked before it; it continues
+        at its recorded decision."""
+        resumed = self.resume.pop(call_id, None)
+        if resumed is None:
+            self.tool_calls += 1
         result_sent = False
 
         async def result(output: JsonValue, is_error: bool = False) -> JsonValue:
@@ -223,39 +239,26 @@ class TurnContext:
             )
             return output
 
-        await self.emit(
-            "tool_use",
-            {
-                "call_id": call_id,
-                "name": name,
-                "input": arguments,
-                "executor": "host" if host else "mcp" if mcp else "agent",
-            },
-        )
-        if self.tool_calls > self.request.limits.max_tool_calls:
-            await result("Maximum tool calls exceeded", True)
-            raise HarnessError("tool_limit", "Maximum tool calls exceeded")
-        if self.permission(name) == "deny":
-            return await result("Tool execution denied by policy", True)
+        if resumed is None:
+            await self.emit(
+                "tool_use",
+                {
+                    "call_id": call_id,
+                    "name": name,
+                    "input": arguments,
+                    "executor": "host" if host else "mcp" if mcp else "agent",
+                },
+            )
+            if self.tool_calls > self.request.limits.max_tool_calls:
+                await result("Maximum tool calls exceeded", True)
+                raise HarnessError("tool_limit", "Maximum tool calls exceeded")
+            if self.permission(name) == "deny":
+                return await result("Tool execution denied by policy", True)
         try:
-            if host or self.permission(name) == "ask":
-                action_id = str(uuid4())
-                future: asyncio.Future[ActionRequest] = asyncio.get_running_loop().create_future()
-                self.pending[action_id] = future
-                try:
-                    await self.emit(
-                        "requires_action",
-                        {
-                            "action_id": action_id,
-                            "kind": "function_result" if host else "tool_confirmation",
-                            "call_id": call_id,
-                            "name": name,
-                            "input": arguments,
-                        },
-                    )
-                    decision = await future
-                finally:
-                    self.pending.pop(action_id, None)
+            decision = resumed
+            if decision is None and (host or self.permission(name) == "ask"):
+                decision = await self.ask(call_id, name, arguments, host)
+            if decision is not None:
                 if decision.decision == "result" and host:
                     return await result(*host_output(decision.result))
                 if decision.decision == "result":
@@ -264,7 +267,7 @@ class TurnContext:
                     return await result("Tool execution denied", True)
             output = await execute()
         except asyncio.CancelledError:
-            if not result_sent:
+            if not result_sent and call_id != self.suspended:
                 await result("Tool interrupted; side effects may have occurred", True)
             raise
         except ToolErrorResult as exc:
@@ -272,6 +275,37 @@ class TurnContext:
         except Exception as exc:
             return await result(f"Tool failed: {type(exc).__name__}", True)
         return await result(output)
+
+    async def ask(
+        self, call_id: str, name: str, arguments: dict[str, JsonValue], host: bool
+    ) -> ActionRequest:
+        """Announce the call with `requires_action` and wait for its decision; a loop that can
+        park parks it first, so the wait survives a restart."""
+        action_id = str(uuid4())
+        future: asyncio.Future[ActionRequest] = asyncio.get_running_loop().create_future()
+        self.pending[action_id] = future
+        try:
+            if self.on_ask is not None and await self.on_ask(action_id, call_id):
+                self.parked_call = call_id
+            await self.emit(
+                "requires_action",
+                {
+                    "action_id": action_id,
+                    "kind": "function_result" if host else "tool_confirmation",
+                    "call_id": call_id,
+                    "name": name,
+                    "input": arguments,
+                },
+            )
+            return await future
+        finally:
+            self.pending.pop(action_id, None)
+            if self.parked_call == call_id:
+                self.parked_call = None
+
+    def suspend(self) -> None:
+        """Before a shutdown cancels the turn: a turn parked on its approval stays waiting."""
+        self.suspended = self.parked_call
 
     @property
     def work(self) -> Path:

@@ -1,0 +1,200 @@
+"""Approvals that outlive a harness restart on the pi loop: a turn parked on a main-thread
+approval waits through a restart and continues from its snapshot once decided."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+from daimon_harness import service
+from daimon_harness.journal import Journal, Parked
+from daimon_harness.pi_history import append_message, open_tool_calls
+from mux.drivers.selfhosted.wire import Event
+from mux.testing.fake_model_server import say
+from pydantic import JsonValue
+
+from .test_pi_turns import (
+    HEADER,
+    REQUEST,
+    SETTLED,
+    WRITE,
+    of,
+    pending_action,
+    pi_loop,
+    pi_turn,
+    reply,
+)
+from .test_steer import commands, user
+
+KEY = "key-value-7c2f9e1d"
+CONTENT = b"parked-file-7c2f9e1d"
+CALL: JsonValue = {
+    "type": "toolCall",
+    "id": "c1",
+    "name": "write",
+    "arguments": {"path": "a.txt", "content": "x"},
+}
+
+
+def asked() -> JsonValue:
+    """pi's session as it stands when the bridge asks: the prompt and the call."""
+    entries = append_message(
+        [HEADER], {"role": "user", "content": [{"type": "text", "text": "hi"}]}
+    )
+    text = {"type": "text", "text": f"saw {KEY}"}
+    return {
+        "write_session": append_message(entries, {"role": "assistant", "content": [text, CALL]})
+    }
+
+
+async def park(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **fields: object) -> str:
+    """A turn parked on its `write` approval, then a harness shutdown; the action id."""
+    part = {
+        "type": "file",
+        "media_type": "text/plain",
+        "filename": "notes.txt",
+        "data_b64": base64.b64encode(CONTENT).decode(),
+    }
+    body = pi_turn(
+        input=[{"type": "text", "text": "hi"}, part],
+        tool_policy={"write": "ask"},
+        secrets={"keys_file": f'export API_KEY="{KEY}"\n'},
+        **fields,
+    )
+    async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
+        server.script([say("Asked")])
+        fake.script([{"expect": "prompt"}, REQUEST, asked(), WRITE])
+        stream = asyncio.create_task(client.post("/v0/turns", json=body))
+        action = await pending_action(client)
+        stream.cancel()  # the client goes; the turn waits on
+    return str(action["action_id"])
+
+
+def journal_state(home: Path) -> tuple[Parked | None, list[JsonValue], bool]:
+    journal = Journal(home)
+    try:
+        request = journal.find("turn-1")
+        assert request is not None
+        parked = journal.parked(request)
+        return parked, journal.history("session-1"), journal.ended("turn-1")
+    finally:
+        journal.close()
+
+
+async def ended(client: httpx.AsyncClient) -> list[Event]:
+    async with asyncio.timeout(10):
+        while True:
+            response = await client.get("/v0/sessions/session-1/events")
+            events = [Event.model_validate(e) for e in response.json()["events"]]
+            if of(events, "turn_ended"):
+                return events
+            await asyncio.sleep(0.02)
+
+
+def written(tmp_path: Path) -> bool:
+    return bool(list((tmp_path / "home").rglob("work/a.txt")))
+
+
+@pytest.mark.parametrize("decision", ["allow", "deny"])
+async def test_an_approval_outlives_a_restart_and_its_call_runs_once(
+    tmp_path, monkeypatch, decision
+):
+    action_id = await park(tmp_path, monkeypatch)
+    parked, history, done = journal_state(tmp_path / "home")
+    assert parked == Parked(action_id, "c1") and not done, "parked, undecided, not ended"
+    assert [call["id"] for call in open_tool_calls(history)] == ["c1"], "the snapshot waits"
+    for path in (tmp_path / "home").rglob("*"):
+        if path.is_file() and path.name != ".env" and "uploads" not in path.parts:
+            data = path.read_bytes()
+            assert CONTENT not in data and KEY.encode() not in data, path.name
+
+    async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
+        server.script([say("Done")])
+        fake.script([{"expect": "prompt"}, REQUEST, *reply("Done"), SETTLED])
+        events = (await client.get("/v0/sessions/session-1/events")).json()["events"]
+        assert not [e for e in events if e["type"] == "turn_ended"], "still waiting"
+        body = {"action_id": action_id, "decision": decision}
+        response = await client.post("/v0/turns/turn-1/actions", json=body)
+        assert response.json() == {"accepted": True}
+        again = await client.post("/v0/turns/turn-1/actions", json=body)
+        other = {**body, "decision": "deny" if decision == "allow" else "allow"}
+        conflict = await client.post("/v0/turns/turn-1/actions", json=other)
+        events = await ended(client)
+        starts = fake.records("start")
+        (prompt,) = commands(fake, "prompt")[1:]
+    assert again.json() == {"accepted": True} and conflict.status_code == 409
+    assert of(events, "turn_ended") == [{"outcome": "completed"}], "the turn goes on"
+    assert len(of(events, "status_running")) == len(of(events, "tool_use")) == 1
+    assert len(of(events, "requires_action")) == 1, "never asked again"
+    (result,) = of(events, "tool_result")
+    assert result["is_error"] is (decision == "deny") and written(tmp_path) is (decision == "allow")
+    resumed = [json.loads(line) for line in str(starts[1]["session"]).splitlines()]
+    (answer,) = [e["message"] for e in resumed if e.get("message", {}).get("role") == "toolResult"]
+    assert answer["toolCallId"] == "c1" and answer["isError"] is (decision == "deny")
+    assert prompt["message"] == "/daimon-continue", "pi continues after the result"
+
+
+async def test_a_decision_recorded_before_a_crash_ends_the_turn_without_the_call(
+    tmp_path, monkeypatch
+):
+    action_id = await park(tmp_path, monkeypatch)
+    journal = Journal(tmp_path / "home")
+    request = journal.find("turn-1")
+    assert request is not None
+    journal.decide(request, action_id, "allow")  # durable, then the process died
+    journal.close()
+    async with pi_loop(tmp_path, monkeypatch) as (client, _, fake):
+        events = await ended(client)
+        body = {"action_id": action_id, "decision": "allow"}
+        response = await client.post("/v0/turns/turn-1/actions", json=body)
+        starts = fake.records("start")
+    assert of(events, "turn_ended")[0]["reason"] == "restart"
+    assert response.status_code == 404 and len(starts) == 1, "never asked or run again"
+    assert not written(tmp_path) and journal_state(tmp_path / "home")[0] is None
+
+
+@pytest.mark.parametrize("stop", ["cancel", "late"])
+async def test_cancel_or_a_late_decision_ends_a_parked_turn(tmp_path, monkeypatch, stop):
+    action_id = await park(tmp_path, monkeypatch, open_events=True)
+    async with pi_loop(tmp_path, monkeypatch) as (client, _, fake):
+        steered = await client.post(
+            "/v0/turns/turn-1/input",
+            json={"input_id": "in-1", "input": [{"type": "text", "text": "more"}]},
+        )
+        if stop == "cancel":
+            response = await client.post("/v0/turns/turn-1/cancel")
+            assert response.json() == {"cancelled": True}
+        else:
+            monkeypatch.setattr(service, "remaining", lambda *_: 0.0)  # the deadline passed
+            body = {"action_id": action_id, "decision": "allow"}
+            response = await client.post("/v0/turns/turn-1/actions", json=body)
+            assert response.status_code == 404
+        events = await ended(client)
+        starts = fake.records("start")
+    assert steered.status_code == 202, "a parked turn takes inputs"
+    (end,) = of(events, "turn_ended")
+    assert end["outcome"] == "interrupted" and end["undelivered_inputs"] == ["in-1"]
+    assert end["reason"] == ("cancelled" if stop == "cancel" else "deadline")
+    assert len(starts) == 1 and not written(tmp_path)
+    assert journal_state(tmp_path / "home")[0] is None, "the row goes with the turn"
+
+
+async def test_an_input_steered_while_parked_reaches_the_continuation(tmp_path, monkeypatch):
+    action_id = await park(tmp_path, monkeypatch, open_events=True)
+    async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
+        server.script([say("Done")])
+        fake.script([{"expect": "prompt"}, user("more"), REQUEST, *reply("Done"), SETTLED])
+        steer = {"input_id": "in-1", "input": [{"type": "text", "text": "more"}]}
+        response = await client.post("/v0/turns/turn-1/input", json=steer)
+        assert response.json()["state"] == "queued"
+        body = {"action_id": action_id, "decision": "allow"}
+        assert (await client.post("/v0/turns/turn-1/actions", json=body)).status_code == 200
+        events = await ended(client)
+        (prompt,) = commands(fake, "prompt")[1:]
+    assert prompt["message"] == "more", "the held input is the continuation's prompt"
+    assert of(events, "user_input") == [{"input_id": "in-1"}], "and is delivered"
+    assert of(events, "turn_ended") == [{"outcome": "completed"}]

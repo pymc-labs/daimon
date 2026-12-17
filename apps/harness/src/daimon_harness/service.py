@@ -17,6 +17,8 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, TypeVar, cast
@@ -77,14 +79,22 @@ from .isolation import (
     validate_credential_sources,
     validate_session_mode,
 )
-from .journal import MAX_CURSOR, ConflictError, Journal, identifier, input_body, stored_request
+from .journal import (
+    MAX_CURSOR,
+    ConflictError,
+    Journal,
+    Parked,
+    identifier,
+    input_body,
+    stored_request,
+)
 from .model_adapter import AzureModelAdapter, ModelAdapter, placeholder
 from .outputs import content, listing
 from .outputs import operate as output_operation
 from .pi_adapter import PiModelAdapter, check_pi_version
 from .providers import ProviderRegistry, UnknownModelError, load_registry
 from .relay import check_extras, provider_auth
-from .runtime import PendingInput, TurnContext, current_thread, thread_emit
+from .runtime import PendingInput, TurnContext, current_thread, discard_event, thread_emit
 from .storage_worker import StorageWorker
 from .workspace_setup import prepare_workspace, save_input_files, secret_values
 
@@ -165,6 +175,20 @@ if not audit_logger.handlers:
 audit_logger.propagate = False
 
 
+@dataclass
+class Waiting:
+    """A turn parked on its approval with no process: it continues once decided."""
+
+    request: TurnRequest  # as journaled: no secrets, file bytes as a digest
+    parked: Parked
+    decision: ActionRequest | None = None
+
+
+def remaining(request: TurnRequest, started: datetime) -> float:
+    """Seconds left of the turn's deadline, counted from when it started running."""
+    return request.limits.deadline_s - (datetime.now(UTC) - started).total_seconds()
+
+
 class Supervisor:
     def __init__(
         self,
@@ -223,6 +247,7 @@ class Supervisor:
         self.adapter = adapter
         self.tasks: dict[str, asyncio.Task[None]] = {}
         self.contexts: dict[str, TurnContext] = {}
+        self.parked: dict[str, Waiting] = {}
         self.changed = asyncio.Event()
         self.cleanups: dict[str, asyncio.Task[None]] = {}
         self.cleanup_failures: dict[str, int] = {}
@@ -781,6 +806,19 @@ class Supervisor:
                 if request.turn_id in self.contexts:
                     # Task completion is not proof of worker termination (I5).
                     raise HarnessError("workers_active", "Tool cleanup incomplete; session sealed")
+                self.parked.pop(request.turn_id, None)
+                if not sandbox_lost and (parked := self.resumable(request)) is not None:
+                    started, _, _ = self.journal.progress(request)
+                    if remaining(request, started) > 0:
+                        # An undecided approval waits on: the decision continues the turn.
+                        self.parked[request.turn_id] = Waiting(request, parked)
+                    else:
+                        data: dict[str, JsonValue] = {
+                            "outcome": "interrupted",
+                            "reason": "deadline",
+                        }
+                        self.journal.append(request, "turn_ended", data)
+                    continue
                 if not any(
                     event.turn_id == request.turn_id
                     and event.type == "error"
@@ -824,6 +862,56 @@ class Supervisor:
         cursor_file.unlink(missing_ok=True)
         sync_directory(self.journal.root)
 
+    def resumable(self, request: TurnRequest) -> Parked | None:
+        """The approval a pi turn with no process still waits on."""
+        return self.journal.waiting(request) if isinstance(self.adapter, PiModelAdapter) else None
+
+    async def resume(
+        self, turn_id: str, action: ActionRequest, mcp_authorization: str | None
+    ) -> bool:
+        """Decide a parked turn: durably first, then continue it in a new run. False when its
+        deadline passed and it ended instead."""
+        async with self.submissions:
+            waiting = self.parked.get(turn_id)
+            if waiting is None or waiting.parked.action_id != action.action_id:
+                raise LookupError(turn_id)
+            if waiting.decision is not None:
+                if waiting.decision != action:
+                    raise ConflictError("Action already decided differently")
+                return True
+            request = waiting.request
+            started, _, _ = await self.io(self.journal.progress, request)
+            if (left := remaining(request, started)) <= 0:
+                await self.end_parked(waiting, "deadline")
+                return False
+            credentials = turn_credentials(
+                request, mcp_authorization, self.operator_credentials, self.credential_bindings
+            )
+            await self.io(self.journal.decide, request, action.action_id, action.decision)
+            waiting.decision = action
+            # The rest of the deadline bounds the timeout, the watchdog and the tools.
+            limits = request.limits.model_copy(update={"deadline_s": left})
+            resumed = request.model_copy(update={"limits": limits})
+            self.tasks[turn_id] = asyncio.create_task(self.run(resumed, credentials, waiting))
+            return True
+
+    async def cancel_parked(self, turn_id: str) -> bool:
+        """End an undecided parked turn interrupted; False when none waits."""
+        async with self.submissions:
+            waiting = self.parked.get(turn_id)
+            if waiting is None or waiting.decision is not None:
+                return False
+            await self.end_parked(waiting, "cancelled")
+            return True
+
+    async def end_parked(self, waiting: Waiting, reason: str) -> None:
+        self.parked.pop(waiting.request.turn_id, None)
+        request = waiting.request
+        data: dict[str, JsonValue] = {"outcome": "interrupted", "reason": reason}
+        snapshot = await self.io(self.durable_append, request, "turn_ended", data)
+        self.schedule_checkpoint(request.session_id, snapshot)
+        self.changed.set()
+
     async def write_ahead(self, request: TurnRequest) -> None:
         if self.checkpoints is None:
             return
@@ -842,7 +930,10 @@ class Supervisor:
                 "durability_unavailable", "Remote write-ahead is unavailable"
             ) from None
 
-    async def run(self, request: TurnRequest, credentials: dict[str, str]) -> None:
+    async def run(
+        self, request: TurnRequest, credentials: dict[str, str], resume: Waiting | None = None
+    ) -> None:
+        """Run a turn, or with `resume` continue a parked one from its snapshot."""
         watchdog: asyncio.Task[None] | None = None
         credentials = self.secrets | credentials | secret_values(request.secrets)
         usage_count = 0
@@ -875,6 +966,10 @@ class Supervisor:
             await self.io(self.journal.deliver_input, request, input_id, request.open_events)
             self.changed.set()
 
+        async def park(history: list[JsonValue], parked: Parked) -> None:
+            redacted = cast(list[JsonValue], redact(history, credentials))
+            await self.io(self.journal.park, request, redacted, parked)
+
         outcome = "completed"
         context: TurnContext | None = None
         workers_stopped = False
@@ -882,8 +977,9 @@ class Supervisor:
         try:
             if request.limits.max_cost_usd is not None:
                 price = await self.price_of(request.model)
-            await self.write_ahead(request)
-            await self.io(self.deliver_checkpoint_notice, request)
+            if resume is None:
+                await self.write_ahead(request)
+                await self.io(self.deliver_checkpoint_notice, request)
             sandbox, uid = await self.io(self.journal.sandbox, request.session_id)
             context = TurnContext(
                 request,
@@ -894,27 +990,43 @@ class Supervisor:
                 tool_uid=uid,
                 state_dir=self.journal.root / "sessions" / request.session_id,
                 deliver=deliver,
+                park=park,
             )
-            self.contexts[request.turn_id] = context
-            await emit("status_running", {})
-            previous = await self.io(self.journal.history, request.session_id)
-            # A loop that owns its history format writes the placeholder in it.
-            stored = stored_request(request)
-            interrupted = (
-                self.adapter.placeholder(previous, stored)
-                if isinstance(self.adapter, PiModelAdapter)
-                else placeholder(previous, stored)
-            )
-            await self.io(
-                self.journal.save_history,
-                request.session_id,
-                cast(list[JsonValue], redact(interrupted, credentials)),
-            )
+            if resume is not None:
+                # The parked snapshot is the history; counters go on from the journal's.
+                _, usage_count, context.tool_calls = await self.io(self.journal.progress, request)
+                assert resume.decision is not None
+                context.resume[resume.parked.call_id] = resume.decision
+                context.decisions[resume.parked.action_id] = resume.decision
+                async with self.steering:
+                    held = await self.io(self.journal.queued_inputs, request)
+                    self.contexts[request.turn_id] = context
+                    self.parked.pop(request.turn_id, None)
+                    for steer in held:
+                        context.inputs.put_nowait(PendingInput(steer.input_id, steer.input))
+                previous = await self.io(self.journal.history, request.session_id)
+            else:
+                self.contexts[request.turn_id] = context
+                await emit("status_running", {})
+                previous = await self.io(self.journal.history, request.session_id)
+                # A loop that owns its history format writes the placeholder in it.
+                stored = stored_request(request)
+                interrupted = (
+                    self.adapter.placeholder(previous, stored)
+                    if isinstance(self.adapter, PiModelAdapter)
+                    else placeholder(previous, stored)
+                )
+                await self.io(
+                    self.journal.save_history,
+                    request.session_id,
+                    cast(list[JsonValue], redact(interrupted, credentials)),
+                )
             watchdog = asyncio.create_task(self.watch_turn(request))
             self.watchdogs.add(watchdog)
             watchdog.add_done_callback(self.watchdogs.discard)
             async with asyncio.timeout(request.limits.deadline_s):
-                context.request = await prepare_workspace(context)
+                if resume is None:
+                    context.request = await prepare_workspace(context)
                 history = await self.adapter.run(context, previous)
             if not usage_count:
                 raise HarnessError("usage_missing", "Turn completed without measured usage")
@@ -955,6 +1067,10 @@ class Supervisor:
                         await asyncio.shield(self.cleanup_results[request.turn_id])
                     await context.join_verifiers()
                     workers_stopped = True
+                    if context.suspended is not None:
+                        # A shutdown while parked: the turn waits on after the restart.
+                        self.stops.pop(request.turn_id, None)
+                        return
                 original_failure = failure
                 pending = await self.io(self.journal.pending_requests, request)
                 for request_id, thread_id in pending.items():
@@ -1032,9 +1148,10 @@ class Supervisor:
                 self.tasks[request.turn_id] = asyncio.create_task(self.run(request, credentials))
 
     async def steer(self, turn_id: str, steer: SteerRequest) -> str:
-        """Queue a steer input for a running turn, durably before answering; idempotent by id.
+        """Queue a steer input for a running or parked turn, durably before answering;
+        idempotent by id. A parked turn takes it when it continues.
 
-        Its files are saved as a turn's are; the journal keeps their digest only.
+        Its files are saved as a turn's are; the journal keeps the saved-path note instead.
         """
         for part in steer.input:
             if isinstance(part, FilePart):
@@ -1049,12 +1166,25 @@ class Supervisor:
             if known is not None:
                 return known
             context = self.contexts.get(turn_id)
-            if context is None or context.stopping or await self.io(self.journal.ended, turn_id):
+            if (
+                (context is None and turn_id not in self.parked)
+                or (context is not None and context.stopping)
+                or await self.io(self.journal.ended, turn_id)
+            ):
                 raise ConflictError("turn_not_running")
-            parts = await save_input_files(context, steer.input)
-            stored = json.dumps(redact(json.loads(body), context.credentials), sort_keys=True)
+            if context is None:
+                sandbox, uid = await self.io(self.journal.sandbox, request.session_id)
+                saver = TurnContext(
+                    request, sandbox, discard_event, tool_uid=uid, credentials=self.secrets
+                )
+            else:
+                saver = context
+            parts = await save_input_files(saver, steer.input)
+            taken = steer.model_copy(update={"input": parts})  # as the loop takes it
+            stored = json.dumps(redact(taken.model_dump(mode="json"), saver.credentials))
             state = await self.io(self.journal.queue_input, request, steer.input_id, digest, stored)
-            context.inputs.put_nowait(PendingInput(steer.input_id, parts))
+            if context is not None:
+                context.inputs.put_nowait(PendingInput(steer.input_id, parts))
             return state
 
     async def stream(self, request: TurnRequest) -> AsyncIterator[str]:
@@ -1098,6 +1228,8 @@ class Supervisor:
                 return
 
     async def close(self) -> None:
+        for context in self.contexts.values():
+            context.suspend()  # a turn parked on its approval waits on after the restart
         for turn_id, task in self.tasks.items():
             if not task.done() and not task.cancelling():
                 self.stops.setdefault(turn_id, "restart")
@@ -1486,11 +1618,21 @@ def create_app(
         action: ActionRequest,
         session_id: Annotated[str | None, Query()] = None,
         after_seq: int = Query(default=0, ge=0, le=MAX_CURSOR),
+        x_daimon_mcp_authorization: Annotated[str | None, Header()] = None,
     ) -> dict[str, bool]:
         await restore_for_turn(turn_id, session_id, after_seq)
         context = supervisor.contexts.get(turn_id)
         if context is None:
-            raise HTTPException(status_code=404, detail="No active turn")
+            # A turn parked across a restart continues with its MCP servers.
+            try:
+                accepted = await supervisor.resume(turn_id, action, x_daimon_mcp_authorization)
+            except LookupError:
+                raise HTTPException(status_code=404, detail="No active turn") from None
+            except ConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            except ValueError:
+                raise HTTPException(status_code=422, detail="Invalid turn configuration") from None
+            return {"accepted": accepted}
         prior = context.decisions.get(action.action_id)
         if prior is not None:
             if prior != action:
@@ -1500,7 +1642,16 @@ def create_app(
         if future is None or future.done():
             raise HTTPException(status_code=404, detail="No pending action")
         context.decisions[action.action_id] = action
-        future.set_result(action)
+        try:
+            # Durable before the call goes on: after a crash the turn ends, never asks again.
+            await supervisor.io(
+                supervisor.journal.decide, context.request, action.action_id, action.decision
+            )
+        except BaseException:
+            context.decisions.pop(action.action_id, None)
+            raise
+        if not future.done():
+            future.set_result(action)
         return {"accepted": True}
 
     async def inputs(
@@ -1529,6 +1680,8 @@ def create_app(
         after_seq: int = Query(default=0, ge=0, le=MAX_CURSOR),
     ) -> CancelResponse:
         await restore_for_turn(turn_id, session_id, after_seq, allow_cleanup=True)
+        if await supervisor.cancel_parked(turn_id):
+            return CancelResponse(cancelled=True)
         task = supervisor.tasks.get(turn_id)
         if task is None or task.done():
             return CancelResponse(cancelled=False)
@@ -1710,9 +1863,10 @@ def create_app(
                     body = SteerRequest.model_validate(route.body)
                     return await inputs(turn_id, body, context_id, cursor)
                 if operation == "actions":
+                    action = ActionRequest.model_validate(route.body)
                     return JSONResponse(
                         await actions(
-                            turn_id, ActionRequest.model_validate(route.body), context_id, cursor
+                            turn_id, action, context_id, cursor, x_daimon_mcp_authorization
                         )
                     )
                 if route.body not in (None, {}):

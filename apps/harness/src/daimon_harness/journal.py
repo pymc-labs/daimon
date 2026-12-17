@@ -7,6 +7,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -60,6 +61,15 @@ def request_body(request: TurnRequest) -> str:
 
 class ConflictError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class Parked:
+    """A main-thread approval a pi turn waits on; while undecided it survives a restart."""
+
+    action_id: str
+    call_id: str
+    decision: str | None = None  # "allow", "deny" or "result" once recorded
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -206,11 +216,16 @@ class Journal:
                 "CREATE TABLE IF NOT EXISTS pending_usage "
                 "(request_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, body TEXT NOT NULL)"
             )
-            # Steer inputs: queued until delivered or, at turn end, undelivered.
+            # Steer inputs: queued until delivered or, at turn end, undelivered. The body is the
+            # input as the loop takes it: files are a saved-path note, credentials redacted.
             db.execute(
                 "CREATE TABLE IF NOT EXISTS pending_inputs (input_id TEXT PRIMARY KEY, "
                 "turn_id TEXT NOT NULL, body_sha256 TEXT NOT NULL, body_json TEXT NOT NULL, "
                 "state TEXT NOT NULL, created_at TEXT NOT NULL)"
+            )
+            # The approval a turn waits on; deleted with the turn's end.
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS parked (turn_id TEXT PRIMARY KEY, body TEXT NOT NULL)"
             )
             db.commit()
             self.connections[session_id] = db
@@ -336,6 +351,81 @@ class Journal:
                     "UPDATE pending_inputs SET state='delivered' WHERE input_id=?", (input_id,)
                 )
 
+    def queued_inputs(self, request: TurnRequest) -> list[SteerRequest]:
+        """The turn's inputs the loop has not taken yet, oldest first, as the loop takes them."""
+        rows = self.connection(request.session_id).execute(
+            "SELECT body_json FROM pending_inputs WHERE turn_id=? AND state='queued' "
+            "ORDER BY rowid",
+            (request.turn_id,),
+        )
+        return [SteerRequest.model_validate_json(row[0]) for row in rows]
+
+    def park(self, request: TurnRequest, history: list[JsonValue], parked: Parked) -> None:
+        """The conversation so far and the approval it waits on, in one transaction."""
+        self.require_converged()
+        db = self.connection(request.session_id)
+        with db:
+            db.execute("INSERT OR REPLACE INTO history VALUES (1, ?)", (json.dumps(history),))
+            db.execute(
+                "INSERT OR REPLACE INTO parked VALUES (?, ?)",
+                (request.turn_id, json.dumps(asdict(parked))),
+            )
+
+    def parked(self, request: TurnRequest) -> Parked | None:
+        row = (
+            self.connection(request.session_id)
+            .execute("SELECT body FROM parked WHERE turn_id=?", (request.turn_id,))
+            .fetchone()
+        )
+        return Parked(**json.loads(row[0])) if row else None
+
+    def decide(self, request: TurnRequest, action_id: str, decision: str) -> None:
+        """Record the decision of the turn's parked approval, once; any other action is a no-op."""
+        db = self.connection(request.session_id)
+        with db:
+            parked = self.parked(request)
+            if parked is not None and parked.action_id == action_id and parked.decision is None:
+                db.execute(
+                    "UPDATE parked SET body=? WHERE turn_id=?",
+                    (json.dumps(asdict(replace(parked, decision=decision))), request.turn_id),
+                )
+
+    def waiting(self, request: TurnRequest) -> Parked | None:
+        """The approval the turn still waits on: parked, undecided, announced with
+        `requires_action`, its call unanswered and no model request open."""
+        parked = self.parked(request)
+        if parked is None or parked.decision is not None or self.pending_requests(request):
+            return None
+        rows = self.connection(request.session_id).execute(
+            "SELECT body FROM events WHERE turn_id=? "
+            "AND type IN ('requires_action', 'tool_result')",
+            (request.turn_id,),
+        )
+        events = [Event.model_validate_json(row[0]) for row in rows]
+        asked = any(e.data.get("action_id") == parked.action_id for e in events)
+        answered = any(
+            e.type == "tool_result" and e.data.get("call_id") == parked.call_id for e in events
+        )
+        return parked if asked and not answered else None
+
+    def progress(self, request: TurnRequest) -> tuple[datetime, int, int]:
+        """When the turn started running, and its `usage` and `tool_use` counts so far."""
+        db = self.connection(request.session_id)
+        counts = dict(
+            db.execute(
+                "SELECT type, COUNT(*) FROM events WHERE turn_id=? AND type IN ('usage', "
+                "'tool_use') GROUP BY type",
+                (request.turn_id,),
+            ).fetchall()
+        )
+        row = db.execute(
+            "SELECT body FROM events WHERE turn_id=? AND type='status_running' "
+            "ORDER BY seq LIMIT 1",
+            (request.turn_id,),
+        ).fetchone()
+        started = Event.model_validate_json(row[0]).at if row else datetime.now(UTC)
+        return started, counts.get("usage", 0), counts.get("tool_use", 0)
+
     def append(
         self,
         request: TurnRequest,
@@ -379,6 +469,7 @@ class Journal:
                         (data["input_id"],),
                     )
                 if kind == "turn_ended":
+                    db.execute("DELETE FROM parked WHERE turn_id=?", (request.turn_id,))
                     # Every ending, recovery included: what the loop never took is undelivered.
                     queued = [
                         row[0]
