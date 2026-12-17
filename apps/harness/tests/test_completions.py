@@ -339,18 +339,26 @@ async def test_requests_the_harness_cannot_serve_are_refused_before_a_row_exists
 
 @asynccontextmanager
 async def serve(
-    home: Path, monkeypatch: pytest.MonkeyPatch, fake: FakeModelServer | None, token: str = "t"
+    home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake: FakeModelServer | None,
+    token: str = "t",
+    *,
+    provider: str = "fake",
+    loop: str = "pi",
 ) -> AsyncIterator[httpx.AsyncClient]:
     from .conftest import FakeModelAdapter
 
     if fake is not None:
         file = home.parent / "providers.toml"
         file.write_text(
-            '[[provider]]\nid = "fake"\napi = "chat_completions"\n'
+            f'[[provider]]\nid = "{provider}"\napi = "chat_completions"\n'
             'base_url = "http://upstream.test/v1"\nkey_env = "FAKE_KEY"\n'
         )
         monkeypatch.setenv("HARNESS_PROVIDERS_FILE", str(file))
         monkeypatch.setenv("FAKE_KEY", KEY)
+        # Only the pi loop serves a provider other than Azure.
+        monkeypatch.setenv("HARNESS_LOOP", loop)
     upstream = None if fake is None else httpx.AsyncClient(transport=httpx.ASGITransport(app=fake))
     app = create_app(home=home, token=token, adapter=FakeModelAdapter(), complete_client=upstream)
     async with (
@@ -404,7 +412,12 @@ async def test_complete_is_listed_only_with_a_provider_and_effort_needs_its_own_
         refused = await client.post("/v0/complete", json=BODY)
         assert (refused.status_code, refused.json()["detail"]) == (422, "unsupported_capability")
     fake = FakeModelServer()
-    async with serve(tmp_path / "one", monkeypatch, fake) as client:
-        refused = await client.post("/v0/complete", json={**BODY, "effort": "low"})
+    fake.script([say("A title")])
+    azure = {**BODY, "model": "azure/m", "effort": "low"}
+    async with serve(tmp_path / "one", monkeypatch, fake, provider="azure", loop="codex") as client:
+        refused = await client.post("/v0/complete", json=azure)
         assert (refused.status_code, refused.json()["detail"]) == (422, "unsupported_capability")
-    assert fake.requests == []
+    assert fake.requests == [], "effort is not a capability of the codex loop"
+    async with serve(tmp_path / "two", monkeypatch, fake) as client:
+        accepted = await client.post("/v0/complete", json={**BODY, "effort": "low"})
+    assert accepted.status_code == 200, "the pi loop offers effort"

@@ -20,6 +20,7 @@ from agents.models.openai_responses import OpenAIResponsesModel
 from agents.tool import FunctionTool, Tool, ToolOutputImage, ToolOutputText
 from agents.tool_context import ToolContext
 from azure.identity.aio import get_bearer_token_provider
+from mux.drivers.selfhosted.wire import TurnRequest
 from openai import AsyncAzureOpenAI, AsyncOpenAI, BadRequestError
 from openai.types.responses import Response, ResponseStreamEvent
 from openai.types.responses.response_prompt_param import ResponsePromptParam
@@ -43,6 +44,16 @@ JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 
 class ModelAdapter(Protocol):
     async def run(self, context: TurnContext, history: list[JsonValue]) -> list[JsonValue]: ...
+
+
+INTERRUPTED_INPUT = "Interrupted turn input: "
+
+
+def placeholder(previous: list[JsonValue], request: TurnRequest) -> list[JsonValue]:
+    """The history kept while a turn runs: its input as a user item, marked interrupted, so a
+    crash leaves the next turn a record of what was asked."""
+    text = INTERRUPTED_INPUT + request.model_dump_json(include={"input"})
+    return [*previous, {"role": "user", "content": text}]
 
 
 class MeteredResponsesModel(OpenAIResponsesModel):

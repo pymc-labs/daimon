@@ -15,7 +15,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from agents import FunctionTool, function_tool
 from daimon_harness.errors import HarnessError
 from daimon_harness.pi_adapter import (
     BRIDGE,
@@ -31,6 +30,7 @@ from daimon_harness.pi_adapter import (
 )
 from daimon_harness.pi_history import from_jsonl, open_tool_calls
 from daimon_harness.providers import ModelFields, Provider
+from daimon_harness.tools import HarnessTool, ToolOutput
 from mux.drivers.selfhosted.wire import ModelEntry
 from mux.testing.fake_model_server import call_tool, say
 from mux.testing.fake_model_server.runner import serve
@@ -61,6 +61,23 @@ async def test_missing_binary_is_refused(tmp_path):
     assert refused.value.kind == "pi_version", "a missing binary must fail with the pi_version kind"
 
 
+async def test_version_check_gives_pi_a_minimal_environment(tmp_path, monkeypatch):
+    """The check runs pi with a few fixed variables, never the harness's own."""
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-must-not-leak")
+    seen = tmp_path / "env.json"
+    path = tmp_path / "pi"
+    path.write_text(
+        f"#!{sys.executable}\nimport json, os\n"
+        f"open({str(seen)!r}, 'w').write(json.dumps(dict(os.environ)))\nprint({PI_VERSION!r})\n"
+    )
+    path.chmod(0o755)
+    await check_pi_version(str(path))
+    env = json.loads(seen.read_text())
+    # Python itself may add LC_CTYPE when the locale is C.
+    assert set(env) - {"LC_CTYPE"} == {"PATH", "HOME", "TMPDIR", "PI_OFFLINE"}, "fixed names only"
+    assert env["PATH"] == "/usr/bin:/bin", "system directories only"
+
+
 async def test_real_binary_matches_the_pin():
     binary = os.environ.get("HARNESS_PI_BINARY", "pi")
     if shutil.which(binary) is None:
@@ -77,35 +94,41 @@ ENTRY = ModelEntry(id="proof/up-model", provider="proof", name="Up model")
 CAPABILITY = "cap-0123456789abcdef"
 
 
-@function_tool
-def echo_tool(text: str) -> str:
-    """Echo text back through the harness."""
-    return text
+async def echo(call_id: str, arguments: dict[str, JsonValue]) -> ToolOutput:
+    return ToolOutput(json.dumps(arguments["text"]))
 
 
-def fake_binary(directory: Path) -> str:
-    """The fake as an executable, so it starts like the real binary: no shell, no PATH lookup."""
+echo_tool = HarnessTool(
+    "echo_tool",
+    "echo_tool",
+    "Echo text back through the harness.",
+    {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+    echo,
+)
+
+
+def fake_binary(directory: Path, script: list[JsonValue] | None = None) -> str:
+    """The fake as an executable, so it starts like the real binary: no shell, no PATH lookup.
+    Its script sits next to it."""
+    (directory / "fake_pi.json").write_text(json.dumps(script or []))
     path = directory / "fake-pi"
     path.write_text(f"#!{sys.executable}\n" + FAKE.read_text())
     path.chmod(0o755)
     return str(path)
 
 
-def files_for(
-    base_url: str, script: list[JsonValue], tools: list[FunctionTool]
-) -> dict[str, bytes]:
+def files_for(base_url: str, tools: list[HarnessTool]) -> dict[str, bytes]:
     models = pi_models(PROVIDER, ENTRY, base_url, CAPABILITY)
-    files = pi_files(models, bridge_manifest(Path("/work"), tools), "You are a test agent.", None)
-    return {**files, "fake_pi.json": json.dumps(script).encode()}
+    return pi_files(models, bridge_manifest(Path("/work"), tools), "You are a test agent.")
 
 
 @asynccontextmanager
 async def running_fake(
     tmp_path: Path, script: list[JsonValue], base_url: str = "http://127.0.0.1:9/proof/v1"
 ) -> AsyncIterator[tuple[PiProcess, Path]]:
-    with process_directory(tmp_path / "pi", files_for(base_url, script, []), None) as directory:
+    with process_directory(tmp_path / "pi", files_for(base_url, []), None) as directory:
         argv = pi_argv(directory, "proof", "up-model", None)
-        pi = await PiProcess.start(fake_binary(tmp_path), directory, argv, None)
+        pi = await PiProcess.start(fake_binary(tmp_path, script), directory, argv, None)
         try:
             yield pi, directory
         finally:
@@ -194,14 +217,16 @@ def test_pi_models_falls_back_to_provider_defaults_then_a_small_window():
 
 def test_process_directory_without_uid_switching_is_private_and_removed(tmp_path):
     """Test mode: the harness owns every path, 0700 and 0600; nothing is left after exit."""
-    files = files_for("http://relay", [], [echo_tool])
-    with process_directory(tmp_path / "pi", files, None) as directory:
+    files = files_for("http://relay", [echo_tool])
+    header: dict[str, JsonValue] = {"type": "session", "version": 3, "id": "s", "cwd": "/old"}
+    with process_directory(tmp_path / "pi", files, None, [header]) as directory:
         modes = {
             str(path.relative_to(directory)): stat.S_IMODE(path.stat().st_mode)
             for path in directory.rglob("*")
         }
         manifest = json.loads((directory / "bridge.json").read_text())
         settings = json.loads((directory / "agent/settings.json").read_text())
+        session = from_jsonl((directory / "session.jsonl").read_bytes())
     assert stat.S_IMODE((tmp_path / "pi").stat().st_mode) == 0o711, "the root is traversable only"
     assert modes == {
         "agent": 0o700,
@@ -210,13 +235,14 @@ def test_process_directory_without_uid_switching_is_private_and_removed(tmp_path
         "agent/models.json": 0o600,
         "bridge.json": 0o600,
         "system.md": 0o600,
-        "fake_pi.json": 0o600,
+        "session.jsonl": 0o600,
     }, "test mode keeps every file private to the harness"
     assert manifest["cwd"] == "/work", "pi's prompt names the tool workspace"
     assert [tool["name"] for tool in manifest["tools"]] == ["echo_tool"], "permitted tools only"
     assert manifest["tools"][0]["parameters"]["required"] == ["text"], "JSON Schema parameters"
     assert settings["retry"] == {"enabled": False, "provider": {"maxRetries": 0}}, "no retries"
     assert settings["cacheWarming"] == "off", "no hidden cache-warming requests"
+    assert session == [{**header, "cwd": str(directory)}], "the header names this directory"
     assert list((tmp_path / "pi").iterdir()) == [], "the directory is removed after the process"
 
 
@@ -248,7 +274,7 @@ async def test_start_gives_pi_only_its_own_environment_and_arguments(tmp_path, m
     monkeypatch.setenv("HARNESS_LOOP", "pi")
     async with running_fake(tmp_path, [{"expect": "get_state"}]) as (pi, directory):
         await pi.command({"type": "get_state"})
-        started = json.loads((directory / "fake_pi.start.json").read_text())
+        started = json.loads((tmp_path / "fake_pi.log").read_text().splitlines()[0])["start"]
         argv = pi_argv(directory, "proof", "up-model", None)
         env = pi_env(directory)
     assert started["env"] == env, "pi's environment must be exactly pi_env, nothing inherited"
@@ -357,7 +383,7 @@ async def test_real_pi_runs_one_bridge_tool_call_against_a_fake_model(tmp_path):
         pytest.skip(f"set HARNESS_PI_BINARY to pi {PI_VERSION} to run the real binary test")
     async with serve() as (url, server):
         server.script([call_tool("echo_tool", {"text": "hi"}), say("all done")])
-        files = files_for(url + "/proof/v1", [], [echo_tool])
+        files = files_for(url + "/proof/v1", [echo_tool])
         with process_directory(tmp_path / "pi", files, None) as directory:
             argv = pi_argv(directory, "proof", "up-model", None)
             pi = await PiProcess.start(binary, directory, argv, None)

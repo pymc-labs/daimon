@@ -12,7 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -71,18 +71,20 @@ from .isolation import (
     validate_session_mode,
 )
 from .journal import MAX_CURSOR, ConflictError, Journal, identifier, stored_request
-from .model_adapter import AzureModelAdapter, ModelAdapter
+from .model_adapter import AzureModelAdapter, ModelAdapter, placeholder
 from .outputs import content, listing
 from .outputs import operate as output_operation
-from .providers import UnknownModelError, load_registry
-from .relay import provider_auth
+from .pi_adapter import PiModelAdapter, check_pi_version
+from .providers import ProviderRegistry, UnknownModelError, load_registry
+from .relay import check_extras, provider_auth
 from .runtime import TurnContext
 from .storage_worker import StorageWorker
 from .workspace_setup import prepare_workspace, secret_values
 
 T = TypeVar("T")
 
-# Listed by `/v0/healthz`; a loop adds a name only once the capability works for it.
+LOOPS = ("agents_sdk", "codex", "pi")
+# What every loop lists; `capabilities` adds what a loop and its providers bring.
 CAPABILITIES = frozenset({"file_parts", "keys_file", "open_events", "repositories", "search_tools"})
 MODELS_TIMEOUT_S = 15.0
 COMPLETE_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
@@ -98,6 +100,36 @@ WAL_TIMEOUT = 15.0
 BASH_CLEANUP_TIMEOUT = 17.0
 OWNER_TAIL_MARGIN = 5.0
 CLEANUP_BACKOFF_CAP = 30.0
+
+
+def served_registry(loop: str, registry: ProviderRegistry) -> ProviderRegistry:
+    """The providers a loop can reach: pi every one, the other loops the Azure one only."""
+    if loop == "pi":
+        return registry
+    providers = {pid: provider for pid, provider in registry.providers.items() if pid == "azure"}
+    return ProviderRegistry(providers, "azure" if providers else None)
+
+
+def capabilities(loop: str, registry: ProviderRegistry) -> frozenset[str]:
+    """What `/v0/healthz` lists for a loop: the one place this is decided. A capability is
+    named for a loop only once it works there."""
+    names = set(CAPABILITIES)
+    if loop == "pi":
+        names |= {"effort", "routing", "web_search"}
+    if served_registry(loop, registry).providers:
+        # `/v0/complete` calls the relay directly, whatever the loop.
+        names |= {"providers", "complete"}
+    return frozenset(names)
+
+
+def loop_adapter(
+    loop: str, served: ProviderRegistry, environ: Mapping[str, str], pi_binary: str, root: Path
+) -> ModelAdapter:
+    if loop == "codex":
+        return CodexModelAdapter()
+    if loop == "pi":
+        return PiModelAdapter(served, provider_auth(served, environ), pi_binary, root / "pi")
+    return AzureModelAdapter()
 
 
 def owner_tail_bound(pending_requests: int) -> float:
@@ -813,23 +845,17 @@ class Supervisor:
             self.contexts[request.turn_id] = context
             await emit("status_running", {})
             previous = await self.io(self.journal.history, request.session_id)
+            # A loop that owns its history format writes the placeholder in it.
+            stored = stored_request(request)
+            interrupted = (
+                self.adapter.placeholder(previous, stored)
+                if isinstance(self.adapter, PiModelAdapter)
+                else placeholder(previous, stored)
+            )
             await self.io(
                 self.journal.save_history,
                 request.session_id,
-                cast(
-                    list[JsonValue],
-                    redact(
-                        previous
-                        + [
-                            {
-                                "role": "user",
-                                "content": "Interrupted turn input: "
-                                + stored_request(request).model_dump_json(include={"input"}),
-                            }
-                        ],
-                        credentials,
-                    ),
-                ),
+                cast(list[JsonValue], redact(interrupted, credentials)),
             )
             watchdog = asyncio.create_task(self.watch_turn(request))
             self.watchdogs.add(watchdog)
@@ -1103,15 +1129,24 @@ def create_app(
     auth = Authenticator(token)
     session_mode = validate_session_mode()
     loop = os.environ.get("HARNESS_LOOP", "agents_sdk")
-    if loop not in {"agents_sdk", "codex"}:
-        raise RuntimeError("HARNESS_LOOP must be agents_sdk or codex")
-    selected = adapter or (CodexModelAdapter() if loop == "codex" else AzureModelAdapter())
+    if loop not in LOOPS:
+        raise RuntimeError("HARNESS_LOOP must be agents_sdk, codex or pi")
+    try:
+        registry = load_registry(os.environ)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
+    served = served_registry(loop, registry)
+    offered = capabilities(loop, registry)
+    pi_binary = os.environ.get("HARNESS_PI_BINARY", "pi")
+    # Provider keys are read here, before `protect_process` clears the environment.
+    selected = adapter or loop_adapter(loop, served, os.environ, pi_binary, root)
+    provider = "registry" if loop == "pi" else "azure"
     audit_logger.info(
         json.dumps(
             {
                 "event": "harness.model_provider",
                 "loop": loop,
-                "provider": "openai_probe" if getattr(selected, "live_probe", "") else "azure",
+                "provider": "openai_probe" if getattr(selected, "live_probe", "") else provider,
             }
         )
     )
@@ -1130,28 +1165,22 @@ def create_app(
         else None
     )
     supervisor = Supervisor(root, selected, session_mode, auth.token, configured)
-    try:
-        registry = load_registry(os.environ)
-    except ValueError as exc:
-        raise RuntimeError(str(exc)) from exc
+    # `/v0/models` lists only what the running loop can reach.
     catalog = Catalog(
-        registry,
+        served,
         supervisor.journal.root / "models-cache.json",
         models_client or httpx.AsyncClient(timeout=MODELS_TIMEOUT_S),
         ttl_s=float(os.environ.get("HARNESS_MODELS_TTL_S", "3600")),
     )
-    # Qualified ids and `/v0/models` are served for any loop that has a provider. The
-    # agents_sdk and codex loops reach Azure only, so they accept `azure/<deployment>`.
-    # `/v0/complete` calls the relay directly, whatever the loop.
-    served = {"providers", "complete"} if registry.providers else set[str]()
-    capabilities = CAPABILITIES | served
+    if isinstance(selected, PiModelAdapter):
+        selected.catalog = catalog
     # Key values are read here, before `protect_process` clears the environment.
     completions = Completions(
         supervisor.journal.root,
-        registry,
+        served,
         complete_client or httpx.AsyncClient(timeout=COMPLETE_TIMEOUT),
-        provider_auth(registry, os.environ),
-        capabilities,
+        provider_auth(served, os.environ),
+        offered,
     )
     if not test_mode:
         prepare_service(root)
@@ -1160,6 +1189,8 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if loop == "pi" and not test_mode:
+            await check_pi_version(pi_binary)
         with (supervisor.journal.root / "process.lock").open("a") as lease:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if not test_mode:
@@ -1209,11 +1240,11 @@ def create_app(
             raise HarnessError("workers_active", REPLACEMENT_REQUIRED)
         return HealthResponse(
             version=os.environ.get("HARNESS_VERSION", "development"),
-            capabilities=sorted(capabilities),
+            capabilities=sorted(offered),
         )
 
     async def models() -> ModelsResponse:
-        if "providers" not in capabilities:
+        if "providers" not in offered:
             raise HTTPException(status_code=404, detail="unsupported_capability")
         try:
             return await catalog.get()
@@ -1243,17 +1274,21 @@ def create_app(
     ) -> Response:
         if session_id is not None and session_id != request.session_id:
             raise HTTPException(status_code=409, detail="session_mismatch")
-        if missing := required_capabilities(request) - capabilities:
+        if missing := required_capabilities(request) - offered:
             audit_logger.info(
                 json.dumps({"event": "harness.capability_refused", "missing": sorted(missing)})
             )
             raise HTTPException(status_code=422, detail="unsupported_capability")
-        if "/" in request.model:
+        # A bare id keeps its old meaning on the other loops: their Azure deployment.
+        if "/" in request.model or loop == "pi":
             try:
-                if registry.resolve(request.model).provider.id != "azure":
-                    raise UnknownModelError
+                resolved = served.resolve(request.model)
             except UnknownModelError:
                 raise HTTPException(status_code=422, detail="unknown_model") from None
+            try:
+                check_extras(resolved.provider, request.routing, request.web_search)
+            except HarnessError as exc:
+                raise HTTPException(status_code=422, detail=exc.kind) from None
         audit_logger.info(
             json.dumps(
                 {

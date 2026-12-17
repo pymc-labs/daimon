@@ -7,7 +7,9 @@ from pathlib import Path
 import httpx
 import pytest
 from daimon_harness.journal import Journal
-from daimon_harness.service import create_app
+from daimon_harness.pi_adapter import PiModelAdapter
+from daimon_harness.providers import ProviderRegistry, azure, openrouter
+from daimon_harness.service import capabilities, create_app, loop_adapter
 from mux.drivers.selfhosted.wire import Event, TurnRequest, required_capabilities
 
 from .conftest import FakeModelAdapter, serve_harness, turn
@@ -416,20 +418,19 @@ async def test_models_are_served_and_providers_listed_only_with_a_provider(
         assert (await client.get("/v0/models")).status_code == 404
 
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    async with serve_harness(tmp_path / "other", FakeModelAdapter()) as (client, _, _):
+        assert "providers" not in (await client.get("/v0/healthz")).json()["capabilities"], (
+            "the agents_sdk loop cannot reach OpenRouter"
+        )
+        assert (await client.get("/v0/models")).status_code == 404
+
+    monkeypatch.setenv("HARNESS_LOOP", "pi")
     async with serve_harness(tmp_path / "one", FakeModelAdapter(), models_client()) as (
         client,
         _,
         _,
     ):
-        assert (await client.get("/v0/healthz")).json()["capabilities"] == [
-            "complete",
-            "file_parts",
-            "keys_file",
-            "open_events",
-            "providers",
-            "repositories",
-            "search_tools",
-        ]
+        assert "providers" in (await client.get("/v0/healthz")).json()["capabilities"]
         listed = await client.get("/v0/models")
         assert [m["id"] for m in listed.json()["models"]] == ["openrouter/m1"]
         assert listed.json()["stale"] is False
@@ -474,3 +475,25 @@ async def test_qualified_turn_ids_reach_azure_only_on_these_loops(
             "azure/gpt-x"
         }, "events carry the id as requested"
         assert model.calls == 1
+
+
+def test_capabilities_are_decided_per_loop_and_registry() -> None:
+    """pi serves every provider and offers effort, routing and search; the other loops reach
+    Azure only."""
+    both = ProviderRegistry({"azure": azure("http://a"), "openrouter": openrouter()}, None)
+    only_openrouter = ProviderRegistry({"openrouter": openrouter()}, None)
+    base = {"file_parts", "keys_file", "open_events", "repositories", "search_tools"}
+    pi = base | {"effort", "routing", "web_search", "providers", "complete"}
+    assert capabilities("pi", only_openrouter) == pi
+    assert capabilities("pi", ProviderRegistry({}, None)) == pi - {"providers", "complete"}
+    for loop in ("agents_sdk", "codex"):
+        assert capabilities(loop, both) == base | {"providers", "complete"}
+        assert capabilities(loop, only_openrouter) == base
+
+
+def test_pi_loop_selects_the_pi_adapter_with_its_provider_keys(tmp_path: Path) -> None:
+    served = ProviderRegistry({"openrouter": openrouter()}, None)
+    adapter = loop_adapter("pi", served, {"OPENROUTER_API_KEY": "k"}, "pi", tmp_path)
+    assert isinstance(adapter, PiModelAdapter)
+    assert (adapter.registry, adapter.root) == (served, tmp_path / "pi")
+    assert adapter.auth == {"openrouter": {"Authorization": "Bearer k"}}, "read at startup"

@@ -1,7 +1,9 @@
 """A stand-in for `pi --mode rpc` that speaks the subset the harness uses. Standard library only.
 
-pi gets no environment to carry a script in, so this reads `fake_pi.json` from its working
-directory, a JSON list of steps, and first records how it was started in `fake_pi.start.json`.
+pi gets no environment to carry a script in, so this reads `fake_pi.json` next to itself, a
+JSON list of steps. It appends to `fake_pi.log` there, one JSON line each: how it was started
+(`{"start": ...}`, with the session, models and bridge files as it found them) and each
+command it reads. An `abort` is answered after an `agent_settled` event, as pi does.
 
 - `{"expect": T, "defer": false, "success": true, "data": ...}`: read commands until one of
   type T and answer it (at the next `flush` when deferred); others get a plain success.
@@ -36,12 +38,22 @@ def option(name):
     return sys.argv[sys.argv.index(name) + 1]
 
 
+HERE = os.path.dirname(os.path.abspath(sys.argv[0]))
+
+
+def log(record):
+    with open(os.path.join(HERE, "fake_pi.log"), "a") as file:
+        file.write(json.dumps(record) + "\n")
+
+
 def write(message):
     sys.stdout.write(json.dumps(message) + "\n")
     sys.stdout.flush()
 
 
 def answer(command, success=True, data=None):
+    if command.get("type") == "abort":
+        write({"type": "agent_settled"})
     response = {"type": "response", "id": command.get("id"), "command": command.get("type")}
     response["success"] = success
     if data is not None:
@@ -53,7 +65,9 @@ def read_command():
     line = sys.stdin.readline()
     if not line:
         sys.exit(0)
-    return json.loads(line)
+    command = json.loads(line)
+    log({"command": command})
+    return command
 
 
 def model_request(body):
@@ -87,10 +101,19 @@ def main():
         "cwd": os.getcwd(),
         "umask": mask,
         "own_session": os.getsid(0) == os.getpid(),
+        "pid": os.getpid(),
     }
-    with open("fake_pi.start.json", "w") as file:
-        json.dump(start, file)
-    with open("fake_pi.json") as file:
+    files = {
+        "session": option("--session"),
+        "models": os.path.join(os.environ["PI_CODING_AGENT_DIR"], "models.json"),
+        "bridge": os.environ["DAIMON_BRIDGE_MANIFEST"],
+    }
+    for name, path in files.items():
+        if os.path.exists(path):
+            with open(path) as file:
+                start[name] = file.read()
+    log({"start": start})
+    with open(os.path.join(HERE, "fake_pi.json")) as file:
         steps = json.load(file)
     deferred = []
     dialogs = 0

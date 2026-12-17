@@ -13,18 +13,41 @@ import os
 import secrets
 import shutil
 import signal
-from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from contextlib import contextmanager, suppress
+import tempfile
+import time
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
+from contextlib import AsyncExitStack, contextmanager, suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
 
-from agents.tool import FunctionTool
-from mux.drivers.selfhosted.wire import ModelEntry
+import httpx
+from mux.drivers.selfhosted.wire import ImagePart, ModelEntry, TextPart, TurnRequest
 from pydantic import JsonValue
 
-from .catalog import DEFAULT_CONTEXT_WINDOW
+from .catalog import DEFAULT_CONTEXT_WINDOW, Catalog, ModelsUnavailableError
 from .errors import HarnessError
-from .providers import ApiStyle, Provider, upstream_model
+from .model_adapter import placeholder
+from .outputs import outputs_note
+from .pi_history import (
+    ModelRef,
+    append_message,
+    from_jsonl,
+    from_responses_items,
+    is_pi_history,
+    to_jsonl,
+)
+from .providers import (
+    ApiStyle,
+    Provider,
+    ProviderRegistry,
+    Resolved,
+    UnknownModelError,
+    upstream_model,
+)
+from .relay import ModelRelay, settle
+from .runtime import TurnContext
+from .tools import HarnessTool, harness_tools
 
 PI_VERSION = "1.10.0"
 # Outside the tool range (10001-60000), next to the export UID and the proc GID.
@@ -44,22 +67,28 @@ PI_SETTINGS: dict[str, JsonValue] = {
     "compaction": {"enabled": True},
 }
 
+# Dialog methods pi waits on; the others (notify, status, widgets, titles) need no answer.
+DIALOGS = frozenset({"select", "confirm", "input", "editor"})
+
 Effort = Literal["low", "medium", "high"]
 Message = dict[str, JsonValue]
 
 
 async def check_pi_version(binary: str = "pi") -> None:
-    """Refuse to start unless `binary --version` prints exactly the pinned release."""
+    """Refuse to start unless `binary --version` prints exactly the pinned release.
+
+    pi runs with a throwaway home and nothing from the harness environment."""
     try:
-        process = await asyncio.create_subprocess_exec(
-            binary,
-            "--version",
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-            env={**os.environ, "PI_OFFLINE": "1"},
-        )
-        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=10)
+        with tempfile.TemporaryDirectory(prefix="pi-version-") as home:
+            process = await asyncio.create_subprocess_exec(
+                shutil.which(binary) or binary,
+                "--version",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env={"PATH": "/usr/bin:/bin", "HOME": home, "TMPDIR": home, "PI_OFFLINE": "1"},
+            )
+            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=10)
     except (OSError, TimeoutError) as error:
         raise HarnessError("pi_version", f"cannot run pi {PI_VERSION}: {error}") from error
     found = stdout.decode("utf-8", "replace").strip()
@@ -141,7 +170,7 @@ def pi_models(
     }
 
 
-def bridge_manifest(cwd: Path, tools: Sequence[FunctionTool]) -> dict[str, JsonValue]:
+def bridge_manifest(cwd: Path, tools: Iterable[HarnessTool]) -> dict[str, JsonValue]:
     """`bridge.json`: the tool workspace pi names in its prompt, and the permitted tools."""
     return {
         "cwd": str(cwd),
@@ -149,7 +178,7 @@ def bridge_manifest(cwd: Path, tools: Sequence[FunctionTool]) -> dict[str, JsonV
             {
                 "name": tool.name,
                 "description": tool.description,
-                "parameters": tool.params_json_schema,
+                "parameters": dict(tool.input_schema),
             }
             for tool in tools
         ],
@@ -157,35 +186,35 @@ def bridge_manifest(cwd: Path, tools: Sequence[FunctionTool]) -> dict[str, JsonV
 
 
 def pi_files(
-    models: dict[str, JsonValue],
-    manifest: dict[str, JsonValue],
-    system: str,
-    session: bytes | None,
+    models: dict[str, JsonValue], manifest: dict[str, JsonValue], system: str
 ) -> dict[str, bytes]:
     """The harness-written files of a process directory, by relative path."""
-    files = {
+    return {
         "agent/settings.json": json.dumps(PI_SETTINGS).encode(),
         "agent/models.json": json.dumps(models).encode(),
         "bridge.json": json.dumps(manifest).encode(),
         "system.md": system.encode(),
     }
-    if session is not None:
-        files["session.jsonl"] = session
-    return files
 
 
 @contextmanager
-def process_directory(root: Path, files: Mapping[str, bytes], uid: int | None) -> Iterator[Path]:
+def process_directory(
+    root: Path, files: Mapping[str, bytes], uid: int | None, history: list[JsonValue] | None = None
+) -> Iterator[Path]:
     """One fresh directory per pi process, removed on exit.
 
-    With a pi UID, the directories are setgid 2770 and the files 0660, owned by pi with the
-    harness group, so pi (run with umask 007) and the harness can both read what the other
-    writes. Without one (test mode, no UID switching) everything is the harness's, private.
+    A non-empty `history` becomes `session.jsonl`, its header naming this directory (pi
+    refuses a session whose directory is gone). With a pi UID, the directories are setgid
+    2770 and the files 0660, owned by pi with the harness group, so pi (run with umask 007)
+    and the harness can both read what the other writes. Without one (test mode, no UID
+    switching) everything is the harness's, private.
     """
     root.mkdir(parents=True, exist_ok=True)
     root.chmod(0o711)  # pi may enter its own directory, and list none
     directory = root / secrets.token_hex(8)
     directory.mkdir(mode=0o700)
+    if history:
+        files = {**files, "session.jsonl": to_jsonl(history, str(directory))}
     try:
         paths = [directory / "agent", directory / "tmp"]
         for path in paths:
@@ -336,3 +365,216 @@ class PiProcess:
             await asyncio.wait({self.reader}, timeout=1)
             self.reader.cancel()
         return self.process.returncode
+
+
+def message_text(message: Message) -> str:
+    content = message.get("content")
+    blocks = content if isinstance(content, list) else []
+    return "".join(
+        str(block.get("text", ""))
+        for block in blocks
+        if isinstance(block, dict) and block.get("type") == "text"
+    )
+
+
+def bridge_call(placeholder: JsonValue) -> tuple[str, str, dict[str, JsonValue]]:
+    """The `(call_id, name, arguments)` the bridge sends; anything else is `pi_protocol`."""
+    call: JsonValue = None
+    with suppress(ValueError):
+        call = json.loads(placeholder) if isinstance(placeholder, str) else None
+    if isinstance(call, dict):
+        call_id, name, arguments = call.get("call_id"), call.get("name"), call.get("arguments")
+        if isinstance(call_id, str) and isinstance(name, str) and isinstance(arguments, dict):
+            return call_id, name, cast(dict[str, JsonValue], arguments)
+    raise HarnessError("pi_protocol", "pi sent a tool call the bridge does not make")
+
+
+class PiModelAdapter:
+    """The pi loop: one pi process per turn, its model requests metered by the relay and its
+    tool calls answered through the harness gate. pi never sees a key or a tool."""
+
+    def __init__(
+        self,
+        registry: ProviderRegistry,
+        auth: Mapping[str, Mapping[str, str]],
+        binary: str,
+        root: Path,
+        uid: int | None = PI_UID,
+        abort_wait: float = 5.0,
+    ) -> None:
+        self.registry = registry
+        self.auth = auth  # provider key headers, read before the environment is cleared
+        # pi's PATH holds only system directories, so find the binary with the harness's.
+        self.binary = shutil.which(binary) or binary
+        self.root = root
+        self.uid = uid
+        self.abort_wait = abort_wait
+        self.catalog: Catalog | None = None  # discovered model details, set by the service
+
+    def placeholder(self, previous: list[JsonValue], request: TurnRequest) -> list[JsonValue]:
+        """As `model_adapter.placeholder`, as a pi entry once the history is pi's."""
+        if not is_pi_history(previous):
+            return placeholder(previous, request)
+        (item,) = placeholder([], request)
+        text = cast(dict[str, JsonValue], item)["content"]
+        return append_message(
+            previous,
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": text}],
+                "timestamp": int(time.time() * 1000),
+            },
+        )
+
+    async def model_entry(self, resolved: Resolved) -> ModelEntry:
+        """The model's listed or discovered details; an unknown model gets the defaults."""
+        provider = resolved.provider
+        entries = provider.models if isinstance(provider.models, tuple) else ()
+        if not entries and self.catalog is not None:
+            with suppress(ModelsUnavailableError):
+                entries = tuple((await self.catalog.get()).models)
+        found = (entry for entry in entries if entry.id == resolved.qualified_id)
+        return next(
+            found,
+            ModelEntry(id=resolved.qualified_id, provider=provider.id, name=resolved.upstream_id),
+        )
+
+    async def run(self, context: TurnContext, history: list[JsonValue]) -> list[JsonValue]:
+        request = context.request
+        try:
+            resolved = self.registry.resolve(request.model)
+        except UnknownModelError:
+            raise HarnessError("unknown_model", "The model's provider is not configured") from None
+        provider, upstream = resolved.provider, resolved.upstream_id
+        entry = await self.model_entry(resolved)
+        if history and not is_pi_history(history):
+            model = ModelRef(PI_API[provider.api], provider.id, upstream)
+            history = from_responses_items(history, request.session_id, model, datetime.now(UTC))
+        async with AsyncExitStack() as stack:
+            tools = {tool.name: tool for tool in await harness_tools(context, stack)}
+            client = await stack.enter_async_context(
+                httpx.AsyncClient(
+                    timeout=httpx.Timeout(30, read=request.limits.deadline_s),
+                    follow_redirects=False,
+                )
+            )
+            relay = ModelRelay(client, self.auth)
+            await stack.enter_async_context(relay.serve())
+            # One grant per turn: the capability pi holds is good for this model only.
+            capability = relay.grant(
+                provider,
+                upstream,
+                context.emit,
+                request.model,
+                routing=request.routing,
+                web_search=request.web_search,
+            )
+            system = "\n\n".join(
+                (request.instructions, outputs_note(context.work), await context.skills())
+            )
+            files = pi_files(
+                pi_models(provider, entry, relay.base_url(provider), capability),
+                bridge_manifest(context.work, tools.values()),
+                system,
+            )
+            with process_directory(self.root, files, self.uid, history) as directory:
+                argv = pi_argv(directory, provider.id, upstream, request.effort)
+                pi = await PiProcess.start(self.binary, directory, argv, self.uid)
+                try:
+                    last = await self.converse(context, pi, tools)
+                except asyncio.CancelledError:
+                    # Cancel or deadline: the turn ends interrupted, whatever the relay saw.
+                    await settle(self.abort(pi))
+                    raise
+                finally:
+                    await settle(self.close(pi))
+                if relay.failure is not None:
+                    raise relay.failure
+                if last.get("stopReason") == "error":
+                    raise HarnessError("model_failed", "The model answered with an error")
+                if last.get("stopReason") == "aborted":
+                    raise HarnessError("pi_protocol", "pi aborted a turn nobody stopped")
+                session = directory / "session.jsonl"
+                if not session.is_file():
+                    raise HarnessError("pi_history", "pi wrote no session file")
+                return from_jsonl(session.read_bytes())
+        raise AssertionError("unreachable")
+
+    async def converse(
+        self, context: TurnContext, pi: PiProcess, tools: Mapping[str, HarnessTool]
+    ) -> Message:
+        """Prompt pi, map its events to harness events and answer its tool calls until it
+        settles. Returns the last assistant message."""
+        request = context.request
+        images: list[JsonValue] = [
+            {"type": "image", "data": part.data_b64, "mimeType": part.media_type}
+            for part in request.input
+            if isinstance(part, ImagePart)
+        ]
+        prompt: Message = {
+            "type": "prompt",
+            "message": "\n".join(part.text for part in request.input if isinstance(part, TextPart)),
+        }
+        await pi.command({**prompt, "images": images} if images else prompt)
+        count, message_id, last = 0, "", cast(Message, {})
+        calls: set[str] = set()
+        async for event in pi.events():
+            kind = str(event.get("type"))
+            message = event.get("message")
+            message = cast(Message, message) if isinstance(message, dict) else {}
+            if kind == "agent_settled":
+                return last
+            if kind == "message_start" and message.get("role") == "assistant":
+                count += 1
+                message_id = f"{request.turn_id}:main:{count}"
+            elif kind == "message_update":
+                # Thinking deltas are dropped: the wire has no reasoning events.
+                update = event.get("assistantMessageEvent")
+                if isinstance(update, dict) and update.get("type") == "text_delta":
+                    await context.emit(
+                        "agent_message_delta",
+                        {"message_id": message_id, "text": str(update.get("delta", ""))},
+                    )
+            elif kind == "message_end" and message.get("role") == "assistant":
+                last = message
+                if text := message_text(message):
+                    await context.emit(
+                        "agent_message",
+                        {"message_id": message_id, "parts": [{"type": "text", "text": text}]},
+                    )
+            elif kind == "extension_ui_request" and event.get("method") in DIALOGS:
+                await self.answer(pi, tools, calls, event)
+            elif kind == "extension_error":
+                raise HarnessError("pi_extension", "The pi bridge extension failed")
+            elif kind.startswith(("auto_retry", "summarization_retry")):
+                raise HarnessError("pi_protocol", "pi retried a model request")
+        raise HarnessError("pi_exit", "pi stopped before the turn settled")
+
+    async def answer(
+        self, pi: PiProcess, tools: Mapping[str, HarnessTool], calls: set[str], event: Message
+    ) -> None:
+        """Run one bridge call through the gate and give pi the result; refuse other dialogs."""
+        request_id = str(event.get("id"))
+        if event.get("method") != "input" or event.get("title") != "daimon.tool":
+            await pi.reply(request_id, None)
+            raise HarnessError("pi_protocol", "pi asked a question the harness does not answer")
+        call_id, name, arguments = bridge_call(event.get("placeholder"))
+        tool = tools.get(name)
+        if tool is None or call_id in calls:
+            raise HarnessError("pi_protocol", "pi called a tool it was not given")
+        calls.add(call_id)
+        output = await tool.invoke(call_id, arguments)
+        content: list[JsonValue] = [
+            {"type": "text", "text": output.plain},
+            *({"type": "image", "data": data, "mimeType": media} for media, data in output.images),
+        ]
+        await pi.reply(request_id, json.dumps({"content": content, "is_error": output.is_error}))
+
+    async def abort(self, pi: PiProcess) -> None:
+        """Ask pi to stop; it answers once settled. A pi that does not is closed anyway."""
+        with suppress(HarnessError, TimeoutError):
+            async with asyncio.timeout(self.abort_wait):
+                await pi.command({"type": "abort"})
+
+    async def close(self, pi: PiProcess) -> None:
+        await pi.close()

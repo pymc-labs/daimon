@@ -39,7 +39,7 @@ mode platform checks only with its mandatory fake adapter and no credentials.
 
 | Variable | Purpose |
 | --- | --- |
-| `HARNESS_LOOP` | `agents_sdk` (default) or experimental `codex` |
+| `HARNESS_LOOP` | `agents_sdk` (default), experimental `codex`, or `pi` |
 | `HARNESS_LIVE_PROBE` | Unset by default; `openai` is an explicit Luna-only paid probe override, never a production provider default |
 | `HARNESS_CODEX_BINARY` | Codex executable path; defaults to `codex` on PATH, version 0.162.1 required |
 | `OPENROUTER_API_KEY` | Enables the `openrouter` provider (reported prices, models discovered from its list) |
@@ -547,6 +547,12 @@ SHA-256 in the Dockerfile. Its MIT licence is in `licenses/pi/` and the image's
 `/usr/local/share/licenses/pi/`. Local runs need the same version on PATH, or
 an absolute `HARNESS_PI_BINARY` path; `pi_adapter.check_pi_version` refuses any
 other version.
+
+`HARNESS_LOOP=pi` runs each turn in one pi process with no key and no tools of
+its own: its model requests go through the metering relay, and its tool calls
+come back to the harness gate. It serves every configured provider, with
+effort, routing presets and web search; the other loops reach the Azure
+provider only. `service.capabilities` decides what each loop lists.
 
 The Codex provider uses the Responses wire API through an authenticated
 loopback relay. The relay sends requests to
