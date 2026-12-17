@@ -155,43 +155,48 @@ Place     = {"outcome": "off"}
              "all_readers_internal": true | false, "reader_emails": [Email] | null}
 Key        = "<platform>:<workspace>:<id>", three non-empty parts
 Identifier = a nonempty string of printable characters without whitespace
-Email      = an Identifier that lowercasing leaves unchanged and that matches
-             [^@\s]{1,64}@[^@\s]{1,255} whole: the spelling Daimon's identity import stores,
-             never repaired when read
+Email      = one "@" with 1 to 64 code points before it and 1 to 255 after it, by the fixed
+             Unicode 16.0.0 rule below, never repaired when read
 ```
 
-**Identifiers and email addresses, exactly.** Every rule here counts and classifies Unicode code
-points, never UTF-8 bytes or UTF-16 code units, and no value is normalized, trimmed or repaired.
-A printable character is a code point whose Unicode general category is neither a separator
-(`Zs`, `Zl`, `Zp`) nor "other" (`Cc` control, `Cf` format, `Cs` surrogate, `Co` private use,
-`Cn` unassigned). So an Identifier holds no whitespace of any kind, the space U+0020 included,
-and no control, format or hidden character.
+**Identifiers.** A printable character is a code point whose Unicode general category is
+neither a separator (`Zs`, `Zl`, `Zp`) nor "other" (`Cc` control, `Cf` format, `Cs` surrogate,
+`Co` private use, `Cn` unassigned), by the receiver's own Unicode data. So an Identifier holds no
+whitespace of any kind, the space U+0020 included, and no control or format character.
 
-An `Email` is an Identifier with exactly one `@`, 1 to 64 code points before it and 1 to 255
-after it, that Unicode's default lowercase mapping leaves unchanged: no code point in it has a
-lowercase mapping other than itself. The mapping is the locale-independent one, with no
-language tailoring such as Turkish or Lithuanian. This is not the same as "no capital letter":
-`ℂ` (U+2102) has no lowercase mapping and is accepted, while the symbol `Ⓐ` (U+24B6) maps to
-`ⓐ` and is refused. Nothing else about an address is checked: the domain needs no dot and is
-not converted to or from its ASCII form, and `é` as one code point and as `e` followed by
-U+0301 are two different addresses, both accepted.
+**Email addresses.** An `Email` contains exactly one `@`, with 1 to 64 Unicode code points before
+it and 1 to 255 after it. Every code point must have a Unicode 16.0.0 general category outside
+`Z` and `C`, and Unicode 16.0.0 default lowercase mapping must leave the entire address
+unchanged. Both sides use these fixed rules without trimming, normalization, locale-specific
+mapping or repair.
 
-The categories and mappings are those of the Unicode Character Database of the receiver's
-Python: Unicode 15.0 on Python 3.12, 15.1 on 3.13 and 16.0 on 3.14. A code point assigned in a
-later Unicode version is unassigned, so refused, by a receiver whose database predates it.
+Lengths count code points, never UTF-8 bytes or UTF-16 code units. Lowercasing leaves an address
+unchanged exactly when no code point in it has a lowercase mapping other than itself. So `ℂ`
+(U+2102), a capital with no lowercase mapping, is accepted, and the symbol `Ⓐ` (U+24B6), which
+maps to `ⓐ`, is refused. Nothing else about an address is checked: the domain needs no dot and is
+not converted to or from its ASCII form, and `"\u00e9mile@example.test"` and
+`"e\u0301mile@example.test"` are two different addresses, both accepted.
 
-| `email` | Read? |
+In another language, take each code point's General_Category from Unicode 16.0.0's
+`UnicodeData.txt` (a code point it lists neither alone nor inside a First/Last range is `Cn`),
+and its lowercase mapping from that file's simple lowercase field together with the unconditional
+entries of `SpecialCasing.txt`. The table below is the check. The package holds the permitted code
+points as one table generated from Unicode 16.0.0, so it answers the same on every Python.
+
+| `email`, in JSON string notation or by code point | Read? |
 |---|---|
-| `émile@example.test`, with `é` as U+00E9 | yes |
-| `émile@example.test`, with `é` as `e` then U+0301 | yes, a different address from the one above |
-| `ℂ@example.test` (U+2102) | yes |
+| `"\u00e9mile@example.test"` (`é` as one code point) | yes |
+| `"e\u0301mile@example.test"` (`e` and a combining acute accent) | yes, a different address from the one above |
+| `"\u2102@example.test"` (`ℂ`) | yes |
+| U+2EBF0, an ideograph assigned in Unicode 15.1, then `@example.test` | yes |
+| U+1FAE9, a symbol assigned in Unicode 16.0, then `@example.test` | yes |
 | U+1D44E (`𝑎`) 64 times, then `@example.test`: 64 code points, 128 UTF-16 units and 256 UTF-8 bytes before `@` | yes |
 | `ana@`, then U+00E9 255 times: 255 code points and 510 UTF-8 bytes after `@` | yes |
-| `Émile@example.test` (U+00C9) | no: lowercasing changes it |
-| `Ⓐ@example.test` (U+24B6) | no: lowercasing changes it |
-| `ana`, U+00A0 (no-break space, `Zs`), `@example.test` | no: not printable |
-| `ana`, U+E000 (private use, `Co`), `@example.test` | no: not printable |
-| `ana`, U+0378 (unassigned, `Cn`), `@example.test` | no: not printable |
+| `"\u00c9mile@example.test"` (`É`) | no: lowercasing changes it |
+| `"\u24b6@example.test"` (`Ⓐ`) | no: lowercasing changes it |
+| `"ana\u00a0@example.test"` (a no-break space, `Zs`) | no: category `Z` |
+| `"ana\ue000@example.test"` (private use, `Co`) | no: category `C` |
+| `"ana\u0378@example.test"` (unassigned in Unicode 16.0.0, `Cn`) | no: category `C` |
 | U+00E9 65 times, then `@example.test` | no: 65 code points before `@` |
 | `ana@`, then U+00E9 256 times | no: 256 code points after `@` |
 

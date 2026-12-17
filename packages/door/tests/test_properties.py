@@ -1321,6 +1321,7 @@ OTHER_SERVER = text_of(wire(server="another-server"))
     [
         (lambda: sign(), {"daimon/audience": TEXT}, "no_document"),
         (lambda: sign(TEXT), {}, "document_not_string"),
+        (lambda: sign(TEXT), ABSENT, "document_not_string"),
         (lambda: sign(TEXT), {"daimon/audience": wire()}, "document_not_string"),
         (lambda: sign(VERSION_1), {"daimon/audience": VERSION_1}, "unknown_version"),
         (lambda: sign(OTHER_SERVER), {"daimon/audience": OTHER_SERVER}, "other_server"),
@@ -1331,6 +1332,7 @@ OTHER_SERVER = text_of(wire(server="another-server"))
     ids=[
         "no-hash",
         "no-document",
+        "no-meta",
         "document-as-object",
         "version-1",
         "another-server",
@@ -1340,10 +1342,12 @@ OTHER_SERVER = text_of(wire(server="another-server"))
     ],
 )
 def test_a_tool_call_needs_the_signed_version_2_document_for_this_server(
-    token: Callable[[], str], meta: dict[str, Any], code: Code
+    token: Callable[[], str], meta: object, code: Code
 ) -> None:
-    """Section 4: a tool call without a signed document is refused, never read as anything."""
-    params = {"name": "records_search", "arguments": {}, "_meta": meta}
+    """Section 4: a tool call without a signed document is refused, never read as anything;
+    `ABSENT` leaves `_meta` out."""
+    given = {"name": "records_search", "arguments": {}, "_meta": meta}
+    params = {key: value for key, value in given.items() if value is not ABSENT}
     assert sent(on_call(token(), params)) == refused(code, spent=1)
 
 
@@ -1376,20 +1380,12 @@ NOT_AN_EMAIL_PAIR: dict[str, tuple[object, object]] = {
     "a-control-character": ("ana\x00@example.test", "imported"),
     "local-part-too-long": ("a" * 65 + "@example.test", "imported"),
     "domain-too-long": ("ana@" + "e" * 256, "imported"),
-    # Section 3's table of addresses refused, by code point:
-    "upper-case-non-ascii": ("\u00c9mile@example.test", "imported"),
-    "a-symbol-with-a-lowercase": ("\u24b6@example.test", "imported"),
-    "a-no-break-space": ("ana\u00a0@example.test", "imported"),
-    "a-private-use-character": ("ana\ue000@example.test", "imported"),
-    "an-unassigned-character": ("ana\u0378@example.test", "imported"),
-    "local-part-of-65-code-points": ("\u00e9" * 65 + "@example.test", "imported"),
-    "domain-of-256-code-points": ("ana@" + "\u00e9" * 256, "imported"),
     "empty": ("", "imported"),
     "a-number": (7, "imported"),
     "a-list": ([ANA], "imported"),
 }
 """Partial, mistyped, malformed and untrusted email pairs: section 3 reads only an `imported`
-address in its stored spelling, or two nulls."""
+address in the contract's spelling, or two nulls."""
 
 
 @pytest.mark.parametrize(("email", "how"), NOT_AN_EMAIL_PAIR.values(), ids=NOT_AN_EMAIL_PAIR.keys())

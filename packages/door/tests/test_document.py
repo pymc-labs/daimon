@@ -6,11 +6,15 @@ package what it would accept."""
 
 from __future__ import annotations
 
+import hashlib
 import sys
+import unicodedata
 from collections.abc import Callable
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+import daimon_door
 import pytest
 from daimon_door import (
     CardWrite,
@@ -28,9 +32,10 @@ from daimon_door import (
     document_text,
     read_document,
 )
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from . import write_email_table
 from .support import (
     DIGESTS,
     EMAILS,
@@ -276,24 +281,15 @@ def test_each_kind_of_document_is_read_whole() -> None:
         assert read_document(text_of(wire)) == Document(NAME, person, operation, place), wire
 
 
-EMAIL_PAIRS: dict[str, tuple[str | None, str | None]] = {
-    "two-nulls": (None, None),
-    "imported": ("ana@example.test", "imported"),
-    # Section 3's table of addresses read, by code point and with no normalization:
-    "lowercase-non-ascii": ("\u00e9mile@example.test", "imported"),
-    "combining-accent": ("e\u0301mile@example.test", "imported"),
-    "capital-with-no-lowercase": ("\u2102@example.test", "imported"),
-    "local-part-of-64-code-points": ("\U0001d44e" * 64 + "@example.test", "imported"),
-    "domain-of-255-code-points": ("ana@" + "\u00e9" * 255, "imported"),
-}
-
-
-@pytest.mark.parametrize(("email", "how"), EMAIL_PAIRS.values(), ids=EMAIL_PAIRS.keys())
+@pytest.mark.parametrize(
+    ("email", "how"),
+    [(None, None), ("ana@example.test", "imported")],
+    ids=["two-nulls", "imported"],
+)
 def test_person_email_is_an_imported_pair_or_two_nulls(email: Any, how: Any) -> None:
     """Section 3: the caller's email comes with its `imported` evidence, or both are null. Each
     form is read as the person it means and written back as the same exact string, both keys
-    written even when null. Lengths count code points: 64 of U+1D44E are 128 UTF-16 units and
-    256 UTF-8 bytes."""
+    written even when null."""
     text = text_of(_person(email=email, email_how=how))
     read = read_document(text)
     assert read.caller.person == Person(ACCOUNT, email, how), "read as the person it means"
@@ -328,11 +324,15 @@ def _built(place: dict[str, Any]) -> str:
 
 def _read(place: dict[str, Any]) -> str:
     """Whether a document in `place` is read ("read", and written back as itself) or refused."""
-    text = text_of(_valid(**place))
+    return _reads(text_of(_valid(**place)))
+
+
+def _reads(text: str) -> str:
+    """Whether the document `text` is read ("read", and written back as itself) or refused."""
     try:
         read = read_document(text)
     except Refused as refused:
-        assert (refused.stage, refused.code) == ("document", "document_unreadable"), place
+        assert (refused.stage, refused.code) == ("document", "document_unreadable"), text[:80]
         return "refused"
     assert document_text(read) == text, "written back as its exact string"
     return "read"
@@ -429,6 +429,120 @@ def test_reader_emails_are_complete_or_unknown(place: str, emails: object, expec
     assert _read(wire) == expected, "read"
     if wire["outcome"] == "placed" and emails is not ABSENT:
         assert _built(wire) == expected, "built"
+
+
+ADDRESSES: dict[str, tuple[str, str]] = {
+    # Section 3's table: an address, and what a document holding it gets on every receiver.
+    "lowercase-non-ascii": ("\u00e9mile@example.test", "read"),
+    "combining-accent": ("e\u0301mile@example.test", "read"),
+    "capital-with-no-lowercase": ("\u2102@example.test", "read"),
+    "local-part-of-64-code-points": ("\U0001d44e" * 64 + "@example.test", "read"),
+    "domain-of-255-code-points": ("ana@" + "\u00e9" * 255, "read"),
+    "a-letter-new-in-unicode-15-1": ("\U0002ebf0@example.test", "read"),
+    "a-symbol-new-in-unicode-16": ("\U0001fae9@example.test", "read"),
+    "upper-case-non-ascii": ("\u00c9mile@example.test", "refused"),
+    "a-symbol-with-a-lowercase": ("\u24b6@example.test", "refused"),
+    "a-no-break-space": ("ana\u00a0@example.test", "refused"),
+    "a-private-use-character": ("ana\ue000@example.test", "refused"),
+    "an-unassigned-character": ("ana\u0378@example.test", "refused"),
+    "local-part-of-65-code-points": ("\u00e9" * 65 + "@example.test", "refused"),
+    "domain-of-256-code-points": ("ana@" + "\u00e9" * 256, "refused"),
+}
+
+
+@pytest.mark.parametrize(("address", "expected"), ADDRESSES.values(), ids=ADDRESSES.keys())
+def test_an_address_is_read_by_one_fixed_unicode_16_rule(address: str, expected: str) -> None:
+    """Section 3: an address is read or refused by Unicode 16.0.0, whatever Unicode version this
+    Python has, as the caller's email and as a reader's, when read and when built. Lengths count
+    code points: 64 of U+1D44E are 128 UTF-16 units and 256 UTF-8 bytes."""
+    assert _reads(text_of(_person(email=address, email_how="imported"))) == expected, "caller"
+    try:
+        Person(ACCOUNT, address, "imported")
+        built = "read"
+    except ValueError:
+        built = "refused"
+    assert built == expected, "the caller, built"
+    reader = _place_without("reader_emails", [address], ROOM)
+    assert _read(reader) == expected, "a reader"
+    assert _built(reader) == expected, "a reader, built"
+
+
+EMAIL_TABLE = Path(daimon_door.__file__).parent / "_email_table.py"
+EMAIL_TABLE_SHA256 = "65433ff7004e69155e5b8db3b57fd6ff106afa515eaff418c024e3465aae7381"
+"""The SHA-256 of the table `write_email_table.py` writes, so an edit by hand fails here."""
+ON_UNICODE_16 = pytest.mark.skipif(
+    unicodedata.unidata_version != write_email_table.UNICODE_VERSION,
+    reason="needs a Python whose Unicode database is 16.0.0 (Python 3.14)",
+)
+
+
+def test_the_email_table_is_the_generated_one() -> None:
+    """Section 3: the package's table of the code points an address may hold is exactly the
+    generated one, on any Python."""
+    text = EMAIL_TABLE.read_text(encoding="utf-8")
+    assert hashlib.sha256(text.encode()).hexdigest() == EMAIL_TABLE_SHA256
+
+
+@ON_UNICODE_16
+def test_the_email_table_is_written_again_unchanged() -> None:
+    """On Unicode 16.0.0, `write_email_table.py` writes the package's table again unchanged."""
+    assert write_email_table.written() == EMAIL_TABLE.read_text(encoding="utf-8")
+
+
+def _rule(address: str) -> str:
+    """Section 3's words, on this Python's Unicode 16.0.0 database: one `@`, 1 to 64 code
+    points before it and 1 to 255 after it, no general category in `Z` or `C`, and the whole
+    address unchanged by lowercasing."""
+    local, at, domain = address.partition("@")
+    return (
+        "read"
+        if at
+        and "@" not in domain
+        and 1 <= len(local) <= 64
+        and 1 <= len(domain) <= 255
+        and all(unicodedata.category(c)[0] not in "ZC" for c in address)
+        and address.lower() == address
+        else "refused"
+    )
+
+
+def _person_built(address: str) -> str:
+    try:
+        Person(ACCOUNT, address, "imported")
+    except ValueError:
+        return "refused"
+    return "read"
+
+
+@ON_UNICODE_16
+@pytest.mark.parametrize("plane", range(17))
+def test_one_table_of_code_points_is_the_whole_address_rule(plane: int) -> None:
+    """Section 3: lowercasing leaves an address unchanged exactly when it leaves each of its
+    code points unchanged, so the package's one table decides the rule. Every code point of
+    the plane is tried inside an address."""
+    differ = [
+        f"U+{code_point:04X}"
+        for code_point in range(plane << 16, (plane + 1) << 16)
+        if _person_built(address := f"a{chr(code_point)}@example.test") != _rule(address)
+    ]
+    assert differ == []
+
+
+CASED = "\u03a3\u03c3\u03c2\u0130iI\u0307\u00c9\u00e9\u2102\u24b6@."
+"""Code points whose lowercase depends on context or is longer than one, or that are cased."""
+
+
+PARTS = st.text(st.sampled_from(CASED) | st.characters(), max_size=70)
+
+
+@ON_UNICODE_16
+@settings(max_examples=500)
+@given(PARTS, PARTS)
+def test_one_table_is_the_whole_address_rule_for_any_text(local: str, domain: str) -> None:
+    """Section 3: the same for any text around an `@`, the final sigma, the dotted capital I and
+    further `@` drawn often."""
+    address = f"{local}@{domain}"
+    assert _person_built(address) == _rule(address)
 
 
 PERSON = LiveCaller(Person(ACCOUNT))

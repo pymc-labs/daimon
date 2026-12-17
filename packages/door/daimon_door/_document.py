@@ -12,6 +12,7 @@ opaque object.
 
 from __future__ import annotations
 
+import bisect
 import json
 import re
 import uuid
@@ -19,6 +20,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Final, Literal, cast, get_args
 
+from daimon_door._email_table import RANGES
 from daimon_door._json import JsonValue, json_value, strict_json
 from daimon_door._refused import Refused
 
@@ -35,8 +37,11 @@ for now (trying later may place it)."""
 
 _DIGEST: Final = re.compile(r"[A-Za-z0-9_-]{43}")
 """base64url without padding of a SHA-256: 43 characters."""
-_EMAIL: Final = re.compile(r"[^@\s]{1,64}@[^@\s]{1,255}")
-"""An email address as Daimon's identity import stores one, whole."""
+_EMAIL_RANGES: Final = tuple(
+    (int(first, 16), int(last, 16)) for first, last in (word.split("-") for word in RANGES.split())
+)
+"""The code points an email address may hold, by Unicode 16.0.0 (`_email_table`)."""
+_EMAIL_FIRSTS: Final = tuple(first for first, _ in _EMAIL_RANGES)
 _EMAIL_HOW: Final[tuple[Literal["imported"]]] = ("imported",)
 """The one evidence that ties an email to an account: Daimon's identity import made the tie."""
 
@@ -65,12 +70,26 @@ def _identifier(value: object, where: str) -> str:
 
 
 def _email(value: object, where: str) -> str:
-    """An email address in its one stored spelling: lowercase, one printable word, never
-    repaired here."""
+    """An email address by section 3's fixed Unicode 16.0.0 rule, never repaired here: one `@`,
+    1 to 64 code points before it and 1 to 255 after it, each code point in the table."""
     text = _text(value, where)
-    if not (_is_identifier(text) and _EMAIL.fullmatch(text) and text == text.lower()):
-        raise ValueError(f"{where} must be a lowercase email address, as Daimon stores one")
+    local, at, domain = text.partition("@")
+    if not (
+        at
+        and "@" not in domain
+        and 0 < len(local) <= 64
+        and 0 < len(domain) <= 255
+        and all(map(_in_email_table, text))
+    ):
+        raise ValueError(f"{where} must be a lowercase email address by the contract's rule")
     return text
+
+
+def _in_email_table(character: str) -> bool:
+    """Whether `character` is a code point an email address may hold."""
+    code_point = ord(character)
+    at = bisect.bisect_right(_EMAIL_FIRSTS, code_point) - 1
+    return at >= 0 and code_point <= _EMAIL_RANGES[at][1]
 
 
 def _flag(value: object, where: str) -> bool:

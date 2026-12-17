@@ -51,7 +51,7 @@ LOWERCASE = st.text(
     st.characters(categories=("Ll", "Nd"), include_characters="._+-"), min_size=1, max_size=8
 ).filter(lambda text: text == text.lower())
 EMAILS = st.builds(lambda local, domain: f"{local}@{domain}", LOWERCASE, LOWERCASE)
-"""Email addresses in the one spelling Daimon stores: lowercase, one printable word."""
+"""Email addresses the contract reads: lowercase letters, digits and `._+-`, one `@`."""
 DIGESTS = st.text(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", min_size=43, max_size=43
 )
