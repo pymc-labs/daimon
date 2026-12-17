@@ -258,33 +258,30 @@ class TemplateMCPCredential:
         return token
 
     async def finalize(self) -> None:
-        """Revoke this turn's MCP credential, then read the revocation back."""
+        """Revoke this turn's MCP credential and close what the relay opened under it."""
         if self._minted is None:
             return
-        from daimon.core.stores.mcp_tokens import get_mcp_token, revoke_mcp_token
-
-        request = self._request
-        _, jti = self._minted
-        async with request.deps.sessionmaker.begin() as db:
-            await revoke_mcp_token(db, jti=jti, now=request.now())
-        async with request.deps.sessionmaker() as db:
-            row = await get_mcp_token(db, jti=jti)
-        if row is not None and row.revoked_at is None:
-            raise ScopeViolation("mcp-credential", "MCP credential revocation readback failed")
+        await end_turn_credential(self._request, self._minted[1])
         self._minted = None
-        await _close_github_router(request, jti)
 
 
-async def _close_github_router(request: ProviderPreparationRequest, jti: UUID) -> None:
-    """Close the GitHub router the relay opened for this credential, if any.
+async def end_turn_credential(request: ProviderPreparationRequest, jti: UUID) -> None:
+    """End a relayed turn's credential: revoke it, read that back, close its GitHub router.
 
-    The record closes first, so a failed GitHub revoke leaves only tokens that
-    nobody outside Daimon holds and that lapse within the hour.
+    The router record closes first, so a failed GitHub revoke leaves only tokens
+    that nobody outside Daimon holds and that lapse within the hour.
     """
     import httpx
     import structlog
     from daimon.core.github_turn_router import close_turn_router
+    from daimon.core.stores.mcp_tokens import get_mcp_token, revoke_mcp_token
 
+    async with request.deps.sessionmaker.begin() as db:
+        await revoke_mcp_token(db, jti=jti, now=request.now())
+    async with request.deps.sessionmaker() as db:
+        row = await get_mcp_token(db, jti=jti)
+    if row is not None and row.revoked_at is None:
+        raise ScopeViolation("mcp-credential", "MCP credential revocation readback failed")
     if request.deps.fernet is None:
         return
     try:

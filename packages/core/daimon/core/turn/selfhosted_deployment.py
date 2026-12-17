@@ -663,10 +663,9 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             logging.getLogger(__name__).warning("self-hosted cleanup pending reconciliation")
         try:
             if minted is not None:
-                from daimon.core.stores.mcp_tokens import revoke_mcp_token
+                from daimon.core.turn.template_mcp import end_turn_credential
 
-                async with request.deps.sessionmaker() as session, session.begin():
-                    await revoke_mcp_token(session, jti=minted.jti, now=request.now())
+                await end_turn_credential(request, minted.jti)
                 minted = None
         except Exception:
             logging.getLogger(__name__).warning("self-hosted MCP token revocation failed")
