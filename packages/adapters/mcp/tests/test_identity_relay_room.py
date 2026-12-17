@@ -13,6 +13,7 @@ import uuid
 from types import SimpleNamespace
 from typing import Any, cast
 
+import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import pytest
 import structlog
 from daimon.adapters.mcp import identity_relay
@@ -554,13 +555,17 @@ def test_an_operation_is_named_as_the_agent_mounts_it() -> None:
     assert (listing.tool, listing.listing) == (None, True)
 
 
+@pytest.mark.parametrize("failure", ["no time", "driver refusal"])
 async def test_a_failed_switch_read_signs_a_person_s_discord_room_contained_and_drops_the_mark(
     db_session_factory: async_sessionmaker[AsyncSession],
     audience_mode: list[str],
     monkeypatch: pytest.MonkeyPatch,
+    failure: str,
 ) -> None:
-    """No time at all to read the switch: every read fails. Off is never inferred from that:
-    a room, marked or not, and a DM are `contained`, and nothing else of the claims changes."""
+    """Every read of the switch fails: there is no time at all, or the driver refuses the
+    connection with an error of its own (no primary server during a failover). Off is never
+    inferred from that: a room, marked or not, and a DM are `contained`, and nothing else of
+    the claims changes. The next call reads again and signs as before."""
     person = await _person(db_session_factory)
     await _internal_role(db_session_factory, person)
     await _member(db_session_factory, person, ("900",))
@@ -568,14 +573,25 @@ async def test_a_failed_switch_read_signs_a_person_s_discord_room_contained_and_
     room, _ = await _chat_session(db_session_factory, person, "chan-1")
     dm = await _dm(db_session_factory, person)
     read = {token: await _signed_calls(db_session_factory, token) for token in (room, dm)}
-    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", 0.0)
-    failed = {token: await _signed_calls(db_session_factory, token) for token in (room, dm)}
+
+    async def refused(*_: object) -> bool:
+        raise asyncpg.TargetServerAttributeNotMatched("no primary server")
+
+    with monkeypatch.context() as failing:
+        if failure == "no time":
+            failing.setattr(place_decision, "SWITCH_READ_LIMIT", 0.0)
+        else:
+            failing.setattr(place_decision, "spaces_on", refused)
+        failed = {token: await _signed_calls(db_session_factory, token) for token in (room, dm)}
+    again = {token: await _signed_calls(db_session_factory, token) for token in (room, dm)}
     assert (read[room]["room"], read[room]["room_by"], read[dm]["room"]) == ("team", "mark", "dm")
     stable = {"jti", "iat", "exp", "nbf"}
     for token, claims in failed.items():
         before = {k: v for k, v in read[token].items() if k not in stable | {"room", "room_by"}}
         assert claims["room"] == "contained"
         assert {k: v for k, v in claims.items() if k not in stable | {"room"}} == before
+        after = {k: v for k, v in again[token].items() if k not in stable}
+        assert after == {k: v for k, v in read[token].items() if k not in stable}
 
 
 async def test_a_turn_that_is_not_a_person_s_own_running_one_reads_no_switch(

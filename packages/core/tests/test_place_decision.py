@@ -15,15 +15,22 @@ import dataclasses
 import pickle
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import AsyncExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
+import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import pytest
 import pytest_asyncio
 from daimon.core import place_decision, spaces
-from daimon.core._models import AgentToolRuleRecord, FeatureValue, Space, TenantAccessPolicyRecord
+from daimon.core._models import (
+    AgentToolRuleRecord,
+    FeatureValue,
+    Space,
+    Tenant,
+    TenantAccessPolicyRecord,
+)
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.call_place import CallPlace
 from daimon.core.place_decision import (
@@ -42,20 +49,18 @@ from daimon.core.place_decision import (
 )
 from daimon.core.space_access import NoRoom, Place, Spaces, Standing, resolve_place
 from daimon.core.spaces import WORKSPACE, from_yaml_spaces
-from daimon.core.stores import audience_facts
+from daimon.core.stores import audience_facts, tenants
 from daimon.core.stores import discord_raw_facts as raw_facts
 from daimon.core.stores.access_policy import policy_revision, set_access_policy
 from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, RENAMED_DAIMON_TOOLS
 from daimon.testing.db import DatabasePreflight, build_test_engine
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
-from sqlalchemy import event, text
-from sqlalchemy.engine import make_url
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
     async_sessionmaker,
-    create_async_engine,
 )
 from sqlalchemy.pool import NullPool
 
@@ -67,8 +72,11 @@ OUTSIDER = "730000000000000009"
 TOOLS = "https://tools.example.com/mcp"
 AGENT = "agent_a"
 OPERATION = Operation(AGENT, "tools", TOOLS, "delete")
-#: Short enough that no test waits out the real limit.
-QUICK = 0.05
+#: Short enough that no test waits out the real limit; how much later than it a caller may
+#: return (scheduling); how long a slow connection takes to close.
+LIMIT = 0.2
+NOISE = 0.1
+SLOW_CLEANUP = 0.5
 
 Sessions = async_sessionmaker[AsyncSession]
 
@@ -215,8 +223,9 @@ async def test_off_and_report_only_read_the_switch_alone(
     value: str | None,
     bound: str,
 ) -> None:
-    """The statement limit and the two reads of the switch (the workspace, its value), in a
-    savepoint when the factory's connection is in the caller's transaction; nothing else."""
+    """The statement limit and the two reads of the switch (the workspace, its value), on a
+    connection of the decision's own when the factory's is in the caller's transaction;
+    nothing else."""
     if value is not None:
         async with committing_sessionmaker.begin() as s:
             await _switch(s, world.tenant_id, value)
@@ -228,10 +237,7 @@ async def test_off_and_report_only_read_the_switch_alone(
     with statements(engine) as seen:
         found = await _decide(sessions, world.turn)
     assert found == Off(world.turn, OPERATION), found
-    savepoint = ["SAVEPOINT", "ROLLBACK TO SAVEPOINT"] if bound == "open transaction" else []
-    assert [s.split()[0] for s in seen if "SAVEPOINT" in s] == [s.split()[0] for s in savepoint]
-    reads = [s for s in seen if "SAVEPOINT" not in s]
-    assert len(reads) == 3 and reads[0].startswith("SET LOCAL statement_timeout"), seen
+    assert len(seen) == 3 and seen[0].startswith("SET LOCAL statement_timeout"), seen
 
 
 # ---- On: placed, in the decision's own snapshot -----------------------------------------------
@@ -400,14 +406,28 @@ async def test_every_fact_is_of_the_moment_the_snapshot_began(
 async def test_a_switch_turned_off_before_the_snapshot_is_off(
     world: World, committing_sessionmaker: Sessions, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The bounded read saw On; by the time the snapshot reads it again it is Off (unset
-    here): the decision is Off, decided on nothing it read before."""
+    """The switch read sees On; another transaction turns it Off before the snapshot reads it
+    again: the decision is Off, decided on nothing it read before. (The limit is long so a
+    busy machine does not make the read fail; it is never waited out.)"""
+    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", 5.0)
+    await _on(committing_sessionmaker, world)
+    read = place_decision.spaces_on
+    seen: list[bool] = []
 
-    async def saw_on(*_: object) -> bool:
-        return True
+    async def then_off(session: AsyncSession, tenant_id: uuid.UUID) -> bool:
+        seen.append(await read(session, tenant_id))
+        if len(seen) == 1:
+            async with committing_sessionmaker.begin() as other:
+                await other.execute(
+                    text(f"UPDATE {FeatureValue.__tablename__} SET value = 'off' "
+                         "WHERE tenant_id = :t AND key = 'spaces'"),
+                    {"t": tenant_id},
+                )  # fmt: skip
+        return seen[-1]
 
-    monkeypatch.setattr(place_decision, "_switch_on", saw_on)
+    monkeypatch.setattr(place_decision, "spaces_on", then_off)
     assert await _decide(committing_sessionmaker, world.turn) == Off(world.turn, OPERATION)
+    assert seen == [True, False]
 
 
 async def test_the_own_dm_comparison_holds_own_dm_reach(
@@ -673,40 +693,45 @@ async def test_an_unreadable_policy_is_unreadable_and_not_retryable(
     assert found == Unreadable(world.turn, OPERATION, "policy", retryable=False)
 
 
-async def test_a_refused_connection_is_unreadable_and_the_next_read_recovers(
-    world: World, committing_sessionmaker: Sessions, db_preflight: DatabasePreflight
-) -> None:
-    """A database that refuses the connection decides nothing: no Off, no On."""
-    refused = create_async_engine(
-        make_url(db_preflight.url).set(host="127.0.0.1", port=1), poolclass=NullPool
-    )
-    try:
-        found = await _decide(async_sessionmaker(refused), world.turn)
-    finally:
-        await refused.dispose()
-    assert found == Unreadable(world.turn, OPERATION, "switch", retryable=True)
-    assert isinstance(await _decide(committing_sessionmaker, world.turn), Off)
+def _connecting(engine: AsyncEngine, connect: Callable[..., Awaitable[object]]) -> None:
+    """Have `engine` open each new connection with `connect` (asyncpg's arguments)."""
+
+    def creator(_dialect: Any, _record: Any, _args: Any, params: dict[str, Any]) -> None:
+        params["async_creator_fn"] = connect
+
+    event.listen(engine.sync_engine, "do_connect", creator)
 
 
-async def test_a_full_pool_is_unreadable_within_the_limit_and_the_next_read_recovers(
-    world: World,
-    db_preflight: DatabasePreflight,
-    db_schema: str,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        ConnectionRefusedError("nothing listens there"),
+        # During a failover no server is the kind asked for: the driver's own error, which
+        # is none of SQLAlchemy's.
+        asyncpg.TargetServerAttributeNotMatched("no primary server"),
+    ],
+    ids=["refused", "driver refusal"],
+)
+async def test_a_refusal_at_checkout_is_unreadable_and_the_next_read_recovers(
+    world: World, db_preflight: DatabasePreflight, db_schema: str, refusal: Exception
 ) -> None:
-    """The limit covers the wait for a connection, whatever the pool's own timeout."""
-    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", QUICK)
-    engine = build_test_engine(db_preflight.url, db_schema, pool_size=1, max_overflow=0)
+    """A connection refused as the pool opens it decides nothing: no Off, no On. The same
+    engine reads again once the database answers."""
+    engine = build_test_engine(db_preflight.url, db_schema, poolclass=NullPool)
+    refusals = [refusal]
+
+    async def connect(*args: Any, **kwargs: Any) -> object:
+        if refusals:
+            raise refusals.pop()
+        return await asyncpg.connect(*args, **kwargs)
+
+    _connecting(engine, connect)
     try:
-        async with engine.connect():
-            started = time.monotonic()
-            found = await _decide(async_sessionmaker(engine), world.turn)
-            elapsed = time.monotonic() - started
+        found = await _decide(async_sessionmaker(engine), world.turn)
         again = await _decide(async_sessionmaker(engine), world.turn)
     finally:
         await engine.dispose()
     assert found == Unreadable(world.turn, OPERATION, "switch", retryable=True)
-    assert elapsed < 1, "the pool's own 30 s timeout is not waited out"
     assert again == Off(world.turn, OPERATION)
 
 
@@ -726,32 +751,103 @@ async def _lock(locker: AsyncSession) -> None:
     await locker.execute(text(f"LOCK TABLE {FeatureValue.__tablename__} IN ACCESS EXCLUSIVE MODE"))
 
 
-@pytest.mark.parametrize("bound", ["pool", "open transaction"])
-async def test_a_locked_switch_is_unreadable_and_the_caller_s_transaction_still_writes(
+class _SlowClose(asyncpg.Connection):  # pyright: ignore[reportUntypedBaseClass]
+    """A connection whose close waits first, as a graceful close to a slow server can."""
+
+    async def close(self, *, timeout: float | None = None) -> None:
+        await asyncio.sleep(SLOW_CLEANUP)
+        await super().close(timeout=timeout)
+
+
+async def _settled() -> None:
+    """Every read and cleanup the caller stopped waiting for has ended."""
+    pending = set(place_decision._PENDING)  # pyright: ignore[reportPrivateUsage]
+    if pending:
+        await asyncio.wait(pending, timeout=5)
+    assert not place_decision._PENDING, "a read or its cleanup never ended"  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize("held", ["full pool", "slow checkout, blocked statement, slow cleanup"])
+async def test_the_caller_waits_no_longer_than_the_limit_and_the_next_read_recovers(
+    world: World,
+    db_preflight: DatabasePreflight,
+    db_schema: str,
+    locker: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    held: str,
+) -> None:
+    """Whatever the checkout, a statement or the connection's cleanup takes, the caller has
+    `Unreadable` within the limit, never the pool's own 30 s timeout. The read's own cleanup
+    may end after that, and closes every connection it opened. The same engine then reads."""
+    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", LIMIT)
+    opened: list[_SlowClose] = []
+    if held == "full pool":
+        engine = build_test_engine(db_preflight.url, db_schema, pool_size=1, max_overflow=0)
+    else:
+        engine = build_test_engine(db_preflight.url, db_schema, poolclass=NullPool)
+
+        async def slow(*args: Any, **kwargs: Any) -> object:
+            await asyncio.sleep(LIMIT / 2)
+            opened.append(await asyncpg.connect(*args, connection_class=_SlowClose, **kwargs))
+            return opened[-1]
+
+        _connecting(engine, slow)
+        await _lock(locker)
+    sessions = async_sessionmaker(engine)
+    try:
+        async with AsyncExitStack() as stack:
+            if held == "full pool":
+                await stack.enter_async_context(engine.connect())
+            started = time.monotonic()
+            found = await _decide(sessions, world.turn)
+            elapsed = time.monotonic() - started
+        await locker.rollback()
+        assert found == Unreadable(world.turn, OPERATION, "switch", retryable=True)
+        assert elapsed < LIMIT + NOISE, elapsed
+        await _settled()
+        assert all(c.is_closed() for c in opened), "the read closed what it opened"
+        assert await _decide(sessions, world.turn) == Off(world.turn, OPERATION)
+        await _settled()
+    finally:
+        await engine.dispose()
+
+
+async def test_a_failed_switch_read_leaves_the_caller_s_open_write_to_commit(
     world: World,
     committing_sessionmaker: Sessions,
     db_session: AsyncSession,
     db_session_factory: Sessions,
     locker: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
-    bound: str,
 ) -> None:
-    """The database gives up on the blocked read before the limit: in the caller's open
-    transaction that read rolls back to its savepoint, and the caller writes after it."""
-    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", QUICK)
-    await db_session.execute(text("SELECT 1"))
-    sessions = db_session_factory if bound == "open transaction" else committing_sessionmaker
+    """The caller's factory is bound to its own open transaction, which holds a write not yet
+    committed. The switch's table is locked and its first statement is slow, so the read's
+    time runs out during its second: the decision is `Unreadable`, and the caller's
+    transaction is untouched. It writes again and commits both; the next read recovers."""
+    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", LIMIT)
+    first = await make_tenant(db_session)
+    read_tenant = tenants.get_tenant
+
+    async def slow_tenant(session: AsyncSession, tenant_id: uuid.UUID) -> Any:
+        await asyncio.sleep(LIMIT / 2)
+        return await read_tenant(session, tenant_id)
+
+    monkeypatch.setattr(tenants, "get_tenant", slow_tenant)
     await _lock(locker)
     with statements(cast("AsyncEngine", committing_sessionmaker.kw["bind"])) as seen:
-        found = await _decide(sessions, world.turn)
+        found = await _decide(db_session_factory, world.turn)
     await locker.rollback()
     assert found == Unreadable(world.turn, OPERATION, "switch", retryable=True)
-    assert any(FeatureValue.__tablename__ in statement for statement in seen), (
-        "it waited on the lock"
-    )
-    await _switch(db_session, world.tenant_id, "on")
+    assert any(FeatureValue.__tablename__ in statement for statement in seen), "it was blocked"
+
+    second = await make_tenant(db_session)
     await db_session.commit()
-    assert isinstance(await _decide(sessions, world.turn), Placed), "the next read recovers"
+    async with committing_sessionmaker() as s:
+        kept = await s.scalars(select(Tenant.id).where(Tenant.id.in_([first.id, second.id])))
+        assert set(kept) == {first.id, second.id}
+    monkeypatch.undo()
+    assert await _decide(db_session_factory, world.turn) == Off(world.turn, OPERATION)
+    await _settled()
 
 
 async def test_a_caller_cancelled_mid_read_is_cancelled_and_the_next_read_recovers(

@@ -4,8 +4,8 @@
 the decision needs:
 
 - `Off`: the switch is Off or Report only (`shadow`), or was never set. The caller keeps
-  today's behaviour. It costs one bounded read of the switch (`SWITCH_READ_LIMIT`) and
-  nothing else.
+  today's behaviour. It costs one read of the switch, waited for no longer than
+  `SWITCH_READ_LIMIT`, and nothing else.
 - `Placed`: Daimon knows where the answer goes and who reads it there: a private place, a
   place in a Space, or a place outside every Space.
 - `Unplaced`: no destination Daimon can stand behind. Either that is established (a held call
@@ -37,7 +37,6 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any, Final, Literal
 
-import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import structlog
 from daimon.core import spaces
 from daimon.core.call_place import CallPlace
@@ -64,24 +63,18 @@ from daimon.core.stores.discord_raw_facts import raw_facts_in
 from daimon.core.stores.identity import list_platform_principals_for_account
 from daimon.core.stores.spaces import RuleScope, RuleValue, rule_rows, space_ids
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
 SWITCH_READ_LIMIT: Final = 0.25
-"""Seconds one read of the switch may take, from asking the pool for a connection to the last
-row. An engineering limit to be measured in production, not a setting: past it the decision
-is `Unreadable`."""
+"""Seconds a caller waits for one read of the switch, from asking the pool for a connection
+to the last row. An engineering limit to be measured in production, not a setting: past it
+the decision is `Unreadable`."""
 
-#: What a failed read raises: a timeout (an `OSError`), a full pool or a database error, a
-#: refused or lost connection, or the driver's own errors while it connects.
-_READ_FAILED: Final = (
-    OSError,
-    SQLAlchemyError,
-    asyncpg.PostgresError,  # pyright: ignore[reportUnknownMemberType]
-    asyncpg.InterfaceError,  # pyright: ignore[reportUnknownMemberType]
-)
+_PENDING: Final[set[asyncio.Task[object]]] = set()
+"""Switch reads, and the closing of their sessions, that outlast the caller's wait: held
+until they end."""
 
 
 class Unknown(StrEnum):
@@ -290,60 +283,88 @@ async def decide_operation(
     *,
     clock: Callable[[], datetime],
 ) -> PlaceDecision:
-    """The one decision for `operation` by `caller`. The switch is read once, in `sessions`
-    and within `SWITCH_READ_LIMIT`; only On reads more, in a snapshot of its own."""
+    """The one decision for `operation` by `caller`. The switch is read once, within
+    `SWITCH_READ_LIMIT`; only On reads more, in a snapshot of its own. Both read on
+    connections of their own (`_own_factory`). Any failure of a read is `Unreadable`, never Off;
+    cancelling the caller cancels the read."""
+    own = _own_factory(sessions)
     try:
-        on = await _switch_on(sessions, caller.tenant_id)
-    except _READ_FAILED as err:
+        on = await _switch_on(own, caller.tenant_id)
+    except Exception as err:  # boundary: any failure of the switch read is Unreadable, never Off
         log.warning("place_decision.switch_unreadable", error_type=type(err).__name__)
         return Unreadable(caller, operation, "switch", retryable=True)
     if not on:
         return Off(caller, operation)
     try:
-        async with _snapshot(sessions) as session:
+        async with _snapshot(own) as session:
             return await _decide_on(session, caller, operation, clock)
     except AccessPolicyUnreadable:
         return Unreadable(caller, operation, "policy", retryable=False)
-    except _READ_FAILED as err:
+    except Exception as err:  # boundary: any failure of the snapshot is Unreadable, never a place
         log.warning("place_decision.snapshot_unreadable", error_type=type(err).__name__)
         return Unreadable(caller, operation, "snapshot", retryable=True)
 
 
-def _borrowed(sessions: async_sessionmaker[AsyncSession]) -> AsyncConnection | None:
-    """The connection `sessions` is bound to when it is already in a transaction (a caller's
-    own); None for a factory that takes its connections from a pool."""
+def _own_factory(sessions: async_sessionmaker[AsyncSession]) -> async_sessionmaker[AsyncSession]:
+    """`sessions`, or for a factory bound to one connection (a caller's, as tests bind
+    theirs) the same factory on that connection's engine: a decision reads on connections of
+    its own, so it never touches a caller's transaction."""
     bind = sessions.kw.get("bind")
-    return bind if isinstance(bind, AsyncConnection) and bind.in_transaction() else None
+    if not isinstance(bind, AsyncConnection):
+        return sessions
+    kw: dict[str, Any] = {**sessions.kw, "bind": bind.engine}
+    return async_sessionmaker(class_=sessions.class_, **kw)
 
 
 async def _switch_on(sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID) -> bool:
-    """Whether the switch is On, read within `SWITCH_READ_LIMIT`: the wait for a pooled
-    connection, opening one, and every statement. The database gives up on a statement first,
-    with a fifth of the time left kept for cleanup, so a failed read still ends its
-    transaction. On a connection already in the caller's transaction the read runs in a
-    savepoint that is always rolled back: that undoes the statement limit and leaves the
-    caller's transaction usable, after a failed statement too."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + SWITCH_READ_LIMIT
-    async with asyncio.timeout_at(deadline), sessions() as session:
-        savepoint = await session.begin_nested() if _borrowed(sessions) else None
-        try:
-            limit_ms = max(1, int((deadline - loop.time()) * 800))
-            await session.execute(text(f"SET LOCAL statement_timeout = {limit_ms}"))
-            return await spaces_on(session, tenant_id)
-        finally:
-            if savepoint is not None:
-                await savepoint.rollback()
+    """Whether the switch is On. The read runs as a task of its own, and the caller waits for
+    it until `SWITCH_READ_LIMIT` has passed, whatever the checkout, a statement or the
+    connection's cleanup takes. Past the limit, or when the caller is cancelled, the caller
+    cancels the read and does not wait for it to end (`_PENDING`)."""
+    deadline = asyncio.get_running_loop().time() + SWITCH_READ_LIMIT
+    read = _hold(asyncio.create_task(_read_switch(sessions, tenant_id, deadline)))
+    try:
+        async with asyncio.timeout_at(deadline):
+            return await asyncio.shield(read)
+    finally:
+        read.cancel()
+
+
+async def _read_switch(
+    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, deadline: float
+) -> bool:
+    """One read of the switch. Once the connection is in hand, the database is told to give
+    up on each of the two statements after a third of the time left, keeping the last third
+    for ending the transaction. The session is closed by a task of its own, so the value is
+    handed back without waiting for that."""
+    session = sessions()
+    try:
+        await session.connection()
+        third = max(1, int((deadline - asyncio.get_running_loop().time()) * 1000 / 3))
+        await session.execute(text(f"SET LOCAL statement_timeout = {third}"))
+        return await spaces_on(session, tenant_id)
+    finally:
+        _hold(asyncio.create_task(session.close()))
+
+
+def _hold[T](task: asyncio.Task[T]) -> asyncio.Task[T]:
+    _PENDING.add(task)
+    task.add_done_callback(_ended)
+    return task
+
+
+def _ended(task: asyncio.Task[object]) -> None:
+    """A held task ended. A failure of it was the caller's to report, or came after the
+    caller stopped waiting: it is retrieved, not raised again."""
+    _PENDING.discard(task)
+    if not task.cancelled():
+        task.exception()
 
 
 @asynccontextmanager
 async def _snapshot(sessions: async_sessionmaker[AsyncSession]) -> AsyncIterator[AsyncSession]:
-    """A read-only REPEATABLE READ transaction of the decision's own. A factory bound to a
-    connection already in a transaction gets a connection of its own from that engine, so
-    the caller's transaction keeps its isolation and its writes."""
-    borrowed = _borrowed(sessions)
-    own = sessions if borrowed is None else async_sessionmaker(borrowed.engine)
-    async with own() as session:
+    """A read-only REPEATABLE READ transaction of the decision's own."""
+    async with sessions() as session:
         await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
         yield session
 
