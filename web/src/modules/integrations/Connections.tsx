@@ -40,7 +40,7 @@ function List({ d }: { d: Data }) {
   const [status, setStatus] = useListParam("status")
   const [, open] = useParam("connection")
   const needle = (search ?? "").toLowerCase()
-  const shown = d.connections.filter((c) => (!needle || `${c.name} ${c.url}`.toLowerCase().includes(needle)) && (!status.length || status.includes(c.status)))
+  const shown = d.connections.filter((c) => (!needle || `${c.name} ${c.host}`.toLowerCase().includes(needle)) && (!status.length || status.includes(c.status)))
   return (
     <>
       {d.connections.length > 0 && (
@@ -74,7 +74,7 @@ function Rows({ rows, onOpen }: { rows: ConnectionRow[]; onOpen: (id: string) =>
           <TableRow key={c.id} {...rowProps(() => onOpen(c.id))}>
             <TableCell className="align-top">
               <div className="font-medium">{c.name}</div>
-              <div className="max-w-44 truncate font-mono text-[12px] text-muted-foreground sm:max-w-[320px]">{c.url}</div>
+              <div className="max-w-44 truncate font-mono text-[12px] text-muted-foreground sm:max-w-[320px]">{c.host}</div>
             </TableCell>
             <TableCell className="max-md:hidden">{SIGN_IN[c.sign_in]}</TableCell>
             <TableCell className="max-w-52 truncate max-sm:hidden">{sharedWith(c.shares) ?? <span className="text-faint">Not shared</span>}</TableCell>

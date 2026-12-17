@@ -205,14 +205,14 @@ function status(r: Rec): ConnectionStatus {
   return r.shares.some((s) => s.state === "pending") ? "waiting" : "ready"
 }
 const row = (r: Rec): ConnectionRow => ({
-  id: r.id, name: r.name, url: r.url, sign_in: r.sign_in, changes: r.changes, paused: r.paused, status: status(r), shares: r.shares, added_by: r.added_by, mine: r.added_by.id === me()!.id,
+  id: r.id, name: r.name, host: r.signed_server ?? new URL(r.url).hostname, sign_in: r.sign_in, changes: r.changes, paused: r.paused, status: status(r), shares: r.shares, added_by: r.added_by, mine: r.added_by.id === me()!.id,
 })
 function detail(r: Rec): Connection {
   const m = me()!
   const mine = r.added_by.id === m.id
   const all = writer() || (mine && !approved(r))
   return {
-    ...row(r), signed_server: r.signed_server, skills: r.skills, created_at: r.created_at, requested_changes: r.requested_changes, has_key: r.key, signed_in: r.signed_in.has(m.id),
+    ...row(r), url: !r.signed_server && (writer() || mine) ? r.url : null, signed_server: r.signed_server, skills: r.skills, created_at: r.created_at, requested_changes: r.requested_changes, has_key: r.key, signed_in: r.signed_in.has(m.id),
     tools: all ? r.tools : r.tools.filter((t) => t.state === "approved"), skill_list: all ? r.skill_list : r.skill_list.filter((k) => k.state === "approved"),
     knowledge: r.knowledge, agents: r.agents.map((id) => { const a = AGENTS.find((x) => x.id === id)!; return { id, name: a.name, avatar: a.avatar ?? null } }),
     can: { edit: !!writer() || mine, resume: !!writer() || (mine && !approved(r)), review: !!writer() },
@@ -260,12 +260,14 @@ export const connectionsHandlers: HttpHandler[] = [
     const b = (await request.json()) as NewConnection
     if ((b.sign_in === "signed" || b.sign_in === "door") && !writer()) return forbidden("Ask an admin.")
     if (!b.name.trim()) return invalid("Give it a name.")
-    if (!/^https:\/\/[^\s/]+/.test(b.url)) return invalid("Use an https address.")
-    if (recs.some((r) => r.url === b.url)) return invalid("That address is already a connection.")
-    if ((b.sign_in === "signed" || b.sign_in === "door") && !b.signed_server) return invalid("Pick a signed server.")
+    const signed = b.sign_in === "signed" || b.sign_in === "door"
+    if (signed && !b.signed_server) return invalid("Pick a signed server.")
+    const url = signed ? `https://${b.signed_server}.example.com/mcp` : (b.url ?? "")
+    if (!signed && !/^https:\/\/[^\s/]+/.test(url)) return invalid("Use an https address.")
+    if (!signed && recs.some((r) => r.url === url)) return invalid("That address is already a connection.")
     const m = me()!
     const r: Rec = {
-      id: `cn_${Date.now()}`, name: b.name.trim(), url: b.url, sign_in: b.sign_in, signed_server: b.signed_server ?? null, changes: "reads", requested_changes: null, skills: "review", paused: false,
+      id: `cn_${Date.now()}`, name: b.name.trim(), url, sign_in: b.sign_in, signed_server: b.signed_server ?? null, changes: "reads", requested_changes: null, skills: "review", paused: false,
       added_by: { id: m.id, name: m.name }, created_at: new Date().toISOString(), key: false, shares: [], tools: NEW_TOOLS.map((t) => ({ ...t })), skill_list: [], knowledge: [], agents: [], signed_in: new Set(), calls: [],
     }
     recs.unshift(r)
@@ -276,7 +278,7 @@ export const connectionsHandlers: HttpHandler[] = [
     if (!writer()) return forbidden("Ask an admin.")
     const body: ConnectionRequest[] = reqs.map((q) => {
       const r = find(q.connection)
-      return { id: q.id, kind: q.kind, connection: r ? { id: r.id, name: r.name, url: r.url } : null, agent: q.agent ?? null, requested_by: q.by, created_at: q.created_at, detail: q.detail, first_share: !!r && q.kind === "share" && !approved(r) }
+      return { id: q.id, kind: q.kind, connection: r ? { id: r.id, name: r.name, host: r.signed_server ?? new URL(r.url).hostname } : null, agent: q.agent ?? null, requested_by: q.by, created_at: q.created_at, detail: q.detail, first_share: !!r && q.kind === "share" && !approved(r) }
     })
     return HttpResponse.json(body)
   }),

@@ -11,11 +11,11 @@ import type { Connections, ConnectionRow } from "./types"
 vi.mock("@/lib/api", async (orig) => ({ ...(await orig<typeof import("@/lib/api")>()), api: { get: vi.fn() } }))
 
 const row = (id: string, name: string): ConnectionRow => ({
-  id, name, url: `https://${id}.example.com/mcp`, sign_in: "none", changes: "reads", paused: false, status: "ready",
+  id, name, host: `${id}.example.com`, sign_in: "none", changes: "reads", paused: false, status: "ready",
   shares: [], added_by: { id: "p1", name: "Ada" }, mine: true,
 })
 const list: Connections = { connections: [row("docs", "Docs search")], pending: 1, signed_servers: [] }
-const request = { id: "r1", kind: "share", connection: { id: "docs", name: "Docs search", url: "" }, agent: null, requested_by: null, created_at: new Date().toISOString(), detail: "Everyone", first_share: false }
+const request = { id: "r1", kind: "share", connection: { id: "docs", name: "Docs search", host: "docs.example.com" }, agent: null, requested_by: null, created_at: new Date().toISOString(), detail: "Everyone", first_share: false }
 
 function show(capabilities: Capability[], requests: unknown[] = [request]) {
   Element.prototype.scrollIntoView = () => {}

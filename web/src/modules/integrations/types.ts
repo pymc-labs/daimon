@@ -52,7 +52,8 @@ export type ConnectionSkill = { uri: string; name: string; state: "waiting" | "a
 export type ConnectionRow = {
   id: string
   name: string
-  url: string
+  /** Where it lives, as everyone who reaches it reads it. */
+  host: string
   sign_in: SignIn
   changes: Changes
   paused: boolean
@@ -71,6 +72,8 @@ export type Connections = {
 
 /** `GET /{id}`. Tools a person may not see are left out; the adder sees all of them while testing. */
 export type Connection = ConnectionRow & {
+  /** The whole address; null unless the reader manages the connection, and for an operator's signed server. */
+  url: string | null
   signed_server: string | null
   skills: SkillsMode
   created_at: string
@@ -86,7 +89,8 @@ export type Connection = ConnectionRow & {
   agents: { id: string; name: string; avatar: string | null }[]
   can: { edit: boolean; resume: boolean; review: boolean }
 }
-export type NewConnection = { name: string; url: string; sign_in: SignIn; signed_server?: string }
+/** `url` is left out for the signed kinds: they take the operator's server address. */
+export type NewConnection = { name: string; url?: string; sign_in: SignIn; signed_server?: string }
 export type ConnectionPatch = { changes?: Changes; skills?: SkillsMode }
 
 export type ShareBody = { audience: Audience; person_id?: string; space_id?: string }
@@ -98,7 +102,7 @@ export type ConnectionRequest = {
   id: string
   kind: RequestKind
   /** Null for a request to share an agent; `agent` names it then, and is null for the rest. */
-  connection: { id: string; name: string; url: string } | null
+  connection: { id: string; name: string; host: string } | null
   agent: Ref | null
   /** Null when Daimon raised it: new tools and skills. */
   requested_by: Ref | null

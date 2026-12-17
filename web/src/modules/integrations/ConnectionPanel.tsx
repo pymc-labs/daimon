@@ -14,6 +14,7 @@ import { Switch } from "@/components/ui/switch"
 import { api } from "@/lib/api"
 import { useConfirm } from "@/lib/confirm"
 import { useParam } from "@/lib/filters"
+import { ENTITY_FALLBACK } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { useAgents } from "../agents/api"
 import { Pill } from "../agents/bits"
@@ -52,7 +53,7 @@ function Body({ c }: { c: Connection }) {
   return (
     <div className="flex flex-1 flex-col">
       <PanelHead
-        icon={<Plug className="size-5" />} title={c.name} subtitle={new URL(c.url).host} tags={<StatusPill status={c.status} />}
+        icon={<Plug className="size-5" />} title={c.name} subtitle={c.host} tags={<StatusPill status={c.status} />}
         actions={(c.paused ? c.can.resume : c.can.edit) && (
           <Button variant="outline" size="sm" disabled={pause.isPending} onClick={() => pause.mutate()}>
             {c.paused ? <><Play />Resume</> : <><Pause />Pause</>}
@@ -76,7 +77,7 @@ function Body({ c }: { c: Connection }) {
           </ul>
         </Block>
       )}
-      <Agents c={c} />
+      {c.can.edit && <Agents c={c} />}
       {c.sign_in === "person" && <SignInRow c={c} />}
       {c.can.review && <Calls c={c} />}
     </div>
@@ -90,9 +91,11 @@ function Details({ c }: { c: Connection }) {
   })
   return (
     <div className="space-y-1 max-sm:space-y-3">
-      <Row label="Address">
-        <span className="flex min-w-0 items-center gap-1"><span className="min-w-0 break-all font-mono text-xs leading-5">{c.url}</span><CopyButton text={c.url} label="Copy address" className="size-6" /></span>
-      </Row>
+      {c.url && (
+        <Row label="Address">
+          <span className="flex min-w-0 items-center gap-1"><span className="min-w-0 break-all font-mono text-xs leading-5">{c.url}</span><CopyButton text={c.url} label="Copy address" className="size-6" /></span>
+        </Row>
+      )}
       <Row label="Sign-in">{SIGN_IN[c.sign_in]}</Row>
       {c.signed_server && <Row label="Server">{c.signed_server}</Row>}
       <Row label="Changes">
@@ -115,7 +118,7 @@ function Details({ c }: { c: Connection }) {
         </Row>
       )}
       {c.sign_in === "key" && c.can.edit && <Row label="Key"><KeyRow c={c} /></Row>}
-      <Row label="Added by">{c.mine ? "You" : c.added_by?.name ?? "Unknown person"}</Row>
+      <Row label="Added by">{c.mine ? "You" : c.added_by?.name ?? ENTITY_FALLBACK.person}</Row>
     </div>
   )
 }
