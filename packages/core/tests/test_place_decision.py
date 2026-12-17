@@ -293,6 +293,8 @@ async def test_a_room_turn_is_placed_with_every_field_read_in_one_snapshot(
 async def test_a_web_turn_is_the_person_s_own_place_found_by_their_linked_discord(
     committing_sessionmaker: Sessions,
 ) -> None:
+    """Off Discord the person's Discord id is their linked account's. On Discord it is the one
+    the entry point verified: a Discord turn that names none is decided on none."""
     async with committing_sessionmaker.begin() as s:
         tenant = await make_tenant(s)
         account = await make_account(s, tenant=tenant)
@@ -305,6 +307,7 @@ async def test_a_web_turn_is_the_person_s_own_place_found_by_their_linked_discor
 
     found = await _decide(committing_sessionmaker, _turn(tenant.id, account.id, "web"))
     alone = await _decide(committing_sessionmaker, _turn(tenant.id, unlinked, "web"))
+    unnamed = await _decide(committing_sessionmaker, _turn(tenant.id, account.id, "dm", asker=None))
 
     assert isinstance(found, Placed), found
     assert (found.classification, found.room_claim) == ("private", "dm")
@@ -312,6 +315,8 @@ async def test_a_web_turn_is_the_person_s_own_place_found_by_their_linked_discor
     assert found.person is not None and found.person.discord == ASKER
     assert (found.destination.room, found.own) == (None, None)
     assert isinstance(alone, Placed) and alone.reason == spaces.NO_DISCORD, alone
+    assert isinstance(unnamed, Placed) and unnamed.reason == spaces.NO_DISCORD, unnamed
+    assert unnamed.person is not None and unnamed.person.discord is None
 
 
 @pytest.mark.parametrize(

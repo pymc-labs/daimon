@@ -520,9 +520,9 @@ async def room_facts_for(
 
 
 async def _asker_discord(session: AsyncSession, caller: CallPlace) -> str | None:
-    """The person's Discord id in this workspace: the asker's own on Discord, else their
-    linked Discord account here, if any."""
-    if caller.platform == "discord" and caller.asker_user_id is not None:
+    """The person's Discord id in this workspace: on Discord the asker's own as the entry
+    point verified it (none stays none), elsewhere their linked Discord account here."""
+    if caller.platform == "discord":
         return caller.asker_user_id
     if caller.person is None:
         return None
