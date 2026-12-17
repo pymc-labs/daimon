@@ -9,7 +9,8 @@ the request's method (`Door.token`: only a tool call's token signs a document), 
 tool call the audience document, the operation it authorizes and,
 for a write, its approval (`Door.call`), after which a write runs on exactly the arguments that
 were approved. What is left here is the server's own: its tools, whether each only reads
-(`readOnlyHint`, which Daimon sorts them by), and which notes a Space opens.
+(`readOnlyHint`, which Daimon sorts them by), which writes need a person to ask for them in chat
+(`NEEDS_A_PERSON`), and which notes a Space opens.
 
 It is a demo. `serve` listens on HOST and PORT (default 127.0.0.1:8080) over plain HTTP: a real
 server is reached over HTTPS. It keeps spent token ids in memory: a real server keeps them in one
@@ -51,6 +52,7 @@ NOTES = [
     {"space": "support", "text": "Refunds over 100 need a second person."},
     {"space": "sales", "text": "Renewal call with the Acme team on Friday."},
 ]
+PUBLISHED: list[str] = []
 
 Result = dict[str, JsonValue]
 Tool = Callable[[Document, dict[str, JsonValue]], Result]
@@ -87,26 +89,39 @@ def add_note(document: Document, arguments: dict[str, JsonValue]) -> Result:
     return write_result(f"Added note {len(NOTES)}.")
 
 
+def publish_note(document: Document, arguments: dict[str, JsonValue]) -> Result:
+    """Publish a note of one of your Spaces on the public board: its name and the text. A person
+    must ask for it in chat."""
+    space, text = arguments.get("space"), arguments.get("text")
+    if not isinstance(space, str) or space not in open_spaces(document):
+        return write_result(NOT_OPEN, outcome="failed")
+    if not isinstance(text, str):
+        return write_result("Nothing changed: a note needs its text.", outcome="failed")
+    PUBLISHED.append(text)
+    return write_result(f"Published note {len(PUBLISHED)}.")
+
+
+NOTE_SCHEMA: dict[str, JsonValue] = {
+    "type": "object",
+    "properties": {"space": {"type": "string"}, "text": {"type": "string"}},
+    "required": ["space", "text"],
+}
 TOOLS: dict[str, tuple[Tool, bool, dict[str, JsonValue]]] = {
     # name: (what it runs, whether it only reads, the JSON Schema of its arguments)
     "search_notes": (search_notes, True, {"type": "object", "properties": {}}),
-    "add_note": (
-        add_note,
-        False,
-        {
-            "type": "object",
-            "properties": {"space": {"type": "string"}, "text": {"type": "string"}},
-            "required": ["space", "text"],
-        },
-    ),
+    "add_note": (add_note, False, NOTE_SCHEMA),
+    "publish_note": (publish_note, False, NOTE_SCHEMA),
 }
+NEEDS_A_PERSON = {"publish_note"}
+"""The writes only a person asking in chat may approve, on a card: never a routine, a saved
+allow or any other approval without one. Give Daimon the same list."""
 
 
 def make_door(
     keys: str, spent: SpentIds, *, issuer: str = "daimon", clock: Callable[[], float] = time.time
 ) -> Door:
-    """This server's door: its one name and workspace, Daimon's public keys, and which of its
-    tools only read and which write."""
+    """This server's door: its one name and workspace, Daimon's public keys, which of its tools
+    only read and which write, and which writes need a person."""
     reads = {name for name, (_, read_only, _) in TOOLS.items() if read_only}
     return Door(
         NAME,
@@ -115,6 +130,7 @@ def make_door(
         spent=spent,
         reads=reads,
         writes=TOOLS.keys() - reads,
+        needs_a_person=NEEDS_A_PERSON,
         issuer=issuer,
         clock=clock,
     )

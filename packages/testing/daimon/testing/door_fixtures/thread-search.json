@@ -1,14 +1,14 @@
 {
   "claims": {
     "aud": "acme-records",
-    "aud_sha": "ZtgvskrMfz4XQyl0x59khaHM1eIrr5C4PxMughi0U1o",
+    "aud_sha": "XHM6SVRBYKYXRkiVysvI277E6p7HrKijflIVfnir77c",
     "exp": 1797206520,
     "iat": 1797206400,
     "iss": "daimon-examples",
     "jti": "example-v2-002",
     "ws": "chat:workspace-1"
   },
-  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null,\"github_id\":null}},\"operation\":{\"kind\":\"read\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[\"chat:workspace-1:thread-0\"],\"open_threads\":[\"chat:workspace-1:thread-1\"],\"rooms\":[\"chat:workspace-1:room-1\"],\"unlisted_threads\":\"closed\"},\"kind\":\"space\",\"outcome\":\"placed\",\"own\":null,\"policy_rev\":7,\"private_coverage\":null,\"reader_emails\":null,\"room\":\"room-1\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"},{\"name\":\"beta\",\"settings\":{\"folders\":[\"folder-b\"],\"label\":\"Beta\"},\"standing\":\"member\"}],\"thread\":\"thread-1\"},\"server\":\"acme-records\",\"v\":2}",
+  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null,\"github_id\":null}},\"operation\":{\"kind\":\"read\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[\"chat:workspace-1:thread-0\"],\"open_threads\":[\"chat:workspace-1:thread-1\"],\"rooms\":[\"chat:workspace-1:room-1\"],\"unlisted_threads\":\"public_only\"},\"kind\":\"space\",\"outcome\":\"placed\",\"own\":null,\"policy_rev\":7,\"private_coverage\":null,\"reader_emails\":null,\"room\":\"room-1\",\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"},{\"name\":\"beta\",\"settings\":{\"folders\":[\"folder-b\"],\"label\":\"Beta\"},\"standing\":\"member\"}],\"thread\":\"thread-1\"},\"server\":\"acme-records\",\"v\":2}",
   "expected": {
     "arguments": {
       "query": "launch"
@@ -41,7 +41,7 @@
           "rooms": [
             "chat:workspace-1:room-1"
           ],
-          "unlisted_threads": "closed"
+          "unlisted_threads": "public_only"
         },
         "kind": "space",
         "outcome": "placed",
@@ -81,18 +81,22 @@
   },
   "issuer": "daimon-examples",
   "name": "thread-search",
+  "needs_a_person": [
+    "records_share"
+  ],
   "path": "/mcp",
   "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
   "reads": [
     "records_search"
   ],
-  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"live\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":null,\\\"email_how\\\":null,\\\"github_id\\\":null}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"all_readers_internal\\\":false,\\\"history\\\":{\\\"closed_threads\\\":[\\\"chat:workspace-1:thread-0\\\"],\\\"open_threads\\\":[\\\"chat:workspace-1:thread-1\\\"],\\\"rooms\\\":[\\\"chat:workspace-1:room-1\\\"],\\\"unlisted_threads\\\":\\\"closed\\\"},\\\"kind\\\":\\\"space\\\",\\\"outcome\\\":\\\"placed\\\",\\\"own\\\":null,\\\"policy_rev\\\":7,\\\"private_coverage\\\":null,\\\"reader_emails\\\":null,\\\"room\\\":\\\"room-1\\\",\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]},\\\"standing\\\":\\\"member\\\"},{\\\"name\\\":\\\"beta\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-b\\\"],\\\"label\\\":\\\"Beta\\\"},\\\"standing\\\":\\\"member\\\"}],\\\"thread\\\":\\\"thread-1\\\"},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"live\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":null,\\\"email_how\\\":null,\\\"github_id\\\":null}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"all_readers_internal\\\":false,\\\"history\\\":{\\\"closed_threads\\\":[\\\"chat:workspace-1:thread-0\\\"],\\\"open_threads\\\":[\\\"chat:workspace-1:thread-1\\\"],\\\"rooms\\\":[\\\"chat:workspace-1:room-1\\\"],\\\"unlisted_threads\\\":\\\"public_only\\\"},\\\"kind\\\":\\\"space\\\",\\\"outcome\\\":\\\"placed\\\",\\\"own\\\":null,\\\"policy_rev\\\":7,\\\"private_coverage\\\":null,\\\"reader_emails\\\":null,\\\"room\\\":\\\"room-1\\\",\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]},\\\"standing\\\":\\\"member\\\"},{\\\"name\\\":\\\"beta\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-b\\\"],\\\"label\\\":\\\"Beta\\\"},\\\"standing\\\":\\\"member\\\"}],\\\"thread\\\":\\\"thread-1\\\"},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
   "server_name": "acme-records",
-  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiWnRndnNrck1mejRYUXlsMHg1OWtoYUhNMWVJcnI1QzRQeE11Z2hpMFUxbyIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAwMiIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.Dw9fNY7shOxs3bTbgOQIRkiA-T_UmEYX3E_8C-IbS6Iz9eu8cgSMXJdPRJWg88CzKwju74SmR988ANKOJEW_Cg",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiWEhNNlNWUkJZS1lYUmtpVnlzdkkyNzdFNnA3SHJLaWpmbElWZm5pcjc3YyIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTAwMiIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.OCc0UDZp04dWBEQwYlYbIfwoA1gROzA4zVdGhWc23COpfVTlGVbihjTM9e0XG-kkL-Q2lTpGzRZB2Larsb48Bg",
   "verify_at": 1797206401,
-  "why": "a read in a thread, with the thread history Daimon opened",
+  "why": "a read in a thread, with the thread history Daimon opened and closed, and public threads it does not list left to the server's own record",
   "workspace": "chat:workspace-1",
   "writes": [
-    "records_add"
+    "records_add",
+    "records_share"
   ]
 }

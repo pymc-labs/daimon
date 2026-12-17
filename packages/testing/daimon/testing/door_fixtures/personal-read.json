@@ -1,0 +1,76 @@
+{
+  "claims": {
+    "aud": "acme-records",
+    "aud_sha": "EBlhRSBFc1PVzkmu9-WAc5YFHn9qVa9m9yTgm-ETwwM",
+    "exp": 1797206520,
+    "iat": 1797206400,
+    "iss": "daimon-examples",
+    "jti": "example-v2-064",
+    "ws": "chat:workspace-1"
+  },
+  "document": "{\"caller\":{\"kind\":\"personal\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null,\"github_id\":null}},\"operation\":{\"kind\":\"read\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[],\"unlisted_threads\":\"closed\"},\"kind\":\"private\",\"outcome\":\"placed\",\"own\":null,\"policy_rev\":7,\"private_coverage\":\"checked\",\"reader_emails\":null,\"room\":null,\"spaces\":[],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
+  "expected": {
+    "arguments": {
+      "query": "launch"
+    },
+    "outcome": "ran",
+    "reading": {
+      "caller": {
+        "attended": false,
+        "entry": "handle",
+        "kind": "personal",
+        "person": {
+          "account": "00000000-0000-4000-8000-0000000000a2",
+          "email": null,
+          "email_how": null,
+          "github_id": null
+        }
+      },
+      "operation": {
+        "kind": "read"
+      },
+      "place": {
+        "all_readers_internal": false,
+        "history": {
+          "closed_threads": [],
+          "open_threads": [],
+          "rooms": [],
+          "unlisted_threads": "closed"
+        },
+        "kind": "private",
+        "outcome": "placed",
+        "own": null,
+        "policy_rev": 7,
+        "private_coverage": "checked",
+        "reader_emails": null,
+        "room": null,
+        "spaces": [],
+        "thread": null
+      },
+      "server": "acme-records"
+    },
+    "signed_arguments": null,
+    "tool": "records_search",
+    "tools_run": 1
+  },
+  "issuer": "daimon-examples",
+  "name": "personal-read",
+  "needs_a_person": [
+    "records_share"
+  ],
+  "path": "/mcp",
+  "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
+  "reads": [
+    "records_search"
+  ],
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"personal\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":null,\\\"email_how\\\":null,\\\"github_id\\\":null}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"all_readers_internal\\\":false,\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[],\\\"unlisted_threads\\\":\\\"closed\\\"},\\\"kind\\\":\\\"private\\\",\\\"outcome\\\":\\\"placed\\\",\\\"own\\\":null,\\\"policy_rev\\\":7,\\\"private_coverage\\\":\\\"checked\\\",\\\"reader_emails\\\":null,\\\"room\\\":null,\\\"spaces\\\":[],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
+  "server_name": "acme-records",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiRUJsaFJTQkZjMVBWemttdTktV0FjNVlGSG45cVZhOW05eVRnbS1FVHd3TSIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTA2NCIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.L_TZdcOaLBHCwGddGV3RIOEhlSt747moq_9ReYlH19pOPUwZmpoJzrlhAZ6oQNsWHH0kq2VzPf60C-h9jc90Aw",
+  "verify_at": 1797206401,
+  "why": "a read from the person's own client, in their private place",
+  "workspace": "chat:workspace-1",
+  "writes": [
+    "records_add",
+    "records_share"
+  ]
+}

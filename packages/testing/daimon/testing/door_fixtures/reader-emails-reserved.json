@@ -70,6 +70,9 @@
   },
   "issuer": "daimon-examples",
   "name": "reader-emails-reserved",
+  "needs_a_person": [
+    "records_share"
+  ],
   "path": "/mcp",
   "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
   "reads": [
@@ -82,6 +85,7 @@
   "why": "the reserved list of every reader's verified email, read as given: it grants nothing, and Daimon's sender at this version always sends null",
   "workspace": "chat:workspace-1",
   "writes": [
-    "records_add"
+    "records_add",
+    "records_share"
   ]
 }

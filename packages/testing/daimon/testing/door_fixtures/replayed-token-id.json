@@ -19,6 +19,9 @@
   },
   "issuer": "daimon-examples",
   "name": "replayed-token-id",
+  "needs_a_person": [
+    "records_share"
+  ],
   "path": "/mcp",
   "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
   "reads": [
@@ -31,6 +34,7 @@
   "why": "the room search's request sent twice: the second is refused",
   "workspace": "chat:workspace-1",
   "writes": [
-    "records_add"
+    "records_add",
+    "records_share"
   ]
 }

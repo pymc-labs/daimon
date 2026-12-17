@@ -41,6 +41,9 @@
   },
   "issuer": "daimon-examples",
   "name": "live-caller-facts-missing",
+  "needs_a_person": [
+    "records_share"
+  ],
   "path": "/mcp",
   "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
   "reads": [
@@ -53,6 +56,7 @@
   "why": "a person asking now, where the facts that would place the call are missing for now: unplaced, nothing that depends on a place",
   "workspace": "chat:workspace-1",
   "writes": [
-    "records_add"
+    "records_add",
+    "records_share"
   ]
 }

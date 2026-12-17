@@ -9,7 +9,8 @@ words. This file imports nothing from `daimon_door`, so replaying the examples
 receiver in another language can replay the same files.
 
 The examples are for a made-up server `acme-records` in the chat workspace `chat:workspace-1`.
-Its one read is `records_search` and its one write `records_add`.
+Its one read is `records_search`; its writes are `records_add` and `records_share`, which needs a
+person: only a person asking in chat can approve it, on a card.
 
 THE KEY BELOW IS FOR TESTS ONLY. It is derived from a public phrase, the same one the erasure
 examples were signed with, so anyone can sign with it. It must never be trusted by a real server.
@@ -46,7 +47,8 @@ ISSUER = "daimon-examples"
 SERVER = "acme-records"
 WORKSPACE = "chat:workspace-1"
 READS = ["records_search"]
-WRITES = ["records_add"]
+WRITES = ["records_add", "records_share"]
+NEEDS_A_PERSON = ["records_share"]
 ISSUED_AT = 1797206400
 VERIFY_AT = ISSUED_AT + 1
 ACCOUNT = "00000000-0000-4000-8000-0000000000a2"
@@ -199,6 +201,7 @@ def example(
         "workspace": WORKSPACE,
         "reads": READS,
         "writes": WRITES,
+        "needs_a_person": NEEDS_A_PERSON,
         "verify_at": VERIFY_AT,
         "claims": payload,
         "document": signed_text,
@@ -259,7 +262,7 @@ THREAD = {
         "rooms": ["chat:workspace-1:room-1"],
         "closed_threads": ["chat:workspace-1:thread-0"],
         "open_threads": ["chat:workspace-1:thread-1"],
-        "unlisted_threads": "closed",
+        "unlisted_threads": "public_only",
     },
     "all_readers_internal": False,
     "reader_emails": None,
@@ -287,8 +290,42 @@ OUTSIDE = {
 OFF = {"outcome": "off"}
 FACTS_MISSING = {"outcome": "unplaced", "evidence": "missing"}
 NO_PLACE = {"outcome": "unplaced", "evidence": "established"}
-ROUTINE = {"kind": "routine", "person": NO_EMAIL}
-"""A routine as the caller: not a caller of version 2."""
+PERSONAL = {"kind": "personal", "person": NO_EMAIL}
+"""A person's own client, signed in with their own key."""
+AGENT = {"kind": "agent"}
+"""An origin Daimon cannot verify."""
+
+
+def unattended(entry: str, person: dict[str, Any] | None = None) -> dict[str, Any]:
+    """A run that may act with nobody there: a `routine`, a timer or continuation (`turn`), or a
+    workflow's action (`run`)."""
+    return {"kind": "unattended", "entry": entry, "person": person}
+
+
+def observer(entry: str) -> dict[str, Any]:
+    """A caller that only reads, naming nobody: a reporting watch (`turn`), a credential held to
+    a room (`handle`), or a workflow's poll or test (`run`)."""
+    return {"kind": "observer", "entry": entry, "person": None}
+
+
+def gate_off(by: str, arguments: str = APPROVED, tool: str = "records_add") -> dict[str, Any]:
+    """A write Daimon let run without asking anyone, `by` saying why (CONTRACT section 5)."""
+    return {"kind": "gate_off", "by": by, "op": digest(f"{SERVER}\n{tool}\n{arguments}")}
+
+
+SHARED = '{"record":"launch-plan","to":"partner@example.test"}'
+"""The arguments of sharing a record outside, as the string Daimon signs."""
+OWN_EMPTY = {"spaces": [], "history": NO_CHAT}
+"""The asker's own scope, established and empty: their direct message opens nothing here."""
+OWN = {
+    "spaces": [ALPHA, {**BETA, "standing": "guest"}],
+    "history": {
+        **NO_CHAT,
+        "rooms": ["chat:workspace-1:room-1", "chat:workspace-1:room-4"],
+        "unlisted_threads": "public_only",
+    },
+}
+"""The asker's own scope: what their direct message with Daimon would open, for comparison."""
 UNREADABLE = {"outcome": "unreadable", "retryable": True}
 OTHER_ARGUMENTS = '{"table":"launches","values":[{"column":"Name","new":"Gamma"}]}'
 VERSION_1 = {
@@ -317,12 +354,16 @@ READERS = {**ROOM, "reader_emails": ["ana@example.test", "ben@example.test"]}
 at this version never sends one, so this example is made up."""
 
 EXAMPLES = [
-    example(1, "room-search", "a read in a room of a Space where not every reader is staff, by "
-        "a person whose company email Daimon imported", ran("records_search", SEARCH), signed=document(IMPORTED)),
-    example(2, "thread-search", "a read in a thread, with the thread history Daimon opened",
+    example(1, "room-search", "a read in a room of a Space whose member the asker is, where not "
+        "every reader is staff, by a person whose company email Daimon imported, with the asker's "
+        "own scope established and empty", ran("records_search", SEARCH),
+        signed=document(IMPORTED, place={**ROOM, "own": OWN_EMPTY})),
+    example(2, "thread-search", "a read in a thread, with the thread history Daimon opened and "
+        "closed, and public threads it does not list left to the server's own record",
         ran("records_search", SEARCH), signed=document(place=THREAD)),
-    example(3, "dm-search", "a read in a direct message: private, no room and no Space. Daimon "
-        "has no verified email for the person, so both email fields are null",
+    example(3, "dm-search", "a read in a direct message: private, no room and no Space, its "
+        "private chat history checked. Daimon has no verified email for the person, so both "
+        "email fields are null",
         ran("records_search", SEARCH), signed=document(place=DM)),
     example(4, "space-room-without-a-space", "a Space's room that opens no Space to this caller",
         ran("records_search", SEARCH), signed=document(place=NO_SPACE)),
@@ -393,10 +434,10 @@ EXAMPLES = [
     example(29, "live-caller-no-place", "a person asking now, where Daimon established that "
         "the call has no place: unplaced, nothing that depends on a place",
         ran("records_search", SEARCH), signed=document(place=NO_PLACE)),
-    example(30, "routine-without-a-destination", "a routine with no destination: version 2 has "
-        "no routine caller, so it is refused, never read as a person or as private",
-        refused("document", "document_unreadable"),
-        signed=document(caller=ROUTINE, place=NO_PLACE)),
+    example(30, "routine-without-a-destination", "a routine's read with no destination: it names "
+        "nobody, and is unplaced with nothing that depends on a place, never private",
+        ran("records_search", SEARCH), signed=document(caller=unattended("routine"),
+        place=NO_PLACE)),
     example(31, "token-with-a-version-1-claim", "a token with a claim outside its route's set",
         refused("door", "bad_token"), signed=document(), claims={"sub": "chat:user-1"}),
     example(32, "token-expired", "a token whose time ended an hour before the call",
@@ -442,6 +483,124 @@ EXAMPLES = [
     example(46, "reader-fields-when-off", "Spaces off, yet the place carries reader facts: only "
         "a placed place has them", refused("document", "document_unreadable"),
         signed=document(place={**OFF, "all_readers_internal": False, "reader_emails": None})),
+    example(47, "write-by-operator", "a person's write that runs without a card under the "
+        "operator's bypass: on the signed arguments, never the call's own",
+        ran("records_add", json.loads(APPROVED)), signed=document(operation=gate_off("operator")),
+        tool="records_add", arguments=json.loads(OTHER_ARGUMENTS), approved=APPROVED),
+    example(48, "write-by-rule", "a person's write that runs without a card under a saved allow",
+        ran("records_add", json.loads(APPROVED)), signed=document(operation=gate_off("rule")),
+        tool="records_add", approved=APPROVED),
+    example(49, "write-by-admin", "a person's write that runs without a card under the "
+        "administrators' approvals switch", ran("records_add", json.loads(APPROVED)),
+        signed=document(operation=gate_off("admin")), tool="records_add", approved=APPROVED),
+    example(50, "routine-write", "a routine's write in its room, naming nobody",
+        ran("records_add", json.loads(APPROVED)), signed=document(caller=unattended("routine"),
+        operation=gate_off("routine")), tool="records_add", approved=APPROVED),
+    example(51, "workflow-write", "a workflow action's write, as a routine's: naming nobody",
+        ran("records_add", json.loads(APPROVED)), signed=document(caller=unattended("run"),
+        operation=gate_off("routine")), tool="records_add", approved=APPROVED),
+    example(52, "continuation-write", "a timer's or continuation's write with nobody there",
+        ran("records_add", json.loads(APPROVED)), signed=document(caller=unattended("turn"),
+        operation=gate_off("routine")), tool="records_add", approved=APPROVED),
+    example(53, "restricted-card", "a write that needs a person, approved on a card",
+        ran("records_share", json.loads(SHARED)), signed=document(operation=card(SHARED,
+        "records_share")), tool="records_share", arguments={}, approved=SHARED),
+    example(54, "restricted-automatic", "a write that needs a person, under a saved allow: only "
+        "a card approves it", refused("approval", "needs_a_card"),
+        signed=document(operation=gate_off("rule", SHARED, "records_share")),
+        tool="records_share", approved=SHARED),
+    example(55, "restricted-routine", "a routine's write that needs a person, with no arguments "
+        "string: the person it needs decides before the string is read",
+        refused("approval", "needs_a_card"), signed=document(caller=unattended("routine"),
+        operation=gate_off("routine", SHARED, "records_share")), tool="records_share"),
+    example(56, "automatic-other-arguments", "a write without a card approved for other "
+        "arguments", refused("approval", "different_call"),
+        signed=document(operation=gate_off("rule", OTHER_ARGUMENTS)), tool="records_add",
+        approved=APPROVED),
+    example(57, "automatic-missing-arguments", "a write without a card sent without its "
+        "arguments string", refused("approval", "different_call"),
+        signed=document(operation=gate_off("rule")), tool="records_add"),
+    example(58, "automatic-on-read", "a write without a card sent to a read tool",
+        refused("document", "wrong_operation"), signed=document(operation=gate_off("rule",
+        tool="records_search")), approved=APPROVED),
+    example(59, "routine-card", "a routine carrying a card: only a person asking now presses one",
+        refused("document", "document_unreadable"), signed=document(caller=unattended("routine"),
+        operation=card()), tool="records_add", approved=APPROVED),
+    example(60, "live-by-routine", "a person asking now, approved as a routine",
+        refused("document", "document_unreadable"), signed=document(operation=gate_off(
+        "routine")), tool="records_add", approved=APPROVED),
+    example(61, "unplaced-routine-write", "a routine's write with no destination: an unattended "
+        "write needs a place Daimon decided", refused("document", "document_unreadable"),
+        signed=document(caller=unattended("routine"), operation=gate_off("routine"),
+        place=NO_PLACE), tool="records_add", approved=APPROVED),
+    example(62, "room-routine-owner", "a routine's read in a room that names its owner: a run "
+        "names a person only in their private place", refused("document", "document_unreadable"),
+        signed=document(caller=unattended("routine", NO_EMAIL))),
+    example(63, "routine-private-read", "a routine's read in its owner's direct message, naming "
+        "them", ran("records_search", SEARCH), signed=document(caller=unattended("routine",
+        IMPORTED), place=DM)),
+    example(64, "personal-read", "a read from the person's own client, in their private place",
+        ran("records_search", SEARCH), signed=document(caller=PERSONAL, place=DM)),
+    example(65, "personal-write", "a person's own client carrying a card: it only reads",
+        refused("document", "document_unreadable"), signed=document(caller=PERSONAL, place=DM,
+        operation=card()), tool="records_add", approved=APPROVED),
+    example(66, "observer-read", "a workflow's poll reading in a room, naming nobody",
+        ran("records_search", SEARCH), signed=document(caller=observer("run"))),
+    example(67, "observer-write", "an observer carrying a routine's write: it only reads",
+        refused("document", "document_unreadable"), signed=document(caller=observer("run"),
+        operation=gate_off("routine")), tool="records_add", approved=APPROVED),
+    example(68, "agent-closed", "a read from an origin Daimon cannot verify: no person and no "
+        "place", ran("records_search", SEARCH), signed=document(caller=AGENT, place=NO_PLACE)),
+    example(69, "history-public-only", "a room whose unlisted threads may show when the server's "
+        "own record says Discord made them public under the room", ran("records_search", SEARCH),
+        signed=document(place={**ROOM, "history": {**ROOM["history"],
+        "unlisted_threads": "public_only"}})),
+    example(70, "history-closed", "a room with a thread Daimon shut and every unlisted thread "
+        "closed", ran("records_search", SEARCH), signed=document(place={**ROOM, "history": {
+        **ROOM["history"], "closed_threads": ["chat:workspace-1:thread-0"]}})),
+    example(71, "history-open-invalid", "unlisted threads left open: not a value of version 2",
+        refused("document", "document_unreadable"), signed=document(place={**ROOM, "history": {
+        **ROOM["history"], "unlisted_threads": "open"}})),
+    example(72, "room-with-own", "a read in a room with the asker's own scope beside it, for "
+        "comparison only", ran("records_search", SEARCH), signed=document(place={**ROOM,
+        "own": OWN})),
+    example(73, "outside-with-own", "a read in a room outside every Space with the asker's own "
+        "scope beside it", ran("records_search", SEARCH), signed=document(place={**OUTSIDE,
+        "own": OWN})),
+    example(74, "private-with-own", "an own scope in a direct message, which is already the "
+        "person's own", refused("document", "document_unreadable"), signed=document(place={**DM,
+        "own": OWN_EMPTY})),
+    example(75, "write-with-own", "an own scope on a write: only a read compares",
+        refused("document", "document_unreadable"), signed=document(place={**ROOM,
+        "own": OWN_EMPTY}, operation=card()), tool="records_add", approved=APPROVED),
+    example(76, "private-unsupported", "a private read from a place with no chat history",
+        ran("records_search", SEARCH), signed=document(place={**DM,
+        "private_coverage": "unsupported"})),
+    example(77, "private-unlinked", "a private read by a person whose account has no chat link",
+        ran("records_search", SEARCH), signed=document(place={**DM,
+        "private_coverage": "unlinked"})),
+    example(78, "private-stale", "a private read while Daimon's chat facts are unavailable",
+        ran("records_search", SEARCH), signed=document(place={**DM,
+        "private_coverage": "stale"})),
+    example(79, "private-coverage-conflict", "chat history that could not be checked, yet a room "
+        "opened", refused("document", "document_unreadable"), signed=document(place={**DM,
+        "private_coverage": "unlinked", "history": {**NO_CHAT,
+        "rooms": ["chat:workspace-1:room-1"]}})),
+    example(80, "guest-space", "a read in a room of a Space where the asker is a guest",
+        ran("records_search", SEARCH), signed=document(place={**ROOM, "spaces": [{**ALPHA,
+        "standing": "guest"}]})),
+    example(81, "invalid-standing", "a Space with a standing version 2 does not define",
+        refused("document", "document_unreadable"), signed=document(place={**ROOM, "spaces": [{
+        **ALPHA, "standing": "owner"}]})),
+    example(82, "invalid-policy-revision", "a policy revision written as a string",
+        refused("document", "document_unreadable"), signed=document(place={**ROOM,
+        "policy_rev": "7"})),
+    example(83, "github-id", "a read by a person with their GitHub account number, reserved: it "
+        "grants nothing", ran("records_search", SEARCH), signed=document({**NO_EMAIL,
+        "github_id": "456"})),
+    example(84, "invalid-github-id", "a GitHub account number written as a JSON number",
+        refused("document", "document_unreadable"), signed=document({**NO_EMAIL,
+        "github_id": 456})),
 ]  # fmt: skip
 
 

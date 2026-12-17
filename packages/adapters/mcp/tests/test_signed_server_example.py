@@ -55,6 +55,8 @@ NOTES = [
 """One note per Space: the examples' documents open `alpha`, sometimes `beta`, never `gamma`."""
 CHECK_FAILED = "Nothing was done: Daimon's signed call could not be checked."
 NOT_APPROVED = "Nothing changed: this change was not approved as sent."
+RECEIPTS = {"records_add": "Added record 7.", "records_share": "Shared record 7."}
+"""What each of the examples' writes answers."""
 
 Ran = list[tuple[str, dict[str, Any]]]
 Answer = tuple[int, dict[str, Any] | None, Ran]
@@ -84,17 +86,22 @@ def _plain(fixture: dict[str, Any]) -> tuple[ModuleType, Ran]:
         ran.append(("records_search", arguments))
         return module.search_notes(document, arguments)
 
-    def write(document: object, arguments: dict[str, Any]) -> dict[str, Any]:
-        ran.append(("records_add", arguments))
-        return write_result("Added record 7.")
+    def writing(tool: str) -> Callable[[object, dict[str, Any]], dict[str, Any]]:
+        def write(document: object, arguments: dict[str, Any]) -> dict[str, Any]:
+            ran.append((tool, arguments))
+            return write_result(RECEIPTS[tool])
+
+        return write
 
     vars(module).update(
         NAME=fixture["server_name"],
         WORKSPACE=fixture["workspace"],
         TOOLS={
             "records_search": (read, True, {}),
-            "records_add": (write, False, {}),
+            "records_add": (writing("records_add"), False, {}),
+            "records_share": (writing("records_share"), False, {}),
         },
+        NEEDS_A_PERSON=set(fixture["needs_a_person"]),
         NOTES=list(NOTES),
     )
     module.Handler.door = module.make_door(
@@ -131,11 +138,16 @@ def _replay_fastmcp(fixture: dict[str, Any], times: int) -> Answer:
 
     def records_add(table: str, values: list[dict[str, str]]) -> Any:
         ran.append(("records_add", {"table": table, "values": values}))
-        return module.receipt("Added record 7.")
+        return module.receipt(RECEIPTS["records_add"])
+
+    def records_share(record: str, to: str) -> Any:
+        ran.append(("records_share", {"record": record, "to": to}))
+        return module.receipt(RECEIPTS["records_share"])
 
     tools = [
         Tool.from_function(records_search, annotations=ToolAnnotations(readOnlyHint=True)),
         Tool.from_function(records_add, annotations=ToolAnnotations(readOnlyHint=False)),
+        Tool.from_function(records_share, annotations=ToolAnnotations(readOnlyHint=False)),
     ]
     server = module.behind_the_door(
         fixture["server_name"],
@@ -143,6 +155,7 @@ def _replay_fastmcp(fixture: dict[str, Any], times: int) -> Answer:
         MemorySpentIds(_clock(fixture)),
         tools,
         workspace=fixture["workspace"],
+        needs_a_person=fixture["needs_a_person"],
         issuer=fixture["issuer"],
         clock=_clock(fixture),
     )
@@ -216,7 +229,8 @@ def test_every_example_request_gets_the_answer_the_contract_gives(
         assert ("Beta only" in text) == ("beta" in opened), (expected, text)
         assert "Not opened" not in text and result["isError"] is False
         return
-    assert result == {"content": [{"type": "text", "text": "Added record 7."}], "isError": False}
+    receipt = RECEIPTS[expected["tool"]]
+    assert result == {"content": [{"type": "text", "text": receipt}], "isError": False}
 
 
 KEY = Ed25519PrivateKey.generate()
@@ -241,15 +255,20 @@ def _token(**change: Any) -> str:
     return jwt.encode(claims, KEY, algorithm="EdDSA", headers={"kid": key_id(KEY.public_key())})
 
 
-def _own_call(tool: str, arguments: dict[str, Any], *, approved: bool) -> tuple[str, str]:
+def _own_call(
+    tool: str, arguments: dict[str, Any], *, approved: bool, by: str | None = None
+) -> tuple[str, str]:
     """A token and a `tools/call` body for one of an example's own tools, signed as Daimon signs
-    one (CONTRACT sections 2 to 5) for a person in a room of the Space `support`: a card write
-    approved for exactly these arguments, or a read."""
+    one (CONTRACT sections 2 to 5) for a person in a room of the Space `support`: a write
+    approved for exactly these arguments on a card, or without one `by` a saved allow or the
+    like, or a read."""
     text = json.dumps(arguments, separators=(",", ":"))
     operation: dict[str, str] = {"kind": "read"}
+    op = _digest(f"{OWN_NAME}\n{tool}\n{text}")
     if approved:
-        op = _digest(f"{OWN_NAME}\n{tool}\n{text}")
         operation = {"kind": "card_write", "id": "p-1", "op": op}
+    if by is not None:
+        operation = {"kind": "gate_off", "by": by, "op": op}
     document = {
         "v": 2, "server": OWN_NAME, "operation": operation,
         "caller": {"kind": "live", "person": {"account": "00000000-0000-4000-8000-000000000001",
@@ -305,7 +324,7 @@ def _fastmcp_own(
     module = _load("fastmcp_server")
     server = module.behind_the_door(
         OWN_NAME, keys, spent, [*module.TOOLS, *extra],
-        workspace=OWN_WORKSPACE, clock=lambda: NOW,
+        workspace=OWN_WORKSPACE, needs_a_person=module.NEEDS_A_PERSON, clock=lambda: NOW,
     )  # fmt: skip
     return module, server
 
@@ -343,14 +362,19 @@ def test_each_example_starts_from_the_public_key_as_daimon_prints_it(
     assert [status for status, _ in serve(_lifecycle([_token()]))] == [200]
 
 
-OWN_CALLS = [
-    ("search_notes", {}, False),
-    ("add_note", {"space": "support", "text": "Call back on Monday."}, False),
-    ("add_note", {"space": "support", "text": "Call back on Monday."}, True),
-    ("add_note", {"space": "support"}, True),
+MONDAY = {"space": "support", "text": "Call back on Monday."}
+OWN_CALLS: list[tuple[str, dict[str, Any], bool, str | None]] = [
+    ("search_notes", {}, False, None),
+    ("add_note", MONDAY, False, None),
+    ("add_note", MONDAY, True, None),
+    ("add_note", {"space": "support"}, True, None),
+    ("add_note", {**MONDAY, "text": "Under a saved allow."}, False, "rule"),
+    ("publish_note", MONDAY, False, "rule"),
+    ("publish_note", MONDAY, True, None),
 ]
-"""A read, a write with no approval, the same write approved, and an approved write without
-its text."""
+"""A read, a write with no approval, the same write approved, an approved write without its
+text, a write under a saved allow, the write that needs a person under the same allow, and it
+approved on a card."""
 
 
 @EXAMPLES_OWN
@@ -358,12 +382,16 @@ def test_each_example_runs_its_own_read_and_its_own_write_only_on_its_approval(
     example: Example, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The examples unchanged: `add_note` is a write because the example marks it as one, so it
-    runs only on its approval, and only with its text."""
+    runs only on its approval, and only with its text; `publish_note` needs a person, so a saved
+    allow runs `add_note` and not it, and a card runs it."""
     module, serve = example(monkeypatch)
     calls = [
-        _own_call(tool, arguments, approved=approved) for tool, arguments, approved in OWN_CALLS
+        _own_call(tool, arguments, approved=approved, by=by)
+        for tool, arguments, approved, by in OWN_CALLS
     ]
-    read, unapproved, approved, no_text = [body["result"] for _, body in serve(calls)]
+    read, unapproved, approved, no_text, allowed, not_published, published = [
+        body["result"] for _, body in serve(calls)
+    ]
     assert read["isError"] is False, "the read runs"
     assert "Refunds over 100" in read["content"][0]["text"], "on the Space the document opens"
     assert unapproved == {"content": [{"type": "text", "text": NOT_APPROVED}], "isError": True}, (
@@ -373,7 +401,15 @@ def test_each_example_runs_its_own_read_and_its_own_write_only_on_its_approval(
         "the approved write runs, and answers with a receipt"
     )
     assert no_text["isError"] is True, "a note without its text is refused"
-    assert [note["text"] for note in module.NOTES][2:] == ["Call back on Monday."], "one note added"
+    assert allowed == {"content": [{"type": "text", "text": "Added note 4."}], "isError": False}
+    assert not_published == {"content": [{"type": "text", "text": NOT_APPROVED}], "isError": True}
+    assert published == {
+        "content": [{"type": "text", "text": "Published note 1."}],
+        "isError": False,
+    }
+    assert [note["text"] for note in module.NOTES][2:] == [MONDAY["text"], "Under a saved allow."]
+    board: list[str] = module.PUBLISHED
+    assert board == [MONDAY["text"]], "published once, on the card"
 
 
 @EXAMPLES_OWN
@@ -416,7 +452,8 @@ def test_each_example_answers_initialize_and_listing_only_on_a_token_without_a_d
     initialized, listed = serve(_lifecycle([_token(), _token()]))
     assert initialized[0] == 200 and initialized[1]["result"]["serverInfo"]["name"] == OWN_NAME
     assert listed[0] == 200
-    assert {tool["name"] for tool in listed[1]["result"]["tools"]} == {"search_notes", "add_note"}
+    names = {tool["name"] for tool in listed[1]["result"]["tools"]}
+    assert names == {"search_notes", "add_note", "publish_note"}
     for document_hash in ({"aud_sha": _digest("{}")}, {"aud_sha": None}):
         answers = serve(_lifecycle([_token(**document_hash), _token(**document_hash)]))
         assert [status for status, _ in answers] == [401, 401], document_hash
@@ -480,10 +517,45 @@ def test_the_plain_example_lists_each_tool_as_a_read_or_a_write(
     assert {name: tool["annotations"] for name, tool in listed.items()} == {
         "search_notes": {"readOnlyHint": True},
         "add_note": {"readOnlyHint": False, "destructiveHint": False},
+        "publish_note": {"readOnlyHint": False, "destructiveHint": False},
     }, "each tool says whether it only reads: Daimon sorts them by that"
     assert listed["add_note"]["inputSchema"]["required"] == ["space", "text"], "both arguments"
     door = module.make_door(PUBLIC_KEY, MemorySpentIds())
-    assert (door.reads, door.writes) == ({"search_notes"}, {"add_note"}), "and its door agrees"
+    assert (door.reads, door.writes, door.needs_a_person) == (
+        {"search_notes"},
+        {"add_note", "publish_note"},
+        {"publish_note"},
+    ), "and its door agrees"
+
+
+UNCLASSIFIED: dict[str, tuple[ToolAnnotations | None, set[str]]] = {
+    # A tool's annotations and the writes said to need a person: each stops the server.
+    "no-annotations": (None, set()),
+    "no-read-only-hint": (ToolAnnotations(destructiveHint=False), set()),
+    "only-a-destructive-hint": (ToolAnnotations(destructiveHint=True), set()),
+    "read-only-and-destructive": (ToolAnnotations(readOnlyHint=True, destructiveHint=True), set()),
+    "a-read-needing-a-person": (ToolAnnotations(readOnlyHint=True), {"extra"}),
+}
+
+
+@pytest.mark.parametrize(("hints", "needs"), UNCLASSIFIED.values(), ids=UNCLASSIFIED.keys())
+def test_the_fastmcp_example_is_not_built_with_a_tool_it_cannot_classify(
+    hints: ToolAnnotations | None, needs: set[str]
+) -> None:
+    """A tool is a read or a write only by its own `readOnlyHint`: one without it, or one that
+    says it only reads and is destructive, stops the server from being built, as does a read
+    said to need a person. A destructive hint alone never makes a write."""
+    module = _load("fastmcp_server")
+
+    def extra() -> str:
+        return "x"
+
+    tools = [*module.TOOLS, Tool.from_function(extra, annotations=hints)]
+    with pytest.raises(ValueError, match="extra"):
+        module.behind_the_door(
+            OWN_NAME, PUBLIC_KEY, MemorySpentIds(), tools, workspace=OWN_WORKSPACE,
+            needs_a_person={*module.NEEDS_A_PERSON, *needs},
+        )  # fmt: skip
 
 
 @pytest.mark.parametrize("unset", ["SERVER_NAME", "SERVER_WORKSPACE"])

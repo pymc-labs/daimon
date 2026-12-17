@@ -64,6 +64,7 @@ def _door(example: dict[str, Any]) -> Door:
         spent=MemorySpentIds(clock),
         reads=example.get("reads", ()),
         writes=example.get("writes", ()),
+        needs_a_person=example.get("needs_a_person", ()),
         clock=clock,
     )
 

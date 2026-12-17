@@ -75,6 +75,9 @@
   },
   "issuer": "daimon-examples",
   "name": "write-card",
+  "needs_a_person": [
+    "records_share"
+  ],
   "path": "/mcp",
   "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
   "reads": [
@@ -87,6 +90,7 @@
   "why": "a write a person approved on a card: it runs on the approved arguments string, never on the call's own arguments. The person's company email was imported",
   "workspace": "chat:workspace-1",
   "writes": [
-    "records_add"
+    "records_add",
+    "records_share"
   ]
 }

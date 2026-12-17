@@ -67,6 +67,9 @@
   },
   "issuer": "daimon-examples",
   "name": "staff-room-search",
+  "needs_a_person": [
+    "records_share"
+  ],
   "path": "/mcp",
   "public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAljwRRY0gFT3BEqo2Oo6yWqc1+PHs7Jogtsdc5yicvXY=\n-----END PUBLIC KEY-----\n",
   "reads": [
@@ -79,6 +82,7 @@
   "why": "a read in a room of a Space where every reader is staff, by a person whose company email Daimon imported",
   "workspace": "chat:workspace-1",
   "writes": [
-    "records_add"
+    "records_add",
+    "records_share"
   ]
 }
