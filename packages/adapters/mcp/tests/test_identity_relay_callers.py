@@ -23,13 +23,17 @@ import re
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from unittest.mock import patch
 
 import httpx
+import jwt as pyjwt
 import pytest
 import structlog
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from daimon.adapters.mcp.identity_relay import TurnWait
 from daimon.core.audience_facts import RoomFacts
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
+from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.mcp_identity import (
     TOKEN_TTL,
     IdentityClaims,
@@ -40,6 +44,7 @@ from daimon.core.mcp_identity import (
     generate_signing_key,
     routine_destination_key,
     routine_revision,
+    workflow_revision,
 )
 from daimon.core.stores.audience_facts import StoredRoom
 from daimon.core.stores.domain import Role, helper_thread_key
@@ -80,6 +85,8 @@ from .test_identity_relay_wake import (
     _report_turn,
     _sql,
 )
+from .test_identity_relay_workflow import _person as _workflow_person
+from .test_identity_relay_workflow import _running as _workflow_running
 
 Sessions = async_sessionmaker[AsyncSession]
 #: The four per-server claim settings a deploy file may still carry.
@@ -113,7 +120,8 @@ _SERVERS: dict[str, SignedIdentityServer] = {
     "signed, stamping the requester": ALL,
     "signed, from a deploy file with the old settings off": OLD_KEYS_OFF,
     "signed, not stamping": SERVER,
-    "bearer": BEARER_SERVER,
+    "bearer, stamping the requester": BEARER_SERVER,
+    "bearer, not stamping": BEARER_SERVER.model_copy(update={"requester_meta": False}),
 }
 #: The timer's thread under `chan-1`.
 TIMER_THREAD = "chan-1-thr"
@@ -313,6 +321,78 @@ class _Sent:
     meta: dict[str, object]
 
 
+_PINNED_KEY = Ed25519PrivateKey.from_private_bytes(b"\x01" * 32)
+_PINNED_ID = "0123456789abcdef0123456789abcdef"
+
+
+class _PinnedSigner(IdentitySigner):
+    def token(self, claims: IdentityClaims, *, now: dt.datetime) -> str:
+        # Pin only randomness; keep the real signer on the request path.
+        with patch.object(uuid, "uuid4", return_value=uuid.UUID(hex=_PINNED_ID)):
+            return super().token(claims, now=now)
+
+
+def _compare_wire(
+    request: httpx.Request,
+    response: httpx.Response,
+    server: SignedIdentityServer,
+    expected: _Sent,
+) -> None:
+    """Compare bytes before either the request or the answer is parsed."""
+    assert request.method == "POST", "the upstream verb stays POST"
+    assert str(request.url) == "https://tools.example.com/mcp", "the destination stays fixed"
+    assert request.headers["content-type"].encode() == b"application/json", "content type"
+    assert request.headers["accept"].encode() == b"*/*", "the forwarded accept value"
+    if server.auth == "bearer":
+        authorization = b"Bearer bearer-key-1"
+    else:
+        order = (
+            "iss",
+            "aud",
+            "iat",
+            "exp",
+            "agent",
+            "agent_name",
+            "sub",
+            "ws",
+            "channel",
+            "msg",
+            "room",
+            "room_by",
+            "routine",
+            "wake",
+            "rev",
+            "routine_name",
+            "workflow",
+            "workflow_rev",
+            "workflow_name",
+            "owner",
+            "chat",
+        )
+        payload = {name: expected.claims[name] for name in order if name in expected.claims}
+        payload["jti"] = _PINNED_ID
+        authorization = (
+            "Bearer "
+            + pyjwt.encode(payload, _PINNED_KEY, algorithm="EdDSA", headers={"typ": "JWT"})
+        ).encode()
+    if request.headers["authorization"].encode() != authorization:
+        pytest.fail("upstream Authorization bytes changed")
+    original = b'{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "send", "arguments": {"text": "hi"}}}'
+    if server.requester_meta:
+        body = (
+            b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send","arguments":{"text":"hi"},"_meta":'
+            + json.dumps(expected.meta, separators=(",", ":"), ensure_ascii=False).encode()
+            + b"}}"
+        )
+    else:
+        body = original
+    assert request.content == body, "forwarded body bytes changed"
+    assert response.status_code == 200, "answer status changed"
+    assert response.headers["content-type"].encode() == b"application/json", "answer content type"
+    assert response.headers["mcp-session-id"].encode() == b"up-1", "answer session header"
+    assert response.content == b'{"jsonrpc":"2.0","id":1,"result":{}}', "answer bytes changed"
+
+
 async def _send(
     factory: Sessions,
     journey: _Journey,
@@ -322,21 +402,25 @@ async def _send(
     signed: _AfterSigning | None = None,
     beside: tuple[SignedIdentityServer, ...] = (),
     receiver: Callable[[SigningKey], _Upstream] = lambda _: _Upstream(),
+    expected_wire: _Sent | None = None,
 ) -> _Sent:
     """One tool call through the relay, to `server` answered by `receiver`, in a deployment
     that also lists `beside`: its status, the claims it signed and the requester fields it
     forwarded. The rest of the body must arrive as sent, and the token's own id is checked
     and left out. With `signed`, the relay reads and signs through it."""
-    key = generate_signing_key()
+    key = _PINNED_KEY if expected_wire is not None else generate_signing_key()
     upstream = receiver(key)
     bearers = {**_BEARERS, **{s.name: SecretStr("k-2") for s in beside if s.auth == "bearer"}}
     async with _relay(
         factory, upstream, key, server, bearers=bearers, clock=clock,
         sessions=signed.sessions if signed else None,  # type: ignore[arg-type]
-        signer=signed.signer(key) if signed else None, beside=beside,
+        signer=signed.signer(key) if signed else _PinnedSigner(key) if expected_wire else None,
+        beside=beside,
     ) as client:  # fmt: skip
         response = await _post(client, journey.token, _tool_call())
     (sent,) = upstream.requests
+    if expected_wire is not None:
+        _compare_wire(sent, response, server, expected_wire)
     body = json.loads(sent.content)
     meta = body["params"].pop("_meta", {})
     assert body == json.loads(_tool_call()), "only the requester fields are the relay's"
@@ -508,7 +592,6 @@ async def test_every_signed_server_matches_the_all_claims_reference(
     built = await _world(factory, journey)
     now = dt.datetime.now(dt.UTC)
     configured = _SERVERS[server]
-    sent = await _send(factory, built, configured, clock=lambda: now)
     meta = _EXPECTED[journey][1]
     expected = (
         await _every(factory, journey, built, now)
@@ -517,8 +600,61 @@ async def test_every_signed_server_matches_the_all_claims_reference(
     )
     if not configured.requester_meta:
         expected = dataclasses.replace(expected, meta={})
+    sent = await _send(factory, built, configured, clock=lambda: now, expected_wire=expected)
     assert sent == expected, f"{journey}, {server}"
     assert _half_old(sent.claims) == [], "never an old token's person beside a new marker"
+
+
+@pytest.mark.parametrize("server", list(_SERVERS))
+@pytest.mark.parametrize("place", ["room", "personal"])
+async def test_workflow_steps_keep_their_request_bytes(
+    db_session: AsyncSession,
+    place: str,
+    server: str,
+) -> None:
+    step = {"at": "home"} if place == "room" else {"memory": "personal"}
+    world, run_id, lane = await _workflow_running(db_session, step)
+    person = _workflow_person(world)
+    if place == "room":
+        await _facts(world.sm, person, {"555": TEAM})
+    binding = RelayBinding(
+        "helper",
+        workflow_run_id=run_id,
+        execution=lane_grant(run_id, lane),
+        owner=OWNER,
+        dm_channel="777" if place == "personal" else None,
+    )
+    journey = _Journey(person, await _token(world.sm, person, binding))
+    now = dt.datetime.now(dt.UTC)
+    claims = _base(journey, now) | {
+        "agent_name": "helper",
+        "workflow": str(world.workflow_id),
+        "workflow_rev": workflow_revision(
+            world.tenant_id, world.workflow_id, 1, workspace="discord:guild-1"
+        ),
+        "workflow_name": "T",
+    }
+    if place == "room":
+        claims |= {"channel": "555", "room": "team", "owner": f"discord:{OWNER}"}
+        conversation = {"place_type": "channel", "channel_id": "555", "parent_channel_id": None}
+    else:
+        claims |= {"sub": f"discord:{OWNER}", "channel": "777", "room": "dm"}
+        conversation = _UNOPENED_DM
+    meta: dict[str, object] = {
+        "requester_platform_user_id": OWNER,
+        "requester_kind": "routine",
+        "requester_conversation": conversation,
+    }
+    configured = _SERVERS[server]
+    if configured.auth == "bearer":
+        configured = configured.model_copy(update={"agents": ("helper",)})
+    expected = _Sent(
+        200,
+        claims if configured.auth == "signed" else {},
+        meta if configured.requester_meta else {},
+    )
+    sent = await _send(world.sm, journey, configured, clock=lambda: now, expected_wire=expected)
+    assert sent == expected, f"{place}, {server}: request bytes changed"
 
 
 def _ended(journey: str, built: _Journey, now: dt.datetime) -> _Sent:
@@ -550,8 +686,14 @@ async def test_execution_expiring_during_lookup_matches_before(
         "UPDATE lead_intake_executions SET expires_at = :at",
         at=dt.datetime.now(dt.UTC) - dt.timedelta(seconds=30),
     )
-    ended = await _send(factory, built, ALL, clock=lambda: read)
-    assert ended == _ended(journey, built, read), f"{journey}: the fire ended before it was read"
+    for server in _SERVERS.values():
+        expected = _ended(journey, built, read)
+        if server.auth == "bearer":
+            expected = dataclasses.replace(expected, claims={})
+        if not server.requester_meta:
+            expected = dataclasses.replace(expected, meta={})
+        ended = await _send(factory, built, server, clock=lambda: read, expected_wire=expected)
+        assert ended == expected, f"{journey}: the fire ended before it was read"
 
 
 #: What ends between the relay's look for the session's turn and the checks after it.
@@ -581,8 +723,14 @@ async def test_wake_expiring_during_session_lookup_matches_before(
     running = await _send(factory, built, ALL, clock=clock())
     assert running == await _every(factory, journey, built, checked), "nothing ended yet"
     await _sql(factory, _ENDS[journey], at=looked + dt.timedelta(seconds=30))
-    ended = await _send(factory, built, ALL, clock=clock())
-    assert ended == _ended(journey, built, checked), f"{journey}: ended after the look"
+    for server in _SERVERS.values():
+        expected = _ended(journey, built, checked)
+        if server.auth == "bearer":
+            expected = dataclasses.replace(expected, claims={})
+        if not server.requester_meta:
+            expected = dataclasses.replace(expected, meta={})
+        ended = await _send(factory, built, server, clock=clock(), expected_wire=expected)
+        assert ended == expected, f"{journey}: ended after the look"
 
 
 async def test_legacy_requester_stamp_rereads_the_routine(db_session_factory: Sessions) -> None:

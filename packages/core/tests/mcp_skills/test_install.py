@@ -49,8 +49,30 @@ async def test_a_skill_is_found_by_name_or_uri_and_every_file_verified(skill: st
     assert fetched.origin("docs").startswith(
         f"connection docs: {SkillsServer.uri('triage')} sha256:"
     ), "the origin names the server, the URI and the manifest digest"
-    assert server.methods().count("skills/list") == 3, "every listing page should be walked"
-    assert server.methods().count("resources/read") == 2, "only this skill's files are read"
+    assert server.methods() == [
+        "server/discover",
+        "skills/list",
+        "skills/list",
+        "skills/list",
+        "resources/read",
+        "resources/read",
+    ], "discovery, every listing page, then both files in order"
+    assert [
+        params.get("cursor") for method, params, _ in server.requests if method == "skills/list"
+    ] == [
+        None,
+        "1",
+        "2",
+    ], "all three pages were requested"
+    assert [
+        params["uri"] for method, params, _ in server.requests if method == "resources/read"
+    ] == [
+        "skill://example/triage/SKILL.md",
+        "skill://example/triage/scripts/run.sh",
+    ], "only the requested skill's resources were read"
+    assert [headers["authorization"].encode() for _, _, headers in server.requests] == [
+        b"Bearer tok-1",
+    ] * 6, "every fetch carries the same credential bytes"
     for method, params, headers in server.requests:
         meta = params["_meta"]
         assert meta["io.modelcontextprotocol/protocolVersion"] == PROTOCOL_VERSION, method

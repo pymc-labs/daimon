@@ -66,6 +66,8 @@ from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.routing import Route
 
 #: A send whose session carries no provenance stamp.
 NO_PROVENANCE = SessionProvenance(grant=None, channel_id=None, account_id=None)
@@ -315,12 +317,15 @@ def _relay(
     sessions: async_sessionmaker[AsyncSession] | None = None,
     signer: IdentitySigner | None = None,
     beside: tuple[SignedIdentityServer, ...] = (),
+    app_out: list[Starlette] | None = None,
 ) -> httpx.AsyncClient:
     """The relay route for `server`, and for the `beside` entries of the same deployment.
     The relay reads through `sessions` (the token check through `factory`) and signs with
     `signer`, else with `key`."""
     servers = {listed.name: listed for listed in (server, *beside)}
     app = Starlette()
+    if app_out is not None:
+        app_out.append(app)
     app.add_route(
         RELAY_ROUTE,
         build_identity_relay_route(
@@ -346,6 +351,67 @@ def _relay(
 def _identity(request: httpx.Request, key: SigningKey) -> dict[str, object]:
     token = request.headers["authorization"].removeprefix("Bearer ")
     return pyjwt.decode(token, key.public_key(), algorithms=["EdDSA"], audience=SERVER.audience)
+
+
+async def test_first_upstream_chunk_reaches_caller_before_completion(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    person = await _person(db_session_factory)
+    token, _ = await _chat_session(db_session_factory, person, "thread-1")
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    class Chunks(httpx.AsyncByteStream):
+        async def __aiter__(self):  # type: ignore[override]
+            yield b"data: first\n\n"
+            await release.wait()
+            finished.set()
+            yield b"data: last\n\n"
+
+    class Upstream(_Upstream):
+        def handle(self, request: httpx.Request) -> httpx.Response:
+            self.requests.append(request)
+            return httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, stream=Chunks()
+            )
+
+    apps: list[Starlette] = []
+    async with _relay(db_session_factory, Upstream(), generate_signing_key(), app_out=apps):
+        (route,) = apps[0].routes
+        assert isinstance(route, Route), "the existing relay route is used"
+
+        async def receive() -> dict[str, object]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        request = Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "https",
+                "path": "/mcp-identity/tools",
+                "raw_path": b"/mcp-identity/tools",
+                "root_path": "",
+                "query_string": b"",
+                "headers": [(b"authorization", f"Bearer {token}".encode())],
+                "server": ("d.test", 443),
+                "client": ("test", 1),
+                "path_params": {"name": "tools"},
+            },
+            receive,
+        )
+        response = await asyncio.wait_for(route.endpoint(request), 2)
+        try:
+            first = await asyncio.wait_for(anext(response.body_iterator), 2)
+            assert first == b"data: first\n\n", "the first chunk reaches the caller unchanged"
+            assert not finished.is_set(), "the upstream is still waiting for its final chunk"
+            release.set()
+            rest = [chunk async for chunk in response.body_iterator]
+            assert rest == [b"data: last\n\n"], "the remaining chunk also arrives unchanged"
+        finally:
+            release.set()
+            if response.background is not None:
+                await response.background()
 
 
 def test_relay_ca_is_scoped_to_one_https_client(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1449,6 +1515,45 @@ async def test_batches_and_other_methods_follow_the_same_rule(
         "every method is sent with the key"
     )
     assert upstream.requests[1].content == b"", "a GET body is not rewritten"
+    assert upstream.requests[2].content == b"", "a DELETE body is not forwarded"
+    assert [(r.method, str(r.url)) for r in upstream.requests] == [
+        ("POST", "https://tools.example.com/mcp"),
+        ("GET", "https://tools.example.com/mcp"),
+        ("DELETE", "https://tools.example.com/mcp"),
+    ], "each method reaches the same configured URL"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b' { "jsonrpc" : "2.0", "method" : "ping" } ',
+        b'[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","id":2,"method":"tools/list"}]',
+        b'{"method":"ping","method":"tools/list"}',
+        b"\xff\xfe",
+        b'{"id":' + b"9" * 5000 + b"}",
+    ],
+    ids=["whitespace", "batch", "duplicate keys", "bad utf8", "large number"],
+)
+async def test_unstamped_receiver_gets_the_original_body_bytes(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    body: bytes,
+) -> None:
+    person = await _person(db_session_factory)
+    token, _ = await _chat_session(db_session_factory, person, "thread-1")
+    upstream = _Upstream()
+    server = BEARER_SERVER.model_copy(update={"requester_meta": False})
+    async with _relay(db_session_factory, upstream, None, server, bearers=_BEARERS) as client:
+        response = await _post(client, token, body)
+    assert response.status_code == 200, "the answer passes through"
+    (request,) = upstream.requests
+    assert request.method == "POST" and str(request.url) == "https://tools.example.com/mcp", (
+        "the request reaches the configured destination"
+    )
+    assert request.content == body, "the request body is byte-for-byte unchanged"
+    assert request.headers["authorization"].encode() == b"Bearer bearer-key-1", (
+        "the configured credential is sent"
+    )
+    assert response.content == b'{"jsonrpc":"2.0","id":1,"result":{}}', "answer bytes pass through"
 
 
 async def test_forged_requester_fields_on_any_method_are_stripped(
