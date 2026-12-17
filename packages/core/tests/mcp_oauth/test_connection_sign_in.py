@@ -17,6 +17,7 @@ from daimon.core.stores import credential_requests as requests_store
 from daimon.core.stores import mcp_oauth_flows as flows_store
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.domain import McpOAuthFlowRow
+from daimon.core.stores.tenants import get_tenant
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_tenant
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -137,6 +138,24 @@ async def test_a_finished_sign_in_stores_the_grant_for_that_person_and_connectio
         )
         == 0
     )
+
+
+async def test_signing_out_deletes_that_persons_grant_and_no_other(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    person, conn, flow, _ = await _begun(db_session)
+    other_account = await make_account(
+        db_session, tenant=await get_tenant(db_session, person.tenant_id)
+    )
+    other = Person(person.tenant_id, other_account.id, "discord", "u-2", "g-1")
+    await db_session.commit()
+    await _complete(flow, db_session_factory)
+    async with db_session_factory.begin() as session:
+        assert not await sign_in.end(session, other, conn), "they were never signed in"
+    assert await _grants(db_session_factory, person, conn.id) == 1
+    async with db_session_factory.begin() as session:
+        assert await sign_in.end(session, person, conn)
+    assert await _grants(db_session_factory, person, conn.id) == 0
 
 
 @pytest.mark.parametrize("change", ["deleted", "moved"])
