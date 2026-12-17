@@ -9,9 +9,13 @@ public Python package `daimon-door` (`packages/door` in the Daimon repository) c
 wire it reads, audience document version 2. Every rule there is tested through the package, and
 the examples in this folder (section 9) replay through it. Section 10 is planned: Daimon's own
 side of the door. **Daimon does not sign version 2 yet.** The tokens it signs today carry no
-`kid` and no audience document, so a server running this package refuses them. Until Daimon first signs version 2, the version may still be revised in place, with a
-written change to this file and its examples in the same change as the code; after that, a
-change is a new version.
+`kid` and no audience document, so a server running this package refuses them.
+
+**When version 2 is frozen.** Version 2 is frozen at its first independent deployment or its
+first supported release, whichever comes first. Before that, it may be revised in place, and
+only with a written change to this file and its examples in the same change as the code, with
+both builds (Daimon's and the receiver's) checked against the revision. After that, any change
+is a new version.
 
 Where this text and the package differ, that is a bug in one of them. What a server decides for
 itself is not in the package: what a Space's settings open, what a tool does, and how it stores
