@@ -903,7 +903,8 @@ _CHAT_BEHAVIOUR: Final[tuple[FeatureSpec, ...]] = (
     _staged(
         "spaces",
         "Spaces",
-        "Sets which chats, files and tools each group can use. Not in use yet.",
+        "Sets which chats, files and tools each group can use. On, it sets the `room` claim signed "
+        "tool servers see for a person's own Discord turns; nothing else uses it yet.",
         page="features.md#spaces",
         category="guardrails",
     ),
