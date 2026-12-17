@@ -814,8 +814,8 @@ async def test_a_switch_statement_the_database_ends_is_unreadable_and_leaves_not
     (`57014`, a statement timeout) and the decision is retryable `Unreadable`. The caller's
     factory is bound to its open transaction, which holds a write not yet committed, so the
     read ran on the pool's one other connection. That connection comes back with its own
-    statement limit, the next decision on the same pool reads, and the caller writes again
-    and commits both."""
+    statement limit, after the failed read and after the next one, which reads on the same
+    pool; the caller writes again and commits both."""
     monkeypatch.setattr(place_decision, "SWITCH_STATEMENT_TIMEOUT_MS", LIMIT_MS)
     engine = cast("AsyncEngine", committing_sessionmaker.kw["bind"])
     first = await make_tenant(db_session)
@@ -842,6 +842,7 @@ async def test_a_switch_statement_the_database_ends_is_unreadable_and_leaves_not
     assert ended == ["57014"], ended
     assert await _connection_state(engine) == before
     assert await _decide(db_session_factory, world.turn) == Off(world.turn, OPERATION)
+    assert await _connection_state(engine) == before
     second = await make_tenant(db_session)
     await db_session.commit()
     async with committing_sessionmaker() as s:
