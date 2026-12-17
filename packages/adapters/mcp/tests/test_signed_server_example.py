@@ -33,7 +33,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from daimon_door import Door, MemorySpentIds, Refused, key_id, write_result
+from daimon_door import Door, MemorySpentIds, Refused, SpentIds, key_id, write_result
 from fastmcp import FastMCP
 from fastmcp.server.middleware import Middleware
 from fastmcp.tools import Tool
@@ -222,6 +222,16 @@ def _digest(text: str) -> str:
     return base64.urlsafe_b64encode(hashlib.sha256(text.encode()).digest()).decode().rstrip("=")
 
 
+def _token(**change: Any) -> str:
+    """A token as Daimon signs one for the examples' own server (CONTRACT section 2), with no
+    document unless `change` adds one; `change` replaces claims."""
+    claims = {
+        "iss": "daimon", "aud": OWN_NAME, "iat": NOW, "exp": NOW + 120, "jti": uuid.uuid4().hex,
+        "ws": OWN_WORKSPACE, **change,
+    }  # fmt: skip
+    return jwt.encode(claims, KEY, algorithm="EdDSA", headers={"kid": key_id(KEY.public_key())})
+
+
 def _own_call(tool: str, arguments: dict[str, Any], *, approved: bool) -> tuple[str, str]:
     """A token and a `tools/call` body for one of an example's own tools, signed as Daimon signs
     one (CONTRACT sections 2 to 5) for a person in a room of the Space `support`: a card write
@@ -239,15 +249,64 @@ def _own_call(tool: str, arguments: dict[str, Any], *, approved: bool) -> tuple[
                   "history": {"rooms": [], "closed_threads": [], "open_threads": []}},
     }  # fmt: skip
     signed = json.dumps(document, sort_keys=True, separators=(",", ":"))
-    claims = {
-        "iss": "daimon", "aud": OWN_NAME, "iat": NOW, "exp": NOW + 120, "jti": uuid.uuid4().hex,
-        "ws": OWN_WORKSPACE, "aud_sha": _digest(signed),
-    }  # fmt: skip
-    token = jwt.encode(claims, KEY, algorithm="EdDSA", headers={"kid": key_id(KEY.public_key())})
     meta = {"daimon/audience": signed, "daimon/arguments": text}
     params = {"name": tool, "arguments": arguments, "_meta": meta}
-    return token, json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+    return _token(aud_sha=_digest(signed)), body
 
+
+Requests = list[tuple[str, str]]
+Serve = Callable[[Requests], list[tuple[int, Any]]]
+"""An example server: each (token, body) sent in turn, to its HTTP status and answer."""
+
+
+def _plain_own(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    """The plain example as it starts from its environment."""
+    monkeypatch.setenv("SERVER_NAME", OWN_NAME)
+    monkeypatch.setenv("SERVER_WORKSPACE", OWN_WORKSPACE)
+    return _load("signed_server")
+
+
+def _serve_plain(
+    monkeypatch: pytest.MonkeyPatch, spent: SpentIds | None = None
+) -> tuple[ModuleType, Serve]:
+    """The plain example with its own tools, on `spent` (a fresh store when None)."""
+    module = _plain_own(monkeypatch)
+    door = module.make_door(PUBLIC_KEY, spent or MemorySpentIds(lambda: NOW), clock=lambda: NOW)
+
+    def serve(requests: Requests) -> list[tuple[int, Any]]:
+        return [
+            asyncio.run(module.respond(door, f"Bearer {token}", body.encode()))
+            for token, body in requests
+        ]
+
+    return module, serve
+
+
+def _fastmcp_own(spent: SpentIds, *extra: Tool) -> tuple[ModuleType, FastMCP]:
+    """The FastMCP example with its own tools, and `extra` ones, on `spent`."""
+    module = _load("fastmcp_server")
+    server = module.behind_the_door(
+        OWN_NAME, PUBLIC_KEY, spent, [*module.TOOLS, *extra],
+        workspace=OWN_WORKSPACE, clock=lambda: NOW,
+    )  # fmt: skip
+    return module, server
+
+
+def _serve_fastmcp(
+    monkeypatch: pytest.MonkeyPatch, spent: SpentIds | None = None
+) -> tuple[ModuleType, Serve]:
+    """The FastMCP example with its own tools through its real HTTP app, on `spent` (a fresh
+    store when None)."""
+    module, server = _fastmcp_own(spent or MemorySpentIds(lambda: NOW))
+    return module, lambda requests: _post(server, requests)
+
+
+EXAMPLES_OWN = pytest.mark.parametrize(
+    "example", [_serve_plain, _serve_fastmcp], ids=["plain", "fastmcp"]
+)
+"""Each example as it serves its own tools."""
+Example = Callable[[pytest.MonkeyPatch], tuple[ModuleType, Serve]]
 
 OWN_CALLS = [
     ("search_notes", {}, False),
@@ -259,45 +318,17 @@ OWN_CALLS = [
 its text."""
 
 
-def _plain_own(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    """The plain example as it starts from its environment."""
-    monkeypatch.setenv("SERVER_NAME", OWN_NAME)
-    monkeypatch.setenv("SERVER_WORKSPACE", OWN_WORKSPACE)
-    return _load("signed_server")
-
-
-def _own_plain(monkeypatch: pytest.MonkeyPatch) -> tuple[list[dict[str, Any]], list[Any]]:
-    module = _plain_own(monkeypatch)
-    door = module.make_door(PUBLIC_KEY, MemorySpentIds(lambda: NOW), clock=lambda: NOW)
-    answers = [
-        asyncio.run(module.respond(door, f"Bearer {token}", body.encode()))[1]["result"]
-        for token, body in (_own_call(*call[:2], approved=call[2]) for call in OWN_CALLS)
-    ]
-    return answers, module.NOTES
-
-
-def _own_fastmcp(monkeypatch: pytest.MonkeyPatch) -> tuple[list[dict[str, Any]], list[Any]]:
-    module = _load("fastmcp_server")
-    server = module.behind_the_door(
-        OWN_NAME,
-        PUBLIC_KEY,
-        MemorySpentIds(lambda: NOW),
-        module.TOOLS,
-        workspace=OWN_WORKSPACE,
-        clock=lambda: NOW,
-    )
-    calls = [_own_call(*call[:2], approved=call[2]) for call in OWN_CALLS]
-    return [body["result"] for _, body in _post(server, calls)], module.NOTES
-
-
-@pytest.mark.parametrize("serve", [_own_plain, _own_fastmcp], ids=["plain", "fastmcp"])
+@EXAMPLES_OWN
 def test_each_example_runs_its_own_read_and_its_own_write_only_on_its_approval(
-    serve: Callable[[pytest.MonkeyPatch], tuple[list[dict[str, Any]], list[Any]]],
-    monkeypatch: pytest.MonkeyPatch,
+    example: Example, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The examples unchanged: `add_note` is a write because the example marks it as one, so it
     runs only on its approval, and only with its text."""
-    (read, unapproved, approved, no_text), notes = serve(monkeypatch)
+    module, serve = example(monkeypatch)
+    calls = [
+        _own_call(tool, arguments, approved=approved) for tool, arguments, approved in OWN_CALLS
+    ]
+    read, unapproved, approved, no_text = [body["result"] for _, body in serve(calls)]
     assert read["isError"] is False, "the read runs"
     assert "Refunds over 100" in read["content"][0]["text"], "on the Space the document opens"
     assert unapproved == {"content": [{"type": "text", "text": NOT_APPROVED}], "isError": True}, (
@@ -307,7 +338,7 @@ def test_each_example_runs_its_own_read_and_its_own_write_only_on_its_approval(
         "the approved write runs, and answers with a receipt"
     )
     assert no_text["isError"] is True, "a note without its text is refused"
-    assert [note["text"] for note in notes][2:] == ["Call back on Monday."], "one note added"
+    assert [note["text"] for note in module.NOTES][2:] == ["Call back on Monday."], "one note added"
 
 
 LIFECYCLE = [
@@ -318,15 +349,7 @@ LIFECYCLE = [
 """The requests before any tool call: neither carries a document, so neither token signs one."""
 
 
-def _lifecycle_token(**document_hash: Any) -> str:
-    claims = {
-        "iss": "daimon", "aud": OWN_NAME, "iat": NOW, "exp": NOW + 120, "jti": uuid.uuid4().hex,
-        "ws": OWN_WORKSPACE, **document_hash,
-    }  # fmt: skip
-    return jwt.encode(claims, KEY, algorithm="EdDSA", headers={"kid": key_id(KEY.public_key())})
-
-
-def _lifecycle(tokens: list[str]) -> list[tuple[str, str]]:
+def _lifecycle(tokens: list[str]) -> Requests:
     """Each token on the next lifecycle request in turn: `initialize`, then `tools/list`."""
     return [
         (token, json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
@@ -334,48 +357,24 @@ def _lifecycle(tokens: list[str]) -> list[tuple[str, str]]:
     ]
 
 
-Requests = list[tuple[str, str]]
-
-
-def _lifecycle_plain(monkeypatch: pytest.MonkeyPatch, requests: Requests) -> list[tuple[int, Any]]:
-    module = _plain_own(monkeypatch)
-    door = module.make_door(PUBLIC_KEY, MemorySpentIds(lambda: NOW), clock=lambda: NOW)
-    return [
-        asyncio.run(module.respond(door, f"Bearer {token}", body.encode()))
-        for token, body in requests
-    ]
-
-
-def _lifecycle_fastmcp(
-    monkeypatch: pytest.MonkeyPatch, requests: Requests
-) -> list[tuple[int, Any]]:
-    module = _load("fastmcp_server")
-    server = module.behind_the_door(
-        OWN_NAME, PUBLIC_KEY, MemorySpentIds(lambda: NOW), module.TOOLS,
-        workspace=OWN_WORKSPACE, clock=lambda: NOW,
-    )  # fmt: skip
-    return _post(server, requests)
-
-
-@pytest.mark.parametrize("serve", [_lifecycle_plain, _lifecycle_fastmcp], ids=["plain", "fastmcp"])
+@EXAMPLES_OWN
 def test_each_example_answers_initialize_and_listing_only_on_a_token_without_a_document(
-    serve: Callable[[pytest.MonkeyPatch, Requests], list[tuple[int, Any]]],
-    monkeypatch: pytest.MonkeyPatch,
+    example: Example, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """CONTRACT section 2: `aud_sha` is a claim of a `tools/call` token only. Initialization and
     the tool list run on a token without one; a token that signs a document, or names a null
     one, is refused for them and lists nothing, before its id is spent: a call's token sent on
     `initialize` still runs its own call afterwards."""
-    initialized, listed = serve(monkeypatch, _lifecycle([_lifecycle_token(), _lifecycle_token()]))
+    _, serve = example(monkeypatch)
+    initialized, listed = serve(_lifecycle([_token(), _token()]))
     assert initialized[0] == 200 and initialized[1]["result"]["serverInfo"]["name"] == OWN_NAME
     assert listed[0] == 200
     assert {tool["name"] for tool in listed[1]["result"]["tools"]} == {"search_notes", "add_note"}
     for document_hash in ({"aud_sha": _digest("{}")}, {"aud_sha": None}):
-        tokens = [_lifecycle_token(**document_hash), _lifecycle_token(**document_hash)]
-        answers = serve(monkeypatch, _lifecycle(tokens))
+        answers = serve(_lifecycle([_token(**document_hash), _token(**document_hash)]))
         assert [status for status, _ in answers] == [401, 401], document_hash
     token, call = _own_call("search_notes", {}, approved=False)
-    (refused, _), (answered, body) = serve(monkeypatch, [*_lifecycle([token]), (token, call)])
+    (refused, _), (answered, body) = serve([*_lifecycle([token]), (token, call)])
     assert (refused, answered) == (401, 200), "refused on initialize, its id not spent"
     assert "Refunds over 100" in body["result"]["content"][0]["text"], "its own call runs"
 
@@ -387,20 +386,16 @@ def test_the_plain_example_answers_an_envelope_it_cannot_read_with_400(
     on (`RecursionError`, at a depth that depends on the machine's stack, so forced here), names
     no method: it is a bad request on a token that signs no document, and a tool call's token is
     refused on it (401), as on any request that is not a tool call."""
-    module = _plain_own(monkeypatch)
-    door = module.make_door(PUBLIC_KEY, MemorySpentIds(lambda: NOW), clock=lambda: NOW)
-    token, _ = _own_call("search_notes", {}, approved=False)
-    assert asyncio.run(module.respond(door, f"Bearer {token}", b"{"))[0] == 401, "a call's token"
-    status, _ = asyncio.run(module.respond(door, f"Bearer {_lifecycle_token()}", b"{"))
-    assert status == 400, "not JSON"
+    module, serve = _serve_plain(monkeypatch)
+    token, call = _own_call("search_notes", {}, approved=False)
+    [(on_a_call_token, _), (not_json, _)] = serve([(token, "{"), (_token(), "{")])
+    assert (on_a_call_token, not_json) == (401, 400), "a call's token; not JSON"
 
     def gives_up(_: bytes) -> object:
         raise RecursionError("forced")
 
     monkeypatch.setattr(module, "json", SimpleNamespace(loads=gives_up))
-    _, body = _own_call("search_notes", {}, approved=False)
-    status, _ = asyncio.run(module.respond(door, f"Bearer {_lifecycle_token()}", body.encode()))
-    assert status == 400, "the reader gave up"
+    assert serve([(_token(), call)])[0][0] == 400, "the reader gave up"
 
 
 DEEP = 100_000
@@ -423,12 +418,10 @@ def test_the_plain_example_never_fails_or_writes_on_a_deeply_nested_envelope(
 ) -> None:
     """Whether Python reads JSON nested 100,000 deep depends on the machine's stack. Read or not,
     the answer is never a server error, and nothing is written without a verified call."""
-    module = _plain_own(monkeypatch)
-    door = module.make_door(PUBLIC_KEY, MemorySpentIds(lambda: NOW), clock=lambda: NOW)
+    module, serve = _serve_plain(monkeypatch)
     notes = list(module.NOTES)
     token, _ = _own_call("search_notes", {}, approved=False)
-    status, _ = asyncio.run(module.respond(door, f"Bearer {token}", body.encode()))
-    assert status < 500, "never a server error"
+    assert serve([(token, body)])[0][0] < 500, "never a server error"
     assert notes == module.NOTES, "nothing written"
 
 
@@ -479,14 +472,6 @@ LISTING = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params
 def _sized(size: int) -> bytes:
     """A `tools/list` request of exactly `size` bytes, padded with JSON whitespace."""
     return LISTING + b" " * (size - len(LISTING))
-
-
-def _fastmcp_own(spent: Recorded) -> tuple[ModuleType, FastMCP]:
-    module = _load("fastmcp_server")
-    server = module.behind_the_door(
-        OWN_NAME, PUBLIC_KEY, spent, module.TOOLS, workspace=OWN_WORKSPACE, clock=lambda: NOW
-    )
-    return module, server
 
 
 def _http(token: str, *extra: tuple[bytes, bytes]) -> list[tuple[bytes, bytes]]:
@@ -556,7 +541,7 @@ def test_fastmcp_bounds_the_body_before_authentication(size: int, status: int, p
     for declared in ([], [(b"content-length", b"10")], [(b"content-length", b"999999999")]):
         spent = Recorded()
         _, server = _fastmcp_own(spent)
-        sent, asked = _drive(server, _http(_lifecycle_token(), *declared), events)
+        sent, asked = _drive(server, _http(_token(), *declared), events)
         assert _status(sent) == status, (size, parts, declared)
         if status == 413:
             assert spent.asked == [], "nothing verified or spent"
@@ -577,6 +562,10 @@ def test_fastmcp_handles_a_disconnect_during_upload() -> None:
     assert (sent, spent.asked, module.NOTES) == ([], [], notes)
 
 
+async def _pop(events: list[Message]) -> Message:
+    return events.pop(0)
+
+
 def test_fastmcp_replays_the_accepted_body_once_unchanged() -> None:
     """The framework receives exactly the accepted bytes, once, as one message, with the method
     they name set; anything it asks for after that comes from the client itself. Through the
@@ -589,16 +578,12 @@ def test_fastmcp_replays_the_accepted_body_once_unchanged() -> None:
         methods.append(module.METHOD.get())
         seen.extend([await receive(), await receive()])
 
-    later: Message = {"type": "http.disconnect"}
-    events = [*_chunks(LISTING, 3), later]
-
-    async def receive() -> Message:
-        return events.pop(0)
-
     async def send(message: Message) -> None:
         raise AssertionError(message)
 
-    asyncio.run(module.RequestMethod(framework)({"type": "http"}, receive, send))
+    later: Message = {"type": "http.disconnect"}
+    events = [*_chunks(LISTING, 3), later]
+    asyncio.run(module.RequestMethod(framework)({"type": "http"}, lambda: _pop(events), send))
     assert seen == [{"type": "http.request", "body": LISTING, "more_body": False}, later]
     assert methods == ["tools/list"]
     token, call = _own_call("search_notes", {}, approved=False)
@@ -625,52 +610,37 @@ class Watch(Middleware):
 def test_fastmcp_clears_request_state_after_success_and_failure() -> None:
     """The method and the checked document belong to one request: both are unset when it ends,
     whether the tool answered or failed, and when the framework itself failed."""
-    module = _load("fastmcp_server")
 
     def broken() -> str:
         """Fails."""
         raise RuntimeError("the tool failed")
 
-    tools = [
-        *module.TOOLS,
-        Tool.from_function(broken, annotations=ToolAnnotations(readOnlyHint=True)),
-    ]
-    server = module.behind_the_door(
-        OWN_NAME, PUBLIC_KEY, Recorded(), tools, workspace=OWN_WORKSPACE, clock=lambda: NOW
-    )
+    tool = Tool.from_function(broken, annotations=ToolAnnotations(readOnlyHint=True))
+    module, server = _fastmcp_own(Recorded(), tool)
     watch = Watch(module)
     server.middleware.insert(0, watch)
-    for tool in ("search_notes", "broken"):
-        token, call = _own_call(tool, {}, approved=False)
+    for name in ("search_notes", "broken"):
+        token, call = _own_call(name, {}, approved=False)
         _drive(server, _http(token), _chunks(call.encode(), 1))
     assert watch.after == [None, None], "no document left after a call, answered or failed"
 
     async def failing(scope: Any, receive: Any, send: Any) -> None:
         raise RuntimeError("the framework failed")
 
-    async def after_failure() -> str:
+    async def answered(scope: Any, receive: Any, send: Any) -> None:
+        await receive()
+
+    async def method_after(framework: Any) -> tuple[str, bool]:
+        """The method left set once the request is over, and whether the framework failed."""
         events = _chunks(LISTING, 1)
-        with pytest.raises(RuntimeError):
-            await module.RequestMethod(failing)({"type": "http"}, lambda: _pop(events), None)
-        return module.METHOD.get()
+        try:
+            await module.RequestMethod(framework)({"type": "http"}, lambda: _pop(events), None)
+        except RuntimeError:
+            return module.METHOD.get(), True
+        return module.METHOD.get(), False
 
-    assert asyncio.run(after_failure()) == "", "the method unset after a failure"
-    sent: list[Message] = []
-
-    async def after_success() -> str:
-        events = _chunks(LISTING, 1)
-
-        async def answered(scope: Any, receive: Any, send: Any) -> None:
-            await receive()
-
-        await module.RequestMethod(answered)({"type": "http"}, lambda: _pop(events), sent.append)
-        return module.METHOD.get()
-
-    assert asyncio.run(after_success()) == "", "and after success"
-
-
-async def _pop(events: list[Message]) -> Message:
-    return events.pop(0)
+    assert asyncio.run(method_after(failing)) == ("", True), "the method unset after a failure"
+    assert asyncio.run(method_after(answered)) == ("", False), "and after success"
 
 
 def _handle(module: ModuleType, raw: bytes, *, reset: bool = False) -> tuple[bytes, list[int]]:
@@ -699,9 +669,8 @@ def _handle(module: ModuleType, raw: bytes, *, reset: bool = False) -> tuple[byt
     return handler.wfile.getvalue(), reads
 
 
-def _request(body: bytes, *headers: str, token: str | None = None) -> bytes:
-    lines = ["POST /mcp HTTP/1.1", "Host: tools"]
-    lines += [f"Authorization: Bearer {token or _lifecycle_token()}", *headers]
+def _request(body: bytes, *headers: str) -> bytes:
+    lines = ["POST /mcp HTTP/1.1", "Host: tools", f"Authorization: Bearer {_token()}", *headers]
     return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
 
 
@@ -710,8 +679,9 @@ def test_the_plain_handler_bounds_and_completes_the_upload_before_authentication
 ) -> None:
     """The plain example reads one bounded `Content-Length` of body, whole, before it checks
     the token. It answers 413 for more than 1,000,000 bytes and 400 for framing it does not
-    read (a transfer coding, several or malformed lengths), each without reading the body; and it stops without an answer when the body ends early or
-    the connection breaks. None of these verifies or spends a token."""
+    read (a transfer coding, several or malformed lengths), each without reading the body; and
+    it stops without an answer when the body ends early or the connection breaks. None of these
+    verifies or spends a token."""
     module = _plain_own(monkeypatch)
 
     def sent(raw: bytes, *, reset: bool = False) -> tuple[int | None, list[int], list[str]]:
@@ -742,24 +712,10 @@ def test_the_plain_handler_bounds_and_completes_the_upload_before_authentication
     assert (status, len(spent)) == (400, 1), "no length is an empty body, then checked"
 
 
-def _plain_answer(module: ModuleType, door: Door) -> Callable[[str, str], int]:
-    return lambda token, body: asyncio.run(module.respond(door, f"Bearer {token}", body.encode()))[
-        0
-    ]
-
-
-def _fastmcp_answer(server: FastMCP) -> Callable[[str, str], int]:
-    return lambda token, body: _post(server, [(token, body)])[0][0]
-
-
 def _both(monkeypatch: pytest.MonkeyPatch, spent: Recorded) -> list[Callable[[str, str], int]]:
-    """Each example on one store, as a function from (token, body) to the HTTP status."""
-    plain = _plain_own(monkeypatch)
-    _, server = _fastmcp_own(spent)
-    return [
-        _plain_answer(plain, plain.make_door(PUBLIC_KEY, spent, clock=lambda: NOW)),
-        _fastmcp_answer(server),
-    ]
+    """Each example on one store, as a function from one (token, body) to its HTTP status."""
+    serves = [example(monkeypatch, spent)[1] for example in (_serve_plain, _serve_fastmcp)]
+    return [lambda token, body, serve=serve: serve([(token, body)])[0][0] for serve in serves]
 
 
 def test_both_examples_check_the_actual_method_before_spending(
