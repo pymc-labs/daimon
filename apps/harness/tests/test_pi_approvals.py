@@ -14,7 +14,7 @@ from daimon_harness import service
 from daimon_harness.journal import Journal, Parked
 from daimon_harness.pi_history import append_message, open_tool_calls
 from mux.drivers.selfhosted.wire import Event
-from mux.testing.fake_model_server import say
+from mux.testing.fake_model_server import call_tool, say
 from pydantic import JsonValue
 
 from .test_pi_turns import (
@@ -25,6 +25,7 @@ from .test_pi_turns import (
     pending_action,
     pi_loop,
     pi_turn,
+    real_binary,
     reply,
 )
 from .test_steer import commands, user
@@ -217,3 +218,64 @@ async def test_a_continued_turn_hides_the_keys_file_as_its_first_run_did(tmp_pat
     for path in (tmp_path / "home").rglob("*"):
         if path.is_file() and path.name != ".env":
             assert KEY.encode() not in path.read_bytes(), path.name
+
+
+def blocks(message: dict[str, JsonValue]) -> list[dict[str, JsonValue]]:
+    content = message["content"]
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    assert isinstance(content, list)
+    return [block for block in content if isinstance(block, dict)]
+
+
+def blocks_of(content: list[dict[str, JsonValue]], kind: str) -> list[dict[str, JsonValue]]:
+    return [block for block in content if block["type"] == kind]
+
+
+def assert_messages_api_accepts(messages: list[JsonValue]) -> None:
+    """The request shape the Anthropic Messages API accepts: it joins consecutive messages of one
+    role into one turn, the first turn is the user's, every `tool_use` is answered by a
+    `tool_result` that opens the next user turn, and no `tool_result` follows other content."""
+    turns: list[tuple[str, list[dict[str, JsonValue]]]] = []
+    for message in messages:
+        assert isinstance(message, dict)
+        role, content = str(message["role"]), blocks(message)
+        if turns and turns[-1][0] == role:
+            turns[-1][1].extend(content)
+        else:
+            turns.append((role, content))
+    assert turns[0][0] == "user", "the first turn is the user's"
+    for index, (role, content) in enumerate(turns):
+        results = [b for b in content if b["type"] == "tool_result"]
+        assert content[: len(results)] == results, "tool results come before any other content"
+        if role == "assistant":
+            assert not results, "only the user answers a call"
+            calls = [b["id"] for b in content if b["type"] == "tool_use"]
+            if calls:
+                assert index + 1 < len(turns), "a call is answered in the next turn"
+                answers = [b["tool_use_id"] for b in blocks_of(turns[index + 1][1], "tool_result")]
+                assert answers == calls, "every call has its result, in the next user turn"
+
+
+async def test_real_pi_resumes_a_parked_turn_with_a_request_the_messages_api_accepts(
+    tmp_path, monkeypatch
+):
+    """After a restart pi gets the call's result and a separate continue message: two user
+    messages in a row, which the Messages API joins into one turn."""
+    binary = real_binary()
+    body = pi_turn(tool_policy={"write": "ask"})
+    async with pi_loop(tmp_path, monkeypatch, api="messages", binary=binary) as (client, server, _):
+        server.script([call_tool("write", {"path": "a.txt", "content": "x"})])
+        stream = asyncio.create_task(client.post("/v0/turns", json=body))
+        action = await pending_action(client)
+        stream.cancel()
+    async with pi_loop(tmp_path, monkeypatch, api="messages", binary=binary) as (client, server, _):
+        server.script([say("Done")])
+        decision = {"action_id": action["action_id"], "decision": "allow"}
+        await client.post("/v0/turns/turn-1/actions", json=decision)
+        events = await ended(client)
+        (request,) = server.requests
+    assert of(events, "turn_ended") == [{"outcome": "completed"}], "the turn goes on"
+    messages = request.body["messages"]
+    assert [m["role"] for m in messages][-3:] == ["assistant", "user", "user"], "the shape pi sends"
+    assert_messages_api_accepts(messages)

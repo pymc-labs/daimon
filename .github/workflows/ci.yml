@@ -763,6 +763,8 @@ jobs:
           build-args: TARGETARCH=arm64
       - name: tool UID cannot access the Codex relay
         run: docker run --rm -i daimon-harness:test python - < apps/harness/tests/codex_relay_probe.py
+      - name: pi runs as its own identity and cannot read the journal or a tool home
+        run: docker run --rm -i daimon-harness:test python - < apps/harness/tests/pi_probe.py
       - name: isolated tool identities
         run: docker run --rm -i -e HARNESS_PROBE_PID_BURN=1 daimon-harness:test python - < apps/harness/tests/image_probe.py
       - name: managed identity startup without an API key
