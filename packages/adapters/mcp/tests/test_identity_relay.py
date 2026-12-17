@@ -309,14 +309,18 @@ def _relay(
     anthropic: AsyncAnthropic | None = None,
     turn_wait: TurnWait = QUICK,
     world: FakeWorld | None = None,
+    *,
+    sessions: async_sessionmaker[AsyncSession] | None = None,
 ) -> httpx.AsyncClient:
+    """The relay route for `server`. The relay reads through `sessions` (the token check
+    through `factory`)."""
     app = Starlette()
     app.add_route(
         RELAY_ROUTE,
         build_identity_relay_route(
             servers={server.name: server},
             auth=DaimonJWTVerifier(secret=SECRET, sessionmaker=factory),
-            sessionmaker=factory,
+            sessionmaker=sessions or factory,
             tokens=IdentitySigner(key) if key is not None else None,
             bearers=bearers,
             anthropic=anthropic,
@@ -648,11 +652,20 @@ _LET_GO = {
 }
 
 
+class _Stalled:
+    """A database session that never opens: every read through it stalls."""
+
+    async def __aenter__(self) -> AsyncSession:
+        await asyncio.Event().wait()
+        raise AssertionError("the wait is cancelled first")
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+
 @pytest.mark.parametrize("case", ["row not written", "lookup stalls", *_LET_GO])
 async def test_the_wait_for_a_turn_is_bounded_and_ends_in_a_retry(
-    db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-    case: str,
+    db_session_factory: async_sessionmaker[AsyncSession], case: str
 ) -> None:
     """A turn session's tool listing whose turn is not written, holds the grant no more, or
     cannot be read in time is refused once the wait ends: never answered as nobody's, and
@@ -667,14 +680,13 @@ async def test_the_wait_for_a_turn_is_bounded_and_ends_in_a_retry(
         if case in _LET_GO:
             async with db_session_factory() as db, db.begin():
                 await db.execute(text(_LET_GO[case]))
-    if case == "lookup stalls":
-
-        async def stalled(*_: object, **__: object) -> None:
-            await asyncio.Event().wait()
-
-        monkeypatch.setattr(identity_relay, "get_thread_session_by_id", stalled)
     upstream = _Upstream()
-    async with _relay(db_session_factory, upstream, generate_signing_key()) as client:
+    async with _relay(
+        db_session_factory,
+        upstream,
+        generate_signing_key(),
+        sessions=_Stalled if case == "lookup stalls" else None,  # type: ignore[arg-type]
+    ) as client:
         started = time.monotonic()
         response = await _post(client, token, _LIST)
         elapsed = time.monotonic() - started

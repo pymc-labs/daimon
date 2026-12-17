@@ -191,11 +191,11 @@ class RelayBinding:
     #: The fire a routine's run belongs to (`routine_execution`). A channel or thread
     #: routine's run (`routine_id`, `owner`, `destination`, no `session_key`) carries it
     #: alone, and the relay signs routine claims only while that fire is live
-    #: (`identity_relay._routine_run`). A routine posting to its owner's DM, in the
+    #: (`caller.routine_run`). A routine posting to its owner's DM, in the
     #: owner's DM turn (`session_key`, `grant`, `routine_id`, `owner`, destination
     #: `dm::`), carries it with the routine's `updated_at` when the fire began, as ISO
     #: 8601, and the owner's DM channel: all three or none; the relay signs only while
-    #: that fire is live and the routine enabled and unedited (`_dm_routine_run`).
+    #: that fire is live and the routine enabled and unedited (`caller.dm_routine_run`).
     execution: uuid.UUID | None = None
     revision: str | None = None
     dm_channel: str | None = None

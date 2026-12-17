@@ -2646,7 +2646,7 @@ class SignedIdentityServer(BaseModel):
     wake_claims: bool = False
     # Also sign a routine posting to its owner's DM: its routine, the owner as the
     # person, the owner's DM and room `dm`, only for a live fire of that routine,
-    # enabled and unedited since the fire began (`identity_relay._dm_routine_run`). The
+    # enabled and unedited since the fire began (`caller.dm_routine_run`). The
     # server then reads for the owner with nobody watching, from a stored prompt the
     # model or an admin may have written. Off by default; needs routine_claims.
     dm_routine_claims: bool = False
