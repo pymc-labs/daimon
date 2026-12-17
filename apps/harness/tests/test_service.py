@@ -6,6 +6,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from daimon_harness.codex_adapter import CodexModelAdapter
 from daimon_harness.journal import Journal
 from daimon_harness.pi_adapter import PiModelAdapter
 from daimon_harness.providers import ProviderRegistry, azure, openrouter
@@ -497,3 +498,18 @@ def test_pi_loop_selects_the_pi_adapter_with_its_provider_keys(tmp_path: Path) -
     assert isinstance(adapter, PiModelAdapter)
     assert (adapter.registry, adapter.root) == (served, tmp_path / "pi")
     assert adapter.auth == {"openrouter": {"Authorization": "Bearer k"}}, "read at startup"
+
+
+def test_codex_loop_refuses_an_image_without_the_codex_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "k")
+    served = ProviderRegistry({}, None)
+    missing = {"HARNESS_CODEX_BINARY": str(tmp_path / "no-codex")}
+    with pytest.raises(RuntimeError, match="lacks"):
+        loop_adapter("codex", served, missing, "pi", tmp_path)
+    present = tmp_path / "codex"
+    present.write_text("#!/bin/sh\n")
+    present.chmod(0o755)
+    adapter = loop_adapter("codex", served, {"HARNESS_CODEX_BINARY": str(present)}, "pi", tmp_path)
+    assert isinstance(adapter, CodexModelAdapter)

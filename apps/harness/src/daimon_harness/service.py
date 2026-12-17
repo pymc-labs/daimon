@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -126,6 +127,12 @@ def loop_adapter(
     loop: str, served: ProviderRegistry, environ: Mapping[str, str], pi_binary: str, root: Path
 ) -> ModelAdapter:
     if loop == "codex":
+        binary = environ.get("HARNESS_CODEX_BINARY", "codex")
+        if shutil.which(binary) is None:
+            raise RuntimeError(
+                f"HARNESS_LOOP=codex needs the Codex binary ({binary!r}), which this image lacks; "
+                "the arm64 image ships none, so use the agents_sdk or pi loop there"
+            )
         return CodexModelAdapter()
     if loop == "pi":
         return PiModelAdapter(served, provider_auth(served, environ), pi_binary, root / "pi")
