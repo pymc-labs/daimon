@@ -296,12 +296,27 @@ def card(arguments: str = "{}", *, tool: str = "records_add", server: str = NAME
     return text_of(wire(operation={"kind": "card_write", "id": "p-1", "op": op}))
 
 
+def dispatching(send: Send, ran: list[str]) -> Send:
+    """`send` to a server that runs the tool a call names only once `Door.call` verified it,
+    recording each tool it runs in `ran`."""
+
+    async def server(d: Door) -> Call:
+        result = send(d)
+        call = await result if inspect.iscoroutine(result) else result
+        assert isinstance(call, Call)
+        ran.append(call.tool)
+        return call
+
+    return server
+
+
 def run_tool(text: str, tool: str = "records_search", **params: Any) -> tuple[Call, list[str]]:
-    """The call sent as Daimon sends it (`calling`) to a server that runs the tool it names only
-    when the call is verified: the verified call and the tools that ran."""
-    call = run(calling(text, tool, **params))
+    """The call sent as Daimon sends it (`calling`) to that server: the verified call and the
+    tools that ran."""
+    ran: list[str] = []
+    call = run(dispatching(calling(text, tool, **params), ran))
     assert isinstance(call, Call)
-    return call, [call.tool]
+    return call, ran
 
 
 # --- the token -------------------------------------------------------------------------------
@@ -920,49 +935,69 @@ def _tampered(token: str) -> Send:
     return on_call(token, {"name": "records_search", "_meta": {"daimon/audience": TEXT + " "}})
 
 
+def _signed_read(token: str) -> Send:
+    """`token`'s call as it was signed: the read of `TEXT`."""
+    return on_call(token, {"name": "records_search", "_meta": {"daimon/audience": TEXT}})
+
+
+def _card_write(arguments: str) -> Callable[[str], Send]:
+    """A call of the write `CARD` approves, sent with `arguments` as its approved string."""
+    meta = {"daimon/audience": CARD, "daimon/arguments": arguments}
+    return lambda token: on_call(token, {"name": "records_add", "_meta": meta})
+
+
 NO_ID = erase_body(request_id=ABSENT)
 CARD = card()
-SPENT_THEN_REFUSED: dict[str, tuple[Callable[[], str], Callable[[str], Send], Code]] = {
-    "document": (lambda: sign(TEXT), _tampered, "document_not_signed"),
+SPENT_THEN_REFUSED: dict[
+    str, tuple[Callable[[], str], Callable[[str], Send], Callable[[str], Send], Code]
+] = {
+    "document": (lambda: sign(TEXT), _tampered, _signed_read, "document_not_signed"),
     "unapproved-write": (
         lambda: sign(TEXT),
         lambda token: on_call(token, {"name": "records_add", "_meta": {"daimon/audience": TEXT}}),
+        _signed_read,
         "needs_a_card",
     ),
     "different-arguments": (
         lambda: sign(CARD),
-        lambda token: on_call(
-            token,
-            {"name": "records_add", "_meta": {"daimon/audience": CARD, "daimon/arguments": "{ }"}},
-        ),
+        _card_write("{ }"),
+        _card_write("{}"),
         "different_call",
     ),
     "erasure-body": (
         lambda: sign_erasure(ERASE_BODY),
         lambda token: on_erasure(token, ERASE_BODY + b" "),
+        lambda token: on_erasure(token, ERASE_BODY),
         "erasure_body_differs",
     ),
     "erasure-request": (
         lambda: sign_erasure(NO_ID),
         lambda token: on_erasure(token, NO_ID),
+        lambda token: on_erasure(token, NO_ID),
         "erasure_malformed",
     ),
 }
-"""A request whose token passes and whose call, approval or erasure body is then refused."""
+"""A token; a request with it that passes the token checks and is then refused at its call,
+approval or erasure body; the request exactly as the token signed it; the refusal."""
 
 
 @pytest.mark.parametrize(
-    ("token", "request_with", "code"), SPENT_THEN_REFUSED.values(), ids=SPENT_THEN_REFUSED.keys()
+    ("token", "as_sent", "as_signed", "code"),
+    SPENT_THEN_REFUSED.values(),
+    ids=SPENT_THEN_REFUSED.keys(),
 )
 def test_a_refused_call_or_erasure_body_leaves_its_token_spent(
-    token: Callable[[], str], request_with: Callable[[str], Send], code: Code
+    token: Callable[[], str],
+    as_sent: Callable[[str], Send],
+    as_signed: Callable[[str], Send],
+    code: Code,
 ) -> None:
     """Section 2: the id is spent once every token check passed. A call, document, approval or
-    erasure body refused after that leaves it spent: the same request sent again is refused as
-    already used, and keeps nothing more."""
+    erasure body refused after that leaves it spent: the request sent again exactly as signed is
+    refused as already used, and keeps nothing more."""
     store, signed = Recorded(), token()
-    assert sent(request_with(signed), store=store) == refused(code, spent=1)
-    assert sent(request_with(signed), store=store) == refused("already_used"), "sent again"
+    assert sent(as_sent(signed), store=store) == refused(code, spent=1)
+    assert sent(as_signed(signed), store=store) == refused("already_used"), "sent as signed"
 
 
 async def _spent_then(d: Door, token: str) -> object:
@@ -1116,7 +1151,10 @@ def test_a_signed_document_that_breaks_the_contract_never_reaches_a_tool(
     JSON type. Even signed, such a document is refused at the document stage and runs nothing."""
     document_wire, _ = drawn
     code = data.draw(st.sampled_from(BREAKS))(document_wire, data)
-    assert sent(calling(text_of(document_wire), arguments={})) == refused(code, spent=1)
+    ran: list[str] = []
+    send = dispatching(calling(text_of(document_wire), arguments={}), ran)
+    assert sent(send) == refused(code, spent=1)
+    assert ran == [], "no tool ran"
 
 
 @given(st.data())
@@ -1452,14 +1490,24 @@ def run(send: Send) -> object:
     return asyncio.run(result) if inspect.iscoroutine(result) else result
 
 
-@pytest.mark.parametrize("location", SIGNED_AT)
-@pytest.mark.parametrize("members", MALFORMED.values(), ids=MALFORMED.keys())
+@pytest.mark.parametrize(
+    ("location", "members"),
+    [
+        pytest.param(location, members, id=f"{name}-{location}")
+        for name, members in MALFORMED.items()
+        for location in SIGNED_AT
+        if not members.startswith('"\\') or location not in ("header", "claims")
+    ],
+)
 def test_each_signed_json_value_has_one_meaning(location: str, members: str) -> None:
     """Section 3's strict JSON, one rule at every signed location: a repeated key, invalid
     syntax, NaN, either infinity, either overflow, an integer longer than the interpreter reads,
     nesting deeper than the reader goes, and an unpaired surrogate in a string or a key are each
     refused with the code of the field being read. The same member written validly is read
-    (in the token, as a key id or token id)."""
+    (in the token, as a key id or token id). In the token each malformed value stands in an
+    allowed member's place, so no extra member is what refuses it; a key with an unpaired
+    surrogate can only be an extra member there, so it is sent only where an object's members
+    are free: a Space's settings, the approved arguments and the erasure body."""
     valid = {"header": f'"k":"{KID}"', "claims": '"k":"t"'}.get(location, '"k":1')
     run(_send_with(location, valid))
     assert sent(_send_with(location, members)) == SIGNED_AT[location]

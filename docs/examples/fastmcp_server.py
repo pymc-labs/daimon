@@ -83,7 +83,7 @@ class DoorAuth(TokenVerifier):
 
     async def verify_token(self, token: str) -> AccessToken | None:
         try:
-            # FastMCP took one "Bearer " off the header; the door reads the header as sent.
+            # FastMCP took one "Bearer " off the header: put one back, so a repeated one is refused.
             identity = await self.door.token(f"Bearer {token}", METHOD.get())
         except Refused:
             return None
