@@ -1,6 +1,6 @@
 """Memory tools for agents whose backend has no memory stores of its own.
 
-Hidden unless the credential is a provider turn's (`HOST_MEMORY_TAG`); the
+Hidden unless the credential is a provider or self-hosted turn's (`HOST_MEMORY_TAG`); the
 store is chosen from the credential and turn origin (`daimon.core.host_memory`).
 """
 
@@ -41,10 +41,10 @@ async def open_host_memory(
     """The turn's memory store, refused where a Claude session would mount none."""
     if auth.routine_id is not None or auth.execution_id is not None or auth.is_external_agent:
         raise ToolError("Memory tools need a conversation.")
-    if (
-        not auth.no_confirmation_surface
-        or auth.anthropic_disabled
-        or not anthropic_configured(runtime.client)
+    # A self-hosted turn keeps its memory in Daimon's own store and needs no Anthropic key.
+    selfhosted = auth.anthropic_disabled
+    if not selfhosted and (
+        not auth.no_confirmation_surface or not anthropic_configured(runtime.client)
     ):
         raise ToolError("Memory is not available for this agent.")
     origin = await require_turn_origin(runtime, auth, origin_context_id)
@@ -57,6 +57,7 @@ async def open_host_memory(
         origin.parent_channel_id,
         origin.thread_id,
         agent_id=origin.responder_ma_agent_id,
+        backend="selfhosted" if selfhosted else None,
     )
     features = await resolve_features(
         runtime.session_factory,
@@ -106,6 +107,7 @@ async def open_host_memory(
         shared_thread=auth.requester_account_id is not None,
         read_only=read_only,
         routine_posts=routine_posts,
+        selfhosted=selfhosted,
     )
     try:
         kind = choose_store(
@@ -117,7 +119,7 @@ async def open_host_memory(
         )
     except HostMemoryError as exc:
         raise ToolError(str(exc)) from exc
-    return HostMemory(runtime.client, runtime.session_factory, place, kind)
+    return HostMemory(None if selfhosted else runtime.client, runtime.session_factory, place, kind)
 
 
 async def _open(
