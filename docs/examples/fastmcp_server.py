@@ -97,9 +97,10 @@ class DoorAuth(TokenVerifier):
 
 
 class RequestMethod:
-    """Reads the request's body, at most `MAX_BODY` bytes (413 beyond, nothing more read), and
-    sets `METHOD` from its JSON-RPC method for FastMCP's bearer check, which runs inside it.
-    FastMCP then gets the same bytes, once. A client that leaves mid-upload gets no answer. A
+    """Reads the request's body and answers 413 as soon as the bytes received pass `MAX_BODY`,
+    reading nothing more; the chunk that passes it has already been received. It sets `METHOD`
+    from the body's JSON-RPC method for FastMCP's bearer check, which runs inside it. FastMCP
+    then gets the same bytes, once. A client that leaves mid-upload gets no answer. A
     body whose method cannot be read is checked as no tool call."""
 
     def __init__(self, app: ASGIApp) -> None:

@@ -628,15 +628,14 @@ HELD = {"a": KEY, "b": OTHER}
 
 
 class KeyText(NamedTuple):
-    """A text a server may give as Daimon's public keys. `main` holds the keys the receiver on
-    public main (0.4.0) held when built from it, `head` those this one must hold: "a" is `KEY`,
-    "b" `OTHER`, None a `ValueError`. `narrowed` names the class of a text main read and this
-    receiver refuses: each is the owner's to decide."""
+    """A text a server may give as Daimon's public keys. `main` holds the keys version 0.4.0 held
+    when built from it, `head` those this version must hold: "a" is `KEY`, "b" `OTHER`, None a
+    `ValueError`. `changed` names the class of a text this version reads otherwise than 0.4.0."""
 
     text: str
     main: str | None
     head: str | None
-    narrowed: str = ""
+    changed: str = ""
 
 
 AROUND = "text around or between whole keys, which main skipped"
@@ -644,6 +643,7 @@ PAIR = "a printed JWK of another key than its PEM block, which main skipped"
 SPELLING = "a JWK whose x is not in its one unpadded base64url spelling"
 STRICT = "a JWK that is not strict JSON"
 AS_PAIRS = "a JWK written as a list of name and value pairs, which main made an object"
+PEM_IN_JWK = "a JWK with a member holding PEM text, which main read as PEM text instead"
 X = str(JWK["x"])
 # `main` was found by building public main's `Door` (commit 0f97058814) from each text, once:
 # what it held, or its `ValueError`. It is not read from this package.
@@ -658,6 +658,7 @@ KEY_TEXTS: dict[str, KeyText] = {
     "printed": KeyText(PRINTED, "a", "a"),
     "printed-in-whitespace": KeyText(f"\n  {PRINTED}\n\n", "a", "a"),
     "printed-crlf": KeyText(PRINTED.replace("\n", "\r\n"), "a", "a"),
+    "printed-on-one-line": KeyText(PRINTED.replace("\n-----BEGIN", "-----BEGIN"), "a", "a"),
     "printed-twice-for-a-rotation": KeyText(OTHER_PRINTED + PRINTED, "ab", "ab"),
     "printed-then-another-pem": KeyText(PRINTED + OTHER_PEM, "ab", "ab"),
     "pem-then-another-printed": KeyText(OTHER_PEM + PRINTED, "ab", "ab"),
@@ -708,19 +709,29 @@ KEY_TEXTS: dict[str, KeyText] = {
     ),
     "jwk-nan-member": KeyText(json.dumps({**JWK, "n": float("nan")}), "a", None, STRICT),
     "jwk-as-pairs": KeyText(json.dumps([list(JWK.items())]), "a", None, AS_PAIRS),
+    "jwk-with-a-kid-like-pem": KeyText(
+        json.dumps({**JWK, "kid": "-----BEGIN"}), None, "a", PEM_IN_JWK
+    ),
+    "jwk-with-another-keys-pem": KeyText(
+        json.dumps({**JWK, "previous_pem": OTHER_PEM.replace("\n", "")}), "b", "a", PEM_IN_JWK
+    ),
 }
-"""Key texts against what main did with them. Whitespace aside, this receiver reads a JWK or a
-JSON list of JWKs alone, or whole keys one after another in any mix, each a PEM block or a key as
-`daimon mcp identity-public-key` prints it (a labelled JWK line, then the PEM block of the same
-key)."""
+"""Key texts against what version 0.4.0 did with them. Whitespace aside, this version reads a
+JWK or a JSON list of JWKs alone, or whole keys one after another in any mix, each a PEM block or
+a key as `daimon mcp identity-public-key` prints it (a labelled JWK line, then the PEM block of
+the same key, with or without whitespace between them)."""
 
 
-def test_every_key_text_main_read_is_read_alike_or_named_as_narrowed() -> None:
-    """The owner's rule: what a server can do today is not narrowed without his word. A text main
-    read holds the same keys here, or names its class, an open question for him; a text main
-    refused stays refused."""
+def test_each_key_text_holds_the_keys_0_4_0_held_unless_its_change_is_named() -> None:
+    """A text holds the keys version 0.4.0 held from it, and a text 0.4.0 refused is refused,
+    except the named classes. Texts 0.4.0 read and this version refuses are each listed with
+    what 0.4.0 held. One class is read differently: a JWK with a member holding PEM text, which
+    0.4.0 read as PEM text, refusing it or holding the key in that text, is read here as the
+    JWK it is."""
     for name, row in KEY_TEXTS.items():
-        if row.narrowed:
+        if row.changed == PEM_IN_JWK:
+            assert row.head and row.head != row.main, name
+        elif row.changed:
             assert row.main and row.head is None, name
         else:
             assert row.head == row.main, name
@@ -763,9 +774,20 @@ def test_a_jwk_kid_names_no_key() -> None:
 def test_any_other_key_text_keeps_the_door_from_being_built(keys: Any) -> None:
     """Anything else keeps the door from being built: text that is not a whole key, an incomplete
     key, a printed JWK and PEM block of two different keys, a JWK that is not strict JSON or whose
-    `x` is spelled another way, or no key at all."""
-    with pytest.raises(ValueError):
+    `x` is spelled another way, or no key at all. Key text is refused with one message that says
+    what to paste and quotes none of the text."""
+    with pytest.raises(ValueError) as caught:
         Door(NAME, keys, workspace=WORKSPACE, spent=MemorySpentIds(), reads=(), writes=())
+    if isinstance(keys, str):
+        assert str(caught.value) == KEY_TEXT_REFUSED
+
+
+KEY_TEXT_REFUSED = (
+    "Daimon's public key could not be read. Paste exactly what `daimon mcp identity-public-key` "
+    "prints, or only its PEM block, or only its JWK, with nothing else around it; during a key "
+    "rotation, paste the two keys one after the other."
+)
+"""What an operator reads when the key text is not Daimon's public keys."""
 
 
 NOT_A_DOOR: dict[str, tuple[dict[str, Any], type[Exception]]] = {

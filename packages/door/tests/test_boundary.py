@@ -78,7 +78,7 @@ PUBLIC = {
     "Place", "Off", "Unreadable", "Unplaced", "Placed", "PlaceKind", "Evidence", "Space",
     "History", "read_document", "document_text", "JsonValue", "__version__",
 }  # fmt: skip
-"""Every public name of the package, written out: one added or removed is a release decision."""
+"""Every public name of the package, written out: one added or removed changes the release."""
 
 
 def test_the_public_names_are_the_version_2_api_and_each_one_is_there() -> None:

@@ -86,8 +86,10 @@ it. Its `stage` says how to answer:
 The
 [plain](https://github.com/pymc-labs/daimon/blob/main/docs/examples/signed_server.py) and
 [FastMCP](https://github.com/pymc-labs/daimon/blob/main/docs/examples/fastmcp_server.py)
-examples read at most 1,000,000 body bytes before checking the token. They stop on an oversized
-upload or a disconnect. If your framework needs the body to find the method, bound the read,
+examples limit the body to 1,000,000 bytes before checking the token. The plain example reads
+no more than that. The FastMCP example checks the bytes it has received after each chunk, so an
+oversized chunk is received before it is refused. They stop on an oversized upload or a
+disconnect. If your framework needs the body to find the method, bound the read,
 check the token before dispatch and pass the accepted bytes to the framework unchanged.
 
 For FastMCP, copy `behind_the_door` together with its HTTP middleware, bearer verifier and tool

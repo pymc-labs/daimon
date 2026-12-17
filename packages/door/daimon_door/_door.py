@@ -545,31 +545,51 @@ _KEY: Final = re.compile(
     re.S,
 )
 """One whole public key in a text of several: a PEM block, or the key as `daimon mcp
-identity-public-key` prints it, its JWK on a labelled line and then its PEM block."""
+identity-public-key` prints it, its JWK on a labelled line and then its PEM block, with or without
+whitespace between them."""
+
+
+KEY_TEXT_REFUSED: Final = (
+    "Daimon's public key could not be read. Paste exactly what `daimon mcp identity-public-key` "
+    "prints, or only its PEM block, or only its JWK, with nothing else around it; during a key "
+    "rotation, paste the two keys one after the other."
+)
+"""The one error for key text that is not Daimon's public keys. It never quotes the text."""
 
 
 def _public_keys(text: str) -> list[object]:
-    """Daimon's public keys in text: a JWK or a JSON list of JWKs, alone; or whole public keys
-    one after another, whitespace aside, each a PEM block or a printed JWK line and PEM block of
-    the same Ed25519 key, in any mix (an old key and a new one during a rotation)."""
+    """Daimon's public keys in text, at least one, each an Ed25519 public key: a JWK or a JSON
+    list of JWKs, alone; or whole public keys one after another, whitespace aside, each a PEM
+    block or a printed JWK line and PEM block of the same key, in any mix (an old key and a new
+    one during a rotation). A text that starts as JSON is read as JSON alone, PEM text inside it
+    included. `ValueError` with `KEY_TEXT_REFUSED` otherwise."""
     try:
-        if text.lstrip().startswith(("{", "[")):
-            given = strict_json(text)
-            return [_jwk_key(jwk) for jwk in (given if isinstance(given, list) else [given])]
-        keys: list[object] = []
-        at = 0
-        while at < len(text) and not text[at:].isspace():
-            found = _KEY.match(text, at)
-            if found is None:
-                raise ValueError("text that is not a whole public key")
-            key, printed = load_pem_public_key(found["pem"].encode()), found["jwk"]
-            if printed is not None and not _same_key(_jwk_key(strict_json(printed)), key):
-                raise ValueError("the printed JWK and PEM block are not one Ed25519 key")
-            keys.append(key)
-            at = found.end()
-        return keys
+        keys = _json_keys(text) if text.lstrip().startswith(("{", "[")) else _whole_keys(text)
     except (ValueError, TypeError, KeyError, jwt.PyJWTError):
-        raise ValueError("Daimon's public key is not a PEM public key or a JWK") from None
+        raise ValueError(KEY_TEXT_REFUSED) from None
+    if not keys or not all(isinstance(key, Ed25519PublicKey) for key in keys):
+        raise ValueError(KEY_TEXT_REFUSED)
+    return keys
+
+
+def _json_keys(text: str) -> list[object]:
+    given = strict_json(text)
+    return [_jwk_key(jwk) for jwk in (given if isinstance(given, list) else [given])]
+
+
+def _whole_keys(text: str) -> list[object]:
+    keys: list[object] = []
+    at = 0
+    while at < len(text) and not text[at:].isspace():
+        found = _KEY.match(text, at)
+        if found is None:
+            raise ValueError("text that is not a whole public key")
+        key, printed = load_pem_public_key(found["pem"].encode()), found["jwk"]
+        if printed is not None and not _same_key(_jwk_key(strict_json(printed)), key):
+            raise ValueError("the printed JWK and PEM block are not one Ed25519 key")
+        keys.append(key)
+        at = found.end()
+    return keys
 
 
 def _jwk_key(jwk: JsonValue) -> object:

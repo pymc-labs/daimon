@@ -188,8 +188,8 @@ thing that keeps a thread closed.
 **Not in version 2.** Version 2 carries no list of who will read the answer (`readers`), no
 grants of the caller's own beyond the place (`own`), no private coverage, no email, no caller
 but a live person, and no write without a card. The absence of `readers` grants no one
-anything, and it does not decide whether an answer is private to its caller: that is an open
-decision. Each of these is added, if at all, by a written change to this file.
+anything, and it does not say whether an answer is private to its caller: version 2 does not
+specify that yet. Each of these is added, if at all, by a written change to this file.
 
 ## 4. The verification steps, on every `tools/call`
 
@@ -362,5 +362,5 @@ None of this is in Daimon yet. Each item lands with a written change to this fil
   own client, writes that run without a card, and whether some writes need a person. A routine
   with no destination will be unplaced (`established`), never private.
 - **More of the document.** The caller's own grants (`own`), who will read the answer
-  (`readers`), private coverage and email, each an open decision.
+  (`readers`), private coverage and email, none of them specified yet.
 - **Sending erasure requests**, their retries, and binding them to a workspace.
