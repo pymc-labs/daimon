@@ -45,6 +45,12 @@ _COMMON_CLAIMS: Final = frozenset({"iss", "aud", "iat", "exp", "jti"})
 _MCP_CLAIMS: Final = _COMMON_CLAIMS | {"ws"}
 """The claims of every token on the MCP route; a `tools/call` token may also have `aud_sha`."""
 _TOOL_CALL: Final = "tools/call"
+_CREDENTIAL: Final = re.compile(
+    r" *(?:bearer +)?([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+) *",
+    re.ASCII | re.IGNORECASE,
+)
+"""A credential: one token, bare or after one `Bearer` (in any case) and ASCII spaces, with
+ASCII spaces around it allowed. Its three parts are base64url without padding."""
 _ERASURE_CLAIMS: Final = _COMMON_CLAIMS | {"purpose", "op", "body_sha"}
 """The claims of an erasure token. It names no workspace: the erasure request is bound to the
 workspace with the change that makes Daimon send it."""
@@ -145,7 +151,11 @@ class Erasure:
 def key_id(key: Ed25519PublicKey) -> str:
     """The `kid` Daimon names this key by: the first 16 characters of the base64url SHA-256 of
     the key's 32 raw bytes."""
-    return _b64(hashlib.sha256(key.public_bytes(Encoding.Raw, PublicFormat.Raw)).digest())[:16]
+    return _b64(hashlib.sha256(_raw(key)).digest())[:16]
+
+
+def _raw(key: Ed25519PublicKey) -> bytes:
+    return key.public_bytes(Encoding.Raw, PublicFormat.Raw)
 
 
 def write_result(
@@ -190,10 +200,21 @@ class Door:
         issuer: str = "daimon",
         clock: Callable[[], float] = time.time,
     ) -> None:
+        # Checked as given: a server may pass anything here, whatever its annotations say.
+        for text, named in ((name, "name"), (workspace, "workspace"), (issuer, "issuer")):
+            if not isinstance(cast("object", text), str):
+                raise TypeError(f"a door's {named} is a string")
         for given, named in ((reads, "reads"), (writes, "writes")):
             if isinstance(given, str | bytes):
                 raise TypeError(f"{named} takes a collection of tool names, not one string")
-        held = _public_keys(keys) if isinstance(keys, str) else list(keys)
+            if not all(isinstance(cast("object", tool), str) for tool in given):
+                raise TypeError(f"{named} takes tool names, each a string")
+            if not all(given):
+                raise ValueError(f"{named} names a tool by an empty name")
+        loaded = _public_keys(keys) if isinstance(keys, str) else list[object](keys)
+        held = [key for key in loaded if isinstance(key, Ed25519PublicKey)]
+        if len(held) != len(loaded):
+            raise ValueError("Daimon's public key is not an Ed25519 public key")
         if not name or not workspace or not held:
             raise ValueError(
                 "a door needs the server's name, the workspace it serves and a key of Daimon's"
@@ -204,7 +225,12 @@ class Door:
         self.workspace = workspace
         self.reads = frozenset(reads)
         self.writes = frozenset(writes)
-        self._keys = {key_id(key): key for key in held}
+        self._keys: dict[str, Ed25519PublicKey] = {}
+        for key in held:  # each key by the `kid` derived from it, whatever label it came with
+            kid = key_id(key)
+            if kid in self._keys and _raw(self._keys[kid]) != _raw(key):
+                raise ValueError("two of Daimon's public keys have one key id")
+            self._keys[kid] = key
         self._spent = spent
         self._issuer = issuer
         self._clock = clock
@@ -306,16 +332,16 @@ class Door:
     def _signed_claims(self, credential: str) -> dict[str, JsonValue]:
         """The claims of the token in `credential`: its header and signature checked and its
         claims read strictly, for neither route in particular."""
-        if type(credential) is not str:
-            raise Refused("bad_token", "the credential is not a string")
-        scheme, _, rest = credential.strip().partition(" ")
-        raw = rest.strip() if scheme.lower() == "bearer" else credential.strip()
-        if not raw.isascii():  # a JWT is base64url and dots; PyJWT cannot encode a lone surrogate
-            raise Refused("bad_token")
+        found = _CREDENTIAL.fullmatch(credential) if type(credential) is str else None
+        if found is None:
+            raise Refused("bad_token", "the credential is not one bearer token")
+        if not all(_canonical(part) for part in found.groups()):
+            raise Refused("bad_token", "the token is not written in its one base64url form")
+        raw = ".".join(found.groups())
         try:
             # The header is read with the door's own strict JSON reader before any signature is
             # checked: exactly `alg` EdDSA, `typ` JWT and `kid`.
-            header = strict_json(base64url_decode(raw.partition(".")[0]).decode("utf-8"))
+            header = strict_json(base64url_decode(found[1]).decode("utf-8"))
             if not isinstance(header, dict) or not header.keys() <= _HEADER:
                 raise Refused("bad_token", "the token's header is not EdDSA, JWT and a key id")
             if header.get("alg") != "EdDSA" or header.get("typ") != "JWT":
@@ -497,6 +523,15 @@ def _b64(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
+def _canonical(part: str) -> bool:
+    """Whether `part` is the one unpadded base64url form of the bytes it decodes to: a last
+    character whose unused bits are set decodes to the same bytes, and is refused."""
+    try:
+        return _b64(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))) == part
+    except binascii.Error:
+        return False
+
+
 def _digest(text: str) -> str:
     """base64url, no padding, of the SHA-256 of `text`'s UTF-8 bytes: `aud_sha` and `op`."""
     return _b64(hashlib.sha256(text.encode("utf-8")).digest())
@@ -505,20 +540,21 @@ def _digest(text: str) -> str:
 _PEM: Final = re.compile(r"-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----", re.S)
 
 
-def _public_keys(text: str) -> list[Ed25519PublicKey]:
-    """Daimon's public keys as `daimon mcp identity-public-key` prints them: PEM blocks one after
-    another, or one JWK, or a JSON list of JWKs."""
-    loaded: list[object]
+def _public_keys(text: str) -> list[object]:
+    """Daimon's public keys as `daimon mcp identity-public-key` prints them: whole PEM blocks one
+    after another with nothing else, or one JWK, or a JSON list of JWKs."""
     try:
         if "-----BEGIN" in text:
-            loaded = [load_pem_public_key(block.encode()) for block in _PEM.findall(text)]
-        else:
-            given = strict_json(text)
-            jwks = cast("list[dict[str, object]]", given if isinstance(given, list) else [given])
-            loaded = [jwt.PyJWK.from_dict(dict(jwk), algorithm="EdDSA").key for jwk in jwks]
+            if _PEM.sub("", text).strip():
+                raise ValueError("text outside a whole PEM public key")
+            return [load_pem_public_key(block.encode()) for block in _PEM.findall(text)]
+        given = strict_json(text)
+        jwks = given if isinstance(given, list) else [given]
+        if not all(isinstance(jwk, dict) for jwk in jwks):
+            raise ValueError("a JWK is an object")
+        return [
+            jwt.PyJWK.from_dict(cast("dict[str, object]", jwk), algorithm="EdDSA").key
+            for jwk in jwks
+        ]
     except (ValueError, TypeError, KeyError, jwt.PyJWTError):
         raise ValueError("Daimon's public key is not a PEM public key or a JWK") from None
-    keys = [key for key in loaded if isinstance(key, Ed25519PublicKey)]
-    if len(keys) != len(loaded):
-        raise ValueError("Daimon's public key is not an Ed25519 key")
-    return keys

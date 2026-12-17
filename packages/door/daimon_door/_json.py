@@ -12,11 +12,11 @@ type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, J
 
 
 def strict_json(text: str) -> JsonValue:
-    """`text` as JSON with no repeated key, no NaN or Infinity, and no number too large to be
-    finite (`1e400`). Raises `ValueError` otherwise, and for a nesting deeper than this
-    machine's reader goes."""
+    """`text` as JSON with no repeated key, no NaN or Infinity, no number too large to be finite
+    (`1e400`), and the rules of `json_value`. Raises `ValueError` otherwise, and for a nesting
+    deeper than this machine's reader goes."""
     try:
-        return json.loads(
+        parsed: object = json.loads(
             text,
             object_pairs_hook=_no_repeats,
             parse_constant=_no_constant,
@@ -24,12 +24,14 @@ def strict_json(text: str) -> JsonValue:
         )
     except RecursionError:
         raise ValueError("nested too deep") from None
+    return json_value(parsed)
 
 
 def json_value(value: object) -> JsonValue:
     """`value`, a Python object a framework parsed, if it is JSON, as a copy of plain lists and
-    dictionaries (any mapping is read as an object); `ValueError` when it is not, or is nested
-    deeper than Python's recursion limit lets it be walked."""
+    dictionaries (any mapping is read as an object), every string and key with UTF-8 bytes;
+    `ValueError` when it is not, or is nested deeper than Python's recursion limit lets it be
+    walked."""
     try:
         return _walk(value)
     except RecursionError:
@@ -38,8 +40,10 @@ def json_value(value: object) -> JsonValue:
 
 def _walk(value: object) -> JsonValue:
     match value:
-        case None | bool() | str():
+        case None | bool():
             return value
+        case str():
+            return _utf8(value)
         case int():
             str(value)  # `ValueError` past the digits Python reads and writes JSON integers with
             return value
@@ -51,9 +55,18 @@ def _walk(value: object) -> JsonValue:
             members = cast("Mapping[object, object]", value)
             if not all(isinstance(key, str) for key in members):
                 raise ValueError("an object with a key that is not text")
-            return {cast("str", key): _walk(item) for key, item in members.items()}
+            return {_utf8(cast("str", key)): _walk(item) for key, item in members.items()}
         case _:
             raise ValueError("not JSON")
+
+
+def _utf8(text: str) -> str:
+    """`text`, which has UTF-8 bytes: a string with an unpaired surrogate has none."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("a string without UTF-8 bytes") from None
+    return text
 
 
 def _no_repeats(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
