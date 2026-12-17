@@ -6,6 +6,7 @@ import json
 import re
 import time
 from collections.abc import Callable
+from decimal import Decimal
 from typing import Any, Literal
 
 from .script import Fail, Reply, ToolCall, Usage, as_dict
@@ -21,9 +22,25 @@ def text_chunks(text: str) -> list[str]:
     return _CHUNK.findall(text)
 
 
+_COST_MARK = re.compile(r'"@@(\d+(?:\.\d+)?)@@"')
+
+
+def _decimal_as_marker(value: object) -> str:
+    if isinstance(value, Decimal):
+        return f"@@{value:f}@@"
+    raise TypeError(f"cannot encode {type(value).__name__}")
+
+
+def dumps(value: object, *, compact: bool = False) -> str:
+    """``json.dumps`` that writes a ``Decimal`` as a JSON number with exactly its digits."""
+    separators = (",", ":") if compact else None
+    text = json.dumps(value, default=_decimal_as_marker, separators=separators)
+    return _COST_MARK.sub(r"\1", text)
+
+
 def encode_frame(frame: Frame) -> bytes:
     event, data = frame
-    payload = data if isinstance(data, str) else json.dumps(data, separators=(",", ":"))
+    payload = data if isinstance(data, str) else dumps(data, compact=True)
     head = f"event: {event}\n" if event else ""
     return f"{head}data: {payload}\n\n".encode()
 
@@ -50,13 +67,27 @@ def resolved_calls(reply: Reply, ids: Ids) -> list[ToolCall]:
 
 
 def _responses_usage(usage: Usage) -> dict[str, Any]:
-    return {
+    details: dict[str, Any] = {"cached_tokens": usage.cached_input_tokens}
+    if usage.cache_write_tokens is not None:
+        details["cache_write_tokens"] = usage.cache_write_tokens
+    body: dict[str, Any] = {
         "input_tokens": usage.input_tokens,
-        "input_tokens_details": {"cached_tokens": usage.cached_input_tokens},
+        "input_tokens_details": details,
         "output_tokens": usage.output_tokens,
         "output_tokens_details": {"reasoning_tokens": usage.reasoning_tokens},
         "total_tokens": usage.input_tokens + usage.output_tokens,
     }
+    if usage.cost is not None:
+        body["cost"] = usage.cost
+    return body
+
+
+def _search_items(usage: Usage, ids: Ids) -> list[dict[str, Any]]:
+    """One ``web_search_call`` item per search; only the final response lists them."""
+    return [
+        {"id": ids.next("ws"), "type": "web_search_call", "status": "completed"}
+        for _ in range(usage.web_search_requests)
+    ]
 
 
 def _responses_items(reply: Reply, calls: list[ToolCall], ids: Ids) -> list[dict[str, Any]]:
@@ -88,7 +119,9 @@ def _responses_items(reply: Reply, calls: list[ToolCall], ids: Ids) -> list[dict
 def _responses_object(
     response_id: str, model: str, status: str, output: list[dict[str, Any]], usage: Usage | None
 ) -> dict[str, Any]:
+    provider = {"provider": usage.provider} if usage and usage.provider else {}
     return {
+        **provider,
         "id": response_id,
         "object": "response",
         "created_at": int(time.time()),
@@ -104,14 +137,15 @@ def _responses_object(
 
 def responses_body(reply: Reply, model: str, ids: Ids) -> dict[str, Any]:
     calls = resolved_calls(reply, ids)
-    output = _responses_items(reply, calls, ids)
-    return _responses_object(ids.next("resp"), model, "completed", output, reply.usage)
+    output = _search_items(reply.usage, ids) + _responses_items(reply, calls, ids)
+    response_id = reply.usage.id or ids.next("resp")
+    return _responses_object(response_id, model, "completed", output, reply.usage)
 
 
 def responses_frames(reply: Reply, model: str, ids: Ids) -> list[Frame]:
     calls = resolved_calls(reply, ids)
     output = _responses_items(reply, calls, ids)
-    response_id = ids.next("resp")
+    response_id = reply.usage.id or ids.next("resp")
     frames: list[Frame] = []
 
     def emit(kind: str, **fields: object) -> None:
@@ -182,7 +216,9 @@ def responses_frames(reply: Reply, model: str, ids: Ids) -> list[Frame]:
         emit("response.output_item.done", output_index=index, item=item)
     emit(
         "response.completed",
-        response=_responses_object(response_id, model, "completed", output, reply.usage),
+        response=_responses_object(
+            response_id, model, "completed", _search_items(reply.usage, ids) + output, reply.usage
+        ),
     )
     return frames
 
@@ -191,13 +227,25 @@ def responses_frames(reply: Reply, model: str, ids: Ids) -> list[Frame]:
 
 
 def _chat_usage(usage: Usage) -> dict[str, Any]:
-    return {
+    details: dict[str, Any] = {"cached_tokens": usage.cached_input_tokens}
+    if usage.cache_write_tokens is not None:
+        details["cache_write_tokens"] = usage.cache_write_tokens
+    body: dict[str, Any] = {
         "prompt_tokens": usage.input_tokens,
         "completion_tokens": usage.output_tokens,
         "total_tokens": usage.input_tokens + usage.output_tokens,
-        "prompt_tokens_details": {"cached_tokens": usage.cached_input_tokens},
+        "prompt_tokens_details": details,
         "completion_tokens_details": {"reasoning_tokens": usage.reasoning_tokens},
     }
+    if usage.cost is not None:
+        body["cost"] = usage.cost
+    if usage.web_search_requests:
+        body["server_tool_use_details"] = {"web_search_requests": usage.web_search_requests}
+    return body
+
+
+def _provider_field(usage: Usage) -> dict[str, Any]:
+    return {"provider": usage.provider} if usage.provider else {}
 
 
 def _chat_finish(calls: list[ToolCall]) -> str:
@@ -217,10 +265,11 @@ def chat_body(reply: Reply, model: str, ids: Ids) -> dict[str, Any]:
             for call in calls
         ]
     return {
-        "id": ids.next("chatcmpl"),
+        "id": reply.usage.id or ids.next("chatcmpl"),
         "object": "chat.completion",
         "created": int(time.time()),
         "model": model,
+        **_provider_field(reply.usage),
         "choices": [{"index": 0, "message": message, "finish_reason": _chat_finish(calls)}],
         "usage": _chat_usage(reply.usage),
     }
@@ -228,7 +277,7 @@ def chat_body(reply: Reply, model: str, ids: Ids) -> dict[str, Any]:
 
 def chat_frames(reply: Reply, model: str, ids: Ids, *, include_usage: bool) -> list[Frame]:
     calls = resolved_calls(reply, ids)
-    completion_id, created = ids.next("chatcmpl"), int(time.time())
+    completion_id, created = reply.usage.id or ids.next("chatcmpl"), int(time.time())
 
     def chunk(delta: dict[str, Any], finish: str | None = None, **extra: object) -> Frame:
         body = {
@@ -236,6 +285,7 @@ def chat_frames(reply: Reply, model: str, ids: Ids, *, include_usage: bool) -> l
             "object": "chat.completion.chunk",
             "created": created,
             "model": model,
+            **_provider_field(reply.usage),
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
             **extra,
         }
@@ -260,6 +310,7 @@ def chat_frames(reply: Reply, model: str, ids: Ids, *, include_usage: bool) -> l
             "object": "chat.completion.chunk",
             "created": created,
             "model": model,
+            **_provider_field(reply.usage),
             "choices": [],
             "usage": _chat_usage(reply.usage),
         }
@@ -272,12 +323,23 @@ def chat_frames(reply: Reply, model: str, ids: Ids, *, include_usage: bool) -> l
 
 
 def _anthropic_usage(usage: Usage, *, output_tokens: int) -> dict[str, Any]:
+    written = usage.cache_write_tokens or 0
     return {
-        "input_tokens": max(0, usage.input_tokens - usage.cached_input_tokens),
+        "input_tokens": max(0, usage.input_tokens - usage.cached_input_tokens - written),
         "output_tokens": output_tokens,
         "cache_read_input_tokens": usage.cached_input_tokens,
-        "cache_creation_input_tokens": 0,
+        "cache_creation_input_tokens": written,
     }
+
+
+def _anthropic_final_facts(usage: Usage) -> dict[str, Any]:
+    """What is known only at the end: the cost and the searches run."""
+    facts: dict[str, Any] = {}
+    if usage.cost is not None:
+        facts["cost"] = usage.cost
+    if usage.web_search_requests:
+        facts["server_tool_use"] = {"web_search_requests": usage.web_search_requests}
+    return facts
 
 
 def _anthropic_blocks(reply: Reply, calls: list[ToolCall]) -> list[dict[str, Any]]:
@@ -297,15 +359,17 @@ def _anthropic_stop(calls: list[ToolCall]) -> str:
 
 def anthropic_body(reply: Reply, model: str, ids: Ids) -> dict[str, Any]:
     calls = resolved_calls(reply, ids)
+    usage = _anthropic_usage(reply.usage, output_tokens=reply.usage.output_tokens)
     return {
-        "id": ids.next("msg"),
+        "id": reply.usage.id or ids.next("msg"),
         "type": "message",
         "role": "assistant",
         "model": model,
+        **_provider_field(reply.usage),
         "content": _anthropic_blocks(reply, calls),
         "stop_reason": _anthropic_stop(calls),
         "stop_sequence": None,
-        "usage": _anthropic_usage(reply.usage, output_tokens=reply.usage.output_tokens),
+        "usage": {**usage, **_anthropic_final_facts(reply.usage)},
     }
 
 
@@ -318,10 +382,11 @@ def anthropic_frames(reply: Reply, model: str, ids: Ids) -> list[Frame]:
         frames.append((kind, {"type": kind, **fields}))
 
     message: dict[str, Any] = {
-        "id": ids.next("msg"),
+        "id": reply.usage.id or ids.next("msg"),
         "type": "message",
         "role": "assistant",
         "model": model,
+        **_provider_field(reply.usage),
         "content": [],
         "stop_reason": None,
         "stop_sequence": None,
@@ -349,7 +414,10 @@ def anthropic_frames(reply: Reply, model: str, ids: Ids) -> list[Frame]:
     emit(
         "message_delta",
         delta={"stop_reason": _anthropic_stop(calls), "stop_sequence": None},
-        usage={"output_tokens": reply.usage.output_tokens},
+        usage={
+            **_anthropic_usage(reply.usage, output_tokens=reply.usage.output_tokens),
+            **_anthropic_final_facts(reply.usage),
+        },
     )
     emit("message_stop")
     return frames

@@ -6,6 +6,7 @@ import asyncio
 import json
 from collections import deque
 from collections.abc import Sequence
+from decimal import Decimal
 from typing import Annotated, Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -15,7 +16,13 @@ CONVERSATION_HEADER = "x-fake-conversation"
 
 
 class Usage(BaseModel):
-    """Token counts reported with one scripted response."""
+    """What one scripted response reports: token counts, and what a gateway adds.
+
+    ``cost`` (USD, sent as a JSON number with exactly these digits), ``cache_write_tokens``
+    (a subset of ``input_tokens``), ``provider`` (who served it) and ``id`` (the generation id)
+    are left out of the response while unset. ``web_search_requests`` is how many searches the
+    request ran; it is reported only when above zero. Each API puts them where a gateway does.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -23,6 +30,11 @@ class Usage(BaseModel):
     cached_input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=5, ge=0)
     reasoning_tokens: int = Field(default=0, ge=0)
+    cost: Decimal | None = Field(default=None, ge=0)
+    cache_write_tokens: int | None = Field(default=None, ge=0)
+    web_search_requests: int = Field(default=0, ge=0)
+    provider: str | None = None
+    id: str | None = None
 
 
 class ToolCall(BaseModel):
