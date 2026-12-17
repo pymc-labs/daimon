@@ -24,6 +24,7 @@ import argparse
 import asyncio
 import contextlib
 import functools
+import os
 import signal
 import sys
 import time
@@ -42,7 +43,7 @@ from daimon.adapters.scheduler import staged, workflows
 from daimon.adapters.scheduler.boundary import scheduler_step
 from daimon.adapters.scheduler.daimon_actions import DaimonActionsClient, daimon_action_handlers
 from daimon.adapters.scheduler.settings import SchedulerSettings
-from daimon.core import tenant_retirement
+from daimon.core import selfhosted_models, tenant_retirement
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.bot_access import bot_access_blocked, bot_access_wait_on
 from daimon.core.channel_backend import (
@@ -679,6 +680,18 @@ async def _sweep_github_issued_tokens(
 # How often the loop asks which rules are due; each rule's own day is kept in the database.
 _RETENTION_POLL = timedelta(minutes=10)
 _last_retention_poll: dict[str, datetime] = {}
+
+
+_SELFHOSTED_CATALOG_SWEEP_S = 60.0
+
+
+@scheduler_step
+async def _sweep_selfhosted_catalogs(sm: async_sessionmaker[AsyncSession]) -> None:
+    """Refresh the self-hosted model catalogs that are due; a tenant's failure is logged there."""
+    async with httpx.AsyncClient(timeout=30) as http:
+        await selfhosted_models.refresh_due_catalogs(
+            sm, http=http, environ=os.environ, now=datetime.now(UTC)
+        )
 
 
 @scheduler_step
@@ -1435,6 +1448,7 @@ async def _run_loops(
     stop_event: asyncio.Event,
     workflow_loops: Callable[[], Awaitable[None]] | None = None,
     retention_sweep: Callable[[], Awaitable[None]] | None = None,
+    catalog_sweep: Callable[[], Awaitable[None]] | None = None,
     staged_loops: Sequence[Callable[[], Awaitable[None]]] = (),
 ) -> None:
     """Run routine dispatch, housekeeping and upstream sweeps on separate loops until stopped.
@@ -1460,6 +1474,8 @@ async def _run_loops(
     unfinished session keeps its settle request. Dispatch, housekeeping and GitHub
     sessions finish their pass, and a GitHub pass ends at the next session. An
     uncaught error in any loop ends all loops.
+    `catalog_sweep` refreshes self-hosted model catalogs every minute; a slow harness
+    delays nothing else.
     `workflow_loops` runs until `stop_event` on its own intervals. Each of `staged_loops`
     (`staged.LOOPS`) runs on its own loop and is cancelled on stop.
     """
@@ -1499,6 +1515,16 @@ async def _run_loops(
                 loops.create_task(
                     _repeat_until_stopped(
                         retention_sweep, interval_s=interval_s, stop_event=stop_event
+                    )
+                )
+            )
+        if catalog_sweep is not None:
+            background.append(
+                loops.create_task(
+                    _repeat_until_stopped(
+                        catalog_sweep,
+                        interval_s=_SELFHOSTED_CATALOG_SWEEP_S,
+                        stop_event=stop_event,
                     )
                 )
             )
@@ -1859,6 +1885,7 @@ async def run(
                 usage_sweep=usage_sweep if scheduler_settings.usage_sweep_enabled else None,
                 privacy_sweep=privacy_sweep,
                 retention_sweep=retention_sweep_loop,
+                catalog_sweep=lambda: _sweep_selfhosted_catalogs(sm),
                 compute_sweep=lambda: _sweep_compute(compute),
                 compute_task_poll=lambda: _poll_compute_tasks(compute),
                 interval_s=scheduler_settings.tick_interval_s,
