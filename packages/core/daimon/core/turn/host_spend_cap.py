@@ -53,42 +53,51 @@ def priced_cents(
     names no model: `provider` and the price's model stand for the admitted one. Usage
     past the priced input limit with no long-context rate counts at the base rate.
     """
-    floor = (
-        replace(price, max_priced_input_tokens=None, long_context_multipliers=None)
-        if price.max_priced_input_tokens is not None and price.long_context_multipliers is None
-        else None
-    )
+    total = Decimal(0)
+    for each in _latest(observations).values():
+        cents = _cents(each, price, provider)
+        if cents is None:
+            return None
+        total += cents
+    return total
+
+
+def _latest(observations: Iterable[UsageObservation]) -> dict[str, UsageObservation]:
+    """The newest revision of each observation, by id."""
     latest: dict[str, UsageObservation] = {}
     for each in observations:
         held = latest.get(each.id)
         if held is None or each.revision > held.revision:
             latest[each.id] = each
-    total = Decimal(0)
-    for each in latest.values():
-        if each.completeness == "unknown":
-            return None
-        # The meter names no model; the admitted one is the model of the turn.
-        counted = each.model_copy(
-            update={
-                "model": ModelRef(provider=provider, id=price.model),
-                **({"completeness": "measured"} if each.completeness == "partial" else {}),
-            }
-        )
-        cost = provider_cost_of(counted, price, infrastructure_usd=Decimal(0))
-        if cost is None and floor is not None:
-            cost = provider_cost_of(counted, floor, infrastructure_usd=Decimal(0))
-            if cost is not None:
-                log.warning("turn.spend_priced_at_base_rate", model=price.model)
-        if cost is None:
-            return None
-        total += cost
-    return total * 100
+    return latest
+
+
+def _cents(each: UsageObservation, price: ProviderPrice, provider: Provider) -> Decimal | None:
+    """One observation's cost in US cents, as `priced_cents` counts it; None if unpriceable."""
+    if each.completeness == "unknown":
+        return None
+    # The meter names no model; the admitted one is the model of the turn.
+    counted = each.model_copy(
+        update={
+            "model": ModelRef(provider=provider, id=price.model),
+            **({"completeness": "measured"} if each.completeness == "partial" else {}),
+        }
+    )
+    cost = provider_cost_of(counted, price, infrastructure_usd=Decimal(0))
+    tiered = price.max_priced_input_tokens is not None
+    if cost is None and tiered and price.long_context_multipliers is None:
+        floor = replace(price, max_priced_input_tokens=None)
+        cost = provider_cost_of(counted, floor, infrastructure_usd=Decimal(0))
+        if cost is not None:
+            log.warning("turn.spend_priced_at_base_rate", model=price.model)
+    return None if cost is None else cost * 100
 
 
 class SpendGuard:
     """Says when a turn's priced usage passes `limit_cents`, asking the meter at most every
-    `interval_s`. A meter that cannot be read or priced keeps the last known total and
-    warns; it never ends a turn on its own."""
+    `interval_s`. A meter that cannot be read keeps the last known total and warns; it
+    never ends a turn on its own. A request that cannot be priced keeps its last known
+    cost (none at first) and warns, while the others count on."""
 
     def __init__(
         self,
@@ -107,19 +116,27 @@ class SpendGuard:
         self._clock, self._interval = clock, interval_s
         self._next = float("-inf")
         self._spent, self._misses = Decimal(0), 0
+        self._counted: dict[str, Decimal] = {}
 
     async def exceeded(self, read: Callable[[], Awaitable[Iterable[UsageObservation]]]) -> bool:
         now = self._clock()
         if now < self._next:
             return False
         self._next = now + self._interval
-        try:
-            spent = priced_cents(await read(), self._price, self._provider)
-        except (ValueError, ArithmeticError):
-            spent = None  # e.g. a cache write the tariff does not price
-        if spent is None:
+        unpriced = 0
+        for key, each in _latest(await read()).items():
+            try:
+                cents = _cents(each, self._price, self._provider)
+            except (ValueError, ArithmeticError):
+                cents = None  # e.g. a cache write the tariff does not price
+            if cents is None:
+                unpriced += 1
+            else:
+                self._counted[key] = max(self._counted.get(key, Decimal(0)), cents)
+        self._spent = max(self._spent, sum(self._counted.values(), Decimal(0)))
+        if unpriced:
             return self._missed("unpriced")
-        self._spent, self._misses = max(self._spent, spent), 0
+        self._misses = 0
         return self._spent > self._limit
 
     def unread(self, error: Exception) -> bool:
