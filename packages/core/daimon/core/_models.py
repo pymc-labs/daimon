@@ -8280,8 +8280,9 @@ for _statement in _workflow_ledger_guard.INSTALL:
 
 
 class Connection(Base):
-    """A server of tools that people in a workspace reach through Daimon: a key, a person's
-    own sign-in, a signed identity (`signed`) or a door entry (`door`). `key` is the short
+    """An outside server that people in a workspace reach through Daimon, carrying tools,
+    skills and knowledge. `sign_in` says how: nothing, a shared key, a person's own
+    sign-in, a signed identity (`signed`) or a door entry (`door`). `key` is the short
     name people and tools use, and never changes. `signed_server` names the operator entry
     a `signed` or `door` connection uses. Erasure only clears who added it."""
 
