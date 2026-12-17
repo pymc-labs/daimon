@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -352,11 +353,11 @@ class ConnectionsHub:
 
     # --- the overview, skills and knowledge ---------------------------------------
 
-    async def _overview(self, scope: _Scope, many: bool) -> str:
+    async def _overview(self, scope: _Scope) -> str:
         conn, deps = scope.conn, self.deps
         head = f"- {conn.name} ({scope.handle})"
         if conn.paused:
-            return f"{head}: paused by an admin, so nothing can be used for now."
+            return f"{head}: paused, so nothing can be used for now."
         tools, skills, knowledge = await asyncio.gather(
             calls.list_tools(deps, scope.person, scope.reach),
             calls.list_skills(deps, scope.person, scope.reach),
@@ -402,7 +403,7 @@ class ConnectionsHub:
         parts: list[str] = []
         for workspace in dict.fromkeys(s.workspace for s in scopes):
             mine = [s for s in scopes if s.workspace == workspace]
-            blocks = await asyncio.gather(*(self._overview(s, many) for s in mine))
+            blocks = await asyncio.gather(*(self._overview(s) for s in mine))
             parts.append("\n".join([workspace, *blocks]))
         if many:
             parts.append(
@@ -435,7 +436,7 @@ class ConnectionsHub:
 def _described(entry: _Entry) -> str:
     schema = entry.tool.schema
     return (
-        f"{entry.name} ({_kind(entry.tool)})\n{entry.tool.description}\nTakes: {schema}"
+        f"{entry.name} ({_kind(entry.tool)})\n{entry.tool.description}\nTakes: {json.dumps(schema)}"
     ).strip()
 
 

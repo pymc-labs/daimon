@@ -25,6 +25,7 @@ from daimon.core.config import (
     Settings,
 )
 from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.model import Deps
 from daimon.core.connections.personal_route import NotYetRoute
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
@@ -192,6 +193,14 @@ class Hub:
             ),
             tools=ToolsCache(),
             app_root_url="https://daimon.example.com",
+            changes=Deps(
+                sessions=self.sm,
+                client=runtime.client,
+                fernet=FERNET,
+                identity=McpIdentitySettings(),
+                public_url=None,
+                clock=lambda: datetime.now(UTC),
+            ),
         )
         mcp = build_hub_app(
             platform="discord",
@@ -337,6 +346,7 @@ async def test_above_forty_tools_the_list_gives_way_to_search(
     else:
         assert not _direct(names) and {"find_tools", "use_tool"} <= names, f"got {sorted(names)}"
         assert "docs__tool7" in found and (ran, failed) == ("ran tool7", False)
+        assert 'Takes: {"type": "object"}' in found, f"the schema is shown as JSON, got {found!r}"
 
 
 async def test_a_workspace_with_connections_off_offers_and_runs_nothing(
@@ -373,7 +383,9 @@ async def test_a_hidden_tool_a_guessed_tool_and_a_paused_connection_are_refused_
                 session, tenant_id=conn.tenant_id, connection_id=conn.id, paused=True
             )
         paused = await hub.call("ben", "docs__search")
+        overview, _ = await hub.call("ben", "what_can_i_use")
 
+    assert "- Docs (docs): paused, so nothing can be used for now." in overview
     assert listed == set(), "a tool nobody approved is not listed"
     assert all(failed for _, failed in (hidden, guessed, paused)), "every one is refused"
     assert "waiting" in hidden[0] and "paused" in paused[0], f"{hidden[0]!r} {paused[0]!r}"

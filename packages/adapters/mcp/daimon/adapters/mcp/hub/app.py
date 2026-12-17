@@ -34,9 +34,7 @@ from daimon.core.billing import BillingConfig
 from daimon.core.capability_tools import CAPABILITY_TOOLS
 from daimon.core.config import Settings
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.personal_route import NotYetRoute
-from daimon.core.connections.upstream import UpstreamDeps
-from daimon.core.connector_relay import ToolsCache
+from daimon.core.connections.deps import build as build_deps
 from daimon.core.errors import BootstrapError
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import FEATURES
@@ -182,15 +180,8 @@ def mount_hub_apps(
         database_url=asyncpg_dsn(str(settings.database.url)), fernet=fernet
     )
     # Connections are on the Discord hub only; one listing cache serves every request.
-    connections = CallDeps(
-        upstream=UpstreamDeps(
-            sessions=sessionmaker,
-            fernet=fernet,
-            identity=settings.mcp_identity,
-            route=NotYetRoute(),
-        ),
-        tools=ToolsCache(),
-        app_root_url=app_root_url,
+    connections = build_deps(
+        sessions=sessionmaker, client=runtime.client, fernet=fernet, settings=settings
     )
     sub_apps: list[Starlette] = []
     mounted: list[str] = []
