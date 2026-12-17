@@ -257,6 +257,8 @@ async def record_selfhosted_usage(
     the upgrade, or usage without one. None is unknown; an explicit zero means
     the operator funds compute separately.
     """
+    from daimon.core.provider_turn_cost import LATE_TURN_COSTS
+    from daimon.core.stores.mux_state import get_newest_usage_revision
     from daimon.core.turn.outcomes import current_outcome
 
     if (
@@ -423,6 +425,11 @@ async def record_selfhosted_usage(
             reason=reason,
             native_model=observation.model,
             capped=capped if reason is None else None,
+        )
+        newest = await get_newest_usage_revision(db, binding_id, observation.id)
+    if newest == observation.revision:  # a stale revision never replaces a newer debit
+        LATE_TURN_COSTS.settle(
+            billing_observation, price=price, infrastructure_usd=infrastructure_usd, markup=markup
         )
     if (outcome := current_outcome.get()) is not None:
         outcome.note_usage(

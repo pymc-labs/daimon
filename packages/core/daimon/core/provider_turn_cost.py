@@ -149,11 +149,17 @@ class LateTurnCosts:
         """The debit a finished turn's footer shows; `show` gets one settled after this.
 
         Only a turn of one observation can take a later debit: a GPT turn's own usage.
+        A turn of many (a self-hosted turn's requests) shows their sum once each settled.
         `show` returns whether it edited the footer in.
         """
         guessed = provider_turn_debit(totals, markup=markup)
-        if not isinstance(totals, ProviderUsageTotals) or len(totals.selected) != 1:
+        if not isinstance(totals, ProviderUsageTotals):
             return guessed
+        if len(totals.selected) != 1:
+            settled = [self._settled.get((o.session.id, o.id)) for o in totals.selected]
+            if guessed is not None or not settled or None in settled:
+                return guessed
+            return float(sum(debit for debit, _ in filter(None, settled)))
         (observation,) = totals.selected
         key = (observation.session.id, observation.id)
         debit, final = self._settled.get(key, (None, observation.final))

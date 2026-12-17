@@ -16,7 +16,7 @@ import inspect
 import itertools
 import textwrap
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,8 +27,9 @@ from daimon.adapters.discord.lifecycle import DiscordTurnLifecycle
 from daimon.adapters.slack.lifecycle import SlackTurnLifecycle
 from daimon.adapters.teams.lifecycle import TeamsTurnLifecycle
 from daimon.core import usage_recording
-from daimon.core.pricing import provider_prices
+from daimon.core.pricing import ProviderPrice, provider_prices
 from daimon.core.provider_turn_cost import LATE_TURN_COSTS
+from daimon.core.selfhosted_usage import record_selfhosted_usage
 from daimon.core.turn import run
 from daimon.core.turn.outcomes import TurnObservation
 from daimon.core.turn.state import TextBlock, TurnState
@@ -247,6 +248,33 @@ async def test_usage_settled_before_the_footer_renders_is_shown_at_once(platform
     assert any("$0.015" in write for write in shown), f"{platform} footer missed it: {shown}"
 
 
+@pytest.mark.parametrize("platform", _PLATFORMS)
+async def test_a_selfhosted_footer_shows_the_settled_debit_of_its_requests(platform: str) -> None:
+    """Each request settles as it is recorded; the footer shows their sum once all did."""
+    session = f"selfhosted-{platform}"
+    requests = [
+        _observation("selfhosted", "acme/model", session=session).model_copy(
+            update={"id": f"request-{n}", "grain": "model_request", "basis": "increment"}
+        )
+        for n in (1, 2)
+    ]
+    totals = ProviderUsageTotals()
+    for request in requests:
+        totals = totals.add_observation(request)
+    price = ProviderPrice(
+        "selfhosted", "acme/model", date(2026, 1, 1), Decimal("0.1"), Decimal("0.5"), Decimal(0)
+    )
+    LATE_TURN_COSTS.settle(
+        requests[0], price=price, infrastructure_usd=Decimal(0), markup=Decimal(1)
+    )
+    assert "$" not in await _footer(platform, totals), "one request is not settled yet"
+    LATE_TURN_COSTS.settle(
+        requests[1], price=price, infrastructure_usd=Decimal(0), markup=Decimal(1)
+    )
+    footer = await _footer(platform, totals)
+    assert "$0.03" in footer, f"{platform} footer should show both requests, got {footer!r}"
+
+
 def _calls(source: str, name: str) -> bool:
     return any(
         isinstance(node, ast.Attribute) and node.attr == name
@@ -315,6 +343,8 @@ def test_every_chat_footer_takes_the_late_debit_and_every_recording_settles_it()
         and _calls(path.read_text(), "turn_debit")
     }
     assert readers == set(_PLATFORMS), f"footers reading the late debit: {readers}"
-    recorder = inspect.getsource(usage_recording.record_provider_usage)
-    assert _calls(recorder, "settle"), "every recorded revision must reach the waiting footer"
+    for recorder in (usage_recording.record_provider_usage, record_selfhosted_usage):
+        assert _calls(inspect.getsource(recorder), "settle"), (
+            f"every revision {recorder.__name__} records must reach the waiting footer"
+        )
     assert _calls(inspect.getsource(run.run_prepared_turn), "release"), "a later turn stops it"
