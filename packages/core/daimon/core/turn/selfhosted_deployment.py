@@ -17,7 +17,7 @@ from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier
 from daimon.core.turn.hosted_codec import SELFHOSTED
 from daimon.core.turn.prepare import ProviderPreparationRequest
 from daimon.core.turn.selfhosted_host import HOST, SelfHostedHostRuntime
-from daimon.core.turn.web_search_sources import claude_searches
+from daimon.core.turn.web_search_sources import claude_searches, selfhosted_searches
 from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ResourceRef, Scope, SkillRef
 from mux.contracts.resources import Agent, AgentSpec, SessionSpec
@@ -436,6 +436,10 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                     agent_policy.update(original_policy)
                     from daimon.core.turn.mutation_gate import unattended_execution
 
+                    if not selfhosted_searches(
+                        asked=bool(body.get("web_search")), unattended=unattended_execution.get()
+                    ):
+                        body.pop("web_search", None)
                     effective_host_policy = dict(host_policy)
                     if unattended_execution.get():
                         # Automatic execution must not bypass the unattended
@@ -756,7 +760,8 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         tools_resolver=tools,
         price=tariff.price(),
         abilities=abilities,
-        web_search=claude_searches(
+        web_search=tariff.abilities().web_search
+        and claude_searches(
             [tool.model_dump(mode="json") for tool in request.admission.agent.tools],
             request.admission.toolset,
         ),

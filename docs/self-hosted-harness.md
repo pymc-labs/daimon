@@ -77,10 +77,9 @@ first message is answered. It ends with one line for each thing left to do.
 2. The model list the harness serves, refreshed into each tenant's catalog. A
    turn runs only on a listed model with a current price; a model gone from the
    list, or a price older than the catalog allows, is refused before any
-   harness call. The price and what the model lists are frozen when the turn
-   is admitted, so a later change never reprices it. A turn sends an effort or
-   a web search only if the model lists it, and an image or video it cannot
-   read becomes a line of text saying so.
+   harness call. The price and listed abilities are frozen when the turn is
+   admitted, so a later change never reprices it. A turn omits an effort or
+   search the model lacks, and any search unattended.
 3. `selfhosted.loop` rows in the runtime file no longer run channel turns, and
    `DAIMON_SELFHOSTED__ADMISSION_ENABLED`,
    `DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS` and `DAIMON_BILLING__SELFHOSTED`
@@ -236,12 +235,12 @@ authenticated `/v0/*` requests. Use private ingress and a bearer token.
   admission. Set `HARNESS_CHECKPOINT_ACCOUNT_URL` and
   `HARNESS_CHECKPOINT_CONTAINER` to an existing private container, grant the
   service identity Storage Blob Data Contributor, and use single-session mode.
-  `HARNESS_CHECKPOINT_KEEP` defaults to three snapshots. Without a checkpoint
+  `HARNESS_CHECKPOINT_KEEP` defaults to three snapshots. Without one,
   a destroyed sandbox loses its files and history.
 
 If a checkpoint fails, the next turn posts a one-time notice that messages or
 files may be lost. Paid work is refused with a retryable error when the
-write-ahead record cannot be saved. Variables and recovery guarantees are in the
+write-ahead record cannot be saved. Variables and guarantees are in the
 [harness README](https://github.com/pymc-labs/daimon/blob/main/apps/harness/README.md).
 
 ## Turn it off

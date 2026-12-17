@@ -96,7 +96,8 @@ class SelfHostedHostRuntime(TurnRuntime):
     spend_guard: SpendGuard | None = None
     #: What the turn's admitted model takes, read from its admission snapshot.
     abilities: Abilities | None = None
-    #: Whether the agent and the place want web search; the model's abilities still decide.
+    #: Whether the reply asks for web search: its agent and place want it and the model lists it
+    #: with a known search price. An unattended reply sends none.
     web_search: bool = False
 
 

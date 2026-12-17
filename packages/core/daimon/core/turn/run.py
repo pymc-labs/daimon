@@ -199,7 +199,12 @@ from daimon.core.turn.unattended_capabilities import (
     send_capabilities,
     unattended_entry_point,
 )
-from daimon.core.turn.web_search_sources import claude_searches, native_searches, sources_prefix
+from daimon.core.turn.web_search_sources import (
+    claude_searches,
+    native_searches,
+    selfhosted_searches,
+    sources_prefix,
+)
 from daimon.core.turn_origin import ExecutionFlags, current_origin_id, execution_origin
 from daimon.core.usage_billing import ObservationBilled, ObservationRecorder
 from daimon.core.usage_sweep import SETTLE_BUDGET_S, settle_session
@@ -646,17 +651,23 @@ async def _replay_previous_session(
     return render_previous_session(turns, from_agent_name=from_agent_name)
 
 
-def _web_search_sources(prepared: PreparedTurn) -> str:
+def _web_search_sources(prepared: PreparedTurn, *, unattended: bool) -> str:
     """The sources rule when this turn's provider tools include web search."""
+    from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime
+
     native = prepared._native_spec  # pyright: ignore[reportPrivateUsage]
-    on = (
-        native_searches(native)
-        if native is not None
-        else claude_searches(
-            [tool.model_dump(mode="json") for tool in prepared.admission.agent.tools],
-            prepared.admission.toolset,
+    if isinstance(prepared.runtime, SelfHostedHostRuntime):
+        # What the reply's request carries, not what the agent's tools alone say.
+        on = selfhosted_searches(asked=prepared.runtime.web_search, unattended=unattended)
+    else:
+        on = (
+            native_searches(native)
+            if native is not None
+            else claude_searches(
+                [tool.model_dump(mode="json") for tool in prepared.admission.agent.tools],
+                prepared.admission.toolset,
+            )
         )
-    )
     return sources_prefix(on=on)
 
 
@@ -1820,7 +1831,7 @@ async def run_prepared_turn_impl(
     )
     if (observation := current_outcome.get()) is not None:
         observation.tool_server_names = prepared.admission.shown("tool_server_names", platform)
-    sources = _web_search_sources(prepared)
+    sources = _web_search_sources(prepared, unattended=unattended)
     memory_state = await _repo_memory_state(
         deps,
         prepared,

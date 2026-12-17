@@ -142,4 +142,36 @@ def _cells(label: str) -> list[str]:
 
 def test_the_provider_guide_says_a_self_hosted_model_lists_its_effort_and_search() -> None:
     assert _cells("Reasoning effort")[4] == "Low, medium, high, if the model lists it"
-    assert _cells("Web search")[4] == "If the model lists it and its search price is known"
+    assert _cells("Web search")[4] == (
+        "If the model lists it, its search price is known and someone is waiting on the reply"
+    )
+
+
+@pytest.mark.parametrize("unattended", [False, True])
+@pytest.mark.parametrize("asked", [False, True])
+def test_the_sources_note_follows_what_a_self_hosted_reply_sends(
+    asked: bool, unattended: bool
+) -> None:
+    from types import SimpleNamespace
+
+    from daimon.core.turn.run import _web_search_sources  # pyright: ignore[reportPrivateUsage]
+    from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime
+    from daimon.core.turn.web_search_sources import selfhosted_searches, sources_block
+
+    runtime = object.__new__(SelfHostedHostRuntime)
+    object.__setattr__(runtime, "web_search", asked)
+    # The agent's own tools say search is on; they alone no longer decide.
+
+    def dump(mode: str) -> dict[str, str]:
+        return {"type": "agent_toolset_20260401"}
+
+    tools = [SimpleNamespace(model_dump=dump)]
+    prepared = SimpleNamespace(
+        runtime=runtime,
+        _native_spec=None,
+        admission=SimpleNamespace(agent=SimpleNamespace(tools=tools), toolset=None),
+    )
+    sends = selfhosted_searches(asked=asked, unattended=unattended)
+    assert sends is (asked and not unattended)
+    note = _web_search_sources(prepared, unattended=unattended)  # pyright: ignore[reportArgumentType]
+    assert note == (sources_block() if sends else "")

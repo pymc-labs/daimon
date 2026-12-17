@@ -62,11 +62,12 @@ class Wire:
         self.posts = 0
         self.unmatched_start = False
         self.pending_checkpoint_warning = False
+        self.capabilities: list[str] = []
 
     def handle(self, request):
         assert request.headers["authorization"] == "Bearer offline"
         if request.url.path == "/v0/healthz":
-            return httpx.Response(200, json={"version": "test"})
+            return httpx.Response(200, json={"version": "test", "capabilities": self.capabilities})
         if request.method == "GET":
             after = int(
                 request.url.params.get("replay_after_seq", request.url.params.get("after_seq", "0"))
@@ -822,12 +823,20 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         ),
     )
     # The tenant's setup and catalog, as `daimon selfhosted init` and a refresh store them.
+    # The model lists web search, and the agent wants it: an attended reply sends it.
+    searching = scenario in ("proxy_default", "builtin_auto_unattended")
+    if searching:
+        wire.capabilities.append("web_search")
+        monkeypatch.setattr(
+            "daimon.core.turn.selfhosted_deployment.claude_searches", lambda *_a, **_k: True
+        )
     luna = {
         "id": "gpt-6-luna",
         "provider": "test",
         "name": "Luna",
-        "supports": ["tools"],
+        "supports": ["tools", "web_search"] if searching else ["tools"],
         "price": {
+            **({"web_search": "0.01"} if searching else {}),
             "input": "2",
             "output": "10",
             "cache_read": "0.5",
@@ -992,6 +1001,10 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 # The price changes after admission, before the paid request runs.
                 await store_catalog({"input": "20", "output": "100"})
             turn_headers.append(call.headers["X-Daimon-MCP-Authorization"])
+            if searching:
+                assert body.get("web_search", False) is (scenario == "proxy_default"), (
+                    "an unattended reply sends no gateway search"
+                )
             token = call.headers["X-Daimon-MCP-Authorization"].removeprefix("Bearer ")
             claims = jwt.decode(
                 token,
