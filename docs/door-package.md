@@ -40,9 +40,8 @@ door = Door(
     reads={"search_notes"}, writes={"add_note"},
 )
 
-identity = await door.token(authorization)   # every HTTP request: 401 on Refused
-door.method(identity, message["method"])     # every request, once its method is read: 401
-call = door.call(identity, params)           # every tools/call
+identity = await door.token(authorization, message["method"])  # every request: 401 on Refused
+call = door.call(identity, message["params"])                  # every tools/call
 result = TOOLS[call.tool](call.document, call.arguments)
 ```
 
@@ -50,7 +49,9 @@ result = TOOLS[call.tool](call.document, call.arguments)
 workspace your server serves. `reads` names every tool that changes nothing and `writes` every
 tool that may change something. A tool in neither list is refused, and no tool may be in both.
 
-`door.token` returns the verified `Identity`. `door.call` checks the document, the place and the
+`door.token` returns the verified `Identity`. It takes the request's JSON-RPC method, because
+only a tool call's token signs a document: a token that signs one on any other request is
+refused before its id is spent. `door.call` checks the document, the place and the
 operation, and returns the verified `Call`. Its `document` is Daimon's decision for this call,
 and its `arguments` are what the tool runs on.
 

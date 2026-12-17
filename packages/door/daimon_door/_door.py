@@ -2,9 +2,9 @@
 (CONTRACT section 2), the audience document and the call (sections 3 and 4), a write's approval
 and the arguments it runs on (section 5), and the erasure request (section 8).
 
-The common path is three calls: `Door.token` on every request gives the verified `Identity`,
-`Door.method` checks it against the request's method, and `Door.call` on every `tools/call`
-gives the verified `Call`: its document and the arguments to run on."""
+The common path is two calls: `Door.token` on every MCP request gives the verified `Identity`
+for the request's method, and `Door.call` on every `tools/call` gives the verified `Call`: its
+document and the arguments to run on. An erasure request is checked by `Door.erasure` alone."""
 
 from __future__ import annotations
 
@@ -191,20 +191,15 @@ class Door:
         self._issuer = issuer
         self._clock = clock
 
-    async def token(self, credential: str) -> Identity:
-        """The verified `Identity` of the token on this request, its one use spent; `Refused` at
-        stage `door` otherwise. Call it on EVERY request, `initialize` and `tools/list` included.
-        `credential` is the `Authorization` header or the bare token."""
-        identity, _ = await self._verified(credential, erasure=False)
+    async def token(self, credential: str, method: str) -> Identity:
+        """The verified `Identity` of the token on this MCP request, its one use spent; `Refused`
+        at stage `door` otherwise. Call it on EVERY MCP request, `initialize` and `tools/list`
+        included. `credential` is the `Authorization` header or the bare token; `method` is the
+        request's JSON-RPC method (`""` when the body names none). Only a `tools/call` token
+        signs a document: on any other method a token with `aud_sha` is refused (`bad_token`)
+        before its id is spent. A tool call's document is then checked by `Door.call`."""
+        identity, _ = await self._verified(credential, method)
         return identity
-
-    def method(self, identity: Identity, method: str) -> None:
-        """Checks the request's JSON-RPC `method` against its token: only a `tools/call` token
-        signs a document, so any other request whose token has `aud_sha` is `Refused` at stage
-        `door` (`bad_token`). Call it on EVERY request once its method is read; a tool call's
-        document is then checked by `Door.call`."""
-        if method != _TOOL_CALL and identity.document_sha is not None:
-            raise Refused("bad_token", f"a {method} token signs no audience document")
 
     def call(self, identity: Identity, params: Mapping[str, object]) -> Call:
         """The verified `Call` of a `tools/call`, from its `params` (`name`, `arguments`,
@@ -271,7 +266,7 @@ class Door:
         """The erasure request on `POST /daimon/v1/erasure`; `Refused` at stage `door` (answer
         401) unless its token is for erasure, signs exactly these body bytes and names the same
         operation, and the body is a version 1 request with a `request_id`."""
-        _, claims = await self._verified(credential, erasure=True)
+        _, claims = await self._verified(credential, None)
         if not _same(claims["body_sha"], _b64(hashlib.sha256(body).digest())):
             raise Refused("erasure_body_differs")
         request = _erasure_request(body)
@@ -280,9 +275,11 @@ class Door:
         return request
 
     async def _verified(
-        self, credential: str, *, erasure: bool
+        self, credential: str, method: str | None
     ) -> tuple[Identity, dict[str, JsonValue]]:
-        """The token's claims, checked for its route and its one use spent."""
+        """The token's claims, checked for its route and its one use spent: the MCP route for the
+        request's `method`, or the erasure route when `method` is None."""
+        erasure = method is None
         scheme, _, rest = credential.strip().partition(" ")
         raw = rest.strip() if scheme.lower() == "bearer" else credential.strip()
         if not raw.isascii():  # a JWT is base64url and dots; PyJWT cannot encode a lone surrogate
@@ -328,6 +325,8 @@ class Door:
             given_sha = claims["aud_sha"]
             if not isinstance(given_sha, str):
                 raise Refused("bad_token", "the token's document hash is not a string")
+            if method != _TOOL_CALL:
+                raise Refused("bad_token", "only a tools/call token signs an audience document")
             document_sha = given_sha
         if not all(isinstance(claims[name], str) for name in required - {"iat", "exp"}):
             raise Refused("bad_token", "the token's names are not strings")

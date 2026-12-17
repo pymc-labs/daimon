@@ -7,10 +7,10 @@ Run:      SERVER_NAME=tools SERVER_WORKSPACE=discord:<guild id> \\
           SIGNED_SERVER_PUBLIC_KEY='<the public key Daimon gave you>' python fastmcp_server.py
 
 `behind_the_door` is the part to copy. FastMCP's bearer check runs `Door.token` on every request
-and `Door.method` on the JSON-RPC method of its body (a refusal is a 401). A middleware runs
-`Door.call` on every tool call (a refusal is an error result, and the tool does not run). The
-method is read from the body because FastMCP answers `initialize` without its middleware and
-lists its tools through it while running a call. A tool reads the checked document from
+with the JSON-RPC method of its body (a refusal is a 401). A middleware runs `Door.call` on
+every tool call (a refusal is an error result, and the tool does not run). The method is read
+from the body because FastMCP answers `initialize` without its middleware and lists its tools
+through it while running a call. A tool reads the checked document from
 `DOCUMENT`; a write gets exactly the arguments Daimon approved and answers with a `receipt`.
 Which tools only read is taken from each tool's `readOnlyHint`, the same annotation Daimon sorts
 them by.
@@ -51,11 +51,12 @@ from mcp.types import CallToolRequestParams, CallToolResult, ContentBlock, ToolA
 from pydantic import ConfigDict, InstanceOf
 from starlette.middleware import Middleware as HttpMiddleware
 from starlette.requests import Request
-from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 DOCUMENT: ContextVar[Document] = ContextVar("document")
 """The checked audience document of the tool call running now."""
+METHOD: ContextVar[str] = ContextVar("method", default="")
+"""The JSON-RPC method of the request being checked; `""` when its body names none."""
 CHECK_FAILED = "Nothing was done: Daimon's signed call could not be checked."
 NOT_APPROVED = "Nothing changed: this change was not approved as sent."
 
@@ -68,7 +69,8 @@ class DoorAccess(AccessToken):
 
 
 class DoorAuth(TokenVerifier):
-    """FastMCP's bearer check, over `Door.token`: a refused token is FastMCP's 401."""
+    """FastMCP's bearer check, over `Door.token` with the request's method: a refused token is
+    FastMCP's 401."""
 
     def __init__(self, door: Door) -> None:
         super().__init__()
@@ -76,7 +78,7 @@ class DoorAuth(TokenVerifier):
 
     async def verify_token(self, token: str) -> AccessToken | None:
         try:
-            identity = await self.door.token(token)
+            identity = await self.door.token(token, METHOD.get())
         except Refused:
             return None
         # No `expires_at`: the door has checked `exp` against its own clock.
@@ -85,21 +87,20 @@ class DoorAuth(TokenVerifier):
         )
 
     def get_middleware(self) -> list[HttpMiddleware]:
-        return [*super().get_middleware(), HttpMiddleware(DoorMethod, door=self.door)]
+        return [HttpMiddleware(RequestMethod), *super().get_middleware()]
 
 
-class DoorMethod:
-    """`Door.method` on every request, from the JSON-RPC method of its body, after FastMCP's
-    bearer check. A body whose method cannot be read is checked as no tool call."""
+class RequestMethod:
+    """Sets `METHOD` from the JSON-RPC method of the request's body for FastMCP's bearer check,
+    which runs inside it, and passes the body on unchanged. A body whose method cannot be read
+    is checked as no tool call."""
 
-    def __init__(self, app: ASGIApp, door: Door) -> None:
+    def __init__(self, app: ASGIApp) -> None:
         self.app = app
-        self.door = door
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        token = get_access_token()
-        if scope["type"] != "http" or not isinstance(token, DoorAccess):
-            await self.app(scope, receive, send)  # FastMCP's bearer check answered it
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
             return
         body = await Request(scope, receive).body()
         try:
@@ -107,12 +108,6 @@ class DoorMethod:
         except (ValueError, RecursionError):
             message = None
         method = message.get("method") if isinstance(message, dict) else None
-        try:
-            self.door.method(token.identity, method if isinstance(method, str) else "")
-        except Refused:
-            refused = JSONResponse({"error": "The signed identity was not accepted."}, 401)
-            await refused(scope, receive, send)
-            return
         sent = False
 
         async def replay() -> Message:  # the body once, as read; then the client's own messages
@@ -122,7 +117,11 @@ class DoorMethod:
             sent = True
             return {"type": "http.request", "body": body, "more_body": False}
 
-        await self.app(scope, replay, send)
+        reset = METHOD.set(method if isinstance(method, str) else "")
+        try:
+            await self.app(scope, replay, send)
+        finally:
+            METHOD.reset(reset)
 
 
 class DoorMiddleware(Middleware):

@@ -61,8 +61,9 @@ async def _send(example: dict[str, Any], door: Door, ran: list[Call]) -> Call | 
     """The request as Daimon sends it, to a server that runs the tool only on a verified call."""
     if example["path"] != "/mcp":
         return await door.erasure(example["token"], example["request_body"].encode())
-    identity = await door.token(f"Bearer {example['token']}")
-    call = door.call(identity, json.loads(example["request_body"])["params"])
+    message = json.loads(example["request_body"])
+    identity = await door.token(f"Bearer {example['token']}", message["method"])
+    call = door.call(identity, message["params"])
     ran.append(call)
     return call
 
@@ -170,7 +171,7 @@ def test_an_erasure_token_on_the_call_route_and_a_call_token_on_erasure_are_refu
     """The erasure route's token check is its own: a token is for one route only."""
     erasure, call = _load(FOLDER / "erasure-erase.json"), _load(FOLDER / "room-search.json")
     with pytest.raises(Refused) as refused:
-        asyncio.run(_door(call).token(erasure["token"]))
+        asyncio.run(_door(call).token(erasure["token"], "tools/call"))
     assert refused.value.code == "other_route", "an erasure token opens no tool call"
     with pytest.raises(Refused) as refused:
         asyncio.run(_door(call).erasure(call["token"], erasure["request_body"].encode()))

@@ -323,63 +323,80 @@ def _lifecycle_token(**document_hash: Any) -> str:
     return jwt.encode(claims, KEY, algorithm="EdDSA", headers={"kid": key_id(KEY.public_key())})
 
 
-def _lifecycle_plain(monkeypatch: pytest.MonkeyPatch, tokens: list[str]) -> list[tuple[int, Any]]:
+def _lifecycle(tokens: list[str]) -> list[tuple[str, str]]:
+    """Each token on the next lifecycle request in turn: `initialize`, then `tools/list`."""
+    return [
+        (token, json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+        for token, (method, params) in zip(tokens, LIFECYCLE * len(tokens), strict=False)
+    ]
+
+
+Requests = list[tuple[str, str]]
+
+
+def _lifecycle_plain(monkeypatch: pytest.MonkeyPatch, requests: Requests) -> list[tuple[int, Any]]:
     module = _plain_own(monkeypatch)
     door = module.make_door(PUBLIC_KEY, MemorySpentIds(lambda: NOW), clock=lambda: NOW)
     return [
         asyncio.run(module.respond(door, f"Bearer {token}", body.encode()))
-        for token, (method, params) in zip(tokens, LIFECYCLE * len(tokens), strict=False)
-        for body in [json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})]
+        for token, body in requests
     ]
 
 
-def _lifecycle_fastmcp(monkeypatch: pytest.MonkeyPatch, tokens: list[str]) -> list[tuple[int, Any]]:
+def _lifecycle_fastmcp(
+    monkeypatch: pytest.MonkeyPatch, requests: Requests
+) -> list[tuple[int, Any]]:
     module = _load("fastmcp_server")
     server = module.behind_the_door(
         OWN_NAME, PUBLIC_KEY, MemorySpentIds(lambda: NOW), module.TOOLS,
         workspace=OWN_WORKSPACE, clock=lambda: NOW,
     )  # fmt: skip
-    bodies = [
-        json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
-        for method, params in LIFECYCLE * len(tokens)
-    ]
-    return _post(server, list(zip(tokens, bodies, strict=False)))
+    return _post(server, requests)
 
 
 @pytest.mark.parametrize("serve", [_lifecycle_plain, _lifecycle_fastmcp], ids=["plain", "fastmcp"])
 def test_each_example_answers_initialize_and_listing_only_on_a_token_without_a_document(
-    serve: Callable[[pytest.MonkeyPatch, list[str]], list[tuple[int, Any]]],
+    serve: Callable[[pytest.MonkeyPatch, Requests], list[tuple[int, Any]]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """CONTRACT section 2: `aud_sha` is a claim of a `tools/call` token only. Initialization and
     the tool list run on a token without one; a token that signs a document, or names a null
-    one, is refused for them and lists nothing."""
-    initialized, listed = serve(monkeypatch, [_lifecycle_token(), _lifecycle_token()])
+    one, is refused for them and lists nothing, before its id is spent: a call's token sent on
+    `initialize` still runs its own call afterwards."""
+    initialized, listed = serve(monkeypatch, _lifecycle([_lifecycle_token(), _lifecycle_token()]))
     assert initialized[0] == 200 and initialized[1]["result"]["serverInfo"]["name"] == OWN_NAME
     assert listed[0] == 200
     assert {tool["name"] for tool in listed[1]["result"]["tools"]} == {"search_notes", "add_note"}
     for document_hash in ({"aud_sha": _digest("{}")}, {"aud_sha": None}):
         tokens = [_lifecycle_token(**document_hash), _lifecycle_token(**document_hash)]
-        assert [status for status, _ in serve(monkeypatch, tokens)] == [401, 401], document_hash
+        answers = serve(monkeypatch, _lifecycle(tokens))
+        assert [status for status, _ in answers] == [401, 401], document_hash
+    token, call = _own_call("search_notes", {}, approved=False)
+    (refused, _), (answered, body) = serve(monkeypatch, [*_lifecycle([token]), (token, call)])
+    assert (refused, answered) == (401, 200), "refused on initialize, its id not spent"
+    assert "Refunds over 100" in body["result"]["content"][0]["text"], "its own call runs"
 
 
 def test_the_plain_example_answers_an_envelope_it_cannot_read_with_400(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The JSON-RPC envelope is not signed: one that is not JSON, or that Python's reader gives up
-    on (`RecursionError`, at a depth that depends on the machine's stack, so forced here), is a
-    bad request, whoever holds the token."""
+    on (`RecursionError`, at a depth that depends on the machine's stack, so forced here), names
+    no method: it is a bad request on a token that signs no document, and a tool call's token is
+    refused on it (401), as on any request that is not a tool call."""
     module = _plain_own(monkeypatch)
     door = module.make_door(PUBLIC_KEY, MemorySpentIds(lambda: NOW), clock=lambda: NOW)
     token, _ = _own_call("search_notes", {}, approved=False)
-    assert asyncio.run(module.respond(door, f"Bearer {token}", b"{"))[0] == 400, "not JSON"
+    assert asyncio.run(module.respond(door, f"Bearer {token}", b"{"))[0] == 401, "a call's token"
+    status, _ = asyncio.run(module.respond(door, f"Bearer {_lifecycle_token()}", b"{"))
+    assert status == 400, "not JSON"
 
     def gives_up(_: bytes) -> object:
         raise RecursionError("forced")
 
     monkeypatch.setattr(module, "json", SimpleNamespace(loads=gives_up))
-    token, body = _own_call("search_notes", {}, approved=False)
-    status, _ = asyncio.run(module.respond(door, f"Bearer {token}", body.encode()))
+    _, body = _own_call("search_notes", {}, approved=False)
+    status, _ = asyncio.run(module.respond(door, f"Bearer {_lifecycle_token()}", body.encode()))
     assert status == 400, "the reader gave up"
 
 

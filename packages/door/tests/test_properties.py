@@ -52,6 +52,7 @@ LEEWAY = 5
 READS = {"records_search"}
 WRITES = {"records_add"}
 ACCOUNT = "00000000-0000-4000-8000-0000000000a2"
+TOOL_CALL = "tools/call"
 
 
 def b64(raw: bytes) -> str:
@@ -120,8 +121,8 @@ def claims(**change: Any) -> dict[str, Any]:
     }
 
 
-def identity_of(token: str, *, now: int = NOW) -> Identity:
-    return asyncio.run(door(now=now).token(token))
+def identity_of(token: str, *, now: int = NOW, method: str = "tools/call") -> Identity:
+    return asyncio.run(door(now=now).token(token, method))
 
 
 def refusal(run: Callable[[], object]) -> tuple[str, Code]:
@@ -325,21 +326,29 @@ def test_a_verified_token_is_a_typed_identity_that_names_nobody() -> None:
     assert identity_of(sign()).document_sha is None, "a handshake signs no document"
 
 
-@pytest.mark.parametrize("method", ["initialize", "notifications/initialized", "tools/list"])
+@pytest.mark.parametrize("method", ["initialize", "notifications/initialized", "tools/list", ""])
 def test_only_a_tool_call_token_signs_a_document(method: str) -> None:
-    """Section 2: `aud_sha` is a claim of a `tools/call` token only. Any other request whose
-    token signs a document is refused at the door; a tool call's is checked by `Door.call`."""
-    door().method(identity_of(sign()), method)
-    signed = identity_of(sign(text_of(wire())))
-    assert refusal(lambda: door().method(signed, method)) == ("door", "bad_token")
-    door().method(signed, "tools/call")
+    """Section 2: `aud_sha` is a claim of a `tools/call` token only. `Door.token` refuses any
+    other request whose token signs a document, even a null one, before its id is spent: the
+    same token is then accepted on its own `tools/call`."""
+    assert identity_of(sign(), method=method).document_sha is None, "a handshake signs nothing"
+    null = sign(aud_sha=None)
+    assert refusal(lambda: identity_of(null, method=method)) == ("door", "bad_token"), "null"
+    text, spent = text_of(wire()), MemorySpentIds(lambda: NOW)
+    signed = sign(text)
+    assert refusal(lambda: asyncio.run(door(spent).token(signed, method))) == ("door", "bad_token")
+    assert asyncio.run(door(spent).token(signed, TOOL_CALL)).document_sha == digest(text), (
+        "its id was not spent: its own tools/call is accepted"
+    )
 
 
 def test_a_rotation_holds_both_keys_and_dropping_the_old_one_refuses_its_tokens() -> None:
     both = [KEY.public_key(), OTHER.public_key()]
-    assert asyncio.run(door(keys=both).token(sign(key=OTHER))).issuer == "daimon", "both held"
+    assert asyncio.run(door(keys=both).token(sign(key=OTHER), TOOL_CALL)).issuer == "daimon", (
+        "both held"
+    )
     token = sign(key=OTHER)
-    assert refusal(lambda: asyncio.run(door(keys=[KEY.public_key()]).token(token))) == (
+    assert refusal(lambda: asyncio.run(door(keys=[KEY.public_key()]).token(token, TOOL_CALL))) == (
         "door",
         "unknown_key",
     ), "the dropped key's tokens are refused"
@@ -357,7 +366,7 @@ def test_the_keys_are_read_as_daimon_prints_them_pem_or_jwk() -> None:
         held = Door(
             NAME, keys, workspace=WORKSPACE, spent=spent, reads=(), writes=(), clock=lambda: NOW
         )
-        assert asyncio.run(held.token(sign())).token_id, keys
+        assert asyncio.run(held.token(sign(), TOOL_CALL)).token_id, keys
     with pytest.raises(ValueError, match="not a PEM public key or a JWK"):
         Door(NAME, "not a key", workspace=WORKSPACE, spent=spent, reads=(), writes=())
 
@@ -397,7 +406,7 @@ def test_a_token_id_is_accepted_once_across_two_doors_on_one_store(
 
     async def send(token: int, via: int) -> int | None:
         try:
-            await doors[via].token(tokens[token])
+            await doors[via].token(tokens[token], TOOL_CALL)
         except Refused:
             return None
         return token
@@ -430,7 +439,7 @@ def test_a_spent_id_is_kept_until_the_last_second_its_token_is_accepted_and_no_l
     token = sign(iat=NOW, exp=NOW + lifetime, jti="t")
     kept = Kept()
     try:
-        asyncio.run(door(kept, now=NOW + at).token(token))
+        asyncio.run(door(kept, now=NOW + at).token(token, TOOL_CALL))
     except Refused as refused:
         assert refused.code == "expired", refused.code
         assert not -LEEWAY <= at <= lifetime + LEEWAY, "refused only outside its time"
@@ -438,18 +447,29 @@ def test_a_spent_id_is_kept_until_the_last_second_its_token_is_accepted_and_no_l
     assert -LEEWAY <= at <= lifetime + LEEWAY, "accepted only inside its time"
     ((_, retain_until),) = kept.asked
     assert retain_until == NOW + lifetime + LEEWAY, "kept until the last second it is accepted"
-    assert asyncio.run(door(Kept(), now=retain_until).token(token)).token_id == "t"
-    assert refusal(lambda: asyncio.run(door(Kept(), now=retain_until + 1).token(token))) == (
+    assert asyncio.run(door(Kept(), now=retain_until).token(token, TOOL_CALL)).token_id == "t"
+    assert refusal(
+        lambda: asyncio.run(door(Kept(), now=retain_until + 1).token(token, TOOL_CALL))
+    ) == (
         "door",
         "expired",
     ), "one second later it is expired, so the id may go"
 
 
-def test_a_refused_token_spends_no_id() -> None:
-    """Every check runs before the id is spent: a token refused for its workspace is not kept."""
+@pytest.mark.parametrize(
+    ("token", "method"),
+    [
+        (lambda: sign(ws="chat:workspace-2"), TOOL_CALL),
+        (lambda: sign(text_of(wire())), "tools/list"),
+        (lambda: sign(aud_sha=None), "initialize"),
+    ],
+    ids=["other-workspace", "document-on-a-listing", "null-document-on-initialize"],
+)
+def test_a_refused_token_spends_no_id(token: Callable[[], str], method: str) -> None:
+    """Every check runs before the id is spent, the request's method included."""
     kept = Kept()
     with pytest.raises(Refused):
-        asyncio.run(door(kept).token(sign(ws="chat:workspace-2")))
+        asyncio.run(door(kept).token(token(), method))
     assert kept.asked == [], "nothing spent"
 
 

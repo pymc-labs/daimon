@@ -6,10 +6,11 @@ It makes the checks that are the same for every server, and nothing that is a se
 
     door = Door("acme-records", public_key_text, workspace="discord:<guild id>",
                 spent=your_spent_ids, reads={"records_search"}, writes={"records_add"})
-    identity = await door.token(request.headers["authorization"])   # every request
-    door.method(identity, message["method"])                          # every request
-    call = door.call(identity, params)                                # every tools/call
+    identity = await door.token(request.headers["authorization"], message["method"])
+    call = door.call(identity, message["params"])     # every tools/call
     result = run(call.tool, call.document, call.arguments)
+
+`door.token` runs on every MCP request; `door.erasure` alone on an erasure request.
 
 Each raises `Refused`, whose `code` says why and whose `stage` says how to answer. The contract is
 `CONTRACT.md` beside its examples (`daimon/testing/door_fixtures/` in the Daimon repository).

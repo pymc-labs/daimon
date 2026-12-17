@@ -4,9 +4,9 @@ Install:  pip install "daimon-door @ git+https://github.com/pymc-labs/daimon@<co
 Run:      SERVER_NAME=tools SERVER_WORKSPACE=discord:<guild id> \
           SIGNED_SERVER_PUBLIC_KEY='<the public key Daimon gave you>' python signed_server.py
 
-`daimon_door` makes every check of Daimon's contract: the signed token on every request
-(`Door.token`) against the request's method (`Door.method`: only a tool call signs a document),
-and on every tool call the audience document, the operation it authorizes and,
+`daimon_door` makes every check of Daimon's contract: the signed token on every request, for
+the request's method (`Door.token`: only a tool call's token signs a document), and on every
+tool call the audience document, the operation it authorizes and,
 for a write, its approval (`Door.call`), after which a write runs on exactly the arguments that
 were approved. What is left here is the server's own: its tools, whether each only reads
 (`readOnlyHint`, which Daimon sorts them by), and which notes a Space opens.
@@ -147,22 +147,19 @@ def call(door: Door, identity: Identity, params: dict[str, JsonValue]) -> Result
 async def respond(door: Door, authorization: str, body: bytes) -> tuple[int, Result | None]:
     """One request to the server: its HTTP status and answer."""
     try:
-        identity = await door.token(authorization)  # every request, not only tool calls
-    except Refused:
-        return 401, {"error": "The signed identity was not accepted."}
-    try:
         message: JsonValue = json.loads(body)
     except (ValueError, RecursionError):  # not JSON, or deeper than this machine's reader goes
         message = None
-    if not isinstance(message, dict) or not isinstance(params := message.get("params", {}), dict):
-        return 400, {"error": "The request is not JSON-RPC."}
-    method, request_id = message.get("method"), message.get("id")
-    if not isinstance(method, str):
-        return 400, {"error": "The request is not JSON-RPC."}
-    try:
-        door.method(identity, method)  # every request: only a tool call's token signs a document
+    method = message.get("method") if isinstance(message, dict) else None
+    try:  # every request, not only tool calls; a body with no method is checked as no tool call
+        identity = await door.token(authorization, method if isinstance(method, str) else "")
     except Refused:
         return 401, {"error": "The signed identity was not accepted."}
+    if not isinstance(message, dict) or not isinstance(params := message.get("params", {}), dict):
+        return 400, {"error": "The request is not JSON-RPC."}
+    request_id = message.get("id")
+    if not isinstance(method, str):
+        return 400, {"error": "The request is not JSON-RPC."}
     result: Result
     if method == "tools/call":
         result = call(door, identity, params)

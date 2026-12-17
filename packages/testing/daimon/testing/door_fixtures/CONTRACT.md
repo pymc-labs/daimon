@@ -41,9 +41,8 @@ package:
 ```python
 door = Door("acme-records", public_keys, workspace="discord:<guild id>",
             spent=spent_ids, reads={"records_search"}, writes={"records_add"})
-identity = await door.token(request.headers["authorization"])   # every request
-door.method(identity, message["method"])                          # every request
-call = door.call(identity, params)                                # every tools/call
+identity = await door.token(request.headers["authorization"], message["method"])  # every request
+call = door.call(identity, message["params"])                                     # every tools/call
 ```
 
 `call.document` is the verified document and `call.arguments` what the tool runs on. Each
@@ -54,9 +53,9 @@ and run a tool only on a `Call` the package returned.
 ## 2. The token
 
 An EdDSA JWT in `Authorization: Bearer ...` on every HTTP request Daimon makes to the server,
-`initialize`, `notifications/initialized` and `tools/list` included. The package checks it and
-spends its `jti` (`Door.token`), and the server must call it on EVERY request, never only on
-`tools/call`.
+`initialize`, `notifications/initialized` and `tools/list` included. The package checks it for
+the request's JSON-RPC method and spends its `jti` (`Door.token`), and the server must call it
+on EVERY request, never only on `tools/call`.
 
 **Header.** Exactly `{"alg":"EdDSA","typ":"JWT","kid":<key id>}`, read as strict JSON: another
 `alg` or `typ`, another field, or a `kid` that is not a string refuses the token (`bad_token`).
@@ -87,8 +86,8 @@ set, refuses the token. Claims are read as strict JSON (section 3).
 - `aud_sha` is the base64url (no padding) SHA-256 of the audience document's exact UTF-8 string,
   a string. It is a claim of a `tools/call` token only: the token of any other request
   (`initialize`, `notifications/initialized`, `tools/list`) has none, not even a null one, and
-  is refused when it has (`Door.method`, `bad_token`). A `tools/call` token without one is
-  refused at the call (`no_document`, section 4).
+  is refused when it has (`bad_token`), before its `jti` is spent. A `tools/call` token without
+  one is refused at the call (`no_document`, section 4).
 - The erasure route names no workspace: the erasure request is bound to a workspace only when
   Daimon sends it (section 10). A token is for one route: one with `purpose` is refused on the
   MCP route, and one without it on the erasure route.
@@ -170,8 +169,8 @@ decision. Each of these is added, if at all, by a written change to this file.
 The package makes these checks, in this order, before the tool reads anything. The first that
 fails decides the refusal. The server must answer each refusal as the table below says.
 
-1. The token (section 2), and that it is a `tools/call` token (`Door.method`). Refused: HTTP
-   401, stage `door`.
+1. The token (section 2), for the method `tools/call` (`Door.token`). Refused: HTTP 401, stage
+   `door`.
 2. `params.name` is a string and `params._meta`, when present, an object (`bad_call`).
 3. The token has an `aud_sha` (`no_document`); `_meta["daimon/audience"]` is a string
    (`document_not_string`) whose hash is `aud_sha` (`document_not_signed`).
