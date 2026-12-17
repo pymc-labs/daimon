@@ -226,7 +226,6 @@ def test_models_and_complete_round_trip() -> None:
                     "as_of": "2026-10-20T00:00:00Z",
                     "future": 1,
                 },
-                "default": True,
             }
         ],
         "fetched_at": "2026-10-20T00:00:00Z",

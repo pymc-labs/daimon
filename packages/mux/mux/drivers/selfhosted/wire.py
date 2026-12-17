@@ -729,7 +729,6 @@ class ModelEntry(ResponseModel):
     input: list[str] = ["text"]  # text, image, file, audio, video; open set
     supports: list[str] = []  # tools, effort, web_search, ...; open set
     price: ModelPrice | None = None  # None when unknown or dynamic
-    default: bool = False  # the entry a bare model id resolves to
 
 
 class ModelsResponse(ResponseModel):
