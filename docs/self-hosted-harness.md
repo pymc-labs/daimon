@@ -59,7 +59,7 @@ first message is answered. It ends with one line for each thing left to do.
 | `--database-url` | Required unless `DAIMON_DATABASE__URL` is set. |
 | `--tenant-id` | The tenant. Optional when there is only one. |
 | `--default-model` | The `<provider>/<model>` new selections get. Optional when the harness offers one model. |
-| `--side-call-model` | The model for titles and other side calls. |
+| `--side-call-model` | The model for thread titles, reply checks and owner notices, billed like a reply. Default: `--default-model`. |
 | `--agent <name>` | Repeatable. Moves that agent to the self-hosted backend on the default model, with the same offer check and audit entry as an admin's change. |
 | `--infrastructure-usd` | Your audited cost per model request. |
 | `--reply-limit-usd` | The most one reply may spend. |
