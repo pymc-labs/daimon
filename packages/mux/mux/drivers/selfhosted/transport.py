@@ -24,6 +24,15 @@ _JSON = TypeAdapter[JsonValue](JsonValue)
 TokenProvider = Callable[[], Awaitable[str]]
 
 
+def carries_mcp_authorization(method: str, path: str) -> bool:
+    """A turn submission, or a decision that may continue a turn parked across a restart."""
+    parts = path.split("/")
+    return method == "POST" and (
+        path == "/v0/turns"
+        or (len(parts) == 5 and parts[:3] == ["", "v0", "turns"] and parts[4] == "actions")
+    )
+
+
 def sandbox_id(session_id: str) -> str:
     return "sh-" + hashlib.sha256(session_id.encode()).hexdigest()[:40]
 
@@ -251,9 +260,8 @@ class DirectTransport:
         query.insert(0, ("after_seq", str(fence)))
         query.append(("session_id", session_id))
         path = parsed.path + "?" + urlencode(query)
-        turn = method == "POST" and parsed.path == "/v0/turns"
-        if mcp_authorization is not None and not turn:
-            raise ValueError("MCP authorization is only valid for turn submission")
+        if mcp_authorization is not None and not carries_mcp_authorization(method, parsed.path):
+            raise ValueError("MCP authorization is only valid for turn submission and actions")
         if self._session_pool:
             if any(key.lower() == "identifier" for key, _ in query):
                 raise ValueError("session pool identifier is derived from the mux session")
@@ -331,9 +339,8 @@ class FoundryInvocationsTransport(DirectTransport):
         query_params = [(key, value) for key, value in query_params if key != "after_seq"]
         query_params.insert(0, ("after_seq", str(fence)))
         query_params.append(("session_id", session_id))
-        turn = method == "POST" and parsed.path == "/v0/turns"
-        if mcp_authorization is not None and not turn:
-            raise ValueError("MCP authorization is only valid for turn submission")
+        if mcp_authorization is not None and not carries_mcp_authorization(method, parsed.path):
+            raise ValueError("MCP authorization is only valid for turn submission and actions")
         envelope: dict[str, JsonValue] = {
             "c3": {
                 "method": method,

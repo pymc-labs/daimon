@@ -740,6 +740,8 @@ class SelfHostedEvents:
                         body=body.model_dump(mode="json", exclude_unset=True),
                         session_id=session.id,
                         after_seq=await self.cursor(session),
+                        # A turn parked across a harness restart continues with its MCP servers.
+                        mcp_authorization=mcp_authorization,
                     )
                 except ProviderError as error:
                     if not error.retryable:

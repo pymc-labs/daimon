@@ -639,8 +639,10 @@ async def test_actions_use_explicit_decision_without_null_ambiguity(decision):
     def handle(request):
         if request.url.path.endswith("/actions"):
             actions.append(json.loads(request.content))
+            headers.append(request.headers.get("X-Daimon-MCP-Authorization"))
         return fake.handle(request)
 
+    headers: list[str | None] = []
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         driver, session = await setup(client, fake)
         await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
@@ -651,8 +653,11 @@ async def test_actions_use_explicit_decision_without_null_ambiguity(decision):
             if decision == "result"
             else UserToolConfirmation(action_id="approval", decision=decision)
         )
-        await driver.events.send(SCOPE, session.ref, [action], key="action")
+        await driver.events.send(
+            SCOPE, session.ref, [action], key="action", mcp_authorization="Bearer per-turn"
+        )
         assert actions[0]["decision"] == decision
+        assert headers == ["Bearer per-turn"], "a resumed turn needs its MCP credential"
         assert ("result" in actions[0]) == (decision == "result")
         if decision == "result":
             assert actions[0]["result"] == {
@@ -662,7 +667,7 @@ async def test_actions_use_explicit_decision_without_null_ambiguity(decision):
 
 
 @pytest.mark.parametrize("foundry", [False, True])
-async def test_mcp_credential_only_appears_in_turn_header_and_never_invocation_json(
+async def test_mcp_credential_only_appears_in_turn_and_action_headers_never_in_json(
     foundry, caplog
 ):
     import logging
@@ -699,13 +704,31 @@ async def test_mcp_credential_only_appears_in_turn_header_and_never_invocation_j
             mcp_authorization=credential,
         )
         await transport.request(
+            "POST",
+            "/v0/turns/turn/actions",
+            after_seq=0,
+            session_id="session",
+            body={"action_id": "a", "decision": "allow"},
+            mcp_authorization=credential,
+        )
+        await transport.request(
             "GET", "/v0/sessions/session/events?after_seq=0", after_seq=0, session_id="session"
         )
         await transport.request(
             "POST", "/v0/turns/turn/cancel", after_seq=0, session_id="session", body={}
         )
-        assert requests[0].headers["X-Daimon-MCP-Authorization"] == credential
-        assert all("X-Daimon-MCP-Authorization" not in request.headers for request in requests[1:])
+        with pytest.raises(ValueError, match="only valid"):
+            await transport.request(
+                "POST",
+                "/v0/turns/turn/input",
+                after_seq=0,
+                session_id="session",
+                body={},
+                mcp_authorization=credential,
+            )
+        # A decision may continue a turn parked across a restart, which needs its MCP servers.
+        assert [r.headers["X-Daimon-MCP-Authorization"] for r in requests[:2]] == [credential] * 2
+        assert all("X-Daimon-MCP-Authorization" not in request.headers for request in requests[2:])
         assert all(credential.encode() not in request.content for request in requests)
         assert credential not in caplog.text
 
