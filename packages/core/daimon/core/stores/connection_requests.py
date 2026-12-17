@@ -65,7 +65,8 @@ async def open_request(
 ) -> ConnectionRequestRow:
     """Ask for a decision. `requested_by` is None when Daimon raised it. When the same
     request is already open, its payload is replaced and, if that changed it, its card is
-    claimable again, so a card never shows what is no longer asked."""
+    claimable again and it gets a new id, so a card or page that showed the old ask finds the
+    request gone and a press on it decides nothing."""
     stmt = insert(ConnectionRequest).values(
         tenant_id=tenant_id,
         kind=kind,
@@ -76,16 +77,14 @@ async def open_request(
         requester_platform=requester_platform,
         requester_platform_user_id=requester_platform_user_id,
     )
-    held = ConnectionRequest.payload
+    changed = ConnectionRequest.payload.is_distinct_from(stmt.excluded.payload)
     stmt = stmt.on_conflict_do_update(
         index_elements=["connection_id", "kind", "share_id"],
         index_where=text("state = 'open'"),
         set_={
             "payload": stmt.excluded.payload,
-            "carded_at": case(
-                (held.is_distinct_from(stmt.excluded.payload), None),
-                else_=ConnectionRequest.carded_at,
-            ),
+            "id": case((changed, func.gen_random_uuid()), else_=ConnectionRequest.id),
+            "carded_at": case((changed, None), else_=ConnectionRequest.carded_at),
         },
     ).returning(ConnectionRequest)
     orm = await session.scalar(stmt)

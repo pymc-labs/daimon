@@ -12,6 +12,7 @@ already done or already refused.
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
@@ -80,7 +81,7 @@ class CallDeps:
 
 
 OPERATION: Final = "connection_call"
-_TOOL_NAME_LIMIT: Final = 64
+_PLAIN_NAME: Final = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 #: What the record names for a read of a skill or of knowledge, which have no tool.
 READ_SKILL: Final = "read_skill"
 READ_KNOWLEDGE: Final = "read_knowledge"
@@ -90,6 +91,10 @@ SIGN_IN_NOT_SET_UP: Final = "Sign-in is not set up on this Daimon yet. Ask whoev
 
 CallReason = Reason | Literal["failed"]
 """`ran`, a refusal code, or `failed`: the gate let it through and the server did not answer."""
+
+
+def _plain(name: str) -> str:
+    return name if _PLAIN_NAME.fullmatch(name) else "unknown"
 
 
 async def record(
@@ -102,8 +107,9 @@ async def record(
 ) -> None:
     """Append one call to the security audit, in a transaction of its own. Never takes the
     call's arguments or result. `tool` is the tool's name, or `read_skill` or `read_knowledge`
-    for a read. A database failure is raised; the uses in this module go through `_record`,
-    which logs a row that cannot be written and lets the use continue."""
+    for a read. A member chooses both names, so each is kept only as a plain name and else
+    recorded as `unknown`. A database failure is raised; the uses in this module go through
+    `_record`, which logs a row that cannot be written and lets the use continue."""
     outcome = "allowed" if reason == "ran" else "error" if reason == "failed" else "denied"
     async with sessions.begin() as session:
         await append_event(
@@ -113,7 +119,7 @@ async def record(
             agent_id=None,
             platform=person.platform,
             platform_user_id=person.platform_user_id,
-            tool_name=f"{connection_key}/{tool[:_TOOL_NAME_LIMIT]}",
+            tool_name=f"{_plain(connection_key)}/{_plain(tool)}",
             operation=OPERATION,
             outcome=outcome,
             reason=reason,
@@ -155,19 +161,21 @@ async def recent(
     sessions: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
     *,
-    connection_key: str | None = None,
+    connection: ConnectionRow | None = None,
     account_id: uuid.UUID | None = None,
     limit: int = 100,
 ) -> list[Call]:
-    """The latest recorded uses in a workspace, newest first, of one connection and one
-    person where given."""
+    """The latest recorded uses in a workspace, newest first, of one connection (only those
+    since it was added, as its key may have been used by one removed before) and one person
+    where given."""
     async with sessions() as session:
         rows = await list_recent(
             session,
             tenant_id=tenant_id,
             limit=limit,
             operation=OPERATION,
-            tool_prefix=None if connection_key is None else f"{connection_key}/",
+            tool_prefix=None if connection is None else f"{connection.key}/",
+            since=None if connection is None else connection.created_at,
             account_id=account_id,
         )
     found: list[Call] = []
@@ -341,7 +349,7 @@ async def _listed(deps: CallDeps, person: Person, reach: Reach) -> tuple[review.
             opened = await open_upstream(deps.upstream, person, conn, stack=stack, plan=plan)
             if isinstance(opened, NeedsSignIn | Refused):
                 raise _unreached(opened)
-            listed = await opened.list_tools()
+            listed = review.one_per_name(await opened.list_tools())
     except McpCallError as err:
         raise _http_stop(conn, err.status if err.kind == "refused" else None) from err
     deps.tools.put(conn.tenant_id, requester, conn.url, stamp, listed)
@@ -461,16 +469,17 @@ async def _skills_raw(channel: Channel, conn: ConnectionRow) -> tuple[JsonValue,
 
 
 def _entries(raw: Sequence[JsonValue]) -> list[SkillEntry]:
-    """The listing's checked, static entries; one that fails a check is not offered."""
-    found: list[SkillEntry] = []
+    """The listing's checked, static entries, the first of each address; one that fails a
+    check is not offered."""
+    found: dict[str, SkillEntry] = {}
     for item in raw:
         try:
             entry = parse_entry(item)
         except SkillRejected:
             continue
         if entry is not None:
-            found.append(entry)
-    return found
+            found.setdefault(entry.uri, entry)
+    return list(found.values())
 
 
 def _skill_directories(raw: Sequence[JsonValue]) -> tuple[str, ...]:

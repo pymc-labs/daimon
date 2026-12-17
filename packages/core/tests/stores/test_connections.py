@@ -112,6 +112,13 @@ async def test_a_changed_tool_waits_again_and_an_unchanged_one_keeps_its_decisio
     assert (tools["find"].state, tools["find"].kind) == ("approved", "read")
     assert (tools["save"].state, tools["save"].kind) == ("waiting", None)
 
+    await store.set_tool(
+        db_session, **ids, name="find", state="off", kind=None, by=admin.id, now=NOW
+    )
+    assert await store.note_tools(db_session, **ids, listed=[note("find", "c")]) == []
+    off = {t.name: t for t in await store.list_tools(db_session, **ids)}["find"]
+    assert (off.state, off.digest, off.reviewed_by) == ("off", "c", admin.id), "off stays off"
+
     with pytest.raises(Exception, match="ck_connection_tools_approved_kind"):
         async with db_session.begin_nested():
             await store.set_tool(
@@ -139,8 +146,10 @@ async def test_one_request_is_open_per_subject_and_decided_once(db_session: Asyn
         payload={"tools": ["find", "save"]},
         requested_by=None,  # type: ignore[arg-type]
     )
-    assert same.id == first.id and same.payload == {"tools": ["find", "save"]}
-    assert same.carded_at is None, "a changed request is carded again"
+    assert same.id != first.id and same.payload == {"tools": ["find", "save"]}
+    assert same.carded_at is None, "a changed request is carded again, as a new one"
+    assert await requests.get_request(db_session, tenant_id=tenant.id, request_id=first.id) is None
+    first = same
     assert await requests.count_pending(db_session, tenant_id=tenant.id) == 1
 
     decided = await requests.decide_request(

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal, cast
 
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
@@ -55,6 +55,14 @@ class Asked:
     skills: tuple[ConnectionSkillRow, ...]
 
 
+def named(request: ConnectionRequestRow, key: Literal["tools", "skills"]) -> dict[str, str]:
+    """What a `tools` or `skills` request names: each tool or skill with the digest it showed."""
+    held: object = request.payload.get(key)
+    if not isinstance(held, dict):
+        return {}
+    return {str(name): str(digest) for name, digest in cast("dict[object, object]", held).items()}
+
+
 def name_of(request: ConnectionRequestRow, connection: ConnectionRow | None) -> str:
     return connection.name if connection else str(request.payload.get("agent") or "The agent")
 
@@ -95,20 +103,20 @@ async def _asked(
         tools: tuple[ConnectionToolRow, ...] = ()
         skills: tuple[ConnectionSkillRow, ...] = ()
         if conn is not None and request.kind == "tools":
-            named = set(request.payload.get("tools") or [])
+            shown = named(request, "tools")
             tools = tuple(
                 t
                 for t in await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
-                if t.name in named and t.state == "waiting"
+                if t.state == "waiting" and shown.get(t.name) == t.digest
             )
         if conn is not None and request.kind == "skills":
-            named = set(request.payload.get("skills") or [])
+            shown = named(request, "skills")
             skills = tuple(
                 s
                 for s in await store.list_skills(
                     session, tenant_id=tenant_id, connection_id=conn.id
                 )
-                if s.uri in named and s.state == "waiting"
+                if s.state == "waiting" and shown.get(s.uri) == s.digest
             )
         out.append(
             Asked(
@@ -146,7 +154,7 @@ def detail(entry: Asked, *, who: str | None = None) -> str:
         case "changes":
             return CHANGES_LABEL.get(str(request.payload.get("changes")), "")
         case "tools":
-            return ", ".join(t.name for t in entry.tools)
+            return ", ".join(f"{t.name} ({t.suggested})" for t in entry.tools)
         case "skills":
             return ", ".join(s.name for s in entry.skills)
     return ""
@@ -183,6 +191,7 @@ __all__ = [
     "asked",
     "detail",
     "name_of",
+    "named",
     "open_requests",
     "told",
 ]

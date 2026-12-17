@@ -68,6 +68,9 @@ from mux.contracts.errors import ProviderError
 log = structlog.get_logger(__name__)
 
 GONE: Final = "This connection is gone. Ask an admin."
+KEY_COPIES_LEFT: Final = (
+    "Some saved copies of its key could not be deleted. Ask whoever runs Daimon to delete them."
+)
 _ONE_AT_A_TIME: Final = "The agent was being changed at the same time. Try again."
 _HARNESS: Final = "This agent cannot be given connections yet. Choose another agent."
 _KEY_HELD: Final = "This agent already holds a key for this server. Ask an admin."
@@ -310,11 +313,8 @@ async def take(deps: Deps, actor: Actor, connection_id: uuid.UUID, agent_id: str
         return Refused(GONE)
     clean = await detach(deps, conn, agent_id)
     await _forget(deps, conn, agent_id)
-    return Done(
-        f"{conn.name} is taken from the agent.",
-        connection=conn,
-        unsynced=() if clean else (agent_id,),
-    )
+    text = f"{conn.name} is taken from the agent."
+    return Done(text if clean else f"{text} {KEY_COPIES_LEFT}", connection=conn)
 
 
 async def sync(deps: Deps, tenant_id: uuid.UUID, connection_id: uuid.UUID) -> tuple[str, ...]:
@@ -348,4 +348,13 @@ async def sync(deps: Deps, tenant_id: uuid.UUID, connection_id: uuid.UUID) -> tu
     return tuple(failed)
 
 
-__all__ = ["GONE", "address_for", "detach", "give", "sync", "take", "toolset_config"]
+__all__ = [
+    "GONE",
+    "KEY_COPIES_LEFT",
+    "address_for",
+    "detach",
+    "give",
+    "sync",
+    "take",
+    "toolset_config",
+]

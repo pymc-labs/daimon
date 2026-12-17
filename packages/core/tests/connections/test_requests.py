@@ -10,6 +10,7 @@ import pytest
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections import agents, inbox, requests, views
 from daimon.core.connections.model import Actor, Decided, Done, Refused, Waiting
+from daimon.core.connections.review import digest, note_listing
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent
@@ -24,6 +25,7 @@ from daimon.core.stores.connections import (
     ToolNote,
 )
 from daimon.testing.factories import make_account, make_tenant
+from pydantic import JsonValue
 
 from .conftest import AGENT_ID, NOW, World
 from .support import connection, named_space
@@ -364,3 +366,35 @@ async def test_an_agent_share_applies_at_once_for_an_admin_and_waits_for_a_membe
     assert isinstance(
         await requests.unshare_agent(world.deps, world.member, agent, done.share.id), Done
     )
+
+
+async def test_an_approval_covers_only_what_its_card_showed(world: World) -> None:
+    conn = await _add(world, world.member)
+    shared = await requests.share(world.deps, world.admin, conn.id, audience="everyone")
+    assert isinstance(shared, Done)
+
+    def tool(name: str, text: str) -> dict[str, JsonValue]:
+        return {"name": name, "description": text, "inputSchema": {"type": "object"}}
+
+    async def note(*listed: dict[str, JsonValue]) -> queue.ConnectionRequestRow:
+        async with world.deps.sessions.begin() as session:
+            await note_listing(session, conn, listed)
+            (asked,) = await queue.list_open(session, tenant_id=conn.tenant_id)
+        return asked
+
+    old = await note(tool("look", "v1"), tool("edit", "v1"))
+    new = await note(tool("look", "v1"), tool("edit", "v2"))
+    assert new.id != old.id, "a changed ask is a new request"
+    gone = await requests.decide(world.deps, world.admin, old.id, approve=True)
+    assert isinstance(gone, Refused) and "gone" in gone.text
+    assert await _tools(world, conn) == {"look": ("waiting", None), "edit": ("waiting", None)}
+
+    async with world.deps.sessions.begin() as session:
+        stale = await queue.open_request(
+            session, tenant_id=conn.tenant_id, kind="tools", connection_id=conn.id,
+            payload={"tools": {"look": "stale", "edit": digest(tool("edit", "v2"))}},
+            requested_by=None,
+        )  # fmt: skip
+    decided = await requests.decide(world.deps, world.admin, stale.id, approve=True)
+    assert isinstance(decided, Decided)
+    assert await _tools(world, conn) == {"look": ("waiting", None), "edit": ("approved", "change")}

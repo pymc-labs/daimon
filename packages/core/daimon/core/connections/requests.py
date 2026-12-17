@@ -496,7 +496,8 @@ async def remove(deps: Deps, actor: Actor, connection_id: uuid.UUID) -> Outcome:
     async with deps.sessions.begin() as session:
         await delete_connector_tokens_for_agent(session, agent_id=conn.id)
         await store.delete_connection(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-    return Done(f"{conn.name} is removed.", unsynced=tuple(leftovers))
+    text = f"{conn.name} is removed."
+    return Done(f"{text} {agents.KEY_COPIES_LEFT}" if leftovers else text)
 
 
 async def _agent_refusal(
@@ -686,9 +687,9 @@ async def _carry_out(
             assert conn is not None, "a tools request names its connection"
             if not approve:
                 return None
-            names = set(req.payload.get("tools") or [])
+            shown = inbox.named(req, "tools")
             for tool in await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id):
-                if tool.name in names and tool.state == "waiting":
+                if tool.state == "waiting" and shown.get(tool.name) == tool.digest:
                     await store.set_tool(
                         session,
                         tenant_id=tenant_id,
@@ -704,11 +705,11 @@ async def _carry_out(
             assert conn is not None, "a skills request names its connection"
             if not approve:
                 return None
-            uris = set(req.payload.get("skills") or [])
+            shown = inbox.named(req, "skills")
             for skill in await store.list_skills(
                 session, tenant_id=tenant_id, connection_id=conn.id
             ):
-                if skill.uri in uris and skill.state == "waiting":
+                if skill.state == "waiting" and shown.get(skill.uri) == skill.digest:
                     await store.set_skill(
                         session,
                         tenant_id=tenant_id,

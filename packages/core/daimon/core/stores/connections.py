@@ -24,7 +24,7 @@ from daimon.core._models import (
 )
 from daimon.core.errors import StoreError
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import CursorResult, delete, func, select, update
+from sqlalchemy import CursorResult, case, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -392,8 +392,9 @@ async def note_tools(
     listed: Sequence[ToolNote],
 ) -> list[str]:
     """Record what the server lists now. A new tool, or one whose digest changed, waits for
-    review again (its earlier decision is cleared). Returns those names. A tool the server
-    no longer lists keeps its row."""
+    review again (its earlier decision is cleared); a tool an admin turned off stays off, with
+    its decision, and only what the server says is updated. Returns the names that now wait.
+    A tool the server no longer lists keeps its row."""
     if not listed:
         return []
     stmt = insert(ConnectionTool).values(
@@ -409,20 +410,21 @@ async def note_tools(
             for tool in listed
         ]
     )
+    off = ConnectionTool.state == "off"
     stmt = stmt.on_conflict_do_update(
         index_elements=["connection_id", "name"],
         set_={
             "digest": stmt.excluded.digest,
             "suggested": stmt.excluded.suggested,
             "snapshot": stmt.excluded.snapshot,
-            "kind": None,
-            "state": "waiting",
-            "reviewed_by": None,
-            "reviewed_at": None,
+            "kind": case((off, ConnectionTool.kind)),
+            "state": case((off, ConnectionTool.state), else_="waiting"),
+            "reviewed_by": case((off, ConnectionTool.reviewed_by)),
+            "reviewed_at": case((off, ConnectionTool.reviewed_at)),
         },
         where=ConnectionTool.digest != stmt.excluded.digest,
-    ).returning(ConnectionTool.name)
-    return list(await session.scalars(stmt))
+    ).returning(ConnectionTool.name, ConnectionTool.state)
+    return [name for name, state in await session.execute(stmt) if state == "waiting"]
 
 
 async def set_tool(

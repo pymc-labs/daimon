@@ -38,7 +38,7 @@ async def test_open_requests_come_oldest_first_with_what_a_decision_needs(world:
     async with world.deps.sessions.begin() as session:
         tools = await queue.open_request(
             session, tenant_id=conn.tenant_id, kind="tools", connection_id=conn.id,
-            payload={"tools": ["edit", "gone"]}, requested_by=None,
+            payload={"tools": {"edit": "d", "gone": "d"}}, requested_by=None,
         )  # fmt: skip
 
     waiting = await inbox.open_requests(world.deps.sessions, world.tenant_id)
@@ -48,7 +48,7 @@ async def test_open_requests_come_oldest_first_with_what_a_decision_needs(world:
     assert inbox.detail(share) == "Research"
     assert inbox.detail(changes) == inbox.CHANGES_LABEL["ask"] == "Changes ask first"
     assert [t.name for t in new_tools.tools] == ["edit"], "only a waiting tool it names"
-    assert inbox.detail(new_tools) == "edit"
+    assert inbox.detail(new_tools) == "edit (change)"
 
     by_id = await inbox.asked(world.deps.sessions, world.tenant_id, loose.request.id)
     assert by_id == changes

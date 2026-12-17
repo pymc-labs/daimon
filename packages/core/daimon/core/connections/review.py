@@ -88,6 +88,16 @@ def suggested_kind(tool: Listed) -> ToolKind:
     return "read" if effect == "read" else "change"
 
 
+def one_per_name[T: Listed](listed: Sequence[T]) -> tuple[T, ...]:
+    """The listing with the first entry of each name; an entry with no usable name is
+    dropped, so every reader sees one tool per name."""
+    first: dict[str, T] = {}
+    for tool in listed:
+        if (name := _name(tool)) is not None:
+            first.setdefault(name, tool)
+    return tuple(first.values())
+
+
 def tool_notes(listed: Sequence[Listed]) -> list[ToolNote]:
     """The listing as `note_tools` stores it; an entry with no usable name is left out."""
     return [
@@ -190,11 +200,11 @@ async def note_listing(
     )
     if not changed or not await _shared(session, conn):
         return changed
-    waiting = sorted(
-        row.name
+    waiting = {
+        row.name: row.digest
         for row in await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
         if row.state == "waiting"
-    )
+    }
     await requests.open_request(
         session,
         tenant_id=conn.tenant_id,
@@ -233,11 +243,11 @@ async def note_skills(
     )
     if not changed or conn.skills != "review" or not await _shared(session, conn):
         return
-    waiting = sorted(
-        row.uri
+    waiting = {
+        row.uri: row.digest
         for row in await store.list_skills(session, tenant_id=conn.tenant_id, connection_id=conn.id)
         if row.state == "waiting"
-    )
+    }
     await requests.open_request(
         session,
         tenant_id=conn.tenant_id,
@@ -255,6 +265,7 @@ __all__ = [
     "note_listing",
     "note_skills",
     "offered",
+    "one_per_name",
     "skill_notes",
     "skills_visible",
     "suggested_kind",

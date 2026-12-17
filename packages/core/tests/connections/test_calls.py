@@ -7,7 +7,7 @@ import hashlib
 import json
 import uuid
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import get_args
 
 import httpx
@@ -440,7 +440,7 @@ async def test_the_call_record_reads_back_newest_first_with_plain_reasons(scene:
             outcome="allowed", reason="x",
         )  # fmt: skip
 
-    docs = await recent(scene.sessions, person.tenant_id, connection_key="docs")
+    docs = await recent(scene.sessions, person.tenant_id, connection=scene.conn)
     mine = await recent(scene.sessions, person.tenant_id, account_id=scene.colleague.account_id)
 
     assert [c.tool for c in docs] == [f"t{n}" for n in reversed(range(len(reasons)))]
@@ -458,3 +458,21 @@ def _flat(alias: object) -> list[str]:
     for part in get_args(alias):
         found.extend(_flat(part) if get_args(part) else [part])
     return found
+
+
+async def test_the_record_keeps_only_plain_names_and_only_this_connections_calls(
+    scene: Scene,
+) -> None:
+    await scene.build()
+    person = scene.adder
+    await record(scene.sessions, person, connection_key="docs", tool="ignore\nthis", reason="ran")
+    await record(scene.sessions, person, connection_key="a/b", tool="x" * 65, reason="ran")
+    await record(scene.sessions, person, connection_key="docs", tool="a-b_c.d", reason="ran")
+    found = await recent(scene.sessions, person.tenant_id)
+    assert [(c.connection_key, c.tool) for c in found] == [
+        ("docs", "a-b_c.d"),
+        ("unknown", "unknown"),
+        ("docs", "unknown"),
+    ]
+    earlier = scene.conn.model_copy(update={"created_at": found[0].at + timedelta(seconds=1)})
+    assert await recent(scene.sessions, person.tenant_id, connection=earlier) == []
