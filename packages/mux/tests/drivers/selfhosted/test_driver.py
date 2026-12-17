@@ -42,8 +42,10 @@ SCOPE = Scope(
 
 
 class Harness:
-    def __init__(self, mode="complete", foundry=False):
+    def __init__(self, mode="complete", foundry=False, capabilities=()):
         self.mode, self.foundry = mode, foundry
+        self.capabilities = None if capabilities is None else list(capabilities)
+        self.health_reads = 0
         self.events = []
         self.requests = {}
         self.executions = 0
@@ -83,6 +85,12 @@ class Harness:
             method, path, body = envelope["method"], envelope["path"], envelope["body"]
             query = envelope["query"]
             self.calls.append(sandbox)
+        if path == "/v0/healthz":
+            self.health_reads += 1
+            health = {"ok": True, "protocol": wire.PROTOCOL, "version": "test"}
+            if self.capabilities is not None:
+                health["capabilities"] = self.capabilities
+            return httpx.Response(200, json=health)
         if path.endswith("/events"):
             session_id = path.split("/")[-2]
             values = [event for event in self.events if event["session_id"] == session_id]
@@ -265,6 +273,33 @@ async def test_stream_tools_usage_and_idempotent_resend(foundry):
         if foundry:
             assert set(fake.calls) == {sandbox_id(session.ref.id)}
             assert session.binding.native_refs["sandbox"] == sandbox_id(session.ref.id)
+
+
+async def test_open_events_is_asked_only_when_listed_and_health_is_read_once():
+    """A harness that predates the capability list gets today's request bytes."""
+    bodies = {}
+    for name, capabilities in (("old", None), ("unlisted", ()), ("new", ("open_events",))):
+        fake = Harness(capabilities=capabilities)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+            driver, session = await setup(client, fake)
+            await driver.events.send(SCOPE, session.ref, [MESSAGE], key="first")
+            await driver.events.send(SCOPE, session.ref, [MESSAGE], key="second")
+            assert fake.health_reads == 1, "health is read once per driver instance"
+            bodies[name] = fake.request
+    assert bodies["old"] == bodies["unlisted"]
+    assert "open_events" not in bodies["old"], "an unlisted capability is never requested"
+    assert bodies["new"] == {**bodies["old"], "open_events": True}
+
+
+async def test_request_needing_an_unlisted_capability_is_refused_before_sending(monkeypatch):
+    fake = Harness(capabilities=("open_events",))
+    monkeypatch.setattr(wire, "required_capabilities", lambda request: frozenset({"steer"}))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+        driver, session = await setup(client, fake)
+        with pytest.raises(UnsupportedCapability) as refused:
+            await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        assert refused.value.missing == ("steer",)
+        assert fake.request is None, "nothing was sent"
 
 
 async def test_approval_and_reconcile_after_lost_reader():

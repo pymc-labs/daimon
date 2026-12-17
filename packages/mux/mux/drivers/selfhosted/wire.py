@@ -17,10 +17,12 @@ import binascii
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from decimal import Decimal, InvalidOperation
 from typing import Annotated, Literal, cast
 
 from pydantic import (
+    AfterValidator,
     AwareDatetime,
     BaseModel,
     ConfigDict,
@@ -33,18 +35,32 @@ from pydantic import (
 )
 
 __all__ = [
+    "CAPABILITIES",
     "CLEANUP_EXHAUSTED",
+    "DATA_MODELS",
+    "FILE_PARTS_MAX_BYTES",
+    "FILE_PART_MAX_BYTES",
+    "OPEN_EVENT_TYPES",
+    "OUTPUT_DIRECTORY",
+    "OUTPUT_FILES_MAX",
+    "OUTPUT_FILE_MAX_BYTES",
+    "PROTOCOL",
+    "SKILL_MAX_BYTES",
+    "TURN_SKILLS_MAX_BYTES",
     "ActionRequest",
     "AgentMessageData",
     "AgentMessageDeltaData",
     "CancelResponse",
     "CheckpointWarningData",
-    "DATA_MODELS",
+    "CompleteRequest",
+    "CompleteResponse",
+    "DecimalString",
     "ErrorData",
     "Event",
     "EventData",
     "EventType",
     "EventsResponse",
+    "FilePart",
     "HealthResponse",
     "HistoryGapData",
     "HostTool",
@@ -53,35 +69,43 @@ __all__ = [
     "InvocationEnvelope",
     "InvocationRequest",
     "Limits",
+    "LongContextPrice",
     "MCPServer",
-    "OUTPUT_DIRECTORY",
-    "OUTPUT_FILES_MAX",
-    "OUTPUT_FILE_MAX_BYTES",
+    "MessagePart",
+    "ModelEntry",
+    "ModelPrice",
+    "ModelRequestStartedData",
+    "ModelsResponse",
     "OutputContent",
     "OutputDeleted",
     "OutputFile",
     "OutputsResponse",
-    "ModelRequestStartedData",
-    "PROTOCOL",
     "Part",
+    "Repository",
     "RequiresActionData",
     "ResponseModel",
-    "SKILL_MAX_BYTES",
     "Skill",
     "StatusRunningData",
-    "TURN_SKILLS_MAX_BYTES",
+    "SteerRequest",
+    "SteerResponse",
     "TextPart",
+    "ThreadEndedData",
+    "ThreadStartedData",
     "ToolResultData",
     "ToolUseData",
     "TurnAccepted",
     "TurnEndedData",
     "TurnError",
     "TurnRequest",
+    "TurnSecrets",
     "URLSkill",
     "UsageData",
+    "UserInputData",
     "WireModel",
+    "Workers",
     "output_id",
     "output_route",
+    "required_capabilities",
     "skill_sha256",
     "validate_skill_path",
 ]
@@ -113,7 +137,46 @@ class ImagePart(WireModel):
     data_b64: str
 
 
-Part = Annotated[TextPart | ImagePart, Field(discriminator="type")]
+# Largest base64 text for the decoded limits below.
+FILE_PART_MAX_BYTES = 32 * 1024 * 1024
+FILE_PARTS_MAX_BYTES = 64 * 1024 * 1024
+
+
+def base64_length(decoded_bytes: int) -> int:
+    return (decoded_bytes + 2) // 3 * 4
+
+
+class FilePart(WireModel):
+    """A document or media file; the harness saves it for the agent.
+
+    The base64 text is checked when it is decoded, not here: a journaled request
+    may carry a digest in its place.
+    """
+
+    type: Literal["file"] = "file"
+    media_type: str
+    filename: str = Field(pattern=r"^[A-Za-z0-9_ -][A-Za-z0-9._ -]{0,127}$")
+    data_b64: str = Field(max_length=base64_length(FILE_PART_MAX_BYTES))
+
+    def decoded(self) -> bytes:
+        try:
+            data = base64.b64decode(self.data_b64, validate=True)
+        except (ValueError, binascii.Error):
+            raise ValueError("file part requires valid base64") from None
+        if len(data) > FILE_PART_MAX_BYTES:
+            raise ValueError("file part exceeds 32 MiB decoded bytes")
+        return data
+
+
+Part = Annotated[TextPart | ImagePart | FilePart, Field(discriminator="type")]
+# What an agent message can hold: files only travel toward the agent.
+MessagePart = Annotated[TextPart | ImagePart, Field(discriminator="type")]
+
+
+def validate_file_parts(parts: Sequence[TextPart | ImagePart | FilePart]) -> None:
+    total = sum(len(part.data_b64) for part in parts if isinstance(part, FilePart))
+    if total > base64_length(FILE_PARTS_MAX_BYTES):
+        raise ValueError("file parts exceed 64 MiB decoded bytes")
 
 
 class MCPServer(WireModel):
@@ -195,9 +258,89 @@ class URLSkill(WireModel):
 Skill = InlineSkill | URLSkill
 
 
+def check_decimal(value: str) -> str:
+    try:
+        amount = Decimal(value)
+    except InvalidOperation:
+        raise ValueError("expected a decimal string") from None
+    if value != value.strip() or not amount.is_finite() or amount < 0:
+        raise ValueError("expected a finite decimal string of at least zero")
+    return value
+
+
+# USD amounts travel as decimal strings, never floats.
+DecimalString = Annotated[str, AfterValidator(check_decimal)]
+
+
+def not_set(value: object) -> bool:
+    return value is None
+
+
 class Limits(WireModel):
     max_tool_calls: int = Field(ge=0)
     deadline_s: float = Field(gt=0, allow_inf_nan=False)
+    # Left out while unset, so request bytes stay as an older harness reads them.
+    max_cost_usd: DecimalString | None = Field(default=None, exclude_if=not_set)
+
+
+REPOSITORY_URL = re.compile(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9._-]+){2,}")
+REPOSITORIES_MAX = 10
+KEYS_FILE_MAX_BYTES = 64 * 1024
+
+
+class Repository(WireModel):
+    """A git checkout the harness clones into the agent's home when it is absent."""
+
+    url: str  # https only: host[:port]/owner/name[.git]
+    path: str  # relative to the tools' home
+    ref: str | None = Field(
+        default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,254}$", exclude_if=not_set
+    )
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, url: str) -> str:
+        if not REPOSITORY_URL.fullmatch(url) or any(
+            part in (".", "..") for part in url.split("/")[3:]
+        ):
+            raise ValueError("repository url must be https://host/owner/name")
+        return url
+
+    @field_validator("path")
+    @classmethod
+    def validate_path(cls, path: str) -> str:
+        try:
+            validate_skill_path(path)
+        except ValueError:
+            raise ValueError("repository path must be canonical, relative and POSIX") from None
+        return path
+
+    @field_validator("ref")
+    @classmethod
+    def validate_ref(cls, ref: str | None) -> str | None:
+        if ref is not None and ".." in ref:
+            raise ValueError("invalid repository ref")
+        return ref
+
+
+class TurnSecrets(WireModel):
+    """Per-turn secret values; they are neither journaled nor compared on replay."""
+
+    keys_file: str | None = Field(default=None, repr=False)  # dotenv text
+    repository_tokens: dict[str, str] = Field(default_factory=dict[str, str], repr=False)
+
+    @field_validator("keys_file")
+    @classmethod
+    def validate_keys_file(cls, text: str | None) -> str | None:
+        if text is not None and len(text.encode("utf-8")) > KEYS_FILE_MAX_BYTES:
+            raise ValueError("keys file exceeds 64 KiB")
+        return text
+
+
+class Workers(WireModel):
+    """Parallel sub-agents on the turn's model, deadline, tool-call budget and cost."""
+
+    max_parallel: int = Field(ge=1, le=8)
 
 
 class HostTool(WireModel):
@@ -221,6 +364,17 @@ class TurnRequest(WireModel):
     tool_policy: dict[str, Literal["auto", "ask", "deny"]] = Field(default_factory=dict)
     # Left out while empty, so a harness predating host tools reads every other turn.
     host_tools: list[HostTool] = Field(default_factory=list[HostTool], exclude_if=lambda v: not v)
+    # Everything below is left out at its default, and each needs a harness capability
+    # (`required_capabilities`).
+    effort: Literal["low", "medium", "high"] | None = Field(default=None, exclude_if=not_set)
+    repositories: list[Repository] = Field(
+        default_factory=list[Repository], max_length=REPOSITORIES_MAX, exclude_if=lambda v: not v
+    )
+    secrets: TurnSecrets | None = Field(default=None, repr=False, exclude_if=not_set)
+    web_search: bool = Field(default=False, exclude_if=lambda v: not v)
+    routing: str | None = Field(default=None, pattern=r"^[a-z0-9-]{1,64}$", exclude_if=not_set)
+    workers: Workers | None = Field(default=None, exclude_if=not_set)
+    open_events: bool = Field(default=False, exclude_if=lambda v: not v)
 
     @field_validator("tool_policy")
     @classmethod
@@ -229,9 +383,15 @@ class TurnRequest(WireModel):
     ) -> dict[str, Literal["auto", "ask", "deny"]]:
         """Exact tools override server/*; unspecified tools default to auto."""
         for name in policy:
-            if name not in {"bash", "read", "write", "edit"} and not re.fullmatch(
-                r"[A-Za-z0-9_.-]+/(?:[A-Za-z0-9_.-]+|\*)", name
-            ):
+            if name not in {
+                "bash",
+                "read",
+                "write",
+                "edit",
+                "glob",
+                "grep",
+                "delegate",
+            } and not re.fullmatch(r"[A-Za-z0-9_.-]+/(?:[A-Za-z0-9_.-]+|\*)", name):
                 raise ValueError("tool policy keys must be built-ins, server/tool, or server/*")
         return policy
 
@@ -254,6 +414,34 @@ class TurnRequest(WireModel):
         if len(set(names)) != len(names) or {"bash", "read", "write", "edit"} & set(names):
             raise ValueError("host tool names must be unique and not built-ins")
         return self
+
+    @model_validator(mode="after")
+    def validate_input_and_repositories(self) -> TurnRequest:
+        validate_file_parts(self.input)
+        urls = [repository.url for repository in self.repositories]
+        if len({repository.path for repository in self.repositories}) != len(urls):
+            raise ValueError("duplicate repository paths")
+        tokens = self.secrets.repository_tokens if self.secrets else {}
+        if not tokens.keys() <= set(urls):
+            raise ValueError("repository token for a url that is not listed")
+        return self
+
+
+class SteerRequest(WireModel):
+    """Extra input for a running turn; `input_id` makes a retry idempotent."""
+
+    input_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
+    input: list[Part] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_files(self) -> SteerRequest:
+        validate_file_parts(self.input)
+        return self
+
+
+class SteerResponse(ResponseModel):
+    input_id: str
+    state: Literal["queued", "delivered", "undelivered"]
 
 
 class ActionRequest(WireModel):
@@ -280,10 +468,30 @@ class CancelResponse(ResponseModel):
     cancelled: bool
 
 
+# What a harness can list in `HealthResponse.capabilities`. A harness lists one only
+# once it works for the loop it runs; a reader ignores names it does not know.
+CAPABILITIES = (
+    "complete",
+    "cost_limit",
+    "effort",
+    "file_parts",
+    "keys_file",
+    "open_events",
+    "providers",
+    "repositories",
+    "routing",
+    "search_tools",
+    "steer",
+    "web_search",
+    "workers",
+)
+
+
 class HealthResponse(ResponseModel):
     ok: Literal[True] = True
     protocol: Literal["daimon-harness/0"] = PROTOCOL
     version: str
+    capabilities: list[str] = Field(default_factory=list[str])  # sorted
 
 
 class StatusRunningData(ResponseModel):
@@ -297,7 +505,7 @@ class AgentMessageDeltaData(ResponseModel):
 
 class AgentMessageData(ResponseModel):
     message_id: str
-    parts: list[Part]
+    parts: list[MessagePart]
 
 
 class ToolUseData(ResponseModel):
@@ -328,12 +536,20 @@ class ModelRequestStartedData(ResponseModel):
 
 
 class UsageData(ResponseModel):
+    """`model` is the id as requested. The fields after `reasoning_tokens` are
+    left out by harnesses that do not report them."""
+
     request_id: str
     model: str
     input_tokens: int = Field(ge=0)
     cached_input_tokens: int = Field(ge=0)
     output_tokens: int = Field(ge=0)
     reasoning_tokens: int = Field(ge=0)
+    cache_write_tokens: int | None = Field(default=None, ge=0)  # subset of input; None: unknown
+    web_searches: int = Field(default=0, ge=0)
+    cost_usd: DecimalString | None = None  # as the provider reported it; "0" when free
+    upstream_provider: str | None = None  # who served the request, not the registry id
+    generation_id: str | None = None
 
 
 class TurnError(ResponseModel):
@@ -344,6 +560,8 @@ class TurnError(ResponseModel):
 class TurnEndedData(ResponseModel):
     outcome: Literal["completed", "interrupted", "errored"]
     error: TurnError | None = None
+    reason: str | None = None  # deadline, budget, cancelled or restart
+    undelivered_inputs: list[str] = Field(default_factory=list[str])
 
     @model_validator(mode="after")
     def require_error(self) -> TurnEndedData:
@@ -373,6 +591,27 @@ class HistoryGapData(ResponseModel):
     reason: Literal["sandbox_restored"]
 
 
+class UserInputData(ResponseModel):
+    """The loop took a steer input (`SteerRequest.input_id`) into the conversation."""
+
+    input_id: str
+
+
+class ThreadStartedData(ResponseModel):
+    thread_id: str
+    parent_thread_id: str | None = None  # None: the main thread
+    title: str
+
+
+class ThreadEndedData(ResponseModel):
+    thread_id: str
+    outcome: Literal["completed", "interrupted", "errored"]
+
+
+# Event types an older reader cannot validate: sent only to a turn that asked for
+# them with `open_events`.
+OPEN_EVENT_TYPES = frozenset({"user_input", "thread_started", "thread_ended"})
+
 EventType = Literal[
     "history_gap",
     "checkpoint_warning",
@@ -386,6 +625,9 @@ EventType = Literal[
     "usage",
     "turn_ended",
     "error",
+    "user_input",
+    "thread_started",
+    "thread_ended",
 ]
 EventData = (
     CheckpointWarningData
@@ -400,8 +642,11 @@ EventData = (
     | UsageData
     | TurnEndedData
     | ErrorData
+    | UserInputData
+    | ThreadStartedData
+    | ThreadEndedData
 )
-DATA_MODELS: dict[EventType, type[WireModel]] = {
+DATA_MODELS: dict[str, type[WireModel]] = {
     "history_gap": HistoryGapData,
     "checkpoint_warning": CheckpointWarningData,
     "status_running": StatusRunningData,
@@ -414,20 +659,28 @@ DATA_MODELS: dict[EventType, type[WireModel]] = {
     "usage": UsageData,
     "turn_ended": TurnEndedData,
     "error": ErrorData,
+    "user_input": UserInputData,
+    "thread_started": ThreadStartedData,
+    "thread_ended": ThreadEndedData,
 }
 
 
 class Event(ResponseModel):
+    """`type` reads as any string: a newer harness may send types this reader does
+    not know. Known types still validate their data."""
+
     seq: int = Field(ge=0)
     session_id: str
     turn_id: str
     at: AwareDatetime
-    type: EventType
+    type: str
     data: dict[str, JsonValue]
+    thread_id: str | None = Field(default=None, exclude_if=not_set)  # set on a worker's events
 
     @model_validator(mode="after")
     def validate_data(self) -> Event:
-        DATA_MODELS[self.type].model_validate(self.data)
+        if model := DATA_MODELS.get(self.type):
+            model.model_validate(self.data)
         return self
 
     def typed_data(self) -> WireModel:
@@ -437,6 +690,116 @@ class Event(ResponseModel):
 class EventsResponse(ResponseModel):
     events: list[Event]
     complete: bool
+
+
+def check_multiplier(value: str) -> str:
+    if check_decimal(value) and Decimal(value) < 1:
+        raise ValueError("expected a decimal string of at least one")
+    return value
+
+
+class LongContextPrice(ResponseModel):
+    """A size tier: input above `above_input_tokens` costs the base rate times these."""
+
+    above_input_tokens: int = Field(gt=0)
+    input_multiplier: Annotated[str, AfterValidator(check_multiplier)]
+    output_multiplier: Annotated[str, AfterValidator(check_multiplier)]
+
+
+class ModelPrice(ResponseModel):
+    """USD decimal strings: per 1M tokens, per search or per request."""
+
+    input: DecimalString | None = None
+    output: DecimalString | None = None
+    cache_read: DecimalString | None = None
+    cache_write: DecimalString | None = None
+    web_search: DecimalString | None = None
+    request: DecimalString | None = None
+    long_context: LongContextPrice | None = None
+    source: Literal["reported", "table", "free"]
+    as_of: AwareDatetime  # fetch time when discovered, the table's date when listed
+
+
+class ModelEntry(ResponseModel):
+    id: str  # qualified: <provider id>/<upstream model id>
+    provider: str
+    name: str
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+    input: list[str] = ["text"]  # text, image, file, audio, video; open set
+    supports: list[str] = []  # tools, effort, web_search, ...; open set
+    price: ModelPrice | None = None  # None when unknown or dynamic
+    default: bool = False  # the entry a bare model id resolves to
+
+
+class ModelsResponse(ResponseModel):
+    models: list[ModelEntry]
+    fetched_at: AwareDatetime
+    stale: bool  # the last refresh failed and this is the cache
+
+
+class CompleteRequest(WireModel):
+    """One tool-less, metered model request outside any turn."""
+
+    request_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")  # idempotency key
+    model: str
+    system: str = ""
+    prompt: str
+    max_tokens: int = Field(gt=0, le=32768)
+    effort: Literal["none", "low", "medium", "high"] = "none"
+    routing: str | None = Field(default=None, pattern=r"^[a-z0-9-]{1,64}$")
+
+
+class CompleteResponse(ResponseModel):
+    request_id: str
+    state: Literal["completed", "running", "lost"]
+    text: str = ""
+    refused: bool = False  # content filter or a refusal item
+    usage: UsageData | None = None  # exactly one per request id; None when lost
+
+
+def required_capabilities(request: TurnRequest | SteerRequest | CompleteRequest) -> frozenset[str]:
+    """The capabilities a harness must list to accept this request.
+
+    The driver refuses before sending and the harness answers 422, both by this
+    function, so the two sides cannot disagree about what a request needs.
+    """
+    needed: set[str] = set()
+    match request:
+        case SteerRequest():
+            needed.add("steer")
+        case CompleteRequest():
+            needed.add("complete")
+            if request.effort != "none":
+                needed.add("effort")
+            if request.routing is not None:
+                needed.add("routing")
+        case TurnRequest():
+            if request.effort is not None:
+                needed.add("effort")
+            if request.repositories or (request.secrets and request.secrets.repository_tokens):
+                needed.add("repositories")
+            if request.secrets and request.secrets.keys_file is not None:
+                needed.add("keys_file")
+            if request.web_search:
+                needed.add("web_search")
+            if request.routing is not None:
+                needed.add("routing")
+            if request.workers is not None or "delegate" in request.tool_policy:
+                needed.add("workers")
+            if request.open_events:
+                needed.add("open_events")
+            if request.limits.max_cost_usd is not None:
+                needed.add("cost_limit")
+            if {"glob", "grep"} & request.tool_policy.keys():
+                needed.add("search_tools")
+    if not isinstance(request, CompleteRequest) and any(
+        isinstance(part, FilePart) for part in request.input
+    ):
+        needed.add("file_parts")
+    if not isinstance(request, SteerRequest) and "/" in request.model:
+        needed.add("providers")
+    return frozenset(needed)
 
 
 class InvocationRequest(WireModel):

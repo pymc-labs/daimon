@@ -144,6 +144,22 @@ class SelfHostedEvents:
         self._approvals: dict[tuple[ResourceRef, str, str], tuple[str, SendReceipt]] = {}
         self._cancels: dict[tuple[ResourceRef, str], CancelReceipt] = {}
         self._stream_cursors: dict[ResourceRef, int] = {}
+        self._capabilities: frozenset[str] | None = None
+
+    async def capabilities(self, session: ResourceRef) -> frozenset[str]:
+        """What the harness lists, read once per driver instance (a harness that
+        predates the list reads as none)."""
+        if self._capabilities is None:
+            raw = await self._c.transport.request(
+                "GET", "/v0/healthz", session_id=session.id, after_seq=await self.cursor(session)
+            )
+            try:
+                self._capabilities = frozenset(wire.HealthResponse.model_validate(raw).capabilities)
+            except ValidationError:
+                raise ProviderError(
+                    "upstream", retryable=False, native_code="malformed_health"
+                ) from None
+        return self._capabilities
 
     def _remember(self, ref: ResourceRef, raw: wire.Event) -> Event | None:
         if raw.session_id != ref.id:
@@ -403,7 +419,8 @@ class SelfHostedEvents:
         if total_bytes > wire.TURN_SKILLS_MAX_BYTES:
             raise self._c.unsupported("turn_skills_size_limit")
         turn_id = "sh_turn_" + str(uuid5(NAMESPACE_URL, session.model_dump_json() + key))
-        return wire.TurnRequest(
+        capabilities = await self.capabilities(session)
+        request = wire.TurnRequest(
             session_id=session.id,
             turn_id=turn_id,
             idempotency_key=turn_id,
@@ -423,7 +440,11 @@ class SelfHostedEvents:
                 for tool in agent.spec.tools or ()
                 if tool.kind == "custom"
             ],
+            open_events="open_events" in capabilities,
         )
+        if missing := wire.required_capabilities(request) - capabilities:
+            raise UnsupportedCapability(tuple(sorted(missing)), "selfhosted.loop")
+        return request
 
     async def send(
         self,

@@ -159,6 +159,10 @@ class HarnessWire:
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        if path == "/v0/healthz":
+            return httpx.Response(
+                200, json={"ok": True, "protocol": "daimon-harness/0", "version": "test"}
+            )
         if request.method == "GET" and path.endswith("/events"):
             return self.poll(request)
         body = json.loads(request.content) if request.content else {}

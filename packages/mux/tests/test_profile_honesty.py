@@ -755,6 +755,10 @@ class Harness:
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         body = json.loads(request.content) if request.content else None
+        if path == "/v0/healthz":
+            return httpx.Response(
+                200, json={"ok": True, "protocol": "daimon-harness/0", "version": "test"}
+            )
         if path.endswith("/events"):
             session_id = path.split("/")[-2]
             values = [e for e in self.events if e["session_id"] == session_id]

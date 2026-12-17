@@ -1005,6 +1005,8 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 routed_session = json.loads(call.content)["session_id"]
             elif call.url.path.startswith("/v0/sessions/"):
                 routed_session = call.url.path.split("/")[3]
+            elif call.url.path == "/v0/healthz":
+                routed_session = call.url.params["session_id"]
             else:
                 routed_session = wire.events[0]["session_id"]
             assert call.url.params["identifier"] == sandbox_id(routed_session)
@@ -1208,7 +1210,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             ]
             for event in deferred:
                 event["seq"] += 1
-        if late and method == "GET":
+        if late and method == "GET" and call.url.path != "/v0/healthz":
             response = httpx.Response(200, json={"events": wire.events, "complete": not deferred})
         response.request = call
         return response
@@ -1445,7 +1447,9 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             await prepared.backend.events.reconcile(SCOPE, prepared.session_ref)
         ).state == "idle"
         page = await prepared.backend.events.list(SCOPE, prepared.session_ref, page=PageRequest())
-        gets = [call for call in requests if call.method == "GET"]
+        gets = [
+            call for call in requests if call.method == "GET" and call.url.path != "/v0/healthz"
+        ]
         assert gets and gets[0].url.params["after_seq"] == "10"
         assert gets[0].url.params["replay_after_seq"] == "0"
         assert "answer 1" in str(page.data)
@@ -1517,7 +1521,9 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         assert outcome.state.error is None
         assert elapsed < 1, f"turn with 1,000 prior requests took {elapsed:.3f}s"
         assert wire.posts == 2
-        gets = [call for call in requests if call.method == "GET"]
+        gets = [
+            call for call in requests if call.method == "GET" and call.url.path != "/v0/healthz"
+        ]
         assert gets and all(int(call.url.params["after_seq"]) >= floor for call in gets)
 
         # Recover the same invocation after a fresh runtime has already loaded

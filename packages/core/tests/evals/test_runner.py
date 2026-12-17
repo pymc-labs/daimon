@@ -730,6 +730,10 @@ class FakeHarness:
         assert request.url.host == "10.0.0.5" and request.url.port == 8088, request.url
         assert request.headers["authorization"].startswith("Bearer "), "the item's token"
         session = request.url.params["session_id"]
+        if request.url.path == "/v0/healthz":
+            return httpx.Response(
+                200, json={"ok": True, "protocol": "daimon-harness/0", "version": "test"}
+            )
         if request.method == "GET":
             after = int(request.url.params.get("replay_after_seq",
                                                request.url.params.get("after_seq", "0")))  # fmt: skip

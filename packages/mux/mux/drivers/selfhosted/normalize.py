@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 
 from pydantic import JsonValue
 
@@ -25,6 +26,7 @@ def usage(event: wire.Event, session: ResourceRef) -> UsageObservation:
             revision=1,
             session=session,
             turn_id=event.turn_id,
+            thread_id=event.thread_id,
             model=ModelRef(provider="selfhosted", id=str(event.data["model"]))
             if "model" in event.data
             else None,
@@ -35,27 +37,35 @@ def usage(event: wire.Event, session: ResourceRef) -> UsageObservation:
             observed_at=event.at,
         )
     data = wire.UsageData.model_validate(event.data)
-    if data.cached_input_tokens > data.input_tokens or data.reasoning_tokens > data.output_tokens:
+    if (
+        data.cached_input_tokens > data.input_tokens
+        or (data.cache_write_tokens or 0) > data.input_tokens
+        or data.reasoning_tokens > data.output_tokens
+    ):
         raise ProviderError("upstream", retryable=False, native_code="invalid_usage_subsets")
     return UsageObservation(
         id=f"selfhosted:{session.id}:{event.turn_id}:request:{data.request_id}",
         revision=2,
         session=session,
         turn_id=event.turn_id,
+        thread_id=event.thread_id,
         model=ModelRef(provider="selfhosted", id=data.model),
         grain="model_request",
         basis="increment",
         completeness="measured",
         input_tokens=data.input_tokens,
         input_cached_tokens=data.cached_input_tokens,
+        input_cache_write_tokens=data.cache_write_tokens,
         output_tokens=data.output_tokens,
         output_reasoning_tokens=data.reasoning_tokens,
+        web_searches=data.web_searches,
+        reported_cost_usd=None if data.cost_usd is None else Decimal(data.cost_usd),
         native_meter=event.data,
         observed_at=event.at,
     )
 
 
-def parts(values: list[wire.Part]) -> tuple[mux.ContentPart, ...]:
+def parts(values: list[wire.MessagePart]) -> tuple[mux.ContentPart, ...]:
     return tuple(
         mux.TextPart(text=value.text)
         if isinstance(value, wire.TextPart)
@@ -72,12 +82,17 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
     if event.session_id != session.id:
         raise ScopeViolation(session.id, "harness returned a foreign session event")
     item_id = identity(session.id, event.seq)
-    if event.type in {"model_request_started", "checkpoint_warning"}:
+    if (
+        event.type in {"model_request_started", "checkpoint_warning"}
+        or event.type in wire.OPEN_EVENT_TYPES
+        or event.type not in wire.DATA_MODELS
+    ):
         return mux.Event(
             id=item_id,
             session_id=session.id,
             sequence=event.seq,
             turn_id=event.turn_id,
+            thread_id=event.thread_id,
             type="native.selfhosted." + event.type,
             observed_at=event.at,
             occurred_at=event.at,
@@ -177,7 +192,7 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
                 mux.TurnEndedPayload(
                     root_turn_id=event.turn_id,
                     outcome=data.outcome,
-                    native_reason=data.error.kind if data.error else None,
+                    native_reason=data.error.kind if data.error else data.reason,
                 ),
             )
         case wire.ErrorData():
@@ -199,6 +214,7 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
         session_id=session.id,
         sequence=event.seq,
         turn_id=event.turn_id,
+        thread_id=event.thread_id,
         type=type_,
         item_id=str(event.data["message_id"])
         if event.type in ("agent_message", "agent_message_delta")
