@@ -5,8 +5,9 @@ through it); `connection_shares` says who reaches a connection or an agent, and 
 admin's approval; `connection_tools` and `connection_skills` hold what a server lists, each
 with a digest so a changed one goes back to waiting; `connection_agents` records the agents
 a connection was given to; `connection_requests` holds the decisions admins are asked for.
-The credential form gains the `connection_key` kind. Contract only for the replaced check
-on `credential_requests.kind`: it accepts every kind the release still running writes.
+The credential form gains the `connection_key` and `connection_sign_in` kinds. Contract only for
+the replaced check on `credential_requests.kind`: it accepts every kind the release still
+running writes.
 
 downgrade: destructive
 schema: contract
@@ -254,12 +255,14 @@ def upgrade() -> None:
     op.execute("ALTER TABLE credential_requests DROP CONSTRAINT ck_credential_requests_kind")
     op.execute(
         "ALTER TABLE credential_requests ADD CONSTRAINT ck_credential_requests_kind "
-        f"CHECK (kind IN ({_KINDS}, 'connection_key'))"
+        f"CHECK (kind IN ({_KINDS}, 'connection_key', 'connection_sign_in'))"
     )
 
 
 def downgrade() -> None:
-    op.execute("DELETE FROM credential_requests WHERE kind = 'connection_key'")
+    op.execute(
+        "DELETE FROM credential_requests WHERE kind IN ('connection_key', 'connection_sign_in')"
+    )
     op.execute("ALTER TABLE credential_requests DROP CONSTRAINT ck_credential_requests_kind")
     op.execute(
         "ALTER TABLE credential_requests ADD CONSTRAINT ck_credential_requests_kind "

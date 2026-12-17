@@ -414,6 +414,7 @@ PERMISSION_SETTER_TOOLS: Final[frozenset[str]] = frozenset(
         "share_connection",
         "change_connection",
         "review_connection",
+        "set_connection_key",
         "decide_connection_request",
         "share_agent",
         "update_agent",

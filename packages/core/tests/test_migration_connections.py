@@ -1,5 +1,5 @@
 """The connections tables come and go with their migration, and the credential form's
-check takes the `connection_key` kind only while they exist."""
+check takes the `connection_key` and `connection_sign_in` kinds only while they exist."""
 
 from collections.abc import Callable
 
@@ -57,10 +57,10 @@ async def _kind_check(session: AsyncSession) -> str:
 async def test_the_tables_and_the_kind_round_trip(db_session: AsyncSession) -> None:
     connection = await db_session.connection()
     assert await _tables(db_session) == TABLES, "the models have them"
-    assert "connection_key" in await _kind_check(db_session)
+    assert "connection_sign_in" in await _kind_check(db_session)
     await connection.run_sync(_run("downgrade"))
     assert await _tables(db_session) == set()
-    assert "connection_key" not in await _kind_check(db_session)
+    assert "connection_sign_in" not in await _kind_check(db_session)
     await connection.run_sync(_run("upgrade"))
     assert await _tables(db_session) == TABLES
     assert "connection_key" in await _kind_check(db_session)

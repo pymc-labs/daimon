@@ -138,6 +138,8 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "decide_connection_request",
             "share_agent",
             "unshare_agent",
+            "set_connection_key",
+            "sign_in_to_connection",
         }
     ),
     "github_user_access": GITHUB_USER_ACCESS_TOOLS,
