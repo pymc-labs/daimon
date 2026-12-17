@@ -688,6 +688,7 @@ class UsageEventRow(BaseModel):
     observation_revision: int | None = None
     channel_id: str | None = None
     agent_id: str | None = None
+    settled_usd: Decimal | None = None
 
 
 BudgetOnLimit = Literal["stop", "alert"]

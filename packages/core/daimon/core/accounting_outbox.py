@@ -158,6 +158,8 @@ async def apply_usage_outbox(
     actual: Decimal | None = None
     settled = Decimal(0)
     exact_amount: Decimal | None = None
+    # A host-admitted tariff lives only in its receipt: the row keeps what it settled at.
+    settled_usd: Decimal | None = None
     searches = usage_events.SearchTally()
     first_exact_settlement = False
     if (
@@ -198,6 +200,8 @@ async def apply_usage_outbox(
             paid_web_searches=searches.paid,
         )
         assert billed is not None
+        if provider_price.admitted_on is not None:
+            settled_usd = billed
         with localcontext() as context:
             context.prec = 80
             exact_amount = (billed * markup).quantize(Decimal("0.000001")) - settled
@@ -228,6 +232,7 @@ async def apply_usage_outbox(
         searches=searches,
         workflow_run_id=work[0] if work else None,
         workflow_step_id=work[1] if work else None,
+        settled_usd=settled_usd,
     )
     amount = (
         exact_amount

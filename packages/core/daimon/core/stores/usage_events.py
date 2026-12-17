@@ -2,8 +2,9 @@
 
 Cost is computed at read time against MODEL_PRICING, and provider models against
 the dated tariff they settled at — repricing is a query change, no backfill
-needed. Writes are idempotent on (managed_session_id, event_id) so SSE replay is
-a no-op.
+needed. A self-hosted request, priced from the tariff admitted with its turn,
+keeps the cost it settled at instead. Writes are idempotent on
+(managed_session_id, event_id) so SSE replay is a no-op.
 
 Per `guideline:architecture` Error Propagation: this module does NOT
 swallow exceptions — the cma predecessor's `try/except: log; return` pattern
@@ -16,6 +17,7 @@ import uuid
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from typing import Any, cast
 
 from daimon.core._models import TurnOutcome, UsageEvent
@@ -136,10 +138,13 @@ async def project_revision(
     searches: SearchTally | None = None,
     workflow_run_id: uuid.UUID | None = None,
     workflow_step_id: uuid.UUID | None = None,
+    settled_usd: Decimal | None = None,
 ) -> None:
     """Project complete effective counts, preserving the original row identity.
 
     `workflow_run_id`/`workflow_step_id` tag a provider workflow lane's first revision.
+    `settled_usd` is the revision's whole cost before markup when no table can price the
+    row again (`UsageEvent.settled_usd`); it replaces the previous revision's.
 
     The row also keeps `searches`, which `web_search_tally` reads back. An older
     revision still records the searches it counted against the allowance.
@@ -205,6 +210,7 @@ async def project_revision(
         web_searches=searches.counted,
         free_web_searches=searches.free,
         paid_web_searches=searches.paid,
+        settled_usd=settled_usd,
     )
     inserted = await session.scalar(
         pg_insert(UsageEvent)
@@ -352,7 +358,8 @@ def _tariff_day() -> ColumnElement[date | None]:
 def _bucket_cost(
     model: str, day: date | None, usage: UsageTokens, *, long_prompt: bool, paid_searches: int
 ) -> float:
-    """One bucket's cost before markup, as the ledger debited it; unpriced tokens add 0.
+    """One table-priced bucket's cost before markup, as the ledger debited it; unpriced
+    tokens add 0.
 
     Paid searches are priced at the model's search rate (Claude's for list-priced
     models), as their debit was, whether or not the tokens are priced.
@@ -381,13 +388,16 @@ async def _costs_by_keys(
     token count within a bucket, so summing tokens in SQL and pricing each bucket once
     equals pricing every row, without loading a window's worth of rows on the per-turn
     cap gate. Buckets must not merge tiers: summing first would push short requests
-    into the long tier.
+    into the long tier. Rows that kept their settled cost (`UsageEvent.settled_usd`) form
+    their own buckets and count at it.
     """
     long_prompt, day = _long_prompt(), _tariff_day()
+    settled = UsageEvent.settled_usd.is_not(None).label("settled")
     groups: list[ColumnElement[Any] | InstrumentedAttribute[Any]] = [
         UsageEvent.model,
         long_prompt,
         day,
+        settled,
         *keys,
     ]
     stmt = (
@@ -398,6 +408,7 @@ async def _costs_by_keys(
             func.sum(UsageEvent.cache_creation_input_tokens).label("cw_tok"),
             func.sum(UsageEvent.cache_read_input_tokens).label("cr_tok"),
             func.sum(UsageEvent.paid_web_searches).label("paid_ws"),
+            func.sum(UsageEvent.settled_usd).label("settled_usd"),
         )
         .where(*where)
         .group_by(*groups)
@@ -410,13 +421,17 @@ async def _costs_by_keys(
             cache_creation_input_tokens=int(row.cw_tok or 0),
             cache_read_input_tokens=int(row.cr_tok or 0),
         )
-        name = tuple(row[3 : 3 + len(keys)])
-        cost = _bucket_cost(
-            row.model,
-            row.tariff_day,
-            usage,
-            long_prompt=bool(row.long_prompt),
-            paid_searches=int(row.paid_ws or 0),
+        name = tuple(row[4 : 4 + len(keys)])
+        cost = (
+            float(row.settled_usd)
+            if row.settled
+            else _bucket_cost(
+                row.model,
+                row.tariff_day,
+                usage,
+                long_prompt=bool(row.long_prompt),
+                paid_searches=int(row.paid_ws or 0),
+            )
         )
         costs[name] = costs.get(name, 0.0) + cost
     return costs
@@ -652,7 +667,7 @@ async def copy_channel_events(
     counts = (
         "model", "input_tokens", "output_tokens", "cache_read_input_tokens",
         "cache_creation_input_tokens", "observation_revision", "web_searches",
-        "free_web_searches", "paid_web_searches",
+        "free_web_searches", "paid_web_searches", "settled_usd",
     )  # fmt: skip
     source = select(
         literal(to_tenant_id).label("tenant_id"),

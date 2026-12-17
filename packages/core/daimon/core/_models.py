@@ -1122,6 +1122,9 @@ class UsageEvent(Base):
     web_searches: Mapped[int] = mapped_column(server_default=text("0"))
     free_web_searches: Mapped[int] = mapped_column(server_default=text("0"))
     paid_web_searches: Mapped[int] = mapped_column(server_default=text("0"))
+    # Cost before markup as settled from a host-admitted tariff, which no table can price
+    # again (a self-hosted request); NULL: spend reads price the row from the tables.
+    settled_usd: Mapped[Decimal | None] = mapped_column(Numeric())
     # The workflow run and step that spent it; SET NULL so retention keeps the money.
     workflow_run_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("workflow_runs.id", ondelete="SET NULL", name="fk_usage_events_workflow_runs")

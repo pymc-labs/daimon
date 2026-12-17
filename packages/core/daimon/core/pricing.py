@@ -305,7 +305,8 @@ class ProviderPrice:
     than asserting that the provider reported a zero count. Reasoning is
     already included in output. Actual infrastructure cost is supplied
     separately for the observation's grain and revision. A host-admitted tariff
-    pins its validity check to admitted_on; ordinary prices use the receipt date.
+    pins its validity check to admitted_on; ordinary prices use the receipt date. No table
+    can price an admitted tariff's usage again, so its rows keep their settled cost.
     """
 
     provider: str
@@ -382,9 +383,10 @@ def provider_uncached_input_tokens(usage: UsageObservation, price: ProviderPrice
         raise ValueError("usage and dated provider pricing identity differ")
     written = usage.input_cache_write_tokens
     if price.cache_write is None:
-        if written not in (None, 0):
+        # A free model's every stage is free, cache writes included.
+        if written not in (None, 0) and price.source != "free":
             raise ValueError("provider reported an inapplicable cache-write stage")
-        written = 0
+        written = written or 0
     elif unreported_cache_writes(usage, price):
         written = 0
     if usage.input_tokens is None or usage.input_cached_tokens is None or written is None:
@@ -480,7 +482,7 @@ def web_search_cost(
     paid = usage.web_searches if paid is None else paid
     if not 0 <= paid <= usage.web_searches:
         raise ValueError("paid web searches exceed the searches the usage ran")
-    if not usage.web_searches:
+    if not usage.web_searches or price.source == "free":
         return Decimal(0)
     if price.web_search is None:
         return None

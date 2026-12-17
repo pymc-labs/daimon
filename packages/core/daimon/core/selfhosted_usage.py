@@ -125,7 +125,11 @@ class SelfhostedTariff(BaseModel):
 
 
 def _unpriced(usage: UsageObservation, price: ProviderPrice) -> str | None:
-    """Why the frozen price cannot bound this request's cost, checked before pricing."""
+    """Why the frozen price cannot bound this request's cost, checked before pricing.
+
+    A `free` price bounds every stage: only infrastructure bills."""
+    if price.source == "free":
+        return None
     if usage.input_cache_write_tokens and price.cache_write is None:
         return "cache_write_unpriced"
     if usage.web_searches and price.web_search is None:

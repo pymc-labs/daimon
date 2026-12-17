@@ -55,6 +55,9 @@ TARIFF = SelfhostedTariff(
 PRICIER = TARIFF.model_copy(update={"input": Decimal(20), "output": Decimal(100)})
 # Frozen per request: 0.0027 tokens + 0.001 request fee.
 REPORTED = TARIFF.model_copy(update={"source": "reported", "request": Decimal("0.001")})
+FREE = TARIFF.model_copy(
+    update={"source": "free", "input": Decimal(0), "output": Decimal(0), "cache_read": Decimal(0)}
+)
 
 
 def observation(**changes):
@@ -168,6 +171,14 @@ async def pending(sessions, tenant=TENANT):
         return (await list_pending_usage(session, tenant_id=tenant)).rows
 
 
+async def spent(sessions, tenant=TENANT):
+    """What the tenant's spend caps and summaries count, before markup."""
+    async with sessions() as session:
+        return await usage_events.cost_for_tenant_since(
+            session, tenant_id=tenant, since=NOW - timedelta(days=1)
+        )
+
+
 async def test_metered_request_debits_once_with_cached_and_reasoning_subsets(sessions):
     usage = observation()
     results = await asyncio.gather(record(sessions, usage), record(sessions, usage))
@@ -248,6 +259,7 @@ async def test_an_unknown_cost_stays_pending_under_its_reason(sessions, changes,
     assert await balance(sessions) == 0, "an unknown cost is never billed"
     gaps = await pending(sessions)
     assert [gap.reason for gap in gaps] == [reason], "and never dropped"
+    assert await spent(sessions) == 0, "nor counted toward a cap at a guess"
 
 
 @pytest.mark.parametrize(
@@ -267,6 +279,7 @@ async def test_a_reported_cost_bills_up_to_the_frozen_price_once(
     assert await record(sessions, usage, admission_key="priced")
     assert not await record(sessions, usage, admission_key="priced"), "a replay is no receipt"
     assert await balance(sessions) == Decimal(debit), "billed once, with markup"
+    assert await spent(sessions) == pytest.approx(float(Decimal(debit) / Decimal("-1.5")))
     async with sessions() as db:
         context = await contexts.read_context(
             db,
@@ -276,6 +289,17 @@ async def test_a_reported_cost_bills_up_to_the_frozen_price_once(
         )
     assert context is not None
     assert context.get("capped_costs", {}).get("1") == capped, "a cap that bites is recorded"
+
+
+async def test_a_free_model_settles_infrastructure_only_whatever_it_reports(sessions):
+    await admit(sessions, tariff=FREE, key="free")
+    usage = observation(
+        input_cache_write_tokens=50, web_searches=2, reported_cost_usd=Decimal("0.5")
+    )
+    assert await record(sessions, usage, admission_key="free", infrastructure_usd=Decimal("0.01"))
+    assert await pending(sessions) == []
+    assert await balance(sessions) == Decimal("-0.015000")
+    assert await spent(sessions) == pytest.approx(0.01)
 
 
 async def test_one_tenants_admission_never_prices_another_tenants_request(sessions):
@@ -457,6 +481,7 @@ async def test_corrections_retain_one_accounting_identity(
     assert not await record(sessions, corrected)
     assert not await record(sessions, first)
     assert await balance(sessions) == Decimal("-0.005550")
+    assert await spent(sessions) == pytest.approx(0.0037), "caps count the correction once"
     assert await pending(sessions) == []
     # Keep reported models for audit while native token meters stay untouched.
     key = contexts.context_key("receipt", "selfhosted-binding", first.id)

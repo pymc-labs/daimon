@@ -9,3 +9,8 @@
   are ignored with a startup warning; turns already admitted settle at their
   old rates. `DAIMON_FEATURES__SELFHOSTED_HARNESS=off` turns self-hosted
   models off.
+  Spend limits, allowances and summaries count each self-hosted request at
+  the cost it billed, infrastructure included; requests billed before the
+  upgrade still count as zero. A `free` model bills only infrastructure, even
+  when it reports cache writes or web searches. When one request of a reply
+  cannot be priced, the per-reply limit still counts the others.
