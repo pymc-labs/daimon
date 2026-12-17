@@ -65,7 +65,9 @@ async def _routine_place(runtime: McpRuntime, auth: AuthIdentity, unknown: CallP
     if auth.execution_id is None:
         return unknown
     async with runtime.session_factory() as session:
-        started = await fire_revision(session, auth.tenant_id, auth.routine_id, auth.execution_id)
+        started = await fire_revision(
+            session, auth.tenant_id, auth.routine_id, auth.execution_id, now=datetime.now(UTC)
+        )
         row = await get_routine(session, auth.routine_id, tenant_id=auth.tenant_id)
         if started is None or row is None or await revision_now(session, row) != started:
             return unknown

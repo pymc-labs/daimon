@@ -1209,12 +1209,12 @@ async def execution_is_active(
 
 
 async def fire_revision(
-    session: AsyncSession, tenant_id: UUID, routine_id: UUID, execution_id: UUID
+    session: AsyncSession, tenant_id: UUID, routine_id: UUID, execution_id: UUID, *, now: datetime
 ) -> str | None:
-    """The routine revision a live fire of `routine_id` started under; None when the grant
-    is gone, expired, another's, or recorded none."""
+    """The routine revision a fire of `routine_id` still running at `now` started under;
+    None when the grant is gone, expired, another's, or recorded none."""
     row = await session.get(LeadIntakeExecution, (tenant_id, execution_id))
-    if row is None or row.routine_id != routine_id or row.expires_at <= datetime.now(UTC):
+    if row is None or row.routine_id != routine_id or row.expires_at <= now:
         return None
     return row.routine_revision
 

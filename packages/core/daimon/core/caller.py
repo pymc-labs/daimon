@@ -39,8 +39,9 @@ from daimon.core.mcp_identity import (
     routine_conversation,
     routine_destination_key,
 )
+from daimon.core.routine_approval import revision_now
 from daimon.core.stores import watches
-from daimon.core.stores.lead_intake import execution_is_active
+from daimon.core.stores.lead_intake import execution_is_active, fire_revision
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.task_continuations import get_wake_row, running
 from daimon.core.stores.thread_sessions import get_thread_session_by_id
@@ -262,7 +263,7 @@ async def _verify(
             and b.session_key is None
             and not e.foreign
         ):
-            return await _routine(session, e, now=now)
+            return await _routine(session, e, now=now, strict=only is not None)
         return Invalid("nothing the credential is bound to is running")
     strict = only is not None
     if (
@@ -370,13 +371,22 @@ async def routine_run(
     return row
 
 
-async def _routine(session: AsyncSession, e: RelayEvidence, *, now: datetime) -> CallerCheck:
+async def _routine(
+    session: AsyncSession, e: RelayEvidence, *, now: datetime, strict: bool
+) -> CallerCheck:
     """A channel or thread routine's run: in a fire still running, still posting where it
     did when the run started, to a room a claim can name; the room from the routine's own
-    row, never from the request."""
+    row, never from the request. Bound to an earlier answer, the routine is also still at
+    the revision its fire began with (`fire_revision`), which a fire that could not read it
+    has none of."""
     row = await routine_run(session, e, now=now, live=True)
     if row is None or routine_destination_key(row) != e.binding.destination:
         return Invalid("no routine run")
+    if strict:
+        assert e.binding.execution is not None  # `routine_run` with `live` requires one
+        began = await fire_revision(session, e.tenant_id, row.id, e.binding.execution, now=now)
+        if began is None or began != await revision_now(session, row):
+            return Invalid("the routine is not at the revision its fire began with")
     where = routine_conversation(row)
     if e.platform not in ROOM_PLATFORMS or where is None or not where.get("channel_id"):
         return Invalid("the routine posts to no room")

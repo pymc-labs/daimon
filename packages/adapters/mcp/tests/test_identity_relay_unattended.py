@@ -500,3 +500,27 @@ async def test_a_report_its_first_check_could_not_vouch_for_is_never_placed_as_a
         "discord:user-1", NEW_THREAD, "contained", None,
     ), off  # fmt: skip
     assert on == {**off, "room": "contained"}, on
+
+
+@pytest.mark.parametrize("switch", [None, "on"])
+@pytest.mark.parametrize("fire", ["edited since it began", "began with no revision"])
+async def test_a_routine_run_is_placed_only_under_the_revision_its_fire_began_with(
+    db_session_factory: Sessions, monkeypatch: pytest.MonkeyPatch, switch: str | None, fire: str
+) -> None:
+    """The owner gives a channel routine a new prompt while it runs, before its next call;
+    or its fire could not read the routine's revision when it began. Today the run signs its
+    routine's room. Where On, a run is placed only under the revision its fire began with:
+    otherwise nowhere."""
+    factory = db_session_factory
+    _, journey = await _world(factory, "channel routine", switch)
+    if fire == "edited since it began":
+        await _sql(factory, "UPDATE routines SET trigger_message = 'again'")
+    else:
+        await _sql(factory, "UPDATE lead_intake_executions SET routine_revision = NULL")
+    clock = lambda: dt.datetime.now(dt.UTC)  # noqa: E731
+    claims, made, _ = await _signed(factory, journey, clock=clock, monkeypatch=monkeypatch)
+    on = switch == "on"
+    assert [type(d) for d in made] == [place_decision.Unplaced if on else place_decision.Off]
+    assert (claims["channel"], claims["owner"], claims["room"]) == (
+        "chan-1", "discord:user-1", "contained" if on else "team",
+    ), claims  # fmt: skip

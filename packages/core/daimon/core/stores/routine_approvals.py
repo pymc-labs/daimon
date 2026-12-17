@@ -23,7 +23,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Final, cast
 
 from daimon.core._models import Routine, RoutineToolApproval
@@ -120,7 +120,9 @@ async def fire_approval(
     )
     if orm is None or not orm.enabled:
         return None
-    started = await fire_revision(session, tenant_id, routine_id, execution_id)
+    started = await fire_revision(
+        session, tenant_id, routine_id, execution_id, now=datetime.now(UTC)
+    )
     if started is None or revision_of(RoutineRow.model_validate(orm)) != started:
         return None
     return await live_approval(

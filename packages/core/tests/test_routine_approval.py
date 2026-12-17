@@ -10,6 +10,7 @@ is approvable in Daimon today, so the tests register one.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import uuid
 from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
@@ -340,7 +341,9 @@ async def test_a_fire_keeps_the_claimed_routine_s_revision_on_its_grant(
         grant = current_intake_execution.get()
         assert grant is not None
         async with db_session_factory() as s:
-            kept.append(await fire_revision(s, tenant.id, routine.id, grant[1]))
+            kept.append(
+                await fire_revision(s, tenant.id, routine.id, grant[1], now=dt.datetime.now(dt.UTC))
+            )
 
     status = await fire(
         routine_subject(routine),

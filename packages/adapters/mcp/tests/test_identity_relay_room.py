@@ -30,6 +30,7 @@ from daimon.core.mcp_identity import (
     routine_destination_key,
     routine_revision,
 )
+from daimon.core.routine_approval import revision_now
 from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import audience_facts as audience_facts_store
 from daimon.core.stores.access_policy import set_access_policy
@@ -694,16 +695,23 @@ async def _routine_token(
     destination: str | None,
     fire: bool = True,
 ) -> str:
-    """A run's credential; with `fire` and a destination, bound to a live fire of it."""
+    """A run's credential; with `fire` and a destination, bound to a live fire of it that
+    began under the routine's revision now, as a fire records it."""
     execution = uuid.uuid4() if fire and destination is not None else None
     if execution is not None:
+        async with factory() as db:
+            row = await get_routine(db, routine_id, tenant_id=person.tenant_id)
+            assert row is not None
+            revision = await revision_now(db, row)
         await _sql(
             factory,
-            "INSERT INTO lead_intake_executions (tenant_id, id, routine_id, expires_at)"
-            " VALUES (:tenant, :id, :routine, now() + interval '5 minutes')",
+            "INSERT INTO lead_intake_executions (tenant_id, id, routine_id, expires_at,"
+            " routine_revision) VALUES (:tenant, :id, :routine, now() + interval '5 minutes',"
+            " :revision)",
             tenant=person.tenant_id,
             id=execution,
             routine=routine_id,
+            revision=revision,
         )
     binding = RelayBinding(
         "Agent A", routine_id=routine_id, owner=owner, destination=destination, execution=execution
