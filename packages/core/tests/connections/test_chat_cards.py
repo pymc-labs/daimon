@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import uuid
 
 from daimon.core._models import PlatformPrincipal
-from daimon.core.connections import chat_cards, requests
+from daimon.core.connections import chat_cards, inbox, requests
 from daimon.core.connections.model import Decided, Done, Waiting
 from daimon.core.posted_controls import PostedCard
 from daimon.core.stores.accounts import set_role
@@ -125,3 +126,19 @@ async def test_a_decision_tells_the_requester_once(world: World) -> None:
     [(user, card)] = chat.sent
     assert user == "u2" and card.headline == "✅ Your request to share Docs was approved."
     assert await chat.round() == 0
+
+
+async def test_the_card_of_an_operators_server_never_shows_its_address(world: World) -> None:
+    request_id = await _share_request(world)
+    entry = await inbox.asked(world.deps.sessions, world.tenant_id, request_id)
+    assert entry is not None and entry.connection is not None
+    conn = entry.connection.model_copy(
+        update={"signed_server": "records", "url": "https://records.example.com/mcp?key=secret"}
+    )
+
+    card = chat_cards.request_card(
+        dataclasses.replace(entry, connection=conn), asker=None, who=None, owner=None, web=None
+    )
+
+    assert "Server: records" in card.facts
+    assert not any("secret" in fact or "example.com" in fact for fact in card.facts)

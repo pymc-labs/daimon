@@ -15,13 +15,12 @@ import uuid
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Final, Literal
-from urllib.parse import urlsplit
 
 import structlog
 from daimon.core.config import Settings, env_admits
 from daimon.core.connections import inbox, requests, words
 from daimon.core.connections.inbox import Asked
-from daimon.core.connections.model import Actor, Deps, Refused
+from daimon.core.connections.model import Actor, Deps, Refused, shown_host
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.posted_controls import CardButton, PostedCard
 from daimon.core.stores import connection_requests as queue
@@ -98,7 +97,7 @@ def _facts(entry: Asked, *, asker: str | None, who: str | None, owner: str | Non
     else:
         facts += [
             f"Connection: {conn.name}",
-            f"Address: {urlsplit(conn.url).hostname}",
+            f"Server: {shown_host(conn)}",
             f"Sign-in: {words.SIGN_IN[conn.sign_in]}",
         ]
         if conn.sign_in == "key":
@@ -182,8 +181,6 @@ async def press(
     settings: Settings | None,
     actor: Actor,
     custom_id: str,
-    *,
-    web: TenantLinks | None = None,
 ) -> PostedCard | Refused:
     """Decide the request a card names, as `actor` (their admin standing read now). The card
     shown in place of the pressed one; a refusal, to show only the presser, leaves it."""
