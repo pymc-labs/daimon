@@ -96,7 +96,12 @@ from .providers import ProviderRegistry, UnknownModelError, load_registry
 from .relay import check_extras, provider_auth
 from .runtime import PendingInput, TurnContext, current_thread, discard_event, thread_emit
 from .storage_worker import StorageWorker
-from .workspace_setup import prepare_workspace, save_input_files, secret_values
+from .workspace_setup import (
+    prepare_workspace,
+    save_input_files,
+    secret_values,
+    stored_secret_values,
+)
 
 T = TypeVar("T")
 
@@ -1027,6 +1032,9 @@ class Supervisor:
             async with asyncio.timeout(request.limits.deadline_s):
                 if resume is None:
                     context.request = await prepare_workspace(context)
+                else:
+                    # The journal holds no secret: hide what the first run hid.
+                    credentials.update(await stored_secret_values(context))
                 history = await self.adapter.run(context, previous)
             if not usage_count:
                 raise HarnessError("usage_missing", "Turn completed without measured usage")

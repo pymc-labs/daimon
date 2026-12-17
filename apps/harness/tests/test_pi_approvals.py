@@ -21,7 +21,6 @@ from .test_pi_turns import (
     HEADER,
     REQUEST,
     SETTLED,
-    WRITE,
     of,
     pending_action,
     pi_loop,
@@ -40,19 +39,22 @@ CALL: JsonValue = {
 }
 
 
-def asked() -> JsonValue:
+def asked(call: JsonValue = CALL) -> JsonValue:
     """pi's session as it stands when the bridge asks: the prompt and the call."""
     entries = append_message(
         [HEADER], {"role": "user", "content": [{"type": "text", "text": "hi"}]}
     )
     text = {"type": "text", "text": f"saw {KEY}"}
     return {
-        "write_session": append_message(entries, {"role": "assistant", "content": [text, CALL]})
+        "write_session": append_message(entries, {"role": "assistant", "content": [text, call]})
     }
 
 
-async def park(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **fields: object) -> str:
-    """A turn parked on its `write` approval, then a harness shutdown; the action id."""
+async def park(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: JsonValue = CALL, **fields: object
+) -> str:
+    """A turn parked on its `call` approval, then a harness shutdown; the action id."""
+    assert isinstance(call, dict)
     part = {
         "type": "file",
         "media_type": "text/plain",
@@ -61,13 +63,14 @@ async def park(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **fields: object
     }
     body = pi_turn(
         input=[{"type": "text", "text": "hi"}, part],
-        tool_policy={"write": "ask"},
+        tool_policy={str(call["name"]): "ask"},
         secrets={"keys_file": f'export API_KEY="{KEY}"\n'},
         **fields,
     )
     async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
         server.script([say("Asked")])
-        fake.script([{"expect": "prompt"}, REQUEST, asked(), WRITE])
+        tool = {"call_id": call["id"], "name": call["name"], "arguments": call["arguments"]}
+        fake.script([{"expect": "prompt"}, REQUEST, asked(call), {"tool": tool}])
         stream = asyncio.create_task(client.post("/v0/turns", json=body))
         action = await pending_action(client)
         stream.cancel()  # the client goes; the turn waits on
@@ -198,3 +201,19 @@ async def test_an_input_steered_while_parked_reaches_the_continuation(tmp_path, 
     assert prompt["message"] == "more", "the held input is the continuation's prompt"
     assert of(events, "user_input") == [{"input_id": "in-1"}], "and is delivered"
     assert of(events, "turn_ended") == [{"outcome": "completed"}]
+
+
+async def test_a_continued_turn_hides_the_keys_file_as_its_first_run_did(tmp_path, monkeypatch):
+    read = {"type": "toolCall", "id": "c1", "name": "read", "arguments": {"path": ".daimon/.env"}}
+    action_id = await park(tmp_path, monkeypatch, call=read)
+    async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
+        server.script([say("Done")])
+        fake.script([{"expect": "prompt"}, REQUEST, *reply("Done"), SETTLED])
+        body = {"action_id": action_id, "decision": "allow"}
+        assert (await client.post("/v0/turns/turn-1/actions", json=body)).status_code == 200
+        events = await ended(client)
+    (result,) = of(events, "tool_result")
+    assert "[redacted]" in str(result["output"]) and KEY not in str(result["output"])
+    for path in (tmp_path / "home").rglob("*"):
+        if path.is_file() and path.name != ".env":
+            assert KEY.encode() not in path.read_bytes(), path.name

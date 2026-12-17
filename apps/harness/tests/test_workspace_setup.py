@@ -14,7 +14,7 @@ from daimon_harness.checkpoint_archive import export_work
 from daimon_harness.checkpoints import Checkpoints
 from daimon_harness.journal import Journal
 from daimon_harness.runtime import TurnContext
-from daimon_harness.workspace_exec import clone
+from daimon_harness.workspace_exec import clone, credential_lines, stored_secrets
 from daimon_harness.workspace_setup import secret_values
 from mux.drivers.selfhosted.wire import Event, TextPart, TurnRequest, TurnSecrets
 from pydantic import JsonValue
@@ -170,6 +170,19 @@ def test_secret_values_redact_keys_file_values_of_eight_characters_or_more() -> 
         ["plain-value-1", "quoted-value-2", "single-value-3", "12345678", TOKEN]
     )
     assert secret_values(None) == {}
+
+
+def test_stored_secrets_read_back_what_setup_wrote_and_follow_no_link(tmp_path: Path) -> None:
+    """A continued turn hides the keys file and repository tokens its first run wrote."""
+    keys = f'export API_KEY="{KEY}"\n'
+    (tmp_path / ".daimon").mkdir()
+    (tmp_path / ".daimon" / ".env").write_text(keys)
+    (tmp_path / ".git-credentials").write_bytes(credential_lines({URL: TOKEN + "/+"}))
+    stored = stored_secrets(tmp_path)
+    assert stored["keys_file"] == keys and set(stored["tokens"].values()) == {TOKEN + "/+"}
+    (tmp_path / ".daimon" / ".env").unlink()
+    (tmp_path / ".daimon" / ".env").symlink_to(tmp_path / ".git-credentials")
+    assert stored_secrets(tmp_path)["keys_file"] == ""
 
 
 def test_clone_copies_a_local_repository_once_and_never_fetches_it_again(tmp_path: Path) -> None:

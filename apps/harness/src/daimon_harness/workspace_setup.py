@@ -28,6 +28,11 @@ class SetupReply(BaseModel):
     failed: list[str]
 
 
+class StoredSecrets(BaseModel):
+    keys_file: str
+    tokens: dict[str, str]
+
+
 def secret_values(secrets: TurnSecrets | None) -> dict[str, str]:
     """The turn's redaction set: repository tokens and each keys-file value of 8+ characters."""
     if secrets is None:
@@ -82,6 +87,7 @@ async def prepare_workspace(context: TurnContext) -> TurnRequest:
                 for repo in request.repositories
             ],
         },
+        SetupReply,
     )
     parts = [part for part in request.input if not isinstance(part, FilePart)]
     if note := setup_note(request, reply.saved, reply.failed):
@@ -93,7 +99,7 @@ async def save_input_files(context: TurnContext, parts: list[Part]) -> list[Part
     """Save a steer input's files to `~/uploads` as for a turn; a note replaces the parts."""
     if not (uploads := files(parts)):
         return parts
-    reply = await setup(context, {"files": uploads})
+    reply = await setup(context, {"files": uploads}, SetupReply)
     note = setup_note(None, reply.saved, [])
     return [
         *(part for part in parts if not isinstance(part, FilePart)),
@@ -101,11 +107,22 @@ async def save_input_files(context: TurnContext, parts: list[Part]) -> list[Part
     ]
 
 
+async def stored_secret_values(context: TurnContext) -> dict[str, str]:
+    """A continued turn's redaction set, read back from the keys file and git credentials its
+    first run wrote: the journal holds neither."""
+    stored = await setup(context, {"read": True}, StoredSecrets)
+    return secret_values(
+        TurnSecrets.model_construct(keys_file=stored.keys_file, repository_tokens=stored.tokens)
+    )
+
+
 def files(parts: list[Part]) -> list[list[str]]:
     return [[part.filename, part.data_b64] for part in parts if isinstance(part, FilePart)]
 
 
-async def setup(context: TurnContext, payload: dict[str, object]) -> SetupReply:
+async def setup[Reply: BaseModel](
+    context: TurnContext, payload: dict[str, object], reply: type[Reply]
+) -> Reply:
     """Run `workspace_exec.py` as the tool identity; nothing it read is ever reported."""
     uid, gid, groups = tool_identity(context.home, context.tool_uid)
     process = await asyncio.create_subprocess_exec(
@@ -140,6 +157,6 @@ async def setup(context: TurnContext, payload: dict[str, object]) -> SetupReply:
     try:
         if process.returncode != 0:
             raise ValueError("workspace setup failed")
-        return SetupReply.model_validate_json(output)
+        return reply.model_validate_json(output)
     except (ValueError, ValidationError):
         raise HarnessError("workspace_setup_failed", "Workspace setup failed") from None

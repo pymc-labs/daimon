@@ -1,8 +1,9 @@
 """Write a turn's inputs into the tool home and clone checkouts, run only as the tool identity.
 
 Standard library only (`python -I`). Every write opens by descriptor with O_NOFOLLOW. File
-contents, keys and tokens never reach stdout or stderr: the caller learns the saved
-paths and the checkouts that failed.
+contents, keys and tokens never reach stderr. On stdout the caller learns the saved paths
+and the checkouts that failed, or, for a continued turn's redaction set only, the keys file
+and repository tokens read back.
 """
 
 from __future__ import annotations
@@ -13,14 +14,16 @@ import json
 import os
 import resource
 import shutil
+import stat
 import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
 from typing import NotRequired, TypedDict
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 CLONE_TIMEOUT = 120
+READ_MAX = 1024 * 1024
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -28,6 +31,11 @@ class Checkout(TypedDict):
     url: str
     path: str
     ref: str | None
+
+
+class Stored(TypedDict):
+    keys_file: str
+    tokens: dict[str, str]
 
 
 class Payload(TypedDict):
@@ -170,6 +178,40 @@ def prepare(work: Path, payload: Payload) -> dict[str, list[str]]:
     return {"saved": saved, "failed": failed}
 
 
+def read_private(parent: int, directory: str, name: str) -> str:
+    """A regular file's text up to `READ_MAX`; empty when missing or anything else."""
+    descriptor = open_directory(parent, directory, create=False) if directory else os.dup(parent)
+    if descriptor is None:
+        return ""
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        file = os.open(name, flags, dir_fd=descriptor)
+    except OSError:
+        return ""
+    finally:
+        os.close(descriptor)
+    with os.fdopen(file, "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            return ""
+        return source.read(READ_MAX).decode(errors="replace")
+
+
+def stored_secrets(work: Path) -> Stored:
+    """The keys file and repository tokens a turn's setup wrote, for its continuation."""
+    root = os.open(work, DIRECTORY)
+    try:
+        keys = read_private(root, ".daimon", ".env")
+        lines = read_private(root, "", ".git-credentials").splitlines()
+    finally:
+        os.close(root)
+    tokens: dict[str, str] = {}
+    for number, line in enumerate(lines):
+        with suppress(ValueError):
+            if secret := urlsplit(line).password:
+                tokens[str(number)] = unquote(secret)
+    return {"keys_file": keys, "tokens": tokens}
+
+
 def main() -> None:
     for limit, value in (
         (resource.RLIMIT_CORE, 0),
@@ -181,7 +223,8 @@ def main() -> None:
     try:
         if ctypes.CDLL(None, use_errno=True).prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
             raise OSError("cannot disable privilege escalation")
-        print(json.dumps(prepare(Path(sys.argv[1]), json.load(sys.stdin))))
+        payload, work = json.load(sys.stdin), Path(sys.argv[1])
+        print(json.dumps(stored_secrets(work) if payload.get("read") else prepare(work, payload)))
     except Exception:
         # Paths, contents and tokens can be in an exception; the caller needs only failure.
         print(json.dumps({"error": "workspace setup failed"}))
