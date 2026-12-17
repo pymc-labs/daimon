@@ -777,13 +777,14 @@ def create_mcp_app(
             RELAY_METHODS,
             RELAY_ROUTE,
             build_identity_relay_route,
+            known_servers,
         )
         from daimon.core.mcp_identity import IdentitySigner, load_signing_key
 
         app.add_route(
             RELAY_ROUTE,
             build_identity_relay_route(
-                servers={server.name: server for server in identity.servers},
+                servers=known_servers(identity),
                 auth=effective_auth,
                 sessionmaker=effective_sessionmaker,
                 tokens=(

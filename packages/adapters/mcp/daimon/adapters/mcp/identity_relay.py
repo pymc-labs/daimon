@@ -49,7 +49,7 @@ from daimon.core.caller import (
     verify,
 )
 from daimon.core.channel_audience import settled_audience
-from daimon.core.config import SignedIdentityServer, load_watches_settings
+from daimon.core.config import McpIdentitySettings, SignedIdentityServer, load_watches_settings
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.defaults.builtin_agent import find_agent_or_builtin
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAMES, MA_METADATA_KEY_MANAGED
@@ -485,6 +485,11 @@ def _relay_reads(
         operation=lambda origin: _operation(origin, server, public_url, parsed),
         poll_message=lambda tool: _is_poll_message(parsed, tool),
     )
+
+
+def known_servers(identity: McpIdentitySettings) -> dict[str, SignedIdentityServer]:
+    """Return which configured server each name selects."""
+    return {server.name: server for server in identity.servers}
 
 
 def build_identity_relay_route(
