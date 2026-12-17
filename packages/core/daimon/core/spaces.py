@@ -593,8 +593,9 @@ class Audience:
     shares: tuple[Share, ...] = ()
     closed_threads: tuple[str, ...] = ()
     """Threads (keys) under a room in `chat_rooms` that the room rule leaves out here."""
-    open_threads: tuple[str, ...] | None = None
-    """With the rule an allow-list: these threads, and no other, are read here."""
+    open_threads: tuple[str, ...] = ()
+    """With the rule an allow-list: these threads, and no other, are read here; empty for
+    none."""
     narrow: bool = False
     """A room a Space is open in that is narrow: a private thread, or a room some of the
     Space's members cannot view while every viewer is a member. Judged on the room the call

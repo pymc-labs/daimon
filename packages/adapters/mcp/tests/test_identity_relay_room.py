@@ -657,7 +657,7 @@ async def test_a_decision_made_outside_the_relay_changes_no_claim(
     made = place_decision.Placed(
         caller, operation, "space",
         place_decision.Destination("discord", "channel", "chan-1", None, False),
-        None, (), place_decision.History((), (), None), "team",
+        None, (), place_decision.History((), (), ()), "team",
         place_decision.Incomplete("made"), None, (), place_decision.Release(0, None), "made",
     )  # fmt: skip
 

@@ -137,11 +137,11 @@ class OpenSpace:
 @dataclass(frozen=True, slots=True)
 class History:
     """Whose chat may show here: history keys (`discord:<guild>:<channel>`) of whole rooms,
-    the threads under them that stay shut, and with an allow-list the only threads read."""
+    the threads that stay shut, and the only threads read (an allow-list, empty for none)."""
 
     rooms: tuple[str, ...]
     closed_threads: tuple[str, ...]
-    open_threads: tuple[str, ...] | None
+    open_threads: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)

@@ -376,6 +376,17 @@ def test_threads_follow_their_parent_room() -> None:
     assert signed_room_of(decide(facts, Call(ROOM, "alice", private))) == "narrow"
 
 
+def test_a_place_with_nothing_open_lists_no_thread() -> None:
+    stale = world(PEOPLE, ROOMS, TEAM_POLICY, fresh=False)
+    for got in (
+        ask(stale, "alice", GENERAL),
+        ask(stale, "alice"),
+        ask({**TEAM, "policy": None}, "alice", GENERAL),
+        decide(TEAM, Call(("turn", "slack", "channel"), "alice", GENERAL)),
+    ):
+        assert (got.chat_rooms, got.closed_threads, got.open_threads) == ((), (), ()), got.reason
+
+
 def test_excluded_rooms_and_the_policy_room_rules_limit_chat() -> None:
     assert key(EXCLUDED) not in ask(TEAM, "alice", GENERAL).chat_rooms
     assert key(EXCLUDED) not in ask(TEAM, "alice", EXCLUDED).chat_rooms
