@@ -18,7 +18,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import AsyncExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import asyncpg  # pyright: ignore[reportMissingTypeStubs]
 import pytest
@@ -63,6 +63,7 @@ from sqlalchemy.ext.asyncio import (
     async_sessionmaker,
 )
 from sqlalchemy.pool import NullPool
+from structlog.testing import capture_logs
 
 from .stores.test_discord_raw_facts import FACTS, GENERAL, SMALL
 
@@ -74,7 +75,7 @@ AGENT = "agent_a"
 OPERATION = Operation(AGENT, "tools", TOOLS, "delete")
 #: Short enough that no test waits out the real limit; how much later than it a caller may
 #: return (scheduling); how long a slow connection takes to close.
-LIMIT = 0.2
+LIMIT = 0.4
 NOISE = 0.1
 SLOW_CLEANUP = 0.5
 
@@ -756,8 +757,16 @@ async def _lock(locker: AsyncSession) -> None:
     await locker.execute(text(f"LOCK TABLE {FeatureValue.__tablename__} IN ACCESS EXCLUSIVE MODE"))
 
 
-class _SlowClose(asyncpg.Connection):  # pyright: ignore[reportUntypedBaseClass]
-    """A connection whose close waits first, as a graceful close to a slow server can."""
+class _Slow(asyncpg.Connection):  # pyright: ignore[reportUntypedBaseClass]
+    """A connection whose close waits first, as a graceful close to a slow server can; with
+    `late` set, the answer to the switch read's first statement comes that many seconds late."""
+
+    late: ClassVar[list[float]] = []
+
+    async def prepare(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        if self.late and "statement_timeout" in query:
+            await asyncio.sleep(self.late.pop())
+        return await super().prepare(query, *args, **kwargs)
 
     async def close(self, *, timeout: float | None = None) -> None:
         await asyncio.sleep(SLOW_CLEANUP)
@@ -772,7 +781,16 @@ async def _settled() -> None:
     assert not place_decision._PENDING, "a read or its cleanup never ended"  # pyright: ignore[reportPrivateUsage]
 
 
-@pytest.mark.parametrize("held", ["full pool", "slow checkout, blocked statement, slow cleanup"])
+@pytest.mark.parametrize(
+    "held",
+    [
+        "full pool",
+        "slow checkout, blocked statement, slow cleanup",
+        # The statement is still out when the limit passes, so the read is cancelled with it
+        # and the driver closes the connection, shielded, for up to two seconds.
+        "late answer, slow cleanup",
+    ],
+)
 async def test_the_caller_waits_no_longer_than_the_limit_and_the_next_read_recovers(
     world: World,
     db_preflight: DatabasePreflight,
@@ -785,18 +803,23 @@ async def test_the_caller_waits_no_longer_than_the_limit_and_the_next_read_recov
     `Unreadable` within the limit, never the pool's own 30 s timeout. The read's own cleanup
     may end after that, and closes every connection it opened. The same engine then reads."""
     monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", LIMIT)
-    opened: list[_SlowClose] = []
+    monkeypatch.setattr(_Slow, "late", [LIMIT * 2] if held.startswith("late") else [])
+    opened: list[_Slow] = []
     if held == "full pool":
         engine = build_test_engine(db_preflight.url, db_schema, pool_size=1, max_overflow=0)
     else:
         engine = build_test_engine(db_preflight.url, db_schema, poolclass=NullPool)
+        # Most of the limit: the database is still told to give up on the blocked statement
+        # before the caller's limit, on what is left once the connection is in hand.
+        checkout = LIMIT * 3 / 4 if "slow checkout" in held else 0
 
         async def slow(*args: Any, **kwargs: Any) -> object:
-            await asyncio.sleep(LIMIT / 2)
-            opened.append(await asyncpg.connect(*args, connection_class=_SlowClose, **kwargs))
+            await asyncio.sleep(checkout)
+            opened.append(await asyncpg.connect(*args, connection_class=_Slow, **kwargs))
             return opened[-1]
 
         _connecting(engine, slow)
+    if "blocked" in held:
         await _lock(locker)
     sessions = async_sessionmaker(engine)
     try:
@@ -804,11 +827,17 @@ async def test_the_caller_waits_no_longer_than_the_limit_and_the_next_read_recov
             if held == "full pool":
                 await stack.enter_async_context(engine.connect())
             started = time.monotonic()
-            found = await _decide(sessions, world.turn)
+            with capture_logs() as logs:
+                found = await _decide(sessions, world.turn)
             elapsed = time.monotonic() - started
         await locker.rollback()
         assert found == Unreadable(world.turn, OPERATION, "switch", retryable=True)
         assert elapsed < LIMIT + NOISE, elapsed
+        if "blocked" in held:
+            failed = [
+                e["error_type"] for e in logs if e["event"] == "place_decision.switch_unreadable"
+            ]
+            assert failed == ["DBAPIError"], "the database gave up first, not the caller"
         await _settled()
         assert all(c.is_closed() for c in opened), "the read closed what it opened"
         assert await _decide(sessions, world.turn) == Off(world.turn, OPERATION)
