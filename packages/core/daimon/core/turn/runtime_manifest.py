@@ -9,6 +9,7 @@ import os
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import cache
 from pathlib import Path
 from types import CodeType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, Self, cast, get_type_hints
@@ -193,6 +194,16 @@ def tenant_deployments[Row: BaseModel](
         return ()
 
 
+@cache
+def _warn_selfhosted_rows() -> None:
+    """Once per process: self-hosted turns run from each tenant's setup now."""
+    log.warning(
+        "settings.selfhosted_runtime_rows_ignored",
+        hint="Self-hosted rows in the runtime file are ignored. Run `daimon selfhosted init` "
+        "for each tenant, then delete them.",
+    )
+
+
 def validate_configured_runtime_manifest() -> None:
     """Check an explicitly configured manifest's references, without constructing plans.
 
@@ -204,6 +215,8 @@ def validate_configured_runtime_manifest() -> None:
         rows = manifest_rows()
     except ManifestUnreadable:
         raise ProviderRuntimeConfigurationError("invalid_manifest") from None
+    if any(row.get("profile") == LOOP.profile_id for row in rows):
+        _warn_selfhosted_rows()
     for row in rows:
         reference = row.get("api_key_env")
         if isinstance(reference, str):
@@ -1722,9 +1735,7 @@ def preview_source_drops(
         or model.options
     ):
         raise UnsupportedCapability(("source_context",), profile)
-    if profile == backend_profile(spec.model.provider) and not _host_supplies_tools(
-        source
-    ):
+    if profile == backend_profile(spec.model.provider) and not _host_supplies_tools(source):
         target = spec.model_copy(
             update={"model": model, "description": kept_description(spec, model)}
         )

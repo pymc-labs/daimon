@@ -82,6 +82,9 @@ BackendRefusalCause = Literal[
     # The provider no longer holds this thread's conversation or files (it sat idle
     # too long): "start a new thread", never a retry.
     "session_lost",
+    # A self-hosted model the tenant's harness no longer offers, or the admin's
+    # allowlist no longer matches: "pick another model".
+    "model_unavailable",
 ]
 MissingConfigPart = Literal["agent", "environment"]
 

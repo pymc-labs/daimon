@@ -102,7 +102,9 @@ def _adapter_set_up(settings: Settings, platform: str) -> bool:
 def _memory_store_set_up(settings: Settings, backend: str | None) -> bool:
     """Self-hosted turns keep memory in Daimon's own store; every other backend's lives with
     Anthropic. An unknown backend counts as self-hosted wherever self-hosted turns run."""
-    if backend == "selfhosted" or (backend is None and settings.selfhosted.admission_enabled):
+    if backend == "selfhosted" or (
+        backend is None and deployment_on(settings, "selfhosted_harness", "*")
+    ):
         return True
     return settings.anthropic.api_key is not None
 

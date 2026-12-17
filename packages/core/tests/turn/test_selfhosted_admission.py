@@ -70,7 +70,6 @@ async def test_admits_without_anthropic_key_or_calls(
         authorized, environment_spec(), key="env"
     )
 
-    monkeypatch.setenv("DAIMON_SELFHOSTED__ADMISSION_ENABLED", "true")
     deps = replace(
         deps_for_pinned_mux(ForbiddenAnthropic(), db_session_factory),
         channel_backends=True,
@@ -200,7 +199,6 @@ async def test_agent_selected_selfhosted_is_refused_before_anthropic(
 
     monkeypatch.delenv("DAIMON_ANTHROPIC__API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.setenv("DAIMON_SELFHOSTED__ADMISSION_ENABLED", "true")
     tenant = await make_tenant(db_session)
     await make_tenant_config(
         db_session, tenant=tenant, agent_name="daimon", environment_name="default"
@@ -296,7 +294,6 @@ async def test_keyed_name_only_config_resolves_the_record_holding_the_name(
     await SelfHostedEnvironments(db_session_factory).create(
         authorized, environment_spec(), key="env"
     )
-    monkeypatch.setenv("DAIMON_SELFHOSTED__ADMISSION_ENABLED", "true")
     deps = replace(
         deps_for_pinned_mux(ForbiddenAnthropic(), db_session_factory),
         channel_backends=True,

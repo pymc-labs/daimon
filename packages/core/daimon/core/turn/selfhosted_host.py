@@ -360,6 +360,12 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         check_backend(revision)
     except BackendUnsupported as error:
         raise AdmissionDenied(reason="backend_unsupported") from error
+    from daimon.core.turn.runtimes import ScopedTurnRuntimes, prepare_channel_runtime
+
+    # The tenant's setup and offered model, read before the runtime is built.
+    request = await prepare_channel_runtime(request)
+    if isinstance(request.deps.turn_runtimes, ScopedTurnRuntimes):
+        request.deps.turn_runtimes.bind_preparation(request)
     runtime = runtime_for(request.deps.turn_runtimes.get(PROFILE), revision)
     # A shared thread binds the account-less slot and its session runs as the
     # thread's own owner; the caller's relay credential hides personal sign-ins.

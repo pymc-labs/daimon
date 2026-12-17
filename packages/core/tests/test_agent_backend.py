@@ -985,7 +985,6 @@ async def test_selfhosted_agent_selection_needs_the_operators_agent_grant(
     from mux.contracts.config import ConfigRevision
 
     service, agent, actor, sessions = owned
-    monkeypatch.setenv("DAIMON_SELFHOSTED__ADMISSION_ENABLED", "true")
     monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(tmp_path / "runtime.json"))
     policy = await service.tenant_policy(agent.tenant_id)
     await service.set_tenant_allowlist(

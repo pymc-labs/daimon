@@ -111,6 +111,7 @@ _NARROWED: dict[str, str] = {
     "eval_package_registries": "operator-only: eval sandboxes belong to the deployment",
     "mcp_connector_relay": "operator-only: sends connector data to another provider",
     "provider_keys_file": "operator-only: sends an agent's keys to another provider",
+    "selfhosted_harness": "operator-only: turns a deployment's self-hosted models off",
     "unattended_capabilities": "read for unattended runs, which have no channel or thread",
     "require_routine_destination": "read when a routine is created, at the workspace",
     "compute_wake_runs": "a server admin's choice for the team or one agent, read by a wake turn",
@@ -662,11 +663,9 @@ _CONFIG_SWITCHES: dict[str, str] = {
     "WebSettings.artifact_content_shared_host": _OPS,  # how the content host is served, a trust trade-off
     "GithubSettings.mcp_router": _SERVICE,
     "CryptoSettings.allow_plaintext": _OPS,
-    "HarnessAuthBinding.auth_mode": _SHAPE,
     "SignedIdentityServer.requester_meta": _SHAPE,
     "SignedIdentityServer.agent_chat_requester": _SHAPE,
     "SignedIdentityServer.channel_scoped": _OPS,  # how a server scopes its answers, a per-server trust setting
-    "SelfHostedSettings.admission_enabled": _OPS,
     "SelfHostedSettings.single_tenant": _OPS,
     "NotebookSettings.allow_editable": _OPS,
     "TurnSettings.channel_backends": _ROLLOUT,

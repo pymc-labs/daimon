@@ -15,6 +15,7 @@ from typing import Final, Literal, get_args
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.stores.domain import CHAT_PLATFORMS
 from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
+from mux.profiles.selfhosted import LOOP
 
 Tier = Literal["deployment", "workspace", "agent", "channel", "thread", "routine"]
 TIER_ORDER: Final[tuple[Tier, ...]] = get_args(Tier)
@@ -55,10 +56,11 @@ The rest name one integration's setup: its operator switch or host address, cred
 DEFAULT: Final = "default"
 """The value a control writes to drop its own setting and inherit."""
 
-_ANTHROPIC, _GEMINI, _OPENAI = (
+_ANTHROPIC, _GEMINI, _OPENAI, _SELFHOSTED = (
     MANAGED_AGENTS.provider,
     INLINE_REUSE.provider,
     PERSISTENT_WORKSPACE.provider,
+    LOOP.provider,
 )
 
 _BY_EFFECT: Final[Mapping[Effect, Combine]] = {
@@ -73,12 +75,17 @@ _OFF_ON: Final[Mapping[str, str]] = {"off": "Off", "on": "On"}
 """A guardrail's on/off: On is the stricter value, so it comes last."""
 EVERY_PLATFORM: Final[frozenset[str]] = frozenset({"*"})
 """`platforms` for a feature that applies wherever a turn runs, chat or not (web, CLI, MCP)."""
-_MANAGED_AGENTS_ONLY: Final[Mapping[str, tuple[Tier, ...]]] = {_GEMINI: (), _OPENAI: ()}
-"""Runs only on Claude agent turns; Gemini and OpenAI agents never get it."""
+_MANAGED_AGENTS_ONLY: Final[Mapping[str, tuple[Tier, ...]]] = {
+    _GEMINI: (),
+    _OPENAI: (),
+    _SELFHOSTED: (),
+}
+"""Runs only on Claude agent turns; Gemini, OpenAI and self-hosted agents never get it."""
 BACKEND_NAMES: Final[Mapping[str, str]] = {
     _ANTHROPIC: "Claude",
     _GEMINI: "Gemini",
     _OPENAI: "OpenAI",
+    _SELFHOSTED: "Self-hosted",
 }
 BUILTIN_TOOLS: Final[tuple[str, ...]] = (
     "bash", "read", "edit", "write", "grep", "glob", "web_fetch", "web_search",
@@ -1009,6 +1016,20 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         binds="turn",
         doc="Sends the keys file to OpenAI and Gemini.",
         page="providers.md#what-daimon-adds-on-openai-and-gemini",
+        platforms=EVERY_PLATFORM,
+        authority=_ADMIN,
+    ),
+    FeatureSpec(
+        key="selfhosted_harness",
+        name="Self-hosted models",
+        category="guardrails",
+        effect="guardrail",
+        values=_ON_OFF,
+        default="on",
+        tiers=("deployment",),
+        binds="turn",
+        doc="Runs turns on the models a tenant's self-hosted harness offers.",
+        page="self-hosted-harness.md#turn-it-off",
         platforms=EVERY_PLATFORM,
         authority=_ADMIN,
     ),

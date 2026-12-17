@@ -153,7 +153,6 @@ def test_self_hosted_refuses_a_web_agent_without_the_operators_grant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Self-hosted is an agent model only where an operator granted the agent an environment."""
-    monkeypatch.setenv("DAIMON_SELFHOSTED__ADMISSION_ENABLED", "true")
     monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(tmp_path / "runtime.json"))
     with pytest.raises(AgentBackendRefused, match="selfhosted requires channel configuration"):
         granted_settings(_source(), "selfhosted", None, AgentSettings())

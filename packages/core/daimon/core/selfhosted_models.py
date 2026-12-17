@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 import httpx
 import structlog
 from daimon.core.channel_backend import backend_is_enabled
+from daimon.core.config import Settings
 from daimon.core.errors import DaimonError
 from daimon.core.pricing import ProviderPrice, WebSearchPrice
 from daimon.core.stores import selfhosted_catalog
@@ -30,9 +31,10 @@ from daimon.core.stores.domain import (
     SelfHostedSetupRow,
     TenantBackendPolicy,
 )
+from daimon.core.turn.errors import AdmissionDenied
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
-from mux.drivers.selfhosted import DirectTransport
+from mux.drivers.selfhosted import DirectTransport, HarnessConfig
 from mux.drivers.selfhosted.wire import ModelEntry, ModelsResponse
 from mux.errors import ProviderError
 from mux.profiles import selectable_models, valid_model_id
@@ -144,6 +146,25 @@ def catalog_row(
     )
 
 
+def harness_matches(config: HarnessConfig, setup: SelfHostedSetupRow) -> bool:
+    """The record reaches the setup's own origin with the setup's own token variable."""
+    return (
+        config.transport == "direct"
+        and config.auth_mode == "bearer_env"
+        and not config.session_pool
+        and harness_origin(config.harness_url) == setup.harness_origin
+        and config.auth_ref == setup.auth_ref
+        and setup.auth_ref.startswith(TOKEN_PREFIX)
+    )
+
+
+def harness_on(settings: Settings | None) -> bool:
+    """The `selfhosted_harness` deployment switch; on without settings, as by default."""
+    from daimon.core.features.snapshot import deployment_on
+
+    return settings is None or deployment_on(settings, "selfhosted_harness", "*")
+
+
 async def _harness(
     sessions: async_sessionmaker[AsyncSession],
     setup: SelfHostedSetupRow,
@@ -160,14 +181,7 @@ async def _harness(
         raise CatalogRefreshFailed("environment_invalid") from None
     if config is None:
         raise CatalogRefreshFailed("environment_missing")
-    if (
-        config.transport != "direct"
-        or config.auth_mode != "bearer_env"
-        or config.session_pool
-        or harness_origin(config.harness_url) != setup.harness_origin
-        or config.auth_ref != setup.auth_ref
-        or not setup.auth_ref.startswith(TOKEN_PREFIX)
-    ):
+    if not harness_matches(config, setup):
         raise CatalogRefreshFailed("harness_auth_refused")
     token = environ.get(setup.auth_ref, "")
     if not token.strip():
@@ -359,12 +373,16 @@ def _offered_model(row: SelfHostedModelRow) -> OfferedModel:
 
 
 async def load_model_offer(
-    session: AsyncSession, tenant_id: uuid.UUID, *, now: datetime
+    session: AsyncSession, tenant_id: uuid.UUID, *, settings: Settings | None, now: datetime
 ) -> ModelOffer:
     """What this tenant may pick and run now. Each caller loads its own: nothing is cached."""
     policy = await load_backend_policy(session, tenant_id=tenant_id)
     setup = await selfhosted_catalog.get_setup(session, tenant_id=tenant_id)
-    if setup is None or not backend_is_enabled(_SELFHOSTED, policy.enabled_backends):
+    if (
+        setup is None
+        or not harness_on(settings)
+        or not backend_is_enabled(_SELFHOSTED, policy.enabled_backends)
+    ):
         return ModelOffer(policy=policy, selfhosted=None)
     patterns = policy.selfhosted_models
     rows = await selfhosted_catalog.load_models(
@@ -378,6 +396,38 @@ async def load_model_offer(
         policy=policy,
         selfhosted=SelfhostedOffer(setup=setup, models=tuple(map(_offered_model, kept))),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class SelfhostedTurnSetup:
+    """What a self-hosted turn runs on, read once as it is prepared."""
+
+    setup: SelfHostedSetupRow
+    model: OfferedModel
+
+
+async def load_turn_setup(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    model_id: str,
+    *,
+    settings: Settings | None,
+    now: datetime,
+) -> SelfhostedTurnSetup:
+    """The tenant's setup and the offered `model_id`, or `AdmissionDenied` naming why not."""
+    setup = await selfhosted_catalog.get_setup(session, tenant_id=tenant_id)
+    if setup is None or not harness_on(settings):
+        raise AdmissionDenied(reason="backend_unsupported", cause="provider_not_configured")
+    policy = await load_backend_policy(session, tenant_id=tenant_id)
+    rows = await selfhosted_catalog.load_models(
+        session, tenant_id=tenant_id, environment_id=setup.environment_id
+    )
+    row = next((row for row in rows if row.model_id == model_id), None)
+    if row is None or _match(policy.selfhosted_models, model_id) is None:
+        raise AdmissionDenied(reason="backend_unsupported", cause="model_unavailable")
+    if not offered(row, policy.selfhosted_models, now):
+        raise AdmissionDenied(reason="provider_price_unavailable", provider=model_id)
+    return SelfhostedTurnSetup(setup=setup, model=_offered_model(row))
 
 
 def pickable_models(offer: ModelOffer, backend: Provider) -> tuple[str, ...]:

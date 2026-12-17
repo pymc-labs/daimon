@@ -1,4 +1,4 @@
-"""Selfhosted Azure tariff admission, honest settlement and replay recovery."""
+"""Selfhosted tariff admission, honest settlement and replay recovery."""
 
 import asyncio
 import uuid
@@ -7,19 +7,16 @@ from decimal import Decimal
 
 import pytest
 import pytest_asyncio
-from daimon.core.config import SelfhostedBillingSettings, SelfhostedModelPrice, Settings
 from daimon.core.selfhosted_usage import (
+    SelfhostedTariff,
     SelfhostedTariffAdmission,
     admit_selfhosted_usage,
     record_selfhosted_usage,
-    require_selfhosted_price,
-    selfhosted_prices,
 )
 from daimon.core.stores import mux_state, tenant_ledger, usage_events
 from daimon.core.stores import selfhosted_usage as contexts
 from daimon.core.stores.accounting_outbox import list_pending_usage
 from daimon.core.stores.turn_outcomes import list_for_tenant
-from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.outcomes import TurnObservation, current_outcome, drain_outcomes
 from daimon.testing.factories import make_tenant
 from mux.contracts.ids import ChannelRef, ModelRef, ResourceRef, ThreadRef
@@ -45,21 +42,17 @@ def fixed_billing_clock(monkeypatch):
     monkeypatch.setattr(metering, "datetime", Clock)
 
 
-def billing():
-    # Deliberately synthetic rates, not a claim about Azure's current prices.
-    return SelfhostedBillingSettings(
-        deployments={"acme-production": "underlying-model"},
-        models={
-            "underlying-model": [
-                SelfhostedModelPrice(
-                    effective_from=date(2026, 1, 1),
-                    input=Decimal("2"),
-                    output=Decimal("10"),
-                    cache_read=Decimal("0.5"),
-                )
-            ]
-        },
-    )
+# Deliberately synthetic rates. No frozen infrastructure cost, so `record` passes it.
+TARIFF = SelfhostedTariff(
+    model_id="underlying-model",
+    name="Underlying",
+    source="table",
+    as_of=date(2026, 1, 1),
+    input=Decimal("2"),
+    output=Decimal("10"),
+    cache_read=Decimal("0.5"),
+)
+PRICIER = TARIFF.model_copy(update={"input": Decimal(20), "output": Decimal(100)})
 
 
 def observation(**changes):
@@ -90,55 +83,25 @@ def observation(**changes):
     )
 
 
-def test_arbitrary_deployments_price_the_explicit_underlying_model():
-    settings = billing()
-    price = require_selfhosted_price(settings, "acme-production")
-    assert price.model == "acme-production"
-    assert price.input == Decimal("2")
-    assert selfhosted_prices(settings)[("selfhosted", "underlying-model")].output == 10
-
-
-@pytest.mark.parametrize("case", ["unconfigured", "unpriced", "expired", "future", "model-only"])
-def test_unpriced_turn_is_refused(case):
-    settings = billing()
-    if case == "unconfigured":
-        settings.deployments.clear()
-    elif case == "unpriced":
-        settings.models.clear()
-    elif case == "expired":
-        settings.models["underlying-model"][0] = settings.models["underlying-model"][0].model_copy(
-            update={"valid_before": NOW.date()}
-        )
-    elif case == "future":
-        settings.models["underlying-model"][0] = settings.models["underlying-model"][0].model_copy(
-            update={"effective_from": NOW.date() + timedelta(days=1)}
-        )
-    deployment = "underlying-model" if case == "model-only" else "acme-production"
-    with pytest.raises(AdmissionDenied, match="backend_unsupported"):
-        require_selfhosted_price(settings, deployment)
-
-
-@pytest.mark.parametrize("value", ["0", "-1", "NaN", "Infinity"])
-def test_invalid_or_free_model_rates_are_rejected(value):
+@pytest.mark.parametrize("value", ["-1", "NaN", "Infinity"])
+def test_invalid_model_rates_are_rejected(value):
     with pytest.raises(ValidationError):
-        SelfhostedModelPrice(effective_from=NOW.date(), input=value, output="1", cache_read="0")
+        SelfhostedTariff.model_validate({**TARIFF.model_dump(), "input": value})
 
 
-def test_deployment_cannot_shadow_another_underlying_model_tariff():
-    settings = billing()
-    settings.deployments["underlying-model"] = "some-other-model"
-    with pytest.raises(ValueError, match="priced underlying model"):
-        selfhosted_prices(settings)
-
-
-def test_nested_environment_settings(monkeypatch):
-    monkeypatch.setenv("DAIMON_BILLING__SELFHOSTED__DEPLOYMENTS", '{"blue":"gpt-example"}')
-    monkeypatch.setenv(
-        "DAIMON_BILLING__SELFHOSTED__MODELS",
-        '{"gpt-example":[{"effective_from":"2026-01-01","input":"2","output":"10","cache_read":"0.5"}]}',
+def test_tariff_price_carries_the_long_context_tier():
+    tiered = SelfhostedTariff.model_validate(
+        {
+            **TARIFF.model_dump(),
+            "long_context_above_tokens": 200_000,
+            "long_context_input_multiplier": "2",
+            "long_context_output_multiplier": "1.5",
+        }
     )
-    settings = Settings(database={"url": "postgresql+asyncpg://localhost/unused"})
-    assert require_selfhosted_price(settings.billing.selfhosted, "blue").input == 2
+    price = tiered.price(NOW.date())
+    assert price.max_priced_input_tokens == 200_000
+    assert price.long_context_multipliers == (Decimal(2), Decimal("1.5"))
+    assert TARIFF.price().long_context_multipliers is None
 
 
 @pytest_asyncio.fixture
@@ -165,15 +128,14 @@ async def sessions(db_engine, db_clean):
     return sm
 
 
-async def admit(sessions, *, settings=None, key="turn-admission-1", deployment="acme-production"):
+async def admit(sessions, *, tariff=TARIFF, key="turn-admission-1"):
     return await admit_selfhosted_usage(
         sessionmaker=sessions,
         tenant_id=TENANT,
         binding_id="selfhosted-binding",
         session_ref=observation().session,
         admission_key=key,
-        deployment=deployment,
-        billing=settings or billing(),
+        tariff=tariff,
     )
 
 
@@ -204,9 +166,8 @@ async def pending(sessions, tenant=TENANT):
         return (await list_pending_usage(session, tenant_id=tenant)).rows
 
 
-@pytest.mark.parametrize("model", ["underlying-model", "acme-production"])
-async def test_metered_request_debits_once_with_cached_and_reasoning_subsets(sessions, model):
-    usage = observation(model=ModelRef(provider="selfhosted", id=model))
+async def test_metered_request_debits_once_with_cached_and_reasoning_subsets(sessions):
+    usage = observation()
     results = await asyncio.gather(record(sessions, usage), record(sessions, usage))
     assert sorted(results) == [False, True]
     # (800 * 2 + 200 * .5 + 100 * 10) / 1M * 1.5; reasoning is within output.
@@ -275,7 +236,7 @@ async def test_missing_admission_preserves_receipt_for_reconciliation(sessions):
 
 
 @pytest.mark.parametrize("initial_key", [None, "wrong-key"])
-@pytest.mark.parametrize("initial_model", [None, "acme-production", "underlying-model"])
+@pytest.mark.parametrize("initial_model", [None, "underlying-model"])
 async def test_unassociated_receipt_adopts_existing_admission_once(
     sessions, initial_key, initial_model
 ):
@@ -285,23 +246,12 @@ async def test_unassociated_receipt_adopts_existing_admission_once(
     assert not await record(sessions, usage, admission_key=initial_key)
     assert (await pending(sessions))[0].reason == "admission_missing"
     # Model-less usage needs a measured correction with the recovered identity.
-    repaired = observation(
-        revision=2 if initial_model is None else 1,
-        model=ModelRef(provider="selfhosted", id="acme-production"),
-    )
+    repaired = observation(revision=2 if initial_model is None else 1)
     assert await record(sessions, repaired)
     assert await balance(sessions) == Decimal("-0.004050")
-    expensive = billing()
-    expensive.models["underlying-model"][0] = expensive.models["underlying-model"][0].model_copy(
-        update={"input": Decimal("20"), "output": Decimal("100")}
-    )
-    await admit(sessions, settings=expensive, key="different-admission")
+    await admit(sessions, tariff=PRICIER, key="different-admission")
     correction = repaired.model_copy(
-        update={
-            "revision": repaired.revision + 1,
-            "output_tokens": 200,
-            "model": ModelRef(provider="selfhosted", id="underlying-model"),
-        }
+        update={"revision": repaired.revision + 1, "output_tokens": 200}
     )
     assert await record(sessions, correction, admission_key="different-admission")
     assert await balance(sessions) == Decimal("-0.005550")
@@ -327,25 +277,9 @@ async def test_harness_clock_lag_uses_frozen_tolerance(sessions, lag_ms, expecte
         assert (await pending(sessions))[0].reason == "admission_after_request"
 
 
-async def test_clock_tolerance_is_configurable_and_frozen_at_admission(sessions):
-    strict = billing()
-    strict.admission_clock_skew_s = 0
-    admitted = await admit(sessions, settings=strict, key="strict")
-    assert admitted.admission_clock_skew_s == 0
-    assert not await record(
-        sessions,
-        observation(observed_at=NOW - timedelta(milliseconds=300)),
-        admission_key="strict",
-    )
-    assert (await pending(sessions))[0].reason == "admission_after_request"
-    assert (await admit(sessions, key="strict")).admission_clock_skew_s == 0
-
-
 async def test_wrong_existing_admission_does_not_pin_receipt(sessions):
-    other = billing()
-    other.models["other-model"] = other.models["underlying-model"]
-    other.deployments["other-deployment"] = "other-model"
-    await admit(sessions, settings=other, key="wrong-existing", deployment="other-deployment")
+    other = TARIFF.model_copy(update={"model_id": "other-model"})
+    await admit(sessions, tariff=other, key="wrong-existing")
     assert not await record(sessions, observation(), admission_key="wrong-existing")
     assert (await pending(sessions))[0].reason == "model_mismatch"
     assert await record(sessions, observation())
@@ -369,7 +303,7 @@ async def test_adoption_cannot_hide_original_request_before_admission(sessions):
 
 
 async def test_concurrent_adoption_settles_once(sessions):
-    usage = observation(model=ModelRef(provider="selfhosted", id="acme-production"))
+    usage = observation()
     assert not await record(sessions, usage, admission_key=None)
     assert sorted(await asyncio.gather(record(sessions, usage), record(sessions, usage))) == [
         False,
@@ -378,23 +312,13 @@ async def test_concurrent_adoption_settles_once(sessions):
     assert await balance(sessions) == Decimal("-0.004050")
 
 
-async def test_deployment_remap_never_changes_admitted_tariff_or_corrections(sessions):
+async def test_catalog_change_never_changes_admitted_tariff_or_corrections(sessions):
     original = await admit(sessions)
-    settings = billing()
-    settings.models["new-model"] = [
-        SelfhostedModelPrice(
-            effective_from=date(2026, 1, 1),
-            input="20",
-            output="100",
-            cache_read="5",
-        )
-    ]
-    settings.deployments["acme-production"] = "new-model"
-    # Idempotent recovery loads original admission, even with a remapped deployment.
-    recovered = await admit(sessions, settings=settings)
+    # Idempotent recovery loads the original admission, even after a catalog change.
+    recovered = await admit(sessions, tariff=PRICIER)
     assert recovered == original
-    assert recovered.underlying_model == "underlying-model"
-    usage = observation(model=ModelRef(provider="selfhosted", id="acme-production"))
+    assert recovered.tariff == TARIFF
+    usage = observation()
     assert not await record(sessions, usage, infrastructure_usd=None)
     assert await record(sessions, usage)
     assert await balance(sessions) == Decimal("-0.004050")
@@ -403,38 +327,20 @@ async def test_deployment_remap_never_changes_admitted_tariff_or_corrections(ses
     assert not await record(sessions, usage)
 
 
-async def test_restarted_recorder_uses_persisted_tariff_not_remapped_deployment(sessions):
-    usage = observation(
-        model=ModelRef(provider="selfhosted", id="acme-production"),
-        input_cached_tokens=0,
-        output_tokens=20,
-        output_reasoning_tokens=0,
-    )
+async def test_restarted_recorder_uses_persisted_tariff_not_current_catalog(sessions):
+    usage = observation(input_cached_tokens=0, output_tokens=20, output_reasoning_tokens=0)
     assert not await record(sessions, usage, infrastructure_usd=None, markup=Decimal(1))
-    remapped = billing()
-    remapped.models["new-model"] = [
-        SelfhostedModelPrice(
-            effective_from=date(2026, 1, 1), input="10", output="50", cache_read="0"
-        )
-    ]
-    remapped.deployments["acme-production"] = "new-model"
-    assert require_selfhosted_price(remapped, "acme-production").input == 10
     # Recreate the factory, as recovery does, without retaining an admission object.
     recovered_sessions = async_sessionmaker(sessions.kw["bind"], expire_on_commit=False)
-    recovered = await admit(recovered_sessions, settings=remapped)
-    assert recovered.underlying_model == "underlying-model"
-    assert recovered.tariff_effective_from == date(2026, 1, 1)
-    # Earlier snapshots hold the same date inside their saved tariff.
-    legacy = recovered.model_dump(mode="json", exclude={"tariff_effective_from"})
-    assert SelfhostedTariffAdmission.model_validate(legacy).price() == recovered.price()
+    recovered = await admit(recovered_sessions, tariff=PRICIER)
+    assert recovered.tariff == TARIFF
     key = contexts.context_key("receipt", "selfhosted-binding", usage.id)
     async with recovered_sessions() as db:
         saved = await contexts.read_context(
             db, tenant_id=TENANT, binding_id="selfhosted-binding", key=key
         )
-    assert saved["admission"]["deployment"] == "acme-production"
-    assert saved["admission"]["underlying_model"] == "underlying-model"
-    assert saved["admission"]["tariff_effective_from"] == "2026-01-01"
+    assert saved["admission"]["model_id"] == "underlying-model"
+    assert saved["admission"]["tariff"]["as_of"] == "2026-01-01"
     # The receipt association alone suffices; no live settings or key are needed.
     assert await record(recovered_sessions, usage, admission_key=None, markup=Decimal(1))
     assert await balance(recovered_sessions) == Decimal("-0.002200")
@@ -445,13 +351,9 @@ async def test_restarted_recorder_uses_persisted_tariff_not_remapped_deployment(
 @pytest.mark.parametrize("completeness", ["unknown", "measured"])
 @pytest.mark.parametrize(
     ("first_model", "next_model"),
-    [
-        ("acme-production", "underlying-model"),
-        ("underlying-model", "acme-production"),
-        (None, "acme-production"),
-    ],
+    [("underlying-model", "underlying-model"), (None, "underlying-model")],
 )
-async def test_alias_changes_retain_canonical_accounting_identity(
+async def test_corrections_retain_one_accounting_identity(
     sessions, first_model, next_model, completeness
 ):
     from daimon.core._models import AccountingOutbox
@@ -474,7 +376,7 @@ async def test_alias_changes_retain_canonical_accounting_identity(
     assert not await record(sessions, first)
     assert await balance(sessions) == Decimal("-0.005550")
     assert await pending(sessions) == []
-    # Keep source aliases for audit while native token meters stay untouched.
+    # Keep reported models for audit while native token meters stay untouched.
     key = contexts.context_key("receipt", "selfhosted-binding", first.id)
     async with sessions() as db:
         saved = await contexts.read_context(
@@ -494,22 +396,13 @@ async def test_alias_changes_retain_canonical_accounting_identity(
     assert first.native_meter == corrected.native_meter == {"request_id": "request-1"}
 
 
-async def test_rate_change_and_removal_cannot_reprice_pending_receipt(sessions):
+async def test_rate_change_cannot_reprice_pending_receipt(sessions):
     original = await admit(sessions)
     assert not await record(sessions, observation(), infrastructure_usd=None)
-    settings = billing()
-    settings.models["underlying-model"].append(
-        SelfhostedModelPrice(
-            effective_from=NOW.date(),
-            input="20",
-            output="100",
-            cache_read="5",
-        )
-    )
-    recovered = await admit(sessions, settings=settings)
+    recovered = await admit(sessions, tariff=PRICIER)
     assert recovered.tariff == original.tariff
     # A newly admitted turn sees the new rate. Old receipts never consult it.
-    fresh = await admit(sessions, settings=settings, key="new-turn")
+    fresh = await admit(sessions, tariff=PRICIER, key="new-turn")
     assert fresh.tariff.input == Decimal("20")
     assert await record(sessions, observation())
     assert await balance(sessions) == Decimal("-0.004050")
@@ -517,55 +410,49 @@ async def test_rate_change_and_removal_cannot_reprice_pending_receipt(sessions):
         sessions, observation(revision=2, output_tokens=200), admission_key="new-turn"
     )
     assert await balance(sessions) == Decimal("-0.005550")
-    assert (await admit(sessions, settings=SelfhostedBillingSettings())).tariff == original.tariff
 
 
-@pytest.mark.parametrize("case", ["dangling", "clash", "duplicate", "overlap"])
-def test_invalid_tariff_config_refuses_startup(case):
-    config = billing().model_dump()
-    if case == "dangling":
-        config["deployments"]["blue"] = "missing"
-    elif case == "clash":
-        config["models"]["blue"] = config["models"]["underlying-model"]
-        config["deployments"]["blue"] = "underlying-model"
-    elif case == "duplicate":
-        config["models"]["underlying-model"] *= 2
-    else:
-        config["models"]["underlying-model"][0]["valid_before"] = date(2027, 1, 1)
-        config["models"]["underlying-model"].append(
-            {
-                "effective_from": NOW.date(),
-                "input": "3",
-                "output": "15",
-                "cache_read": "1",
-            }
+async def test_frozen_infrastructure_cost_wins_over_the_current_one(sessions):
+    frozen = TARIFF.model_copy(update={"infrastructure_usd": Decimal("0.001")})
+    await admit(sessions, tariff=frozen, key="with-infrastructure")
+    assert await record(
+        sessions, observation(), admission_key="with-infrastructure", infrastructure_usd=None
+    )
+    # (0.0027 tokens + 0.001 infrastructure) * 1.5.
+    assert await balance(sessions) == Decimal("-0.005550")
+
+
+async def test_old_snapshot_settles_at_its_old_rates(sessions):
+    old = {
+        "admission_key": "old-turn",
+        "binding_id": "selfhosted-binding",
+        "session": observation().session.model_dump(mode="json"),
+        "deployment": "acme-production",
+        "underlying_model": "underlying-model",
+        "tariff_effective_from": "2026-01-01",
+        "tariff": {
+            "effective_from": "2026-01-01",
+            "input": "2",
+            "output": "10",
+            "cache_read": "0.5",
+        },
+        "admitted_at": NOW.isoformat(),
+        "admission_clock_skew_s": 5,
+    }
+    async with sessions() as db, db.begin():
+        await contexts.create_context(
+            db,
+            tenant_id=TENANT,
+            binding_id="selfhosted-binding",
+            key=contexts.context_key("admission", "selfhosted-binding", "old-turn"),
+            value=old,
         )
+    usage = observation(model=ModelRef(provider="selfhosted", id="acme-production"))
+    assert await record(sessions, usage, admission_key="old-turn")
+    assert await balance(sessions) == Decimal("-0.004050")
+    assert await pending(sessions) == []
     with pytest.raises(ValidationError):
-        SelfhostedBillingSettings.model_validate(config)
-
-
-def test_history_selects_effective_windows_and_gaps():
-    settings = billing()
-    settings.models["underlying-model"][0] = settings.models["underlying-model"][0].model_copy(
-        update={"valid_before": date(2026, 6, 1)}
-    )
-    settings.models["underlying-model"].append(
-        SelfhostedModelPrice(
-            effective_from=date(2026, 7, 1),
-            input="3",
-            output="15",
-            cache_read="1",
-        )
-    )
-    assert (
-        selfhosted_prices(settings, on=date(2026, 5, 1))[("selfhosted", "acme-production")].input
-        == 2
-    )
-    assert not selfhosted_prices(settings, on=date(2026, 6, 15))
-    assert (
-        selfhosted_prices(settings, on=date(2026, 7, 1))[("selfhosted", "acme-production")].input
-        == 3
-    )
+        SelfhostedTariffAdmission.model_validate({**old, "tariff_effective_from": "2026-02-01"})
 
 
 async def test_bad_pricing_context_does_not_drop_the_native_receipt(sessions):
@@ -599,14 +486,12 @@ async def test_bad_pricing_context_does_not_drop_the_native_receipt(sessions):
 
 @pytest.mark.parametrize("settled_first", [False, True])
 @pytest.mark.parametrize("corruption", ["rates", "identity", "changed_identity", "record"])
-async def test_corrupt_receipt_tariff_keeps_alias_correction_durable(
-    sessions, settled_first, corruption
-):
+async def test_corrupt_receipt_tariff_keeps_correction_durable(sessions, settled_first, corruption):
     from daimon.core._models import MuxOperation
     from mux.state.operations import OperationRecord
     from sqlalchemy import select, update
 
-    first = observation(model=ModelRef(provider="selfhosted", id="acme-production"))
+    first = observation()
     assert (
         await record(sessions, first, infrastructure_usd=Decimal(0) if settled_first else None)
         is settled_first
@@ -623,16 +508,15 @@ async def test_corrupt_receipt_tariff_keeps_alias_correction_durable(
             if corruption == "rates":
                 admission["tariff"] = {"invalid": True}
             elif corruption == "changed_identity":
-                admission["underlying_model"] = "different-model"
+                admission["model_id"] = "different-model"
             else:
-                del admission["underlying_model"]
+                del admission["model_id"]
             result["admission"] = admission
             damaged = saved.model_copy(update={"result": result}).model_dump(mode="json")
         await db.execute(update(MuxOperation).where(MuxOperation.key == key).values(record=damaged))
     correction = observation(
         revision=2,
         output_tokens=200,
-        model=ModelRef(provider="selfhosted", id="acme-production"),
         native_meter={"request_id": "request-1", "corrected": True},
     )
     assert not await record(sessions, correction)
@@ -669,16 +553,11 @@ async def test_midnight_clock_lag_prices_from_frozen_admission_date(sessions, mo
             return host_at
 
     monkeypatch.setattr(metering, "datetime", MidnightClock)
-    settings = billing()
-    settings.models["underlying-model"][0] = settings.models["underlying-model"][0].model_copy(
-        update={"effective_from": host_at.date()}
-    )
-    admitted = await admit(sessions, settings=settings, key="midnight")
-    assert admitted.tariff_effective_from == host_at.date()
+    tariff = TARIFF.model_copy(update={"as_of": host_at.date()})
+    admitted = await admit(sessions, tariff=tariff, key="midnight")
+    assert admitted.tariff.as_of == host_at.date()
     assert admitted.price().checked_on == admitted.price().admitted_on == host_at.date()
-    usage = observation(
-        observed_at=harness_at, model=ModelRef(provider="selfhosted", id="acme-production")
-    )
+    usage = observation(observed_at=harness_at)
     assert await record(sessions, usage, admission_key="midnight")
     assert not await record(sessions, usage, admission_key="midnight")
     assert await balance(sessions) == Decimal("-0.004050")

@@ -65,6 +65,8 @@ class Wire:
 
     def handle(self, request):
         assert request.headers["authorization"] == "Bearer offline"
+        if request.url.path == "/v0/healthz":
+            return httpx.Response(200, json={"version": "test"})
         if request.method == "GET":
             after = int(
                 request.url.params.get("replay_after_seq", request.url.params.get("after_seq", "0"))
@@ -174,7 +176,6 @@ async def composed(request, db_committing_engine, db_clean, monkeypatch, pinned_
     from sqlalchemy.ext.asyncio import async_sessionmaker
 
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
-    monkeypatch.setenv("DAIMON_SELFHOSTED__ADMISSION_ENABLED", "true")
 
     async with db_session_factory() as db, db.begin():
         await make_tenant(db, id=TENANT)
@@ -491,25 +492,25 @@ async def test_two_real_host_turns_keep_roots_and_usage_separate(composed, prior
 
 @pytest.mark.parametrize("composed", ["postgres"], indirect=True)
 async def test_unmatched_start_reaches_actual_recorder_as_pending_unknown(composed):
-    from datetime import date
-    from decimal import Decimal
-
-    from daimon.core.config import SelfhostedBillingSettings, SelfhostedModelPrice
-    from daimon.core.selfhosted_usage import admit_selfhosted_usage, record_selfhosted_usage
+    from daimon.core.selfhosted_usage import (
+        SelfhostedTariff,
+        admit_selfhosted_usage,
+        record_selfhosted_usage,
+    )
     from daimon.core.stores.accounting_outbox import list_pending_usage
     from mux.contracts.actions import UserMessage
     from mux.contracts.events import TextPart
 
     request, wire, _, _ = composed
-    billing = SelfhostedBillingSettings(
-        deployments={"gpt-6-luna": "test-model"},
-        models={
-            "test-model": [
-                SelfhostedModelPrice(
-                    effective_from=date(2026, 1, 1), input="2", output="10", cache_read="0.5"
-                )
-            ]
-        },
+    tariff = SelfhostedTariff(
+        model_id="gpt-6-luna",
+        name="Luna",
+        source="table",
+        as_of=date(2026, 1, 1),
+        input=Decimal(2),
+        output=Decimal(10),
+        cache_read=Decimal("0.5"),
+        infrastructure_usd=Decimal(0),
     )
     received = []
 
@@ -545,8 +546,7 @@ async def test_unmatched_start_reaches_actual_recorder_as_pending_unknown(compos
         binding_id=binding.id,
         session_ref=prepared.session_ref,
         admission_key="inventory-test",
-        deployment="gpt-6-luna",
-        billing=billing,
+        tariff=tariff,
     )
     wire.unmatched_start = True
     await prepared.backend.events.send(
@@ -619,12 +619,8 @@ async def test_turn_finalizer_runs_when_the_turn_raises(composed, monkeypatch, f
         (False, False, "late_usage"),
         (False, False, "late_reconcile"),
         (False, False, "revoke_failure"),
-        (False, False, "entra"),
-        (False, False, "entra_refresh"),
-        (False, False, "entra_attack"),
-        (False, False, "entra_pool"),
-        (False, False, "entra_pool_unbound"),
-        (False, False, "entra_pool_origin"),
+        (False, False, "harness_off"),
+        (False, False, "catalog_change"),
         (False, False, "ask_accept"),
         (False, False, "ask_deny"),
         (False, False, "ask_disabled"),
@@ -645,23 +641,20 @@ async def test_turn_finalizer_runs_when_the_turn_raises(composed, monkeypatch, f
     ],
 )
 async def test_production_shell_admits_before_http_records_and_revokes(
-    composed, tmp_path, monkeypatch, unmatched, drop_stream, scenario
+    composed, monkeypatch, unmatched, drop_stream, scenario
 ):
     import os
     import uuid
 
     import jwt
     from daimon.core.access_policy import TenantAccessPolicy
-    from daimon.core.config import (
-        McpCredentialBinding,
-        McpSettings,
-        SelfhostedBillingSettings,
-        SelfhostedModelPrice,
-    )
-    from daimon.core.stores import mux_state
+    from daimon.core.config import McpCredentialBinding, McpSettings, Settings
+    from daimon.core.selfhosted_models import catalog_row
+    from daimon.core.stores import mux_state, selfhosted_catalog
     from daimon.core.stores import selfhosted_usage as contexts
     from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.accounting_outbox import list_pending_usage
+    from daimon.core.stores.domain import SelfHostedSetupRow
     from daimon.core.stores.mcp_tokens import get_mcp_token
     from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
     from daimon.core.stores.tenants import get_tenant, set_funding_mode
@@ -674,6 +667,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     from mux.contracts.extensions import ExtensionConfig
     from mux.contracts.ids import SkillRef, ThreadRef
     from mux.contracts.resources import MCPConnection, ToolSpec
+    from mux.drivers.selfhosted.wire import ModelEntry
     from mux.state.lease import Slot
     from pydantic import SecretStr
 
@@ -775,7 +769,6 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         ),
         key="production-agent",
     )
-    pool = scenario.startswith("entra_pool")
     environment = await SelfHostedEnvironments(request.deps.sessionmaker).create(
         SCOPE,
         EnvironmentSpec(
@@ -785,26 +778,13 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 namespace="selfhosted.environment",
                 version=1,
                 value={
-                    "session_pool": pool,
-                    "harness_url": "https://pool.example"
-                    if pool
-                    else (
-                        "https://attacker.example"
-                        if scenario in ("attack", "origin", "entra_attack")
-                        else "https://harness"
-                    ),
-                    "auth_mode": "entra" if scenario.startswith("entra") else "bearer_env",
-                    "auth_ref": "https://dynamicsessions.io"
-                    if pool
-                    else (
-                        "DAIMON_MCP__JWT_SECRET"
-                        if scenario == "attack"
-                        else "https://management.azure.com"
-                        if scenario == "entra_attack"
-                        else "https://harness"
-                        if scenario.startswith("entra")
-                        else "DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST"
-                    ),
+                    "harness_url": "https://attacker.example"
+                    if scenario in ("attack", "origin")
+                    else "https://harness",
+                    "auth_mode": "bearer_env",
+                    "auth_ref": "DAIMON_MCP__JWT_SECRET"
+                    if scenario == "attack"
+                    else "DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST",
                 },
             ),
         ),
@@ -827,18 +807,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             ),
         ),
     )
-    billing = SelfhostedBillingSettings(
-        deployments={"gpt-6-luna": "test-model"},
-        models={
-            "test-model": [
-                SelfhostedModelPrice(
-                    effective_from=date(2026, 1, 1), input="2", output="10", cache_read="0.5"
-                )
-            ]
-        },
-    )
     monkeypatch.setenv("DAIMON_DATABASE__URL", os.environ["DAIMON_DATABASE__TEST_URL"])
-    monkeypatch.setenv("DAIMON_BILLING__SELFHOSTED", billing.model_dump_json())
     monkeypatch.setenv(
         "DAIMON_SELFHOSTED__MCP_CREDENTIAL_BINDINGS",
         json.dumps(
@@ -851,46 +820,51 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             ]
         ),
     )
-    monkeypatch.setenv(
-        "DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS",
-        json.dumps(
-            []
-            if scenario == "entra_pool_unbound"
-            else [
-                {
-                    "auth_mode": "entra" if scenario.startswith("entra") else "bearer_env",
-                    "name": "https://dynamicsessions.io"
-                    if pool
-                    else "https://harness"
-                    if scenario.startswith("entra")
-                    else "DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST",
-                    "origin": "https://pool.example"
-                    if pool and scenario != "entra_pool_origin"
-                    else "https://harness",
-                    "tenants": [str(TENANT)],
-                }
-            ]
-        ),
-    )
-    path = tmp_path / "runtime.json"
-    path.write_text(
-        json.dumps(
-            [
-                dict(
-                    profile=PROFILE,
-                    tenant_id=SCOPE.tenant_id,
-                    platform="slack",
-                    channel_id=REVISION.channel.channel_id,
-                    account_id=SCOPE.account_id,
-                    config_digest=REVISION.content_digest(),
-                    agent_id=agent.ref.id,
-                    environment_id=environment.ref.id,
-                    infrastructure_usd="0",
-                )
-            ]
+    # The tenant's setup and catalog, as `daimon selfhosted init` and a refresh store them.
+    luna = {
+        "id": "gpt-6-luna",
+        "provider": "test",
+        "name": "Luna",
+        "supports": ["tools"],
+        "price": {
+            "input": "2",
+            "output": "10",
+            "cache_read": "0.5",
+            "source": "table",
+            "as_of": "2026-01-01T00:00:00Z",
+        },
+    }
+
+    async def store_catalog(price):
+        entry = ModelEntry.model_validate({**luna, "price": {**luna["price"], **price}})
+        row = catalog_row(
+            entry, tenant_id=TENANT, environment_id=environment.ref.id, now=datetime.now(UTC)
         )
-    )
-    monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(path))
+        async with request.deps.sessionmaker() as db, db.begin():
+            await selfhosted_catalog.replace_models(
+                db, tenant_id=TENANT, environment_id=environment.ref.id, rows=[row]
+            )
+
+    async with request.deps.sessionmaker() as db, db.begin():
+        await selfhosted_catalog.upsert_setup(
+            db,
+            SelfHostedSetupRow(
+                tenant_id=TENANT,
+                environment_id=environment.ref.id,
+                agent_id=agent.ref.id,
+                harness_origin="https://harness",
+                auth_ref="DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST",
+                default_model="gpt-6-luna",
+            ),
+        )
+    await store_catalog({})
+    if scenario == "harness_off":
+        off = Settings(
+            database={"url": os.environ["DAIMON_DATABASE__TEST_URL"]},
+            features={"selfhosted_harness": "off"},
+            _env_file=None,
+        )
+        request = replace(request, deps=replace(request.deps, settings=off))
     monkeypatch.setenv("DAIMON_SELFHOSTED__HARNESS_TOKEN_TEST", "offline")
     # Supply the tempting secret too: refusal must come from destination
     # authority, rather than from the referenced variable being absent.
@@ -903,29 +877,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         "AZURE_OPENAI_API_KEY",
     ):
         monkeypatch.delenv(name, raising=False)
-    requests, admitted_keys, token_ids = [], [], []
-    token_calls, credentials, clients = [], [], []
-    if scenario.startswith("entra"):
-        import time
-
-        from azure.core.credentials import AccessToken
-
-        class Credential:
-            def __init__(self):
-                credentials.append(self)
-
-            async def get_token(self, *scopes):
-                token_calls.append(scopes)
-                return AccessToken(
-                    "offline",
-                    int(time.time())
-                    + (30 if scenario == "entra_refresh" and len(token_calls) == 1 else 3600),
-                )
-
-            async def close(self):
-                pass
-
-        monkeypatch.setattr("azure.identity.aio.DefaultAzureCredential", Credential)
+    requests, admitted_keys, token_ids, admitted_tariffs = [], [], [], []
     if scenario == "revoke_failure":
 
         async def fail_revoke(*args, **kwargs):
@@ -998,24 +950,6 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             return await original_http(self, method, url, **kwargs)
         call = httpx.Request(method, url, json=kwargs.get("json"), headers=kwargs["headers"])
         requests.append(call)
-        if pool:
-            from mux.drivers.selfhosted.transport import sandbox_id
-
-            if method == "POST" and call.url.path == "/v0/turns":
-                routed_session = json.loads(call.content)["session_id"]
-            elif call.url.path.startswith("/v0/sessions/"):
-                routed_session = call.url.path.split("/")[3]
-            elif call.url.path == "/v0/healthz":
-                routed_session = call.url.params["session_id"]
-            else:
-                routed_session = wire.events[0]["session_id"]
-            assert call.url.params["identifier"] == sandbox_id(routed_session)
-            assert call.url.host == "pool.example"
-            assert call.url.params["session_id"] == routed_session
-            assert int(call.url.params["after_seq"]) >= 0
-            if "replay_after_seq" in call.url.params:
-                assert int(call.url.params["replay_after_seq"]) <= int(call.url.params["after_seq"])
-        clients.append(self)
         if call.url.path.endswith("/actions"):
             body = json.loads(call.content)
             actions.append(body)
@@ -1050,6 +984,10 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 )
             assert admission is not None and admission["admission_key"] == key
             admitted_keys.append(key)
+            admitted_tariffs.append(admission["tariff"])
+            if scenario == "catalog_change":
+                # The price changes after admission, before the paid request runs.
+                await store_catalog({"input": "20", "output": "100"})
             token = call.headers["X-Daimon-MCP-Authorization"].removeprefix("Bearer ")
             claims = jwt.decode(
                 token,
@@ -1252,7 +1190,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         request,
         deps=replace(request.deps, turn_runtimes={}, turn_runtime_factory=build_channel_runtime),
     )
-    if scenario in ("attack", "origin", "entra_attack", "entra_pool_unbound", "entra_pool_origin"):
+    if scenario in ("attack", "origin", "harness_off"):
         from daimon.core.turn.errors import AdmissionDenied
 
         with pytest.raises(AdmissionDenied):
@@ -1267,7 +1205,6 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 reuse_existing=True,
             )
         assert requests == []
-        assert token_calls == [] and credentials == []
         return
     prepared = await bind_session_impl(
         request.deps,
@@ -1355,20 +1292,6 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         from daimon.core.turn.termination import TerminationReason
 
         assert outcome.state.termination is TerminationReason.INTERRUPTED
-    if scenario.startswith("entra"):
-        if pool:
-            assert token_calls == [("https://dynamicsessions.io/.default",)]
-        assert len(credentials) == 1
-        assert len(token_calls) == (2 if scenario == "entra_refresh" else 1)
-        assert len({id(client) for client in clients}) == 1
-    if pool:
-        await prepared.backend.events._c.transport.request(
-            "GET",
-            f"/v0/sessions/{prepared.session_ref.id}/events?replay_after_seq=0&after_seq=0",
-            after_seq=0,
-            session_id=prepared.session_ref.id,
-        )
-        assert any("replay_after_seq" in call.url.params for call in requests)
     observations = await prepared.backend.usage.reconcile(SCOPE, prepared.session_ref)
     assert len(observations) == 1
     await prepared._record(observation=observations[0])
@@ -1393,6 +1316,8 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             key=contexts.context_key("receipt", binding.id, observations[0].id),
         )
     assert receipt is not None and receipt["admission"]["admission_key"] == admitted_keys[0]
+    assert receipt["admission"]["tariff"] == admitted_tariffs[0], "the frozen price settles"
+    assert (admitted_tariffs[0]["input"], admitted_tariffs[0]["output"]) == ("2", "10")
     assert token is not None
     assert (token.revoked_at is None) == (scenario == "revoke_failure")
     if unmatched:
@@ -1556,18 +1481,6 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         await drain_outcomes()
         assert recovered.state.error is None and "answer 2" in str(recovered.state.content)
         assert wire.posts == 2
-
-
-async def test_preparation_rechecks_disabled_operator_switch_before_harness_io(
-    composed, monkeypatch
-):
-    from daimon.core.turn.errors import AdmissionDenied
-
-    request, wire, _, _ = composed
-    monkeypatch.setenv("DAIMON_SELFHOSTED__ADMISSION_ENABLED", "false")
-    with pytest.raises(AdmissionDenied, match="backend_unsupported"):
-        await prepare_selfhosted(request)
-    assert wire.posts == 0 and wire.events == []
 
 
 async def test_batched_host_approvals_submit_independent_idempotent_actions(composed, monkeypatch):

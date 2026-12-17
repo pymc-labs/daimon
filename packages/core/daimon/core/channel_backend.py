@@ -34,7 +34,7 @@ from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.access_policy import OPEN_ACCESS_POLICY
 from daimon.core.authz import Action, Subject, authorize
-from daimon.core.config import TurnSettings, load_selfhosted_settings
+from daimon.core.config import TurnSettings
 from daimon.core.db_transient import database_failure_passes, sqlstate
 from daimon.core.defaults.builtin_agent import (
     builtin_lookup_names,
@@ -414,11 +414,6 @@ def check_backend(
     enabled_backends: tuple[Provider, ...] | None = None,
 ) -> BackendAdmission:
     """Admit `revision`, or raise `BackendUnsupported`."""
-    if revision.backend == "selfhosted" and not load_selfhosted_settings().admission_enabled:
-        log_backend_unsupported(
-            "backend_runnable", reason="selfhosted_admission_disabled", revision=revision
-        )
-        raise BackendUnsupported("selfhosted_admission_disabled")
     if enabled_backends is not None and not backend_is_enabled(revision.backend, enabled_backends):
         log_backend_unsupported("workspace_policy", reason="backend_not_enabled", revision=revision)
         raise BackendUnsupported("That model provider isn't turned on here. Pick another.")
@@ -1144,7 +1139,6 @@ def log_backend_unsupported(
     reason: Literal[
         "backend_not_enabled",
         "profile_not_runnable",
-        "selfhosted_admission_disabled",
         "channel_only_model",
         "tariff_unavailable",
     ]
@@ -1161,7 +1155,6 @@ def log_backend_unsupported(
             in {
                 "backend_not_enabled",
                 "profile_not_runnable",
-                "selfhosted_admission_disabled",
                 "channel_only_model",
                 "tariff_unavailable",
             }

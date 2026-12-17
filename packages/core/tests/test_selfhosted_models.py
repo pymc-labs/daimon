@@ -12,12 +12,14 @@ import httpx
 import pytest
 from daimon.core._models import SelfHostedEnvironmentRecord, TenantAccessPolicyRecord
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.config import Settings
 from daimon.core.selfhosted_models import (
     CATALOG_TTL,
     REFRESH_AFTER,
     catalog_row,
     default_model,
     load_model_offer,
+    load_turn_setup,
     pickable_models,
     refresh_catalog,
     refresh_due_catalogs,
@@ -25,6 +27,7 @@ from daimon.core.selfhosted_models import (
 from daimon.core.stores import selfhosted_catalog
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import SelfHostedSetupRow
+from daimon.core.turn.errors import AdmissionDenied
 from daimon.testing.factories import make_tenant
 from mux.drivers.selfhosted.wire import ModelEntry
 from sqlalchemy import update
@@ -186,7 +189,7 @@ async def _setup(
 
 
 async def _offered(session: AsyncSession, setup: SelfHostedSetupRow, now: datetime) -> list[str]:
-    offer = await load_model_offer(session, setup.tenant_id, now=now)
+    offer = await load_model_offer(session, setup.tenant_id, settings=None, now=now)
     return [] if offer.selfhosted is None else [m.id for m in offer.selfhosted.models]
 
 
@@ -218,7 +221,7 @@ async def test_refresh_stores_the_list_for_its_own_tenant_only(
     assert harness.requests[0].headers["Authorization"] == "Bearer harness-token", (
         "the harness is reached with the setup's token"
     )
-    offer = await load_model_offer(db_session, mine.tenant_id, now=NOW)
+    offer = await load_model_offer(db_session, mine.tenant_id, settings=None, now=NOW)
     assert offer.selfhosted is not None, "a setup with self-hosted enabled has an offer"
     astra = offer.selfhosted.get(ASTRA["id"])
     assert astra is not None and astra.price.input == Decimal(8), "my own price, not theirs"
@@ -308,7 +311,7 @@ async def test_the_offer_follows_the_allowlist_and_the_provider_list(
         async with FakeHarness([ASTRA, FLASH, LOCAL]).client() as http:
             await refresh_catalog(db_session_factory, each, http=http, environ=ENVIRON, now=NOW)
 
-    offer = await load_model_offer(db_session, setup.tenant_id, now=NOW)
+    offer = await load_model_offer(db_session, setup.tenant_id, settings=None, now=NOW)
     assert pickable_models(offer, "selfhosted") == (FLASH["id"], ASTRA["id"], LOCAL["id"]), (
         "no allowlist offers every model, by name"
     )
@@ -322,12 +325,49 @@ async def test_the_offer_follows_the_allowlist_and_the_provider_list(
         .where(TenantAccessPolicyRecord.tenant_id == setup.tenant_id)
         .values(selfhosted_models=["local/*", "openrouter/openai/*"])
     )
-    offer = await load_model_offer(db_session, setup.tenant_id, now=NOW)
+    offer = await load_model_offer(db_session, setup.tenant_id, settings=None, now=NOW)
     assert pickable_models(offer, "selfhosted") == (LOCAL["id"], ASTRA["id"]), (
         "only allowed models, in allowlist order"
     )
     assert default_model(offer, "selfhosted") == LOCAL["id"], "a disallowed default falls back"
 
-    off = await load_model_offer(db_session, disabled.tenant_id, now=NOW)
+    off = await load_model_offer(db_session, disabled.tenant_id, settings=None, now=NOW)
     assert off.selfhosted is None, "a tenant that does not enable self-hosted has no offer"
     assert default_model(off, "selfhosted") is None, "and no self-hosted default"
+
+
+async def test_a_turn_refuses_a_stale_or_missing_price(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A fresh row runs; a stale one has no price; a missing or disallowed one is gone."""
+    setup = await _setup(db_session)
+    async with FakeHarness([ASTRA, FLASH]).client() as http:
+        await refresh_catalog(db_session_factory, setup, http=http, environ=ENVIRON, now=NOW)
+    tenant = setup.tenant_id
+
+    turn = await load_turn_setup(db_session, tenant, FLASH["id"], settings=None, now=NOW)
+    assert (turn.setup, turn.model.id) == (setup, FLASH["id"]), "a fresh row runs"
+    stale = await _offered(db_session, setup, NOW + CATALOG_TTL * 2)
+    assert stale == [], "a stale row leaves the offer"
+    with pytest.raises(AdmissionDenied) as refused:
+        await load_turn_setup(
+            db_session, tenant, FLASH["id"], settings=None, now=NOW + CATALOG_TTL * 2
+        )
+    assert refused.value.reason == "provider_price_unavailable", "a stale row has no price"
+    await db_session.execute(
+        update(TenantAccessPolicyRecord)
+        .where(TenantAccessPolicyRecord.tenant_id == tenant)
+        .values(selfhosted_models=[ASTRA["id"]])
+    )
+    for missing in ("openrouter/unknown", FLASH["id"]):
+        with pytest.raises(AdmissionDenied) as refused:
+            await load_turn_setup(db_session, tenant, missing, settings=None, now=NOW)
+        assert refused.value.cause == "model_unavailable", f"{missing} is not offered"
+    off = Settings(
+        database={"url": "postgresql+asyncpg://localhost/unused"},
+        features={"selfhosted_harness": "off"},
+    )
+    for tenant_id, settings in ((tenant, off), ((await make_tenant(db_session)).id, None)):
+        with pytest.raises(AdmissionDenied) as refused:
+            await load_turn_setup(db_session, tenant_id, ASTRA["id"], settings=settings, now=NOW)
+        assert refused.value.cause == "provider_not_configured", "no harness, no turn"

@@ -3,21 +3,129 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from types import MappingProxyType
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from daimon.core.accounting_outbox import record_observation_usage
-from daimon.core.config import SelfhostedBillingSettings, SelfhostedModelPrice
-from daimon.core.pricing import ProviderPrice, provider_cost_of
+from daimon.core.pricing import ProviderPrice, WebSearchPrice, provider_cost_of
 from daimon.core.stores import selfhosted_usage as contexts
-from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.stores.domain import PriceSource
 from mux.contracts.ids import ModelRef, ResourceRef
 from mux.contracts.usage import UsageObservation
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.selfhosted_models import OfferedModel
+    from daimon.core.stores.domain import SelfHostedSetupRow
+
+_CLOCK_SKEW = timedelta(seconds=5)
+"""How far a harness clock may lag when usage is matched to its admission."""
+
+
+def _upgraded(value: object) -> object:
+    """A snapshot saved before models came from the catalog, in today's shape: its
+    deployment is the model and its rates a `table` price (`tariff_context_invalid` when
+    its two dates differ)."""
+    if not isinstance(value, dict) or "deployment" not in value:
+        return cast(object, value)
+    old = cast(dict[str, object], value)
+    found = old.get("tariff")
+    rates = cast(dict[str, object], found) if isinstance(found, dict) else {}
+    as_of = old.get("tariff_effective_from", rates.get("effective_from"))
+    if as_of != rates.get("effective_from"):
+        raise ValueError("admitted tariff identity differs from its rates")
+    model_id = old["deployment"]
+    kept = ("admission_key", "binding_id", "session", "admitted_at")
+    return {
+        **{key: old[key] for key in kept if key in old},
+        "model_id": model_id,
+        "tariff": {
+            "model_id": model_id,
+            "name": model_id,
+            "source": "table",
+            "as_of": as_of,
+            **{key: rates[key] for key in ("input", "output", "cache_read") if key in rates},
+        },
+    }
+
+
+class SelfhostedTariff(BaseModel):
+    """One model's price and limits, frozen from the catalog before paid work."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model_id: str = Field(min_length=1)
+    name: str
+    source: PriceSource
+    as_of: date
+    input: Decimal = Field(ge=0, allow_inf_nan=False)
+    output: Decimal = Field(ge=0, allow_inf_nan=False)
+    cache_read: Decimal = Field(ge=0, allow_inf_nan=False)
+    cache_write: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
+    web_search: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
+    request: Decimal = Field(default=Decimal(0), ge=0, allow_inf_nan=False)
+    long_context_above_tokens: int | None = Field(default=None, ge=0)
+    long_context_input_multiplier: Decimal | None = Field(default=None, ge=1, allow_inf_nan=False)
+    long_context_output_multiplier: Decimal | None = Field(default=None, ge=1, allow_inf_nan=False)
+    input_kinds: tuple[str, ...] = ()
+    supports: tuple[str, ...] = ()
+    infrastructure_usd: Decimal | None = Field(default=None, ge=0, allow_inf_nan=False)
+    """None only in a snapshot from before the upgrade: the setup's current cost applies."""
+    reply_limit_cents: int | None = Field(default=None, ge=0)
+
+    @classmethod
+    def offered(cls, model: OfferedModel, setup: SelfHostedSetupRow) -> SelfhostedTariff:
+        price, multipliers = model.price, model.price.long_context_multipliers
+        return cls(
+            model_id=model.id,
+            name=model.name,
+            source=model.price_source,
+            as_of=price.checked_on,
+            input=price.input,
+            output=price.output,
+            cache_read=price.cache_read,
+            cache_write=price.cache_write,
+            web_search=None if price.web_search is None else price.web_search.usd,
+            request=model.request_usd,
+            long_context_above_tokens=price.max_priced_input_tokens if multipliers else None,
+            long_context_input_multiplier=multipliers[0] if multipliers else None,
+            long_context_output_multiplier=multipliers[1] if multipliers else None,
+            input_kinds=tuple(sorted(model.input)),
+            supports=tuple(sorted(model.supports)),
+            infrastructure_usd=setup.infrastructure_usd,
+            reply_limit_cents=setup.reply_limit_cents,
+        )
+
+    def price(self, admitted_on: date | None = None) -> ProviderPrice:
+        # Validity is checked at admission. A response/correction can arrive
+        # after the catalog changes, without changing its admitted cost.
+        above = self.long_context_above_tokens
+        first, second = self.long_context_input_multiplier, self.long_context_output_multiplier
+        tier = (first, second) if above is not None and first and second else None
+        return ProviderPrice(
+            provider="selfhosted",
+            model=self.model_id,
+            checked_on=self.as_of,
+            admitted_on=admitted_on,
+            input=self.input,
+            output=self.output,
+            cache_read=self.cache_read,
+            cache_write=self.cache_write,
+            max_priced_input_tokens=above if tier else None,
+            long_context_multipliers=tier,
+            web_search=None if self.web_search is None else WebSearchPrice(usd=self.web_search),
+        )
+
+
+def _admitted_model(identity: _SelfhostedBillingIdentity) -> ModelRef:
+    return ModelRef(provider="selfhosted", id=identity.model_id)
+
+
+def _is_admitted(model: ModelRef | None, identity: _SelfhostedBillingIdentity) -> bool:
+    """Unknown, or the admitted model whatever its options."""
+    return model is None or (model.provider, model.id) == ("selfhosted", identity.model_id)
 
 
 class _SelfhostedBillingIdentity(BaseModel):
@@ -27,8 +135,15 @@ class _SelfhostedBillingIdentity(BaseModel):
 
     binding_id: str
     session: ResourceRef
-    deployment: str
-    underlying_model: str
+    model_id: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _old_name(cls, value: object) -> object:
+        if isinstance(value, dict) and "model_id" not in value:
+            saved = cast(dict[str, object], value)
+            return {**saved, "model_id": saved.get("deployment")}
+        return cast(object, value)
 
 
 class SelfhostedTariffAdmission(_SelfhostedBillingIdentity):
@@ -37,86 +152,22 @@ class SelfhostedTariffAdmission(_SelfhostedBillingIdentity):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     admission_key: str
-    tariff_effective_from: date
-    tariff: SelfhostedModelPrice
+    tariff: SelfhostedTariff
     admitted_at: datetime
-    admission_clock_skew_s: float = Field(default=5, ge=0, le=60, allow_inf_nan=False)
 
     @model_validator(mode="before")
     @classmethod
-    def restore_saved_identity(cls, value: object) -> object:
-        # Older snapshots already contain this date in their frozen tariff.
-        # Recover only from that evidence, never from current configuration.
-        if isinstance(value, dict):
-            saved = cast(dict[str, object], value)
-            tariff = saved.get("tariff")
-            if "tariff_effective_from" not in saved and isinstance(tariff, dict):
-                rates = cast(dict[str, object], tariff)
-                return {**saved, "tariff_effective_from": rates.get("effective_from")}
-            return saved
-        return value
+    def _old_snapshot(cls, value: object) -> object:
+        return _upgraded(value)
 
     @model_validator(mode="after")
-    def validate_identity(self) -> SelfhostedTariffAdmission:
-        if self.tariff_effective_from != self.tariff.effective_from:
+    def _same_model(self) -> SelfhostedTariffAdmission:
+        if self.tariff.model_id != self.model_id:
             raise ValueError("admitted tariff identity differs from its rates")
         return self
 
     def price(self) -> ProviderPrice:
-        # Validity is checked at admission. A response/correction can arrive
-        # after a newer tariff takes effect, without changing its admitted cost.
-        return ProviderPrice(
-            provider="selfhosted",
-            model=self.underlying_model,
-            checked_on=self.tariff_effective_from,
-            admitted_on=self.admitted_at.date(),
-            input=self.tariff.input,
-            output=self.tariff.output,
-            cache_read=self.tariff.cache_read,
-        )
-
-
-def _rate(settings: SelfhostedBillingSettings, model: str, on: date) -> SelfhostedModelPrice | None:
-    history = sorted(settings.models.get(model, ()), key=lambda row: row.effective_from)
-    eligible = [row for row in history if row.effective_from <= on]
-    if not eligible:
-        return None
-    row = eligible[-1]
-    return row if row.valid_before is None or on < row.valid_before else None
-
-
-def selfhosted_prices(
-    settings: SelfhostedBillingSettings, *, on: date | None = None
-) -> Mapping[tuple[str, str], ProviderPrice]:
-    """Current previews only; never use moving configuration for settlement."""
-    settings = SelfhostedBillingSettings.model_validate(settings.model_dump())
-    on = on or datetime.now(UTC).date()
-    identities = {model: model for model in settings.models} | settings.deployments
-    prices: dict[tuple[str, str], ProviderPrice] = {}
-    for identity, model in identities.items():
-        row = _rate(settings, model, on)
-        if row is not None:
-            prices[("selfhosted", identity)] = ProviderPrice(
-                provider="selfhosted",
-                model=identity,
-                checked_on=row.effective_from,
-                input=row.input,
-                output=row.output,
-                cache_read=row.cache_read,
-                valid_before=row.valid_before,
-            )
-    return MappingProxyType(prices)
-
-
-def require_selfhosted_price(settings: SelfhostedBillingSettings, deployment: str) -> ProviderPrice:
-    """Gate the runtime must call before paid work; this alone persists nothing."""
-    try:
-        price = selfhosted_prices(settings).get(("selfhosted", deployment))
-        if deployment in settings.deployments and price is not None:
-            return price
-    except ValueError:
-        pass
-    raise AdmissionDenied(reason="backend_unsupported")
+        return self.tariff.price(self.admitted_at.date())
 
 
 async def admit_selfhosted_usage(
@@ -126,14 +177,13 @@ async def admit_selfhosted_usage(
     binding_id: str,
     session_ref: ResourceRef,
     admission_key: str,
-    deployment: str,
-    billing: SelfhostedBillingSettings,
+    tariff: SelfhostedTariff,
 ) -> SelfhostedTariffAdmission:
     """Commit one turn's tariff before any model I/O; retries return its snapshot.
 
     admission_key is the durable input/send idempotency key. All requests in
     that admitted turn retain this context. Never generate a fresh key during
-    reconcile. Configuration changes cannot replace a saved admission.
+    reconcile. A later catalog change cannot replace a saved admission.
     """
     if not admission_key:
         raise ValueError("billing admission requires a durable key")
@@ -144,22 +194,13 @@ async def admit_selfhosted_usage(
         )
         prior = await contexts.read_context(db, tenant_id=tenant_id, binding_id=binding_id, key=key)
         if prior is None:
-            require_selfhosted_price(billing, deployment)
-            now = datetime.now(UTC)
-            model = billing.deployments[deployment]
-            rate = _rate(billing, model, now.date())
-            if rate is None:
-                raise AdmissionDenied(reason="backend_unsupported")
             admitted = SelfhostedTariffAdmission(
                 admission_key=admission_key,
                 binding_id=binding_id,
                 session=session_ref,
-                deployment=deployment,
-                underlying_model=model,
-                tariff_effective_from=rate.effective_from,
-                tariff=rate,
-                admitted_at=now,
-                admission_clock_skew_s=billing.admission_clock_skew_s,
+                model_id=tariff.model_id,
+                tariff=tariff,
+                admitted_at=datetime.now(UTC),
             )
             prior = await contexts.create_context(
                 db,
@@ -169,10 +210,10 @@ async def admit_selfhosted_usage(
                 value=admitted.model_dump(mode="json"),
             )
         result = SelfhostedTariffAdmission.model_validate(prior)
-        if (result.binding_id, result.session, result.deployment, result.admission_key) != (
+        if (result.binding_id, result.session, result.model_id, result.admission_key) != (
             binding_id,
             session_ref,
-            deployment,
+            tariff.model_id,
             admission_key,
         ):
             raise ValueError("billing admission key belongs to another request")
@@ -197,9 +238,10 @@ async def record_selfhosted_usage(
     The first valid receipt association freezes the tariff for all corrections;
     an unassociated receipt may adopt an existing valid admission during replay.
     Absent/corrupt pricing context leaves a durable pending reason. Accounting
-    uses the admitted underlying model; source aliases are saved separately
-    and native meters stay untouched. infrastructure_usd is required: None is
-    unknown, explicit audited zero means the operator funds compute separately.
+    uses the admitted model and native meters stay untouched. The admitted
+    infrastructure cost wins; `infrastructure_usd` prices a snapshot from before
+    the upgrade, or usage without one. None is unknown; an explicit zero means
+    the operator funds compute separately.
     """
     from daimon.core.turn.outcomes import current_outcome
 
@@ -223,8 +265,7 @@ async def record_selfhosted_usage(
             db, tenant_id=tenant_id, binding_id=binding_id, observation_id=observation.id
         )
         if stored_model is not None:
-            # A damaged tariff must not send a deployment alias back into an
-            # accounting stream already normalised to the underlying model.
+            # A damaged tariff must not change the model an accounting stream already uses.
             billing_observation = observation.model_copy(update={"model": stored_model})
         try:
             original = await contexts.read_context(
@@ -253,15 +294,9 @@ async def record_selfhosted_usage(
                     admitted = SelfhostedTariffAdmission.model_validate(candidate)
                     if admitted.binding_id != binding_id or admitted.session != observation.session:
                         reason = "tariff_context_invalid"
-                    elif admitted.admitted_at > observation.observed_at + timedelta(
-                        seconds=admitted.admission_clock_skew_s
-                    ):
+                    elif admitted.admitted_at > observation.observed_at + _CLOCK_SKEW:
                         reason = "admission_after_request"
-                    elif observation.model is not None and (
-                        observation.model.provider != "selfhosted"
-                        or observation.model.id
-                        not in (admitted.deployment, admitted.underlying_model)
-                    ):
+                    elif not _is_admitted(observation.model, admitted):
                         reason = "model_mismatch"
                     else:
                         original = await contexts.adopt_admission(
@@ -271,12 +306,11 @@ async def record_selfhosted_usage(
                             key=receipt_key,
                             observation_id=observation.id,
                             admission=candidate,
-                            deployment=admitted.deployment,
-                            model=ModelRef(provider="selfhosted", id=admitted.underlying_model),
-                            earliest_observed_at=admitted.admitted_at
-                            - timedelta(seconds=admitted.admission_clock_skew_s),
+                            deployment=admitted.model_id,
+                            model=_admitted_model(admitted),
+                            earliest_observed_at=admitted.admitted_at - _CLOCK_SKEW,
                         )
-                        stored_model = ModelRef(provider="selfhosted", id=admitted.underlying_model)
+                        stored_model = _admitted_model(admitted)
             if original.get("invalid_context") is not None:
                 raise ValueError("receipt pricing context is corrupt")
             snapshot = original.get("admission")
@@ -288,45 +322,31 @@ async def record_selfhosted_usage(
                     stored_model is None
                     and identity.binding_id == binding_id
                     and identity.session == observation.session
-                    and (
-                        observation.model is None
-                        or observation.model.provider == "selfhosted"
-                        and observation.model.id in (identity.deployment, identity.underlying_model)
-                    )
+                    and _is_admitted(observation.model, identity)
                 ):
                     billing_observation = observation.model_copy(
-                        update={
-                            "model": ModelRef(provider="selfhosted", id=identity.underlying_model)
-                        }
+                        update={"model": _admitted_model(identity)}
                     )
                 frozen = SelfhostedTariffAdmission.model_validate(snapshot)
                 if (
                     frozen.binding_id != binding_id
                     or frozen.session != observation.session
-                    or stored_model is not None
-                    and stored_model != ModelRef(provider="selfhosted", id=frozen.underlying_model)
+                    or not _is_admitted(stored_model, frozen)
                 ):
                     reason = "tariff_context_invalid"
-                elif frozen.admitted_at > observation.observed_at + timedelta(
-                    seconds=frozen.admission_clock_skew_s
-                ):
+                elif frozen.admitted_at > observation.observed_at + _CLOCK_SKEW:
                     reason = "admission_after_request"
-                elif observation.model is None or (
-                    observation.model.provider == "selfhosted"
-                    and observation.model.id in (frozen.deployment, frozen.underlying_model)
-                ):
-                    # The admitted model is the accounting identity even when
-                    # replay changes between deployment and model aliases.
-                    # Keep the source alias separately; never alter native meters.
+                elif _is_admitted(observation.model, frozen):
+                    # The admitted model is the accounting identity; never alter native meters.
                     billing_observation = observation.model_copy(
-                        update={
-                            "model": ModelRef(provider="selfhosted", id=frozen.underlying_model)
-                        }
+                        update={"model": _admitted_model(frozen)}
                     )
                     if observation.model is None:
                         reason = "model_unknown"
                     else:
                         price = frozen.price()
+                        if frozen.tariff.infrastructure_usd is not None:
+                            infrastructure_usd = frozen.tariff.infrastructure_usd
                 else:
                     reason = "model_mismatch"
         except (ValueError, ArithmeticError):

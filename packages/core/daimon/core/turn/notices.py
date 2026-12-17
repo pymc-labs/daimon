@@ -307,6 +307,10 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
         "This conversation can't be continued.",
         "Start a new thread to keep going.",
     ),
+    "model_unavailable": _Copy(
+        "This model isn't offered here any more.",
+        "Pick another model.",
+    ),
     "tool_limits": _Copy(
         "This {scope} limits the agent's tools, and {provider} can't apply that limit.",
         'Ask {who} to turn those tools back on, or to say "switch {agent_mid} to {default}".',
