@@ -196,12 +196,13 @@ with no new message it can recognise:
 | A timer, watch report, finished long job, hand-off or resumed form that runs in its own thread, or a watch report in the new thread it opened | its reason, read as a routine posting there | `wake_claims` |
 | A watch report to its owner's DM, while it runs | its reason, the owner and their DM, room `dm` | `wake_claims` and `dm_routine_claims` |
 | A person's turn, on each call while it runs | `wake: turn`, beside the person and message | `wake_claims` |
-| Any of these on Discord, and any other turn that signs a room, where `spaces` is On | its `room` from Spaces ([`room`](mcp-servers.md#let-a-server-verify-who-is-calling)), or `contained` where what it is bound to changed while Daimon decided; a workflow's step signs its room as with `spaces` Off | the workspace's `spaces` feature |
+| Any of these on Discord, and any other turn that signs a room, where `spaces` is On | its `room` from Spaces ([`room`](mcp-servers.md#let-a-server-verify-who-is-calling)), or `contained` where what it is bound to changed while Daimon decided or the queued turn that started it no longer holds; a workflow's step signs its room as with `spaces` Off | the workspace's `spaces` feature |
 
-Other turns sign none of these claims, so the settings do not change what they read.
-These include a routine with no destination or on OpenAI or Gemini, and a timer in a DM
-or channel. Watch polls, helpers, agent chat, `daimon run` and checkpoints
-are the same.
+Other turns sign none of the routine or wake claims, so those settings do not change
+what they read. These include a routine with no destination or on OpenAI or Gemini, and
+a timer in a DM or channel. Watch polls, helpers, agent chat, `daimon run` and
+checkpoints are the same. A helper's turn on Discord still signs its `room`, from Spaces
+where `spaces` is On.
 
 ### A routine in its owner's DM
 
