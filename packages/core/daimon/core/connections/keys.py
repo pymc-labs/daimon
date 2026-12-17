@@ -9,7 +9,7 @@ from __future__ import annotations
 import uuid
 
 from daimon.core.connections import agents
-from daimon.core.connections.model import Actor, Deps, Done, Outcome, Refused, manages
+from daimon.core.connections.model import NOT_YOURS, Actor, Deps, Done, Outcome, Refused, manages
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.stores import connections as store
 
@@ -23,11 +23,11 @@ async def set_key(deps: Deps, actor: Actor, connection_id: uuid.UUID, value: str
         if conn is None:
             return Refused(agents.GONE)
         if not manages(actor, conn):
-            return Refused("Only the person who added this connection or an admin can set its key.")
+            return Refused(NOT_YOURS)
         if conn.sign_in != "key":
-            return Refused("This connection does not use a shared key.")
+            return Refused("This connection does not use a shared key. Ask an admin if it should.")
         if not value.strip():
-            return Refused("Enter the key to save.")
+            return Refused("Enter the key, then save again.")
         await store.set_key(
             session,
             tenant_id=conn.tenant_id,

@@ -31,6 +31,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 #: Sign-in kinds only an admin may add: they reach servers an operator named.
 ADMIN_ONLY_SIGN_IN: Final[frozenset[SignIn]] = frozenset({"signed", "door"})
 
+#: What a refusal says to someone who may not change a connection they did not add.
+NOT_YOURS: Final = (
+    "Only the person who added this connection, or an admin, can do this. Ask an admin."
+)
+
 _CHANGE_PERMISSION: Final[dict[Changes, Permission]] = {
     "reads": "disabled",
     "ask": "ask",
@@ -164,6 +169,7 @@ __all__ = [
     "Deps",
     "Done",
     "Held",
+    "NOT_YOURS",
     "Offered",
     "Outcome",
     "Person",

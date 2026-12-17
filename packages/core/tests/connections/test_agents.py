@@ -6,14 +6,17 @@ import dataclasses
 from typing import Any
 
 import pytest
+from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections import agents, keys, requests
-from daimon.core.connections.model import Actor, Done, Refused
+from daimon.core.connections.model import NOT_YOURS, Actor, Done, Refused
+from daimon.core.connections.personal_route import NOT_SET_UP_TEXT
+from daimon.core.github_credentials import decrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_mcp_credentials as credentials
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import Changes, ConnectionRow, ToolNote
 
-from .conftest import AGENT_ID, World
+from .conftest import AGENT_ID, NOW, World
 
 
 async def _given(world: World, *, sign_in: str = "none") -> ConnectionRow:
@@ -79,11 +82,9 @@ async def test_sync_gives_an_agent_only_what_the_review_and_changes_setting_allo
 
 
 async def test_a_door_connection_and_a_harness_agent_are_refused(world: World) -> None:
-    from daimon.core.connections.personal_route import NOT_SET_UP_TEXT
-
     conn = await _given(world)
     harness = await agents.give(world.deps, world.admin, conn.id, "sh_agent_1")
-    assert isinstance(harness, Refused) and "Ask an admin" in harness.text
+    assert harness == Refused("This agent cannot be given connections yet. Choose another agent.")
 
     async with world.deps.sessions.begin() as session:
         door = await store.create_connection(
@@ -98,17 +99,61 @@ async def test_a_door_connection_and_a_harness_agent_are_refused(world: World) -
         )
 
 
-async def test_a_member_cannot_give_a_connection_they_do_not_reach(world: World) -> None:
+async def test_only_the_adder_or_an_admin_gives_a_connection_to_an_agent(world: World) -> None:
     conn = await _given(world)
+    shared = await requests.share(world.deps, world.admin, conn.id, audience="everyone")
+    assert isinstance(shared, Done)
     refused = await agents.give(world.deps, world.other_member, conn.id, AGENT_ID)
-    assert isinstance(refused, Refused) and "Ask an admin" in refused.text
+    assert refused == Refused(NOT_YOURS), "reaching it is not enough"
+    assert world.state.agents[AGENT_ID]["mcp_servers"] == []
+    assert isinstance(await agents.give(world.deps, world.admin, conn.id, AGENT_ID), Done)
+
+
+async def test_a_refused_give_leaves_the_agent_as_it_was(world: World) -> None:
+    conn = await _given(world, sign_in="key")
+    assert isinstance(await keys.set_key(world.deps, world.member, conn.id, "s3cret"), Done)
+    agent_uuid = derive_agent_uuid(tenant_id=conn.tenant_id, ma_agent_id=AGENT_ID)
+    async with world.deps.sessions.begin() as session:
+        await credentials.upsert_credential(
+            session,
+            tenant_id=conn.tenant_id,
+            agent_id=agent_uuid,
+            mcp_server_url=conn.url,
+            encrypted_token=b"held",
+        )
+
+    refused = await agents.give(world.deps, world.member, conn.id, AGENT_ID)
+    assert isinstance(refused, Refused) and refused.text.endswith("Ask an admin.")
+    assert world.state.agents[AGENT_ID]["mcp_servers"] == [], "the agent keeps no server"
+    async with world.deps.sessions() as session:
+        listed = await store.list_agents(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    assert listed == [], "and nothing records the give"
+
+    assert isinstance(await agents.give(world.deps, world.admin, conn.id, AGENT_ID), Done)
+
+
+async def test_a_give_says_when_no_tool_is_approved_yet(world: World) -> None:
+    conn = await _given(world)
+    first = await agents.give(world.deps, world.member, conn.id, AGENT_ID)
+    assert isinstance(first, Done) and first.text == (
+        "Docs is given to the agent. Its tools stay off until an admin approves them."
+    )
+    async with world.deps.sessions.begin() as session:
+        await store.note_tools(
+            session, tenant_id=conn.tenant_id, connection_id=conn.id,
+            listed=[ToolNote("look", "d", "read", {})],
+        )  # fmt: skip
+        await store.set_tool(
+            session, tenant_id=conn.tenant_id, connection_id=conn.id, name="look",
+            state="approved", kind="read", by=world.admin.person.account_id, now=NOW,
+        )  # fmt: skip
+    again = await agents.give(world.deps, world.member, conn.id, AGENT_ID)
+    assert isinstance(again, Done) and again.text == "Docs is given to the agent."
 
 
 async def test_a_signed_connection_is_given_only_where_the_entry_already_allows_the_agent(
     world: World,
 ) -> None:
-    from daimon.core.config import McpIdentitySettings, SignedIdentityServer
-
     def entry(name: str, agents_allowed: tuple[str, ...]) -> SignedIdentityServer:
         return SignedIdentityServer(
             name=name, url=f"https://{name}.example.com/mcp", issuer="daimon",
@@ -158,6 +203,4 @@ async def test_a_shared_key_is_stored_sealed_and_copied_to_agents(world: World) 
         )
     assert stored is not None and stored.key_ciphertext is not None
     assert b"rotated" not in stored.key_ciphertext, "the key is stored sealed"
-    from daimon.core.github_credentials import decrypt_token
-
     assert [decrypt_token(world.deps.fernet, c.encrypted_token) for c in copies] == ["rotated"]

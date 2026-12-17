@@ -36,8 +36,16 @@ from daimon.core.agent_mcp_credentials import (
     store_agent_mcp_token,
 )
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
-from daimon.core.connections.access import reachable
-from daimon.core.connections.model import Actor, Deps, Done, Outcome, Refused, tool_permission
+from daimon.core.connections.model import (
+    NOT_YOURS,
+    Actor,
+    Deps,
+    Done,
+    Outcome,
+    Refused,
+    manages,
+    tool_permission,
+)
 from daimon.core.connections.personal_route import NOT_SET_UP_TEXT
 from daimon.core.github_credentials import decrypt_token
 from daimon.core.ma import update_agent_with_version_retry
@@ -48,7 +56,7 @@ from daimon.core.mcp_attach import (
     attach_mcp_server_to_agent,
 )
 from daimon.core.mcp_identity import relay_url
-from daimon.core.mcp_server_url import canonical_mcp_url
+from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
 from daimon.core.mcp_tool_annotations import tenant_relay_catalogues
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_agent, update_agent
@@ -61,10 +69,8 @@ log = structlog.get_logger(__name__)
 
 GONE: Final = "This connection is gone. Ask an admin."
 _ONE_AT_A_TIME: Final = "The agent was being changed at the same time. Try again."
-_HARNESS: Final = (
-    "This agent runs on a setup that cannot keep a connection's unreviewed tools off yet, so it "
-    "cannot be given this connection. Ask an admin."
-)
+_HARNESS: Final = "This agent cannot be given connections yet. Choose another agent."
+_KEY_HELD: Final = "This agent already holds a key for this server. Ask an admin."
 _NOT_ALLOWED: Final = (
     "This agent is not allowed to use this connection's server. An operator has to allow it. "
     "Ask an admin."
@@ -135,7 +141,8 @@ async def _address(deps: Deps, conn: ConnectionRow, agent_id: str) -> str | Refu
 async def _attach(
     deps: Deps, conn: ConnectionRow, agent_id: str, *, replace_allowed: bool
 ) -> Refused | None:
-    """Write the connection into one agent's setup, with its saved key where it has one."""
+    """Write the connection into one agent's setup, with its saved key where it has one.
+    A refusal is decided before the agent is changed, so a refused write leaves it as it was."""
     address = await _address(deps, conn, agent_id)
     if isinstance(address, Refused):
         return address
@@ -146,6 +153,12 @@ async def _attach(
         async with agent_mcp_write_lock(
             deps.sessions, tenant_id=conn.tenant_id, agent_id=agent_uuid
         ) as session:
+            if conn.sign_in == "key" and conn.key_ciphertext is not None and not replace_allowed:
+                held = await credentials.list_credentials(
+                    session, tenant_id=conn.tenant_id, agent_id=agent_uuid
+                )
+                if any(same_mcp_url(c.mcp_server_url, address) for c in held):
+                    return Refused(_KEY_HELD)
             await attach_mcp_server_to_agent(
                 deps.client,
                 agent_id,
@@ -174,20 +187,24 @@ async def _attach(
 
 
 async def give(deps: Deps, actor: Actor, connection_id: uuid.UUID, agent_id: str) -> Outcome:
-    """Give the connection to an agent (its Managed Agents id). The caller has already checked
-    that the actor may change that agent. An admin may replace a server the agent holds under
-    the connection's name; anyone else is refused."""
+    """Give the connection to an agent (its Managed Agents id). Only the person who added it
+    or an admin may, because a shared key copied to an agent would outlive an unshare. The
+    caller has already checked that the actor may change that agent. An admin may replace a
+    server the agent holds under the connection's name; anyone else is refused. A refused give
+    leaves the agent as it was."""
     async with deps.sessions() as session:
         conn = await store.get_connection(
             session, tenant_id=actor.person.tenant_id, connection_id=connection_id
         )
+        tools = (
+            await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+            if conn
+            else []
+        )
     if conn is None:
         return Refused(GONE)
-    if not actor.admin and not any(
-        r.connection.id == conn.id
-        for r in await reachable(deps.sessions, actor.person, now=deps.clock())
-    ):
-        return Refused("You cannot use this connection. Ask an admin to share it with you.")
+    if not manages(actor, conn):
+        return Refused(NOT_YOURS)
     if conn.paused:
         return Refused("This connection is paused. Resume it first, or ask an admin.")
     if agent_id.startswith(DAIMON_ID_PREFIXES):
@@ -195,7 +212,7 @@ async def give(deps: Deps, actor: Actor, connection_id: uuid.UUID, agent_id: str
     if conn.sign_in == "key" and conn.key_ciphertext is None:
         return Refused("This connection has no saved key yet. Save its key first.")
     async with deps.sessions.begin() as session:
-        await store.give_agent(
+        added = await store.give_agent(
             session,
             tenant_id=conn.tenant_id,
             connection_id=conn.id,
@@ -205,12 +222,17 @@ async def give(deps: Deps, actor: Actor, connection_id: uuid.UUID, agent_id: str
     try:
         refused = await _attach(deps, conn, agent_id, replace_allowed=actor.admin)
     except BaseException:
-        await _forget(deps, conn, agent_id)
+        if added:
+            await _forget(deps, conn, agent_id)
         raise
     if refused is not None:
-        await _forget(deps, conn, agent_id)
+        if added:
+            await _forget(deps, conn, agent_id)
         return refused
-    return Done(f"{conn.name} is given to the agent.", connection=conn)
+    text = f"{conn.name} is given to the agent."
+    if not any(t.state == "approved" for t in tools):
+        text += " Its tools stay off until an admin approves them."
+    return Done(text, connection=conn)
 
 
 async def _forget(deps: Deps, conn: ConnectionRow, agent_id: str) -> None:
