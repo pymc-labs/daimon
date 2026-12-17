@@ -1,0 +1,581 @@
+"""Loopback model relay: the only way the pi loop reaches a model provider, and the meter.
+
+The loop holds a capability per thread, never a provider key. Each request is
+recorded before any upstream I/O, sent upstream once with the provider's key,
+returned to the loop byte for byte, and closed by exactly one usage outcome: a
+`usage` event, a zero `usage` event when the provider refused the request, or a
+`usage_unavailable` error. `forward` and `meter` work without a turn.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import logging
+import secrets
+import socket
+from abc import ABC, abstractmethod
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import asdict, dataclass, replace
+from decimal import Decimal, InvalidOperation
+from typing import cast
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+import httpx
+from aiohttp import web
+from mux.drivers.selfhosted.wire import EventType
+from pydantic import JsonValue
+
+from .codex_relay import usage_data
+from .errors import HarnessError
+from .providers import ApiStyle, Provider, ProviderRegistry, auth_headers
+
+logger = logging.getLogger("daimon_harness.relay")
+
+Emit = Callable[[EventType, dict[str, JsonValue]], Awaitable[None]]
+
+# The path each API style posts to, under the provider's base URL. Messages
+# providers name their base URL without `/v1`, as the Anthropic SDK does.
+ROUTES: dict[ApiStyle, str] = {
+    "chat_completions": "chat/completions",
+    "responses": "responses",
+    "messages": "v1/messages",
+}
+# Headers the loop may pass upstream; its own auth headers never go.
+LOOP_HEADERS = ("content-type", "accept", "anthropic-version", "anthropic-beta")
+MAX_BODY_BYTES = 32 * 1024 * 1024
+RESPONSES_TERMINAL = {"response.completed", "response.incomplete", "response.failed"}
+
+
+@dataclass(frozen=True)
+class Usage:
+    """One request's usage under the wire's names (`UsageData` without its ids)."""
+
+    input_tokens: int
+    cached_input_tokens: int
+    output_tokens: int
+    reasoning_tokens: int
+    cache_write_tokens: int | None = None  # None: not reported
+    web_searches: int = 0
+    cost_usd: str | None = None
+    upstream_provider: str | None = None
+    generation_id: str | None = None
+
+
+# A refused request: the provider billed nothing.
+REFUSED = Usage(0, 0, 0, 0, cache_write_tokens=0, cost_usd="0")
+
+
+def fields(value: object) -> Mapping[str, object]:
+    return cast(Mapping[str, object], value) if isinstance(value, dict) else {}
+
+
+def text(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def count(value: object) -> int:
+    """A token count that must be there: a whole number >= 0."""
+    if type(value) is not int or value < 0:
+        raise ValueError("invalid token count")
+    return value
+
+
+def count_or_zero(value: object) -> int:
+    return 0 if value is None else count(value)
+
+
+def count_or_none(value: object) -> int | None:
+    """None when the provider does not report it."""
+    return None if value is None else count(value)
+
+
+def reported_cost(value: object) -> str | None:
+    """The provider's USD cost as a decimal string, when it is a finite number >= 0."""
+    if isinstance(value, bool) or not isinstance(value, int | Decimal | str):
+        return None
+    try:
+        amount = Decimal(value)
+    except InvalidOperation:
+        return None
+    return str(amount) if amount.is_finite() and amount >= 0 else None
+
+
+def checked(usage: Usage) -> Usage:
+    """Refuse counts the driver would reject: subsets larger than their total."""
+    if (
+        usage.cached_input_tokens > usage.input_tokens
+        or (usage.cache_write_tokens or 0) > usage.input_tokens
+        or usage.reasoning_tokens > usage.output_tokens
+    ):
+        raise ValueError("usage subset exceeds its total")
+    return usage
+
+
+class Meter(ABC):
+    """Reads one response's usage from its parsed body or stream events, in order."""
+
+    @abstractmethod
+    def feed(self, event: Mapping[str, object]) -> None: ...
+
+    @abstractmethod
+    def measure(self) -> Usage | None: ...
+
+    def result(self) -> Usage | None:
+        """The usage, or None when the response reported none or reported it malformed."""
+        try:
+            return self.measure()
+        except (ValueError, HarnessError):
+            return None
+
+
+class ChatCompletionsMeter(Meter):
+    """`usage` may ride any chunk (the last wins); `id` and `provider` are top-level."""
+
+    def __init__(self) -> None:
+        self.usage: Mapping[str, object] | None = None
+        self.provider: str | None = None
+        self.generation_id: str | None = None
+
+    def feed(self, event: Mapping[str, object]) -> None:
+        self.provider = text(event.get("provider")) or self.provider
+        self.generation_id = text(event.get("id")) or self.generation_id
+        if isinstance(event.get("usage"), dict):
+            self.usage = fields(event.get("usage"))
+
+    def measure(self) -> Usage | None:
+        if (usage := self.usage) is None:
+            return None
+        prompt = fields(usage.get("prompt_tokens_details"))
+        cached = prompt.get("cached_tokens", usage.get("prompt_cache_hit_tokens"))
+        return checked(
+            Usage(
+                input_tokens=count(usage.get("prompt_tokens")),
+                cached_input_tokens=count_or_zero(cached),
+                output_tokens=count(usage.get("completion_tokens")),
+                reasoning_tokens=count_or_zero(
+                    fields(usage.get("completion_tokens_details")).get("reasoning_tokens")
+                ),
+                cache_write_tokens=count_or_none(prompt.get("cache_write_tokens")),
+                web_searches=count_or_zero(
+                    fields(usage.get("server_tool_use_details")).get("web_search_requests")
+                ),
+                cost_usd=reported_cost(usage.get("cost")),
+                upstream_provider=self.provider,
+                generation_id=self.generation_id,
+            )
+        )
+
+
+class ResponsesMeter(Meter):
+    """Usage is on the terminal event's response, or on the response body itself."""
+
+    def __init__(self) -> None:
+        self.response: Mapping[str, object] | None = None
+
+    def feed(self, event: Mapping[str, object]) -> None:
+        if text(event.get("type")) in RESPONSES_TERMINAL:
+            event = fields(event.get("response"))
+        elif event.get("object") != "response":
+            return
+        if isinstance(event.get("usage"), dict):
+            self.response = event
+
+    def measure(self) -> Usage | None:
+        if (response := self.response) is None:
+            return None
+        usage = fields(response.get("usage"))
+        counts = usage_data(cast(dict[str, JsonValue], usage))
+        output = response.get("output")
+        items = cast(list[object], output) if isinstance(output, list) else []
+        searches = sum(fields(item).get("type") == "web_search_call" for item in items)
+        return checked(
+            Usage(
+                input_tokens=cast(int, counts["input_tokens"]),
+                cached_input_tokens=cast(int, counts["cached_input_tokens"]),
+                output_tokens=cast(int, counts["output_tokens"]),
+                reasoning_tokens=cast(int, counts["reasoning_tokens"]),
+                cache_write_tokens=count_or_none(
+                    fields(usage.get("input_tokens_details")).get("cache_write_tokens")
+                ),
+                web_searches=searches,
+                cost_usd=reported_cost(usage.get("cost")),
+                upstream_provider=text(response.get("provider")),
+                generation_id=text(response.get("id")),
+            )
+        )
+
+
+class MessagesMeter(Meter):
+    """`message_start` opens the usage and each `message_delta` overrides what it names.
+
+    Anthropic puts input counts on `message_start`; a gateway may send zeros there
+    and the real counts and cost on `message_delta`. A body is one whole message.
+    """
+
+    def __init__(self) -> None:
+        self.usage: dict[str, object] = {}
+        self.message: Mapping[str, object] = {}
+        self.ended = False
+
+    def feed(self, event: Mapping[str, object]) -> None:
+        match event.get("type"):
+            case "message_start":
+                self.message = fields(event.get("message"))
+                self.usage.update(fields(self.message.get("usage")))
+            case "message_delta":
+                self.usage.update(fields(event.get("usage")))
+                self.ended = True
+            case "message":
+                self.message = event
+                self.usage.update(fields(event.get("usage")))
+                self.ended = True
+            case _:
+                pass
+
+    def measure(self) -> Usage | None:
+        if not self.ended:
+            return None
+        usage = self.usage
+        read = count_or_zero(usage.get("cache_read_input_tokens"))
+        written = count_or_none(usage.get("cache_creation_input_tokens"))
+        fresh = count(usage.get("input_tokens"))
+        return checked(
+            Usage(
+                input_tokens=fresh + read + (written or 0),
+                cached_input_tokens=read,
+                output_tokens=count(usage.get("output_tokens")),
+                reasoning_tokens=0,
+                cache_write_tokens=written,
+                web_searches=count_or_zero(
+                    fields(usage.get("server_tool_use")).get("web_search_requests")
+                ),
+                cost_usd=reported_cost(usage.get("cost")),
+                upstream_provider=text(self.message.get("provider")),
+                generation_id=text(self.message.get("id")),
+            )
+        )
+
+
+METERS: dict[ApiStyle, type[Meter]] = {
+    "chat_completions": ChatCompletionsMeter,
+    "responses": ResponsesMeter,
+    "messages": MessagesMeter,
+}
+
+
+def meter(style: ApiStyle) -> Meter:
+    return METERS[style]()
+
+
+def parse(payload: bytes) -> Mapping[str, object] | None:
+    """One JSON object with exact decimals, or None for anything else."""
+    try:
+        value: object = json.loads(payload, parse_float=Decimal)
+    except (ValueError, RecursionError):
+        return None
+    return cast(Mapping[str, object], value) if isinstance(value, dict) else None
+
+
+class EventStream:
+    """Splits server-sent event bytes into the `data` payload of each event."""
+
+    def __init__(self) -> None:
+        self.buffer = b""
+        self.data: list[bytes] = []
+
+    def feed(self, chunk: bytes) -> list[bytes]:
+        *lines, self.buffer = (self.buffer + chunk).split(b"\n")
+        payloads: list[bytes] = []
+        for line in lines:
+            line = line.removesuffix(b"\r")
+            if not line and self.data:
+                payloads.append(b"\n".join(self.data))
+                self.data = []
+            elif line.startswith(b"data:"):
+                self.data.append(line[5:].removeprefix(b" "))
+        return payloads
+
+
+def error_body(raw: bytes) -> bytes:
+    """Only the `error` object of an upstream error: the rest can name the operator's account."""
+    try:
+        error: object = fields(json.loads(raw)).get("error")
+    except (ValueError, RecursionError):
+        error = None
+    if not isinstance(error, dict | str):
+        error = {"message": "upstream request failed"}
+    return json.dumps({"error": error}).encode()
+
+
+class Reply:
+    """The upstream answer to one request. Read `chunks()` to the end for its usage."""
+
+    def __init__(self, upstream: httpx.Response, style: ApiStyle) -> None:
+        self.upstream = upstream
+        self.status = upstream.status_code
+        self.refused = self.status >= 400
+        self.content_type = (
+            "application/json"
+            if self.refused
+            else upstream.headers.get("content-type", "application/json")
+        )
+        self.meter = meter(style)
+
+    async def chunks(self) -> AsyncIterator[bytes]:
+        if self.refused:
+            yield error_body(await self.upstream.aread())
+            return
+        events = EventStream() if "text/event-stream" in self.content_type else None
+        body = bytearray()
+        async for chunk in self.upstream.aiter_bytes():
+            if events is None:
+                body += chunk
+            else:
+                self.feed(events.feed(chunk))
+            yield chunk
+        self.feed(events.feed(b"\n\n") if events is not None else [bytes(body)])
+
+    def feed(self, payloads: list[bytes]) -> None:
+        for payload in payloads:
+            if (event := parse(payload)) is not None:
+                self.meter.feed(event)
+
+    def usage(self) -> Usage | None:
+        return REFUSED if self.refused else self.meter.result()
+
+
+async def settle(write: Awaitable[None]) -> None:
+    """Finish a journal write even when cancelled meanwhile, then pass the cancellation on."""
+    task = asyncio.ensure_future(write)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+@asynccontextmanager
+async def forward(
+    client: httpx.AsyncClient,
+    provider: Provider,
+    auth: Mapping[str, str],
+    model: str,
+    body: bytes,
+    emit: Emit,
+    *,
+    query: str = "",
+    headers: Mapping[str, str] | None = None,
+) -> AsyncIterator[Reply]:
+    """Send one metered model request upstream, never retried.
+
+    `auth` is the provider's key headers; `model` is the id events carry. On exit
+    exactly one usage outcome is emitted. Transport failures raise `HarnessError`
+    with a fixed message, so no URL or upstream text travels on.
+    """
+    request_id = str(uuid4())
+    await emit("model_request_started", {"request_id": request_id, "model": model})
+    url = (
+        provider.base_url.rstrip("/") + "/" + ROUTES[provider.api] + (f"?{query}" if query else "")
+    )
+    reply: Reply | None = None
+    try:
+        async with client.stream(
+            "POST",
+            url,
+            content=body,
+            headers={"content-type": "application/json", **(headers or {}), **auth},
+        ) as upstream:
+            reply = Reply(upstream, provider.api)
+            yield reply
+    except httpx.HTTPError:
+        raise HarnessError("model_failed", "Model request failed") from None
+    finally:
+        usage = reply.usage() if reply is not None else None
+        if usage is None:
+            logger.warning("relay.usage_unavailable request_id=%s", request_id)
+            await settle(
+                emit(
+                    "error",
+                    {
+                        "kind": "usage_unavailable",
+                        "request_id": request_id,
+                        "message": "Model request ended without usage",
+                        "retryable": False,
+                    },
+                )
+            )
+        else:
+            if provider.price == "free":
+                usage = replace(usage, cost_usd="0")
+            data = cast(dict[str, JsonValue], asdict(usage))
+            await settle(emit("usage", {"request_id": request_id, "model": model, **data}))
+
+
+def provider_auth(
+    registry: ProviderRegistry, environ: Mapping[str, str]
+) -> dict[str, dict[str, str]]:
+    """Each provider's key headers, read once at startup, before the keys leave the environment."""
+    return {pid: auth_headers(provider, environ) for pid, provider in registry.providers.items()}
+
+
+@dataclass(frozen=True)
+class Grant:
+    """What one capability may do: call this model of this provider, metered to `emit`.
+
+    `emit` is the event sink of the thread the capability belongs to.
+    """
+
+    provider: Provider
+    upstream_model: str
+    model: str  # the id events carry: as the turn requested it
+    emit: Emit
+
+
+class ModelRelay:
+    """Serves one turn's loop on loopback. `failure` is set when a request could not be metered."""
+
+    def __init__(self, client: httpx.AsyncClient, auth: Mapping[str, Mapping[str, str]]) -> None:
+        self.client = client
+        self.auth = auth
+        self.grants: dict[str, Grant] = {}
+        self.url: str | None = None
+        self.failure: HarnessError | None = None
+        self.handlers: set[asyncio.Task[object]] = set()
+
+    def grant(
+        self, provider: Provider, upstream_model: str, emit: Emit, model: str | None = None
+    ) -> str:
+        """A new capability; the loop sends it as its API key."""
+        capability = secrets.token_urlsafe(32)
+        self.grants[capability] = Grant(
+            provider, upstream_model, model or f"{provider.id}/{upstream_model}", emit
+        )
+        return capability
+
+    def base_url(self, provider: Provider) -> str:
+        """The base URL the loop uses for `provider`: it names the upstream host and path,
+        which the loop's per-provider compatibility checks match on."""
+        assert self.url is not None, "base_url needs a serving relay"
+        upstream = urlsplit(provider.base_url)
+        return f"{self.url}/{provider.id}/{upstream.netloc}{upstream.path.rstrip('/')}"
+
+    @asynccontextmanager
+    async def serve(self) -> AsyncIterator[str]:
+        app = web.Application(client_max_size=MAX_BODY_BYTES)
+        app.router.add_post("/{provider}/{rest:.*}", self.handle)
+        runner = web.AppRunner(app, access_log=None, shutdown_timeout=2)
+        await runner.setup()
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        await web.SockSite(runner, listener).start()
+        self.url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        try:
+            yield self.url
+        finally:
+
+            async def teardown() -> None:
+                try:
+                    for task in self.handlers:
+                        task.cancel()
+                    await asyncio.gather(*self.handlers, return_exceptions=True)
+                finally:
+                    try:
+                        await runner.cleanup()
+                    finally:
+                        listener.close()
+
+            await settle(teardown())
+
+    def find(self, request: web.Request) -> Grant | None:
+        presented = request.headers.get("x-api-key") or request.headers.get(
+            "Authorization", ""
+        ).removeprefix("Bearer ")
+        given = presented.encode("utf-8", "replace")
+        found: Grant | None = None
+        for capability, grant in self.grants.items():
+            if hmac.compare_digest(capability.encode(), given):
+                found = grant
+        return found
+
+    async def handle(self, request: web.Request) -> web.StreamResponse:
+        grant = self.find(request)
+        if grant is None:
+            raise web.HTTPUnauthorized()
+        if self.failure is not None:
+            raise web.HTTPServiceUnavailable()
+        rest, route = request.match_info["rest"], ROUTES[grant.provider.api]
+        if request.match_info["provider"] != grant.provider.id or not (
+            rest == route or rest.endswith("/" + route)
+        ):
+            raise web.HTTPNotFound()
+        raw = await request.read()
+        body = parse(raw)
+        if body is None:
+            raise web.HTTPBadRequest()
+        if body.get("model") != grant.upstream_model:
+            raise web.HTTPForbidden()
+        options = fields(body.get("stream_options"))
+        if (
+            grant.provider.api == "chat_completions"
+            and body.get("stream") is True
+            and options.get("include_usage") is not True
+        ):
+            # The one body change: a streamed chat answer reports usage only when asked.
+            plain = cast(dict[str, JsonValue], json.loads(raw))
+            plain["stream_options"] = cast(
+                dict[str, JsonValue],
+                {**fields(plain.get("stream_options")), "include_usage": True},
+            )
+            raw = json.dumps(plain).encode()
+        task = cast(asyncio.Task[object], asyncio.current_task())
+        self.handlers.add(task)
+        try:
+            return await self.relay(request, grant, raw)
+        finally:
+            self.handlers.discard(task)
+
+    async def relay(self, request: web.Request, grant: Grant, body: bytes) -> web.StreamResponse:
+        downstream: web.StreamResponse | None = None
+        try:
+            async with forward(
+                self.client,
+                grant.provider,
+                self.auth.get(grant.provider.id, {}),
+                grant.model,
+                body,
+                grant.emit,
+                query=request.query_string,
+                headers={
+                    name: request.headers[name] for name in LOOP_HEADERS if name in request.headers
+                },
+            ) as reply:
+                downstream = web.StreamResponse(
+                    status=reply.status, headers={"Content-Type": reply.content_type}
+                )
+                await downstream.prepare(request)
+                async for chunk in reply.chunks():
+                    await downstream.write(chunk)
+            if reply.usage() is None:
+                raise HarnessError("usage_unavailable", "Model request ended without usage")
+            await downstream.write_eof()
+            return downstream
+        except (Exception, asyncio.CancelledError) as exc:
+            self.failure = (
+                exc
+                if isinstance(exc, HarnessError)
+                else HarnessError("model_failed", "Model request failed")
+            )
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            if downstream is None:
+                raise web.HTTPBadGateway() from None
+            # Mid-stream: drop the connection so the loop sees a failed request.
+            raise self.failure from None
