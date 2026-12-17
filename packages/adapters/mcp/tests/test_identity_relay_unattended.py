@@ -206,7 +206,14 @@ async def _helper(factory: Sessions, person: _Person) -> _Journey:
     return _Journey(token, dm=False)
 
 
+async def _persons_turn(factory: Sessions, person: _Person) -> _Journey:
+    """A person's own turn in `chan-1`, started by their message, holding the session's grant."""
+    token, _ = await _chat_session(factory, person, "chan-1", grant="g-1")
+    return _Journey(token, dm=False)
+
+
 _JOURNEYS: dict[str, Callable[[Sessions, _Person], Awaitable[_Journey]]] = {
+    "person's turn": _persons_turn,
     "watch report to a DM": _watch_report_dm,
     "watch report in its new thread": _watch_report_thread,
     "watch report in its own thread": _watch_report_here,
@@ -249,6 +256,8 @@ _CHANGES: list[tuple[str, str, str | Change]] = [
     ("DM routine", "session", "UPDATE turn_origins SET chat_session_id = 'g-other'"),
     ("DM routine", "fire", "DELETE FROM lead_intake_executions"),
     ("DM routine", "time", "lead_intake_executions.expires_at"),
+    ("person's turn", "session", "UPDATE turn_origins SET chat_session_id = 'g-other'"),
+    ("person's turn", "time", "turn_origins.expires_at"),
     ("helper turn", "session", "UPDATE turn_origins SET chat_session_id = 'g-other'"),
     ("helper turn", "time", "turn_origins.expires_at"),
 ]  # fmt: skip
