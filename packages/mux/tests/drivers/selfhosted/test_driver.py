@@ -23,6 +23,7 @@ from mux.contracts.resources import (
     ToolSpec,
 )
 from mux.drivers.selfhosted import SelfHostedDriver, wire
+from mux.drivers.selfhosted.config import HarnessConfig
 from mux.drivers.selfhosted.transport import (
     DirectTransport,
     FoundryInvocationsTransport,
@@ -1109,6 +1110,29 @@ async def test_bearer_transport_only_allows_plain_http_on_loopback(url, allowed)
         else:
             with pytest.raises(ValueError, match="HTTPS"):
                 DirectTransport(client, base_url=url, token="token")
+
+
+async def test_a_harness_on_an_internal_name_is_reached_over_http_with_its_token_only_when_allowed():
+    seen = []
+
+    def handle(request):
+        seen.append(request)
+        return httpx.Response(200, json={"models": []})
+
+    url = "http://harness:8088"
+    allowed = HarnessConfig(harness_url=url, auth_ref="TOKEN", allow_insecure_http=True)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        transport = DirectTransport(
+            client, base_url=url, token="secret", plain_http=allowed.allow_insecure_http
+        )
+        await transport.request_sessionless("GET", "/v0/models")
+        with pytest.raises(ValueError, match="HTTPS"):
+            DirectTransport(client, base_url=url, token="secret", plain_http=False)
+    assert [(str(r.url), r.headers["authorization"]) for r in seen] == [
+        ("http://harness:8088/v0/models", "Bearer secret")
+    ]
+    with pytest.raises(ValueError):
+        HarnessConfig(harness_url=url, auth_ref="TOKEN")
 
 
 async def test_accepted_turn_has_active_identity_before_first_polled_event():
