@@ -289,7 +289,7 @@ class Catalog:
 
         def is_due(provider: Provider) -> bool:
             tried, succeeded = self.attempts.get(provider.id, (None, False))
-            wait = self.ttl_s if succeeded else FAILURE_RETRY_S
+            wait = self.ttl_s if succeeded else min(self.ttl_s, FAILURE_RETRY_S)
             return tried is None or (now - tried).total_seconds() >= wait
 
         return [p for p in self.discovering() if is_due(p)]
