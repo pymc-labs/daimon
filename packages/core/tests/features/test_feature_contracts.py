@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import uuid
 from dataclasses import replace
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import get_args
@@ -23,10 +24,14 @@ from daimon.core.config import (
 from daimon.core.features.deployment import deployment_value
 from daimon.core.features.model_input import HIDING_KEYS, SESSION_KEYS, TOOL_KEYS, SessionToolset
 from daimon.core.features.registry import (
+    DYNAMIC,
+    DYNAMIC_KEYS,
     FEATURES,
+    SKILL_FEATURES,
     TIER_ORDER,
     TIERS,
     WEB_MODULES,
+    WORKSPACE_SKILLS,
     FeatureSpec,
     Requirement,
     Tier,
@@ -35,9 +40,10 @@ from daimon.core.features.registry import (
 )
 from daimon.core.features.resolver import ResolvedFeature, TierValue, resolve_feature
 from daimon.core.features.session_identity import IDENTITY_KEYS
-from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot, may_turn_on
+from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot, may_turn_on, resolve_one
 from daimon.core.features.tool_gate import WEB_APP_TOOLS, server_gate_key
 from daimon.core.long_job_models import LongJobPolicy
+from daimon.core.stores.domain import FeatureValueRow
 from pydantic import PostgresDsn, SecretStr
 
 _ROOT = Path(__file__).resolve().parents[4]
@@ -190,6 +196,51 @@ def test_a_capability_off_above_is_a_ceiling() -> None:
     assert (got.value, got.tier) == ("off", "workspace")
     kept = resolve_feature(FEATURES["participation"], values)
     assert kept.value == "on", "participation keeps its most-specific behaviour"
+
+
+def test_dynamic_is_offered_exactly_where_on_attaches_skill_files() -> None:
+    """Dynamic is for the skill features and the capabilities that seed a skill, nothing else."""
+    takes = {key for key, spec in FEATURES.items() if DYNAMIC in spec.values}
+    assert takes == {*SKILL_FEATURES, *WORKSPACE_SKILLS.values()}, takes
+    assert set(DYNAMIC_KEYS) == takes, "the gate reads every one"
+
+
+def test_dynamic_combines_as_a_third_value() -> None:
+    """An Off ceiling still wins; a narrower tier picks Dynamic under On; skills stay
+    most-specific, as their On and Off do."""
+    artifacts = FEATURES["artifacts"]
+    under_off = [TierValue("workspace", "off"), TierValue("agent", DYNAMIC)]
+    under_on = [TierValue("workspace", "on"), TierValue("channel", DYNAMIC)]
+    assert resolve_feature(artifacts, under_off).value == "off", "Off above is a ceiling"
+    assert resolve_feature(artifacts, under_on).value == DYNAMIC, "Dynamic under On"
+    narrower = [TierValue("workspace", DYNAMIC), TierValue("channel", "on")]
+    assert resolve_feature(artifacts, narrower).value == "on", "a narrower On under Dynamic"
+    skills = [TierValue("workspace", "off"), TierValue("channel", DYNAMIC)]
+    assert resolve_feature(FEATURES["channel_skills"], skills).value == DYNAMIC, "most specific"
+
+
+def test_dynamic_runs_as_on_where_nothing_can_load() -> None:
+    """Gemini and OpenAI sessions have no loader, so Dynamic attaches their skills as On."""
+
+    def at(backend: str) -> str:
+        place = FeaturePlace(uuid.uuid4(), "discord", "c1", agent_id="a", backend=backend)
+        row = FeatureValueRow(
+            tenant_id=place.tenant_id,
+            tier="workspace",
+            agent_id="",
+            channel_id="",
+            thread_key="",
+            key="channel_skills",
+            value=DYNAMIC,
+            locked=False,
+            set_by=None,
+            surface="web",
+            set_at=datetime.now(UTC),
+            revision=1,
+        )
+        return resolve_one(FEATURES["channel_skills"], None, place, [row]).value
+
+    assert (at("gemini"), at("openai"), at("anthropic")) == ("on", "on", DYNAMIC)
 
 
 def test_a_lock_is_final_below() -> None:

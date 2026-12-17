@@ -101,7 +101,7 @@ from daimon.core.features.model_input import (
     builtins_of,
     turn_limit_minutes,
 )
-from daimon.core.features.registry import FEATURES
+from daimon.core.features.registry import DYNAMIC, FEATURES, WORKSPACE_SKILLS
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.session_identity import IDENTITY_KEYS, SessionIdentity
 from daimon.core.features.snapshot import (
@@ -515,6 +515,8 @@ class Admission:
     # Which of `channel_skills` are the platform's, so a create the provider
     # refuses for one of them can run without it (`create_ma_session`).
     platform_skill_ids: frozenset[str] = frozenset()
+    # The capability skills among them whose capability is Dynamic here.
+    dynamic_skill_ids: frozenset[str] = frozenset()
     # What admission was decided on; `reauthorize` decides it again at the
     # moment the session is built. None only for hand-built test admissions.
     grant: AdmissionGrant | None = field(default=None, compare=False, repr=False)
@@ -583,7 +585,7 @@ class Admission:
     @property
     def identity(self) -> SessionIdentity:
         """What a session created now at this place is built with."""
-        return SessionIdentity.of(self.features)
+        return replace(SessionIdentity.of(self.features), dynamic_skills=self.dynamic_skill_ids)
 
     @property
     def history_depth(self) -> HistoryDepth:
@@ -3466,10 +3468,17 @@ async def _with_feature_skills(
         extra=refs,
     )
     added = tuple(skill for skill in found if skill.skill_id not in held)[: max(0, room)]
+    features = admission.features
+    dynamic = {
+        deps.platform_skill_memory.found.get((tenant_id, name))
+        for name, key in WORKSPACE_SKILLS.items()
+        if features is not None and key in features.features and features.get(key).value == DYNAMIC
+    }
     return replace(
         admission,
         channel_skills=(*added, *admission.channel_skills),
         platform_skill_ids=admission.platform_skill_ids | {skill.skill_id for skill in added},
+        dynamic_skill_ids=frozenset(skill.skill_id for skill in added if skill.skill_id in dynamic),
     )
 
 

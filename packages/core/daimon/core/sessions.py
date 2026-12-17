@@ -1347,7 +1347,7 @@ async def create_session(
             or gated
             or healed
             or channel_skills
-            or (agent.skills and not identity.agent_skills)
+            or (agent.skills and identity.agent_skills != "all")
             or model_override is not None
             or system_override is not None
         ):
@@ -1388,7 +1388,7 @@ async def create_session(
                 )
             if system_override is not None:
                 overrides["system"] = system_override
-            if channel_skills or not identity.agent_skills:
+            if channel_skills or identity.agent_skills != "all":
                 # A full replacement too: the agent's own at the versions it pins.
                 overrides["skills"] = [
                     cast(BetaManagedAgentsSkillParams, skill.model_dump(mode="json"))

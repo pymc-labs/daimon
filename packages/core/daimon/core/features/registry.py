@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Final, Literal, get_args
 
 from daimon.core.admin_actions import DelegatedAction
@@ -1227,8 +1227,26 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
 )
 
 
+WORKSPACE_SKILLS: Final[Mapping[str, str]] = {"artifacts": "artifacts"}
+"""A seeded skill (`defaults/skills/<name>`) by the capability it guides. Never on an agent: a
+session gets it where the capability is On at its place (`feature_skill_refs`), and a workspace
+where the capability does not exist (`in_workspace`) is seeded without it."""
+DYNAMIC: Final = "dynamic"
+"""On, but the session's skills are loaded on demand (`skill_loading`), not attached."""
+SKILL_FEATURES: Final[tuple[str, ...]] = ("platform_skills", "agent_skills", "channel_skills")
+
+
+def _dynamic(spec: FeatureSpec) -> FeatureSpec:
+    """A feature whose On attaches skill files also takes Dynamic, between On and Off
+    (`how-daimon-works.md#skills` explains it)."""
+    if spec.key not in SKILL_FEATURES and spec.key not in WORKSPACE_SKILLS.values():
+        return spec
+    values = {"on": spec.values["on"], DYNAMIC: "Dynamic", "off": spec.values["off"]}
+    return replace(spec, values=values)
+
+
 def _features(*specs: FeatureSpec) -> Mapping[str, FeatureSpec]:
-    return {spec.key: spec for spec in specs}
+    return {spec.key: _dynamic(spec) for spec in specs}
 
 
 def _capability(
@@ -1954,10 +1972,12 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
     *_GUARDRAILS,
 )
 FEATURE_KEYS: Final[tuple[str, ...]] = tuple(FEATURES)
-WORKSPACE_SKILLS: Final[Mapping[str, str]] = {"artifacts": "artifacts"}
-"""A seeded skill (`defaults/skills/<name>`) by the capability it guides. Never on an agent: a
-session gets it where the capability is On at its place (`feature_skill_refs`), and a workspace
-where the capability does not exist (`in_workspace`) is seeded without it."""
+DYNAMIC_KEYS: Final[tuple[str, ...]] = tuple(k for k, s in FEATURES.items() if DYNAMIC in s.values)
+
+
+def loads_skills_on(backend: str | None) -> bool:
+    """Whether Dynamic holds on `backend` (unknown: it may); elsewhere it runs as On."""
+    return backend is None or backend == _ANTHROPIC
 
 
 def feature(key: str) -> FeatureSpec | None:

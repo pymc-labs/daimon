@@ -358,6 +358,7 @@ async def desired_snapshot_for(
     memory_hold: TurnHold | None = None,
     identity: SessionIdentity = DEFAULT_IDENTITY,
     model_effort: str | None = None,
+    loadable_skills: Sequence[MaSkill] = (),
 ) -> SessionSnapshot:
     """What a session created right now, for this caller, would freeze.
 
@@ -372,8 +373,8 @@ async def desired_snapshot_for(
     it (`session_compat`); the caller's next new session mounts it.
 
     `identity` is the session's identity features: the recorded session's own for a
-    live one, so changing them never replaces it. `channel_skills` and
-    `system_override` come already filtered by it.
+    live one, so changing them never replaces it. `channel_skills`, `loadable_skills`
+    and `system_override` come already filtered by it.
 
     `memory_hold` is the held place, if the turn is held: its channel's store is
     then the only memory (`memory_store_id`), and there is no personal store.
@@ -479,6 +480,7 @@ async def desired_snapshot_for(
         system_override=system_override,
         agent_skills=identity.agent_skills,
         identity_features=identity.stored(),
+        loadable_skills=loadable_skills,
         mcp_hold=mcp_hold,
         memory_scope=memory_scope(memory_hold),
         model_effort=model_effort,

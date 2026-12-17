@@ -102,7 +102,7 @@ async def _attached_skill(
     raise AgentEditError("This skill is not on the agent.", kind="not_found")
 
 
-def _version_order(version: str) -> tuple[int, str]:
+def version_order(version: str) -> tuple[int, str]:
     """Versions are increasing numbers in a string; anything else sorts before them."""
     return (int(version), version) if version.isdigit() else (-1, version)
 
@@ -128,7 +128,7 @@ async def concrete_version(
         raise _unreadable(exc, skill_id=skill_id, step="versions") from exc
     if not listed:
         raise AgentEditError("This skill has no version to read.", kind="invalid")
-    return max(listed, key=_version_order)
+    return max(listed, key=version_order)
 
 
 async def download_files(

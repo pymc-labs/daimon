@@ -83,6 +83,7 @@ from pydantic import (
 if TYPE_CHECKING:
     # Only the type: `stores.domain` imports this module, and `features` imports it.
     from daimon.core.features.model_input import SessionToolset
+    from daimon.core.features.session_identity import AgentSkills
 
 type JsonValue = str | int | float | bool | None | list[JsonValue] | dict[str, JsonValue]
 type TokenScope = (
@@ -153,6 +154,7 @@ class SessionSnapshot(BaseModel):
             "memory_scope",
             "model_effort",
             "identity_features",
+            "loadable_skills",
         ):
             if not data.get(name):
                 data.pop(name, None)
@@ -220,6 +222,9 @@ class SessionSnapshot(BaseModel):
     # or a replacement; they already show in the system, skills and memory fields,
     # so they are never fingerprinted themselves.
     identity_features: tuple[tuple[str, str], ...] = ()
+    # The custom skills Dynamic left to the loader (`daimon.core.skill_loading`), as
+    # (skill id, version): what the session may load instead of having attached.
+    loadable_skills: tuple[tuple[str, str], ...] = ()
     # How the session reaches GitHub's MCP server, fixed at creation from the
     # session's own metadata. Never fingerprinted and never re-derived: the
     # desired `mcp_servers` follow the recorded mode, so turning the router
@@ -306,6 +311,11 @@ def hash_skills(skills: Sequence[MaSkill]) -> str:
     return _hash_model_list(skills)
 
 
+def skill_versions(skills: Sequence[MaSkill]) -> tuple[tuple[str, str], ...]:
+    """(skill id, version) of each custom skill, as `loadable_skills` keeps them."""
+    return tuple((skill.skill_id, skill.version) for skill in skills if skill.type == "custom")
+
+
 def hash_tools(tools: Sequence[MaTool]) -> str:
     return _hash_model_list(tools)
 
@@ -337,6 +347,8 @@ def fingerprint_identity(snapshot: SessionSnapshot) -> str:
         fields = (*fields, "memory_scope")
     if snapshot.model_effort is not None:
         fields = (*fields, "model_effort")
+    if snapshot.loadable_skills:
+        fields = (*fields, "loadable_skills")
     return _fingerprint(snapshot, fields)
 
 
@@ -387,6 +399,7 @@ def snapshot_from_created_session(
     memory_scope: str | None = None,
     identity_features: tuple[tuple[str, str], ...] = (),
     model_effort: str | None = None,
+    loadable_skills: Sequence[MaSkill] = (),
 ) -> SessionSnapshot:
     """Snapshot a session we just created, from the response plus what we sent.
 
@@ -430,6 +443,7 @@ def snapshot_from_created_session(
             "memory_scope": memory_scope,
             "identity_features": identity_features,
             "model_effort": model_effort,
+            "loadable_skills": skill_versions(loadable_skills),
         }
     )
     if sent_system is None:
@@ -573,17 +587,20 @@ def session_skills(
     agent: BetaManagedAgentsAgent,
     channel_skills: Sequence[MaSkill] = (),
     *,
-    agent_skills: bool = True,
+    agent_skills: AgentSkills = "all",
 ) -> list[MaSkill]:
     """The skills a session runs: the agent's own, then the turn's extra ones.
 
     The one definition `create_session` and the drift check both use, so a
     session started with a channel's skills reads as current on its next turn.
     The extra ones, the platform's then the channel's, are decided at
-    admission (`daimon.core.channel_skills`). `agent_skills` False (the feature
-    off) leaves the agent's own out.
+    admission (`daimon.core.channel_skills`). `agent_skills` "none" (the feature
+    off) leaves the agent's own out, "built_in" (Dynamic) its custom ones.
     """
-    return [*(agent.skills if agent_skills else ()), *channel_skills]
+    own = {"all": agent.skills, "none": ()}.get(agent_skills)
+    if own is None:
+        own = [skill for skill in agent.skills if skill.type != "custom"]
+    return [*own, *channel_skills]
 
 
 def _with_toolset(
@@ -768,8 +785,9 @@ def desired_snapshot(
     channel_skills: Sequence[MaSkill] = (),
     system_override: str | None = None,
     toolset: SessionToolset | None = None,
-    agent_skills: bool = True,
+    agent_skills: AgentSkills = "all",
     identity_features: tuple[tuple[str, str], ...] = (),
+    loadable_skills: Sequence[MaSkill] = (),
 ) -> SessionSnapshot:
     """What a session created right now, for this caller, would be running.
 
@@ -820,6 +838,7 @@ def desired_snapshot(
         memory_scope=memory_scope,
         model_effort=model_effort,
         identity_features=identity_features,
+        loadable_skills=skill_versions(loadable_skills),
         github_transport=github_transport,
         tools_sha256=hash_tools(
             session_tools(

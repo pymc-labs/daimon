@@ -19,6 +19,7 @@ __all__ = [
     "HANDED_OVER_NOTICE",
     "LOST_WORKSPACE_NOTICE",
     "dm_report_notice",
+    "loadable_skills_notice",
     "mcp_failure_notices",
     "missing_skills_notice",
     "render_agent_notices",
@@ -85,6 +86,30 @@ def missing_skills_notice(names: Sequence[str]) -> str:
         f"These skills could not be added to this conversation, so they are missing: {listed}. "
         "An admin can check them."
     )
+
+
+_NOTICE_BYTES = 1800
+"""Under the notice store's text key; past it the notice drops descriptions, then names."""
+
+
+def loadable_skills_notice(skills: Sequence[tuple[str, str]]) -> str:
+    """The skills (name, description) this conversation loads instead of having attached."""
+    head = (
+        "This conversation loads these skills only when needed, instead of having them "
+        "attached. Before a task one of them fits, load it with the `load_skill` tool "
+        "(find it with `search_tools`) and follow it: "
+    )
+    tail = ". `list_loadable_skills` lists them again."
+
+    def entry(name: str, description: str, described: bool) -> str:
+        about = escape(" ".join(description.split())[:160]) if described else ""
+        return f"`{_server(name)}`" + (f" ({about})" if about else "")
+
+    for described in (True, False):
+        text = head + "; ".join(entry(*skill, described) for skill in skills) + tail
+        if len(text.encode()) <= _NOTICE_BYTES:
+            return text
+    return f"{head}{len(skills)} skills, listed by `list_loadable_skills`."
 
 
 def render_agent_notices(notices: Sequence[str]) -> str:

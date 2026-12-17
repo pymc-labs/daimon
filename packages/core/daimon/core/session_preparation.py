@@ -96,6 +96,7 @@ from daimon.core.session_update_ops import (
     SessionBusy,
     apply_update_ops,
 )
+from daimon.core.skill_loading import session_identity
 from daimon.core.skills.unresolved import SkillUnavailable
 from daimon.core.stores.access_policy import load_access_policy, lock_access_policy
 from daimon.core.stores.domain import ThreadSessionRow, TransferKind
@@ -1005,10 +1006,11 @@ async def _prepare_session_for_turn_locked(
             fresh_start = True
         # A live session keeps the identity features it was created with; a new one
         # (`/new`, a hand-over) is built with this place's current values.
+        current = session_identity(admission, deps.mcp)
         built_with = (
-            SessionIdentity.frozen(recorded.identity_features)
+            replace(current, values=dict(recorded.identity_features))
             if recorded is not None and not fresh_start and not handed_over
-            else admission.identity
+            else current
         )
         desired = await desired_snapshot_for(
             deps.sessionmaker,
@@ -1038,6 +1040,9 @@ async def _prepare_session_for_turn_locked(
             toolset=admission.toolset,
             channel_skills=built_with.extra_skills(
                 admission.channel_skills, admission.platform_skill_ids
+            ),
+            loadable_skills=built_with.loadable_skills(
+                admission.agent.skills, admission.channel_skills, admission.platform_skill_ids
             ),
             system_override=built_with.system(admission.agent.system, platform),
             identity=built_with,

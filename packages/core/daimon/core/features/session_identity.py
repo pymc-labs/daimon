@@ -8,9 +8,9 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 
-from daimon.core.features.registry import FEATURES
+from daimon.core.features.registry import DYNAMIC, FEATURES
 from daimon.core.features.snapshot import FeatureSnapshot
 
 if TYPE_CHECKING:
@@ -25,6 +25,8 @@ IDENTITY_KEYS: Final[tuple[str, ...]] = (
     "memory_shared",
     "memory_channel",
 )
+AgentSkills = Literal["all", "built_in", "none"]
+"""Which of the agent's own skills a session attaches: Dynamic loads its custom ones."""
 IDENTITY_RESOLVE_KEYS: Final[tuple[str, ...]] = (*IDENTITY_KEYS, "tool.read")
 """What to resolve for `SessionIdentity.of`: `channel_skills` depends on the read tool."""
 
@@ -32,9 +34,14 @@ IDENTITY_RESOLVE_KEYS: Final[tuple[str, ...]] = (*IDENTITY_KEYS, "tool.read")
 @dataclass(frozen=True)
 class SessionIdentity:
     """Values by key; a missing key is its default, so a session recorded before these
-    features existed reads as everything on, as it ran."""
+    features existed reads as everything on, as it ran. `loads_skills`: the session can
+    reach the skill loader (`skill_loading`), so Dynamic leaves its custom skills to it;
+    without it Dynamic attaches them as On. `dynamic_skills`: the capability skills
+    (`WORKSPACE_SKILLS`) whose capability is Dynamic at the place."""
 
     values: Mapping[str, str] = field(default_factory=dict[str, str])
+    loads_skills: bool = False
+    dynamic_skills: frozenset[str] = frozenset()
 
     @classmethod
     def of(cls, features: FeatureSnapshot | None) -> SessionIdentity:
@@ -52,6 +59,9 @@ class SessionIdentity:
     def on(self, key: str) -> bool:
         return self.values.get(key, FEATURES[key].default) != "off"
 
+    def _loads(self, key: str) -> bool:
+        return self.loads_skills and self.values.get(key) == DYNAMIC
+
     def stored(self) -> tuple[tuple[str, str], ...]:
         """Only values off their default, so an all-default snapshot keeps its JSON."""
         return tuple(sorted((k, v) for k, v in self.values.items() if v != FEATURES[k].default))
@@ -62,20 +72,41 @@ class SessionIdentity:
 
         return system_for_platform(agent_system, platform) if self.on("platform_prompt") else None
 
+    def _mode(self, skill: MaSkill, platform_skill_ids: Collection[str]) -> str:
+        """ "on", "dynamic" (left to the loader) or "off" for one platform or channel skill."""
+        key = "platform_skills" if skill.skill_id in platform_skill_ids else "channel_skills"
+        if not self.on(key):
+            return "off"
+        loads = self._loads(key) or (self.loads_skills and skill.skill_id in self.dynamic_skills)
+        return DYNAMIC if loads and skill.type == "custom" else "on"
+
     def extra_skills(
         self, channel_skills: Sequence[MaSkill], platform_skill_ids: Collection[str]
     ) -> tuple[MaSkill, ...]:
-        """The turn's platform and channel skills these values keep."""
-        platform, channel = self.on("platform_skills"), self.on("channel_skills")
-        return tuple(
-            skill
-            for skill in channel_skills
-            if (platform if skill.skill_id in platform_skill_ids else channel)
+        """The turn's platform and channel skills these values attach."""
+        return tuple(s for s in channel_skills if self._mode(s, platform_skill_ids) == "on")
+
+    def loadable_skills(
+        self,
+        agent_skills: Sequence[MaSkill],
+        channel_skills: Sequence[MaSkill],
+        platform_skill_ids: Collection[str],
+    ) -> tuple[MaSkill, ...]:
+        """The custom skills these values leave to the loader instead of attaching: exactly
+        what On would attach and `extra_skills` and `agent_skills` leave out."""
+        own = (
+            tuple(s for s in agent_skills if s.type == "custom")
+            if self._loads("agent_skills")
+            else ()
         )
+        extra = (s for s in channel_skills if self._mode(s, platform_skill_ids) == DYNAMIC)
+        return tuple({s.skill_id: s for s in (*own, *extra)}.values())
 
     @property
-    def agent_skills(self) -> bool:
-        return self.on("agent_skills")
+    def agent_skills(self) -> AgentSkills:
+        if not self.on("agent_skills"):
+            return "none"
+        return "built_in" if self._loads("agent_skills") else "all"
 
     @property
     def personal_memory(self) -> bool:
