@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict, dataclass, replace
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -160,6 +161,38 @@ async def test_each_style_relays_and_meters_the_fake_server(
     if style == "chat_completions" and stream:
         assert seen.body["stream_options"] == {"include_usage": True}
     assert_private(result, caplog)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("style", STYLES)
+async def test_relay_reads_every_gateway_field_the_fake_server_reports(
+    style: ApiStyle, stream: bool
+) -> None:
+    """The fake puts cost, cache writes, searches, upstream provider and id where a gateway does."""
+    fake = FakeModelServer()
+    counts = FakeUsage(
+        input_tokens=100,
+        cached_input_tokens=40,
+        output_tokens=7,
+        cost=Decimal("0.0001234567890123456789"),
+        cache_write_tokens=None if style == "responses" else 20,
+        web_search_requests=2,
+        provider="Upstream Co",
+        id="gen-abc",
+    )
+    fake.script([say("hello", usage=counts)])
+    result = await call(httpx.ASGITransport(app=fake), style, {"model": "m", "stream": stream})
+    assert usage_of(result) == Usage(
+        100,
+        40,
+        7,
+        0,
+        cache_write_tokens=None if style == "responses" else 20,
+        web_searches=2,
+        cost_usd="0.0001234567890123456789",
+        upstream_provider="Upstream Co",
+        generation_id="gen-abc",
+    )
 
 
 async def test_request_is_recorded_first_and_bytes_pass_unchanged(
