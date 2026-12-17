@@ -18,6 +18,7 @@ import socket
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
+from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal, InvalidOperation
 from typing import cast
@@ -362,6 +363,45 @@ async def settle(write: Awaitable[None]) -> None:
         raise asyncio.CancelledError
 
 
+def check_extras(provider: Provider, routing: str | None, web_search: bool) -> None:
+    """Refuse a preset the provider does not define and a search it has no tool for."""
+    if routing is not None and routing not in provider.routing:
+        raise HarnessError("unsupported_field", "Routing preset is not defined for this provider")
+    if web_search and provider.web_search_tool is None:
+        raise HarnessError("unsupported_field", "Web search is not available for this provider")
+
+
+def merge_fragment(body: dict[str, JsonValue], fragment: Mapping[str, JsonValue]) -> None:
+    """Merge `fragment` into `body` in place: objects join, anything else is replaced."""
+    for name, value in fragment.items():
+        current = body.get(name)
+        if isinstance(current, dict) and isinstance(value, Mapping):
+            merge_fragment(current, value)
+        else:
+            body[name] = deepcopy(value)
+
+
+def with_extras(provider: Provider, body: bytes, routing: str | None, web_search: bool) -> bytes:
+    """The request body with the provider's routing fragment merged in and its search tool
+    appended to `tools` (once). Without either option the bytes come back as they are."""
+    check_extras(provider, routing, web_search)
+    if routing is None and not web_search:
+        return body
+    plain = json.loads(body)
+    if not isinstance(plain, dict):
+        raise HarnessError("model_failed", "Model request body is not a JSON object")
+    request = cast(dict[str, JsonValue], plain)
+    if routing is not None:
+        merge_fragment(request, provider.routing[routing])
+    if web_search and provider.web_search_tool is not None:
+        tools = request.get("tools")
+        tools = tools if isinstance(tools, list) else []
+        if provider.web_search_tool not in tools:
+            tools.append(dict(provider.web_search_tool))
+        request["tools"] = tools
+    return json.dumps(request).encode()
+
+
 @asynccontextmanager
 async def forward(
     client: httpx.AsyncClient,
@@ -373,13 +413,18 @@ async def forward(
     *,
     query: str = "",
     headers: Mapping[str, str] | None = None,
+    routing: str | None = None,
+    web_search: bool = False,
 ) -> AsyncIterator[Reply]:
     """Send one metered model request upstream, never retried.
 
-    `auth` is the provider's key headers; `model` is the id events carry. On exit
-    exactly one usage outcome is emitted. Transport failures raise `HarnessError`
-    with a fixed message, so no URL or upstream text travels on.
+    `auth` is the provider's key headers; `model` is the id events carry. `routing`
+    and `web_search` add the provider's extras to the body (see `with_extras`); a
+    refused option raises before anything is recorded. On exit exactly one usage
+    outcome is emitted. Transport failures raise `HarnessError` with a fixed
+    message, so no URL or upstream text travels on.
     """
+    body = with_extras(provider, body, routing, web_search)
     request_id = str(uuid4())
     await emit("model_request_started", {"request_id": request_id, "model": model})
     url = (
@@ -437,6 +482,8 @@ class Grant:
     upstream_model: str
     model: str  # the id events carry: as the turn requested it
     emit: Emit
+    routing: str | None = None  # the turn's routing preset
+    web_search: bool = False  # the turn's search switch
 
 
 class ModelRelay:
@@ -451,12 +498,27 @@ class ModelRelay:
         self.handlers: set[asyncio.Task[object]] = set()
 
     def grant(
-        self, provider: Provider, upstream_model: str, emit: Emit, model: str | None = None
+        self,
+        provider: Provider,
+        upstream_model: str,
+        emit: Emit,
+        model: str | None = None,
+        *,
+        routing: str | None = None,
+        web_search: bool = False,
     ) -> str:
-        """A new capability; the loop sends it as its API key."""
+        """A new capability; the loop sends it as its API key.
+
+        A routing preset or search the provider lacks raises `unsupported_field`."""
+        check_extras(provider, routing, web_search)
         capability = secrets.token_urlsafe(32)
         self.grants[capability] = Grant(
-            provider, upstream_model, model or f"{provider.id}/{upstream_model}", emit
+            provider,
+            upstream_model,
+            model or f"{provider.id}/{upstream_model}",
+            emit,
+            routing,
+            web_search,
         )
         return capability
 
@@ -556,6 +618,8 @@ class ModelRelay:
                 headers={
                     name: request.headers[name] for name in LOOP_HEADERS if name in request.headers
                 },
+                routing=grant.routing,
+                web_search=grant.web_search,
             ) as reply:
                 downstream = web.StreamResponse(
                     status=reply.status, headers={"Content-Type": reply.content_type}

@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator, Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 import httpx
 import pytest
+from daimon_harness.errors import HarnessError
 from daimon_harness.providers import ApiStyle, PriceSource, Provider, ProviderRegistry
-from daimon_harness.relay import REFUSED, ModelRelay, Usage, forward, meter, provider_auth
+from daimon_harness.relay import (
+    REFUSED,
+    ModelRelay,
+    Usage,
+    forward,
+    meter,
+    provider_auth,
+    with_extras,
+)
 from hypothesis import given
 from hypothesis import strategies as st
 from mux.drivers.selfhosted.wire import UsageData
@@ -59,6 +68,8 @@ async def call(
     capability: str | None = None,
     path: str | None = None,
     requests: int = 1,
+    target: Provider | None = None,
+    options: dict[str, str | bool | None] | None = None,
 ) -> Call:
     """Serve a relay for provider `fake` and post `requests` times as the loop would.
 
@@ -68,11 +79,11 @@ async def call(
     async def emit(kind: str, data: dict[str, JsonValue]) -> None:
         events.append((kind, data))
 
-    target = provider(style, price)
+    target = target or provider(style, price)
     async with httpx.AsyncClient(transport=upstream) as client:
         registry = ProviderRegistry({"fake": target}, None)
         relay = ModelRelay(client, provider_auth(registry, {"FAKE_KEY": KEY}))
-        granted = relay.grant(target, "m", emit)
+        granted = relay.grant(target, "m", emit, **(options or {}))  # pyright: ignore[reportArgumentType]
         presented = granted if capability is None else capability
         auth = (
             {}
@@ -436,6 +447,93 @@ async def test_answer_without_usage_is_usage_unavailable_and_stops_the_relay(
     assert (first.status_code if first is not None else None) == status
     assert result.response is not None and result.response.status_code == 503
     assert_private(result, caplog)
+
+
+SEARCH: dict[str, JsonValue] = {"type": "openrouter:web_search"}
+READ: dict[str, JsonValue] = {"type": "function", "name": "read"}
+ZDR: dict[str, JsonValue] = {"provider": {"zdr": True}}
+
+
+def extras_provider(style: ApiStyle) -> Provider:
+    return replace(provider(style), routing={"zdr": ZDR}, web_search_tool=SEARCH)
+
+
+async def sent_upstream(
+    style: ApiStyle, body: dict[str, JsonValue], options: dict[str, str | bool | None]
+) -> dict[str, JsonValue]:
+    """The body the fake model server received for `body` posted under a grant with `options`."""
+    fake = FakeModelServer()
+    fake.script([say("ok")])
+    result = await call(
+        httpx.ASGITransport(app=fake), style, body, target=extras_provider(style), options=options
+    )
+    assert result.response is not None and result.response.status_code == 200
+    (seen,) = fake.requests
+    return seen.body
+
+
+@pytest.mark.parametrize("style", STYLES)
+async def test_grant_options_merge_the_preset_and_append_the_search_tool(style: ApiStyle) -> None:
+    sent: dict[str, JsonValue] = {
+        "model": "m",
+        "temperature": 0.7,
+        "provider": {"order": ["a"]},
+        "tools": [READ],
+    }
+    got = await sent_upstream(style, sent, {"routing": "zdr", "web_search": True})
+    assert got == {
+        **sent,
+        "provider": {"order": ["a"], "zdr": True},
+        "tools": [READ, SEARCH],
+    }
+    only = await sent_upstream(style, {"model": "m"}, {"web_search": True})
+    assert only == {"model": "m", "tools": [SEARCH]}
+
+
+@pytest.mark.parametrize("style", STYLES)
+async def test_defaults_forward_the_loops_bytes_unchanged(style: ApiStyle) -> None:
+    raw = '{"model": "m",  "temperature": 0.70, "input": "hi"}'
+    assert with_extras(extras_provider(style), raw.encode(), None, False) == raw.encode()
+    fake = FakeModelServer()
+    fake.script([say("ok")])
+    seen: list[bytes] = []
+
+    class Recording(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            seen.append(request.content)
+            return await httpx.ASGITransport(app=fake).handle_async_request(request)
+
+    result = await call(Recording(), style, json.loads(raw), target=extras_provider(style))
+    assert result.response is not None and result.response.status_code == 200
+    assert seen == [json.dumps(json.loads(raw)).encode()]
+
+
+async def test_search_tool_is_not_duplicated() -> None:
+    sent: dict[str, JsonValue] = {"model": "m", "tools": [SEARCH]}
+    got = await sent_upstream("chat_completions", sent, {"web_search": True})
+    assert got["tools"] == [SEARCH]
+
+
+async def test_options_the_provider_lacks_are_refused_when_granted() -> None:
+    bare = provider("chat_completions")
+    configured = extras_provider("chat_completions")
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        raise AssertionError("nothing is recorded for a refused grant")
+
+    async with httpx.AsyncClient() as client:
+        relay = ModelRelay(client, {})
+        for target, options in [
+            (configured, {"routing": "unknown"}),
+            (bare, {"routing": "zdr"}),
+            (bare, {"web_search": True}),
+        ]:
+            with pytest.raises(HarnessError) as refused:
+                relay.grant(target, "m", emit, **options)  # pyright: ignore[reportArgumentType]
+            assert refused.value.kind == "unsupported_field"
+        assert relay.grants == {}
+        with pytest.raises(HarnessError):  # forward takes the same two options
+            with_extras(bare, b"{}", None, True)
 
 
 async def test_forward_meters_a_request_without_a_turn() -> None:
