@@ -139,6 +139,26 @@ def test_the_examples_are_exactly_what_their_writer_writes() -> None:
     assert files == write_examples.written(), "run packages/door/tests/write_examples.py"
 
 
+@pytest.mark.parametrize("name", ["room-with-own", "outside-with-own"])
+def test_populated_private_comparison_examples_use_member_standing(name: str) -> None:
+    example = _load(FOLDER / f"{name}.json")
+    request = json.loads(example["request_body"])
+    signed = json.loads(request["params"]["_meta"]["daimon/audience"])
+    assert [space["standing"] for space in signed["place"]["own"]["spaces"]] == [
+        "member", "member"
+    ]
+
+
+def test_personal_write_example_is_refused_for_its_caller_alone() -> None:
+    example = _load(FOLDER / "personal-write.json")
+    request = json.loads(example["request_body"])
+    signed = json.loads(request["params"]["_meta"]["daimon/audience"])
+    assert signed["place"]["private_coverage"] is None
+    assert (signed["caller"]["kind"], signed["operation"]["kind"]) == (
+        "personal", "card_write"
+    )
+
+
 def test_every_refusal_code_has_an_example() -> None:
     """CONTRACT section 4's codes, each shown by at least one example."""
     shown = {_load(path)["expected"].get("code") for path in EXAMPLES}
