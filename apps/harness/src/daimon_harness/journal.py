@@ -10,7 +10,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
-from mux.drivers.selfhosted.wire import Event, EventType, FilePart, TurnRequest
+from mux.drivers.selfhosted.wire import Event, EventType, FilePart, Part, SteerRequest, TurnRequest
 from pydantic import JsonValue
 
 from .errors import HarnessError
@@ -26,6 +26,16 @@ def identifier(value: str) -> str:
     return value
 
 
+def digested(parts: list[Part]) -> list[Part]:
+    """File bytes replaced by their digest; idempotent, and a digest never decodes."""
+    return [
+        part.model_copy(update={"data_b64": "sha256:" + hashlib.sha256(part.decoded()).hexdigest()})
+        if isinstance(part, FilePart) and not part.data_b64.startswith("sha256:")
+        else part
+        for part in parts
+    ]
+
+
 def stored_request(request: TurnRequest) -> TurnRequest:
     """The request as journaled and compared on replay: no secrets, file bytes as a digest.
 
@@ -33,19 +43,13 @@ def stored_request(request: TurnRequest) -> TurnRequest:
     Idempotent: a stored request is digested again when its inventory is flushed, and a
     digest never decodes, so the submission path refuses it as input.
     """
-    return request.model_copy(
-        update={
-            "secrets": None,
-            "input": [
-                part.model_copy(
-                    update={"data_b64": "sha256:" + hashlib.sha256(part.decoded()).hexdigest()}
-                )
-                if isinstance(part, FilePart) and not part.data_b64.startswith("sha256:")
-                else part
-                for part in request.input
-            ],
-        }
-    )
+    return request.model_copy(update={"secrets": None, "input": digested(request.input)})
+
+
+def input_body(steer: SteerRequest) -> str:
+    """A steer input as journaled and compared on retry: file bytes as a digest."""
+    stored = steer.model_copy(update={"input": digested(steer.input)})
+    return json.dumps(stored.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
 
 
 def request_body(request: TurnRequest) -> str:
@@ -202,6 +206,12 @@ class Journal:
                 "CREATE TABLE IF NOT EXISTS pending_usage "
                 "(request_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, body TEXT NOT NULL)"
             )
+            # Steer inputs: queued until delivered or, at turn end, undelivered.
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS pending_inputs (input_id TEXT PRIMARY KEY, "
+                "turn_id TEXT NOT NULL, body_sha256 TEXT NOT NULL, body_json TEXT NOT NULL, "
+                "state TEXT NOT NULL, created_at TEXT NOT NULL)"
+            )
             db.commit()
             self.connections[session_id] = db
         return self.connections[session_id]
@@ -278,7 +288,61 @@ class Journal:
                 "durability_unavailable", "Journal diverged; remote reconciliation is required"
             )
 
-    def append(self, request: TurnRequest, kind: EventType, data: dict[str, JsonValue]) -> Event:
+    def input_state(self, request: TurnRequest, input_id: str, digest: str) -> str | None:
+        """A known input's state; its id with another body or turn is a conflict."""
+        row = (
+            self.connection(request.session_id)
+            .execute(
+                "SELECT turn_id, body_sha256, state FROM pending_inputs WHERE input_id=?",
+                (input_id,),
+            )
+            .fetchone()
+        )
+        if row is not None and (row[0], row[1]) != (request.turn_id, digest):
+            raise ConflictError("conflict")
+        return None if row is None else str(row[2])
+
+    def queue_input(self, request: TurnRequest, input_id: str, digest: str, body: str) -> str:
+        """Record a steer input before it is acknowledged; an ended turn refuses a new one."""
+        db = self.connection(request.session_id)
+        with db:
+            if (state := self.input_state(request, input_id, digest)) is not None:
+                return state
+            if db.execute(
+                "SELECT 1 FROM events WHERE turn_id=? AND type='turn_ended' LIMIT 1",
+                (request.turn_id,),
+            ).fetchone():
+                raise ConflictError("turn_not_running")
+            db.execute(
+                "INSERT INTO pending_inputs VALUES (?, ?, ?, ?, 'queued', ?)",
+                (input_id, request.turn_id, digest, body, datetime.now(UTC).isoformat()),
+            )
+        return "queued"
+
+    def deliver_input(self, request: TurnRequest, input_id: str, announce: bool) -> None:
+        """Mark a queued input delivered, with its `user_input` event when `announce`."""
+        db = self.connection(request.session_id)
+        row = db.execute(
+            "SELECT state FROM pending_inputs WHERE input_id=? AND turn_id=?",
+            (input_id, request.turn_id),
+        ).fetchone()
+        if row is None or row[0] != "queued":
+            return
+        if announce:
+            self.append(request, "user_input", {"input_id": input_id})
+        else:
+            with db:
+                db.execute(
+                    "UPDATE pending_inputs SET state='delivered' WHERE input_id=?", (input_id,)
+                )
+
+    def append(
+        self,
+        request: TurnRequest,
+        kind: EventType,
+        data: dict[str, JsonValue],
+        thread_id: str | None = None,
+    ) -> Event:
         self.require_converged()
         db = self.connection(request.session_id)
         if db.execute(
@@ -305,6 +369,28 @@ class Journal:
                 seq = self._next_seq(db)
                 if seq > MAX_CURSOR:
                     raise ValueError("event sequence exceeds the wire cursor range")
+                if kind == "user_input":
+                    db.execute(
+                        "UPDATE pending_inputs SET state='delivered' WHERE input_id=?",
+                        (data["input_id"],),
+                    )
+                if kind == "turn_ended":
+                    # Every ending, recovery included: what the loop never took is undelivered.
+                    queued = [
+                        row[0]
+                        for row in db.execute(
+                            "SELECT input_id FROM pending_inputs WHERE turn_id=? "
+                            "AND state='queued' ORDER BY rowid",
+                            (request.turn_id,),
+                        )
+                    ]
+                    if queued:
+                        data = {**data, "undelivered_inputs": list[JsonValue](queued)}
+                        db.execute(
+                            "UPDATE pending_inputs SET state='undelivered' "
+                            "WHERE turn_id=? AND state='queued'",
+                            (request.turn_id,),
+                        )
                 event = Event(
                     seq=seq,
                     session_id=request.session_id,
@@ -312,6 +398,7 @@ class Journal:
                     at=datetime.now(UTC),
                     type=kind,
                     data=data,
+                    thread_id=thread_id,
                 )
                 db.execute(
                     "INSERT INTO events(seq, body, turn_id, type) VALUES (?, ?, ?, ?)",

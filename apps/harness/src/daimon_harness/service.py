@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import hashlib
 import json
 import logging
 import os
@@ -40,6 +41,8 @@ from mux.drivers.selfhosted.wire import (
     OutputContent,
     OutputDeleted,
     OutputsResponse,
+    SteerRequest,
+    SteerResponse,
     TurnAccepted,
     TurnRequest,
     URLSkill,
@@ -71,16 +74,16 @@ from .isolation import (
     validate_credential_sources,
     validate_session_mode,
 )
-from .journal import MAX_CURSOR, ConflictError, Journal, identifier, stored_request
+from .journal import MAX_CURSOR, ConflictError, Journal, identifier, input_body, stored_request
 from .model_adapter import AzureModelAdapter, ModelAdapter, placeholder
 from .outputs import content, listing
 from .outputs import operate as output_operation
 from .pi_adapter import PiModelAdapter, check_pi_version
 from .providers import ProviderRegistry, UnknownModelError, load_registry
 from .relay import check_extras, provider_auth
-from .runtime import TurnContext
+from .runtime import PendingInput, TurnContext, current_thread
 from .storage_worker import StorageWorker
-from .workspace_setup import prepare_workspace, secret_values
+from .workspace_setup import prepare_workspace, save_input_files, secret_values
 
 T = TypeVar("T")
 
@@ -116,7 +119,7 @@ def capabilities(loop: str, registry: ProviderRegistry) -> frozenset[str]:
     named for a loop only once it works there."""
     names = set(CAPABILITIES)
     if loop == "pi":
-        names |= {"effort", "routing", "web_search"}
+        names |= {"effort", "routing", "steer", "web_search"}
     if served_registry(loop, registry).providers:
         # `/v0/complete` calls the relay directly, whatever the loop.
         names |= {"providers", "complete"}
@@ -185,6 +188,7 @@ class Supervisor:
         self.credential_bindings = load_bindings()
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="harness-journal")
         self.submissions = asyncio.Lock()
+        self.steering = asyncio.Lock()
         self.journal = Journal(home)
         self.attach_durability()
         pending = self.journal.root / "checkpoint.pending"
@@ -346,9 +350,13 @@ class Supervisor:
         sync_directory(self.journal.root)
 
     def durable_append(
-        self, request: TurnRequest, kind: EventType, data: dict[str, JsonValue]
+        self,
+        request: TurnRequest,
+        kind: EventType,
+        data: dict[str, JsonValue],
+        thread_id: str | None = None,
     ) -> Snapshot | None:
-        self.journal.append(request, kind, data)
+        self.journal.append(request, kind, data, thread_id)
         if self.checkpoints is not None and kind == "turn_ended":
             try:
                 return self.checkpoints.capture(self.journal, request.session_id)
@@ -828,9 +836,14 @@ class Supervisor:
                 request,
                 kind,
                 cast(dict[str, JsonValue], redact(data, credentials)),
+                current_thread.get(),
             )
             if kind == "turn_ended":
                 self.schedule_checkpoint(request.session_id, snapshot)
+            self.changed.set()
+
+        async def deliver(input_id: str) -> None:
+            await self.io(self.journal.deliver_input, request, input_id, request.open_events)
             self.changed.set()
 
         outcome = "completed"
@@ -848,6 +861,7 @@ class Supervisor:
                 credential_bindings=self.credential_bindings,
                 tool_uid=uid,
                 state_dir=self.journal.root / "sessions" / request.session_id,
+                deliver=deliver,
             )
             self.contexts[request.turn_id] = context
             await emit("status_running", {})
@@ -977,6 +991,32 @@ class Supervisor:
             await self.io(self.journal.sandbox, request.session_id)
             if await self.io(self.journal.claim, request):
                 self.tasks[request.turn_id] = asyncio.create_task(self.run(request, credentials))
+
+    async def steer(self, turn_id: str, steer: SteerRequest) -> str:
+        """Queue a steer input for a running turn, durably before answering; idempotent by id.
+
+        Its files are saved as a turn's are; the journal keeps their digest only.
+        """
+        for part in steer.input:
+            if isinstance(part, FilePart):
+                part.decoded()  # A part that does not decode is refused before any state.
+        request = await self.io(self.journal.find, turn_id)
+        if request is None:
+            raise LookupError(turn_id)
+        body = input_body(steer)
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        async with self.steering:
+            known = await self.io(self.journal.input_state, request, steer.input_id, digest)
+            if known is not None:
+                return known
+            context = self.contexts.get(turn_id)
+            if context is None or context.stopping or await self.io(self.journal.ended, turn_id):
+                raise ConflictError("turn_not_running")
+            parts = await save_input_files(context, steer.input)
+            stored = json.dumps(redact(json.loads(body), context.credentials), sort_keys=True)
+            state = await self.io(self.journal.queue_input, request, steer.input_id, digest, stored)
+            context.inputs.put_nowait(PendingInput(steer.input_id, parts))
+            return state
 
     async def stream(self, request: TurnRequest) -> AsyncIterator[str]:
         after = 0
@@ -1401,6 +1441,26 @@ def create_app(
         future.set_result(action)
         return {"accepted": True}
 
+    async def inputs(
+        turn_id: str,
+        steer: SteerRequest,
+        session_id: Annotated[str | None, Query()] = None,
+        after_seq: int = Query(default=0, ge=0, le=MAX_CURSOR),
+    ) -> JSONResponse:
+        if required_capabilities(steer) - offered:
+            raise HTTPException(status_code=422, detail="unsupported_capability")
+        await restore_for_turn(turn_id, session_id, after_seq)
+        try:
+            state = await supervisor.steer(turn_id, steer)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="unknown_turn") from None
+        except ConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        except ValueError:
+            raise HTTPException(status_code=422, detail="Invalid input") from None
+        response = SteerResponse.model_validate({"input_id": steer.input_id, "state": state})
+        return JSONResponse(response.model_dump(), status_code=202)
+
     async def cancel(
         turn_id: str,
         session_id: Annotated[str | None, Query()] = None,
@@ -1580,9 +1640,12 @@ def create_app(
                     cursor,
                 )
             if method == "POST" and (
-                match := re.fullmatch(r"/v0/turns/([^/]+)/(actions|cancel)", path)
+                match := re.fullmatch(r"/v0/turns/([^/]+)/(actions|cancel|input)", path)
             ):
                 turn_id, operation = match.groups()
+                if operation == "input":
+                    body = SteerRequest.model_validate(route.body)
+                    return await inputs(turn_id, body, context_id, cursor)
                 if operation == "actions":
                     return JSONResponse(
                         await actions(
@@ -1644,6 +1707,7 @@ def create_app(
         "/v0/turns/{turn_id}/actions", actions, methods=["POST"], dependencies=secured
     )
     app.add_api_route("/v0/turns/{turn_id}/cancel", cancel, methods=["POST"], dependencies=secured)
+    app.add_api_route("/v0/turns/{turn_id}/input", inputs, methods=["POST"], dependencies=secured)
     app.add_api_route(
         "/v0/sessions/{session_id}/events", events, methods=["GET"], dependencies=secured
     )

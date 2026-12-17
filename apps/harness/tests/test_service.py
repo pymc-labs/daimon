@@ -479,12 +479,12 @@ async def test_qualified_turn_ids_reach_azure_only_on_these_loops(
 
 
 def test_capabilities_are_decided_per_loop_and_registry() -> None:
-    """pi serves every provider and offers effort, routing and search; the other loops reach
-    Azure only."""
+    """pi serves every provider and offers effort, routing, search and steering; the other loops
+    reach Azure only."""
     both = ProviderRegistry({"azure": azure("http://a"), "openrouter": openrouter()}, None)
     only_openrouter = ProviderRegistry({"openrouter": openrouter()}, None)
     base = {"file_parts", "keys_file", "open_events", "repositories", "search_tools"}
-    pi = base | {"effort", "routing", "web_search", "providers", "complete"}
+    pi = base | {"effort", "routing", "steer", "web_search", "providers", "complete"}
     assert capabilities("pi", only_openrouter) == pi
     assert capabilities("pi", ProviderRegistry({}, None)) == pi - {"providers", "complete"}
     for loop in ("agents_sdk", "codex"):

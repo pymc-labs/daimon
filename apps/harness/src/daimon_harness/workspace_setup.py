@@ -11,7 +11,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import cast
 
-from mux.drivers.selfhosted.wire import FilePart, TextPart, TurnRequest, TurnSecrets
+from mux.drivers.selfhosted.wire import FilePart, Part, TextPart, TurnRequest, TurnSecrets
 from pydantic import BaseModel, ValidationError
 
 from .credentials import redact
@@ -43,17 +43,19 @@ def secret_values(secrets: TurnSecrets | None) -> dict[str, str]:
     return values
 
 
-def setup_note(request: TurnRequest, saved: list[str], failed: list[str]) -> str:
+def setup_note(request: TurnRequest | None, saved: list[str], failed: list[str]) -> str:
+    """Where a turn's files and checkouts are; with no request, a steer input's files."""
+    repositories = request.repositories if request else []
     lines: list[str] = []
     if saved:
         lines.append(f"Files sent with this message: {', '.join('~/' + path for path in saved)}.")
-    if request.secrets and request.secrets.keys_file is not None:
+    if request and request.secrets and request.secrets.keys_file is not None:
         lines.append("The keys file /mnt/session/uploads/.env is ~/.daimon/.env here.")
-    if checkouts := [repo.path for repo in request.repositories if repo.path not in failed]:
+    if checkouts := [repo.path for repo in repositories if repo.path not in failed]:
         lines.append(f"Repository checkouts: {', '.join('~/' + path for path in checkouts)}.")
     lines += [
         f"Could not clone {repo.url} into ~/{repo.path}."
-        for repo in request.repositories
+        for repo in repositories
         if repo.path in failed
     ]
     if not lines:
@@ -69,21 +71,42 @@ async def prepare_workspace(context: TurnContext) -> TurnRequest:
     """
     request = context.request
     secrets = request.secrets or TurnSecrets()
-    payload = json.dumps(
+    reply = await setup(
+        context,
         {
-            "files": [
-                [part.filename, part.data_b64]
-                for part in request.input
-                if isinstance(part, FilePart)
-            ],
+            "files": files(request.input),
             "keys_file": secrets.keys_file,
             "tokens": secrets.repository_tokens,
             "repositories": [
                 {"url": repo.url, "path": repo.path, "ref": repo.ref}
                 for repo in request.repositories
             ],
-        }
-    ).encode()
+        },
+    )
+    parts = [part for part in request.input if not isinstance(part, FilePart)]
+    if note := setup_note(request, reply.saved, reply.failed):
+        parts.append(TextPart(text=cast(str, redact(note, context.credentials))))
+    return request.model_copy(update={"input": parts, "secrets": None})
+
+
+async def save_input_files(context: TurnContext, parts: list[Part]) -> list[Part]:
+    """Save a steer input's files to `~/uploads` as for a turn; a note replaces the parts."""
+    if not (uploads := files(parts)):
+        return parts
+    reply = await setup(context, {"files": uploads})
+    note = setup_note(None, reply.saved, [])
+    return [
+        *(part for part in parts if not isinstance(part, FilePart)),
+        TextPart(text=cast(str, redact(note, context.credentials))),
+    ]
+
+
+def files(parts: list[Part]) -> list[list[str]]:
+    return [[part.filename, part.data_b64] for part in parts if isinstance(part, FilePart)]
+
+
+async def setup(context: TurnContext, payload: dict[str, object]) -> SetupReply:
+    """Run `workspace_exec.py` as the tool identity; nothing it read is ever reported."""
     uid, gid, groups = tool_identity(context.home, context.tool_uid)
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -107,7 +130,7 @@ async def prepare_workspace(context: TurnContext) -> TurnRequest:
     )
     context.process_groups.add(process.pid)
     try:
-        output, _ = await process.communicate(payload)
+        output, _ = await process.communicate(json.dumps(payload).encode())
     finally:
         if process.returncode is None:
             with suppress(ProcessLookupError):
@@ -117,10 +140,6 @@ async def prepare_workspace(context: TurnContext) -> TurnRequest:
     try:
         if process.returncode != 0:
             raise ValueError("workspace setup failed")
-        reply = SetupReply.model_validate_json(output)
+        return SetupReply.model_validate_json(output)
     except (ValueError, ValidationError):
         raise HarnessError("workspace_setup_failed", "Workspace setup failed") from None
-    parts = [part for part in request.input if not isinstance(part, FilePart)]
-    if note := setup_note(request, reply.saved, reply.failed):
-        parts.append(TextPart(text=cast(str, redact(note, context.credentials))))
-    return request.model_copy(update={"input": parts, "secrets": None})

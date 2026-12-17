@@ -15,14 +15,14 @@ import shutil
 import signal
 import tempfile
 import time
-from collections.abc import AsyncIterator, Iterable, Iterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AsyncExitStack, contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
 
 import httpx
-from mux.drivers.selfhosted.wire import ImagePart, ModelEntry, TextPart, TurnRequest
+from mux.drivers.selfhosted.wire import ImagePart, ModelEntry, Part, TextPart, TurnRequest
 from pydantic import JsonValue
 
 from .catalog import DEFAULT_CONTEXT_WINDOW, Catalog, ModelsUnavailableError
@@ -46,7 +46,7 @@ from .providers import (
     upstream_model,
 )
 from .relay import ModelRelay, settle
-from .runtime import TurnContext
+from .runtime import PendingInput, TurnContext
 from .tools import HarnessTool, harness_tools
 
 PI_VERSION = "1.10.0"
@@ -377,6 +377,32 @@ def message_text(message: Message) -> str:
     )
 
 
+def pi_message(parts: Sequence[Part]) -> Message:
+    """A user message in pi's command form: the texts as one message, images beside it."""
+    images: list[JsonValue] = [
+        {"type": "image", "data": part.data_b64, "mimeType": part.media_type}
+        for part in parts
+        if isinstance(part, ImagePart)
+    ]
+    message: Message = {"message": "\n".join(p.text for p in parts if isinstance(p, TextPart))}
+    return {**message, "images": images} if images else message
+
+
+def take(sent: list[PendingInput], text: str) -> list[PendingInput]:
+    """The first input sent with `text`, removed from `sent`; none when no text matches."""
+    for item in sent:
+        if pi_message(item.parts)["message"] == text:
+            sent.remove(item)
+            return [item]
+    return []
+
+
+async def stop(task: asyncio.Task[None]) -> None:
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+
+
 def bridge_call(placeholder: JsonValue) -> tuple[str, str, dict[str, JsonValue]]:
     """The `(call_id, name, arguments)` the bridge sends; anything else is `pi_protocol`."""
     call: JsonValue = None
@@ -504,51 +530,88 @@ class PiModelAdapter:
         self, context: TurnContext, pi: PiProcess, tools: Mapping[str, HarnessTool]
     ) -> Message:
         """Prompt pi, map its events to harness events and answer its tool calls until it
-        settles. Returns the last assistant message."""
+        settles with no steer input left. Returns the last assistant message.
+
+        Steer inputs reach pi as they arrive; one is delivered when pi starts its user message.
+        pi keeps a steer that came as it settled for a later prompt, so it is cleared and
+        prompted again here; an input pi never took stays undelivered.
+        """
         request = context.request
-        images: list[JsonValue] = [
-            {"type": "image", "data": part.data_b64, "mimeType": part.media_type}
-            for part in request.input
-            if isinstance(part, ImagePart)
-        ]
-        prompt: Message = {
-            "type": "prompt",
-            "message": "\n".join(part.text for part in request.input if isinstance(part, TextPart)),
-        }
-        await pi.command({**prompt, "images": images} if images else prompt)
+        initial = pi_message(request.input)
+        await pi.command({"type": "prompt", **initial})
+        # Each prompt sent and not yet started: its text and the inputs it delivers.
+        prompts: list[tuple[JsonValue, list[PendingInput]]] = [(initial["message"], [])]
+        sent: list[PendingInput] = []  # steers pi holds and has not started
+        forwarder = asyncio.create_task(self.forward(context, pi, sent))
         count, message_id, last = 0, "", cast(Message, {})
         calls: set[str] = set()
-        async for event in pi.events():
-            kind = str(event.get("type"))
-            message = event.get("message")
-            message = cast(Message, message) if isinstance(message, dict) else {}
-            if kind == "agent_settled":
-                return last
-            if kind == "message_start" and message.get("role") == "assistant":
-                count += 1
-                message_id = f"{request.turn_id}:main:{count}"
-            elif kind == "message_update":
-                # Thinking deltas are dropped: the wire has no reasoning events.
-                update = event.get("assistantMessageEvent")
-                if isinstance(update, dict) and update.get("type") == "text_delta":
-                    await context.emit(
-                        "agent_message_delta",
-                        {"message_id": message_id, "text": str(update.get("delta", ""))},
-                    )
-            elif kind == "message_end" and message.get("role") == "assistant":
-                last = message
-                if text := message_text(message):
-                    await context.emit(
-                        "agent_message",
-                        {"message_id": message_id, "parts": [{"type": "text", "text": text}]},
-                    )
-            elif kind == "extension_ui_request" and event.get("method") in DIALOGS:
-                await self.answer(pi, tools, calls, event)
-            elif kind == "extension_error":
-                raise HarnessError("pi_extension", "The pi bridge extension failed")
-            elif kind.startswith(("auto_retry", "summarization_retry")):
-                raise HarnessError("pi_protocol", "pi retried a model request")
+        try:
+            async for event in pi.events():
+                kind = str(event.get("type"))
+                message = event.get("message")
+                message = cast(Message, message) if isinstance(message, dict) else {}
+                if kind == "agent_settled":
+                    await stop(forwarder)
+                    if not (again := await self.cleared(pi, sent)):
+                        return last
+                    retry = pi_message([part for item in again for part in item.parts])
+                    prompts.append((retry["message"], again))
+                    await pi.command({"type": "prompt", **retry})
+                    forwarder = asyncio.create_task(self.forward(context, pi, sent))
+                elif kind == "message_start" and message.get("role") == "user":
+                    text = message_text(message)
+                    match = next((i for i, (t, _) in enumerate(prompts) if t == text), None)
+                    started = take(sent, text) if match is None else prompts.pop(match)[1]
+                    for item in started:
+                        await context.deliver(item.input_id)
+                elif kind == "message_start" and message.get("role") == "assistant":
+                    count += 1
+                    message_id = f"{request.turn_id}:main:{count}"
+                elif kind == "message_update":
+                    # Thinking deltas are dropped: the wire has no reasoning events.
+                    update = event.get("assistantMessageEvent")
+                    if isinstance(update, dict) and update.get("type") == "text_delta":
+                        await context.emit(
+                            "agent_message_delta",
+                            {"message_id": message_id, "text": str(update.get("delta", ""))},
+                        )
+                elif kind == "message_end" and message.get("role") == "assistant":
+                    last = message
+                    if text := message_text(message):
+                        await context.emit(
+                            "agent_message",
+                            {"message_id": message_id, "parts": [{"type": "text", "text": text}]},
+                        )
+                elif kind == "extension_ui_request" and event.get("method") in DIALOGS:
+                    await self.answer(pi, tools, calls, event)
+                elif kind == "extension_error":
+                    raise HarnessError("pi_extension", "The pi bridge extension failed")
+                elif kind.startswith(("auto_retry", "summarization_retry")):
+                    raise HarnessError("pi_protocol", "pi retried a model request")
+        finally:
+            await stop(forwarder)
         raise HarnessError("pi_exit", "pi stopped before the turn settled")
+
+    async def forward(self, context: TurnContext, pi: PiProcess, sent: list[PendingInput]) -> None:
+        """Send each steer input to pi as it arrives; a refused one stays undelivered."""
+        while True:
+            item = await context.inputs.get()
+            sent.append(item)
+            try:
+                await pi.command({"type": "steer", **pi_message(item.parts)})
+            except HarnessError:
+                sent.remove(item)
+
+    async def cleared(self, pi: PiProcess, sent: list[PendingInput]) -> list[PendingInput]:
+        """The steers pi still held when it settled, taken out of its queue."""
+        if not sent:
+            return []
+        data = (await pi.command({"type": "clear_queue"})).get("data")
+        texts = data.get("steering") if isinstance(data, dict) else None
+        texts = texts if isinstance(texts, list) else []
+        again = [item for text in texts for item in take(sent, str(text))]
+        sent.clear()  # sent, never started and no longer held: undelivered
+        return again
 
     async def answer(
         self, pi: PiProcess, tools: Mapping[str, HarnessTool], calls: set[str], event: Message

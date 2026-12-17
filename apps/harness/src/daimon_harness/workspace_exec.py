@@ -17,7 +17,7 @@ import subprocess
 import sys
 from contextlib import suppress
 from pathlib import Path
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 from urllib.parse import quote, urlsplit
 
 CLONE_TIMEOUT = 120
@@ -31,10 +31,12 @@ class Checkout(TypedDict):
 
 
 class Payload(TypedDict):
+    """A turn's inputs; a steer input's payload holds `files` only and leaves the rest as is."""
+
     files: list[tuple[str, str]]
-    keys_file: str | None
-    tokens: dict[str, str]
-    repositories: list[Checkout]
+    keys_file: NotRequired[str | None]
+    tokens: NotRequired[dict[str, str]]
+    repositories: NotRequired[list[Checkout]]
 
 
 def open_directory(parent: int, name: str, *, create: bool) -> int | None:
@@ -154,14 +156,15 @@ def prepare(work: Path, payload: Payload) -> dict[str, list[str]]:
                     saved.append("uploads/" + name)
             finally:
                 os.close(uploads)
-        keys = payload["keys_file"]
-        replace_private(root, ".daimon", ".env", None if keys is None else keys.encode())
-        configure_git(root, payload["tokens"])
+        if "keys_file" in payload:
+            keys = payload["keys_file"]
+            replace_private(root, ".daimon", ".env", None if keys is None else keys.encode())
+            configure_git(root, payload.get("tokens", {}))
     finally:
         os.close(root)
     failed = [
         checkout["path"]
-        for checkout in payload["repositories"]
+        for checkout in payload.get("repositories", [])
         if not clone(work, checkout["url"], checkout["path"], checkout["ref"])
     ]
     return {"saved": saved, "failed": failed}

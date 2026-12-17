@@ -14,6 +14,7 @@ import tempfile
 import threading
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast
@@ -24,6 +25,7 @@ from mux.drivers.selfhosted.wire import (
     ActionRequest,
     EventType,
     InlineSkill,
+    Part,
     TurnRequest,
 )
 from pydantic import JsonValue
@@ -39,9 +41,38 @@ VERIFY_WAIT_TIMEOUT = 9.0
 _uid_locks: dict[int, threading.Lock] = {}
 _uid_locks_guard = threading.Lock()
 
+Emit = Callable[[EventType, dict[str, JsonValue]], Awaitable[None]]
+# The thread an event belongs to; None is the main thread. The supervisor's sink reads it.
+current_thread: ContextVar[str | None] = ContextVar("current_thread", default=None)
+
 
 async def discard_event(kind: EventType, data: dict[str, JsonValue]) -> None:
     """No-op event sink for standalone workspace probes."""
+
+
+async def discard_input(input_id: str) -> None:
+    """No-op delivery sink for contexts that take no steer inputs."""
+
+
+def thread_emit(emit: Emit, thread_id: str) -> Emit:
+    """`emit` for one thread: its events (and the relay's usage through it) carry `thread_id`."""
+
+    async def scoped(kind: EventType, data: dict[str, JsonValue]) -> None:
+        token = current_thread.set(thread_id)
+        try:
+            await emit(kind, data)
+        finally:
+            current_thread.reset(token)
+
+    return scoped
+
+
+@dataclass(frozen=True)
+class PendingInput:
+    """A steer input the supervisor queued; file parts are already a saved-path note."""
+
+    input_id: str
+    parts: list[Part]
 
 
 def host_output(value: JsonValue) -> tuple[JsonValue, bool]:
@@ -56,7 +87,7 @@ def host_output(value: JsonValue) -> tuple[JsonValue, bool]:
 class TurnContext:
     request: TurnRequest
     home: Path
-    emit: Callable[[EventType, dict[str, JsonValue]], Awaitable[None]]
+    emit: Emit
     pending: dict[str, asyncio.Future[ActionRequest]] = field(
         default_factory=dict[str, asyncio.Future[ActionRequest]]
     )
@@ -78,6 +109,11 @@ class TurnContext:
     )
     stopping: bool = False
     verifiers: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], repr=False)
+    # Steer inputs for a loop that takes them mid-turn; `deliver` records one the model got.
+    inputs: asyncio.Queue[PendingInput] = field(
+        default_factory=asyncio.Queue[PendingInput], repr=False
+    )
+    deliver: Callable[[str], Awaitable[None]] = discard_input
 
     async def verify_processes(self) -> None:
         # Shield the actual thread future: timeout/cancellation is not evidence
