@@ -20,6 +20,7 @@ from typing import Annotated, TypeVar, cast
 
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Path as PathParam
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from mux.drivers.selfhosted.wire import (
@@ -27,6 +28,8 @@ from mux.drivers.selfhosted.wire import (
     OPEN_EVENT_TYPES,
     ActionRequest,
     CancelResponse,
+    CompleteRequest,
+    CompleteResponse,
     EventsResponse,
     EventType,
     FilePart,
@@ -49,6 +52,7 @@ from .auth import Authenticator
 from .catalog import Catalog, ModelsUnavailableError
 from .checkpoints import Checkpoints, Snapshot, configured_checkpoints, sync_directory
 from .codex_adapter import CodexModelAdapter
+from .completions import CompleteRefused, Completions
 from .credentials import (
     credential_log_redaction,
     load_bindings,
@@ -71,6 +75,7 @@ from .model_adapter import AzureModelAdapter, ModelAdapter
 from .outputs import content, listing
 from .outputs import operate as output_operation
 from .providers import UnknownModelError, load_registry
+from .relay import provider_auth
 from .runtime import TurnContext
 from .storage_worker import StorageWorker
 from .workspace_setup import prepare_workspace, secret_values
@@ -80,6 +85,7 @@ T = TypeVar("T")
 # Listed by `/v0/healthz`; a loop adds a name only once the capability works for it.
 CAPABILITIES = frozenset({"file_parts", "keys_file", "open_events", "repositories", "search_tools"})
 MODELS_TIMEOUT_S = 15.0
+COMPLETE_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
 
 CHECKPOINT_SHUTDOWN_TIMEOUT = 5.0
 CLEANUP_TIMEOUT = 10.0
@@ -1063,6 +1069,7 @@ def create_app(
     adapter: ModelAdapter | None = None,
     checkpoints: Checkpoints | None = None,
     models_client: httpx.AsyncClient | None = None,
+    complete_client: httpx.AsyncClient | None = None,
 ) -> FastAPI:
     """One worker per session sandbox; the HOME lease rejects accidental replicas."""
     root = home or Path.home()
@@ -1135,7 +1142,17 @@ def create_app(
     )
     # Qualified ids and `/v0/models` are served for any loop that has a provider. The
     # agents_sdk and codex loops reach Azure only, so they accept `azure/<deployment>`.
-    capabilities = CAPABILITIES | ({"providers"} if registry.providers else frozenset[str]())
+    # `/v0/complete` calls the relay directly, whatever the loop.
+    served = {"providers", "complete"} if registry.providers else set[str]()
+    capabilities = CAPABILITIES | served
+    # Key values are read here, before `protect_process` clears the environment.
+    completions = Completions(
+        supervisor.journal.root,
+        registry,
+        complete_client or httpx.AsyncClient(timeout=COMPLETE_TIMEOUT),
+        provider_auth(registry, os.environ),
+        capabilities,
+    )
     if not test_mode:
         prepare_service(root)
         protect_process()
@@ -1159,6 +1176,7 @@ def create_app(
                     timeout=10,
                     check=True,
                 )
+            completions.recover()
             if supervisor.checkpoints is None:
                 await supervisor.io(supervisor.recover)
             egress_socket = os.environ.get("HARNESS_EGRESS_SOCKET")
@@ -1171,6 +1189,7 @@ def create_app(
                 if forwarder is not None:
                     forwarder.close()
                 await catalog.close()
+                await completions.close()
                 await supervisor.close()
                 fcntl.flock(lease, fcntl.LOCK_UN)
 
@@ -1200,6 +1219,19 @@ def create_app(
             return await catalog.get()
         except ModelsUnavailableError:
             raise HTTPException(status_code=503, detail="models_unavailable") from None
+
+    async def complete(request: CompleteRequest) -> CompleteResponse:
+        try:
+            return await completions.complete(request)
+        except CompleteRefused as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.detail) from None
+
+    async def complete_state(
+        request_id: Annotated[str, PathParam(pattern=r"^[A-Za-z0-9_-]{1,128}$")],
+    ) -> CompleteResponse:
+        if (known := completions.lookup(request_id)) is None:
+            raise HTTPException(status_code=404, detail="unknown_request")
+        return known
 
     async def turns(
         request: TurnRequest,
@@ -1491,6 +1523,11 @@ def create_app(
                 return JSONResponse((await health()).model_dump())
             if method == "GET" and path == "/v0/models":
                 return JSONResponse((await models()).model_dump(mode="json"))
+            if method == "POST" and path == "/v0/complete":
+                body = CompleteRequest.model_validate(route.body)
+                return JSONResponse((await complete(body)).model_dump(mode="json"))
+            if method == "GET" and (match := re.fullmatch(r"/v0/complete/([^/]+)", path)):
+                return JSONResponse((await complete_state(match[1])).model_dump(mode="json"))
             if method == "POST" and path == "/v0/turns":
                 return await turns(
                     TurnRequest.model_validate(route.body),
@@ -1556,6 +1593,10 @@ def create_app(
 
     app.add_api_route("/v0/healthz", health, methods=["GET"], dependencies=secured)
     app.add_api_route("/v0/models", models, methods=["GET"], dependencies=secured)
+    app.add_api_route("/v0/complete", complete, methods=["POST"], dependencies=secured)
+    app.add_api_route(
+        "/v0/complete/{request_id}", complete_state, methods=["GET"], dependencies=secured
+    )
     app.add_api_route("/v0/turns", turns, methods=["POST"], dependencies=secured)
     app.add_api_route(
         "/v0/turns/{turn_id}/actions", actions, methods=["POST"], dependencies=secured

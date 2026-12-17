@@ -422,6 +422,7 @@ async def test_models_are_served_and_providers_listed_only_with_a_provider(
         _,
     ):
         assert (await client.get("/v0/healthz")).json()["capabilities"] == [
+            "complete",
             "file_parts",
             "keys_file",
             "open_events",

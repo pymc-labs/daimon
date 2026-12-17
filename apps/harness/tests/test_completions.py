@@ -1,0 +1,410 @@
+"""`/v0/complete`: write-ahead row, idempotency, restart, pruning, styles and privacy."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import sqlite3
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+import pytest
+from daimon_harness.completions import CompleteRefused, Completions, read_answer
+from daimon_harness.providers import ApiStyle, Provider, ProviderRegistry
+from daimon_harness.relay import provider_auth
+from daimon_harness.service import create_app
+from mux.drivers.selfhosted.wire import CompleteRequest, CompleteResponse
+from mux.testing.fake_model_server import FakeModelServer, say
+from mux.testing.fake_model_server import Usage as FakeUsage
+
+KEY = "sk-provider-key-0123456789"
+ACCOUNT = "user_operator_account_42"
+STYLES: tuple[ApiStyle, ...] = ("chat_completions", "responses", "messages")
+ALL = frozenset({"complete", "effort", "providers", "routing"})
+
+
+def provider(style: ApiStyle = "chat_completions") -> Provider:
+    return Provider(
+        id="fake",
+        api=style,
+        base_url="http://upstream.test" + ("" if style == "messages" else "/v1"),
+        key_env="FAKE_KEY",
+        auth="x_api_key" if style == "messages" else "bearer",
+        routing={"cheap": {"provider": {"sort": "price"}}},
+    )
+
+
+def request(request_id: str = "r1", **changes: object) -> CompleteRequest:
+    body = {
+        "request_id": request_id,
+        "model": "fake/m",
+        "system": "Be brief.",
+        "prompt": "Title this.",
+        "max_tokens": 2000,
+        **changes,
+    }
+    return CompleteRequest.model_validate(body)
+
+
+def store(
+    path: Path,
+    transport: httpx.AsyncBaseTransport,
+    style: ApiStyle = "chat_completions",
+    clock: Callable[[], float] = lambda: 1000.0,
+    capabilities: frozenset[str] = ALL,
+) -> Completions:
+    registry = ProviderRegistry({"fake": provider(style)}, None)
+    return Completions(
+        path,
+        registry,
+        httpx.AsyncClient(transport=transport),
+        provider_auth(registry, {"FAKE_KEY": KEY}),
+        capabilities,
+        clock,
+    )
+
+
+def rows(path: Path) -> list[tuple[str, str]]:
+    with sqlite3.connect(path / "completions.sqlite3") as db:
+        return db.execute("SELECT request_id, state FROM completions").fetchall()
+
+
+def upstream_error(*_: object) -> httpx.Response:
+    body = {"error": {"message": "no such model", "code": 400}, "user_id": ACCOUNT}
+    return httpx.Response(400, json=body)
+
+
+@pytest.mark.parametrize("style", STYLES)
+async def test_each_style_answers_with_one_usage_and_the_effort_in_its_own_dialect(
+    tmp_path: Path, style: ApiStyle
+) -> None:
+    fake = FakeModelServer()
+    fake.script([say("A title", usage=FakeUsage(input_tokens=12, output_tokens=3))])
+    completions = store(tmp_path, httpx.ASGITransport(app=fake), style)
+
+    response = await completions.complete(request(effort="low", routing="cheap"))
+
+    assert (response.state, response.text, response.refused) == ("completed", "A title", False)
+    assert response.usage is not None
+    assert (response.usage.request_id, response.usage.model) == ("r1", "fake/m")
+    assert (response.usage.input_tokens, response.usage.output_tokens) == (12, 3)
+    (recorded,) = fake.requests
+    sent = recorded.body
+    assert sent["model"] == "m"
+    assert sent["stream"] is False
+    assert sent["provider"] == {"sort": "price"}
+    assert json.dumps(sent).count("Title this.") == 1
+    match style:
+        case "chat_completions":
+            assert sent["reasoning_effort"] == "low"
+            assert sent["max_tokens"] == 2000
+            assert sent["messages"][0] == {"role": "system", "content": "Be brief."}
+        case "responses":
+            assert sent["reasoning"] == {"effort": "low"}
+            assert (sent["max_output_tokens"], sent["instructions"]) == (
+                2000,
+                "Be brief.",
+            )
+        case "messages":
+            assert sent["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+            assert sent["system"] == "Be brief."
+    await completions.close()
+
+
+async def test_no_effort_sends_no_reasoning_field(tmp_path: Path) -> None:
+    fake = FakeModelServer()
+    fake.script([say("x")])
+    completions = store(tmp_path, httpx.ASGITransport(app=fake))
+    await completions.complete(request())
+    (recorded,) = fake.requests
+    sent = recorded.body
+    assert not {"reasoning_effort", "reasoning", "thinking", "provider"} & sent.keys()
+    await completions.close()
+
+
+async def test_same_id_and_body_returns_the_stored_answer_and_a_new_body_is_refused(
+    tmp_path: Path,
+) -> None:
+    fake = FakeModelServer()
+    fake.script([say("first"), say("second")])
+    completions = store(tmp_path, httpx.ASGITransport(app=fake))
+
+    first = await completions.complete(request())
+    again = await completions.complete(request())
+    with pytest.raises(CompleteRefused) as refused:
+        await completions.complete(request(prompt="Something else."))
+
+    assert again == first
+    assert len(fake.requests) == 1
+    assert refused.value.status == 409
+    assert rows(tmp_path) == [("r1", "completed")]
+    await completions.close()
+
+
+async def test_the_row_exists_before_model_io_and_concurrent_repeats_read_running(
+    tmp_path: Path,
+) -> None:
+    release = asyncio.Event()
+    seen: list[list[tuple[str, str]]] = []
+
+    async def upstream(_request: httpx.Request) -> httpx.Response:
+        seen.append(rows(tmp_path))
+        await release.wait()
+        return httpx.Response(200, json=chat_body("done"))
+
+    completions = store(tmp_path, httpx.MockTransport(upstream))
+    first = asyncio.create_task(completions.complete(request()))
+    while not seen:
+        await asyncio.sleep(0)
+    repeat = await completions.complete(request())
+    release.set()
+
+    assert seen == [[("r1", "running")]]
+    assert (repeat.state, repeat.usage) == ("running", None)
+    assert (await first).state == "completed"
+    await completions.close()
+
+
+async def test_a_row_left_running_by_a_restart_reads_lost_and_never_calls_again(
+    tmp_path: Path,
+) -> None:
+    started = asyncio.Event()
+    calls: list[int] = []
+
+    async def upstream(_request: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    dying = store(tmp_path, httpx.MockTransport(upstream))
+    task = asyncio.create_task(dying.complete(request()))
+    await started.wait()
+    # The process dies here: nothing runs in `finally`, as with a killed process.
+    restarted = store(tmp_path, httpx.MockTransport(upstream))
+    restarted.recover()
+
+    for _ in range(2):  # a retry and the reconciling read agree
+        assert (await restarted.complete(request())).state == "lost"
+    lost = restarted.lookup("r1")
+    assert lost is not None and (lost.state, lost.usage, lost.text) == ("lost", None, "")
+    assert calls == [1]
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    await restarted.close()
+
+
+async def test_old_rows_are_pruned(tmp_path: Path) -> None:
+    now = [1000.0]
+    fake = FakeModelServer()
+    fake.script([say("a")])
+    completions = store(tmp_path, httpx.ASGITransport(app=fake), clock=lambda: now[0])
+    await completions.complete(request())
+
+    now[0] += 6 * 24 * 3600
+    completions.recover()
+    assert completions.lookup("r1") is not None
+    now[0] += 2 * 24 * 3600
+    completions.recover()
+    assert completions.lookup("r1") is None
+    await completions.close()
+
+
+async def test_a_failed_call_is_lost_for_good_and_leaks_neither_key_nor_account(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    calls: list[int] = []
+
+    def upstream(item: httpx.Request) -> httpx.Response:
+        calls.append(1)
+        assert KEY in item.headers["authorization"]  # the key reaches the provider only
+        return upstream_error()
+
+    completions = store(tmp_path, httpx.MockTransport(upstream))
+    with pytest.raises(CompleteRefused) as refused:
+        await completions.complete(request())
+    retry = await completions.complete(request())
+
+    assert refused.value.status == 502
+    assert (retry.state, retry.usage) == ("lost", None)
+    assert calls == [1]
+    seen = repr(refused.value.detail) + str(refused.value) + caplog.text + repr(retry)
+    seen += (tmp_path / "completions.sqlite3").read_bytes().decode("latin-1")
+    assert KEY not in seen and ACCOUNT not in seen
+    await completions.close()
+
+
+async def test_an_answer_without_usage_is_lost(tmp_path: Path) -> None:
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={k: v for k, v in chat_body("t").items() if k != "usage"})
+
+    completions = store(tmp_path, httpx.MockTransport(upstream))
+    assert (await completions.complete(request())).state == "lost"
+    await completions.close()
+
+
+async def test_a_cancelled_call_does_not_stay_running(tmp_path: Path) -> None:
+    started = asyncio.Event()
+
+    async def upstream(_request: httpx.Request) -> httpx.Response:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError
+
+    completions = store(tmp_path, httpx.MockTransport(upstream))
+    task = asyncio.create_task(completions.complete(request()))
+    await started.wait()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    assert rows(tmp_path) == [("r1", "lost")]
+    await completions.close()
+
+
+def chat_body(content: str, finish: str = "stop", **message: object) -> dict[str, object]:
+    return {
+        "id": "gen-1",
+        "choices": [
+            {
+                "message": {"role": "assistant", "content": content, **message},
+                "finish_reason": finish,
+            }
+        ],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+    }
+
+
+@pytest.mark.parametrize(
+    ("style", "body", "expected"),
+    [
+        ("chat_completions", chat_body("hi"), ("hi", False)),
+        ("chat_completions", chat_body("", "content_filter"), ("", True)),
+        ("chat_completions", chat_body("", refusal="no"), ("", True)),
+        (
+            "responses",
+            {"output": [{"content": [{"type": "output_text", "text": "hi"}]}]},
+            ("hi", False),
+        ),
+        (
+            "responses",
+            {"output": [{"content": [{"type": "refusal", "refusal": "no"}]}]},
+            ("", True),
+        ),
+        (
+            "responses",
+            {"output": [], "incomplete_details": {"reason": "content_filter"}},
+            ("", True),
+        ),
+        (
+            "messages",
+            {"content": [{"type": "text", "text": "hi"}], "stop_reason": "end_turn"},
+            ("hi", False),
+        ),
+        ("messages", {"content": [], "stop_reason": "refusal"}, ("", True)),
+    ],
+)
+def test_answers_and_refusals_are_read_per_style(
+    style: str, body: dict[str, object], expected: tuple[str, bool]
+) -> None:
+    assert read_answer(style, body) == expected
+
+
+async def test_requests_the_harness_cannot_serve_are_refused_before_a_row_exists(
+    tmp_path: Path,
+) -> None:
+    fake = FakeModelServer()
+    completions = store(
+        tmp_path, httpx.ASGITransport(app=fake), capabilities=frozenset({"complete", "providers"})
+    )
+    for refused in (
+        request(effort="high"),  # needs `effort`
+        request(routing="cheap"),  # needs `routing`
+        request(model="other/m"),  # no such provider
+    ):
+        with pytest.raises(CompleteRefused) as error:
+            await completions.complete(refused)
+        assert error.value.status == 422
+    plain = store(tmp_path, httpx.ASGITransport(app=fake), "messages", capabilities=ALL)
+    for refused in (request(routing="nowhere"), request(effort="low", max_tokens=1000)):
+        with pytest.raises(CompleteRefused) as error:
+            await plain.complete(refused)
+        assert error.value.status == 422
+    assert rows(tmp_path) == [] and fake.requests == []
+    await completions.close()
+    await plain.close()
+
+
+@asynccontextmanager
+async def serve(
+    home: Path, monkeypatch: pytest.MonkeyPatch, fake: FakeModelServer | None, token: str = "t"
+) -> AsyncIterator[httpx.AsyncClient]:
+    from .conftest import FakeModelAdapter
+
+    if fake is not None:
+        file = home.parent / "providers.toml"
+        file.write_text(
+            '[[provider]]\nid = "fake"\napi = "chat_completions"\n'
+            'base_url = "http://upstream.test/v1"\nkey_env = "FAKE_KEY"\n'
+        )
+        monkeypatch.setenv("HARNESS_PROVIDERS_FILE", str(file))
+        monkeypatch.setenv("FAKE_KEY", KEY)
+    upstream = None if fake is None else httpx.AsyncClient(transport=httpx.ASGITransport(app=fake))
+    app = create_app(home=home, token=token, adapter=FakeModelAdapter(), complete_client=upstream)
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+            headers={"Authorization": f"Bearer {token}"},
+        ) as client,
+    ):
+        yield client
+
+
+BODY = {"request_id": "r1", "model": "fake/m", "prompt": "Title this.", "max_tokens": 100}
+
+
+async def test_routes_need_the_token_and_serve_post_get_and_invocations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = FakeModelServer()
+    fake.script([say("A title")])
+    async with serve(tmp_path / "home", monkeypatch, fake) as client:
+        assert (await client.get("/v0/healthz")).json()["capabilities"].count("complete") == 1
+        assert (
+            await client.post("/v0/complete", json=BODY, headers={"Authorization": "x"})
+        ).status_code == 401
+        assert (await client.get("/v0/complete/r1")).status_code == 404
+        done = await client.post("/v0/complete", json=BODY)
+        envelope = {"c3": {"method": "POST", "path": "/v0/complete", "query": {}, "body": BODY}}
+        via_invocations = await client.post("/invocations", json=envelope)
+        state = await client.get("/v0/complete/r1")
+        via_get = await client.post(
+            "/invocations",
+            json={"c3": {"method": "GET", "path": "/v0/complete/r1", "query": {}, "body": None}},
+        )
+        conflict = await client.post("/v0/complete", json={**BODY, "prompt": "Other."})
+
+    parsed = CompleteResponse.model_validate(done.json())
+    assert (done.status_code, parsed.state, parsed.text) == (200, "completed", "A title")
+    assert via_invocations.json() == state.json() == via_get.json() == done.json()
+    assert (conflict.status_code, conflict.json()["detail"]) == (409, "request_id_conflict")
+    assert len(fake.requests) == 1
+    assert KEY not in done.text + state.text
+
+
+async def test_complete_is_listed_only_with_a_provider_and_effort_needs_its_own_capability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with serve(tmp_path / "none", monkeypatch, None) as client:
+        assert "complete" not in (await client.get("/v0/healthz")).json()["capabilities"]
+        refused = await client.post("/v0/complete", json=BODY)
+        assert (refused.status_code, refused.json()["detail"]) == (422, "unsupported_capability")
+    fake = FakeModelServer()
+    async with serve(tmp_path / "one", monkeypatch, fake) as client:
+        refused = await client.post("/v0/complete", json={**BODY, "effort": "low"})
+        assert (refused.status_code, refused.json()["detail"]) == (422, "unsupported_capability")
+    assert fake.requests == []
