@@ -539,20 +539,35 @@ def caller_claims(
     """Claims for one relayed request: the one place a caller becomes its claims.
 
     Every token names the agent, and its name and workspace where known. The rest depends
-    on the caller alone, the same for every signed server:
+    on the caller alone, the same for every signed server. The relay
+    (`daimon.adapters.mcp.identity_relay`) signs a call by the first row whose checks pass:
 
     | Caller | Also signed |
     | --- | --- |
-    | a person's running turn | `sub`, `channel`, `msg`, `room` |
-    | the same turn, holding its grant | those and `wake: turn` |
-    | a person's turn with no fresh message, such as a helper's | `sub`, `channel`, `room` |
-    | a continuation or watch report in its own thread | `wake: <reason>`, `channel`, `room` |
+    | a routine's live fire posting to a channel or thread | `routine`, `channel`, `room`, `owner` |
+    | a routine's live fire posting to its owner's DM | `routine`, `sub`, `channel`, `room: dm` |
+    | a workflow's agent step posting to a room | `workflow`, `channel`, `room`, `owner` |
+    | a private workflow step in its person's DM | `workflow`, `sub`, `channel`, `room: dm` |
+    | a person's live turn, with its grant | `sub`, `channel`, `msg`, `room`, `wake: turn` |
     | a watch report in its owner's DM | `wake: watch_report`, `sub`, `channel`, `room: dm` |
-    | a routine posting to a room | `routine`, `channel`, `room`, `owner` |
-    | a routine posting to its owner's DM | `routine`, `sub`, `channel`, `room: dm` |
-    | a workflow's agent step | a routine's claims, with `workflow` for `routine` |
-    | an agent chat a signed-in person drives | `sub`, `chat: agent` |
+    | a watch firing in the watch's own thread | `wake: watch_fired`, `channel`, `room` |
+    | a watch report in the new thread its firing opened | `wake: watch_report`, `channel`, `room` |
+    | another queued turn in its own thread | `wake: <reason>`, `channel`, `room` |
+    | an agent chat a signed-in person drives, with no channel | `sub`, `chat: agent` |
+    | any other turn the session runs, with a message (fallback) | `sub`, `channel`, `msg`, `room` |
+    | the same, with no message, in a channel or thread (fallback) | `sub`, `channel`, `room` |
+    | the same, with no message, in a DM (fallback) | `sub` |
     | anything else | nothing more |
+
+    A person's live turn is one their own message started, still running; with the
+    session's grant it signs `wake: turn` from its first call, and without the grant it is
+    a fallback row. The fallback rows sign a turn the session is found running from that
+    turn's own record when no row above passes: a helper's turn, or a run, report or
+    queued turn whose fire, lease or check ended or failed while its turn runs. A DM turn
+    records no channel, so a DM routine or DM watch report that fails its checks names
+    only the owner as `sub`. Anything else is a routine's run whose fire ended, a sender
+    from another organisation, an agent chat with a channel or driven by a key, or a
+    session whose turn is not found.
 
     `routine` comes with its `routine_name`, and its `rev` while enabled
     (`routine_revision`); `workflow` with `workflow_name` and `workflow_rev`. `place` is
@@ -561,8 +576,9 @@ def caller_claims(
     (`daimon.core.signed_room`), signed only with its channel; a room that is team by an
     admin's mark is `team` with `room_by` `mark`. `owner` receives what a run makes for its
     owner and is never the person asking. The caller passes `agent_chat` only for a driver
-    Daimon established itself. Any other mix is refused or left out: no token carries a
-    person's `sub` or `msg` beside a routine or a continuation's reason.
+    Daimon established itself. Any other mix is refused or left out: `msg` is only the
+    calling turn's own message, and `sub` beside a `routine`, a `workflow` or a queued
+    turn's reason is only the owner in their DM.
     """
     if agent_chat and not (
         platform_user_id

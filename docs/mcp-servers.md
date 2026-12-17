@@ -142,12 +142,15 @@ Daimon signs `wake` only for these turns:
 
 | Turn | `wake` | Signed with it |
 | --- | --- | --- |
-| A person's turn that is still running | `turn` | `sub`, `channel`, `msg` and `room` |
+| A person's turn that their own message started, while it runs and holds its session's grant, from its first call | `turn` | `sub`, `channel`, `msg` and `room` |
 | A queued turn that runs in its own thread, or a watch report in the new thread it opened | its reason: `timer`, `watch_fired`, `watch_report`, `job_finished`, `task_handoff`, `private_input_applied`, `github_access_ready` or `confirmed_call` | that thread as `channel`, its `room` judged as for a routine, no `sub` or `msg` |
 | A watch report in its owner's DM | `watch_report` | the owner as `sub`, their DM as `channel`, `room: dm`, no `msg` |
-| A helper, a timer in a DM or channel, a sender from another organisation | none | its other claims only |
+| A person's turn without that grant, a helper, a timer in a DM or channel, a sender from another organisation | none | its other claims only |
 
-A call with `wake` never writes.
+A claim describes the caller and grants nothing. Daimon forwards every call, writes
+included, and refuses none for its claims. The server decides what each caller may read,
+write or list; [Upgrade a signed server](unattended.md#upgrade-a-signed-server) shows
+which calls carry different claims.
 
 Without `workspaces`, every workspace's agents reach the server. Request bodies over 4 MiB
 are refused.

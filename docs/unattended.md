@@ -193,15 +193,15 @@ turns apart:
 | --- | --- |
 | A routine that posts to a channel or thread, while its run is live | that routine, its room and its owner |
 | A Managed Agents routine that posts to its owner's DM, while its run is live | that routine, the owner and their DM, room `dm` |
-| A timer, watch report, finished long job, hand-off or resumed form that runs in its own thread, or a watch report in the new thread it opened | its reason, read as a routine posting there |
+| A timer, watch firing, finished long job, hand-off or resumed form that runs in its own thread, or a watch report in the new thread it opened | its reason, read as a routine posting there: `watch_fired` for a firing in the watch's own thread, `watch_report` in the new thread |
 | A watch report to its owner's DM, while it runs | its reason, the owner and their DM, room `dm` |
-| A person's turn, on each call while it runs | `wake: turn`, beside the person and message |
+| A person's turn that their own message started, while it runs and holds its session's grant, from its first call | `wake: turn`, beside the person and message; a turn without that grant signs no `wake` |
 | A running Discord turn that a person's own message started, where `spaces` is On | its `room` from Spaces ([`room`](mcp-servers.md#let-a-server-verify-who-is-calling)); every other turn here signs its room as with `spaces` Off |
 
 Other turns sign none of these claims.
 These include a routine with no destination or on OpenAI or Gemini, and a timer in a DM
-or channel. Watch polls, helpers, agent chat, `daimon run` and checkpoints
-are the same.
+or channel. Watch polls, helpers, `daimon run` and checkpoints are the same.
+[An agent chat](#an-agent-chat) signs its own claims.
 
 ### A routine in its owner's DM
 
@@ -209,12 +209,15 @@ A routine that posts to its owner's DM signs `routine`, the owner as `sub`, the 
 DM as `channel` and `room: dm`, with no `msg`. Daimon opens that DM before the run,
 sending nothing. It signs only while the call comes from that routine's live run, and the
 routine is enabled, unedited, still posting to that owner's DM and running this agent.
-A pause or an edit removes these claims from the next call, which then names only the
-owner as `sub`. An agent that does not mount `daimon-mcp` never signs them.
+An agent that does not mount `daimon-mcp` never signs them.
+
+When a check fails, such as after a pause, an edit or a fire that ends while its turn
+still runs, the call names only the owner as `sub`, with no `routine`, `channel` or
+`room`.
 
 A server can then let a stored prompt read for its owner with nobody watching, as a fresh
-DM from the owner would, without writes. The model or an admin may have written that
-prompt; the answer still goes only to the owner's DM.
+DM from the owner would. Whether such a call may write is the server's decision. The model
+or an admin may have written that prompt; the answer still goes only to the owner's DM.
 
 ### An agent chat
 
@@ -226,6 +229,35 @@ nobody, as do the cases listed for
 
 The server has no message to check, so it reads as that person on Daimon's sign-in alone.
 A new conversation's first tool listing waits up to 10 s for its driver to be recorded.
+
+### Upgrade a signed server
+
+Earlier releases sent these claims only to a server that set `routine_claims`,
+`wake_claims`, `dm_routine_claims` or `agent_chat_claims`. Those keys are gone. A signed
+server that set none of them gets these claims instead, beside `agent`, `ws` and the
+other claims every call carries:
+
+| Call | Before | After |
+| --- | --- | --- |
+| A person's turn that holds its session's grant | `sub`, `channel`, `msg`, `room` | the same and `wake: turn` |
+| A timer, watch firing, finished job, hand-off or resumed form in its own thread, or a watch report in the new thread it opened | `sub`, `channel`, `room` | `wake`, `channel`, `room`, no `sub` |
+| A watch report in its owner's DM | `sub` | `wake`, `sub`, `channel`, `room: dm` |
+| A routine posting to a channel or thread | none | `routine`, `channel`, `room`, `owner` |
+| A routine posting to its owner's DM | `sub` | `routine`, `sub`, `channel`, `room: dm` |
+| A workflow's agent step in a room | none | `workflow`, `channel`, `room`, `owner` |
+| A private workflow step in its person's DM | none | `workflow`, `sub`, `channel`, `room: dm` |
+| An agent chat a signed-in person drives, with no channel | none | `sub`, `chat: agent` |
+| Any other call, including a run whose checks fail | unchanged | unchanged |
+
+Ignoring unknown claims is not enough, because `sub` changes too. A server that requires
+`sub` refuses a queued turn in its own thread, which named its requester before. A server
+that trusts `sub` admits an agent chat or a private workflow step that named nobody before.
+
+Before you upgrade Daimon, check how your server treats each changed call for reads,
+writes and tool listings. Then upgrade every Daimon process and delete the four keys. This
+release ignores them with a `settings.removed_variable_ignored` warning, and Daimon 0.5.0
+refuses them. Keep each rollback image with its own configuration: an older release reads
+a file without the keys as all four off.
 
 ## Origins
 
