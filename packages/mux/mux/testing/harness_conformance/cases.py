@@ -6,19 +6,29 @@ import asyncio
 import importlib.util
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import JsonValue
 
-from mux.drivers.selfhosted.wire import ActionRequest, Event, InlineSkill, MCPServer
+from mux.drivers.selfhosted.wire import (
+    BUILTIN_TOOLS,
+    ActionRequest,
+    Event,
+    InlineSkill,
+    MCPServer,
+)
 
 from ..fake_model_server import Usage, call_tool, say
 from ..fake_model_server.runner import serve_app
+from .cases_input import file_part, isolation, keys_file, search_tools
+from .cases_options import capabilities, effort, qualified_model, routing, usage_cost, web_search
+from .cases_run import budget, deadline, steer, steer_restart, steer_undelivered, workers
+from .cases_service import complete, complete_restart, models, models_stale
 from .client import parse_sse
 from .mcp_server import SERVER_NAME, TinyMCPServer
 from .target import CaseContext, SkipCase, check, text_of, tool_result
 
-BUILTIN_TOOLS = {"bash", "read", "write", "edit"}
 WRITE_CALL = {"path": "conformance.txt", "content": "written"}
 
 
@@ -26,6 +36,8 @@ WRITE_CALL = {"path": "conformance.txt", "content": "written"}
 class Case:
     name: str
     run: Callable[[CaseContext], Awaitable[None]]
+    needs: tuple[str, ...] = ()
+    """Capabilities the harness must list; without them the case is skipped, with the reason."""
 
 
 def _position(events: list[Event], event_type: str) -> int:
@@ -376,14 +388,21 @@ async def mcp_delivery(ctx: CaseContext) -> None:
 
 
 async def no_builtin_tools(ctx: CaseContext) -> None:
+    listed = set((await ctx.client.health()).capabilities)
+    offered_names = BUILTIN_TOOLS - {"delegate"}
+    if "search_tools" not in listed:
+        offered_names -= {"glob", "grep"}
+    builtins = {ctx.tool(name) for name in offered_names}
     ctx.script(say("with builtins"), say("without builtins"))
     await ctx.run_turn(ctx.turn_request())
-    builtins = {ctx.tool(name) for name in BUILTIN_TOOLS}
     offered = set(ctx.model_requests()[0].tool_names)
     check(builtins <= offered, f"default turn should offer built-ins, offered {sorted(offered)}")
-    none = {name: "deny" for name in BUILTIN_TOOLS}
-    await ctx.run_turn(ctx.turn_request(tool_policy=none))  # type: ignore[arg-type]
-    leaked = builtins & set(ctx.model_requests()[1].tool_names)
+    absent = {ctx.tool(name) for name in BUILTIN_TOOLS - offered_names} & offered
+    check(not absent, f"a built-in the harness does not list was offered: {sorted(absent)}")
+    denied = offered_names | ({"delegate"} if "workers" in listed else set[str]())
+    none: dict[str, Literal["auto", "ask", "deny"]] = {name: "deny" for name in denied}
+    await ctx.run_turn(ctx.turn_request(tool_policy=none))
+    leaked = {ctx.tool(name) for name in BUILTIN_TOOLS} & set(ctx.model_requests()[1].tool_names)
     check(not leaked, f"built-in tools reached the model with tools=[]: {sorted(leaked)}")
 
 
@@ -456,4 +475,24 @@ CASES: tuple[Case, ...] = (
     Case("mcp_delivery", mcp_delivery),
     Case("no_builtin_tools", no_builtin_tools),
     Case("restart_without_rerun", restart_without_rerun),
+    Case("capabilities", capabilities),
+    Case("qualified_model", qualified_model, needs=("providers",)),
+    Case("usage_cost", usage_cost, needs=("providers",)),
+    Case("effort", effort, needs=("providers", "effort")),
+    Case("routing", routing, needs=("providers", "routing")),
+    Case("web_search", web_search, needs=("providers", "web_search")),
+    Case("file_part", file_part, needs=("file_parts",)),
+    Case("keys_file", keys_file, needs=("keys_file",)),
+    Case("isolation", isolation, needs=("keys_file", "file_parts")),
+    Case("search_tools", search_tools, needs=("search_tools",)),
+    Case("steer", steer, needs=("steer",)),
+    Case("steer_undelivered", steer_undelivered, needs=("steer",)),
+    Case("steer_restart", steer_restart, needs=("steer",)),
+    Case("deadline", deadline),
+    Case("budget", budget, needs=("providers", "cost_limit")),
+    Case("workers", workers, needs=("workers",)),
+    Case("models", models, needs=("providers",)),
+    Case("models_stale", models_stale, needs=("providers",)),
+    Case("complete", complete, needs=("providers", "complete")),
+    Case("complete_restart", complete_restart, needs=("providers", "complete")),
 )

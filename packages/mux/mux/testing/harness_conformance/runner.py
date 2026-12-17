@@ -31,6 +31,10 @@ async def _run_case(case: Case, target: HarnessTarget, client: HarnessClient) ->
     client.base_url = target.base_url
     context = CaseContext(target, client, case.name)
     try:
+        if case.needs:
+            listed = set((await client.health()).capabilities)
+            if missing := [name for name in case.needs if name not in listed]:
+                raise SkipCase(f"the harness does not list {', '.join(missing)}")
         await case.run(context)
     except SkipCase as skipped:
         return CaseResult(case.name, "skip", str(skipped))

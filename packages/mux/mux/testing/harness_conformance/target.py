@@ -4,14 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal, Protocol
 from uuid import uuid4
 
 import httpx
+from pydantic import JsonValue
 
-from mux.drivers.selfhosted.wire import Event, InlineSkill, Limits, MCPServer, TurnRequest
+from mux.drivers.selfhosted.wire import (
+    Event,
+    FilePart,
+    InlineSkill,
+    Limits,
+    MCPServer,
+    TurnRequest,
+)
 
 from ..fake_model_server import RecordedRequest, Step
 from .client import HarnessClient
@@ -40,6 +48,31 @@ def identity_tool_name(name: str) -> str:
     return name
 
 
+ListingSwitch = Callable[[bool], Awaitable[None]]
+"""Make the fake provider's model list fail (``True``) or answer again (``False``)."""
+
+
+@dataclass(frozen=True)
+class FakeProvider:
+    """A provider registered in the harness under test whose endpoint is the fake model server.
+
+    Register one per API style the harness serves, each with a model entry per model name the
+    cases use (the kit sends ``<provider id>/<unique name>``; a provider that lists models only
+    explicitly needs a way to accept any name, or discovers them from the fake's ``/models``).
+    """
+
+    id: str
+    price: Literal["reported", "table", "free"] = "reported"
+    """The provider's ``price`` setting: whether a request's cost is the fake's ``cost``,
+    computed by the host, or always zero."""
+    routing: Mapping[str, Mapping[str, JsonValue]] = field(
+        default_factory=dict[str, Mapping[str, JsonValue]]
+    )
+    """Preset name to the body fragment the harness merges into each request."""
+    web_search_tool: Mapping[str, JsonValue] | None = None
+    """The tool the harness appends to ``tools`` when a turn asks for web search."""
+
+
 @dataclass
 class HarnessTarget:
     """A running harness plus the handles the kit uses to drive and observe it."""
@@ -55,6 +88,15 @@ class HarnessTarget:
     timeout_s: float = 20
     http_transport: httpx.AsyncBaseTransport | None = None
     """Optional transport, for a harness mounted in-process as an ASGI app."""
+    providers: tuple[FakeProvider, ...] = ()
+    """Providers that call the fake model; the cases about models, cost, effort, routing,
+    search and ``/v0/complete`` run once per entry and skip when there are none."""
+    multi_session: bool = False
+    """True when the harness runs one tool identity per session (``HARNESS_SESSION_MODE=multi``);
+    only then can the isolation case say anything."""
+    models_ttl_s: float = 0
+    fail_listing: ListingSwitch | None = None
+    """With the harness's model list cache lifetime, lets the stale-list case break discovery."""
 
 
 Status = Literal["pass", "skip", "fail"]
@@ -113,23 +155,40 @@ class CaseContext:
         mcp_servers: list[MCPServer] | None = None,
         max_tool_calls: int = 5,
         deadline_s: float = 60,
+        max_cost_usd: str | None = None,
+        model: str | None = None,
+        session_id: str | None = None,
+        files: Sequence[FilePart] = (),
+        **options: object,
     ) -> TurnRequest:
+        """A turn on the case's model; ``options`` are request fields such as ``effort``."""
         self._turns += 1
         tag = f"{self.conversation}-{self._turns}"
+        limits = Limits(
+            max_tool_calls=max_tool_calls, deadline_s=deadline_s, max_cost_usd=max_cost_usd
+        )
         return TurnRequest.model_validate(
             {
-                "session_id": self.session_id,
+                "session_id": session_id or self.session_id,
                 "turn_id": f"turn-{tag}",
                 "idempotency_key": f"key-{tag}",
-                "model": self.conversation,
+                "model": model or self.conversation,
                 "instructions": instructions,
-                "input": [{"type": "text", "text": text}],
+                "input": [
+                    {"type": "text", "text": text},
+                    *(part.model_dump(mode="json") for part in files),
+                ],
                 "mcp_servers": [server.model_dump() for server in mcp_servers or []],
                 "skills": [skill.model_dump() for skill in skills or []],
-                "limits": Limits(max_tool_calls=max_tool_calls, deadline_s=deadline_s).model_dump(),
+                "limits": limits.model_dump(mode="json"),
                 "tool_policy": tool_policy or {},
+                **options,
             }
         )
+
+    def qualified(self, provider: FakeProvider) -> str:
+        """This case's model as ``provider`` serves it."""
+        return f"{provider.id}/{self.conversation}"
 
     def tool(self, name: str) -> str:
         """The model-visible name of a built-in tool."""
@@ -140,6 +199,12 @@ class CaseContext:
 
     def model_requests(self) -> list[RecordedRequest]:
         return self.target.model.requests_for(self.conversation)
+
+    def providers(self) -> tuple[FakeProvider, ...]:
+        """The providers the case runs against; skips the case when the target names none."""
+        if not self.target.providers:
+            raise SkipCase("the target names no provider that calls the fake model")
+        return self.target.providers
 
     async def start(self, request: TurnRequest) -> None:
         response = await self.client.submit(request)

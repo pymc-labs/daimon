@@ -10,9 +10,11 @@ import httpx
 from mux.drivers.selfhosted.wire import (
     ActionRequest,
     CancelResponse,
+    CompleteRequest,
     Event,
     EventsResponse,
     HealthResponse,
+    SteerRequest,
     TurnRequest,
 )
 
@@ -89,6 +91,20 @@ class HarnessClient:
             json=request.model_dump(mode="json"),
             headers={"Accept": accept},
         )
+
+    async def steer(self, turn_id: str, steer: SteerRequest) -> httpx.Response:
+        return await self.request(
+            "POST", f"/v0/turns/{turn_id}/input", json=steer.model_dump(mode="json")
+        )
+
+    async def models(self) -> httpx.Response:
+        return await self.request("GET", "/v0/models")
+
+    async def complete(self, request: CompleteRequest) -> httpx.Response:
+        return await self.request("POST", "/v0/complete", json=request.model_dump(mode="json"))
+
+    async def complete_state(self, request_id: str) -> httpx.Response:
+        return await self.request("GET", f"/v0/complete/{request_id}")
 
     async def events_response(
         self, session_id: str, after_seq: int = 0, *, replay_after_seq: int | None = None
