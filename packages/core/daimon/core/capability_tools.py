@@ -34,6 +34,21 @@ WORKFLOW_STEP_TOOLS: Final = frozenset(
 )
 """What a running workflow step's agent finishes its step with."""
 
+CONNECTION_TOOLS: Final = frozenset(
+    {
+        "what_can_i_use",
+        "list_skills",
+        "read_skill",
+        "read_knowledge",
+        "find_tools",
+        "use_tool",
+    }
+)
+"""What the hub offers of a person's connections. The hub serves them, not `/mcp`."""
+
+HUB_ONLY_TOOLS: Final = CONNECTION_TOOLS
+"""Capability tools that only the hub registers."""
+
 CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
     "watches": frozenset(
         {
@@ -121,7 +136,7 @@ CAPABILITY_TOOLS: Final[dict[str, frozenset[str]]] = {
             "set_working_repo",
         }
     ),
-    "connections": frozenset(),
+    "connections": CONNECTION_TOOLS,
     "github_user_access": GITHUB_USER_ACCESS_TOOLS,
     "spaces": SPACES_TOOLS,
     "lead_intake": frozenset(
