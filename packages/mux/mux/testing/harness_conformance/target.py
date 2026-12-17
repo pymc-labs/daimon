@@ -234,8 +234,16 @@ def check(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
+def is_call(event_call_id: object, scripted: str) -> bool:
+    """Whether an event's call id is the scripted model call's. A loop may extend the model's id:
+    on the Responses API pi joins a call id and its item id as ``<call id>|<item id>``."""
+    return event_call_id == scripted or str(event_call_id).partition("|")[0] == scripted
+
+
 def tool_result(run_events: list[Event], call_id: str) -> Event:
-    matches = [e for e in run_events if e.type == "tool_result" and e.data["call_id"] == call_id]
+    matches = [
+        e for e in run_events if e.type == "tool_result" and is_call(e.data["call_id"], call_id)
+    ]
     check(len(matches) == 1, f"expected one tool_result for {call_id}, got {len(matches)}")
     return matches[0]
 

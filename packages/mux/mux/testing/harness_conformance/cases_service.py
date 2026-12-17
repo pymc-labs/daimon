@@ -35,24 +35,34 @@ async def models(ctx: CaseContext) -> None:
     check(not missing, f"providers missing from the list: {sorted(missing)}")
 
 
+async def listing_when(ctx: CaseContext, stale: bool) -> ModelsResponse:
+    """The model list once it reads ``stale`` or not. A harness refreshes in the background, so
+    the first read after the cache expires may still show the old state."""
+    try:
+        async with asyncio.timeout(ctx.target.timeout_s):
+            while True:
+                listing = ModelsResponse.model_validate((await ctx.client.models()).json())
+                if listing.stale == stale:
+                    return listing
+                await asyncio.sleep(ctx.target.models_ttl_s / 2)
+    except TimeoutError:
+        raise AssertionError(f"the list never read {'stale' if stale else 'fresh'}") from None
+
+
 async def models_stale(ctx: CaseContext) -> None:
     """A failed refresh serves the cached list, marked stale, and recovers."""
     if ctx.target.fail_listing is None or not ctx.target.models_ttl_s:
         raise SkipCase("the target cannot break the provider's model list")
-    wait = ctx.target.models_ttl_s + 0.3
     fresh = ModelsResponse.model_validate((await ctx.client.models()).json())
     check(not fresh.stale, "the first list is stale")
     await ctx.target.fail_listing(True)
     try:
-        await asyncio.sleep(wait)
-        broken = ModelsResponse.model_validate((await ctx.client.models()).json())
+        await asyncio.sleep(ctx.target.models_ttl_s + 0.3)
+        broken = await listing_when(ctx, True)
     finally:
         await ctx.target.fail_listing(False)
-    check(broken.stale, "a failed refresh was not reported as stale")
     check([m.id for m in broken.models] == [m.id for m in fresh.models], "the stale list changed")
-    await asyncio.sleep(wait)
-    healed = ModelsResponse.model_validate((await ctx.client.models()).json())
-    check(not healed.stale, "the list stayed stale after the provider recovered")
+    await listing_when(ctx, False)
 
 
 def complete_request(model: str, **options: object) -> CompleteRequest:

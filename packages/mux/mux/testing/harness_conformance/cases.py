@@ -27,7 +27,7 @@ from .cases_run import budget, deadline, steer, steer_restart, steer_undelivered
 from .cases_service import complete, complete_restart, models, models_stale
 from .client import parse_sse
 from .mcp_server import SERVER_NAME, TinyMCPServer
-from .target import CaseContext, SkipCase, check, text_of, tool_result
+from .target import CaseContext, SkipCase, check, is_call, text_of, tool_result
 
 WRITE_CALL = {"path": "conformance.txt", "content": "written"}
 
@@ -247,7 +247,7 @@ async def _ask_for_approval(ctx: CaseContext, call_id: str) -> tuple[str, str, l
     await ctx.start(request)
     events = await ctx.client.wait_event(ctx.session_id, request.turn_id, "requires_action")
     [action] = [e for e in events if e.type == "requires_action"]
-    check(action.data["call_id"] == call_id, f"approval names call {action.data['call_id']}")
+    check(is_call(action.data["call_id"], call_id), f"approval names call {action.data['call_id']}")
     check(action.data["name"] == "write", f"approval names tool {action.data['name']}")
     check(not any(e.type == "tool_result" for e in events), "tool ran before the decision")
     return request.turn_id, str(action.data["action_id"]), events
@@ -344,7 +344,9 @@ async def usage_per_model_request(ctx: CaseContext) -> None:
         )
         for u in usages
     ]
-    scripted = [(100, 25, 10, 4), (200, 50, 20, 0)]
+    # The Messages API has no separate reasoning count.
+    reasoning = 0 if ctx.model_requests()[0].api == "anthropic_messages" else 4
+    scripted = [(100, 25, 10, reasoning), (200, 50, 20, 0)]
     check(reported == scripted, f"usage {reported}, scripted {scripted}")
     check(all(u.data["model"] == ctx.conversation for u in usages), "usage names another model")
 
@@ -377,7 +379,9 @@ async def mcp_delivery(ctx: CaseContext) -> None:
         result = tool_result(run.events, "mcp-call")
         check(result.data["is_error"] is False, f"MCP tool failed: {result.data['output']}")
         check("hello-mcp" in text_of(result.data["output"]), "MCP output missing")
-        use = [e for e in run.events if e.type == "tool_use" and e.data["call_id"] == "mcp-call"]
+        use = [
+            e for e in run.events if e.type == "tool_use" and is_call(e.data["call_id"], "mcp-call")
+        ]
         check(bool(use) and use[0].data["executor"] == "mcp", "tool_use should carry executor=mcp")
 
         ctx.script(say("again"))
