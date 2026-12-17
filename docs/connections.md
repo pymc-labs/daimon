@@ -12,6 +12,10 @@ daimon features set connections on --tier workspace
 
 While it is off, Daimon offers nobody a connection and registers no connection tools.
 
+## Use connections from a coding tool
+
+A coding tool signed in to the Discord hub calls `what_can_i_use` to see the connections it reaches, workspace by workspace. Each tool of a connection is listed as `<connection>__<tool>`. Above 40 tools, the tool lists only `find_tools` and `use_tool`. `list_skills`, `read_skill` and `read_knowledge` read a connection's skills and knowledge. Every use passes the same checks as in chat, and Daimon records it without its arguments or result.
+
 ## What Daimon keeps
 
 - **Sign-in.** A connection needs no sign-in, a key, a person's own sign-in, a signed identity or a door entry. Only an admin adds a signed or door connection.

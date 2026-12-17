@@ -1,0 +1,10 @@
+{
+  "description": [
+    "List the skills of your connections. Read one with read_skill."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {},
+    "type": "object"
+  }
+}

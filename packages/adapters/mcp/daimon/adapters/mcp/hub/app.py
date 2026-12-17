@@ -19,6 +19,10 @@ from typing import Any
 
 import structlog
 from cryptography.fernet import MultiFernet
+from daimon.adapters.mcp.hub.connections import (
+    INSTRUCTION as CONNECTIONS_INSTRUCTION,
+)
+from daimon.adapters.mcp.hub.connections import ConnectionsHub, register_connection_tools
 from daimon.adapters.mcp.hub.discord_provider import DaimonDiscordProvider
 from daimon.adapters.mcp.hub.identity import HUB_AUTH_STATE_KEY, HubIdentity, HubIdentityMiddleware
 from daimon.adapters.mcp.hub.slack_provider import SlackHubProvider
@@ -29,6 +33,10 @@ from daimon.adapters.mcp.tools.hub import register_hub_tools
 from daimon.core.billing import BillingConfig
 from daimon.core.capability_tools import CAPABILITY_TOOLS
 from daimon.core.config import Settings
+from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.personal_route import NotYetRoute
+from daimon.core.connections.upstream import UpstreamDeps
+from daimon.core.connector_relay import ToolsCache
 from daimon.core.errors import BootstrapError
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import FEATURES
@@ -78,19 +86,21 @@ def build_hub_app(
     runtime: McpRuntime,
     auth: AuthProvider,
     billing_config: BillingConfig | None,
+    connections: CallDeps | None = None,
 ) -> FastMCP:
-    mcp = FastMCP(
-        name=f"daimon-{platform}",
-        auth=auth,
-        instructions=(
-            "Every daimon reachable here belongs to a chat space. "
-            "Call list_daimons first; every other tool takes a daimon_id from that list."
-        ),
+    instructions = (
+        "Every daimon reachable here belongs to a chat space. "
+        "Call list_daimons first; every other tool takes a daimon_id from that list."
     )
+    if connections is not None:
+        instructions += f" {CONNECTIONS_INSTRUCTION}"
+    mcp = FastMCP(name=f"daimon-{platform}", auth=auth, instructions=instructions)
     mcp.add_middleware(HubIdentityMiddleware(platform))
     mcp.add_middleware(HubPagesMiddleware(runtime))
     mcp.add_middleware(MaErrorMiddleware())
     register_hub_tools(mcp, runtime, billing_config=billing_config)
+    if connections is not None:
+        register_connection_tools(mcp, ConnectionsHub(runtime, connections))
     return mcp
 
 
@@ -171,6 +181,17 @@ def mount_hub_apps(
     kv_store, hub_kv = build_hub_kv_base(
         database_url=asyncpg_dsn(str(settings.database.url)), fernet=fernet
     )
+    # Connections are on the Discord hub only; one listing cache serves every request.
+    connections = CallDeps(
+        upstream=UpstreamDeps(
+            sessions=sessionmaker,
+            fernet=fernet,
+            identity=settings.mcp_identity,
+            route=NotYetRoute(),
+        ),
+        tools=ToolsCache(),
+        app_root_url=app_root_url,
+    )
     sub_apps: list[Starlette] = []
     mounted: list[str] = []
     for platform, provider in _providers(
@@ -181,7 +202,11 @@ def mount_hub_apps(
         app_root_url=app_root_url,
     ):
         mcp = build_hub_app(
-            platform=platform, runtime=runtime, auth=provider, billing_config=billing_config
+            platform=platform,
+            runtime=runtime,
+            auth=provider,
+            billing_config=billing_config,
+            connections=connections if platform == "discord" else None,
         )
         sub_app = mcp.http_app(path=HUB_MCP_PATH, stateless_http=True, json_response=True)
         for route in provider.get_well_known_routes(mcp_path=HUB_MCP_PATH):

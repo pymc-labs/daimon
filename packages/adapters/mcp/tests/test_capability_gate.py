@@ -23,7 +23,7 @@ from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools._pageless import WATCH_TOOLS
 from daimon.adapters.mcp.tools._web_url import tenant_links
 from daimon.core.agent_chat_requester import UNREAD, record_driver
-from daimon.core.capability_tools import CAPABILITY_TOOLS
+from daimon.core.capability_tools import CAPABILITY_TOOLS, HUB_ONLY_TOOLS
 from daimon.core.config import (
     ArtifactPagesSettings,
     ComputeSettings,
@@ -149,7 +149,7 @@ async def test_every_capability_tool_when_its_feature_is_off_is_refused(
 ) -> None:
     mcp = await _app(sessionmaker)
     registered = {t.name for t in await mcp.local_provider.list_tools()}
-    gated = {tool for tools in CAPABILITY_TOOLS.values() for tool in tools}
+    gated = {tool for tools in CAPABILITY_TOOLS.values() for tool in tools} - HUB_ONLY_TOOLS
     assert gated <= registered, f"capability tools missing from the registry: {gated - registered}"
     tenant_id = await _tenant(sessionmaker)
     for key in CAPABILITY_TOOLS:
@@ -157,7 +157,7 @@ async def test_every_capability_tool_when_its_feature_is_off_is_refused(
     _as(monkeypatch, tenant_id, platform="cli")
     async with Client(mcp) as client:
         for key, tools in sorted(CAPABILITY_TOOLS.items()):
-            for tool in sorted(tools - STOP_TOOLS):
+            for tool in sorted(tools - STOP_TOOLS - HUB_ONLY_TOOLS):
                 message = await _error(client, tool, {})
                 # A lead intake step's own tools are refused to any other caller first,
                 # whatever the feature says (`own_tool_set`): they never run either way.

@@ -30,6 +30,7 @@ from daimon.core.config import (
     DatabaseSettings,
     DiscordSettings,
     GeminiSettings,
+    McpIdentitySettings,
     McpSettings,
     MicrosoftAccountsSettings,
     NotebookSettings,
@@ -38,8 +39,13 @@ from daimon.core.config import (
     SlackSettings,
     TurnSettings,
 )
+from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.personal_route import NotYetRoute
+from daimon.core.connections.upstream import UpstreamDeps
+from daimon.core.connector_relay import ToolsCache
 from daimon.core.features.tool_gate import WEB_APP_TOOLS
 from daimon.core.scope import DeploymentDefault
+from daimon.testing.crypto import make_fernet
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -204,6 +210,16 @@ async def test_rendered_hub_tool_schema_matches_snapshot(
         ),
         auth=StaticTokenVerifier(tokens={}),
         billing_config=None,
+        connections=CallDeps(
+            upstream=UpstreamDeps(
+                sessions=schema_sessionmaker,
+                fernet=make_fernet(),
+                identity=McpIdentitySettings(),
+                route=NotYetRoute(),
+            ),
+            tools=ToolsCache(),
+            app_root_url="https://daimon.example.com",
+        ),
     )
     tools = await mcp.local_provider.list_tools()
 
