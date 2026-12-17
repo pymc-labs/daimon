@@ -612,18 +612,27 @@ async def test_a_turn_that_is_not_a_person_s_own_running_one_reads_no_switch(
 
 
 async def test_the_decision_is_of_the_turn_that_holds_the_session_now(
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Discord's facts make `chan-1` a team room; the room facts today's claim reads call it
-    narrow. The person's turn is decided; once its grant moves to a turn no message started,
-    the next call is that turn's, with today's claim."""
+    narrow. The person's turn is decided. Its grant moves to a turn no message started while
+    the switch is being read: that call is still the turn it was verified as, and the next
+    call is the new turn's, with today's claim."""
     person = await _person(db_session_factory)
     await _spaces(db_session_factory, person, "on", room=NARROW)
     token, _ = await _chat_session(db_session_factory, person, "chan-1", grant="g-1")
-    first = await _room(db_session_factory, token)
-    async with db_session_factory() as db, db.begin():
-        await _start_turn(db, person, "chan-1", grant="g-1", message="msg-b", human=False)
-    assert (first, await _room(db_session_factory, token)) == (["team"], ["narrow"])
+    read = place_decision.spaces_on
+
+    async def moved_while_read(session: AsyncSession, tenant_id: uuid.UUID) -> bool:
+        monkeypatch.setattr(place_decision, "spaces_on", read)
+        async with db_session_factory() as db, db.begin():
+            await _start_turn(db, person, "chan-1", grant="g-1", message="msg-b", human=False)
+        return await read(session, tenant_id)
+
+    monkeypatch.setattr(place_decision, "SWITCH_READ_LIMIT", 5.0)  # the move is not timed
+    monkeypatch.setattr(place_decision, "spaces_on", moved_while_read)
+    during = await _room(db_session_factory, token)
+    assert (during, await _room(db_session_factory, token)) == (["team"], ["narrow"])
 
 
 async def test_a_decision_made_outside_the_relay_changes_no_claim(
