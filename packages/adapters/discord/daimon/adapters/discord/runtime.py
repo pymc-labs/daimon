@@ -19,6 +19,8 @@ from asyncpg import (  # pyright: ignore[reportMissingTypeStubs]
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.channel_budget_notice import drain_budget_notices
 from daimon.core.config import Settings
+from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
@@ -241,6 +243,9 @@ class DiscordRuntime:
     # Decides which Discord process may hold the gateway during a deploy overlap.
     # None means "no lease to take" (tests, tools that never connect).
     gateway_lease: GatewayLease | None = None
+    # Connections, made once so every press and card shares one; None where no encryption
+    # key is set.
+    connections: CallDeps | None = None
 
 
 @asynccontextmanager
@@ -308,6 +313,14 @@ async def build_runtime(
                     turn_deps=turn_deps,
                     mcp_token_probe=probe_bearer_token,
                     gateway_lease=gateway_lease,
+                    connections=build_connection_deps(
+                        sessions=sessionmaker,
+                        client=anthropic,
+                        fernet=turn_deps.fernet,
+                        settings=settings,
+                    )
+                    if turn_deps.fernet is not None
+                    else None,
                 )
         finally:
             try:
