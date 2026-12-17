@@ -151,6 +151,7 @@ from daimon.core.agent_editing import AgentEditDeps
 from daimon.core.artifacts.s3 import build_artifact_store
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.config import Settings, load_settings
+from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
@@ -595,6 +596,14 @@ def create_mcp_app(
         microsoft=microsoft,
         identity_key=node_identity_key(effective_settings),
         eval_world=eval_world,
+        connections=build_connection_deps(
+            sessions=effective_sessionmaker,
+            client=effective_anthropic,
+            fernet=fernet,
+            settings=effective_settings,
+        )
+        if fernet is not None
+        else None,
     )
     from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
 

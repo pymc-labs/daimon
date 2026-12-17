@@ -34,7 +34,6 @@ from daimon.core.billing import BillingConfig
 from daimon.core.capability_tools import CAPABILITY_TOOLS
 from daimon.core.config import Settings
 from daimon.core.connections.calls import CallDeps
-from daimon.core.connections.deps import build as build_deps
 from daimon.core.errors import BootstrapError
 from daimon.core.features.deployment import in_workspace
 from daimon.core.features.registry import FEATURES
@@ -179,10 +178,6 @@ def mount_hub_apps(
     kv_store, hub_kv = build_hub_kv_base(
         database_url=asyncpg_dsn(str(settings.database.url)), fernet=fernet
     )
-    # Connections are on the Discord hub only; one listing cache serves every request.
-    connections = build_deps(
-        sessions=sessionmaker, client=runtime.client, fernet=fernet, settings=settings
-    )
     sub_apps: list[Starlette] = []
     mounted: list[str] = []
     for platform, provider in _providers(
@@ -197,7 +192,8 @@ def mount_hub_apps(
             runtime=runtime,
             auth=provider,
             billing_config=billing_config,
-            connections=connections if platform == "discord" else None,
+            # Connections are on the Discord hub only.
+            connections=runtime.connections if platform == "discord" else None,
         )
         sub_app = mcp.http_app(path=HUB_MCP_PATH, stateless_http=True, json_response=True)
         for route in provider.get_well_known_routes(mcp_path=HUB_MCP_PATH):
