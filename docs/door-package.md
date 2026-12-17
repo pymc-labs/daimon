@@ -18,7 +18,7 @@ pip install "daimon-door @ git+https://github.com/pymc-labs/daimon@<commit>#subd
 
 ## What it checks
 
-- **The token, on every request.** Its exact header, the key by its `kid`, with two keys held
+- **The token, on every MCP request.** Its exact header, the key by its `kid`, with two keys held
   during a rotation. The exact claims of its route, the issuer, your server's name and your
   workspace, and a lifetime of more than 0 and at most 120 seconds. Each token id is accepted
   once. Only a tool call's token signs a document's hash.
@@ -28,7 +28,8 @@ pip install "daimon-door @ git+https://github.com/pymc-labs/daimon@<commit>#subd
 - **The operation.** A read runs only a tool you list as a read. A write runs only on a card a
   person pressed for exactly this call, and then on the approved arguments, never on the call's
   own.
-- **The erasure request.** Its token, its body and its operation must agree.
+- **The erasure request**, with `door.erasure` alone. Its token, its body and its operation must
+  agree.
 
 ## Use it
 
@@ -40,9 +41,11 @@ door = Door(
     reads={"search_notes"}, writes={"add_note"},
 )
 
-identity = await door.token(authorization, message["method"])  # every request: 401 on Refused
+identity = await door.token(authorization, message["method"])  # every MCP request: 401 on Refused
 call = door.call(identity, message["params"])                  # every tools/call
 result = TOOLS[call.tool](call.document, call.arguments)
+
+erasure = await door.erasure(authorization, body)  # the erasure route only, alone: 401 on Refused
 ```
 
 `public_key_text` is what `daimon mcp identity-public-key` prints. `workspace` is the one chat

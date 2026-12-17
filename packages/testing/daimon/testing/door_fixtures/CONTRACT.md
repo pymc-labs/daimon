@@ -12,8 +12,9 @@ audience document version 2, and what a server does with it. They say who does e
   document, the operation, a write's approval and the erasure request's token and body. Its
   tests and the examples in this folder (section 9) replay these checks through it.
 - **The server must do it.** Everything else is the server's own, and the package neither does
-  it nor can tell whether it is done: calling the package on every request and answering each
-  refusal as section 4 says, keeping spent token ids in one shared store, reading only the
+  it nor can tell whether it is done: calling the package on every request (`Door.token` on
+  every MCP request, `Door.erasure` alone on an erasure request) and answering each refusal as
+  sections 4 and 8 say, keeping spent token ids in one shared store, reading only the
   history the document lists, what a Space's settings open, what a tool does, never repeating a
   write, and finding, removing and remembering erased people. Each such rule below says "the
   server".
@@ -41,8 +42,9 @@ package:
 ```python
 door = Door("acme-records", public_keys, workspace="discord:<guild id>",
             spent=spent_ids, reads={"records_search"}, writes={"records_add"})
-identity = await door.token(request.headers["authorization"], message["method"])  # every request
+identity = await door.token(request.headers["authorization"], message["method"])  # every MCP request
 call = door.call(identity, message["params"])                                     # every tools/call
+erasure = await door.erasure(request.headers["authorization"], body)  # erasure route only, alone
 ```
 
 `call.document` is the verified document and `call.arguments` what the tool runs on. Each
@@ -52,10 +54,12 @@ and run a tool only on a `Call` the package returned.
 
 ## 2. The token
 
-An EdDSA JWT in `Authorization: Bearer ...` on every HTTP request Daimon makes to the server,
-`initialize`, `notifications/initialized` and `tools/list` included. The package checks it for
-the request's JSON-RPC method and spends its `jti` (`Door.token`), and the server must call it
-on EVERY request, never only on `tools/call`.
+An EdDSA JWT in `Authorization: Bearer ...` on every HTTP request Daimon makes to the server.
+On the MCP route, `initialize`, `notifications/initialized` and `tools/list` included, the
+package checks it for the request's JSON-RPC method and spends its `jti` (`Door.token`), and the
+server must call it on EVERY MCP request, never only on `tools/call`. On the erasure route the
+server calls `Door.erasure` alone (section 8), never `Door.token`: each refuses the other
+route's token (`other_route`).
 
 **Header.** Exactly `{"alg":"EdDSA","typ":"JWT","kid":<key id>}`, read as strict JSON: another
 `alg` or `typ`, another field, or a `kid` that is not a string refuses the token (`bad_token`).
@@ -252,8 +256,9 @@ Each of these is the server's to keep; the package's checks are those of section
 
 `POST <origin of the server's url>/daimon/v1/erasure`, with a token for the erasure route
 (section 2): `op` is `preview` or `erase` and `body_sha` the base64url SHA-256 of the exact body
-bytes. `Door.erasure(credential, body)` checks the token, that `body_sha` matches the body and
-that the token and the body name the same `op`, then reads the body:
+bytes. `Door.erasure(credential, body)`, the one call the server makes on this route, checks the
+token, that `body_sha` matches the body and that the token and the body name the same `op`, then
+reads the body:
 
 ```json
 {"v":1,"op":"preview","request_id":"<uuid>",
