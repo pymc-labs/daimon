@@ -1,7 +1,7 @@
 """The skill loader: what a conversation whose skills are Dynamic reads them through.
 
-Serves only the calling session's own `loadable_skills`, read off the caller's live thread
-session that its signed grant (`chat_session_id`) names (`recorded_loadable_skills`).
+Serves only the calling session's own `loadable_skills`, read off the live thread session of
+the caller's running turn whose signed grant (`chat_session_id`) it carries (`session_skills`).
 Everything else is refused, so with no feature at Dynamic every call refuses, and
 `CapabilityGateMiddleware` shows the tools only to a session that has such skills.
 """
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools._channel_policy import list_running_origins
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.core.agent_skill_files import MAX_EDIT_BYTES
 from daimon.core.mux_backend import resource_scope
@@ -19,9 +20,9 @@ from daimon.core.skill_loading import (
     fetch_loadable_skill,
     fetch_loadable_skills,
     fetch_skill_files,
-    recorded_loadable_skills,
     servable_text,
 )
+from daimon.core.stores.thread_sessions import get_live_thread_session
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from mux.contracts.ids import Scope
@@ -31,13 +32,21 @@ _UNSERVABLE = f"can't be loaded: binary or over {MAX_EDIT_BYTES:,} bytes"
 
 
 async def session_skills(runtime: McpRuntime, auth: AuthIdentity) -> tuple[tuple[str, str], ...]:
-    """The calling session's loadable skills; empty when the call is not from one."""
-    return await recorded_loadable_skills(
-        runtime.session_factory,
-        tenant_id=auth.tenant_id,
-        account_id=auth.account_id,
-        chat_session_id=auth.chat_session_id,
-    )
+    """The calling session's loadable skills; empty when the call is not from one. Read by the
+    indexed caller lookup of each running turn, the grant compared here."""
+    for origin in await list_running_origins(runtime, auth):
+        async with runtime.session_factory() as session:
+            live = await get_live_thread_session(
+                session,
+                tenant_id=auth.tenant_id,
+                platform=origin.platform,
+                thread_id=origin.session_thread_id,
+                account_id=auth.account_id,
+            )
+        config = None if live is None else live.effective_config
+        if config is not None and config.chat_session_id == auth.chat_session_id:
+            return config.loadable_skills
+    return ()
 
 
 def _scope(auth: AuthIdentity) -> Scope:

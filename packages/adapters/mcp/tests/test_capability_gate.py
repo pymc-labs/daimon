@@ -17,11 +17,13 @@ import mcp.types as mt
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.middleware import capability_gate
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware, caller_places
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.adapters.mcp.tools._pageless import WATCH_TOOLS
 from daimon.adapters.mcp.tools._web_url import tenant_links
+from daimon.adapters.mcp.tools.skill_loading import session_skills
 from daimon.core.agent_chat_requester import UNREAD, record_driver
 from daimon.core.agent_skill_files import MAX_EDIT_BYTES
 from daimon.core.capability_tools import CAPABILITY_TOOLS
@@ -599,6 +601,9 @@ async def test_self_knowledge_tools_follow_the_feature_for_every_caller(
     assert not chat_after & SELF_KNOWLEDGE_TOOLS, "behind search: a pinned catalogue keeps"
 
 
+_LOADER_AGENT = "agent_loader"
+
+
 async def _live_session(
     sessionmaker: async_sessionmaker[AsyncSession],
     tenant_id: uuid.UUID,
@@ -606,7 +611,8 @@ async def _live_session(
     grant: str,
     loadable: tuple[tuple[str, str], ...],
 ) -> None:
-    """A live chat session whose Daimon credential signs `grant`, recording `loadable`."""
+    """A live chat session with a running turn whose Daimon credential signs `grant`,
+    recording `loadable`."""
     fields = ("ma_agent_id", "model_id", "system_sha256", "skills_sha256", "environment_id")
     config = SessionSnapshot.model_validate(
         {
@@ -618,20 +624,44 @@ async def _live_session(
             "loadable_skills": loadable,
         }
     )
+    thread = str(uuid.uuid4())
+    now = datetime.now(UTC)
     async with sessionmaker() as session, session.begin():
         await create_thread_session(
             session,
             tenant_id=tenant_id,
             platform="discord",
-            thread_id=str(uuid.uuid4()),
+            thread_id=thread,
             account_id=account_id,
             ma_session_id=f"sess_{grant}",
             effective_config=config,
         )
+        await create_origin(
+            session,
+            tenant_id=tenant_id,
+            account_id=account_id,
+            platform="discord",
+            parent_channel_id=thread,
+            thread_id=thread,
+            responder_ma_agent_id=_LOADER_AGENT,
+            responder_name="daimon",
+            configuration_target_ma_agent_id=None,
+            configuration_target_name=None,
+            role=Role.USER,
+            expires_at=now + timedelta(minutes=5),
+            now=now,
+            sender_foreign=False,
+            shared_channel=False,
+            chat_session_id=grant,
+        )
 
 
 def _chat(
-    monkeypatch: pytest.MonkeyPatch, tenant_id: uuid.UUID, account: uuid.UUID, grant: str
+    monkeypatch: pytest.MonkeyPatch,
+    tenant_id: uuid.UUID,
+    account: uuid.UUID,
+    grant: str,
+    **claims: object,
 ) -> None:
     """Call as `account`'s chat credential for the session that `grant` names."""
     _as(
@@ -639,23 +669,35 @@ def _chat(
         tenant_id,
         sub=str(account),
         platform="discord",
-        chat_agent_id=str(uuid.uuid4()),
+        chat_agent_id=str(derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=_LOADER_AGENT)),
         chat_session_id=grant,
+        **claims,
     )
 
 
 async def test_the_skill_loader_follows_the_calling_sessions_recorded_skills(
     sessionmaker: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Inert and fail-closed: only a session that recorded skills to load finds the loader by
-    search; a Dynamic value at the place alone shows nothing, every other call refuses, and no
-    tool list ever changes."""
+    """Inert and fail-closed: with nothing Dynamic, search reads no session; only a session
+    that recorded skills to load finds the loader by search; a Dynamic value at the place
+    alone shows nothing, every other call refuses, and no tool list ever changes."""
     mcp = await _app(sessionmaker)
     tenant_id, account = await _tenant_and_account(sessionmaker)
     await _live_session(sessionmaker, tenant_id, account, "grant-a", (("skill_a", "1"),))
     await _live_session(sessionmaker, tenant_id, account, "grant-none", ())
-    await _set(sessionmaker, tenant_id, "channel_skills", "dynamic")
     search = {"query": "load_skill loadable skills this conversation loads only when needed"}
+    reads: list[str | None] = []
+
+    async def counted(runtime: McpRuntime, auth: AuthIdentity) -> tuple[tuple[str, str], ...]:
+        reads.append(auth.chat_session_id)
+        return await session_skills(runtime, auth)
+
+    monkeypatch.setattr(capability_gate, "session_skills", counted)
+    _chat(monkeypatch, tenant_id, account, "grant-a")
+    async with Client(mcp) as client:
+        inert = str(await client.call_tool("search_tools", search))
+    assert "load_skill" not in inert and not reads, "nothing Dynamic: search reads no session"
+    await _set(sessionmaker, tenant_id, "channel_skills", "dynamic")
     load: dict[str, object] = {"name": "load_skill", "arguments": {"name": "pdf"}}
     seen: dict[str, tuple[str, str, set[str]]] = {}
     for grant in ("grant-a", "grant-none", "grant-unknown"):
@@ -711,9 +753,7 @@ async def test_the_loader_serves_only_the_calling_sessions_skills(
     monkeypatch.setattr(tools, "fetch_skill_files", files)
 
     async def call(grant: str, sub: uuid.UUID, name: str, **claims: object) -> str:
-        _chat(monkeypatch, tenant_id, sub, grant)
-        if claims:
-            _as(monkeypatch, tenant_id, sub=str(sub), chat_session_id=grant, **claims)
+        _chat(monkeypatch, tenant_id, sub, grant, **claims)
         async with Client(mcp) as client:
             try:
                 return str(await client.call_tool("load_skill", {"name": name}))
@@ -729,10 +769,8 @@ async def test_the_loader_serves_only_the_calling_sessions_skills(
     assert (await call("grant-a", account, "Secret")).startswith("refused"), "another session's"
     assert (await call("grant-a", account, "skill_b")).startswith("refused"), "by id neither"
     assert "no skills to load" in await call("grant-a", other, "Report"), "another account"
-    docs = (Path(__file__).parents[4] / "docs/how-daimon-works.md").read_text()
     described = {t.name: t.description for t in await mcp.local_provider.list_tools()}
-    for where, text in (("load_skill", described["load_skill"] or ""), ("docs", docs)):
-        assert f"{MAX_EDIT_BYTES:,}" in text, f"{where} states the size limit"
+    assert f"{MAX_EDIT_BYTES:,}" in (described["load_skill"] or ""), "it states the size limit"
 
 
 _UNREADABLE = "Couldn't check whether this tool is turned on here. Nothing was done. Try again."

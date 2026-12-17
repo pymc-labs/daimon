@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_skill_files import MAX_EDIT_BYTES
 from daimon.core.config import McpSettings
 from daimon.core.features.model_input import SessionToolset
 from daimon.core.features.registry import BACKEND_NAMES, DYNAMIC, DYNAMIC_KEYS, FEATURES
@@ -88,3 +90,8 @@ def test_a_session_without_the_loader_attaches_dynamic_skills_as_on() -> None:
     identity = SessionIdentity(values, dynamic_skills=frozenset({"skill_x"}))
     assert identity.agent_skills == "all", "no loader: the agent's own attach"
     assert not identity.loadable_skills((), (), frozenset()), "and nothing is loadable"
+
+
+def test_the_docs_state_what_the_loader_can_load() -> None:
+    docs = (Path(__file__).parents[2] / "docs/how-daimon-works.md").read_text()
+    assert f"{MAX_EDIT_BYTES:,} bytes" in docs, "the docs state the loader's size limit"

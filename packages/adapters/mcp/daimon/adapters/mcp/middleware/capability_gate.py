@@ -36,7 +36,7 @@ from daimon.core.anthropic_guard import anthropic_disabled
 from daimon.core.config import Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.features.deployment import in_workspace
-from daimon.core.features.registry import FEATURES
+from daimon.core.features.registry import DYNAMIC, DYNAMIC_KEYS, FEATURES
 from daimon.core.features.snapshot import FeaturePlace, resolve_features, server_setup_met
 from daimon.core.features.surface import ask_to_turn_on
 from daimon.core.features.tool_gate import (
@@ -463,15 +463,22 @@ class CapabilityGateMiddleware(Middleware):
             places = await caller_places(self._runtime, auth, None)
             found = [
                 await resolve_features(
-                    self._runtime.session_factory, self._runtime.settings, place, keys=GATED_KEYS
+                    self._runtime.session_factory,
+                    self._runtime.settings,
+                    place,
+                    keys=(*GATED_KEYS, *DYNAMIC_KEYS),
                 )
                 for place in places
             ]
         except Exception:  # named boundary: the list stays whole; every call is still checked
             log.warning("capability_gate.list_read_failed", exc_info=True)
             found = []
-        if not await _loads_skills(self._runtime, auth):
-            # Only a session with skills left to load sees the loader (`tools/skill_loading.py`).
+        dynamic = any(place.get(key).value == DYNAMIC for place in found for key in DYNAMIC_KEYS)
+        # Only a session with skills left to load sees the loader (`tools/skill_loading.py`),
+        # and its session is read only where a skill feature is Dynamic now. So a conversation
+        # started under Dynamic whose place later leaves it no longer finds the loader by
+        # search, but a direct call still serves its recorded skills.
+        if not dynamic or not await _loads_skills(self._runtime, auth):
             tools = [t for t in tools if t.name not in SKILL_LOADER_TOOLS]
         # Where pages are absent or off, the watch tools never name pages, and off Discord
         # they are gone, as without pages.

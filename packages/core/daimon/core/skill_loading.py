@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+from contextlib import aclosing
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final
 
@@ -18,7 +19,6 @@ import structlog
 from daimon.core.mux_compat import download_skill_version, list_skill_versions
 from daimon.core.skills.ingest import SkillIngestError, retained_archive_files
 from daimon.core.stores.agent_daimon_tools import enabled_daimon_tools
-from daimon.core.stores.thread_sessions import get_live_session_by_grant
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from mux.contracts.errors import ScopeViolation
 from mux.errors import ProviderError
@@ -34,7 +34,6 @@ if TYPE_CHECKING:
     from daimon.core.features.session_identity import SessionIdentity
     from daimon.core.turn.admission import Admission
     from mux.contracts.ids import Scope
-    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
@@ -95,25 +94,6 @@ def session_identity(admission: Admission, mcp: McpSettings | None) -> SessionId
     return replace(admission.identity, loads_skills=reaches)
 
 
-async def recorded_loadable_skills(
-    factory: async_sessionmaker[AsyncSession],
-    *,
-    tenant_id: uuid.UUID,
-    account_id: uuid.UUID | None,
-    chat_session_id: str | None,
-) -> tuple[tuple[str, str], ...]:
-    """The loadable skills recorded on the caller's live session that `chat_session_id` names;
-    empty for any other caller. What the loader serves and shows itself for."""
-    if account_id is None or chat_session_id is None:
-        return ()
-    async with factory() as session:
-        row = await get_live_session_by_grant(
-            session, tenant_id=tenant_id, account_id=account_id, chat_session_id=chat_session_id
-        )
-    config = None if row is None else row.effective_config
-    return () if config is None else config.loadable_skills
-
-
 async def fetch_loadable_skill(
     client: AsyncAnthropic, scope: Scope, skill_id: str, version: str
 ) -> LoadableSkill:
@@ -126,13 +106,13 @@ async def fetch_loadable_skill(
     latest = version == "latest"
     held: list[VersionListResponse] = []
     try:
-        async for row in list_skill_versions(
-            client, skill_id, limit=100 if latest else None, scope=scope
-        ):
-            if latest or row.version == version:
-                held.append(row)
-            if held and not latest:
-                break
+        rows = list_skill_versions(client, skill_id, limit=100 if latest else None, scope=scope)
+        async with aclosing(rows):
+            async for row in rows:
+                if latest or row.version == version:
+                    held.append(row)
+                if held and not latest:
+                    break
     except _UNREADABLE as exc:
         raise SkillUnreadable(skill_id) from exc
     if not held:
