@@ -410,7 +410,7 @@ async def _decide_on(
         None if caller.person is None else Person(caller.person, discord),
         _open_spaces(facts, found),
         _history(found),
-        spaces.signed_room_of(facts, call),
+        spaces.signed_room_of(found),
         _readers(caller, found),
         _own(facts, caller, discord, found),
         await _restrictions(session, place.decided(found), workspace, operation),

@@ -28,10 +28,17 @@ from daimon.core.mcp_identity import (
     routine_destination_key,
     routine_revision,
 )
+from daimon.core.spaces import from_yaml_spaces
 from daimon.core.stores import audience_facts as audience_facts_store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.audience_facts import StoredRoom, publish_facts
-from daimon.core.stores.discord_raw_facts import Channel, Member, RawFacts, replace_raw_facts
+from daimon.core.stores.discord_raw_facts import (
+    Channel,
+    Member,
+    Overwrite,
+    RawFacts,
+    replace_raw_facts,
+)
 from daimon.core.stores.domain import FeatureTarget, TurnOriginRow
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import get_routine
@@ -445,6 +452,18 @@ GUILD = RawFacts(
     (Channel("chan-1", 0, None, "general"),),
     (Member("user-1", ("guild-1", "team-role")),),
 )
+#: guild-1 where role 710, Space `north`'s member role, is held by user-1 and user-2, who
+#: both view `chan-1`; in `NARROW_NORTH` user-2 is kept out of it.
+NORTH = RawFacts(
+    "guild-1",
+    "owner-1",
+    {"guild-1": 0, "710": VR},
+    (Channel("chan-1", 0, None, "general"),),
+    (Member("user-1", ("guild-1", "710")), Member("user-2", ("guild-1", "710"))),
+)
+NARROW_NORTH = dataclasses.replace(
+    NORTH, channels=(Channel("chan-1", 0, None, "general", (Overwrite(1, "user-2", 0, VR),)),)
+)
 
 
 async def _spaces(
@@ -454,9 +473,10 @@ async def _spaces(
     *,
     fresh: dt.timedelta = dt.timedelta(hours=1),
     room: RoomFacts = TEAM,
+    guild: RawFacts = GUILD,
 ) -> None:
-    """The room facts of `chan-1` (`room`), Discord's own facts of the guild, and the
-    workspace's `spaces` switch."""
+    """The room facts of `chan-1` (`room`), Discord's own facts of the guild (`guild`), and
+    the workspace's `spaces` switch."""
     now = dt.datetime.now(dt.UTC)
     async with factory() as db, db.begin():
         generation = await publish_facts(
@@ -464,7 +484,7 @@ async def _spaces(
             fresh_until=now + fresh,
         )  # fmt: skip
         await replace_raw_facts(
-            db, tenant_id=person.tenant_id, facts=GUILD, generation=generation, now=now
+            db, tenant_id=person.tenant_id, facts=guild, generation=generation, now=now
         )
         if switch is not None:
             await set_feature_value(
@@ -868,11 +888,14 @@ async def test_a_run_whose_routine_now_posts_elsewhere_signs_no_routine_claim(
     )
 
 
+@pytest.mark.parametrize("spaces", ["off", "on"])
 async def test_a_thread_opened_for_the_answer_signs_the_message_channel_and_the_threads_kind(
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_session_factory: async_sessionmaker[AsyncSession], spaces: str
 ) -> None:
-    """A mention in chan-1 answered in a new public thread-1: `channel` stays chan-1, where
-    the server fetches the message, and `room` judges thread-1, which reads as chan-1."""
+    """A mention in chan-1 answered in a new public thread-1 that no facts hold yet:
+    `channel` stays chan-1, where the server fetches the message, and `room` judges thread-1,
+    which reads as chan-1. With Spaces On, chan-1 is narrow where a Space member cannot view
+    it; a private thread the facts do not hold is not known, so it is `contained`."""
     person = await _person(db_session_factory)
     token, _ = await _chat_session(db_session_factory, person, "thread-1", message="m-1")
     async with db_session_factory() as db, db.begin():
@@ -882,12 +905,24 @@ async def test_a_thread_opened_for_the_answer_signs_the_message_channel_and_the_
                 " WHERE thread_id = 'thread-1'"
             )
         )
-    for facts, room in ((TEAM, "team"), (NARROW, "narrow")):
-        await _facts(db_session_factory, person, {"chan-1": facts})
+        if spaces == "on":
+            policy = from_yaml_spaces({"north": {"member_roles": ["710"]}})
+            await set_access_policy(
+                db, tenant_id=person.tenant_id, policy=TenantAccessPolicy.model_validate(policy)
+            )
+    for facts, guild, room in ((TEAM, NORTH, "team"), (NARROW, NARROW_NORTH, "narrow")):
+        if spaces == "on":
+            await _spaces(db_session_factory, person, "on" if room == "team" else None, guild=guild)
+        else:
+            await _facts(db_session_factory, person, {"chan-1": facts})
         claims = await _claims_of(db_session_factory, token, SERVER)
         assert (claims["channel"], claims["msg"], claims["room"]) == ("chan-1", "m-1", room), (
             "the message's channel, with the kind of the thread the answer goes to"
         )
+    if spaces == "on":
+        async with db_session_factory() as db, db.begin():
+            await db.execute(text("UPDATE turn_origins SET public_thread = false"))
+        assert (await _claims_of(db_session_factory, token, SERVER))["room"] == "contained"
 
 
 async def test_a_routine_reads_a_public_thread_with_no_fact_as_narrow_where_a_turn_reads_its_parent(
