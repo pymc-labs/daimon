@@ -137,6 +137,16 @@ def _unpriced(usage: UsageObservation, price: ProviderPrice) -> str | None:
     return None
 
 
+def selfhosted_cost(
+    usage: UsageObservation, price: ProviderPrice, *, infrastructure_usd: Decimal
+) -> Decimal | None:
+    """One request's bill at a frozen price, as a turn's is settled; None, never billed,
+    while the price cannot bound it (a side call has no later settlement)."""
+    if _unpriced(usage, price) is not None:
+        return None
+    return provider_cost_of(usage, price, infrastructure_usd=infrastructure_usd)
+
+
 def _admitted_model(identity: _SelfhostedBillingIdentity) -> ModelRef:
     return ModelRef(provider="selfhosted", id=identity.model_id)
 

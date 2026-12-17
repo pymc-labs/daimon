@@ -84,12 +84,14 @@ async def record(
     paid_web_searches: int = 0,
     workflow_run_id: uuid.UUID | None = None,
     workflow_step_id: uuid.UUID | None = None,
+    settled_usd: Decimal | None = None,
 ) -> bool:
     """Insert one usage row idempotently on (managed_session_id, event_id); True if new.
 
     `agent_id` is the agent whose turn or tool call spent it; None when unknown.
     `workflow_run_id`/`workflow_step_id` tag a workflow lane's model call.
-    `paid_web_searches` is the row's billed searches, none of them free."""
+    `paid_web_searches` is the row's billed searches, none of them free. `settled_usd` as in
+    `project_revision`."""
     if observation is not None:
         if model_usage is not None:
             raise ValueError("supply either an observation or legacy usage")
@@ -114,6 +116,7 @@ async def record(
             paid_web_searches=paid_web_searches,
             workflow_run_id=workflow_run_id,
             workflow_step_id=workflow_step_id,
+            settled_usd=settled_usd,
         )
         .on_conflict_do_nothing(
             index_elements=["managed_session_id", "event_id"],

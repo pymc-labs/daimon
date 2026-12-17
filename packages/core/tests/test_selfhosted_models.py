@@ -16,9 +16,11 @@ from daimon.core.config import Settings
 from daimon.core.selfhosted_models import (
     CATALOG_TTL,
     REFRESH_AFTER,
+    SelfhostedSideCalls,
     catalog_row,
     default_model,
     load_model_offer,
+    load_side_calls,
     load_turn_setup,
     pickable_models,
     refresh_catalog,
@@ -29,6 +31,8 @@ from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import SelfHostedSetupRow
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.testing.factories import make_tenant
+from mux.contracts.errors import UnsupportedCapability
+from mux.contracts.ids import Scope
 from mux.drivers.selfhosted.wire import ModelEntry
 from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -36,6 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 NOW = datetime(2026, 12, 17, 12, tzinfo=UTC)
 TOKEN_VAR = "DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY"
 ENVIRON = {TOKEN_VAR: "harness-token"}
+SCOPE = Scope.legacy_host_authorized(call_site="test")
 
 # Rates cut from a public gateway model list, per million tokens.
 ASTRA: dict[str, Any] = {
@@ -410,3 +415,51 @@ async def test_a_keyless_tenant_with_a_setup_defaults_to_its_selfhosted_model(
     ), "new agents get the setup's default"
     with pytest.raises(NoKeyedProvider):
         await keyless_model(db_session_factory, bare.id)
+
+
+async def test_side_calls_use_the_tenants_own_setup_harness_and_price(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """The side-call model, else the default, at the tenant's own frozen price and harness."""
+    mine, theirs = (
+        await _setup(db_session),
+        await _setup(db_session),
+    )
+    bare = await make_tenant(db_session)
+    await db_session.commit()
+    for setup, astra in ((mine, ASTRA), (theirs, _entry(ASTRA, input="0.01"))):
+        async with FakeHarness([astra, FLASH]).client() as http:
+            await refresh_catalog(db_session_factory, setup, http=http, environ=ENVIRON, now=NOW)
+    seen: list[httpx.Request] = []
+
+    def harness(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"protocol": "daimon-harness/0", "version": "t"})
+
+    async def side_calls(tenant_id: uuid.UUID) -> SelfhostedSideCalls | None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(harness)) as http:
+            calls = await load_side_calls(
+                db_session_factory, tenant_id, settings=None, http=http, now=NOW, environ=ENVIRON
+            )
+            if calls is not None:
+                with pytest.raises(UnsupportedCapability):
+                    await calls.completions.complete(SCOPE, calls.price.model, "", "hi", 8)
+            return calls
+
+    default = await side_calls(mine.tenant_id)
+    assert default is not None and default.price.model == FLASH["id"], "no side model: default"
+    assert seen[0].url.host == "harness.example", "its own harness, with its own token"
+    assert seen[0].headers["Authorization"] == "Bearer harness-token"
+    await selfhosted_catalog.upsert_setup(
+        db_session, mine.model_copy(update={"side_call_model": ASTRA["id"]})
+    )
+    await db_session.commit()
+    chosen = await side_calls(mine.tenant_id)
+    assert chosen is not None and chosen.price.model == ASTRA["id"]
+    assert chosen.price.input == Decimal(8), "my price, not another tenant's for the same id"
+    await selfhosted_catalog.upsert_setup(
+        db_session, mine.model_copy(update={"side_call_model": "openrouter/unknown"})
+    )
+    await db_session.commit()
+    assert await side_calls(mine.tenant_id) is None, "a side model not offered: no side calls"
+    assert await side_calls(bare.id) is None, "no setup, no side calls"

@@ -9,9 +9,11 @@ is admitted.
 
 from __future__ import annotations
 
+import os
 import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -32,9 +34,10 @@ from daimon.core.stores.domain import (
     TenantBackendPolicy,
 )
 from daimon.core.turn.errors import AdmissionDenied
+from mux.contracts.completions import Completions
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
-from mux.drivers.selfhosted import DirectTransport, HarnessConfig
+from mux.drivers.selfhosted import DirectTransport, HarnessConfig, SelfHostedCompletions
 from mux.drivers.selfhosted.wire import HealthResponse, ModelEntry, ModelsResponse
 from mux.errors import ProviderError
 from mux.profiles import selectable_models, valid_model_id
@@ -53,6 +56,7 @@ TOKEN_PREFIX = "DAIMON_SELFHOSTED__HARNESS_TOKEN_"
 _INPUT_KINDS = frozenset({"text", "image", "file", "audio", "video"})
 _INT_MAX = 2**31 - 1
 _MAX_RATE = Decimal(10**6)
+_SIDE_CALL_TIMEOUT_S = 30.0
 
 
 class CatalogRefreshFailed(DaimonError):
@@ -469,3 +473,70 @@ def offered_model(offer: ModelOffer, backend: Provider, model: str | None) -> st
     if picked is None or picked not in pickable_models(offer, backend):
         raise AgentBackendRefused("model_not_selectable")
     return picked
+
+
+@dataclass(frozen=True, slots=True)
+class SelfhostedSideCalls:
+    """A self-hosted tenant's side calls (titles, the classifier, owner notices): its own
+    harness, and the side-call model's price frozen as a turn's is at admission."""
+
+    completions: Completions
+    price: ProviderPrice
+    infrastructure_usd: Decimal
+
+
+async def load_side_calls(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    *,
+    settings: Settings | None,
+    http: httpx.AsyncClient,
+    now: datetime,
+    environ: Mapping[str, str] = os.environ,
+) -> SelfhostedSideCalls | None:
+    """The tenant's side calls on its setup's side-call model (else its default), or None
+    when that model is not offered or the harness cannot be reached safely."""
+    from daimon.core.selfhosted_usage import SelfhostedTariff
+
+    async with sessions() as session:
+        offer = (await load_model_offer(session, tenant_id, settings=settings, now=now)).selfhosted
+    if offer is None:
+        return None
+    model = offer.get(offer.setup.side_call_model or offer.setup.default_model)
+    if model is None:
+        log.info("selfhosted.side_calls_unavailable", tenant_id=str(tenant_id), reason="model")
+        return None
+    try:
+        transport = await _harness(sessions, offer.setup, http, environ)
+    except CatalogRefreshFailed as failed:
+        log.warning(
+            "selfhosted.side_calls_unavailable", tenant_id=str(tenant_id), reason=failed.reason
+        )
+        return None
+    return SelfhostedSideCalls(
+        completions=SelfHostedCompletions(transport),
+        price=SelfhostedTariff.offered(model, offer.setup).price(admitted_on=now.date()),
+        infrastructure_usd=offer.setup.infrastructure_usd,
+    )
+
+
+def _side_call_http() -> httpx.AsyncClient:
+    return httpx.AsyncClient(timeout=_SIDE_CALL_TIMEOUT_S)
+
+
+@asynccontextmanager
+async def open_side_calls(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    provider: Provider | None,
+    *,
+    settings: Settings | None,
+) -> AsyncIterator[SelfhostedSideCalls | None]:
+    """`load_side_calls` for a thread on `provider`, open for the block; None off self-hosted."""
+    if provider != _SELFHOSTED:
+        yield None
+        return
+    async with _side_call_http() as http:
+        yield await load_side_calls(
+            sessions, tenant_id, settings=settings, http=http, now=datetime.now(UTC)
+        )
