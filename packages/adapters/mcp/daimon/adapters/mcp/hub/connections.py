@@ -373,7 +373,7 @@ class ConnectionsHub:
                 how = (
                     f"open {link}, then ask again"
                     if link
-                    else "an admin has to finish setting up sign-in"
+                    else "whoever runs Daimon has to finish setting up sign-in"
                 )
                 return f"{head}: sign in first; {how}."
             if isinstance(outcome, Refused):
