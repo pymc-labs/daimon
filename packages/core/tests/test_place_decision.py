@@ -780,10 +780,13 @@ def _reads() -> set[asyncio.Task[None]]:
 
 
 async def _settled() -> None:
-    """Every read the caller stopped waiting for has ended by itself."""
-    if _reads():
-        await asyncio.wait(_reads(), timeout=5)
+    """Every read the caller stopped waiting for has ended by itself, and none of them
+    raised: a read's failures are its caller's or logged, never left to the loop."""
+    reads = _reads()
+    if reads:
+        await asyncio.wait(reads, timeout=5)
     assert not _reads(), "a read never ended"
+    assert [t.exception() for t in reads if not t.cancelled() and t.exception()] == []
 
 
 @pytest.mark.parametrize(
