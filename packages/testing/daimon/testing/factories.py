@@ -39,6 +39,7 @@ from daimon.core._models import (
     UsageEvent,
 )
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.channel_budget_notice import BudgetAlert
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.scope import TenantConfigRow, TenantScopeRef
@@ -48,6 +49,7 @@ from daimon.core.stores import (
     routines,
     scoped_config_read,
     scoped_config_write,
+    selfhosted_memory,
     slack_user_tokens,
     thread_sessions,
     usage_events,
@@ -91,6 +93,7 @@ from daimon.core.stores.tenant_ledger import insert_entry
 from daimon.core.stores.web_people import upsert_member
 from daimon.core.wizard.spec import Option, Step, StepKind, WizardSpec
 from daimon.core.wizard.state import new_short_id
+from mux.contracts.config import BackendConfig
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -673,6 +676,30 @@ async def make_agent_memory_store(
     orm = await session.get(AgentMemoryStore, (tenant.id, agent_id))
     assert orm is not None, "insert_memory_store must leave a resolvable binding row"
     return AgentMemoryStoreRow.model_validate(orm, from_attributes=True)
+
+
+async def make_selfhosted_channel_memory(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_id: str,
+    agent_id: uuid.UUID,
+    files: dict[str, str],
+) -> None:
+    """Pin the channel to the self-hosted backend and give the agent Daimon-kept shared memory."""
+    await set_channel_backend(
+        session,
+        channel_ref(tenant_id, platform, channel_id),
+        BackendConfig(backend="selfhosted", profile="selfhosted.loop", model="gpt-6-luna"),
+    )
+    store_id = await selfhosted_memory.ensure_store(
+        session, tenant_id=tenant_id, agent_id=agent_id, scope=selfhosted_memory.SHARED_SCOPE
+    )
+    for path, content in files.items():
+        await selfhosted_memory.create_memory(
+            session, tenant_id=tenant_id, store_id=store_id, path=path, content=content
+        )
 
 
 async def make_thread_session(

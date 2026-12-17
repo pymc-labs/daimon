@@ -65,6 +65,7 @@ from mux.profiles.anthropic import (
 )
 from mux.profiles.gemini import INLINE_REUSE
 from mux.profiles.openai import PERSISTENT_WORKSPACE
+from mux.profiles.selfhosted import LOOP
 from mux.state.operations import request_digest
 from pydantic import (
     AfterValidator,
@@ -1397,12 +1398,12 @@ def memory_mount_retained(source: BackendAgent, resources: tuple[ResourceBinding
 
 
 def host_memory_represented(target: AgentSpec | None) -> bool:
-    """Whether an OpenAI or Gemini target reaches the agent's memory stores through
-    Daimon's own memory tools (`daimon.core.host_memory`), all executable. Self-hosted
-    turns never call Anthropic, so their memory stays a declared drop."""
+    """Whether an OpenAI, Gemini or self-hosted target reaches memory through Daimon's own
+    memory tools (`daimon.core.host_memory`), all executable. A self-hosted turn's stores
+    are Daimon's own, apart from the source's (`tests/parity`)."""
     from daimon.core.host_memory import HOST_MEMORY_TOOLS
 
-    if target is None or target.model.provider not in DAIMON_RECORD_PROVIDERS:
+    if target is None or target.model.provider not in (*DAIMON_RECORD_PROVIDERS, LOOP.provider):
         return False
     allowed = next(
         (

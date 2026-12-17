@@ -32,7 +32,7 @@ replacement (system prompt, skills, memory). ``provision``: on the agent's next 
 Category = Literal["model_input", "chat", "capabilities", "web", "limits", "guardrails"]
 Requirement = Literal[
     "platform_adapter",
-    "anthropic_key",
+    "memory_store",
     "compute_setup",
     "notebook_host",
     "report_host",
@@ -46,6 +46,7 @@ Requirement = Literal[
     "artifact_workspace",
 ]
 """``platform_adapter``: the chat platform's adapter is set up in this deployment.
+``memory_store``: the place's backend has a memory store (`snapshot._memory_store_set_up`).
 ``support_channel``: the platform has a request channel, the deployment's or the workspace's own.
 ``support_credits``: people have credits to ask (Everyone above 0, or any limit).
 ``artifact_workspace``: the workspace has artifacts (`DAIMON_ARTIFACT_PAGES__WORKSPACES`); outside
@@ -465,7 +466,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
             f"On never adds it anywhere else. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
-        requires=("anthropic_key",),
+        requires=("memory_store",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="isolation.md#agent-memory",
     ),
@@ -484,7 +485,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         ),
         backend_fixed=_FIXED_ON,
         platforms=EVERY_PLATFORM,
-        requires=("anthropic_key",),
+        requires=("memory_store",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="isolation.md#agent-memory",
     ),
@@ -502,7 +503,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
             f"leaves such a channel with no memory at all. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
-        requires=("anthropic_key",),
+        requires=("memory_store",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="isolation.md#agent-memory",
     ),

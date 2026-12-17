@@ -9,15 +9,18 @@ from daimon.core.host_memory import (
     HostMemory,
     HostMemoryError,
     HostMemoryPlace,
+    StoreKind,
     check_path,
     choose_store,
     replace_once,
 )
+from daimon.core.memory_store import selfhosted_store
 from daimon.core.stores.agent_memory_stores import (
     get_channel_memory_store_id,
     get_memory_store_id,
     get_personal_memory_store_id,
 )
+from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, personal_scope
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_tenant
 from mux.testing.drivers.anthropic.ma import (
@@ -36,6 +39,7 @@ def _place(
     hold: TurnHold | None = None,
     shared_thread: bool = False,
     read_only: bool = False,
+    selfhosted: bool = False,
 ) -> HostMemoryPlace:
     return HostMemoryPlace(
         tenant_id=tenant_id,
@@ -45,6 +49,7 @@ def _place(
         hold=hold,
         shared_thread=shared_thread,
         read_only=read_only,
+        selfhosted=selfhosted,
     )
 
 
@@ -143,3 +148,36 @@ async def test_host_memory_when_personal_or_held_then_own_store(
     assert not await get_memory_store_id(db_session, tenant_id=tenant.id, agent_id=held.agent_id), (
         "a held turn never provisions the shared store"
     )
+
+
+@pytest.mark.parametrize("kind", ["shared", "personal", "channel"])
+async def test_host_memory_when_self_hosted_then_daimons_own_store_and_no_anthropic(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], kind: StoreKind
+) -> None:
+    """A self-hosted turn's memory tools run on Daimon's store with no Anthropic client."""
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    place = _place(tenant.id, hold=_hold() if kind == "channel" else None, selfhosted=True)
+    memory = HostMemory(None, db_session_factory, place, kind)
+
+    assert await memory.create("/notes/a.md", "hello world") == "Saved /notes/a.md."
+    with pytest.raises(HostMemoryError, match="already exists"):
+        await memory.create("/notes/a.md", "again")
+    await memory.str_replace("/notes/a.md", "world", "there")
+    assert await memory.view("/notes/a.md") == "hello there", "replaced content reads back"
+    assert await memory.view("/notes") == "/notes/a.md", "a directory lists its paths"
+    scope = {
+        "shared": SHARED_SCOPE,
+        "personal": personal_scope(place.account_id),
+        "channel": channel_scope("discord", "c1"),
+    }[kind]
+    store = await selfhosted_store(
+        db_session_factory, tenant_id=tenant.id, agent_id=place.agent_id, scope=scope
+    )
+    assert store is not None, f"the {kind} store is the agent's own at {scope}"
+    [record] = await store.records()
+    assert await store.update(record, "elsewhere"), "a write from elsewhere lands"
+    assert not await store.update(record, "stale"), "a write listed before it is refused"
+    assert not await store.delete(record), "so is a delete"
+    await memory.delete("/notes/a.md")
+    assert await store.records() == [], "deleted from the agent's own store"

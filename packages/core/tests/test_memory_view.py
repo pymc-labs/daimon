@@ -82,7 +82,7 @@ async def _show(
     channel_id: str = "C-SYN-1",
     user_id: str = "U-SYN-1",
 ) -> tuple[str, str] | None:
-    return await get_channel_memory_store(
+    found = await get_channel_memory_store(
         session_factory,
         client,
         tenant_id=tenant_id,
@@ -93,6 +93,7 @@ async def _show(
         requester_org=RequesterOrg.HOST,
         channel_shared=False,
     )
+    return None if found is None else (found[0], found[1].id)
 
 
 async def test_a_shared_channel_shows_its_own_store_and_others_show_the_agent_wide_one(
@@ -178,13 +179,13 @@ async def test_personal_memory_is_not_used_in_a_held_place(
 
     assert held.hold == TurnHold("slack", "C-SYN-1", client=False)
     assert unheld.hold is None
-    assert await get_own_personal_memory_store(db_session_factory, held) is None
-    assert await get_own_personal_memory_store(db_session_factory, unheld) == "memstore_personal"
+    assert await get_own_personal_memory_store(db_session_factory, client, held) is None
+    own = await get_own_personal_memory_store(db_session_factory, client, unheld)
+    assert own is not None and own.id == "memstore_personal", "unheld: the caller's own store"
     for text in ("mine", "mine /a.md", "forget-mine", "forget-mine abc123"):
         reply = await personal_memory_reply(
-            client,
+            await get_own_personal_memory_store(db_session_factory, client, held),
             agent_name="daimon",
-            store_id=await get_own_personal_memory_store(db_session_factory, held),
             request=parse_memory_args(text),
             command="/memory",
             held=True,
@@ -218,7 +219,7 @@ async def test_an_asker_not_proven_a_member_of_an_unshared_channel_never_reads_a
     await db_session.commit()
 
     async def show(org: RequesterOrg, shared: bool | None) -> tuple[str, str] | None:
-        return await get_channel_memory_store(
+        found = await get_channel_memory_store(
             db_session_factory,
             client,
             tenant_id=tenant.id,
@@ -229,6 +230,7 @@ async def test_an_asker_not_proven_a_member_of_an_unshared_channel_never_reads_a
             requester_org=org,
             channel_shared=shared,
         )
+        return None if found is None else (found[0], found[1].id)
 
     assert await show(requester_org, channel_shared) == ("daimon", own)
     assert await show(RequesterOrg.HOST, False) == ("daimon", wide)

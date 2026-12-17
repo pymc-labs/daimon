@@ -1,0 +1,205 @@
+"""One memory store, whoever keeps it: the port behind the memory tools, commands and views.
+
+Claude, OpenAI and Gemini turns keep memory in Managed Agents memory stores
+(`AnthropicMemoryStore`). A self-hosted turn never calls Anthropic, so its memory is
+Daimon's own (`SelfHostedMemoryStore`); the same paths, caps and rules apply to both.
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from typing import Protocol
+
+import anthropic as anthropic_errors
+from anthropic import AsyncAnthropic
+from daimon.core.mux_compat import (
+    create_memory,
+    delete_memory,
+    list_memory_entries,
+    read_memory,
+    update_memory,
+)
+from daimon.core.stores import selfhosted_memory
+from mux.contracts.ids import Scope
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+# 404: already gone. 409/412: changed since it was listed.
+_STALE = (404, 409, 412)
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryRecord:
+    """One memory as listed: what a forget confirmation is bound to."""
+
+    id: str
+    path: str
+    content_sha256: str
+
+
+class MemoryStore(Protocol):
+    @property
+    def id(self) -> str: ...
+
+    async def records(self) -> list[MemoryRecord]:
+        """Every memory in the store, sorted by path."""
+        ...
+
+    async def read(self, record: MemoryRecord) -> str: ...
+
+    async def create(self, path: str, content: str) -> bool:
+        """Save a new memory; False when `path` is taken."""
+        ...
+
+    async def update(self, record: MemoryRecord, content: str) -> bool:
+        """Replace while unchanged since listed; False when gone or changed."""
+        ...
+
+    async def delete(self, record: MemoryRecord) -> bool:
+        """Delete while unchanged since listed; False when gone or changed."""
+        ...
+
+
+class AnthropicMemoryStore:
+    """A Managed Agents memory store; `scope` None is the legacy host scope."""
+
+    def __init__(self, client: AsyncAnthropic, store_id: str, scope: Scope | None = None) -> None:
+        self._client = client
+        self.id = store_id
+        self._scope = scope or Scope.legacy_host_authorized(
+            call_site="daimon.core.memory_store:AnthropicMemoryStore"
+        )
+
+    async def records(self) -> list[MemoryRecord]:
+        page = list_memory_entries(self._client, self.id, path_prefix="/", scope=self._scope)
+        records = [
+            MemoryRecord(id=item.id, path=item.path, content_sha256=item.content_sha256)
+            async for item in page
+            if item.type == "memory"
+        ]
+        return sorted(records, key=lambda record: record.path)
+
+    async def read(self, record: MemoryRecord) -> str:
+        memory = await read_memory(self._client, self.id, record.id, scope=self._scope)
+        return memory.content or ""
+
+    async def create(self, path: str, content: str) -> bool:
+        await create_memory(self._client, self.id, path, content, scope=self._scope)
+        return True
+
+    async def update(self, record: MemoryRecord, content: str) -> bool:
+        try:
+            await update_memory(
+                self._client,
+                self.id,
+                record.id,
+                content,
+                expected_content_sha256=record.content_sha256,
+                scope=self._scope,
+            )
+        except anthropic_errors.APIStatusError as error:
+            if error.status_code not in _STALE:
+                raise
+            return False
+        return True
+
+    async def delete(self, record: MemoryRecord) -> bool:
+        try:
+            await delete_memory(
+                self._client,
+                self.id,
+                record.id,
+                expected_content_sha256=record.content_sha256,
+                scope=self._scope,
+            )
+        except anthropic_errors.APIStatusError as error:
+            if error.status_code not in _STALE:
+                raise
+            return False
+        return True
+
+
+class SelfHostedMemoryStore:
+    """A Daimon-owned memory store (`stores.selfhosted_memory`); never calls Anthropic."""
+
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        tenant_id: uuid.UUID,
+        store_id: uuid.UUID,
+    ) -> None:
+        self._session_factory = session_factory
+        self._tenant_id = tenant_id
+        self._store_id = store_id
+        self.id = str(store_id)
+
+    async def records(self) -> list[MemoryRecord]:
+        async with self._session_factory() as session:
+            rows = await selfhosted_memory.list_memories(
+                session, tenant_id=self._tenant_id, store_id=self._store_id
+            )
+        return [MemoryRecord(id=str(id_), path=path, content_sha256=sha) for id_, path, sha in rows]
+
+    async def read(self, record: MemoryRecord) -> str:
+        async with self._session_factory() as session:
+            content = await selfhosted_memory.read_memory(
+                session,
+                tenant_id=self._tenant_id,
+                store_id=self._store_id,
+                memory_id=uuid.UUID(record.id),
+            )
+        return content or ""
+
+    async def create(self, path: str, content: str) -> bool:
+        async with self._session_factory() as session, session.begin():
+            return await selfhosted_memory.create_memory(
+                session,
+                tenant_id=self._tenant_id,
+                store_id=self._store_id,
+                path=path,
+                content=content,
+            )
+
+    async def update(self, record: MemoryRecord, content: str) -> bool:
+        async with self._session_factory() as session, session.begin():
+            return await selfhosted_memory.update_memory(
+                session,
+                tenant_id=self._tenant_id,
+                store_id=self._store_id,
+                memory_id=uuid.UUID(record.id),
+                content=content,
+                expected_sha256=record.content_sha256,
+            )
+
+    async def delete(self, record: MemoryRecord) -> bool:
+        async with self._session_factory() as session, session.begin():
+            return await selfhosted_memory.delete_memory(
+                session,
+                tenant_id=self._tenant_id,
+                store_id=self._store_id,
+                memory_id=uuid.UUID(record.id),
+                expected_sha256=record.content_sha256,
+            )
+
+
+async def selfhosted_store(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    scope: str,
+    create: bool = False,
+    account_id: uuid.UUID | None = None,
+) -> SelfHostedMemoryStore | None:
+    """The agent's live Daimon store at `scope`; with `create`, made on first use."""
+    async with session_factory() as session, session.begin():
+        store_id = (
+            await selfhosted_memory.ensure_store(
+                session, tenant_id=tenant_id, agent_id=agent_id, scope=scope, account_id=account_id
+            )
+            if create
+            else await selfhosted_memory.get_store_id(
+                session, tenant_id=tenant_id, agent_id=agent_id, scope=scope
+            )
+        )
+    return None if store_id is None else SelfHostedMemoryStore(session_factory, tenant_id, store_id)
