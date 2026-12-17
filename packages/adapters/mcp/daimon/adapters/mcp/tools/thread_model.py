@@ -253,9 +253,9 @@ async def _catalog_model(
     service = channel_backend.make_backend_service(
         runtime.session_factory, runtime.settings.turn, capture_source=channel_backend.NO_CAPTURE
     )
-    policy = await service.tenant_policy(auth.tenant_id) if service.enabled else None
+    offer = await service.model_offer(auth.tenant_id) if service.enabled else None
     try:
-        return catalog_model(value, tenant=policy)
+        return catalog_model(value, offer=offer)
     except (channel_backend.AgentBackendRefused, AmbiguousModel) as exc:
         offered = ", ".join((*THREAD_MODEL_CHOICES, "default"))
         raise ToolError(

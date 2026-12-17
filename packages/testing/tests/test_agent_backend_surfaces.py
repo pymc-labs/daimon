@@ -53,6 +53,7 @@ from daimon.core.model_switch import (
     preview_model_switch,
 )
 from daimon.core.scope import DeploymentDefault
+from daimon.core.selfhosted_models import ModelOffer
 from daimon.core.stores import security_audit
 from daimon.core.stores.domain import Role, TenantBackendPolicy
 from daimon.testing.db import DatabasePreflight, require_owned_sessionmaker
@@ -155,11 +156,11 @@ def seam(monkeypatch):
             None if actor.subject.is_admin else "owner_or_admin_required"
         )
     )
-    service.tenant_policy = AsyncMock(
-        return_value=TenantBackendPolicy(
-            tenant_id=TENANT, revision="1", enabled_backends=("anthropic", "openai", "gemini")
-        )
+    policy = TenantBackendPolicy(
+        tenant_id=TENANT, revision="1", enabled_backends=("anthropic", "openai", "gemini")
     )
+    service.tenant_policy = AsyncMock(return_value=policy)
+    service.model_offer = AsyncMock(return_value=ModelOffer(policy, None))
     service.read_selection = cb.AgentBackendService.read_selection.__get__(service)
     service.refused = None
 
@@ -968,11 +969,11 @@ async def test_disabled_selection_read_does_not_touch_client_or_database():
 
 
 async def _gemini_value(persisted):
-    policy = await persisted.service.tenant_policy(persisted.tenant.id)
+    offer = await persisted.service.model_offer(persisted.tenant.id)
     from daimon.core.models_catalog import list_model_choices
 
     choices = list_model_choices(
-        tenant=policy, default=ModelRef(provider="anthropic", id="claude-opus-5-5")
+        offer=offer, default=ModelRef(provider="anthropic", id="claude-opus-5-5")
     )
     return next(choice.value for choice in choices if choice.provider == "gemini")
 
@@ -1019,7 +1020,7 @@ def _picker():
     from daimon.core.models_catalog import list_model_choices
 
     current = ModelRef(provider="anthropic", id="claude-opus-5-5")
-    return ModelPicker(choices=list_model_choices(tenant=None, default=current), current=current)
+    return ModelPicker(choices=list_model_choices(offer=None, default=current), current=current)
 
 
 def test_each_panel_shows_one_model_select_with_the_current_pick(seam):

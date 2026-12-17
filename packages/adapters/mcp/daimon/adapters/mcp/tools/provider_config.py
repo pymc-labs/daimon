@@ -156,7 +156,7 @@ async def _request_channel_pin_impl(
         raise ToolError(configuration_refusal("feature_disabled") + " Nothing changed.")
     stale = "This channel's pin changed. Preview and confirm again. Nothing changed."
     try:
-        policy = await service.tenant_policy(auth.tenant_id)
+        offer = await service.model_offer(auth.tenant_id)
         async with runtime.session_factory() as session:
             shown = await preview_provider_pin(
                 session,
@@ -164,7 +164,7 @@ async def _request_channel_pin_impl(
                 platform=origin.platform,
                 channel_id=origin.parent_channel_id,
                 value=model,
-                policy=policy,
+                offer=offer,
             )
         revision = shown.expected_local or 0
         if preview_digest is None:
@@ -186,7 +186,7 @@ async def _request_channel_pin_impl(
             platform=origin.platform,
             channel_id=origin.parent_channel_id,
             value=shown.value,
-            policy=policy,
+            offer=offer,
             expected_local=shown.expected_local,
         )
     except StaleChannelValue as exc:

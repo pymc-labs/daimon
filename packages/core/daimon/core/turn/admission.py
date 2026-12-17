@@ -201,6 +201,7 @@ from daimon.core.web_roles_rules import is_admin as is_web_admin
 from daimon.core.web_roles_rules import role_of_account
 from mux.contracts.admission import Admission as BackendAdmission
 from mux.contracts.config import BackendConfig, ConfigRevision, ResolvedBackend, resolve_default
+from mux.contracts.errors import InvalidConfig
 from mux.contracts.ids import ChannelRef, Provider, Scope, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.errors import ScopeViolation
@@ -312,9 +313,9 @@ class ThreadFollow:
 
 def _effective_model(provider: Provider, model: str | None) -> str | None:
     """A provider default stored as None is that provider's default model."""
-    from mux.profiles import backend_selection
+    from mux.profiles import fixed_default_model
 
-    return model or backend_selection(provider).model
+    return model or fixed_default_model(provider)
 
 
 async def _thread_follow(
@@ -384,14 +385,12 @@ async def _thread_follow(
         return None
     # Only toward a provider that can run here: an unavailable preference never
     # strands a conversation that still works where it is.
-    selection = backend_selection(provider)
-    if model is not None:
-        selection = selection.model_copy(update={"model": model})
     try:
         check_backend(
-            ConfigRevision.create(channel, 0, selection), enabled_backends=enabled_backends
+            ConfigRevision.create(channel, 0, backend_selection(provider, model)),
+            enabled_backends=enabled_backends,
         )
-    except BackendUnsupported:
+    except (BackendUnsupported, InvalidConfig):
         return None
     return ThreadFollow("stays" if shared else "moved", provider, model)
 
@@ -1503,45 +1502,6 @@ async def _admit_gates(
             agent_name_tier=config.agent_name_tier,
             environment_name_tier=config.environment_name_tier,
         )
-
-    # A self-hosted agent preference without its operator grant is refused before
-    # resolving its source through Anthropic. The name lookup can only deny; it never
-    # selects a backend or grants authority to another resource with the same name.
-    if (
-        selection_enabled
-        and channel is not None
-        and not configured_channel
-        and retained_revision is None
-    ):
-        async with deps.sessionmaker() as session:
-            if config.responder_ma_agent_id is not None:
-                preference = await agent_backends.current(
-                    session,
-                    tenant_id,
-                    derive_agent_uuid(
-                        tenant_id=tenant_id, ma_agent_id=config.responder_ma_agent_id
-                    ),
-                )
-                refused = (
-                    preference is not None
-                    and preference.backend == LOOP.provider
-                    and not channel_backend.agent_grant_holds(tenant_id, preference)
-                )
-            else:
-                from daimon.core.turn.runtimes import has_agent_grants
-
-                refused = not has_agent_grants(
-                    LOOP.profile_id, str(tenant_id)
-                ) and await agent_backends.has_backend_preference_by_name(
-                    session,
-                    tenant_id=tenant_id,
-                    agent_name=config.agent_name,
-                    backend=LOOP.provider,
-                )
-        if refused:
-            raise AdmissionDenied(
-                reason="backend_unsupported", cause="agent_backend", provider=LOOP.provider
-            )
 
     # --- Channel backend: its profile must meet the channel's configuration
     # and be runnable here. Before any MA call; a channel never configured has

@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 import httpx
 import structlog
-from daimon.core.channel_backend import backend_is_enabled
+from daimon.core.channel_backend import AgentBackendRefused, backend_is_enabled
 from daimon.core.config import Settings
 from daimon.core.errors import DaimonError
 from daimon.core.pricing import ProviderPrice, WebSearchPrice
@@ -448,3 +448,12 @@ def default_model(offer: ModelOffer, backend: Provider) -> str | None:
     if selfhosted is not None and selfhosted.get(selfhosted.setup.default_model) is not None:
         return selfhosted.setup.default_model
     return next(iter(pickable_models(offer, backend)), None)
+
+
+def offered_model(offer: ModelOffer, backend: Provider, model: str | None) -> str:
+    """The model a selection on the open `backend` stores: `model` while the offer has it,
+    else, when none is named, the default; `AgentBackendRefused` when neither is offered."""
+    picked = default_model(offer, backend) if model is None else model
+    if picked is None or picked not in pickable_models(offer, backend):
+        raise AgentBackendRefused("model_not_selectable")
+    return picked

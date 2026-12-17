@@ -5,11 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import uuid
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
 from typing import TYPE_CHECKING, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
@@ -26,9 +24,6 @@ from mux.drivers.selfhosted import DirectTransport
 from mux.errors import ScopeViolation
 from mux.profiles.anthropic import MANAGED_AGENTS
 from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
     JsonValue,
 )
 
@@ -86,54 +81,6 @@ def merge_tool_policy(
         key: max((permission(original, key), permission(host, key)), key=rank.__getitem__)
         for key in original.keys() | host.keys()
     }
-
-
-class SelfHostedDeployment(BaseModel):
-    """A credential-free operator grant for one exact channel configuration.
-
-    With `source_agent_id` it grants that agent's own configuration instead: the
-    agent's spec runs on the harness as `agent_id`, in `environment_id`, wherever
-    the row's platform, channel and account match (`"*"`: any). Never a channel pin.
-    """
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    profile: Literal["selfhosted.loop"] = "selfhosted.loop"
-    tenant_id: str = Field(min_length=1)
-    platform: str = Field(min_length=1)
-    channel_id: str = Field(min_length=1)
-    account_id: str = Field(min_length=1)
-    config_digest: str = Field(min_length=1)
-    agent_id: str = Field(pattern=r"^sh_agent_")
-    environment_id: str = Field(pattern=r"^sh_env_")
-    infrastructure_usd: Decimal = Field(ge=0, allow_inf_nan=False)
-    max_tool_calls: int = Field(default=100, ge=0)
-    deadline_s: float = Field(default=300, gt=0, allow_inf_nan=False)
-    source_agent_id: uuid.UUID | None = None
-
-    @property
-    def project(self) -> str:
-        return self.tenant_id
-
-    def grants_agent_turn(
-        self, agent_id: uuid.UUID, *, platform: str, channel_id: str, account_id: str
-    ) -> bool:
-        return (
-            self.source_agent_id == agent_id
-            and self.platform in ("*", platform)
-            and self.channel_id in ("*", channel_id)
-            and self.account_id in ("*", account_id)
-        )
-
-
-def agent_deployments(tenant_id: str) -> tuple[SelfHostedDeployment, ...]:
-    """The tenant's per-agent grants."""
-    return tuple(row for row in _all_deployments(tenant_id) if row.source_agent_id is not None)
-
-
-def _all_deployments(tenant_id: str) -> tuple[SelfHostedDeployment, ...]:
-    from daimon.core.turn.runtime_manifest import tenant_deployments
-
-    return tenant_deployments(SelfHostedDeployment, PROFILE, tenant_id)
 
 
 async def prepare_selfhosted_turn(
@@ -789,5 +736,4 @@ BACKEND = replace(
     HOST,
     runtime=build_selfhosted_runtime,
     prepare_runtime=prepare_selfhosted_turn,
-    agent_grants=agent_deployments,
 )

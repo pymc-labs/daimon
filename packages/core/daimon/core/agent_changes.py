@@ -760,10 +760,10 @@ async def _require_in_catalog(
         return
     if backends is None or not backends.enabled:
         raise AgentBackendRefused("model_not_selectable", provider=model.provider)
-    tenant = await backends.tenant_policy(agent.tenant_id)
-    if not backend_is_enabled(model.provider, tenant.enabled_backends):
+    offer = await backends.model_offer(agent.tenant_id)
+    if not backend_is_enabled(model.provider, offer.policy.enabled_backends):
         raise AgentBackendRefused("backend_not_allowed", provider=model.provider)
-    choices = list_model_choices(tenant=tenant, default=None, agent_id=agent.agent_id)
+    choices = list_model_choices(offer=offer, default=None)
     if not any(choice.model == model for choice in choices):
         raise AgentBackendRefused("model_not_selectable", provider=model.provider)
 

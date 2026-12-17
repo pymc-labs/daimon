@@ -15,7 +15,7 @@ from daimon.core.constants import MODEL_DISPLAY_NAMES
 from daimon.core.thread_models import model_label
 from daimon.core.turn.notices import provider_name
 from mux.contracts.ids import PROVIDERS, ModelRef, Provider
-from mux.profiles import MANAGED_AGENTS, backend_selection, get_profile, selectable_models
+from mux.profiles import MANAGED_AGENTS, fixed_default_model, get_profile, selectable_models
 
 if TYPE_CHECKING:
     from daimon.core.turn.admission import Admission
@@ -54,6 +54,6 @@ def shown_model(admission: Admission) -> ShownModel:
         model = (
             admission.agent.model.id
             if provider == MANAGED_AGENTS.provider
-            else backend_selection(provider).model
+            else fixed_default_model(provider)
         ) or admission.agent.model.id
     return ShownModel(model, card_label(model), provider, provider_name(provider))

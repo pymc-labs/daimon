@@ -39,8 +39,7 @@ pypdf) instead.
 ### What is not supported yet
 
 - **Self-hosted:** routines, effort and a
-  spend limit, workspace export and import. An agent can pick it only with
-  its own runtime file row (`daimon selfhosted init --agent`).
+  spend limit, workspace export and import.
 - **OpenAI and Gemini:** watch reports. OpenAI's hosted shell cannot be left
   out, so its routines need
   [sandbox tools](unattended.md#opt-a-routine-into-sandbox-tools) and its timers
@@ -66,7 +65,7 @@ docker compose run --rm init "daimon agents backend set <agent-name-or-id> opena
 This sends every channel that uses the agent to OpenAI. To route single
 channels instead, use `daimon channels rule set` and scope the runtime file row
 with `--platform`, `--channel-id` and `--account-id` on `daimon openai init`.
-A self-hosted model is a channel pin, or an agent's model where the operator granted it.
+A self-hosted model is any model the tenant's harness offers, for a channel pin or an agent.
 
 <!-- knowledge: web -->
 An admin can also pin a channel from its page in the web app.
@@ -230,7 +229,8 @@ Every key you set turns its provider on: a tenant whose admin never chose may
 use Anthropic and every provider whose deployment key is set, such as
 `DAIMON_CHANNEL_OPENAI_KEY` or `DAIMON_CHANNEL_GEMINI_KEY`, with or without an
 Anthropic key. A key under another name through `--api-key-env` does not count.
-Self-hosted backends are never on by default. An admin's own list always wins,
+Self-hosted models are on for a tenant once `daimon selfhosted init` set it up.
+An admin's own list always wins,
 so an admin can narrow it to Anthropic or add what is missing.
 
 An admin changes the list in chat by asking Daimon and confirming the card.

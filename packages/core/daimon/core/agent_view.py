@@ -87,7 +87,7 @@ from daimon.core.turn.mcp_context import ContextServer, context_servers
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.errors import ScopeViolation
 from mux.contracts.ids import Provider
-from mux.profiles import backend_selection
+from mux.profiles import fixed_default_model
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -296,7 +296,7 @@ def _model(agent: BetaManagedAgentsAgent, backend: AgentBackendRevision | None) 
     if backend is not None and backend.backend is not None and backend.backend != DEFAULT_BACKEND:
         return ModelChoice(
             # No model stored means the provider's default one.
-            id=backend.model or backend_selection(backend.backend).model or "",
+            id=backend.model or fixed_default_model(backend.backend) or "",
             backend=backend.backend,
             speed="standard",
             effort=backend.effort,

@@ -239,8 +239,8 @@ async def thread_model_picker(pick: ThreadPick) -> ModelPicker:
         revision.model if revision is not None else None,
     )
     service = pick.service
-    policy = await service.tenant_policy(pick.agent.tenant_id) if service.enabled else None
-    choices = list_model_choices(tenant=policy, default=current, agent_id=pick.agent.agent_id)
+    offer = await service.model_offer(pick.agent.tenant_id) if service.enabled else None
+    choices = list_model_choices(offer=offer, default=current)
     return ModelPicker(choices=choices, current=current)
 
 
@@ -256,8 +256,8 @@ async def may_pick_provider(pick: ThreadPick) -> bool:
 async def _gated(pick: ThreadPick, value: str) -> tuple[ModelSwitchPreview, bool]:
     """The pick past its gates, not yet previewed, and whether it needs a run (a preview)."""
     service = pick.service
-    policy = await service.tenant_policy(pick.agent.tenant_id) if service.enabled else None
-    model = catalog_model(value, tenant=policy, agent_id=pick.agent.agent_id)
+    offer = await service.model_offer(pick.agent.tenant_id) if service.enabled else None
+    model = catalog_model(value, offer=offer)
     revision = await service.current(pick.agent)
     before = revision.backend if revision is not None and revision.backend else DEFAULT_BACKEND
     claude = model.provider == DEFAULT_BACKEND

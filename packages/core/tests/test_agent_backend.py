@@ -8,6 +8,7 @@ import json
 import sys
 import uuid
 from dataclasses import replace
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -957,99 +958,123 @@ async def test_non_admin_and_agent_key_refused_without_revision_or_audit(owned, 
     assert await service.audit(agent.tenant_id) == ()
 
 
-def grant_agent(path, agent: BackendAgent, *, environment: str = "sh_env_granted") -> None:
-    """The operator's runtime-file row letting `agent` pick the self-hosted default itself."""
-    import json
+async def _selfhosted_offer(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    *models: str,
+    default: str | None = None,
+    environment_id: str | None = None,
+) -> str:
+    """The tenant's harness setup offering `models` (fresh, free, with tools); its environment."""
+    from daimon.core._models import SelfHostedEnvironmentRecord
+    from daimon.core.selfhosted_models import catalog_row
+    from daimon.core.stores import selfhosted_catalog
+    from daimon.core.stores.domain import SelfHostedSetupRow
+    from mux.drivers.selfhosted.wire import ModelEntry
 
-    from daimon.core.channel_backend import agent_selection
+    now = datetime.now(UTC)
+    async with sessions.begin() as session:
+        if environment_id is None:
+            environment_id = f"sh_env_{uuid.uuid4().hex[:8]}"
+            session.add(
+                SelfHostedEnvironmentRecord(
+                    id=environment_id, tenant_id=tenant_id, name="default", spec={"name": "default"}
+                )
+            )
+            await selfhosted_catalog.upsert_setup(
+                session,
+                SelfHostedSetupRow(
+                    tenant_id=tenant_id,
+                    environment_id=environment_id,
+                    agent_id="sh_agent_a",
+                    harness_origin="https://harness.example",
+                    auth_ref="TOKEN",
+                    default_model=default or models[0],
+                ),
+            )
+        entries = (
+            ModelEntry.model_validate(
+                {
+                    "id": model,
+                    "provider": "gateway",
+                    "name": model,
+                    "supports": ["tools"],
+                    "price": {"source": "free", "as_of": "2026-01-01T00:00:00Z"},
+                }
+            )
+            for model in models
+        )
+        await selfhosted_catalog.replace_models(
+            session,
+            tenant_id=tenant_id,
+            environment_id=environment_id,
+            rows=[
+                catalog_row(e, tenant_id=tenant_id, environment_id=environment_id, now=now)
+                for e in entries
+            ],
+        )
+    return environment_id
 
-    row = dict(
-        profile="selfhosted.loop",
-        tenant_id=str(agent.tenant_id),
-        platform="*",
-        channel_id="*",
-        account_id="*",
-        config_digest=agent_selection("selfhosted", None).content_digest(),
-        agent_id="sh_agent_granted",
-        environment_id=environment,
-        infrastructure_usd="0",
-        source_agent_id=str(agent.agent_id),
-    )
-    path.write_text(json.dumps([row]))
 
-
-async def test_selfhosted_agent_selection_needs_the_operators_agent_grant(
-    owned, tmp_path, monkeypatch
-):
-    from daimon.core.channel_backend import agent_selection, compatibility_preview
-    from mux.contracts.config import ConfigRevision
+async def test_selfhosted_agent_selection_comes_from_the_tenants_offer(owned):
+    """A self-hosted pick is checked against this tenant's offer, no model named stores the
+    setup's default, and a stored pick the offer drops is refused at turn time."""
+    from daimon.core.selfhosted_models import load_turn_setup
+    from daimon.core.turn.errors import AdmissionDenied
 
     service, agent, actor, sessions = owned
-    monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(tmp_path / "runtime.json"))
     policy = await service.tenant_policy(agent.tenant_id)
     await service.set_tenant_allowlist(
         agent.tenant_id, ("anthropic", "selfhosted"), policy.revision, actor
     )
-    policy = await service.tenant_policy(agent.tenant_id)
-    with pytest.raises(AgentBackendRefused, match="selfhosted requires channel configuration"):
+    with pytest.raises(AgentBackendRefused) as refused:
         await service.preview(agent, "selfhosted")
-    other = agent.model_copy(update={"agent_id": uuid.uuid4()})
-    grant_agent(tmp_path / "runtime.json", other)
-    with pytest.raises(AgentBackendRefused, match="selfhosted requires channel configuration"):
-        await service.preview(agent, "selfhosted")
+    assert refused.value.reason == "model_not_selectable", "no setup offers nothing"
 
-    grant_agent(tmp_path / "runtime.json", agent)
+    async with sessions.begin() as session:
+        other = await make_tenant(session)
+    await _selfhosted_offer(sessions, other.id, "gateway/theirs")
+    environment = await _selfhosted_offer(
+        sessions, agent.tenant_id, "gateway/a", "gateway/b", default="gateway/b"
+    )
+    for model in ("gateway/theirs", "gateway/c", "b"):
+        with pytest.raises(AgentBackendRefused) as refused:
+            await service.preview(agent, "selfhosted", model)
+        assert refused.value.reason == "model_not_selectable", f"{model} is not offered here"
+        with pytest.raises(AgentBackendRefused):
+            await service.set_backend(agent, "selfhosted", 0, actor, model=model)
+
     preview = await service.preview(agent, "selfhosted")
-    assert preview.allowed and preview.target_backend == "selfhosted"
-    assert preview.target_settings == {"environment": "sh_env_granted"}
-    assert (
-        preview.declared_drops == compatibility_preview(agent, "selfhosted", policy).declared_drops
-    )
-    saved = await service.set_backend(
-        agent,
-        "selfhosted",
-        0,
-        actor,
-    )
-    assert (saved.backend, saved.environment) == ("selfhosted", "sh_env_granted")
-
+    assert preview.allowed and preview.target_model == "gateway/b", "the setup's default"
+    saved = await service.set_backend(agent, "selfhosted", 0, actor)
+    assert (saved.backend, saved.model) == ("selfhosted", "gateway/b"), "the default is stored"
+    picked = await service.set_backend(agent, "selfhosted", saved.local, actor, model="gateway/a")
+    assert picked.model == "gateway/a"
     channel = ChannelRef(tenant_id=str(agent.tenant_id), platform="discord", channel_id="any")
     async with sessions.begin() as session:
         resolved, _, source = await resolve_validated(session, channel, agent, enabled=True)
-    assert resolved is not None and source == "agent" and resolved.backend == "selfhosted"
-    async with sessions.begin() as session:
-        latest = await mux_state.latest_config_revision(session, channel)
-        local = 1 if latest is None else latest.local + 1
-        pinned = ConfigRevision.create(channel, local, agent_selection("gemini", None))
-        await mux_state.put_config_revision(session, pinned)
-        resolved, _, source = await resolve_validated(session, channel, agent, enabled=True)
-    assert source == "channel" and resolved is not None, "a channel pin overrides the agent's"
-    assert resolved.content_digest() == pinned.content_digest()
+    assert resolved is not None and source == "agent"
+    assert (resolved.backend, resolved.model) == ("selfhosted", "gateway/a")
 
-    # Withdrawing the grant refuses the stored choice; nothing falls back to another model.
-    grant_agent(tmp_path / "runtime.json", other)
-    elsewhere = channel.model_copy(update={"channel_id": "elsewhere"})
-    async with sessions.begin() as session:
-        with pytest.raises(AgentBackendRefused, match="selfhosted requires channel configuration"):
-            await resolve_validated(session, elsewhere, agent, enabled=True)
+    # The harness stops offering it: the stored pick never runs, and nothing falls back.
+    await _selfhosted_offer(sessions, agent.tenant_id, "gateway/b", environment_id=environment)
+    async with sessions() as session:
+        with pytest.raises(AdmissionDenied) as denied:
+            await load_turn_setup(
+                session, agent.tenant_id, "gateway/a", settings=None, now=datetime.now(UTC)
+            )
+    assert denied.value.cause == "model_unavailable"
 
 
-@pytest.mark.fresh_schema
-async def test_legacy_selfhosted_agent_revision_cannot_materialize(owned):
+@pytest.mark.parametrize("model", [None, "bad id"])
+async def test_legacy_selfhosted_agent_revision_cannot_materialize(owned, model):
+    """A revision stored before models came from the offer (no model, or no valid id) is
+    refused; clearing it leaves no self-hosted preference."""
     from daimon.core.stores import agent_backends
 
     service, agent, actor, sessions = owned
     channel = ChannelRef(tenant_id=str(agent.tenant_id), platform="discord", channel_id="channel")
-    from sqlalchemy import text
-
     async with sessions.begin() as db:
-        # Model an invalid legacy row inside this test's isolated DDL schema.
-        await db.execute(
-            text(
-                "ALTER TABLE agent_backend_revision DROP CONSTRAINT ck_agent_backend_provider,"
-                " DROP CONSTRAINT ck_agent_backend_environment"
-            )
-        )
         await agent_backends.put_revision(
             db,
             tenant_id=agent.tenant_id,
@@ -1060,12 +1085,14 @@ async def test_legacy_selfhosted_agent_revision_cannot_materialize(owned):
             previous_local=None,
             agent_name=agent.name,
             preview_digest="legacy",
+            model=model,
         )
         assert await agent_backends.has_backend_preference_by_name(
             db, tenant_id=agent.tenant_id, agent_name=agent.name, backend="selfhosted"
         )
-        with pytest.raises(AgentBackendRefused, match="selfhosted requires channel configuration"):
+        with pytest.raises(AgentBackendRefused) as refused:
             await resolve_validated(db, channel, agent, enabled=True)
+        assert refused.value.reason == "model_not_selectable"
         assert await mux_state.latest_config_revision(db, channel) is None
         await agent_backends.put_revision(
             db,

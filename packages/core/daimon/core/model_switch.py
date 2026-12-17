@@ -32,7 +32,7 @@ from daimon.core.switch_card import switch_lines
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef, Provider
 from mux.contracts.profile import Effort
-from mux.profiles import backend_selection
+from mux.profiles import fixed_default_model
 
 if TYPE_CHECKING:
     from anthropic import AsyncAnthropic
@@ -125,9 +125,8 @@ def current_model(agent: BackendAgent, backend: Provider | None, model: str | No
     """The model an agent runs on, from its backend revision's provider and model."""
     if backend in (None, DEFAULT_BACKEND):
         return ModelRef(provider=DEFAULT_BACKEND, id=agent.model or DEFAULT_AGENT_MODEL)
-    picked = model or backend_selection(backend).model
-    assert picked is not None, "a non-default provider always names a model"
-    return ModelRef(provider=backend, id=picked)
+    # An open backend's revision always names its model; an old one without reads as "".
+    return ModelRef(provider=backend, id=model or fixed_default_model(backend) or "")
 
 
 async def read_picker(
@@ -146,9 +145,9 @@ async def read_picker(
         revision.backend if revision is not None else None,
         revision.model if revision is not None else None,
     )
-    policy = await service.tenant_policy(tenant_id) if service.enabled else None
+    offer = await service.model_offer(tenant_id) if service.enabled else None
     return ModelPicker(
-        choices=list_model_choices(tenant=policy, default=current, agent_id=agent.agent_id),
+        choices=list_model_choices(offer=offer, default=current),
         current=current,
         efforts=provider_efforts(current.provider) if service.enabled else (),
         effort=revision.effort if revision is not None else None,
@@ -320,5 +319,5 @@ async def _load(
 
 
 async def _resolve(service: AgentBackendService, agent: BackendAgent, value: str) -> ModelRef:
-    policy = await service.tenant_policy(agent.tenant_id) if service.enabled else None
-    return catalog_model(value, tenant=policy, agent_id=agent.agent_id)
+    offer = await service.model_offer(agent.tenant_id) if service.enabled else None
+    return catalog_model(value, offer=offer)

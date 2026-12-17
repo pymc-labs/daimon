@@ -5185,8 +5185,7 @@ class AgentBackendRevisionRecord(Base):
             name="ck_agent_backend_provider",
         ),
         CheckConstraint(
-            "(environment IS NULL) = (backend IS DISTINCT FROM 'selfhosted')"
-            " AND (environment IS NULL OR left(environment, 7) = 'sh_env_')",
+            "environment IS NULL OR left(environment, 7) = 'sh_env_'",
             name="ck_agent_backend_environment",
         ),
         CheckConstraint(
@@ -5218,7 +5217,7 @@ class AgentBackendRevisionRecord(Base):
     thread_mode: Mapped[str | None]
     # The agent's reasoning effort on its non-default provider; null keeps the model's own.
     effort: Mapped[str | None]
-    # The self-hosted environment record a self-hosted agent runs in (0202).
+    # Set only by revisions from before 0275; the setup and catalog now pick the model.
     environment: Mapped[str | None]
 
 

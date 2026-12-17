@@ -45,7 +45,7 @@ from daimon.core.stores.thread_models import (
 )
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef, Provider
-from mux.profiles import backend_selection
+from mux.profiles import fixed_default_model
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 # What someone can pick, by the word they would use. "default" is the agent's own.
@@ -387,7 +387,7 @@ class AppliedThreadModel:
 
 def _consented(model: ModelRef, provider: str | None, picked: str | None) -> bool:
     return model.provider == provider and model.id == (
-        picked or backend_selection(model.provider).model
+        picked or fixed_default_model(model.provider)
     )
 
 

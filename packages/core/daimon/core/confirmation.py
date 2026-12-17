@@ -1095,7 +1095,7 @@ def backend_switch_callbacks(
                 assert reference.model is not None
                 if not service.enabled:
                     raise ValueError(configuration_refusal("feature_disabled"))
-                policy = await service.tenant_policy(tenant_id)
+                offer = await service.model_offer(tenant_id)
                 try:
                     async with sessionmaker() as session:
                         shown = await preview_provider_pin(
@@ -1104,7 +1104,7 @@ def backend_switch_callbacks(
                             platform=pin_channel.platform,
                             channel_id=pin_channel.channel_id,
                             value=reference.model,
-                            policy=policy,
+                            offer=offer,
                         )
                 except ChannelChangeRefused as exc:
                     raise ValueError(str(exc)) from exc

@@ -27,7 +27,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
-from typing import Final, Literal, Protocol, cast, get_args
+from typing import TYPE_CHECKING, Final, Literal, Protocol, cast, get_args
 
 import structlog
 from anthropic import AsyncAnthropic
@@ -61,7 +61,6 @@ from daimon.core.pricing import (
     provider_price_expired_on,
     provider_prices,
 )
-from daimon.core.provider_keys import default_enabled_backends
 from daimon.core.stores import access_policy as policy_store
 from daimon.core.stores import agent_backends, agent_owners, mux_state, security_audit
 from daimon.core.stores.domain import (
@@ -94,11 +93,14 @@ from mux.profiles import (
     PROFILES,
     RUNNABLE_PROFILES,
     backend_selection,
+    fixed_default_model,
     get_profile,
+    open_models,
     runnable_selection,
     selectable_models,
     shared_threads_available,
     tariff_gated,
+    valid_model_id,
 )
 from mux.profiles.anthropic import MULTIAGENT_NAMESPACE
 from mux.state.lease import Slot
@@ -106,6 +108,9 @@ from mux.state.store import ConfigRevisionConflict
 from pydantic import JsonValue
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.selfhosted_models import ModelOffer
 
 log = structlog.get_logger(__name__)
 DEFAULT_BACKEND_LABEL = f"Use default ({DEFAULT_BACKEND.capitalize()})"
@@ -469,15 +474,12 @@ class AgentSettings:
     capabilities the agent needs (a channel pin may refuse a turn over them but
     never drops one), and `thread_mode="shared"` is the agent's intent to share
     threads, which a channel pin that keeps them per caller overrides.
-    `environment` is the operator-granted one a grant-gated profile runs in
-    (`granted_settings`), never stated by a person.
     """
 
     profile: str | None = None
     requires: Mapping[Capability, CapabilityRequirement] | None = None
     thread_mode: ThreadMode | None = None
     effort: Effort | None = None
-    environment: str | None = None
 
     @classmethod
     def of(cls, revision: AgentBackendRevision | None) -> AgentSettings:
@@ -488,7 +490,6 @@ class AgentSettings:
             revision.requires or None,
             revision.thread_mode,
             revision.effort,
-            revision.environment,
         )
 
     def is_default(self) -> bool:
@@ -497,7 +498,6 @@ class AgentSettings:
             and not self.requires
             and self.thread_mode is None
             and self.effort is None
-            and self.environment is None
         )
 
     def facts(self) -> dict[str, object]:
@@ -513,8 +513,6 @@ class AgentSettings:
             facts["thread_mode"] = self.thread_mode
         if self.effort is not None:
             facts["effort"] = self.effort
-        if self.environment is not None:
-            facts["environment"] = self.environment
         return facts
 
     def for_backend(
@@ -526,9 +524,7 @@ class AgentSettings:
         from daimon.core.agent_catalog import provider_efforts
 
         drops_effort = backend in (None, DEFAULT_BACKEND, *NAMED_AGENT_BACKENDS)
-        # The environment is the operator's grant: `granted_settings` finds it anew.
-        kept = replace(self, environment=None)
-        kept = replace(kept, effort=None) if drops_effort else kept
+        kept = replace(self, effort=None) if drops_effort else self
         if (
             backend is not None
             and kept.effort is None
@@ -555,57 +551,6 @@ def claude_effort(agent: BackendAgent) -> Effort | None:
             effort = model.get("effort")
             return cast("Effort | None", effort.get("type") if isinstance(effort, dict) else effort)
     return None
-
-
-def granted_settings(
-    agent: BackendAgent, target: Provider, model: str | None, settings: AgentSettings
-) -> AgentSettings:
-    """`settings` with the environment an operator granted this agent's configuration.
-
-    A profile that takes per-agent grants (self-hosted) is refused without one;
-    every other profile runs in no granted environment.
-    """
-    from daimon.core.turn.runtimes import granted_agent_environments
-
-    selection = agent_selection(target, model, settings)
-    granted = granted_agent_environments(
-        selection.profile, str(agent.tenant_id), agent.agent_id, selection.content_digest()
-    )
-    if granted is None:
-        return replace(settings, environment=None)
-    if settings.environment in granted:
-        return settings
-    if settings.environment is None and len(granted) == 1:
-        return replace(settings, environment=granted[0])
-    raise AgentBackendRefused("selfhosted_requires_channel_configuration")
-
-
-def require_agent_grant(
-    tenant_id: uuid.UUID,
-    agent_id: uuid.UUID,
-    selection: ResolvedBackend,
-    setting: AgentBackendRevision | None,
-) -> None:
-    """An agent's own grant-gated choice still runs in an environment the operator grants."""
-    from daimon.core.turn.runtimes import granted_agent_environments
-
-    granted = granted_agent_environments(
-        selection.profile, str(tenant_id), agent_id, selection.content_digest()
-    )
-    if granted is not None and (setting is None or setting.environment not in granted):
-        raise AgentBackendRefused("selfhosted_requires_channel_configuration")
-
-
-def agent_grant_holds(tenant_id: uuid.UUID, setting: AgentBackendRevision) -> bool:
-    """Whether the operator still grants this agent's stored choice (or it needs none)."""
-    selection = revision_selection(setting)
-    if selection is None:
-        return True
-    try:
-        require_agent_grant(tenant_id, setting.agent_id, selection, setting)
-    except AgentBackendRefused:
-        return False
-    return True
 
 
 @dataclass(frozen=True)
@@ -1399,7 +1344,7 @@ def compatibility_preview(
             k: v for k, v in loss_names(agent).items() if f"skill:{k}" in (declared_drops or ())
         },
         declared_drops=tuple(declared_drops or ()),
-        target_model=model if model != backend_selection(target_backend).model else None,
+        target_model=picked_model(target_backend, model),
         target_settings=cast(dict[str, JsonValue], settings.facts())
         if settings is not None and not settings.is_default()
         else None,
@@ -1538,6 +1483,20 @@ class AgentBackendService:
         async with self._sessions() as session:
             return await self._policy(session, tenant_id)
 
+    async def selection_model(
+        self, tenant_id: uuid.UUID, backend: Provider | None, model: str | None
+    ) -> str | None:
+        """`model` as a selection on `backend` stores it (see `_offered`)."""
+        async with self._sessions() as session:
+            return await _offered(session, tenant_id, backend, model)
+
+    async def model_offer(self, tenant_id: uuid.UUID) -> ModelOffer:
+        """What this tenant may pick now: every listing and pick reads it."""
+        from daimon.core.selfhosted_models import load_model_offer
+
+        async with self._sessions() as session:
+            return await load_model_offer(session, tenant_id, settings=None, now=datetime.now(UTC))
+
     async def current(self, agent: BackendAgent) -> AgentBackendRevision | None:
         if not self.enabled:
             return None
@@ -1577,7 +1536,6 @@ class AgentBackendService:
             # A provider change keeps the agent's settings that still apply.
             settings = AgentSettings.of(current).for_backend(target, agent)
         target = target or DEFAULT_BACKEND
-        settings = granted_settings(original, target, model, settings)
         proposed = None
         if capture is not None:
             _refuse_named_agent_effort(target, settings)
@@ -1618,6 +1576,7 @@ class AgentBackendService:
         self._require_enabled()
         model = picked_model(target_backend, model)
         async with self._sessions() as session:
+            model = await _offered(session, agent.tenant_id, target_backend, model)
             return await self._preview(session, agent, target_backend, model, settings)
 
     async def preview_settings(
@@ -1653,7 +1612,7 @@ class AgentBackendService:
         async with self._sessions() as session:
             current = await agent_backends.current(session, agent.tenant_id, agent.agent_id)
             settings = AgentSettings.of(current).for_backend(target, captured or agent)
-            settings = granted_settings(agent, target or DEFAULT_BACKEND, picked, settings)
+            picked = await _offered(session, agent.tenant_id, target, picked)
             preview = await self._preview(session, agent, target, picked, settings, captured)
         if not preview.allowed:
             raise AgentBackendRefused("backend_not_allowed", provider=target_backend)
@@ -1668,7 +1627,6 @@ class AgentBackendService:
                 "requires": settings.facts().get("requires"),
                 "thread_mode": settings.thread_mode,
                 "effort": settings.effort,
-                "environment": settings.environment,
                 "agent_name": agent.name,
                 "preview_digest": preview.digest,
                 "digest": _revision_digest(agent, target, picked, settings),
@@ -1755,7 +1713,7 @@ class AgentBackendService:
                 # it stays an admin's call until a destination can consent to it.
                 # TODO: a per-channel setting allowing shared threads, then owners too.
                 raise AgentBackendRefused("admin_required_for_shared_threads")
-            settings = granted_settings(agent, backend or DEFAULT_BACKEND, model, settings)
+            model = await _offered(session, agent.tenant_id, backend, model)
             preview = await self._preview(
                 session, agent, backend, model, settings, captured, may_capture=False
             )
@@ -1796,7 +1754,6 @@ class AgentBackendService:
                     requires=cast(JsonValue, settings.facts().get("requires")),
                     thread_mode=settings.thread_mode,
                     effort=settings.effort,
-                    environment=settings.environment,
                 )
             except IntegrityError:
                 raise AgentBackendRefused("stale_revision") from None
@@ -1905,7 +1862,7 @@ class AgentBackendService:
                     **policy.model_dump(),
                     "enabled_backends": backends
                     if backends is not None
-                    else default_enabled_backends(),
+                    else await policy_store.tenant_default_backends(session, tenant_id),
                     "backends_explicit": backends is not None,
                 }
             )
@@ -2045,7 +2002,6 @@ async def resolve_turn_backend(
     if agent_choice is None:
         return None, ever_shared, "default"
     selection = agent_choice
-    require_agent_grant(tenant_id, agent.agent_id, selection, setting)
     # A switch runs a target built from the agent's source each turn, so the turn's
     # check needs the revision; settings on Claude and a record born on its provider don't.
     linked = (
@@ -2256,8 +2212,17 @@ def backend_is_enabled(backend: Provider, enabled_backends: tuple[Provider, ...]
 def agent_selection(
     backend: Provider, model: str | None = None, settings: AgentSettings | None = None
 ) -> ResolvedBackend:
-    """An agent's provider selection: a picked model or the provider default, and its settings."""
-    selection = backend_selection(backend)
+    """An agent's provider selection: a picked model or the provider default, and its settings.
+
+    An open backend has no default: it needs a well-formed `model`, which the caller
+    checked against the tenant's offer (`daimon.core.selfhosted_models.offered_model`).
+    """
+    if open_models(backend):
+        if model is None or not valid_model_id(model):
+            raise AgentBackendRefused("model_not_selectable")
+        selection = backend_selection(backend, model)
+    else:
+        selection = backend_selection(backend)
     if model is not None and model != selection.model:
         if backend == DEFAULT_BACKEND or model not in selectable_models(backend):
             raise AgentBackendRefused("model_not_selectable")
@@ -2328,13 +2293,24 @@ def picked_model(backend: Provider | None, model: str | None) -> str | None:
     """`model` if it is a selectable non-default; None for the provider default.
 
     The default is stored and previewed as no model, as before models could be
-    picked, so naming it changes no digest.
+    picked, so naming it changes no digest. An open backend has no default of its
+    own, so its model is always stored.
     """
     if model is None or backend is None:
         return None
-    return (
-        model if agent_selection(backend, model).model != backend_selection(backend).model else None
-    )
+    return model if agent_selection(backend, model).model != fixed_default_model(backend) else None
+
+
+async def _offered(
+    session: AsyncSession, tenant_id: uuid.UUID, backend: Provider | None, model: str | None
+) -> str | None:
+    """`model` checked against the tenant's offer; an open backend's default when None."""
+    if backend is None or not open_models(backend):
+        return model
+    from daimon.core.selfhosted_models import load_model_offer, offered_model
+
+    offer = await load_model_offer(session, tenant_id, settings=None, now=datetime.now(UTC))
+    return offered_model(offer, backend, model)
 
 
 def _default_cost(
@@ -2348,7 +2324,7 @@ def _default_cost(
         # An admin-picked model is priced from the provider tariff it runs on.
         tariff = provider_prices(agent_selection(target, model).profile).get((target, model))
         return list_price_preview(model, tariff or MODEL_PRICING.get(model))
-    model = backend_selection(target).model or agent.model
+    model = fixed_default_model(target) or agent.model
     if model is None:
         return "List price unavailable: agent model unknown. Worst case per reply: unknown."
     if target == DEFAULT_BACKEND and agent.source is not None:

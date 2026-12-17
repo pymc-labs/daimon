@@ -33,7 +33,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_READER_OF,
     tenant_scoped_display_title,
 )
-from daimon.core.defaults.owned import create_owned_record, keyless_provider, owned_scope
+from daimon.core.defaults.owned import create_owned_record, keyless_model, owned_scope
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import managed_agents, resource_ref, resource_scope
@@ -49,10 +49,9 @@ from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.turn.session_skills import latest_version
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.errors import MuxError
-from mux.contracts.ids import ModelRef, Provider, Scope, SkillRef
+from mux.contracts.ids import Provider, Scope, SkillRef
 from mux.contracts.resources import Agent, AgentPatch
 from mux.errors import ProviderError
-from mux.profiles import selectable_models
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
@@ -103,7 +102,7 @@ async def convert_agent_to_daimon(
     if not subject.is_admin:
         raise UserFacingError("Only an admin can convert an agent.")
     require_anthropic(anthropic)
-    target = provider or keyless_provider()
+    target = await keyless_model(sessionmaker, tenant_id, provider)
     async with agent_name_lock(sessionmaker, tenant_id=tenant_id, name=name):
         tagged = await find_agents_by_daimon_tag(
             anthropic, tenant_id=tenant_id, name=name, records=sessionmaker
@@ -133,7 +132,7 @@ async def convert_agent_to_daimon(
         kept = {str(server["name"]) for server in servers or ()}
         record = spec.model_copy(
             update={
-                "model": ModelRef(provider=target, id=selectable_models(target)[0]),
+                "model": target,
                 "mcp_servers": tuple(s for s in spec.mcp_servers or () if s.name in kept) or None,
                 # The target host supplies its own tools; Claude skills and model
                 # config have no meaning there.
@@ -179,7 +178,11 @@ async def convert_agent_to_daimon(
         default_agent_name=None,
     )
     _log.info(
-        "agent.converted", name=name, source_id=source.id, agent_id=created.id, provider=target
+        "agent.converted",
+        name=name,
+        source_id=source.id,
+        agent_id=created.id,
+        provider=target.provider,
     )
     return ConvertedAgent(created, dropped, copied, kept)
 

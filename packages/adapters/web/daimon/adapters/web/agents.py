@@ -174,13 +174,13 @@ async def _picked_elsewhere(
     if named is None:
         return None
     enabled = d.backends is not None and d.backends.enabled
-    policy = (
-        await d.backends.tenant_policy(caller.person.tenant_id)
+    offer = (
+        await d.backends.model_offer(caller.person.tenant_id)
         if d.backends is not None and enabled
         else None
     )
     try:
-        return catalog_model(f"{named.provider}:{named.id}", tenant=policy)
+        return catalog_model(f"{named.provider}:{named.id}", offer=offer)
     except AgentBackendRefused as exc:
         raise HTTPException(status_code=403, detail="That model isn't allowed here.") from exc
 
@@ -299,8 +299,8 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
         backends = make_backend_service(
             runtime.sessionmaker, runtime.settings.turn, capture_source=NO_CAPTURE
         )
-        policy = await backends.tenant_policy(tenant_id) if backends.enabled else None
-        offered = [c.model for c in list_model_choices(tenant=policy, default=None)]
+        offer = await backends.model_offer(tenant_id) if backends.enabled else None
+        offered = [c.model for c in list_model_choices(offer=offer, default=None)]
         platform, found = await channel_names(
             runtime, tenant_id, {c.channel_id for c in summary.channels}
         )

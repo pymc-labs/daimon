@@ -581,7 +581,7 @@ async def _move_to_another_provider(
     from daimon.core.turn.notices import provider_name
     from mux.contracts.config import DEFAULT_BACKEND
     from mux.contracts.ids import ModelRef
-    from mux.profiles import backend_selection
+    from mux.profiles import fixed_default_model
 
     setting = await agent_backends.current(
         session,
@@ -635,9 +635,7 @@ async def _move_to_another_provider(
         generation=last.generation if last is not None else 0,
         now=datetime.now(UTC),
     )
-    model = (
-        setting.model if setting is not None and setting.model else backend_selection(target).model
-    )
+    model = setting.model if setting is not None and setting.model else fixed_default_model(target)
     return model_name(ModelRef(provider=target, id=model)) if model else provider_name(target)
 
 

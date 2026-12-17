@@ -4,9 +4,8 @@ A web agent is a Managed Agents record, so the one sync target repins it there,
 with no consent to check. An agent switched to OpenAI or Gemini runs that record
 on its next turn, without custom skills unless an operator representation pins
 the exact source. A repin outdates that pin, so the operator updates it. Self-hosted
-runs a web agent only in an environment an operator granted that agent, so an agent
-without a grant cannot follow on it. Change this record with the behaviour, never
-delete it.
+runs a web agent only on a model its tenant's harness offers, so a tenant without an
+offer cannot pick it. Change this record with the behaviour, never delete it.
 """
 
 from __future__ import annotations
@@ -14,7 +13,6 @@ from __future__ import annotations
 import dataclasses
 import uuid
 from datetime import UTC, datetime
-from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
 
@@ -23,7 +21,7 @@ import pytest
 from cryptography.fernet import Fernet
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.adapters.web.server_skills import sync_deps
-from daimon.core.channel_backend import AgentBackendRefused, AgentSettings, granted_settings
+from daimon.core.channel_backend import AgentBackendRefused
 from daimon.core.config import Settings, WebSettings
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.server_skills.anthropic import ManagedAgentsTarget
@@ -149,10 +147,14 @@ def test_an_operator_representation_is_outdated_by_any_repin(provider: str) -> N
         preview_source_drops(with_skill_version(held, "skill_1", "2"), model)
 
 
-def test_self_hosted_refuses_a_web_agent_without_the_operators_grant(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Self-hosted is an agent model only where an operator granted the agent an environment."""
-    monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(tmp_path / "runtime.json"))
-    with pytest.raises(AgentBackendRefused, match="selfhosted requires channel configuration"):
-        granted_settings(_source(), "selfhosted", None, AgentSettings())
+def test_self_hosted_refuses_a_web_agent_without_the_tenants_offer() -> None:
+    """Self-hosted is an agent model only where the tenant's harness offers one."""
+    from daimon.core.selfhosted_models import ModelOffer, offered_model
+    from daimon.core.stores.domain import TenantBackendPolicy
+
+    policy = TenantBackendPolicy(
+        tenant_id=uuid.uuid4(), revision="1", enabled_backends=("anthropic", "selfhosted")
+    )
+    for model in (None, "gateway/model"):
+        with pytest.raises(AgentBackendRefused, match="model not selectable"):
+            offered_model(ModelOffer(policy, None), "selfhosted", model)

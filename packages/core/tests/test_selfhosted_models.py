@@ -30,7 +30,7 @@ from daimon.core.stores.domain import SelfHostedSetupRow
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.testing.factories import make_tenant
 from mux.drivers.selfhosted.wire import ModelEntry
-from sqlalchemy import update
+from sqlalchemy import delete, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 12, 17, 12, tzinfo=UTC)
@@ -371,3 +371,42 @@ async def test_a_turn_refuses_a_stale_or_missing_price(
         with pytest.raises(AdmissionDenied) as refused:
             await load_turn_setup(db_session, tenant_id, ASTRA["id"], settings=settings, now=NOW)
         assert refused.value.cause == "provider_not_configured", "no harness, no turn"
+
+
+async def test_a_keyless_tenant_with_a_setup_defaults_to_its_selfhosted_model(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No provider key: a setup puts self-hosted in its tenant's default allowlist and new
+    agents on its default model; a tenant without one is refused, never given another's."""
+    from daimon.core.defaults.owned import NoKeyedProvider, keyless_model
+    from daimon.core.provider_keys import DEFAULT_KEY_ENV
+    from daimon.core.stores.access_policy import load_access_policy
+    from mux.contracts.ids import ModelRef
+
+    for env in DEFAULT_KEY_ENV.values():
+        monkeypatch.delenv(env, raising=False)
+    setup = await _setup(db_session)
+    # The admin never chose: the tenant follows the deployment default.
+    await db_session.execute(
+        delete(TenantAccessPolicyRecord).where(
+            TenantAccessPolicyRecord.tenant_id == setup.tenant_id
+        )
+    )
+    bare = await make_tenant(db_session)
+    await db_session.commit()
+    async with FakeHarness([ASTRA, FLASH]).client() as http:
+        await refresh_catalog(
+            db_session_factory, setup, http=http, environ=ENVIRON, now=datetime.now(UTC)
+        )
+
+    mine = await load_access_policy(db_session, tenant_id=setup.tenant_id)
+    theirs = await load_access_policy(db_session, tenant_id=bare.id)
+    assert tuple(mine.enabled_backends) == ("anthropic", "selfhosted"), "the setup enables it"
+    assert tuple(theirs.enabled_backends) == ("anthropic",), "no setup, no self-hosted"
+    assert await keyless_model(db_session_factory, setup.tenant_id) == ModelRef(
+        provider="selfhosted", id=FLASH["id"]
+    ), "new agents get the setup's default"
+    with pytest.raises(NoKeyedProvider):
+        await keyless_model(db_session_factory, bare.id)

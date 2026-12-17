@@ -1985,7 +1985,6 @@ async def test_an_agent_turn_keeps_the_association_admission_stored(composed, or
             agent_name="test",
             preview_digest="preview",
             model="gpt-6-luna",
-            environment="sh_env_test",
         )
         if thread_id is not None:
             await thread_models.put_thread_consent(

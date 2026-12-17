@@ -2,13 +2,14 @@
 
 One source for every surface: `agent_catalog()` gives the priced, runnable
 models, a tenant's provider allowlist and `check_backend` narrow it, and
-`model_name()` names each entry. Claude's priced ids (fast presets included)
-come from here too, so nothing else reads the raw id table.
+`model_name()` names each entry. Self-hosted models are the tenant's offer
+(`daimon.core.selfhosted_models.load_model_offer`). Claude's priced ids (fast
+presets included) come from here too, so nothing else reads the raw id table.
 """
 
 from __future__ import annotations
 
-import uuid
+from typing import TYPE_CHECKING
 
 from daimon.core.agent_model_names import (
     AgentModel,
@@ -29,8 +30,14 @@ from daimon.core.constants import MODEL_DISPLAY_NAMES
 from daimon.core.pricing import AGENT_MODEL_PRICING
 from daimon.core.stores.domain import TenantBackendPolicy
 from mux.contracts.config import DEFAULT_BACKEND, ConfigRevision
-from mux.contracts.ids import ChannelRef, ModelRef, Provider
+from mux.contracts.ids import PROVIDERS, ChannelRef, ModelRef, Provider
+from mux.profiles.selfhosted import LOOP
 from pydantic import BaseModel, ConfigDict
+
+if TYPE_CHECKING:
+    from daimon.core.selfhosted_models import ModelOffer, OfferedModel
+
+SELFHOSTED: Provider = LOOP.provider
 
 _DEFAULT_DESCRIPTION = "the default"
 
@@ -107,28 +114,37 @@ def _runnable(entry: AgentModel, tenant: TenantBackendPolicy | None) -> bool:
     return True
 
 
+def _offered_choice(model: OfferedModel, default: ModelRef | None) -> ModelChoice:
+    """A self-hosted model as listed: its catalog name, grouped by its upstream provider."""
+    price = (
+        "Free"
+        if model.price_source == "free"
+        else f"~${model.price.input:g} input / ${model.price.output:g} output per million tokens"
+    )
+    ref = ModelRef(provider=SELFHOSTED, id=model.id)
+    return ModelChoice(
+        id=model.id,
+        label=model.name,
+        description=f"{model.provider}, {price}",
+        is_default=ref == default,
+        provider=SELFHOSTED,
+        price=price,
+    )
+
+
 def list_model_choices(
-    *,
-    tenant: TenantBackendPolicy | None,
-    default: ModelRef | None,
-    agent_id: uuid.UUID | None = None,
+    *, offer: ModelOffer | None, default: ModelRef | None
 ) -> tuple[ModelChoice, ...]:
     """Every model this tenant's agents can run now, `default` flagged.
 
-    With `agent_id`, a model that needs an operator grant is listed only when
-    that agent holds one: any other agent picking it would be refused.
-
-    `tenant` None means provider choice is off here: Claude only. Unpriced,
-    expired and unrunnable models are absent.
+    `offer` None means provider choice is off here: Claude only. Unpriced,
+    expired and unrunnable models are absent; self-hosted models are the offer's.
     """
     # The turn package imports thread_models, which imports this module.
     from daimon.core.turn.notices import provider_name
 
-    entries = agent_catalog()
-    if tenant is not None:
-        listed = {(e.model.provider, e.model.id) for e in entries}
-        entries += _granted_entries(str(tenant.tenant_id), listed, agent_id)
-    return tuple(
+    tenant = offer.policy if offer is not None else None
+    listed = tuple(
         ModelChoice(
             id=entry.model.id,
             label=model_name(entry.model),
@@ -137,42 +153,25 @@ def list_model_choices(
             provider=entry.model.provider,
             price=entry.price,
         )
-        for entry in catalog_order(entries, lambda e: e.model, lambda e: e.output_usd)
+        for entry in catalog_order(agent_catalog(), lambda e: e.model, lambda e: e.output_usd)
         if _runnable(entry, tenant)
     )
+    selfhosted = offer.selfhosted if offer is not None else None
+    if selfhosted is None:
+        return listed
+    return (*listed, *(_offered_choice(model, default) for model in selfhosted.models))
 
 
-def _granted_entries(
-    tenant_id: str, listed: set[tuple[str, str]], agent_id: uuid.UUID | None
-) -> tuple[AgentModel, ...]:
-    """Models an operator grants this tenant's agents, beyond the public catalog."""
-    from daimon.core.turn.runtimes import agent_granted_prices
-
-    return tuple(
-        AgentModel(
-            ModelRef.model_validate({"provider": rate.provider, "id": rate.model}),
-            f"~${rate.input} input / ${rate.output} output per million tokens",
-            float(rate.input),
-            float(rate.output),
-        )
-        for rate in agent_granted_prices(tenant_id, agent_id).values()
-        if (rate.provider, rate.model) not in listed
-    )
-
-
-def catalog_model(
-    value: str, *, tenant: TenantBackendPolicy | None, agent_id: uuid.UUID | None = None
-) -> ModelRef:
+def catalog_model(value: str, *, offer: ModelOffer | None) -> ModelRef:
     """The catalog model `value` names (`provider:id`, an id or a name).
 
     Raises `AgentBackendRefused("model_not_selectable")` for anything else, or
-    `AmbiguousModel` when a name matches several. With `agent_id`, a grant-gated
-    model that agent does not hold is not in the catalog (see `list_model_choices`).
+    `AmbiguousModel` when a name matches several.
     """
-    choices = list_model_choices(tenant=tenant, default=None, agent_id=agent_id)
+    choices = list_model_choices(offer=offer, default=None)
     available = [choice.model for choice in choices]
     provider, sep, model_id = value.strip().partition(":")
-    if sep:
+    if sep and provider in PROVIDERS:
         ref = next((m for m in available if (m.provider, m.id) == (provider, model_id)), None)
         if ref is None:
             raise AgentBackendRefused("model_not_selectable")

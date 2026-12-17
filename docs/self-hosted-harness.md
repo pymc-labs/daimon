@@ -125,9 +125,9 @@ guarantees are in the
 
 ## Know the limits
 
-- **Where it applies.** A channel pin, or an agent's model once `--agent`
-  grants it; a channel pin outranks the agent's. Never a shared thread's agent
-  choice. A shared
+- **Where it applies.** A channel pin or an agent's model, from the models
+  the harness offers; a channel pin outranks the agent's. Never a shared
+  thread's agent choice. A shared
   thread is one session for everyone, without each person's own sign-ins. `ask` rules and
   publishing confirmations pause for Daimon's Approve card.
 - **No effort or spend limit.** A reply is bounded by the
