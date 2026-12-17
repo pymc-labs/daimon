@@ -1,8 +1,8 @@
 """The seam hooks a staged switch's build fills: each changes nothing until its switch is On.
 
-`switch_on` is the one test: Report only (`shadow`) counts as Off. The hooks are the key
-home (`key_home`) and the signed `room` claim (`signed_room`). The MCP packs and the
-scheduler loops have their own tests in their adapters.
+`switch_on` is the one test: Report only (`shadow`) counts as Off. The hook here is the key
+home (`key_home`); the Spaces decision (`place_decision`) has its own tests, as do the MCP
+packs and the scheduler loops in their adapters.
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ from daimon.core._models import AgentMcpCredential, FeatureValue
 from daimon.core.features.staged import STAGED_SWITCHES, StagedSwitch, switch_on
 from daimon.core.key_home import KeyHome
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.signed_room import SignedRoom, routine_room
 from daimon.core.stores.agent_tool_rules import AgentToolRule
 from daimon.testing.factories import make_tenant
 from daimon.testing.source_scan import (
@@ -29,8 +28,7 @@ from daimon.testing.source_scan import (
     on_reads,
     sample_findings,
 )
-from sqlalchemy import delete
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 NOW = datetime(2026, 12, 13, tzinfo=UTC)
 
@@ -150,41 +148,6 @@ async def test_the_spaces_key_home_answers_only_where_spaces_is_on(
     monkeypatch.setattr(space_access, "KEY_HOME", home)
     assert await key_home.key_home(db_session, off) is key_home.AGENT_KEY_HOME
     assert await key_home.key_home(db_session, tenant) is home
-
-
-async def test_a_signed_room_is_the_spaces_answer_only_where_spaces_is_on(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    tenant = (await make_tenant(db_session)).id
-    await db_session.commit()
-    destination = {"place_type": "channel", "channel_id": "C1"}
-
-    class _Spaces:
-        async def routine_room(self, *_: object, **__: object) -> tuple[str, SignedRoom]:
-            return "C1", "team"
-
-    async def room() -> tuple[str, SignedRoom] | None:
-        return await routine_room(
-            db_session_factory,
-            tenant_id=tenant,
-            platform="slack",
-            destination=destination,
-            person=None,
-            now=NOW,
-        )
-
-    assert await room() is None, "no hook: off Discord names no room"
-    monkeypatch.setattr(space_access, "SIGNED_ROOM", _Spaces())
-    assert await room() is None, "spaces Off"
-    await _set(db_session, tenant, "spaces", "shadow")
-    await db_session.commit()
-    assert await room() is None, "Report only"
-    await db_session.execute(delete(FeatureValue))
-    await _set(db_session, tenant, "spaces", "on")
-    await db_session.commit()
-    assert await room() == ("C1", "team")
 
 
 def _calls_switch_on(node: ast.AST) -> bool:

@@ -384,7 +384,7 @@ async def read_raw_facts(
         await session.connection(
             execution_options={"isolation_level": "REPEATABLE READ", "postgresql_readonly": True}
         )
-        return await _read(session, tenant_id)
+        return await raw_facts_in(session, tenant_id)
 
 
 async def _members(session: AsyncSession, tenant_id: uuid.UUID) -> tuple[Member, ...]:
@@ -400,7 +400,9 @@ async def _members(session: AsyncSession, tenant_id: uuid.UUID) -> tuple[Member,
     )
 
 
-async def _read(session: AsyncSession, tenant_id: uuid.UUID) -> StoredRawFacts | None:
+async def raw_facts_in(session: AsyncSession, tenant_id: uuid.UUID) -> StoredRawFacts | None:
+    """`read_raw_facts` in the caller's open transaction, for a reader that takes its own
+    snapshot of these facts and others (`daimon.core.place_decision`)."""
     guild = await session.get(DiscordGuildFacts, tenant_id, populate_existing=True)
     if guild is None:
         return None

@@ -40,8 +40,8 @@ from daimon.core.space_access import (
     resolve_credentials,
     resolve_place,
     resolve_repo_grants,
-    resolve_tool_rule,
     rule_for,
+    server_rules,
     visible_spaces,
 )
 from daimon.core.spaces import WORKSPACE, Audience, from_yaml_spaces
@@ -187,6 +187,13 @@ def test_no_room_never_reaches_a_room_kept_apart() -> None:
     assert resolve_repo_grants(dm, OPEN, grants=(GrantRow(SET_A, 8009, "read", "write"),)) == {}
 
 
+def _tool_rule(
+    place: Place, spaces: Spaces, rules: tuple[RuleRow, ...], tool_key: str, url: str
+) -> ResolvedAgentToolRule | None:
+    """The rule `server_rules` finds for one `server/tool` key."""
+    return server_rules(place, spaces, rules=rules, server_url=url).get(tool_key.partition("/")[2])
+
+
 def test_tool_rules_take_the_strictest_and_a_rooms_rule_stays_in_its_room() -> None:
     rules = (
         RuleRow(WS, "find/lookup", FIND, None, "allow"),
@@ -196,7 +203,7 @@ def test_tool_rules_take_the_strictest_and_a_rooms_rule_stays_in_its_room() -> N
 
     def rule(room: str | None) -> ResolvedAgentToolRule | None:
         place = at(room, standing=Standing((WORKSPACE,)))
-        return resolve_tool_rule(place, OPEN, rules=rules, tool_key="find/lookup", server_url=FIND)
+        return _tool_rule(place, OPEN, rules, "find/lookup", FIND)
 
     assert rule("open-room") == ResolvedAgentToolRule(rule="deny")
     assert rule("other-room") == ResolvedAgentToolRule(rule="allow")
@@ -211,11 +218,9 @@ def test_a_renamed_tools_old_rule_stands_until_the_new_name_has_a_row() -> None:
     new, old = next(iter(renamed.items()))
     place = at("open-room")
     only_old = (RuleRow(WS, old, url, None, "deny"),)
-    assert resolve_tool_rule(place, OPEN, rules=only_old, tool_key=new, server_url=url) == (
-        ResolvedAgentToolRule(rule="deny")
-    )
+    assert _tool_rule(place, OPEN, only_old, new, url) == (ResolvedAgentToolRule(rule="deny"))
     cleared = (*only_old, RuleRow(WS, new, url, None, None))
-    assert resolve_tool_rule(place, OPEN, rules=cleared, tool_key=new, server_url=url) is None
+    assert _tool_rule(place, OPEN, cleared, new, url) is None
 
 
 def test_repository_grants_follow_the_place() -> None:
@@ -270,9 +275,7 @@ def named(place: Place) -> tuple[dict[str, str], dict[str, str | None], dict[int
     keys = keys_at(place, NAMED, keys=NAMED_KEYS, sign_ins=OWN)
     rules: dict[str, str | None] = {}
     for r in NAMED_RULES:
-        got = resolve_tool_rule(
-            place, NAMED, rules=NAMED_RULES, tool_key=r.tool_key, server_url=r.server_url
-        )
+        got = _tool_rule(place, NAMED, NAMED_RULES, r.tool_key, r.server_url)
         rules[r.tool_key] = got.rule if got else None
     grants = resolve_repo_grants(place, NAMED, grants=NAMED_GRANTS)
     return keys, rules, {repo: g.ceiling for repo, g in grants.items()}
@@ -363,7 +366,7 @@ def test_a_renamed_tools_new_row_hides_the_old_denial_outside_the_spaces_in_reac
     old_deny = RuleRow(WS, old, url, None, "deny")
 
     def rule(*rows: RuleRow) -> ResolvedAgentToolRule | None:
-        return resolve_tool_rule(place, NAMED, rules=rows, tool_key=new, server_url=url)
+        return _tool_rule(place, NAMED, rows, new, url)
 
     assert rule(old_deny) == ResolvedAgentToolRule(rule="deny")
     assert rule(old_deny, RuleRow(WS, new, url, None, None)) is None

@@ -595,6 +595,10 @@ class Audience:
     """Threads (keys) under a room in `chat_rooms` that the room rule leaves out here."""
     open_threads: tuple[str, ...] | None = None
     """With the rule an allow-list: these threads, and no other, are read here."""
+    narrow: bool = False
+    """A room a Space is open in that is narrow: a private thread, or a room some of the
+    Space's members cannot view while every viewer is a member. Judged on the room the call
+    was placed in (`signed_room_of`)."""
 
     @property
     def own(self) -> bool:
@@ -964,7 +968,11 @@ def _decide(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
                 call, path=HELD_PATH, channel=call.held, parent=None, public_thread=False, held=None
             ),
         )
-        if row.kind != "private" or (call.asker_discord or "") not in held.readers:
+        if row.kind != "private":
+            return _nothing("unknown", HELD_ELSEWHERE)
+        if held.place == "unknown":
+            return held  # the held room's facts are missing or stale: not known, not refused
+        if (call.asker_discord or "") not in held.readers:
             return _nothing("unknown", HELD_ELSEWHERE)
         return held
     if row.kind == "private":
@@ -1029,9 +1037,12 @@ def _room(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
 
     def in_space(sp: SpaceSpec | None, rooms: Iterable[str]) -> Audience:
         chat, closed, through = _ruled(pol, f, rooms, origin, call.reads)
+        narrow = f.meta[channel][0] == _PRIVATE_THREAD or _narrow(f, readers, sp)
         if sp is None:
-            return Audience("space", (), chat, readers, OPEN_WORKSPACE, (), closed, through)
-        return Audience("space", (sp.name,), chat, readers, IN_SPACE, _shares(sp), closed, through)
+            return Audience("space", (), chat, readers, OPEN_WORKSPACE, (), closed, through, narrow)
+        return Audience(
+            "space", (sp.name,), chat, readers, IN_SPACE, _shares(sp), closed, through, narrow
+        )
 
     sp = pol.pinned_at(here)
     if sp is not None:
@@ -1055,6 +1066,15 @@ def _room(facts: Mapping[str, Any], pol: _Policy, call: Call) -> Audience:
     return in_space(matched[0], everyone_reads)
 
 
+def _narrow(f: _Facts, readers: Iterable[str], sp: SpaceSpec | None) -> bool:
+    """Every viewer is a member of the Space, and some member cannot view the room."""
+    viewers = set(readers)
+    if sp is None or any(not (f.people[u].role_ids & sp.members) for u in viewers):
+        return False
+    holders = {u for u, p in f.people.items() if p.role_ids & sp.members}
+    return bool(holders) and not holders <= viewers
+
+
 def matched_spaces(facts: Mapping[str, Any], call: Call) -> tuple[str, ...]:
     """The Spaces open for `call`, by name: `decide`'s answer. Empty on any stale, unknown,
     outside, ambiguous or guest-only call; `(WORKSPACE,)` in a workspace that names no
@@ -1065,38 +1085,21 @@ def matched_spaces(facts: Mapping[str, Any], call: Call) -> tuple[str, ...]:
 SignedRoomClaim = Literal["dm", "team", "narrow", "contained"]
 
 
-def signed_room_of(facts: Mapping[str, Any], call: Call) -> SignedRoomClaim:
-    """The `room` claim of a signed MCP call, from the place `decide` judged it in: a held
-    call's claim is its held room's.
+def signed_room_of(found: Audience) -> SignedRoomClaim:
+    """The `room` claim of a signed MCP call, from the place `decide` judged it in (a held
+    call's is its held room's): it is read off that placement, never judged again.
 
     - `dm`: a private place where `decide` opened a Space.
     - `contained`: no Space is open here: a refused held call, stale facts, an unknown
       channel, an outside, ambiguous or guest-only room, or a private place with no Space.
-    - `narrow`: a private thread, or a room some of the Space's members cannot view while
-      every viewer is a member.
+    - `narrow`: a room `decide` found narrow (`Audience.narrow`).
     - `team`: any other room a Space is open in, a room with guests included.
     """
-    found = decide(facts, call)
     if not found.spaces or found.place not in ("private", "space"):
         return "contained"
     if found.place == "private":
         return "dm"
-    held = call.held is not None and call.held not in (call.channel, call.parent)
-    channel = call.held if held else call.channel
-    f = _fresh(facts)
-    if f is None or channel is None or channel not in f.meta:
-        return "contained"
-    if f.meta[channel][0] == _PRIVATE_THREAD:
-        return "narrow"
-    pol = _policy(facts)
-    sp = None if pol is None else pol.spaces.get(found.spaces[0])
-    if sp is None:
-        return "team"
-    viewers = set(f.viewers(f.here(channel)))
-    if any(not (f.people[u].role_ids & sp.members) for u in viewers):
-        return "team"
-    holders = {u for u, p in f.people.items() if p.role_ids & sp.members}
-    return "narrow" if holders and not holders <= viewers else "team"
+    return "narrow" if found.narrow else "team"
 
 
 @dataclass(frozen=True)

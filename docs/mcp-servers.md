@@ -111,17 +111,19 @@ The token carries these claims:
 | `sub` | `<platform>:<user id>` of the person who asked |
 | `channel`, `msg` | the channel, thread or DM the asking message is in, and that message |
 | `room` | on Discord, with `channel`: the kind of place the answer goes to |
+| `room`, where `spaces` is On | for a running Discord turn that a person's own message started, in a room, thread, DM or held session: the room's kind from Spaces, or `contained` where Spaces cannot place the call. A DM held to a room signs that room's kind. Any other DM is `dm` only for a member of a Space, or for anyone while the access policy names no Space |
+| `room`, when reading `spaces` fails | for that same turn: `contained`, without an admin's team mark. Other calls sign `room` as without Spaces |
 | `routine` | with `"routine_claims": true`: the routine whose run posts to `channel` |
 | `wake` | with `"wake_claims": true`: why a call with no new message runs |
 | `rev`, `routine_name` | with `routine`: a hash of its prompt, owner, agent name and destination (none while paused), and its name |
 | `owner` | with a channel or thread `routine`, or a workflow's agent step: the routine's owner or the person the run is for, not an asker |
 | `chat` | with `"agent_chat_claims": true`: `agent`, in [an agent chat](unattended.md#an-agent-chat) |
 
-`room` is `dm` for a direct message. In a room it is `contained` or `narrow` as
+Without Spaces, `room` is `dm` for a DM. In a room it is `contained` or `narrow` as
 [Rooms with outside people](outside-people.md#contained-and-narrow-rooms) defines them,
 and `team` for any other room. Contained wins over narrow, and a room Daimon cannot judge
-is `contained`. Daimon judges the room again on every request, whatever that feature is
-set to.
+is `contained`. Daimon judges the room again on every request, whatever that feature's
+setting.
 
 When Daimon opens a thread for its answer, `room` judges that thread while `channel` stays
 the message's channel; a new public thread reads as its channel. A routine that posts to a

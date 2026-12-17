@@ -49,7 +49,7 @@ from daimon.adapters.cli.tenant import TenantSelector, discover_tenant, resolve_
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.config import load_settings
 from daimon.core.errors import DaimonError
-from daimon.core.place_audience import room_facts_for
+from daimon.core.place_decision import room_facts_for
 from daimon.core.spaces import (
     CARRIED_KEYS,
     HELD_PATH,

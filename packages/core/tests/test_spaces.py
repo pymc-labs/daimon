@@ -201,7 +201,7 @@ def test_a_viewer_from_outside_closes_the_room_to_every_space() -> None:
     got = ask(TEAM, "alice", ALUMNI)
     assert (got.place, got.spaces, got.shares, got.reason) == ("outside", (), (), spaces.OUTSIDE)
     assert got.chat_rooms == (key(ALUMNI),)
-    assert signed_room_of(TEAM, Call(ROOM, "alice", ALUMNI)) == "contained"
+    assert signed_room_of(decide(TEAM, Call(ROOM, "alice", ALUMNI))) == "contained"
 
 
 def test_a_pinned_room_uses_its_own_space_and_fails_closed_on_any_other_viewer() -> None:
@@ -293,8 +293,8 @@ def test_a_workspace_with_no_spaces_keeps_its_one_open_space_on_every_path() -> 
             assert (got.spaces, got.shares) == ((WORKSPACE,), ()), path
     assert ask(facts, "m", GENERAL).chat_rooms == (key(GENERAL),)
     assert spaces.asker_standing(facts, "m").spaces == (WORKSPACE,)
-    assert signed_room_of(facts, Call(ROOM, "m", GENERAL)) == "team"
-    assert signed_room_of(stale, Call(ROOM, "m", GENERAL)) == "contained"
+    assert signed_room_of(decide(facts, Call(ROOM, "m", GENERAL))) == "team"
+    assert signed_room_of(decide(stale, Call(ROOM, "m", GENERAL))) == "contained"
 
 
 def test_stale_facts_an_unreadable_policy_and_a_missing_hold_mode_fail_closed() -> None:
@@ -333,6 +333,15 @@ def test_a_held_call_shows_only_in_the_own_place_of_someone_who_views_the_room()
     assert held == ask(TEAM, "bob", SMALL)
     assert decide(TEAM, Call(DM, "ben", None, held=SMALL)).reason == spaces.HELD_ELSEWHERE
     assert decide(TEAM, Call(ROOM, "bob", GENERAL, held=SMALL)).reason == spaces.HELD_ELSEWHERE
+    # Facts that are stale or name no such room say nothing of who views it: not known for
+    # now, never refused as shown elsewhere.
+    stale = world(PEOPLE, ROOMS, TEAM_POLICY, fresh=False)
+    for facts, room, reason in (
+        (stale, SMALL, spaces.STALE),
+        (TEAM, "unseen", spaces.UNKNOWN_ROOM),
+    ):
+        got = decide(facts, Call(DM, "ben", None, held=room))
+        assert (got.place, got.reason) == ("unknown", reason), room
 
 
 def test_a_space_room_reads_rooms_its_viewers_read_whole_but_never_another_pinned_space() -> None:
@@ -359,8 +368,12 @@ def test_threads_follow_their_parent_room() -> None:
     unseen = "730000000000000003"
     lacking = decide(facts, Call(ROOM, "alice", unseen, parent=SMALL, public_thread=True))
     assert lacking.spaces == ("team",)
+    # The claim is read off that placement: the parent's kind, not an unknown room.
+    assert signed_room_of(lacking) == "narrow"
+    in_general = Call(ROOM, "alice", unseen, parent=GENERAL, public_thread=True)
+    assert signed_room_of(decide(facts, in_general)) == "team"
     assert decide(facts, Call(ROOM, "alice", unseen, parent=SMALL)).reason == spaces.UNKNOWN_ROOM
-    assert signed_room_of(facts, Call(ROOM, "alice", private)) == "narrow"
+    assert signed_room_of(decide(facts, Call(ROOM, "alice", private))) == "narrow"
 
 
 def test_excluded_rooms_and_the_policy_room_rules_limit_chat() -> None:
@@ -400,7 +413,7 @@ def test_the_room_fact_rule_reads_narrow_rooms_inside_and_unusable_facts_know_no
 
 def test_signed_room_claims() -> None:
     def claim(who: str | None, room: str | None, facts: Mapping[str, Any] = TEAM) -> str:
-        return signed_room_of(facts, Call(ROOM if room else DM, who, room))
+        return signed_room_of(decide(facts, Call(ROOM if room else DM, who, room)))
 
     assert claim("alice", None) == "dm"
     assert claim("alice", GENERAL) == "team"
@@ -415,13 +428,13 @@ def test_signed_room_claims() -> None:
 
 def test_a_held_call_claims_the_room_it_is_held_to_or_nothing() -> None:
     # Held and allowed: the held room's claim, never the private place's.
-    assert signed_room_of(TEAM, Call(DM, "bob", None, held=SMALL)) == "narrow"
-    assert signed_room_of(TEAM, Call(DM, "bob", None, held=GENERAL)) == "team"
-    assert signed_room_of(TEAM, Call(WEB, "alice", None, held=ACME_ROOM)) == "team"
+    assert signed_room_of(decide(TEAM, Call(DM, "bob", None, held=SMALL))) == "narrow"
+    assert signed_room_of(decide(TEAM, Call(DM, "bob", None, held=GENERAL))) == "team"
+    assert signed_room_of(decide(TEAM, Call(WEB, "alice", None, held=ACME_ROOM))) == "team"
     # Held and refused, from a DM by someone who cannot view the room, or from another room.
-    assert signed_room_of(TEAM, Call(DM, "ben", None, held=SMALL)) == "contained"
-    assert signed_room_of(TEAM, Call(ROOM, "bob", GENERAL, held=SMALL)) == "contained"
-    assert signed_room_of(TEAM, Call(DM, "alice", None, held=ALUMNI)) == "contained"
+    assert signed_room_of(decide(TEAM, Call(DM, "ben", None, held=SMALL))) == "contained"
+    assert signed_room_of(decide(TEAM, Call(ROOM, "bob", GENERAL, held=SMALL))) == "contained"
+    assert signed_room_of(decide(TEAM, Call(DM, "alice", None, held=ALUMNI))) == "contained"
 
 
 # ---- The policy file ---------------------------------------------------------------------------
@@ -559,7 +572,7 @@ def test_a_policy_file_of_the_production_shape_decides_every_kind_of_place() -> 
     def run(who: str, room: str | None) -> tuple[tuple[str, ...], frozenset[str], str]:
         call = Call(ROOM if room else DM, who, room)
         got = decide(facts, call)
-        return got.spaces, frozenset(s.id for s in got.shares), signed_room_of(facts, call)
+        return got.spaces, frozenset(s.id for s in got.shares), signed_room_of(got)
 
     team_repos = frozenset(team.repos_write)
     assert run("alice", None) == (("team",), frozenset(), "dm")

@@ -35,6 +35,7 @@ from daimon.adapters.mcp.tools.watches import callback_watch_terms
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX, DM_SCOPE_PREFIX
 from daimon.core.agent_chat_requester import driver_signed_in
 from daimon.core.audience_gate import read_audience_mode
+from daimon.core.call_place import of_turn
 from daimon.core.channel_audience import settled_audience
 from daimon.core.config import SignedIdentityServer, load_watches_settings
 from daimon.core.continuity.continuation import ContinuationRequest
@@ -75,7 +76,8 @@ from daimon.core.mcp_identity import (
 from daimon.core.mcp_server_url import same_ascii_mcp_url
 from daimon.core.ops_catalog import OpsCode
 from daimon.core.ops_events import OpsEvent, report_ops_event
-from daimon.core.signed_room import SignedRoom, routine_room, turn_room
+from daimon.core.place_decision import Off, Operation, decide_operation
+from daimon.core.signed_room import SignedRoom, decided_room, routine_room, signs_room, turn_room
 from daimon.core.stores import watches
 from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.domain import (
@@ -811,6 +813,24 @@ async def _bearer_tenant(auth: TokenVerifier, request: Request) -> uuid.UUID | N
     return _claimed_tenant(access.claims) if access is not None else None
 
 
+def _operation(
+    origin: TurnOriginRow, server: SignedIdentityServer, public_url: str | None, parsed: object
+) -> Operation:
+    """What a relayed body asks of `server`, as its tool rules name it: the turn's agent,
+    which mounts the relay as the server's name at its relay URL (`relay_url`), and the whole
+    name of a called tool. Without a public URL no agent can mount the relay, so no rule
+    names the URL this gives."""
+    tool = called_tool(parsed)
+    method = cast("dict[str, object]", parsed).get("method") if isinstance(parsed, dict) else None
+    return Operation(
+        origin.responder_ma_agent_id,
+        server.name,
+        relay_url(public_url or "", server.name),
+        tool=tool,
+        listing=method == "tools/list",
+    )
+
+
 def _tool_name(parsed: object) -> str | None:
     """The tool a parsed `tools/call` names, clipped; never its arguments."""
     name = called_tool(parsed)
@@ -1053,8 +1073,29 @@ def build_identity_relay_route(
             assert tokens is not None
             place = origin_turn_place(origin) if origin is not None else None
             signed_for = person if isinstance(person, str) else None
+            # The one Spaces decision of this call: only for a person's own running turn
+            # whose room a call names. Nothing else this request signs reads the switch.
+            decision = (
+                await decide_operation(
+                    sessionmaker,
+                    of_turn(
+                        origin,
+                        person=account_id,
+                        asker_user_id=signed_for,
+                        held=parse_hold_claim(claims[HOLD_CLAIM]).channel_id
+                        if HOLD_CLAIM in claims
+                        else None,
+                    ),
+                    _operation(origin, server, public_url, parsed),
+                    clock=clock,
+                )
+                if origin is not None and signs_room(origin) and _live_person_turn(origin, now=now)
+                else None
+            )
             room = (
-                await turn_room(sessionmaker, origin, person=signed_for, now=now)
+                decided_room(decision)
+                if decision is not None and not isinstance(decision, Off)
+                else await turn_room(sessionmaker, origin, person=signed_for, now=now)
                 if origin is not None and origin.platform_channel_id
                 else None
             )
