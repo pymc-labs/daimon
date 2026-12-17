@@ -7,6 +7,7 @@ package what it would accept."""
 from __future__ import annotations
 
 import json
+import sys
 from types import MappingProxyType
 from typing import Any
 
@@ -47,6 +48,8 @@ from .support import (
 ACCOUNT = "00000000-0000-4000-8000-0000000000a2"
 DIGEST = "A" * 43
 UUIDS = st.uuids().map(str)
+LIMIT = sys.get_int_max_str_digits()
+"""The most digits this interpreter reads and writes an integer with; 0 when the limit is off."""
 
 
 def refusal(text: str) -> str:
@@ -214,6 +217,8 @@ def test_a_space_place_may_open_no_space_and_settings_are_opaque() -> None:
     given["folders"].append("f2")
     given["added"] = True
     assert space.settings == {"folders": ["f1"], "inner": {"k": [1]}}, "a copy of its own"
+    longest = 10 ** (LIMIT - 1) if LIMIT else 10**5000
+    assert Space("alpha", {"n": longest}).settings == {"n": longest}, "the most digits it reads"
 
 
 def test_each_kind_of_document_is_read_whole() -> None:
@@ -265,8 +270,13 @@ PERSON = LiveCaller(Person(ACCOUNT))
         lambda: Space("alpha", {"n": float("inf")}),
         lambda: Space("alpha", {1: "x"}),
         lambda: Space("alpha", {"pair": (1, 2)}),
-        # More digits than Python reads or writes a JSON integer with:
-        lambda: Space("alpha", {"n": 10**4300}),
+        # More digits than this interpreter reads or writes a JSON integer with, when it has a
+        # limit:
+        *([lambda: Space("alpha", {"n": 10**LIMIT})] if LIMIT else []),
+        # A string or key with no UTF-8 bytes (an unpaired surrogate):
+        lambda: Space("alpha", {"k": "\ud800"}),
+        lambda: Space("alpha", {"\udc00": 1}),
+        lambda: Space("alpha", {"k": [{"k": "a\udfffb"}]}),
         lambda: Space("alpha", {"when": object()}),
         lambda: History(closed_threads=("a:b:c",), open_threads=("a:b:c",)),
         lambda: History(rooms=["a:b:c"]),
@@ -298,8 +308,13 @@ def test_daimon_cannot_build_a_document_the_receiver_would_refuse(make: Any) -> 
 
 ANY = st.none() | st.booleans() | st.integers() | st.floats() | st.text(max_size=4)
 """Any value at all for a field, right or wrong."""
+TEXT = st.text(st.characters(exclude_categories=()) | st.characters(categories=["Cs"]), max_size=3)
+"""Any text, unpaired surrogates included."""
+EDGE = st.sampled_from([10 ** (LIMIT - 1), 10**LIMIT] if LIMIT else [10**5000])
+"""Integers at the interpreter's digit limit and one digit past it."""
 SETTINGS = (
     st.dictionaries(st.text(max_size=4), JSON, max_size=3)
+    | st.dictionaries(TEXT, TEXT | EDGE, max_size=2)
     | ANY
     | st.dictionaries(st.integers() | st.text(max_size=2), ANY | st.tuples(ANY), max_size=2)
 )

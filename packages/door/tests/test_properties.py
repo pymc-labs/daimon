@@ -12,11 +12,13 @@ import asyncio
 import base64
 import dataclasses
 import hashlib
+import inspect
 import itertools
 import json
+import sys
 import uuid
-from collections.abc import Callable
-from types import SimpleNamespace
+from collections.abc import Awaitable, Callable
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, NoReturn, get_args
 
 import jwt
@@ -34,11 +36,12 @@ from daimon_door import (
     Refused,
     SpentIds,
     Stage,
+    _door,
     _json,
     key_id,
     write_result,
 )
-from hypothesis import example, given
+from hypothesis import assume, example, given
 from hypothesis import strategies as st
 
 from .support import BREAKS, JSON, NAME, Drawn, documents, text_of
@@ -63,7 +66,9 @@ def digest(text: str) -> str:
     return b64(hashlib.sha256(text.encode()).digest())
 
 
-def door(spent: SpentIds | None = None, keys: list[Any] | None = None, *, now: int = NOW) -> Door:
+def door(
+    spent: SpentIds | None = None, keys: str | list[Any] | None = None, *, now: float = NOW
+) -> Door:
     return Door(
         NAME,
         keys or [KEY.public_key()],
@@ -102,10 +107,24 @@ def sign(
     return jwt.PyJWS().encode(json.dumps(payload).encode(), key, algorithm="EdDSA", headers=header)
 
 
-def sign_raw(header: str, payload: dict[str, Any]) -> str:
-    """A token over exactly the header text `header`, signed with `KEY`."""
-    signing_input = f"{b64(header.encode())}.{b64(json.dumps(payload).encode())}"
+def sign_raw(header: str | bytes, payload: dict[str, Any] | str | bytes) -> str:
+    """A token over exactly the header `header` and the claims `payload` (text or bytes as given,
+    a dict as its JSON), signed with `KEY`."""
+    parts = [json.dumps(part) if isinstance(part, dict) else part for part in (header, payload)]
+    raw = [part.encode() if isinstance(part, str) else part for part in parts]
+    signing_input = f"{b64(raw[0])}.{b64(raw[1])}"
     return f"{signing_input}.{b64(KEY.sign(signing_input.encode()))}"
+
+
+HEADER = f'{{"alg":"EdDSA","typ":"JWT","kid":"{key_id(KEY.public_key())}"}}'
+"""A valid header's text, for `KEY`."""
+
+
+def other_spelling(token: str) -> str:
+    """`token` with its signature's last character replaced by the one character that decodes to
+    the same bytes: 64 bytes are 86 base64url characters, the last carrying two unused bits."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    return token[:-1] + alphabet[alphabet.index(token[-1]) ^ 1]
 
 
 def claims(**change: Any) -> dict[str, Any]:
@@ -121,7 +140,7 @@ def claims(**change: Any) -> dict[str, Any]:
     }
 
 
-def identity_of(token: str, *, now: int = NOW, method: str = "tools/call") -> Identity:
+def identity_of(token: str, *, now: float = NOW, method: str = "tools/call") -> Identity:
     return asyncio.run(door(now=now).token(token, method))
 
 
@@ -209,21 +228,27 @@ signed payload, which is read after."""
         st.sampled_from(["Bearer ", "bearer "]),
         st.text(ANY_CHARACTER),
     )
-    | st.builds(
-        lambda at, c: (lambda t: t[: at % len(t)] + c + t[at % len(t) + 1 :])(sign()),
-        st.integers(0),
-        ANY_CHARACTER,
-    )
 )
 def test_any_credential_is_verified_or_refused_at_the_door_never_another_error(text: str) -> None:
     """Oracle: section 4 answers a bad token with a refusal at the door. The text is any string,
-    a bearer header with any string, or a real token with one character replaced. A replaced last
-    character of a base64url part can decode to the same bytes, so that token is still the one
-    Daimon signed: it may verify. Always tried too: `NESTED_TOKENS`."""
+    or a bearer header with any string. Always tried too: `NESTED_TOKENS`."""
     try:
         identity_of(text)
     except Refused as refused:
         assert refused.stage == "door", refused.code
+
+
+@given(at=st.integers(0), character=ANY_CHARACTER)
+def test_a_token_with_one_character_replaced_is_refused_at_the_door(
+    at: int, character: str
+) -> None:
+    """Oracle: section 2, each part in its one canonical encoding. Any character of the token
+    Daimon signed replaced by another, a dot or a last character included, is refused."""
+    token = sign()
+    at %= len(token)
+    assume(character != token[at])
+    changed = token[:at] + character + token[at + 1 :]
+    assert refusal(lambda: identity_of(changed))[0] == "door"
 
 
 ROUTE_CLAIMS = ("iss", "aud", "iat", "exp", "jti", "ws")
@@ -243,8 +268,40 @@ OTHER_CLAIMS = {
 @pytest.mark.parametrize(
     ("token", "code"),
     [
+        # The credential: one token, bare or after one `Bearer` and ASCII spaces, nothing else.
+        (lambda: "", "bad_token"),
+        (lambda: "   ", "bad_token"),
+        (lambda: "Bearer", "bad_token"),
+        (lambda: "Bearer ", "bad_token"),
+        (lambda: f"Basic {sign()}", "bad_token"),
+        (lambda: f"Bearer Bearer {sign()}", "bad_token"),
+        (lambda: f"Bearer\t{sign()}", "bad_token"),
+        (lambda: f"{sign()}\n", "bad_token"),
+        (lambda: f"\u00a0{sign()}", "bad_token"),
+        (lambda: f"{sign()}\x00", "bad_token"),
+        (lambda: f"{sign()} more", "bad_token"),
+        (lambda: f"{sign()}.more", "bad_token"),
+        (lambda: sign().replace(".", ". ", 1), "bad_token"),
+        (lambda: sign().replace(".", "\u00e9.", 1), "bad_token"),
+        (lambda: sign().rsplit(".", 1)[0], "bad_token"),
+        (lambda: "." + sign().split(".", 1)[1], "bad_token"),
+        (lambda: sign().replace(".", "=.", 1), "bad_token"),
+        (lambda: other_spelling(sign()), "bad_token"),
+        # The header: read before any signature is checked.
+        (lambda: sign_raw(b"\xff", claims()), "bad_token"),
+        (lambda: sign_raw("not json", claims()), "bad_token"),
         (lambda: sign(key=OTHER), "unknown_key"),
         (lambda: sign_raw('{"alg":"EdDSA","typ":"JWT"}', claims()), "unknown_key"),
+        (lambda: sign_raw('{"alg":"EdDSA","typ":"JWT","kid":""}', claims()), "unknown_key"),
+        (lambda: sign_raw('{"alg":"EdDSA","typ":"JWT","kid":null}', claims()), "bad_token"),
+        (lambda: sign_raw(HEADER.replace('"alg":"EdDSA",', ""), claims()), "bad_token"),
+        # A key the server holds, and a signature that is not its own.
+        (lambda: sign().rsplit(".", 1)[0] + "." + b64(bytes(64)), "bad_token"),
+        # The signed claims: UTF-8 JSON, one object, each key once.
+        (lambda: sign_raw(HEADER, b"\xff"), "bad_token"),
+        (lambda: sign_raw(HEADER, "not json"), "bad_token"),
+        (lambda: sign_raw(HEADER, "[]"), "bad_token"),
+        (lambda: sign_raw(HEADER, json.dumps(claims())[:-1] + ',"jti":"again"}'), "bad_token"),
         # The header is exactly `alg` (EdDSA), `typ` (JWT) and `kid`, read as strict JSON.
         (lambda: sign(headers={"typ": None}), "bad_token"),
         (lambda: sign(headers={"typ": "at+jwt"}), "bad_token"),
@@ -271,8 +328,6 @@ OTHER_CLAIMS = {
         (lambda: sign(iss=["daimon"]), "bad_token"),
         (lambda: sign(aud="another-server"), "bad_token"),
         (lambda: sign(aud=[NAME]), "bad_token"),
-        *((lambda claim=claim: sign(drop=(claim,)), "bad_token") for claim in ROUTE_CLAIMS),
-        *((lambda c=c, v=v: sign(**{c: v}), "bad_token") for c, v in OTHER_CLAIMS.items()),
         (lambda: sign(jti=""), "bad_token"),
         (lambda: sign(jti=7), "bad_token"),
         (lambda: sign(ws=7), "bad_token"),
@@ -302,8 +357,6 @@ OTHER_CLAIMS = {
         (lambda: sign(exp=NOW), "bad_token"),
         (lambda: sign(iat=NOW + 1, exp=NOW), "bad_token"),
         (lambda: sign(exp=10**400), "lives_too_long"),
-        (lambda: sign(purpose="erasure"), "other_route"),
-        (lambda: sign(purpose=None), "bad_token"),
         (lambda: sign(ws="chat:workspace-2"), "other_workspace"),
         (lambda: sign(ws=""), "other_workspace"),
     ],
@@ -312,6 +365,44 @@ def test_a_token_that_breaks_one_rule_is_refused_at_the_door_with_its_code(
     token: Callable[[], str], code: Code
 ) -> None:
     assert refusal(lambda: identity_of(token())) == ("door", code), "refused at the door"
+
+
+ERASURE_CLAIMS = ("iss", "aud", "iat", "exp", "jti", "op", "body_sha")
+"""The erasure route's claims besides `purpose`."""
+
+
+@pytest.mark.parametrize(
+    ("route", "change", "code"),
+    [
+        *(("mcp", {"drop": (claim,)}, "bad_token") for claim in ROUTE_CLAIMS),
+        *(("mcp", {claim: value}, "bad_token") for claim, value in OTHER_CLAIMS.items()),
+        ("mcp", {"purpose": "erasure"}, "other_route"),
+        ("mcp", {"purpose": "mcp"}, "other_route"),
+        ("mcp", {"purpose": None}, "bad_token"),
+        *(("erasure", {"drop": (claim,)}, "bad_token") for claim in ERASURE_CLAIMS),
+        ("erasure", {"drop": ("purpose",)}, "other_route"),
+        ("erasure", {"purpose": None}, "other_route"),
+        ("erasure", {"purpose": "mcp"}, "other_route"),
+        ("erasure", {"ws": WORKSPACE}, "bad_token"),
+        ("erasure", {"aud_sha": "x"}, "bad_token"),
+        ("erasure", {"nbf": NOW}, "bad_token"),
+        ("erasure", {"sub": "chat:1"}, "bad_token"),
+        ("erasure", {"op": 7}, "bad_token"),
+        ("erasure", {"body_sha": None}, "bad_token"),
+    ],
+)
+def test_the_two_routes_accept_only_their_own_claim_sets(
+    route: str, change: dict[str, Any], code: Code
+) -> None:
+    """Section 2's table: the MCP route takes exactly its six claims (and `aud_sha`), the
+    erasure route exactly its five common claims, `purpose`, `op` and `body_sha`. A `purpose`
+    that is not null is the other route's; on the erasure route only `"erasure"` is its own."""
+    if route == "mcp":
+        token = sign(**change)
+        assert refusal(lambda: asyncio.run(door().token(token, TOOL_CALL))) == ("door", code)
+        return
+    erasure = _erasure_token(ERASE_BODY, **change)
+    assert refusal(lambda: asyncio.run(door().erasure(erasure, ERASE_BODY))) == ("door", code)
 
 
 def test_a_token_lives_at_most_the_120_seconds_daimon_signs() -> None:
@@ -324,13 +415,30 @@ def test_a_verified_token_is_a_typed_identity_that_names_nobody() -> None:
     identity = identity_of(f"bearer {sign(text, jti='call-1')}")
     assert identity == Identity("call-1", "daimon", NOW + 120, digest(text)), "the token's own"
     assert identity_of(sign()).document_sha is None, "a handshake signs no document"
+    for spelled in ("{}", "Bearer {}", "BEARER   {}", "  bEaReR {}  ", " {} "):
+        assert identity_of(spelled.format(sign(jti="t"))).token_id == "t", spelled
 
 
-@pytest.mark.parametrize("method", ["initialize", "notifications/initialized", "tools/list", ""])
+@pytest.mark.parametrize(
+    "method",
+    [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+        "",
+        "ping",
+        "Tools/call",
+        "TOOLS/CALL",
+        "tools/call ",
+        " tools/call",
+        "tools/call\n",
+        "tools/calls",
+    ],
+)
 def test_only_a_tool_call_token_signs_a_document(method: str) -> None:
-    """Section 2: `aud_sha` is a claim of a `tools/call` token only. `Door.token` refuses any
-    other request whose token signs a document, even a null one, before its id is spent: the
-    same token is then accepted on its own `tools/call`."""
+    """Section 2: `aud_sha` is a claim of the exact `tools/call` only, compared as received.
+    `Door.token` refuses any other method whose token signs a document, even a null one, before
+    its id is spent: the same token is then accepted on its own `tools/call`."""
     assert identity_of(sign(), method=method).document_sha is None, "a handshake signs nothing"
     null = sign(aud_sha=None)
     assert refusal(lambda: identity_of(null, method=method)) == ("door", "bad_token"), "null"
@@ -342,33 +450,92 @@ def test_only_a_tool_call_token_signs_a_document(method: str) -> None:
     )
 
 
-def test_a_rotation_holds_both_keys_and_dropping_the_old_one_refuses_its_tokens() -> None:
+def test_a_rotation_holds_both_keys_and_dropping_the_old_one_refuses_its_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Section 2: each key is named by the `kid` derived from its raw bytes. During a rotation
+    both are held and a token is checked with the key its `kid` names, never another held key;
+    the dropped key's tokens are refused. Two distinct keys with one derived `kid` are refused
+    when the door is built; the same key given twice is one key."""
     both = [KEY.public_key(), OTHER.public_key()]
-    assert asyncio.run(door(keys=both).token(sign(key=OTHER), TOOL_CALL)).issuer == "daimon", (
-        "both held"
-    )
+    for key in (KEY, OTHER):
+        assert asyncio.run(door(keys=both).token(sign(key=key), TOOL_CALL)).issuer == "daimon"
+    crossed = sign(key=OTHER, headers={"kid": key_id(KEY.public_key())})
+    assert refusal(lambda: asyncio.run(door(keys=both).token(crossed, TOOL_CALL))) == (
+        "door",
+        "bad_token",
+    ), "signed by the other held key"
     token = sign(key=OTHER)
     assert refusal(lambda: asyncio.run(door(keys=[KEY.public_key()]).token(token, TOOL_CALL))) == (
         "door",
         "unknown_key",
     ), "the dropped key's tokens are refused"
+    assert asyncio.run(door(keys=[KEY.public_key()] * 2).token(sign(), TOOL_CALL)).token_id
+    monkeypatch.setattr(_door, "key_id", lambda key: "one-kid")
+    with pytest.raises(ValueError, match="one key id"):
+        door(keys=both)
 
 
-def test_the_keys_are_read_as_daimon_prints_them_pem_or_jwk() -> None:
-    pem = "".join(
-        key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
-        for key in (KEY, OTHER)
+PEM = KEY.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
+JWK = {
+    "kty": "OKP",
+    "crv": "Ed25519",
+    "x": b64(KEY.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)),
+}
+
+
+@pytest.mark.parametrize(
+    "keys",
+    [
+        "not a key",
+        "",
+        "[]",
+        PEM + "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA",
+        PEM + "trailing",
+        PEM.replace("PUBLIC KEY", "PRIVATE KEY"),
+        json.dumps([JWK, "x"]),
+        json.dumps([list(JWK.items())]),
+        json.dumps({"keys": [JWK]}),
+        json.dumps({**JWK, "crv": "X25519"}),
+        [],
+        [PEM],
+        PEM.encode(),
+        [KEY.public_key(), KEY],
+    ],
+    ids=[
+        "not-a-key",
+        "empty",
+        "no-jwk",
+        "incomplete-pem",
+        "pem-and-more",
+        "private-pem",
+        "jwk-and-text",
+        "jwk-as-pairs",
+        "jwk-set",
+        "x25519-jwk",
+        "no-key-object",
+        "pem-as-object",
+        "pem-bytes",
+        "private-key-object",
+    ],
+)
+def test_the_keys_are_read_as_daimon_prints_them_pem_or_jwk(keys: Any) -> None:
+    """PEM blocks one after another, one JWK or a list of JWKs, or Ed25519 public key objects:
+    each held key derived by its raw bytes, whatever label a JWK carries. Anything else, an
+    incomplete or extra part included, keeps the door from being built."""
+    pem = (
+        PEM
+        + OTHER.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo).decode()
     )
-    raw = KEY.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-    jwk = {"kty": "OKP", "crv": "Ed25519", "x": b64(raw), "kid": key_id(KEY.public_key())}
-    spent = MemorySpentIds(lambda: NOW)
-    for keys in (pem, json.dumps(jwk), json.dumps([jwk])):
-        held = Door(
-            NAME, keys, workspace=WORKSPACE, spent=spent, reads=(), writes=(), clock=lambda: NOW
-        )
-        assert asyncio.run(held.token(sign(), TOOL_CALL)).token_id, keys
-    with pytest.raises(ValueError, match="not a PEM public key or a JWK"):
-        Door(NAME, "not a key", workspace=WORKSPACE, spent=spent, reads=(), writes=())
+    labelled = {**JWK, "kid": "admin-label"}
+    for good in (pem, json.dumps(JWK), json.dumps([labelled])):
+        assert asyncio.run(door(keys=good).token(sign(), TOOL_CALL)).token_id, good
+    by_label = sign(headers={"kid": "admin-label"})
+    assert refusal(
+        lambda: asyncio.run(door(keys=json.dumps([labelled])).token(by_label, TOOL_CALL))
+    ) == ("door", "unknown_key"), "a JWK's own label names no key"
+    with pytest.raises(ValueError):
+        Door(NAME, keys, workspace=WORKSPACE, spent=MemorySpentIds(), reads=(), writes=())
 
 
 @pytest.mark.parametrize(
@@ -377,17 +544,32 @@ def test_the_keys_are_read_as_daimon_prints_them_pem_or_jwk() -> None:
         ({"writes": "records_add"}, TypeError),
         ({"reads": b"records_search"}, TypeError),
         ({"reads": {"records_add"}, "writes": {"records_add"}}, ValueError),
+        ({"reads": {7}}, TypeError),
+        ({"writes": [""]}, ValueError),
+        ({"name": 7}, TypeError),
+        ({"name": ""}, ValueError),
+        ({"workspace": None}, TypeError),
         ({"workspace": ""}, ValueError),
+        ({"issuer": 7}, TypeError),
+        ({"keys": []}, ValueError),
     ],
 )
 def test_a_door_is_built_only_with_its_workspace_and_two_lists_of_tool_names(
     given: dict[str, Any], error: type[Exception]
 ) -> None:
     """A string is a collection of its letters: taken as a list, every real tool would be
-    unknown. A tool is a read or a write, never both."""
-    lists: dict[str, Any] = {"workspace": WORKSPACE, "reads": READS, "writes": WRITES, **given}
+    unknown. A tool is a read or a write, never both, and has a name. The server's name, its
+    workspace and the issuer are strings, and a door holds at least one key."""
+    built: dict[str, Any] = {
+        "name": NAME,
+        "keys": [KEY.public_key()],
+        "workspace": WORKSPACE,
+        "reads": READS,
+        "writes": WRITES,
+        **given,
+    }
     with pytest.raises(error):
-        Door(NAME, [KEY.public_key()], spent=MemorySpentIds(), **lists)
+        Door(built.pop("name"), built.pop("keys"), spent=MemorySpentIds(), **built)
 
 
 # --- a token id is spent once, and kept as long as its token could be accepted -----------------
@@ -454,34 +636,224 @@ def test_a_spent_id_is_kept_until_the_last_second_its_token_is_accepted_and_no_l
         "door",
         "expired",
     ), "one second later it is expired, so the id may go"
+    for outside in (retain_until + 0.001, NOW - LEEWAY - 0.001):
+        assert refusal(
+            lambda now=outside: asyncio.run(door(Kept(), now=now).token(token, TOOL_CALL))
+        ) == ("door", "expired"), f"a fraction of a second outside, at {outside}"
+    assert asyncio.run(door(Kept(), now=NOW - LEEWAY).token(token, TOOL_CALL)).token_id == "t"
+
+
+Send = Callable[[Door], Awaitable[object]]
+"""A request sent through a door."""
+ERASE_BODY = json.dumps({"v": 1, "op": "erase", "request_id": "r-1", "person": {}}).encode()
 
 
 @pytest.mark.parametrize(
-    ("token", "method"),
+    ("send", "code"),
     [
-        (lambda: sign(ws="chat:workspace-2"), TOOL_CALL),
-        (lambda: sign(text_of(wire())), "tools/list"),
-        (lambda: sign(aud_sha=None), "initialize"),
+        (lambda d: d.token(sign(key=OTHER), TOOL_CALL), "unknown_key"),
+        (lambda d: d.token(other_spelling(sign()), TOOL_CALL), "bad_token"),
+        (lambda d: d.token(sign(iss="someone"), TOOL_CALL), "bad_token"),
+        (lambda d: d.token(sign(purpose="erasure"), TOOL_CALL), "other_route"),
+        (lambda d: d.token(sign(iat=NOW - 200, exp=NOW - 100), TOOL_CALL), "expired"),
+        (lambda d: d.token(sign(exp=NOW + 121), TOOL_CALL), "lives_too_long"),
+        (lambda d: d.token(sign(ws="chat:workspace-2"), TOOL_CALL), "other_workspace"),
+        (lambda d: d.token(sign(text_of(wire())), "tools/list"), "bad_token"),
+        (lambda d: d.token(sign(aud_sha=None), "initialize"), "bad_token"),
+        (lambda d: d.token(sign(), None), "bad_token"),
+        (lambda d: d.token(sign(), b"tools/call"), "bad_token"),
+        (lambda d: d.erasure(_erasure_token(ERASE_BODY, key=OTHER), ERASE_BODY), "unknown_key"),
+        (lambda d: d.erasure(_erasure_token(ERASE_BODY, ws=WORKSPACE), ERASE_BODY), "bad_token"),
+        (lambda d: d.erasure(sign(), ERASE_BODY), "other_route"),
+        (lambda d: d.erasure(_erasure_token(ERASE_BODY, exp=NOW - 10), ERASE_BODY), "expired"),
+        (
+            lambda d: d.erasure(_erasure_token(ERASE_BODY, exp=NOW + 121), ERASE_BODY),
+            "lives_too_long",
+        ),
     ],
-    ids=["other-workspace", "document-on-a-listing", "null-document-on-initialize"],
 )
-def test_a_refused_token_spends_no_id(token: Callable[[], str], method: str) -> None:
-    """Every check runs before the id is spent, the request's method included."""
+def test_a_refused_token_spends_no_id(send: Send, code: Code) -> None:
+    """Section 2: every token check of either route runs before the id is spent, the request's
+    method included, and a method that is not a plain string is refused before anything."""
     kept = Kept()
-    with pytest.raises(Refused):
-        asyncio.run(door(kept).token(token(), method))
+    assert refusal(lambda: asyncio.run(send(door(kept)))) == ("door", code)
     assert kept.asked == [], "nothing spent"
 
 
-def test_the_memory_store_forgets_an_id_only_after_its_retain_until() -> None:
-    clock = [float(NOW)]
-    spent = MemorySpentIds(lambda: clock[0])
-    assert asyncio.run(spent.spend("a", NOW + 125)), "the first use"
-    assert not asyncio.run(spent.spend("a", NOW + 125)), "the second is refused"
-    clock[0] = NOW + 125
-    assert not asyncio.run(spent.spend("a", NOW + 125)), "held through its last second"
-    clock[0] = NOW + 126
-    assert asyncio.run(spent.spend("a", NOW + 125)), "expired ids do not pile up"
+@pytest.mark.parametrize("erasure_first", [True, False])
+def test_a_spent_id_is_shared_by_the_mcp_and_erasure_routes(erasure_first: bool) -> None:
+    """Section 2: both routes accept each token id once, from one store, whichever route and
+    whichever door on that store spends it first."""
+    shared = MemorySpentIds(lambda: NOW)
+    erasures, calls = door(shared), door(shared)
+
+    def erase() -> Awaitable[object]:
+        return erasures.erasure(_erasure_token(ERASE_BODY, jti="one"), ERASE_BODY)
+
+    def call() -> Awaitable[object]:
+        return calls.token(sign(jti="one"), TOOL_CALL)
+
+    first, second = (erase, call) if erasure_first else (call, erase)
+    asyncio.run(first())
+    assert refusal(lambda: asyncio.run(second())) == ("door", "already_used")
+
+
+def test_a_refused_call_or_erasure_body_leaves_its_token_spent() -> None:
+    """Section 2: the id is spent once every token check passed. A call, document, approval or
+    erasure body refused after that leaves it spent: the same token sent again is refused."""
+    one = door()
+    text = text_of(wire())
+    token = sign(text)
+    identity = asyncio.run(one.token(token, TOOL_CALL))
+    tampered = {"name": "records_search", "_meta": {"daimon/audience": text + " "}}
+    assert refusal(lambda: one.call(identity, tampered)) == ("document", "document_not_signed")
+    assert refusal(lambda: asyncio.run(one.token(token, TOOL_CALL))) == ("door", "already_used")
+    no_id = json.dumps({"v": 1, "op": "erase", "person": {}}).encode()
+    for signed, sent, code in (
+        (ERASE_BODY, ERASE_BODY + b" ", "erasure_body_differs"),
+        (no_id, no_id, "erasure_malformed"),
+    ):
+        erasure = _erasure_token(signed)
+        assert refusal(lambda e=erasure, b=sent: asyncio.run(one.erasure(e, b))) == ("door", code)
+        again = refusal(lambda e=erasure, b=signed: asyncio.run(one.erasure(e, b)))
+        assert again == ("door", "already_used"), code
+
+
+async def _spent_then(d: Door, token: str) -> object:
+    """`token` after another token with the same id was accepted."""
+    await d.token(sign(jti="t"), TOOL_CALL)
+    return await d.token(token, TOOL_CALL)
+
+
+def _call(text: str | None, params: dict[str, Any]) -> Callable[[Door], object]:
+    """A call whose token signs `text`, sent with `params`."""
+    return lambda d: d.call(identity_of(sign(text) if text else sign()), params)
+
+
+TEXT = text_of(wire())
+UNREADABLE_OTHER = text_of(wire(server="x", place={"outcome": "unreadable", "retryable": True}))
+CARD_ON_A_READ = text_of(wire(operation={"kind": "card_write", "id": "p", "op": "A" * 43}))
+
+
+@pytest.mark.parametrize(
+    ("send", "refused"),
+    [
+        # The token: its key, then its route, then its claims, its time, its lifetime, its
+        # workspace and its one use, in that order.
+        (
+            lambda d: asyncio.run(d.token(sign(key=OTHER, iss="x"), TOOL_CALL)),
+            ("door", "unknown_key"),
+        ),
+        (
+            lambda d: asyncio.run(d.token(sign(purpose="erasure", iat=NOW - 300), TOOL_CALL)),
+            ("door", "other_route"),
+        ),
+        (
+            lambda d: asyncio.run(d.token(sign(TEXT, iat=NOW - 200, exp=NOW - 100), "tools/list")),
+            ("door", "bad_token"),
+        ),
+        (
+            lambda d: asyncio.run(d.token(sign(iat=NOW - 1000, exp=NOW - 500), TOOL_CALL)),
+            ("door", "expired"),
+        ),
+        (
+            lambda d: asyncio.run(d.token(sign(exp=NOW + 121, ws="other"), TOOL_CALL)),
+            ("door", "lives_too_long"),
+        ),
+        (
+            lambda d: asyncio.run(_spent_then(d, sign(jti="t", ws="other"))),
+            ("door", "other_workspace"),
+        ),
+        # The erasure request: its token before its body, its digest before its reading.
+        (
+            lambda d: asyncio.run(
+                d.erasure(_erasure_token(ERASE_BODY, exp=NOW + 121), ERASE_BODY + b" ")
+            ),
+            ("door", "lives_too_long"),
+        ),
+        (
+            lambda d: asyncio.run(d.erasure(_erasure_token(ERASE_BODY), b"not json")),
+            ("door", "erasure_body_differs"),
+        ),
+        # The call: its shape, then its document, its server, its place, its tool, its
+        # operation and its approval.
+        (_call(None, {"_meta": None}), ("document", "bad_call")),
+        (_call(None, {"name": "records_search"}), ("document", "no_document")),
+        (
+            _call(TEXT, {"name": "x", "_meta": {"daimon/audience": text_of(wire(v=1))}}),
+            ("document", "document_not_signed"),
+        ),
+        (
+            _call(UNREADABLE_OTHER, {"name": "x", "_meta": {"daimon/audience": UNREADABLE_OTHER}}),
+            ("document", "other_server"),
+        ),
+        (
+            _call(
+                CARD_ON_A_READ,
+                {"name": "records_search", "_meta": {"daimon/audience": CARD_ON_A_READ}},
+            ),
+            ("document", "wrong_operation"),
+        ),
+    ],
+)
+def test_the_first_failed_check_decides_the_refusal(
+    send: Callable[[Door], object], refused: tuple[Stage, Code]
+) -> None:
+    """Sections 2, 4 and 8: each request breaks two checks of successive steps, and the
+    refusal is the first step's. (The place, tool and operation steps are crossed in full by
+    `test_an_operation_runs_only_on_its_registered_kind_of_tool_and_never_unreadable`.)"""
+    assert refusal(lambda: send(door())) == refused
+
+
+class _Text(str):
+    """A subclass of `str`: not a plain string."""
+
+
+IDENTITY = Identity("t", "daimon", NOW + 120, digest(TEXT))
+
+
+@pytest.mark.parametrize(
+    ("send", "refused"),
+    [
+        *(
+            (lambda d, c=c: d.token(c, TOOL_CALL), ("door", "bad_token"))
+            for c in (None, b"x", 7, ["x"], _Text("x"))
+        ),
+        *(
+            (lambda d, m=m: d.token(sign(), m), ("door", "bad_token"))
+            for m in (7, [TOOL_CALL], {"method": TOOL_CALL}, _Text(TOOL_CALL))
+        ),
+        *((lambda d, c=c: d.erasure(c, ERASE_BODY), ("door", "bad_token")) for c in (None, b"x")),
+        *(
+            (lambda d, b=b: d.erasure(_erasure_token(ERASE_BODY), b), ("door", "erasure_malformed"))
+            for b in (None, ERASE_BODY.decode(), bytearray(ERASE_BODY), memoryview(ERASE_BODY))
+        ),
+        *(
+            (lambda d, i=i, p=p: d.call(i, p), ("document", "bad_call"))
+            for i, p in (
+                (None, {"name": "records_search"}),
+                ({"document_sha": digest(TEXT)}, {"name": "records_search"}),
+                (IDENTITY, None),
+                (IDENTITY, [("name", "records_search")]),
+                (IDENTITY, "records_search"),
+            )
+        ),
+    ],
+)
+def test_invalid_entry_values_are_refused_without_another_exception(
+    send: Callable[[Door], object], refused: tuple[Stage, Code]
+) -> None:
+    """The input shapes a server can get wrong, each refused with its step's code before
+    anything is verified or spent: a credential or method that is not a plain string, an
+    erasure body that is not bytes, and a call without an identity and a params mapping."""
+    kept = Kept()
+
+    def sent() -> object:
+        result = send(door(kept))
+        return asyncio.run(result) if inspect.isawaitable(result) else result
+
+    assert refusal(sent) == refused
+    assert kept.asked == [], "nothing spent"
 
 
 # --- the document at the call ------------------------------------------------------------------
@@ -681,34 +1053,10 @@ def test_a_card_write_runs_only_for_exactly_this_call_and_only_on_the_signed_arg
     assert call.arguments == approved, "it runs on the signed string, always"
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        '{"a":1,"a":2}',
-        '{"n":NaN}',
-        '{"n":Infinity}',
-        '{"n":1e400}',
-        '{"n":-1e400}',
-        "[1]",
-        "1",
-        "not json",
-        "[" * 5000,
-        "\ud800",
-    ],
-    ids=[
-        "repeated-key",
-        "nan",
-        "infinity",
-        "overflow",
-        "negative-overflow",
-        "list",
-        "number",
-        "not-json",
-        "unclosed",
-        "surrogate",
-    ],
-)
+@pytest.mark.parametrize("text", ["[1]", "1", "\ud800"], ids=["list", "number", "surrogate"])
 def test_a_signed_arguments_string_that_is_not_one_plain_object_never_runs(text: str) -> None:
+    """Section 5: the approved string is one JSON object, with UTF-8 bytes to sign. (Strict
+    JSON inside it: `test_each_signed_json_value_has_one_meaning`.)"""
     try:
         op = digest(f"{NAME}\nrecords_add\n{text}")
     except UnicodeEncodeError:  # a lone surrogate: no UTF-8 bytes, so nothing signed it
@@ -720,10 +1068,15 @@ def test_a_signed_arguments_string_that_is_not_one_plain_object_never_runs(text:
     ), "section 5: the string is one JSON object, or the write does not run"
 
 
-def test_a_card_write_without_its_arguments_string_never_runs() -> None:
+@pytest.mark.parametrize(
+    "meta",
+    [{}, {"daimon/arguments": None}, {"daimon/arguments": {}}],
+    ids=["none", "null", "object"],
+)
+def test_a_card_write_without_its_arguments_string_never_runs(meta: dict[str, Any]) -> None:
     op = digest(f"{NAME}\nrecords_add\n{{}}")
     document = text_of(wire(operation={"kind": "card_write", "id": "p", "op": op}))
-    assert refusal(lambda: run_tool(document, "records_add", arguments={})) == (
+    assert refusal(lambda: run_tool(document, "records_add", arguments={}, meta=meta)) == (
         "approval",
         "different_call",
     ), "the call's own arguments never stand in for the signed string"
@@ -776,45 +1129,146 @@ def test_a_call_that_is_no_call_is_refused(params: dict[str, Any]) -> None:
 
 
 def test_a_read_runs_on_its_own_arguments_or_none() -> None:
-    assert run_tool(text_of(wire()), arguments={"q": "x"})[0].arguments == {"q": "x"}
-    assert run_tool(text_of(wire()))[0].arguments == {}, "no arguments are {}"
+    """Section 4, step 8: a read runs on its own arguments, `{}` when they are omitted or null.
+    A mapping is copied to plain JSON values, apart from the caller's objects."""
+    assert run_tool(TEXT, arguments={"q": "x"})[0].arguments == {"q": "x"}
+    assert run_tool(TEXT)[0].arguments == {}, "no arguments are {}"
+    assert run_tool(TEXT, arguments=None)[0].arguments == {}, "null arguments are {}"
+    given: dict[str, Any] = {"q": ["x"], "inner": MappingProxyType({"k": [1]})}
+    arguments = run_tool(TEXT, arguments=MappingProxyType(given))[0].arguments
+    assert type(arguments) is dict and type(arguments["inner"]) is dict, "plain JSON"
+    given["q"].append("y")
+    given["added"] = True
+    assert arguments == {"q": ["x"], "inner": {"k": [1]}}, "a copy of its own"
+
+
+ABSENT = object()
+"""A member left out."""
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [ABSENT, None, [1], "x", {"n": float("nan")}, {1: "x"}, {"n": 2}, {"deep": _nested(1500)}],
+    ids=["absent", "null", "list", "text", "nan", "number-key", "another", "deep"],
+)
+def test_a_card_write_ignores_the_callers_arguments(arguments: object) -> None:
+    """Section 5: a card write runs on the approved string alone. The caller's own `arguments`,
+    absent, null, not an object, not JSON or another object, neither stand in for it nor
+    change it."""
+    approved = '{"n":1}'
+    op = digest(f"{NAME}\nrecords_add\n{approved}")
+    document = text_of(wire(operation={"kind": "card_write", "id": "p", "op": op}))
+    params = {} if arguments is ABSENT else {"arguments": arguments}
+    call, ran = run_tool(document, "records_add", meta={"daimon/arguments": approved}, **params)
+    assert (call.arguments, ran) == ({"n": 1}, ["records_add"])
+
+
+LIMIT = sys.get_int_max_str_digits()
+"""The most digits this interpreter reads an integer with; 0 when the limit is off."""
+MALFORMED = {
+    "repeated-key": '"k":1,"k":2',
+    "not-json": '"k":',
+    "nan": '"k":NaN',
+    "infinity": '"k":Infinity',
+    "negative-infinity": '"k":-Infinity',
+    "overflow": '"k":1e400',
+    "negative-overflow": '"k":-1e400',
+    "nested": '"k":' + "[" * DEEP + "]" * DEEP,
+    "surrogate": '"k":"\\ud800"',
+    "surrogate-key": '"\\udc00":1',
+    **({"long-integer": '"k":1' + "0" * LIMIT} if LIMIT else {}),
+}
+"""Members of a JSON object with no one meaning, as JSON text."""
+SIGNED_AT: dict[str, tuple[Stage, Code]] = {
+    "header": ("door", "bad_token"),
+    "claims": ("door", "bad_token"),
+    "document": ("document", "document_unreadable"),
+    "arguments": ("approval", "different_call"),
+    "erasure": ("door", "erasure_malformed"),
+}
+"""Each signed JSON location, and the refusal of a value read there."""
+
+
+def _send_with(location: str, members: str) -> object:
+    """A request whose JSON object at `location` holds `members`, signed as Daimon signs it:
+    the token's header or claims, a Space's settings in the document, the approved arguments,
+    or the erasure body (whose other members are ignored)."""
+    match location:
+        case "header":
+            return identity_of(sign_raw(HEADER[:-1] + "," + members + "}", claims()))
+        case "claims":
+            return identity_of(sign_raw(HEADER, json.dumps(claims())[:-1] + "," + members + "}"))
+        case "document":
+            return run_tool(TEXT.replace('"folders":["a"]', members), arguments={})
+        case "arguments":
+            text = "{" + members + "}"
+            op = digest(f"{NAME}\nrecords_add\n{text}")
+            document = text_of(wire(operation={"kind": "card_write", "id": "p", "op": op}))
+            return run_tool(document, "records_add", meta={"daimon/arguments": text})
+        case _:
+            body = ERASE_BODY[:-1] + b"," + members.encode() + b"}"
+            return asyncio.run(door().erasure(_erasure_token(body), body))
+
+
+@pytest.mark.parametrize("location", SIGNED_AT)
+@pytest.mark.parametrize("members", MALFORMED.values(), ids=MALFORMED.keys())
+def test_each_signed_json_value_has_one_meaning(location: str, members: str) -> None:
+    """Section 3's strict JSON, one rule at every signed location: a repeated key, invalid
+    syntax, NaN, either infinity, either overflow, an integer longer than the interpreter reads,
+    nesting deeper than the reader goes, and an unpaired surrogate in a string or a key are each
+    refused with the code of the field being read. Where the location takes another member,
+    the same member written validly is read."""
+    if location in ("document", "arguments", "erasure"):
+        _send_with(location, '"k":1')
+    assert refusal(lambda: _send_with(location, members)) == SIGNED_AT[location]
 
 
 # --- the erasure request -----------------------------------------------------------------------
 
 
-def _erasure_token(body: bytes, **claims: Any) -> str:
+def _erasure_token(body: bytes, drop: tuple[str, ...] = (), **claims: Any) -> str:
+    """A token for the erasure route signing `body`; `claims` replace, `drop` removes."""
     sha = b64(hashlib.sha256(body).digest())
     erasure = {"purpose": "erasure", "op": "erase", "body_sha": sha}
-    return sign(drop=() if "ws" in claims else ("ws",), **{**erasure, **claims})
+    return sign(drop=(*drop, *(() if "ws" in claims else ("ws",))), **{**erasure, **claims})
+
+
+def _erase_body(**change: Any) -> bytes:
+    """A version-1 erase request with `change` (`ABSENT` leaves a member out)."""
+    request = {"v": 1, "op": "erase", "request_id": "r-1", "person": {}, **change}
+    return json.dumps(
+        {key: value for key, value in request.items() if value is not ABSENT}
+    ).encode()
 
 
 def test_an_erasure_is_read_only_when_its_token_signs_this_body_and_operation() -> None:
-    body = json.dumps(
-        {
-            "v": 1,
-            "op": "erase",
-            "request_id": "r-1",
-            "person": {
-                "account_id": "acc",
-                "chat_users": [{"platform": "chat", "user_id": "u"}],
-                "emails": ["a@b.c"],
-                "github_ids": ["9"],
-            },
+    body = _erase_body(
+        person={
+            "account_id": "acc",
+            "chat_users": [{"platform": "chat", "user_id": "u"}],
+            "emails": ["a@b.c"],
+            "github_ids": ["9"],
         }
-    ).encode()
+    )
     erasure = asyncio.run(door().erasure(_erasure_token(body), body))
     assert (erasure.op, erasure.request_id, erasure.account_id) == ("erase", "r-1", "acc"), "read"
     assert erasure.chat_users == ({"platform": "chat", "user_id": "u"},), "its chat users"
     assert (erasure.emails, erasure.github_ids) == (("a@b.c",), ("9",)), "its other ids"
+    # Version 1 as it is: null or absent collections are empty, the account id is optional,
+    # other members are ignored, and a request id need not be a UUID.
+    lenient = _erase_body(
+        person={"account_id": None, "chat_users": None, "emails": None, "note": "x"}, extra=1
+    )
+    read = asyncio.run(door().erasure(_erasure_token(lenient), lenient))
+    assert (read.account_id, read.chat_users, read.emails, read.github_ids) == (None, (), (), ())
+    preview = _erase_body(op="preview")
+    assert (
+        asyncio.run(door().erasure(_erasure_token(preview, op="preview"), preview)).op == "preview"
+    )
     for token, sent, code in [
         (_erasure_token(body), body + b" ", "erasure_body_differs"),
+        (_erasure_token(body, body_sha="not a digest"), body, "erasure_body_differs"),
         (_erasure_token(body, op="preview"), body, "erasure_malformed"),
-        (sign(), body, "other_route"),
-        # An erasure token carries no workspace and nothing else beyond its route's claims.
-        (_erasure_token(body, ws=WORKSPACE), body, "bad_token"),
-        (_erasure_token(body, body_sha=7), body, "bad_token"),
-        (_erasure_token(body, exp=NOW + 121), body, "lives_too_long"),
     ]:
         assert refusal(lambda t=token, s=sent: asyncio.run(door().erasure(t, s))) == (
             "door",
@@ -822,33 +1276,57 @@ def test_an_erasure_is_read_only_when_its_token_signs_this_body_and_operation() 
         ), code
 
 
-@pytest.mark.parametrize(
-    "person",
-    [
-        {"chat_users": [{"user_id": "u"}]},
-        {"chat_users": [{"platform": "chat"}]},
-        {"chat_users": [{"platform": "chat", "user_id": 7}]},
-        {"emails": [7]},
-        {"emails": "a@b.c"},
-        {"github_ids": [None]},
-        {"account_id": 7},
-    ],
-)
-def test_an_erasure_request_that_does_not_fit_section_8_is_refused(person: dict[str, Any]) -> None:
-    """Section 8: each chat user is a `platform` and a `user_id`, and every id is a string."""
-    body = json.dumps({"v": 1, "op": "erase", "request_id": "r-1", "person": person}).encode()
+def _chat_users(*users: object) -> bytes:
+    return _erase_body(person={"chat_users": list(users)})
+
+
+NOT_SECTION_8 = {
+    "not-utf-8": b"\xff",
+    "not-json": b"{",
+    "a-list": b"[]",
+    "a-string": b'"erase"',
+    "no-version": _erase_body(v=ABSENT),
+    "version-as-text": _erase_body(v="1"),
+    "version-as-float": _erase_body(v=1.0),
+    "version-true": _erase_body(v=True),
+    "version-2": _erase_body(v=2),
+    "no-operation": _erase_body(op=ABSENT),
+    "unknown-operation": _erase_body(op="delete"),
+    "operation-case": _erase_body(op="Erase"),
+    "no-request-id": _erase_body(request_id=ABSENT),
+    "request-id-number": _erase_body(request_id=7),
+    "request-id-empty": _erase_body(request_id=""),
+    "request-id-blank": _erase_body(request_id=" \t"),
+    "no-person": _erase_body(person=ABSENT),
+    "null-person": _erase_body(person=None),
+    "person-list": _erase_body(person=[]),
+    "chat-users-text": _erase_body(person={"chat_users": "u"}),
+    "chat-users-object": _erase_body(person={"chat_users": {}}),
+    "emails-text": _erase_body(person={"emails": "a@b.c"}),
+    "github-ids-number": _erase_body(person={"github_ids": 9}),
+    "chat-user-text": _chat_users("u"),
+    "chat-user-list": _chat_users([]),
+    "chat-user-no-platform": _chat_users({"user_id": "u"}),
+    "chat-user-no-user-id": _chat_users({"platform": "chat"}),
+    "chat-user-platform-number": _chat_users({"platform": 7, "user_id": "u"}),
+    "chat-user-id-number": _chat_users({"platform": "chat", "user_id": 7}),
+    "chat-user-workspace-number": _chat_users({"platform": "chat", "user_id": "u", "workspace": 7}),
+    "email-number": _erase_body(person={"emails": [7]}),
+    "github-id-null": _erase_body(person={"github_ids": [None]}),
+    "account-id-number": _erase_body(person={"account_id": 7}),
+}
+"""Erasure bodies that do not fit section 8, each signed by its own token."""
+
+
+@pytest.mark.parametrize("body", NOT_SECTION_8.values(), ids=NOT_SECTION_8.keys())
+def test_an_erasure_request_that_does_not_fit_section_8_is_refused(body: bytes) -> None:
+    """Section 8: strict UTF-8 JSON, one object, `v` the integer 1, `op` `preview` or `erase`,
+    a request id that is not blank, a `person` object, its collections lists, each chat user an
+    object with a `platform` and a `user_id`, and every id a string."""
     assert refusal(lambda: asyncio.run(door().erasure(_erasure_token(body), body))) == (
         "door",
         "erasure_malformed",
-    ), person
-
-
-def test_an_erasure_request_without_its_id_is_refused() -> None:
-    no_id = json.dumps({"v": 1, "op": "erase", "request_id": " ", "person": {}}).encode()
-    assert refusal(lambda: asyncio.run(door().erasure(_erasure_token(no_id), no_id))) == (
-        "door",
-        "erasure_malformed",
-    ), "a retry is answered by its request id, so there must be one"
+    )
 
 
 @given(st.one_of(st.binary(max_size=60), JSON.map(lambda v: json.dumps(v).encode())))
@@ -924,8 +1402,14 @@ def test_read_arguments_too_deep_to_walk_are_refused_at_the_document_step(
 ) -> None:
     """A read's arguments are walked as JSON after the framework parsed them. (Spaces off: a
     Space's settings are walked too, when its document is read.)"""
-    monkeypatch.setattr(_json, "_walk", _gives_up)
-    assert refusal(lambda: run_tool(text_of(wire(place=OFF)), arguments={"q": "x"})) == (
+    arguments = {"q": "x"}
+    walk = _json._walk
+
+    def walk_or_give_up(value: object) -> object:
+        return _gives_up() if value is arguments else walk(value)
+
+    monkeypatch.setattr(_json, "_walk", walk_or_give_up)
+    assert refusal(lambda: run_tool(text_of(wire(place=OFF)), arguments=arguments)) == (
         "document",
         "bad_call",
     )

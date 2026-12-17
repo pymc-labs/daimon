@@ -168,11 +168,22 @@ def test_each_erasure_example_reads_as_its_body_says(name: str) -> None:
 
 
 def test_an_erasure_token_on_the_call_route_and_a_call_token_on_erasure_are_refused() -> None:
-    """The erasure route's token check is its own: a token is for one route only."""
+    """A token is for one route only, and the route is the method called, never a value passed
+    to it: the real erasure token is refused on the MCP route with any method, a missing one
+    included, and its one use is left for its own erasure through the same door. The same holds
+    the other way round for a tool call's token."""
     erasure, call = _load(FOLDER / "erasure-erase.json"), _load(FOLDER / "room-search.json")
+    door = _door(erasure)
+    methods: list[object] = [None, 7, b"tools/call", "", "initialize"]
+    methods += ["notifications/initialized", "tools/list", "tools/call"]
+    for method in methods:
+        with pytest.raises(Refused) as refused:
+            asyncio.run(door.token(erasure["token"], method))
+        code = "other_route" if isinstance(method, str) else "bad_token"
+        assert (refused.value.stage, refused.value.code) == ("door", code), method
+    assert isinstance(asyncio.run(_send(erasure, door, [])), Erasure), "its own erasure runs"
+    door, ran = _door(call), []
     with pytest.raises(Refused) as refused:
-        asyncio.run(_door(call).token(erasure["token"], "tools/call"))
-    assert refused.value.code == "other_route", "an erasure token opens no tool call"
-    with pytest.raises(Refused) as refused:
-        asyncio.run(_door(call).erasure(call["token"], erasure["request_body"].encode()))
+        asyncio.run(door.erasure(call["token"], erasure["request_body"].encode()))
     assert refused.value.code == "other_route", "a call token erases nothing"
+    assert isinstance(asyncio.run(_send(call, door, ran)), Call) and len(ran) == 1, "its own call"
