@@ -276,15 +276,24 @@ def test_each_kind_of_document_is_read_whole() -> None:
         assert read_document(text_of(wire)) == Document(NAME, person, operation, place), wire
 
 
-@pytest.mark.parametrize(
-    ("email", "how"),
-    [(None, None), ("ana@example.test", "imported")],
-    ids=["two-nulls", "imported"],
-)
+EMAIL_PAIRS: dict[str, tuple[str | None, str | None]] = {
+    "two-nulls": (None, None),
+    "imported": ("ana@example.test", "imported"),
+    # Section 3's table of addresses read, by code point and with no normalization:
+    "lowercase-non-ascii": ("\u00e9mile@example.test", "imported"),
+    "combining-accent": ("e\u0301mile@example.test", "imported"),
+    "capital-with-no-lowercase": ("\u2102@example.test", "imported"),
+    "local-part-of-64-code-points": ("\U0001d44e" * 64 + "@example.test", "imported"),
+    "domain-of-255-code-points": ("ana@" + "\u00e9" * 255, "imported"),
+}
+
+
+@pytest.mark.parametrize(("email", "how"), EMAIL_PAIRS.values(), ids=EMAIL_PAIRS.keys())
 def test_person_email_is_an_imported_pair_or_two_nulls(email: Any, how: Any) -> None:
     """Section 3: the caller's email comes with its `imported` evidence, or both are null. Each
     form is read as the person it means and written back as the same exact string, both keys
-    written even when null."""
+    written even when null. Lengths count code points: 64 of U+1D44E are 128 UTF-16 units and
+    256 UTF-8 bytes."""
     text = text_of(_person(email=email, email_how=how))
     read = read_document(text)
     assert read.caller.person == Person(ACCOUNT, email, how), "read as the person it means"

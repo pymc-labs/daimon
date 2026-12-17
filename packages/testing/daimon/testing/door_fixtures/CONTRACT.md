@@ -160,6 +160,41 @@ Email      = an Identifier that lowercasing leaves unchanged and that matches
              never repaired when read
 ```
 
+**Identifiers and email addresses, exactly.** Every rule here counts and classifies Unicode code
+points, never UTF-8 bytes or UTF-16 code units, and no value is normalized, trimmed or repaired.
+A printable character is a code point whose Unicode general category is neither a separator
+(`Zs`, `Zl`, `Zp`) nor "other" (`Cc` control, `Cf` format, `Cs` surrogate, `Co` private use,
+`Cn` unassigned). So an Identifier holds no whitespace of any kind, the space U+0020 included,
+and no control, format or hidden character.
+
+An `Email` is an Identifier with exactly one `@`, 1 to 64 code points before it and 1 to 255
+after it, that Unicode's default lowercase mapping leaves unchanged: no code point in it has a
+lowercase mapping other than itself. The mapping is the locale-independent one, with no
+language tailoring such as Turkish or Lithuanian. This is not the same as "no capital letter":
+`ℂ` (U+2102) has no lowercase mapping and is accepted, while the symbol `Ⓐ` (U+24B6) maps to
+`ⓐ` and is refused. Nothing else about an address is checked: the domain needs no dot and is
+not converted to or from its ASCII form, and `é` as one code point and as `e` followed by
+U+0301 are two different addresses, both accepted.
+
+The categories and mappings are those of the Unicode Character Database of the receiver's
+Python: Unicode 15.0 on Python 3.12, 15.1 on 3.13 and 16.0 on 3.14. A code point assigned in a
+later Unicode version is unassigned, so refused, by a receiver whose database predates it.
+
+| `email` | Read? |
+|---|---|
+| `émile@example.test`, with `é` as U+00E9 | yes |
+| `émile@example.test`, with `é` as `e` then U+0301 | yes, a different address from the one above |
+| `ℂ@example.test` (U+2102) | yes |
+| U+1D44E (`𝑎`) 64 times, then `@example.test`: 64 code points, 128 UTF-16 units and 256 UTF-8 bytes before `@` | yes |
+| `ana@`, then U+00E9 255 times: 255 code points and 510 UTF-8 bytes after `@` | yes |
+| `Émile@example.test` (U+00C9) | no: lowercasing changes it |
+| `Ⓐ@example.test` (U+24B6) | no: lowercasing changes it |
+| `ana`, U+00A0 (no-break space, `Zs`), `@example.test` | no: not printable |
+| `ana`, U+E000 (private use, `Co`), `@example.test` | no: not printable |
+| `ana`, U+0378 (unassigned, `Cn`), `@example.test` | no: not printable |
+| U+00E9 65 times, then `@example.test` | no: 65 code points before `@` |
+| `ana@`, then U+00E9 256 times | no: 256 code points after `@` |
+
 **Impossible combinations are refused.** A `private` place with a room or a thread; a `space`
 or `outside` place without a room; a thread equal to its room; an `outside` place with a Space;
 two Spaces of one name; a Space named `*` (the whole workspace is never sent as a Space); a key
@@ -210,12 +245,12 @@ viewers and every viewer holds an organization-internal role. Otherwise it is fa
 may keep some of its data for rooms where every reader is staff: false closes only that data,
 never the room's other shares, and true opens nothing by itself.
 
-`reader_emails` is reserved. Daimon's sender at this version always sends null, which means it
-has no evidence about individual readers' addresses, and grants nothing. A list would be the
-complete set of verified addresses of everyone who can read the answer, in a `space` place with
-at least one Space: Daimon would never send a partial list, and one reader it cannot verify
-would make the whole value null. Even then it would grant no right to act as any listed person,
-and it would say nothing about who is staff. A server opens nothing because of it.
+`reader_emails` is reserved. Daimon's first signer of version 2 will always send null, which
+means it has no evidence about individual readers' addresses, and grants nothing. A list would
+be the complete set of verified addresses of everyone who can read the answer, in a `space`
+place with at least one Space: Daimon would never send a partial list, and one reader it cannot
+verify would make the whole value null. Even then it would grant no right to act as any listed
+person, and it would say nothing about who is staff. A server opens nothing because of it.
 
 **Not in version 2.** Version 2 carries no list of the accounts that will read the answer
 (`readers`), no grants of the caller's own beyond the place (`own`), no private coverage, no
@@ -307,7 +342,9 @@ Each of these is the server's to keep; the package's checks are those of section
 - That a tool may run because the token verified. The document, the place and the operation are
   checked on every call (section 4).
 - That a missing `readers` means anything. Version 2 has none (section 3).
-- That the email is a key. The account is the key for saved data, receipts and erasure.
+- That the email is a key. `person.account` is the one permanent key for saved data, receipts
+  and erasure; an address can change. An erasure request also lists emails and chat ids, but
+  only to find rows stored under them (section 8), never as a key to keep data by.
 - That a call without an email is refused. Null means Daimon could not verify an address: a
   tool that acts as the person in another service refuses, and the other tools run.
 - That `all_readers_internal` false closes the room, or that true opens anything. False
@@ -339,9 +376,11 @@ collection. The package reads the fields shown here and ignores additional body 
 chat user has a `platform` and a `user_id` and may have a `workspace`, and every id is a string.
 
 Everything after that is the server's, and the package neither does it nor checks it: it does
-not remember requests, and it does not see the answer. The server finds the person's rows (by
-`account_id`, which is the same id as the document's `person.account`, by `chat_users` and by
-`emails`), counts and removes them, and answers
+not remember requests, and it does not see the answer. The server finds the person's rows, counts
+and removes them. `account_id` is the same permanent id as the document's `person.account`, the
+key the server keeps the person's data by. `chat_users` and `emails` are not keys: they locate
+rows the server holds under those identifiers rather than under the account, such as rows
+stored before the account was known. The server then answers
 `200 {"v":1,"op":"erase","erased":true,"counts":{"records":12}}`: `counts` is up to 64 kinds the
 server names, each a non-negative integer. A preview answers `"erased": false` with what an
 erase would remove, removes nothing and is never remembered. The server remembers each erase by
@@ -374,7 +413,7 @@ Daimon imported; in the other calls that run, Daimon has no verified address, so
 fields are null. `staff-room-search` is a room where every reader is staff, `room-search` a room
 where they are not all staff, and `space-room-without-a-space` a room of a Space that attaches
 no server, where `all_readers_internal` is false whoever reads it. `reader-emails-reserved` is a
-reserved reader list read as given, which Daimon's sender at this version never sends. Every
+reserved reader list read as given, which Daimon's first signer will never send. Every
 address is at `example.test`, a name reserved for tests.
 
 Every example that runs is also refused when its token is sent again. `erasure-preview.json`
