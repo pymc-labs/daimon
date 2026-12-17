@@ -569,6 +569,19 @@ AGENT_CHAT_WIRE = dict(
         strict=True,
     )
 )
+AGENT_CHAT_REQUESTER_WIRE = dict(
+    zip(
+        ("g-person", "g-key"),
+        (
+            json.loads(line)
+            for line in Path(__file__)
+            .with_name("agent_chat_creation_requester_wire.jsonl")
+            .read_text()
+            .splitlines()
+        ),
+        strict=True,
+    )
+)
 
 
 class _Listing(_Upstream):
@@ -2131,9 +2144,11 @@ async def test_an_agent_chat_turn_otherwise_signs_nobody(
     assert claims["agent"] == str(person.agent_id), "the agent is still named"
 
 
+@pytest.mark.parametrize("requester_meta", [False, True])
 async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    requester_meta: bool,
 ) -> None:
     """The provider lists a new agent chat's tools with the credential it was created with,
     before its driver is recorded, and keeps that list: it waits for the record and is
@@ -2153,6 +2168,8 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
     monkeypatch.setattr(fastmcp_jwt, "time", fixed_seconds)
     person = await _person(committing_sessionmaker)
     key = Ed25519PrivateKey.from_private_bytes(b"\x01" * 32)
+    server = SERVER.model_copy(update={"requester_meta": requester_meta})
+    expected = AGENT_CHAT_REQUESTER_WIRE if requester_meta else AGENT_CHAT_WIRE
     exchanges: list[tuple[httpx.Request, httpx.Response]] = []
 
     class PinnedSigner(IdentitySigner):
@@ -2181,10 +2198,11 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
                 committing_sessionmaker,
                 upstream,
                 key,
+                server,
                 turn_wait=wait,
                 clock=lambda: fixed_now,
                 signer=PinnedSigner(key),
-                expected_wire=[AGENT_CHAT_WIRE[grant]] if signed_in is not None else [],
+                expected_wire=[expected[grant]] if signed_in is not None else [],
             ) as client:
                 listing = asyncio.create_task(_post(client, token, _LIST))
                 await asyncio.wait_for(looked.wait(), 1)
@@ -2210,8 +2228,8 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
 
     assert tools(await listed("g-person", True, SLOW)) == ["search", "shared_find"]
     assert tools(await listed("g-key", False, SLOW)) == ["search"], "a key's turn names nobody"
-    assert len(exchanges) == len(AGENT_CHAT_WIRE), "both creation listings reached the receiver"
-    for (request, response), recorded in zip(exchanges, AGENT_CHAT_WIRE.values(), strict=True):
+    assert len(exchanges) == len(expected), "both creation listings reached the receiver"
+    for (request, response), recorded in zip(exchanges, expected.values(), strict=True):
         compare_wire(request, recorded, response=response)
     refused = await listed("g-never", None, QUICK)
     assert (refused.status_code, refused.headers["retry-after"]) == (503, "5")
