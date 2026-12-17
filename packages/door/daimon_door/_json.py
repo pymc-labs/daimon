@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from typing import NoReturn, cast
 
 type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
@@ -26,8 +27,9 @@ def strict_json(text: str) -> JsonValue:
 
 
 def json_value(value: object) -> JsonValue:
-    """`value`, a Python object a framework parsed, if it is JSON; `ValueError` when it is not,
-    or is nested deeper than Python's recursion limit lets it be walked."""
+    """`value`, a Python object a framework parsed, if it is JSON, as a copy of plain lists and
+    dictionaries (any mapping is read as an object); `ValueError` when it is not, or is nested
+    deeper than Python's recursion limit lets it be walked."""
     try:
         return _walk(value)
     except RecursionError:
@@ -42,8 +44,8 @@ def _walk(value: object) -> JsonValue:
             return value
         case list():
             return [_walk(item) for item in cast("list[object]", value)]
-        case dict():
-            members = cast("dict[object, object]", value)
+        case Mapping():
+            members = cast("Mapping[object, object]", value)
             if not all(isinstance(key, str) for key in members):
                 raise ValueError("an object with a key that is not text")
             return {cast("str", key): _walk(item) for key, item in members.items()}

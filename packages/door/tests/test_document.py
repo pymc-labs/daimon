@@ -7,6 +7,7 @@ package what it would accept."""
 from __future__ import annotations
 
 import json
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -207,6 +208,12 @@ def test_a_space_place_may_open_no_space_and_settings_are_opaque() -> None:
     settings = {"anything": {"the": ["server", 1, None]}, "v": 9}
     read = read_document(text_of(_placed(spaces=[{"name": "alpha", "settings": settings}])))
     assert isinstance(read.place, Placed) and read.place.spaces == (Space("alpha", settings),)
+    given: dict[str, Any] = {"folders": ["f1"], "inner": MappingProxyType({"k": [1]})}
+    space = Space("alpha", MappingProxyType(given))
+    assert type(space.settings) is dict and type(space.settings["inner"]) is dict, "plain JSON"
+    given["folders"].append("f2")
+    given["added"] = True
+    assert space.settings == {"folders": ["f1"], "inner": {"k": [1]}}, "a copy of its own"
 
 
 def test_each_kind_of_document_is_read_whole() -> None:
