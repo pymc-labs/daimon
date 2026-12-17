@@ -17,7 +17,7 @@ import secrets
 import socket
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal, InvalidOperation
@@ -629,7 +629,10 @@ class ModelRelay:
                     await downstream.write(chunk)
             if reply.usage() is None:
                 raise HarnessError("usage_unavailable", "Model request ended without usage")
-            await downstream.write_eof()
+            # The answer is whole and metered; a loop may hang up before the closing chunk
+            # (the OpenAI SDK does once it reads `[DONE]`).
+            with suppress(ConnectionResetError):
+                await downstream.write_eof()
             return downstream
         except (Exception, asyncio.CancelledError) as exc:
             self.failure = (
