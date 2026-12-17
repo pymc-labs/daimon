@@ -8,6 +8,7 @@ import json
 import ssl
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from pathlib import Path
@@ -309,21 +310,27 @@ def _relay(
     anthropic: AsyncAnthropic | None = None,
     turn_wait: TurnWait = QUICK,
     world: FakeWorld | None = None,
+    *,
+    clock: Callable[[], dt.datetime] = lambda: dt.datetime.now(dt.UTC),
+    sessions: async_sessionmaker[AsyncSession] | None = None,
+    signer: IdentitySigner | None = None,
 ) -> httpx.AsyncClient:
+    """The relay route for `server`. The relay reads through `sessions` (the token check
+    through `factory`) and signs with `signer`, else with `key`."""
     app = Starlette()
     app.add_route(
         RELAY_ROUTE,
         build_identity_relay_route(
             servers={server.name: server},
             auth=DaimonJWTVerifier(secret=SECRET, sessionmaker=factory),
-            sessionmaker=factory,
-            tokens=IdentitySigner(key) if key is not None else None,
+            sessionmaker=sessions or factory,
+            tokens=signer or (IdentitySigner(key) if key is not None else None),
             bearers=bearers,
             anthropic=anthropic,
             clients={
                 server.name: httpx.AsyncClient(transport=httpx.MockTransport(upstream.handle))
             },
-            clock=lambda: dt.datetime.now(dt.UTC),
+            clock=clock,
             turn_wait=turn_wait,
             world=world,
         ),
@@ -648,11 +655,20 @@ _LET_GO = {
 }
 
 
+class _Stalled:
+    """A database session that never opens: every read through it stalls."""
+
+    async def __aenter__(self) -> AsyncSession:
+        await asyncio.Event().wait()
+        raise AssertionError("the wait is cancelled first")
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+
 @pytest.mark.parametrize("case", ["row not written", "lookup stalls", *_LET_GO])
 async def test_the_wait_for_a_turn_is_bounded_and_ends_in_a_retry(
-    db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-    case: str,
+    db_session_factory: async_sessionmaker[AsyncSession], case: str
 ) -> None:
     """A turn session's tool listing whose turn is not written, holds the grant no more, or
     cannot be read in time is refused once the wait ends: never answered as nobody's, and
@@ -667,14 +683,13 @@ async def test_the_wait_for_a_turn_is_bounded_and_ends_in_a_retry(
         if case in _LET_GO:
             async with db_session_factory() as db, db.begin():
                 await db.execute(text(_LET_GO[case]))
-    if case == "lookup stalls":
-
-        async def stalled(*_: object, **__: object) -> None:
-            await asyncio.Event().wait()
-
-        monkeypatch.setattr(identity_relay, "get_thread_session_by_id", stalled)
     upstream = _Upstream()
-    async with _relay(db_session_factory, upstream, generate_signing_key()) as client:
+    async with _relay(
+        db_session_factory,
+        upstream,
+        generate_signing_key(),
+        sessions=_Stalled if case == "lookup stalls" else None,  # type: ignore[arg-type]
+    ) as client:
         started = time.monotonic()
         response = await _post(client, token, _LIST)
         elapsed = time.monotonic() - started
