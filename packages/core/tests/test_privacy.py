@@ -1099,6 +1099,8 @@ async def test_collect_purge_preview_matches_purge_account_coverage_field_for_fi
         "github_user_access": "github_user_access",
         "routine_tool_approvals": "routine_tool_approvals",
         "prompt_rewrite_backups": "prompt_rewrite_backups",
+        "connection_requests": "connection_requests",
+        "connection_shares": "connection_shares",
     }
 
     uncovered = report_fields - set(mapping.keys())
@@ -1388,6 +1390,13 @@ async def test_purge_covers_every_account_or_principal_scoped_table() -> None:
             # (`spaces.record_decision`). It is the workspace's record and goes when the
             # workspace is retired (tenant_id ON DELETE CASCADE).
             "space_switch_decisions",
+            # A workspace's connections, with the tools and skills they list and the agents
+            # they were given to: the workspace's setup. The only account columns are who
+            # added, reviewed or gave one, ON DELETE SET NULL.
+            "connections",
+            "connection_tools",
+            "connection_skills",
+            "connection_agents",
         }
     )
     assert allowlist <= set(Base.metadata.tables), "an allowlisted table no longer exists"

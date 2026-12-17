@@ -1,0 +1,254 @@
+"""Store for connection requests: a decision an admin is asked to make about a connection.
+
+A request is a share, a looser `changes` setting, tools that wait for review or skills that
+wait for approval. One is open per connection, kind and share (`open_request` refreshes it).
+Cards and the requester's notice follow the publish-request pattern: `claim_uncarded` and
+`claim_untold` hand each round's work to one worker, `unclaim` gives it back.
+
+Every function runs in the caller's session and transaction.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timedelta
+from typing import Any, Final, Literal, cast
+
+from daimon.core._models import ConnectionRequest, Tenant
+from daimon.core.stores import locked_batch_ids
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import ColumnElement, CursorResult, case, delete, func, select, update
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+TABLES: Final[tuple[str, ...]] = ("connection_requests",)
+"""The modelled tables erasure covers here, for the privacy guard (`test_privacy`)."""
+
+#: How long after its decision a requester who asked outside chat is still told it.
+TELL_FOR = timedelta(days=1)
+
+RequestKind = Literal["share", "changes", "tools", "skills"]
+RequestState = Literal["open", "approved", "declined"]
+
+
+class ConnectionRequestRow(BaseModel):
+    model_config = ConfigDict(from_attributes=True, frozen=True)
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    kind: RequestKind
+    connection_id: uuid.UUID | None
+    share_id: uuid.UUID | None
+    payload: dict[str, Any]
+    requested_by: uuid.UUID | None
+    requester_platform: str | None
+    requester_platform_user_id: str | None
+    state: RequestState
+    decided_by: uuid.UUID | None
+    decided_at: datetime | None
+    carded_at: datetime | None
+    told_at: datetime | None
+    created_at: datetime
+
+
+async def open_request(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    kind: RequestKind,
+    connection_id: uuid.UUID | None,
+    share_id: uuid.UUID | None = None,
+    payload: dict[str, Any],
+    requested_by: uuid.UUID | None,
+    requester_platform: str | None = None,
+    requester_platform_user_id: str | None = None,
+) -> ConnectionRequestRow:
+    """Ask for a decision. `requested_by` is None when Daimon raised it. When the same
+    request is already open, its payload is replaced and, if that changed it, its card is
+    claimable again, so a card never shows what is no longer asked."""
+    stmt = insert(ConnectionRequest).values(
+        tenant_id=tenant_id,
+        kind=kind,
+        connection_id=connection_id,
+        share_id=share_id,
+        payload=payload,
+        requested_by=requested_by,
+        requester_platform=requester_platform,
+        requester_platform_user_id=requester_platform_user_id,
+    )
+    held = ConnectionRequest.payload
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["connection_id", "kind", "share_id"],
+        index_where=ConnectionRequest.state == "open",
+        set_={
+            "payload": stmt.excluded.payload,
+            "carded_at": case(
+                (held.is_distinct_from(stmt.excluded.payload), None),
+                else_=ConnectionRequest.carded_at,
+            ),
+        },
+    ).returning(ConnectionRequest)
+    orm = await session.scalar(stmt)
+    assert orm is not None, "an upsert returns its row"
+    return ConnectionRequestRow.model_validate(orm)
+
+
+async def get_request(
+    session: AsyncSession, *, tenant_id: uuid.UUID, request_id: uuid.UUID, lock: bool = False
+) -> ConnectionRequestRow | None:
+    stmt = select(ConnectionRequest).where(
+        ConnectionRequest.tenant_id == tenant_id, ConnectionRequest.id == request_id
+    )
+    if lock:
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+    orm = await session.scalar(stmt)
+    return None if orm is None else ConnectionRequestRow.model_validate(orm)
+
+
+async def tenant_of(session: AsyncSession, request_id: uuid.UUID) -> uuid.UUID | None:
+    """A request's workspace, for a press in a private message that names none."""
+    return await session.scalar(
+        select(ConnectionRequest.tenant_id).where(ConnectionRequest.id == request_id)
+    )
+
+
+async def inbox_requests(
+    session: AsyncSession, *, tenant_id: uuid.UUID, decided_since: datetime
+) -> list[ConnectionRequestRow]:
+    """Open requests, and those decided since `decided_since`, newest first."""
+    rows = await session.scalars(
+        select(ConnectionRequest)
+        .where(
+            ConnectionRequest.tenant_id == tenant_id,
+            (ConnectionRequest.state == "open") | (ConnectionRequest.decided_at >= decided_since),
+        )
+        .order_by(ConnectionRequest.created_at.desc())
+        .limit(100)
+    )
+    return [ConnectionRequestRow.model_validate(r) for r in rows]
+
+
+async def count_pending(session: AsyncSession, *, tenant_id: uuid.UUID) -> int:
+    return (
+        await session.scalar(
+            select(func.count())
+            .select_from(ConnectionRequest)
+            .where(ConnectionRequest.tenant_id == tenant_id, ConnectionRequest.state == "open")
+        )
+        or 0
+    )
+
+
+async def decide_request(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    request_id: uuid.UUID,
+    state: Literal["approved", "declined"],
+    by: uuid.UUID,
+    now: datetime,
+) -> ConnectionRequestRow | None:
+    """Decide an open request. None when it is gone or already decided, so two admins who
+    press together get one decision."""
+    orm = await session.scalar(
+        update(ConnectionRequest)
+        .where(
+            ConnectionRequest.tenant_id == tenant_id,
+            ConnectionRequest.id == request_id,
+            ConnectionRequest.state == "open",
+        )
+        .values(state=state, decided_by=by, decided_at=now)
+        .returning(ConnectionRequest)
+    )
+    return None if orm is None else ConnectionRequestRow.model_validate(orm)
+
+
+async def unclaim(
+    session: AsyncSession, request_id: uuid.UUID, claim: Literal["carded_at", "told_at"]
+) -> None:
+    """Give back a claim whose round failed, so the next round tries the request again."""
+    await session.execute(
+        update(ConnectionRequest).where(ConnectionRequest.id == request_id).values({claim: None})
+    )
+
+
+def _on(platform: str) -> ColumnElement[bool]:
+    return ConnectionRequest.tenant_id.in_(select(Tenant.id).where(Tenant.platform == platform))
+
+
+async def claim_uncarded(
+    session: AsyncSession, *, platform: str, now: datetime, limit: int = 20
+) -> list[ConnectionRequestRow]:
+    """Open requests on `platform` whose admins have no card yet, claimed (`carded_at` set)."""
+    ids = locked_batch_ids(
+        select(ConnectionRequest.id)
+        .where(
+            ConnectionRequest.state == "open",
+            ConnectionRequest.carded_at.is_(None),
+            _on(platform),
+        )
+        .order_by(ConnectionRequest.created_at),
+        limit,
+    )
+    rows = await session.scalars(
+        update(ConnectionRequest)
+        .where(ConnectionRequest.id.in_(ids))
+        .values(carded_at=now)
+        .returning(ConnectionRequest)
+    )
+    return [ConnectionRequestRow.model_validate(r) for r in rows]
+
+
+async def claim_untold(
+    session: AsyncSession, *, platform: str, now: datetime, limit: int = 20
+) -> list[ConnectionRequestRow]:
+    """Requests on `platform` decided within `TELL_FOR` whose requester has not been told,
+    claimed (`told_at` set). A request Daimon raised, or whose requester was erased, has
+    nobody to tell."""
+    ids = locked_batch_ids(
+        select(ConnectionRequest.id)
+        .where(
+            ConnectionRequest.state != "open",
+            ConnectionRequest.told_at.is_(None),
+            ConnectionRequest.requester_platform_user_id.is_not(None),
+            ConnectionRequest.decided_at >= now - TELL_FOR,
+            _on(platform),
+        )
+        .order_by(ConnectionRequest.decided_at),
+        limit,
+    )
+    rows = await session.scalars(
+        update(ConnectionRequest)
+        .where(ConnectionRequest.id.in_(ids))
+        .values(told_at=now)
+        .returning(ConnectionRequest)
+    )
+    return [ConnectionRequestRow.model_validate(r) for r in rows]
+
+
+def _raised_by(account_id: uuid.UUID) -> ColumnElement[bool]:
+    return ConnectionRequest.requested_by == account_id
+
+
+async def count_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
+    return (
+        await session.scalar(
+            select(func.count()).select_from(ConnectionRequest).where(_raised_by(account_id))
+        )
+        or 0
+    )
+
+
+async def erase_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
+    """A privacy purge: the person's open requests go; the decided ones stay as the
+    workspace's record and lose the person's chat user id (the account id is cleared when the
+    account goes). Returns the rows touched."""
+    opened = await session.execute(
+        delete(ConnectionRequest).where(_raised_by(account_id), ConnectionRequest.state == "open")
+    )
+    kept = await session.execute(
+        update(ConnectionRequest)
+        .where(_raised_by(account_id))
+        .values(requester_platform=None, requester_platform_user_id=None)
+    )
+    return cast(CursorResult[Any], opened).rowcount + cast(CursorResult[Any], kept).rowcount

@@ -2344,7 +2344,7 @@ class CredentialRequest(Base):
         ),
         CheckConstraint(
             "kind IN ('env', 'env_file', 'mcp', 'mcp_oauth', 'repo', 'skill_repo', "
-            "'watch_credential')",
+            "'watch_credential', 'connection_key')",
             name="ck_credential_requests_kind",
         ),
         UniqueConstraint("idempotency_key", name="uq_credential_requests_idempotency_key"),
@@ -8277,6 +8277,204 @@ def _install_erased_account_guards() -> None:
 _install_erased_account_guards()
 for _statement in _workflow_ledger_guard.INSTALL:
     event.listen(WorkflowRunEvent.__table__, "after_create", DDL(_statement))
+
+
+class Connection(Base):
+    """A server of tools that people in a workspace reach through Daimon: a key, a person's
+    own sign-in, a signed identity (`signed`) or a door entry (`door`). `key` is the short
+    name people and tools use, and never changes. `signed_server` names the operator entry
+    a `signed` or `door` connection uses. Erasure only clears who added it."""
+
+    __tablename__ = "connections"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "key", name="uq_connections_key"),
+        UniqueConstraint("tenant_id", "url", name="uq_connections_url"),
+        CheckConstraint("key ~ '^[a-z0-9][a-z0-9-]{0,30}$'", name="ck_connections_key"),
+        _one_of("sign_in", ("none", "key", "person", "signed", "door"), "connections"),
+        _one_of("changes", ("reads", "ask", "allowed"), "connections"),
+        _one_of("skills", ("review", "free"), "connections"),
+        CheckConstraint(
+            "sign_in NOT IN ('signed', 'door') OR signed_server IS NOT NULL",
+            name="ck_connections_signed_server",
+        ),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    key: Mapped[str]
+    name: Mapped[str]
+    url: Mapped[str]
+    sign_in: Mapped[str]
+    signed_server: Mapped[str | None]
+    key_ciphertext: Mapped[bytes | None]
+    changes: Mapped[str] = mapped_column(server_default="reads")
+    skills: Mapped[str] = mapped_column(server_default="review")
+    paused: Mapped[FalseFlag]
+    added_by: Mapped[AccountSetNull]
+    created_at: Mapped[TsNow]
+
+
+class ConnectionShare(Base):
+    """Who may reach a connection, or an agent: everyone, one person or a Space. A share
+    waits (`pending`) until an admin approves it. `agent_id` is the hub's derived id for an
+    agent, not a column of any table. Erasure deletes the shares made to a person."""
+
+    __tablename__ = "connection_shares"
+    __table_args__ = (
+        UniqueConstraint(
+            "connection_id",
+            "agent_id",
+            "audience",
+            "person_id",
+            "space_id",
+            name="uq_connection_shares_target",
+            postgresql_nulls_not_distinct=True,
+        ),
+        Index("ix_connection_shares_state", "tenant_id", "state"),
+        CheckConstraint(
+            "num_nonnulls(connection_id, agent_id) = 1", name="ck_connection_shares_subject"
+        ),
+        _one_of("audience", ("person", "everyone", "space"), "connection_shares"),
+        _one_of("state", ("pending", "approved"), "connection_shares"),
+        CheckConstraint(
+            "(audience = 'person') = (person_id IS NOT NULL)"
+            " AND (audience = 'space') = (space_id IS NOT NULL)",
+            name="ck_connection_shares_audience_ids",
+        ),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    connection_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("connections.id", ondelete="CASCADE")
+    )
+    agent_id: Mapped[uuid.UUID | None]
+    audience: Mapped[str]
+    person_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE")
+    )
+    space_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("spaces.id", ondelete="CASCADE"))
+    state: Mapped[str] = mapped_column(server_default="pending")
+    requested_by: Mapped[AccountSetNull]
+    decided_by: Mapped[AccountSetNull]
+    decided_at: Mapped[datetime | None]
+    created_at: Mapped[TsNow]
+
+
+class ConnectionTool(Base):
+    """A tool a connection lists, as an admin reviews it. `digest` hashes its name,
+    description and input schema: a new digest sends it back to `waiting`. `suggested` is
+    what the server's own hints say; `kind` is what the admin decided."""
+
+    __tablename__ = "connection_tools"
+    __table_args__ = (
+        PrimaryKeyConstraint("connection_id", "name", name="pk_connection_tools"),
+        _one_of("suggested", ("read", "change"), "connection_tools"),
+        _one_of("kind", ("read", "change"), "connection_tools", nullable=True),
+        _one_of("state", ("waiting", "approved", "off"), "connection_tools"),
+        CheckConstraint(
+            "state <> 'approved' OR kind IS NOT NULL", name="ck_connection_tools_approved_kind"
+        ),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    connection_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("connections.id", ondelete="CASCADE")
+    )
+    name: Mapped[str]
+    digest: Mapped[str]
+    suggested: Mapped[str]
+    kind: Mapped[str | None]
+    state: Mapped[str] = mapped_column(server_default="waiting")
+    snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    reviewed_by: Mapped[AccountSetNull]
+    reviewed_at: Mapped[datetime | None]
+
+
+class ConnectionSkill(Base):
+    """A skill a connection lists, with its manifest digest; a new digest sends it back to
+    `waiting` until an admin approves it."""
+
+    __tablename__ = "connection_skills"
+    __table_args__ = (
+        PrimaryKeyConstraint("connection_id", "uri", name="pk_connection_skills"),
+        _one_of("state", ("waiting", "approved"), "connection_skills"),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    connection_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("connections.id", ondelete="CASCADE")
+    )
+    uri: Mapped[str]
+    name: Mapped[str]
+    digest: Mapped[str]
+    state: Mapped[str] = mapped_column(server_default="waiting")
+
+
+class ConnectionAgent(Base):
+    """An agent a connection was given to; `agent_id` is the Managed Agents id the attach
+    calls take. Erasure only clears who gave it."""
+
+    __tablename__ = "connection_agents"
+    __table_args__ = (
+        PrimaryKeyConstraint("connection_id", "agent_id", name="pk_connection_agents"),
+    )
+
+    tenant_id: Mapped[TenantFK]
+    connection_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("connections.id", ondelete="CASCADE")
+    )
+    agent_id: Mapped[str]
+    given_by: Mapped[AccountSetNull]
+    given_at: Mapped[TsNow]
+
+
+class ConnectionRequest(Base):
+    """A decision an admin is asked to make about a connection: a share, a looser `changes`
+    setting, new tools or new skills. `requested_by` is NULL when Daimon raised it (tools,
+    skills). At most one is open per connection, kind and share. Erasure deletes the
+    account's open requests and clears the chat user id from the rest."""
+
+    __tablename__ = "connection_requests"
+    __table_args__ = (
+        Index(
+            "uq_connection_requests_open",
+            "connection_id",
+            "kind",
+            "share_id",
+            unique=True,
+            postgresql_where=text("state = 'open'"),
+            postgresql_nulls_not_distinct=True,
+        ),
+        Index("ix_connection_requests_state", "tenant_id", "state"),
+        _one_of("kind", ("share", "changes", "tools", "skills"), "connection_requests"),
+        _one_of("state", ("open", "approved", "declined"), "connection_requests"),
+        CheckConstraint(
+            "(kind = 'share') = (share_id IS NOT NULL)"
+            " AND (kind = 'share' OR connection_id IS NOT NULL)",
+            name="ck_connection_requests_subject",
+        ),
+    )
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    kind: Mapped[str]
+    connection_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("connections.id", ondelete="CASCADE")
+    )
+    share_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("connection_shares.id", ondelete="CASCADE")
+    )
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    requested_by: Mapped[AccountSetNull]
+    requester_platform: Mapped[str | None]
+    requester_platform_user_id: Mapped[str | None]
+    state: Mapped[str] = mapped_column(server_default="open")
+    decided_by: Mapped[AccountSetNull]
+    decided_at: Mapped[datetime | None]
+    carded_at: Mapped[datetime | None]
+    told_at: Mapped[datetime | None]
+    created_at: Mapped[TsNow]
 
 
 class WorkspaceMoveMap(Base):

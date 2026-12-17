@@ -233,6 +233,8 @@ class PurgeReport(BaseModel):
     github_user_access: int = 0
     routine_tool_approvals: int = 0
     prompt_rewrite_backups: int = 0
+    connection_requests: int = 0
+    connection_shares: int = 0
 
     def merge(self, other: PurgeReport) -> PurgeReport:
         return PurgeReport.model_validate(
