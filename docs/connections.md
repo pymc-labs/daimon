@@ -66,7 +66,7 @@ A looser setting needs an admin, and a member's request for one waits like a sha
 
 ## Review tools and skills
 
-Daimon hides each tool a server lists until an admin reviews it as a read or a change. A tool that changes after review waits again. The first approved share approves the tools then waiting, each as the kind its server suggests.
+Daimon hides each tool a server lists until an admin reviews it as a read or a change. An admin can also turn a tool off. A tool that changes after review waits again, and a tool turned off stays off. The first approved share approves the tools then waiting, each as the kind its server suggests.
 
 Skills follow the connection's skills setting. With Wait for review, each skill waits for an admin, and a skill that changes waits again. With Flow freely, people get skills as the server lists them. An admin picks the setting when approving a connection's first share, and can change it after. Knowledge is not reviewed.
 
@@ -81,6 +81,8 @@ Removing a connection takes it from its agents, then deletes it with its shares,
 The person who added a connection, or an admin, gives it to an agent they may change. The agent gets the reviewed tools the changes setting allows, and it asks first where the setting says so. A paused connection gives the agent no tools.
 
 Daimon updates the agent after each review and each change of settings. When an update fails, Daimon says so. An admin then pauses and resumes the connection, which updates every agent that holds it.
+
+Daimon notices a changed tool the next time a person lists the connection's tools. Until then, an agent keeps that tool.
 
 An agent on the [self-hosted harness](self-hosted-harness.md) cannot be given a connection.
 
