@@ -1671,6 +1671,88 @@ async def test_interrupt_journals_canonical_stop_before_releasing_occupancy(
     assert released == [(stopped.receipt_operation_id, prepared.session_ref)]
 
 
+async def test_a_reply_past_its_spend_limit_is_stopped_by_the_host_guard(composed, monkeypatch):
+    """The guard an OpenAI reply uses: priced usage past the limit cancels the turn."""
+    from daimon.core.turn.driver import InterruptedDuringRecovery
+    from daimon.core.turn.host_spend_cap import SpendGuard
+    from daimon.core.turn.hosted_io import SelfHostedTurnIO
+    from mux.contracts.actions import UserMessage
+    from mux.contracts.events import TextPart
+
+    request, wire, _, _ = composed
+    prepared = await prepare_selfhosted(request)
+    receipt = await prepared.backend.events.send(
+        SCOPE,
+        prepared.session_ref,
+        (UserMessage(content=(TextPart(text="question"),)),),
+        key="capped-turn",
+    )
+    wire.events.pop()  # still running
+    cancellations, told = [], []
+    original = wire.handle
+
+    def handle(call):
+        if call.url.path.endswith("/cancel"):
+            cancellations.append(call.url.path)
+            wire.events.append(
+                dict(
+                    seq=len(wire.events) + 1,
+                    session_id=prepared.session_ref.id,
+                    turn_id=receipt.turn_id,
+                    at=datetime.now(UTC).isoformat(),
+                    type="turn_ended",
+                    data={"outcome": "interrupted"},
+                )
+            )
+            return httpx.Response(200, json={"cancelled": True})
+        return original(call)
+
+    async def http(self, method, url, **kwargs):
+        call = httpx.Request(method, url, json=kwargs.get("json"), headers=kwargs["headers"])
+        response = handle(call)
+        response.request = call
+        return response
+
+    class Persistence:
+        async def mutate(self, session, kind, payload, call, response, status):
+            return await call("cancel-operation")
+
+        async def record(self, session, event, *, source_key=None):
+            pass
+
+        async def stopped(self, key, session):
+            pass
+
+        async def gap(self, session):
+            pass
+
+    async def baseline(session, roots, after):
+        return (), True, 0
+
+    async def notify():
+        told.append("notified")
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", http)
+    # 15 tokens at $10,000/M is 15 cents, past a 1 cent limit.
+    rate = Decimal(10_000)
+    price = ProviderPrice("selfhosted", "gpt-6-luna", date(2020, 1, 1), rate, rate, rate)
+    io = SelfHostedTurnIO(
+        prepared.backend,
+        SCOPE,
+        prepared.session_ref,
+        persistence=Persistence(),
+        root_turn_id=receipt.turn_id,
+        baseline_loader=baseline,
+        spend_guard=SpendGuard(limit_cents=1, price=price, notify=notify, provider="selfhosted"),
+    )
+    source = await io.open_stream(read_timeout_s=10)
+    with pytest.raises(InterruptedDuringRecovery):
+        async for _ in source:
+            pass
+    assert told == ["notified"], "the agent is told why the reply stopped"
+    assert len(cancellations) == 1, "the harness turn is cancelled"
+
+
 async def test_replay_pages_past_five_thousand_records_in_one_turn(composed, monkeypatch):
     from daimon.core.turn.hosted_io import SelfHostedTurnIO
     from daimon.core.turn.reducers import apply

@@ -28,6 +28,7 @@ from daimon.core.turn.carry_over import (
     replaced_session,
 )
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError
+from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.host_tools import host_tools
 from daimon.core.turn.hosted_codec import SELFHOSTED
 from daimon.core.turn.hosted_io import SelfHostedTurnIO
@@ -84,6 +85,8 @@ class SelfHostedHostRuntime(TurnRuntime):
     history_cursor: Callable[[ResourceRef], Awaitable[int]] | None = None
     explicit_ask: Callable[[str], bool] | None = None
     skipped_notice: Callable[[], str] | None = None
+    #: Stops a reply whose priced usage passes the setup's per-reply limit.
+    spend_guard: SpendGuard | None = None
 
 
 def runtime_for(
@@ -199,6 +202,7 @@ def _codec(request: TurnCodecRequest) -> TurnIO:
         request.session,
         persistence=active,
         baseline_loader=invocation_baseline,
+        spend_guard=runtime.spend_guard,
         explicit_ask=runtime.explicit_ask,
         history_cursor=runtime.history_cursor,
         notice_loader=lambda session: skipped_skill_notice(

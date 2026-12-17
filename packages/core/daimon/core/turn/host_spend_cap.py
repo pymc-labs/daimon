@@ -1,8 +1,9 @@
 """The host-side spend cap of a turn, for a profile with no native session spend control.
 
-OpenAI answers `spend_control` with HTTP 400 on this project and Gemini has none, so
-the limit a row carries (`spend_limit_usd_cents`) is enforced here: the turn's priced
-usage is polled while it streams and the turn is cancelled once it passes the limit.
+OpenAI answers `spend_control` with HTTP 400 on this project and Gemini and the
+self-hosted harness have none, so the limit a row or setup carries is enforced here:
+the turn's priced usage is polled while it streams and the turn is cancelled once it
+passes the limit.
 
 Usage is priced at the tariff without cache writes: the meter reports none, so such a
 turn counts as writing nothing to the cache (`pricing.unreported_cache_writes`, an
@@ -112,7 +113,10 @@ class SpendGuard:
         if now < self._next:
             return False
         self._next = now + self._interval
-        spent = priced_cents(await read(), self._price, self._provider)
+        try:
+            spent = priced_cents(await read(), self._price, self._provider)
+        except (ValueError, ArithmeticError):
+            spent = None  # e.g. a cache write the tariff does not price
         if spent is None:
             return self._missed("unpriced")
         self._spent, self._misses = max(self._spent, spent), 0

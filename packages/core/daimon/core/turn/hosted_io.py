@@ -257,6 +257,7 @@ class HostedTurnIO:
         *,
         persistence: HostedPersistence,
         root_turn_id: str | None = None,
+        spend_guard: SpendGuard | None = None,
     ) -> None:
         codec = self.codec
         if (
@@ -271,6 +272,7 @@ class HostedTurnIO:
             raise ValueError("empty root turn identity")
         self._backend, self._scope, self._session = backend, scope, session
         self._persistence = persistence
+        self._spend_guard = spend_guard
         self._resuming = False
         self._root = root_turn_id
         self._prior_roots: set[str] | None = None
@@ -301,7 +303,28 @@ class HostedTurnIO:
         return ProviderError("upstream", retryable=False, native_code="host_root_failed")
 
     async def _after_record(self, event: Event) -> None:
-        """Runs after an event's frames are built, before they are shown."""
+        """Runs after an event's frames are built, before they are shown: cancels the
+        root once its priced usage passes the reply's spend limit (host-side cap)."""
+        guard = self._spend_guard
+        if (
+            guard is None
+            or self._root is None
+            or self._terminal is not None
+            or event.turn_id != self._root
+            or event.type == "session.turn_ended"
+        ):
+            return
+        try:
+            over = await guard.exceeded(self.replay_usage)
+        except (ProviderError, TurnConnectionLost, TimeoutError) as error:
+            over = guard.unread(error)
+        if not over:
+            return
+        await self.interrupt(timeout_s=30.0)
+        await guard.notify()
+        from daimon.core.turn.driver import InterruptedDuringRecovery
+
+        raise InterruptedDuringRecovery(phase="replay")
 
     async def _stop_event(self, receipt: CancelReceipt, observed: StopObservation) -> Event:
         raise NotImplementedError
@@ -744,10 +767,14 @@ class OpenAITurnIO(HostedTurnIO):
         connect: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__(
-            backend, scope, session, persistence=persistence, root_turn_id=root_turn_id
+            backend,
+            scope,
+            session,
+            persistence=persistence,
+            root_turn_id=root_turn_id,
+            spend_guard=spend_guard,
         )
         self._baseline_loader = baseline_loader
-        self._spend_guard = spend_guard
         # An eval session's: its executor starts when the session asks for it, and the
         # turn answers its function calls.
         self._connect = connect
@@ -814,29 +841,6 @@ class OpenAITurnIO(HostedTurnIO):
     def _usage_found(self, values: list[UsageObservation]) -> bool:
         return bool(values)
 
-    async def _after_record(self, event: Event) -> None:
-        """Cancel the root once its priced usage passes the row's limit (host-side cap)."""
-        guard = self._spend_guard
-        if (
-            guard is None
-            or self._root is None
-            or self._terminal is not None
-            or event.turn_id != self._root
-            or event.type == "session.turn_ended"
-        ):
-            return
-        try:
-            over = await guard.exceeded(self.replay_usage)
-        except (ProviderError, TurnConnectionLost, TimeoutError) as error:
-            over = guard.unread(error)
-        if not over:
-            return
-        await self.interrupt(timeout_s=30.0)
-        await guard.notify()
-        from daimon.core.turn.driver import InterruptedDuringRecovery
-
-        raise InterruptedDuringRecovery(phase="replay")
-
     async def _stop_event(self, receipt: CancelReceipt, observed: StopObservation) -> Event:
         return Event(
             id="openai:stop:" + receipt.operation_id,
@@ -878,9 +882,15 @@ class SelfHostedTurnIO(HostedTurnIO):
         explicit_ask: Callable[[str], bool] | None = None,
         notice_loader: Callable[[ResourceRef], Awaitable[Event | None]] | None = None,
         baseline_loader: SelfHostedBaselineLoader | None = None,
+        spend_guard: SpendGuard | None = None,
     ) -> None:
         super().__init__(
-            backend, scope, session, persistence=persistence, root_turn_id=root_turn_id
+            backend,
+            scope,
+            session,
+            persistence=persistence,
+            root_turn_id=root_turn_id,
+            spend_guard=spend_guard,
         )
         self._baseline_loader = baseline_loader
         self._notice_loader = notice_loader

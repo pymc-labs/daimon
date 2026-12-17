@@ -15,6 +15,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier
 from daimon.core.turn.hosted_codec import SELFHOSTED
 from daimon.core.turn.prepare import ProviderPreparationRequest
 from daimon.core.turn.selfhosted_host import HOST, SelfHostedHostRuntime
@@ -768,6 +769,12 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         tools_resolver=tools,
         price=tariff.price(),
         infrastructure_usd=setup.infrastructure_usd,
+        spend_guard=SpendGuard(
+            limit_cents=setup.reply_limit_cents,
+            price=tariff.price(),
+            notify=spend_cap_notifier(request),
+            provider="selfhosted",
+        ),
         session_plan=plan,
         agents=agents,
         environments=environments,
