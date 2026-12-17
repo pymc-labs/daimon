@@ -276,8 +276,8 @@ async def handle_credential_request_click(runtime: SlackRuntime, payload: dict[s
             await edit_posted_card(client, row=row, state="expired")
         return
 
-    if row.kind == "watch_credential":
-        # Watches run in Discord only; Slack never opens a watch key form.
+    if row.kind in ("watch_credential", "connection_key", "connection_sign_in"):
+        # Watches and connections' forms are Discord only; Slack never opens them.
         await post_ephemeral(
             client, channel_id=channel_id, user_id=user_id, text=NO_LONGER_VALID_MESSAGE
         )
