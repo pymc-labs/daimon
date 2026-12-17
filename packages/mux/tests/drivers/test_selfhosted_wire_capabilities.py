@@ -308,8 +308,12 @@ def test_turn_end_reason_and_open_types_reach_the_mux_event() -> None:
     opened = normalize.normalize(event("user_input", {"input_id": "i"}), SESSION)
     assert opened.type == "user.message", "a delivered steer reads as other drivers emit it"
     assert opened.payload == {"input_id": "i", "content": [], "mode": "steer"}
-    started = event("thread_started", {"thread_id": "w1", "parent_thread_id": None, "title": "t"})
-    assert normalize.normalize(started, SESSION).type == "native.selfhosted.thread_started"
+    data = {"thread_id": "w1", "parent_thread_id": None, "title": "t"}
+    worker = normalize.normalize(event("thread_started", data, thread_id="w1"), SESSION)
+    assert (worker.type, worker.thread_id) == ("agent.thread.started", "w1"), "a subagent thread"
+    assert worker.payload == data
+    ended = event("thread_ended", {"thread_id": "w1", "outcome": "errored"})
+    assert normalize.normalize(ended, SESSION).type == "agent.thread.ended"
     future = normalize.normalize(event("from_the_future", {}), SESSION)
     assert future.type == "native.selfhosted.from_the_future"
     assert datetime.now(UTC) >= opened.observed_at

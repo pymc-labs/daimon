@@ -87,13 +87,15 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
         or event.type in wire.OPEN_EVENT_TYPES - {"user_input"}
         or event.type not in wire.DATA_MODELS
     ):
+        # A worker's start and end read as other drivers' subagent threads.
+        threads = {"thread_started": "agent.thread.started", "thread_ended": "agent.thread.ended"}
         return mux.Event(
             id=item_id,
             session_id=session.id,
             sequence=event.seq,
             turn_id=event.turn_id,
             thread_id=event.thread_id,
-            type="native.selfhosted." + event.type,
+            type=threads.get(event.type, "native.selfhosted." + event.type),
             observed_at=event.at,
             occurred_at=event.at,
             authority="record",
