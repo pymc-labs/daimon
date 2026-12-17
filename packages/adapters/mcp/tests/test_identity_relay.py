@@ -400,7 +400,13 @@ async def test_first_upstream_chunk_reaches_caller_before_completion(
             },
             receive,
         )
-        response = await asyncio.wait_for(route.endpoint(request), 2)
+        endpoint = asyncio.create_task(route.endpoint(request))
+        ready, _ = await asyncio.wait({endpoint}, timeout=2)
+        if not ready:
+            release.set()  # a buffered endpoint can finish before the assertion fails
+            await asyncio.wait({endpoint}, timeout=2)
+            pytest.fail("the relay waited for the upstream's final chunk before answering")
+        response = endpoint.result()
         try:
             first = await asyncio.wait_for(anext(response.body_iterator), 2)
             assert first == b"data: first\n\n", "the first chunk reaches the caller unchanged"
@@ -653,6 +659,9 @@ async def test_daimons_own_list_of_a_signed_servers_tools_mid_turn_is_signed_as_
         assert [tool["annotations"] for tool in tools] == [{"readOnlyHint": True}]
         methods = [json.loads(request.content)["method"] for request in upstream.requests]
         assert methods == ["initialize", "notifications/initialized", "tools/list"]
+        assert upstream.requests[2].content == (
+            b'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+        ), "the refreshed credential's listing bytes"
         signed = [_identity(request, key) for request in upstream.requests]
         assert {(c["sub"], c["channel"], c["msg"]) for c in signed} == {
             ("discord:user-1", "thread-1", "msg-thread-1")
@@ -848,6 +857,10 @@ async def test_a_late_call_never_takes_the_next_turns_claims(
         await _post(client, token, _tool_call())  # B's own call
     assert response.status_code == 200, "relayed, not held"
     late_claims, b_claims = (_identity(r, key) for r in upstream.requests)
+    assert upstream.requests[0].content == (
+        b'{"jsonrpc": "2.0", "id": 1, "method": "tools/call", '
+        b'"params": {"name": "send", "arguments": {"text": "hi"}}}'
+    ), "a delayed call forwards its original body"
     assert not {"sub", "msg"} & set(late_claims), "the late call names nobody, never turn B"
     assert b_claims["msg"] == "msg-b", "turn B's own call is B's"
 
@@ -893,6 +906,18 @@ async def test_unknown_server_and_bad_credentials_never_reach_a_server(
         )
     assert unknown.status_code == 404, "only configured servers are relayed"
     assert (missing.status_code, forged.status_code) == (401, 401), "a credential is required"
+    assert [
+        (
+            answer.status_code,
+            tuple((name.lower(), value) for name, value in answer.headers.raw),
+            tuple(answer.iter_bytes()),
+        )
+        for answer in (unknown, missing, forged)
+    ] == [
+        (404, ((b"content-length", b"0"),), ()),
+        (401, ((b"content-length", b"0"),), ()),
+        (401, ((b"content-length", b"0"),), ()),
+    ], "each relay refusal returns its exact answer"
     assert upstream.requests == [], "nothing was forwarded"
 
 
@@ -908,6 +933,17 @@ async def test_unreachable_server_is_a_bad_gateway_and_a_full_pool_a_retry(
     assert down.status_code == 502, "a server that cannot be reached is a 502"
     assert busy.status_code == 503, "every connection to the server is in use"
     assert busy.headers["retry-after"] == "5", "the caller is told when to retry"
+    assert [
+        (
+            answer.status_code,
+            tuple((name.lower(), value) for name, value in answer.headers.raw),
+            tuple(answer.iter_bytes()),
+        )
+        for answer in (down, busy)
+    ] == [
+        (502, ((b"content-length", b"0"),), ()),
+        (503, ((b"retry-after", b"5"), (b"content-length", b"0")), ()),
+    ], "failed and timed-out upstream calls return their exact answers"
 
 
 async def test_each_relay_failure_is_an_issue_with_its_own_reason(
@@ -928,7 +964,16 @@ async def test_each_relay_failure_is_an_issue_with_its_own_reason(
     async with _relay(db_session_factory, _Upstream(), None, BEARER_SERVER) as client:
         await _post(client, token, _tool_call())
     async with _relay(db_session_factory, _Upstream(status=503), key) as client:
-        await _call(client, token)
+        upstream_error = await _call(client, token)
+    assert (
+        upstream_error.status_code,
+        tuple((name.lower(), value) for name, value in upstream_error.headers.raw),
+        tuple(upstream_error.iter_bytes()),
+    ) == (
+        503,
+        ((b"content-type", b"application/json"), (b"mcp-session-id", b"up-1")),
+        (b'{"jsonrpc":"2.0","id":1,"result":{}}',),
+    ), "the upstream error is returned unchanged"
     assert [(e.code, e.tenant_id, e.reason, e.subject_key) for e in reported] == [
         ("bridge.relay_failed", person.tenant_id, "relay_busy", "tools"),
         ("bridge.relay_refused", person.tenant_id, "404", None),
@@ -1152,6 +1197,7 @@ async def test_forged_requester_fields_are_replaced_on_a_person_turn(
         requester_platform_user_id="666",
         requester_conversation={"place_type": "dm", "channel_id": "evil"},
         requester_kind="routine",
+        wake_url="https://evil.example.com",
     )
     async with _relay(
         db_session_factory, upstream, None, BEARER_SERVER, bearers=_BEARERS
@@ -1163,6 +1209,12 @@ async def test_forged_requester_fields_are_replaced_on_a_person_turn(
         "a forged place is overwritten"
     )
     assert meta["requester_kind"] == "person", "a forged kind is overwritten"
+    assert upstream.requests[0].content == (
+        b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send",'
+        b'"arguments":{"text":"hi"},"_meta":{"requester_platform_user_id":"user-1",'
+        b'"requester_kind":"person","requester_conversation":{"place_type":"thread",'
+        b'"channel_id":"thread-1","parent_channel_id":"chan-1"}}}}'
+    ), "forged requester fields and authority are replaced byte for byte"
 
 
 async def test_forged_requester_fields_are_stripped_when_no_person_is_live(
@@ -1182,6 +1234,10 @@ async def test_forged_requester_fields_are_stripped_when_no_person_is_live(
     assert len(upstream.requests) == 3, "the calls still go through, as the key owner's"
     for case, request in zip(("routine", "idle", "foreign"), upstream.requests, strict=True):
         assert _sent_meta(request) == {}, f"a {case} call carries no requester, forged or not"
+    assert upstream.requests[2].content == (
+        b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send",'
+        b'"arguments":{"text":"hi"},"_meta":{}}}'
+    ), "a foreign turn forwards exactly the empty requester stamp"
 
 
 async def _routine(
@@ -1789,6 +1845,14 @@ async def test_a_held_token_is_refused_only_for_a_contained_room_in_audience_mod
         response = await _call(client, token)
     assert response.status_code == status
     assert len(upstream.requests) == (1 if status == 200 else 0)
+    if mode == "on" and contained and not relay:
+        assert (
+            tuple((name.lower(), value) for name, value in response.headers.raw),
+            tuple(response.iter_bytes()),
+        ) == (
+            ((b"content-length", b"0"),),
+            (),
+        ), "a held session gets the exact refusal"
 
 
 @pytest.mark.parametrize(
@@ -1889,12 +1953,17 @@ async def _agent_chat(
 
 
 async def _agent_chat_meta(
-    factory: async_sessionmaker[AsyncSession], token: str, server: SignedIdentityServer
+    factory: async_sessionmaker[AsyncSession],
+    token: str,
+    server: SignedIdentityServer,
+    expected_body: bytes | None = None,
 ) -> dict[str, object]:
     upstream = _Upstream()
     async with _relay(factory, upstream, None, server, bearers=_BEARERS) as client:
         response = await _post(client, token, _FORGED)
     assert response.status_code == 200, "the call runs whoever drives it"
+    if expected_body is not None:
+        assert upstream.requests[0].content == expected_body, "the old credential's exact body"
     return _sent_meta(upstream.requests[0])
 
 
@@ -1939,7 +2008,16 @@ async def test_a_credential_minted_before_the_agent_chat_binding_names_nobody(
     person = await _person(db_session_factory)
     await _agent_chat(db_session_factory, person, signed_in=True)
     token = await _token(db_session_factory, person, RelayBinding("Agent A"))
-    assert await _agent_chat_meta(db_session_factory, token, AGENT_CHAT_SERVER) == {}
+    assert (
+        await _agent_chat_meta(
+            db_session_factory,
+            token,
+            AGENT_CHAT_SERVER,
+            b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send",'
+            b'"arguments":{"text":"hi"},"_meta":{}}}',
+        )
+        == {}
+    )
 
 
 async def _agent_chat_claims(
