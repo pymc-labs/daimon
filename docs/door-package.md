@@ -24,7 +24,8 @@ pip install "daimon-door @ git+https://github.com/pymc-labs/daimon@<commit>#subd
   once. Only a tool call's token signs a document's hash.
 - **The audience document, on every tool call.** The exact string the token signed, read
   strictly as audience document version 2, for your server. A document that breaks the
-  contract in any way is refused before your tool runs.
+  contract in any way is refused before your tool runs. Email and identifier acceptance use
+  Unicode 16.0.0 on every supported Python.
 - **Who may do what, where.** Each kind of caller gets only the operations and places the
   contract allows it, and names a person only where the contract says.
 - **The operation.** A read runs only a tool you list as a read. A write runs only when it was
@@ -136,22 +137,24 @@ middleware after its bearer check.
   strict JSON: what the keys mean and open, and whether their values are valid, is yours. Spaces off (`Off`) and a call Daimon could not place (`Unplaced`) open no Space and no
   history.
 - **Which history it reads.** `place.history` lists the whole rooms, the threads Daimon shut
-  (`closed_threads`) and the threads it opened (`open_threads`). Any other thread stays closed
-  when `unlisted_threads` is `"closed"`. When it is `"public_only"`, show such a thread only if
-  your own copy of the chat recorded it as a public thread whose parent is a listed room; a
-  thread whose type or parent you do not know stays closed. The contract gives the full order.
+  (`closed_threads`) and the threads it opened (`open_threads`). Every thread needs a known,
+  authorized parent in the same workspace. An explicit opening establishes a public thread
+  unless your copy contradicts it. Other threads need `"public_only"` and positive public type
+  and parent evidence from your copy. Explicit closure, private or conflicting evidence closes
+  either kind. Apply the same rule to `place.own.history`.
 - **How the call came in.** `call.document.caller` is a person asking in chat (`LiveCaller`),
   their own client (`PersonalCaller`), a routine, timer or workflow that may act
   (`UnattendedCaller`), one that only reads (`ObserverCaller`), or an origin Daimon cannot verify
   (`AgentCaller`). Each has `entry` and `attended`. Only some name a person: a routine in a room
-  names nobody, so open no personal key, credential or source without a person and a private
-  place.
+  names nobody. An `ObserverCaller` with `entry="handle"` names nobody and is never private.
+  A personal result needs a verified person and their private place; an unattended private
+  write is only a verified sole-reader destination.
 - **Who asked.** `person.account` is the one id to key a person's saved data by. `person.email` is their
   company email address, only when Daimon's identity import tied it to the account
   (`person.email_how` is then `"imported"`). Only then may a tool act as this person in another
   service, and your own checks of that service still apply. When both are `None`, refuse what
-  needs the person's own account elsewhere and run the rest. `person.github_id` is reserved:
-  Daimon sends `None`.
+  needs the person's own account elsewhere and run the rest. `person.github_id` is reserved;
+  the first private-service signer sends `None`.
 - **How a write was approved.** `call.document.operation` is a `CardWrite` (a person pressed a
   card) or a `GateOff` (Daimon let it run without asking, `by` saying why: `operator`, `rule`,
   `admin` or `routine`). The package has already checked that it fits the tool.
@@ -164,7 +167,8 @@ middleware after its bearer check.
 - **What the asker could see privately.** In a shared room, `place.own` may hold the Spaces and
   history the asker's own direct message would open. It opens nothing in the room's answer. Use
   it only to set `result._meta["daimon/withheld"] = True` when a matching item open to them
-  privately was left out, without its title, link, count or source.
+  privately was left out, without its title, link, count or source. An eligible live shared read
+  may check private access for this comparison and release only that Boolean.
 - **Whether private chat was searched.** On a private read, `place.private_coverage` is
   `"checked"`, or why not (`"unsupported"`, `"unlinked"`, `"stale"`, each with no chat history
   opened). Tell the person which, rather than an empty result.

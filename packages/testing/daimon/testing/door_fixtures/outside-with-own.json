@@ -1,14 +1,14 @@
 {
   "claims": {
     "aud": "acme-records",
-    "aud_sha": "FM59f0hK-sp-w8RiIGYFTwE8-3JMX_u5VWOiJtz1YCw",
+    "aud_sha": "R8hK57BgHOS_TwvFGaddWVmBU6BivJgC-6tPLwuQ8Ng",
     "exp": 1797206520,
     "iat": 1797206400,
     "iss": "daimon-examples",
     "jti": "example-v2-073",
     "ws": "chat:workspace-1"
   },
-  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null,\"github_id\":null}},\"operation\":{\"kind\":\"read\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[\"chat:workspace-1:room-3\"],\"unlisted_threads\":\"closed\"},\"kind\":\"outside\",\"outcome\":\"placed\",\"own\":{\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[\"chat:workspace-1:room-1\",\"chat:workspace-1:room-4\"],\"unlisted_threads\":\"public_only\"},\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"},{\"name\":\"beta\",\"settings\":{\"folders\":[\"folder-b\"],\"label\":\"Beta\"},\"standing\":\"guest\"}]},\"policy_rev\":7,\"private_coverage\":null,\"reader_emails\":null,\"room\":\"room-3\",\"spaces\":[],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
+  "document": "{\"caller\":{\"kind\":\"live\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null,\"github_id\":null}},\"operation\":{\"kind\":\"read\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[\"chat:workspace-1:room-3\"],\"unlisted_threads\":\"closed\"},\"kind\":\"outside\",\"outcome\":\"placed\",\"own\":{\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[\"chat:workspace-1:room-1\",\"chat:workspace-1:room-4\"],\"unlisted_threads\":\"public_only\"},\"spaces\":[{\"name\":\"alpha\",\"settings\":{\"folders\":[\"folder-a\"]},\"standing\":\"member\"},{\"name\":\"beta\",\"settings\":{\"folders\":[\"folder-b\"],\"label\":\"Beta\"},\"standing\":\"member\"}]},\"policy_rev\":7,\"private_coverage\":null,\"reader_emails\":null,\"room\":\"room-3\",\"spaces\":[],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
   "expected": {
     "arguments": {
       "query": "launch"
@@ -69,7 +69,7 @@
                 ],
                 "label": "Beta"
               },
-              "standing": "guest"
+              "standing": "member"
             }
           ]
         },
@@ -96,9 +96,9 @@
   "reads": [
     "records_search"
   ],
-  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"live\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":null,\\\"email_how\\\":null,\\\"github_id\\\":null}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"all_readers_internal\\\":false,\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[\\\"chat:workspace-1:room-3\\\"],\\\"unlisted_threads\\\":\\\"closed\\\"},\\\"kind\\\":\\\"outside\\\",\\\"outcome\\\":\\\"placed\\\",\\\"own\\\":{\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[\\\"chat:workspace-1:room-1\\\",\\\"chat:workspace-1:room-4\\\"],\\\"unlisted_threads\\\":\\\"public_only\\\"},\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]},\\\"standing\\\":\\\"member\\\"},{\\\"name\\\":\\\"beta\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-b\\\"],\\\"label\\\":\\\"Beta\\\"},\\\"standing\\\":\\\"guest\\\"}]},\\\"policy_rev\\\":7,\\\"private_coverage\\\":null,\\\"reader_emails\\\":null,\\\"room\\\":\\\"room-3\\\",\\\"spaces\\\":[],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_search\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"live\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":null,\\\"email_how\\\":null,\\\"github_id\\\":null}},\\\"operation\\\":{\\\"kind\\\":\\\"read\\\"},\\\"place\\\":{\\\"all_readers_internal\\\":false,\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[\\\"chat:workspace-1:room-3\\\"],\\\"unlisted_threads\\\":\\\"closed\\\"},\\\"kind\\\":\\\"outside\\\",\\\"outcome\\\":\\\"placed\\\",\\\"own\\\":{\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[\\\"chat:workspace-1:room-1\\\",\\\"chat:workspace-1:room-4\\\"],\\\"unlisted_threads\\\":\\\"public_only\\\"},\\\"spaces\\\":[{\\\"name\\\":\\\"alpha\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-a\\\"]},\\\"standing\\\":\\\"member\\\"},{\\\"name\\\":\\\"beta\\\",\\\"settings\\\":{\\\"folders\\\":[\\\"folder-b\\\"],\\\"label\\\":\\\"Beta\\\"},\\\"standing\\\":\\\"member\\\"}]},\\\"policy_rev\\\":7,\\\"private_coverage\\\":null,\\\"reader_emails\\\":null,\\\"room\\\":\\\"room-3\\\",\\\"spaces\\\":[],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\"}}}",
   "server_name": "acme-records",
-  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiRk01OWYwaEstc3AtdzhSaUlHWUZUd0U4LTNKTVhfdTVWV09pSnR6MVlDdyIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTA3MyIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.c3yHjFOIvWmtQzXEzzt4Ux9YgYhDY4-mAaigO6lSVLeEyo9LF4mdLEHXjm4ZxGR-DvmFD3guazz8OiDayQG7Aw",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiUjhoSzU3QmdIT1NfVHd2RkdhZGRXVm1CVTZCaXZKZ0MtNnRQTHd1UThOZyIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTA3MyIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.8JOmVL-O0J3QRFR7cRBhdZ0x7-cXFPBkpuK3vQvn6IfpGi7PSJxRDt1On3evdyVRg3cY867qs0La8BZ80AeEDg",
   "verify_at": 1797206401,
   "why": "a read in a room outside every Space with the asker's own scope beside it",
   "workspace": "chat:workspace-1",

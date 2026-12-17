@@ -1,14 +1,14 @@
 {
   "claims": {
     "aud": "acme-records",
-    "aud_sha": "gx_otbFpNL5_pYIk6g3JMoCoNGsz8mUlzaFfy5hDYNU",
+    "aud_sha": "-dEmdOZsg7NoIjSIIYtmauv-emFnBFGFGzZruQR6hTU",
     "exp": 1797206520,
     "iat": 1797206400,
     "iss": "daimon-examples",
     "jti": "example-v2-065",
     "ws": "chat:workspace-1"
   },
-  "document": "{\"caller\":{\"kind\":\"personal\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null,\"github_id\":null}},\"operation\":{\"id\":\"card-1\",\"kind\":\"card_write\",\"op\":\"v02BfFRnmOf-3uvzBhwHp2OyO07eF-2dPMo4iPXTbbI\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[],\"unlisted_threads\":\"closed\"},\"kind\":\"private\",\"outcome\":\"placed\",\"own\":null,\"policy_rev\":7,\"private_coverage\":\"checked\",\"reader_emails\":null,\"room\":null,\"spaces\":[],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
+  "document": "{\"caller\":{\"kind\":\"personal\",\"person\":{\"account\":\"00000000-0000-4000-8000-0000000000a2\",\"email\":null,\"email_how\":null,\"github_id\":null}},\"operation\":{\"id\":\"card-1\",\"kind\":\"card_write\",\"op\":\"v02BfFRnmOf-3uvzBhwHp2OyO07eF-2dPMo4iPXTbbI\"},\"place\":{\"all_readers_internal\":false,\"history\":{\"closed_threads\":[],\"open_threads\":[],\"rooms\":[],\"unlisted_threads\":\"closed\"},\"kind\":\"private\",\"outcome\":\"placed\",\"own\":null,\"policy_rev\":7,\"private_coverage\":null,\"reader_emails\":null,\"room\":null,\"spaces\":[],\"thread\":null},\"server\":\"acme-records\",\"v\":2}",
   "expected": {
     "code": "document_unreadable",
     "outcome": "refused",
@@ -26,9 +26,9 @@
   "reads": [
     "records_search"
   ],
-  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_add\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"personal\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":null,\\\"email_how\\\":null,\\\"github_id\\\":null}},\\\"operation\\\":{\\\"id\\\":\\\"card-1\\\",\\\"kind\\\":\\\"card_write\\\",\\\"op\\\":\\\"v02BfFRnmOf-3uvzBhwHp2OyO07eF-2dPMo4iPXTbbI\\\"},\\\"place\\\":{\\\"all_readers_internal\\\":false,\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[],\\\"unlisted_threads\\\":\\\"closed\\\"},\\\"kind\\\":\\\"private\\\",\\\"outcome\\\":\\\"placed\\\",\\\"own\\\":null,\\\"policy_rev\\\":7,\\\"private_coverage\\\":\\\"checked\\\",\\\"reader_emails\\\":null,\\\"room\\\":null,\\\"spaces\\\":[],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\",\"daimon/arguments\":\"{\\\"table\\\":\\\"launches\\\",\\\"values\\\":[{\\\"column\\\":\\\"Name\\\",\\\"new\\\":\\\"Beta\\\"}]}\"}}}",
+  "request_body": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"records_add\",\"arguments\":{\"query\":\"launch\"},\"_meta\":{\"daimon/audience\":\"{\\\"caller\\\":{\\\"kind\\\":\\\"personal\\\",\\\"person\\\":{\\\"account\\\":\\\"00000000-0000-4000-8000-0000000000a2\\\",\\\"email\\\":null,\\\"email_how\\\":null,\\\"github_id\\\":null}},\\\"operation\\\":{\\\"id\\\":\\\"card-1\\\",\\\"kind\\\":\\\"card_write\\\",\\\"op\\\":\\\"v02BfFRnmOf-3uvzBhwHp2OyO07eF-2dPMo4iPXTbbI\\\"},\\\"place\\\":{\\\"all_readers_internal\\\":false,\\\"history\\\":{\\\"closed_threads\\\":[],\\\"open_threads\\\":[],\\\"rooms\\\":[],\\\"unlisted_threads\\\":\\\"closed\\\"},\\\"kind\\\":\\\"private\\\",\\\"outcome\\\":\\\"placed\\\",\\\"own\\\":null,\\\"policy_rev\\\":7,\\\"private_coverage\\\":null,\\\"reader_emails\\\":null,\\\"room\\\":null,\\\"spaces\\\":[],\\\"thread\\\":null},\\\"server\\\":\\\"acme-records\\\",\\\"v\\\":2}\",\"daimon/arguments\":\"{\\\"table\\\":\\\"launches\\\",\\\"values\\\":[{\\\"column\\\":\\\"Name\\\",\\\"new\\\":\\\"Beta\\\"}]}\"}}}",
   "server_name": "acme-records",
-  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiZ3hfb3RiRnBOTDVfcFlJazZnM0pNb0NvTkdzejhtVWx6YUZmeTVoRFlOVSIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTA2NSIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.bBwXiLPuiJmVrJ-stskhZG70mk28M_UHytFQW09Mpbpjs1ziqOZFGZieeOle5-30NwOD3en7W4ORLDcOtsy1DQ",
+  "token": "eyJhbGciOiJFZERTQSIsImtpZCI6IllrNVJsTkQxM2JxS0EwZm8iLCJ0eXAiOiJKV1QifQ.eyJhdWQiOiJhY21lLXJlY29yZHMiLCJhdWRfc2hhIjoiLWRFbWRPWnNnN05vSWpTSUlZdG1hdXYtZW1GbkJGR0ZHelpydVFSNmhUVSIsImV4cCI6MTc5NzIwNjUyMCwiaWF0IjoxNzk3MjA2NDAwLCJpc3MiOiJkYWltb24tZXhhbXBsZXMiLCJqdGkiOiJleGFtcGxlLXYyLTA2NSIsIndzIjoiY2hhdDp3b3Jrc3BhY2UtMSJ9.CtWONH3hJo329jy5jcu69WBdXcgRVHXU3VszU_aB5X3lolMd2G0WnTk66jorQxvxIVmAfhRuTWA2gzb0lIeaBQ",
   "verify_at": 1797206401,
   "why": "a person's own client carrying a card: it only reads",
   "workspace": "chat:workspace-1",

@@ -63,8 +63,8 @@ request or reuse one from another request. On the erasure route, call `Door.eras
 method raises `Refused` with a stable `code`, a `stage` that says how to answer (section 4) and,
 for an unreadable place, `retryable`. The server must make these calls on these routes, and run
 a tool only on a `Call` the package returned. A server that runs the tool apart from where it
-called `Door.call` checks again right before the tool runs, with `door.recheck(call, tool)`
-(section 4).
+called `Door.call` uses the `Call` returned by `door.recheck(call, tool)` right before the tool
+runs (section 4).
 
 ## 2. The token
 
@@ -166,9 +166,10 @@ Place     = {"outcome": "off"}
 Space     = {"name": Identifier, "standing": "member" | "guest", "settings": {...}}
 History   = {"rooms": [Key], "closed_threads": [Key], "open_threads": [Key],
              "unlisted_threads": "closed" | "public_only"}
-Key        = "<platform>:<workspace>:<id>", three non-empty parts
-Identifier = a nonempty string of printable characters without whitespace
-Digest     = 43 characters of base64url: the unpadded SHA-256 of section 5
+Key        = "<platform>:<workspace>:<id>", three nonempty Identifier parts separated by
+             exactly two ASCII colons
+Identifier = a nonempty string of code points outside Unicode 16.0.0 categories Z and C
+Digest     = 43 base64url characters at document reading; the exact computed digest at approval
 Revision   = a JSON integer from 0, never a boolean, a float or a string
 GitHubId   = ASCII decimal digits of an integer from 1 to 9223372036854775807, no sign,
              leading zero or whitespace, as a string
@@ -176,10 +177,11 @@ Email      = one "@" with 1 to 64 code points before it and 1 to 255 after it, b
              Unicode 16.0.0 rule below, never repaired when read
 ```
 
-**Identifiers.** A printable character is a code point whose Unicode general category is
-neither a separator (`Zs`, `Zl`, `Zp`) nor "other" (`Cc` control, `Cf` format, `Cs` surrogate,
-`Co` private use, `Cn` unassigned), by the receiver's own Unicode data. So an Identifier holds no
-whitespace of any kind, the space U+0020 included, and no control or format character.
+**Identifiers.** Every code point uses Unicode 16.0.0's general category. Categories `Z` and
+`C` are excluded; uppercase letters and punctuation are allowed. Preserve the string exactly:
+do not trim, normalize, case-map or repair it. Compare by exact code-point sequence. This rule
+applies to the server, room, thread, Space names in both scopes, all three history lists in both
+scopes, and a card write's id. A Space named `*` remains forbidden.
 
 **Email addresses.** An `Email` contains exactly one `@`, with 1 to 64 Unicode code points before
 it and 1 to 255 after it. Every code point must have a Unicode 16.0.0 general category outside
@@ -197,8 +199,8 @@ not converted to or from its ASCII form, and `"\u00e9mile@example.test"` and
 In another language, take each code point's General_Category from Unicode 16.0.0's
 `UnicodeData.txt` (a code point it lists neither alone nor inside a First/Last range is `Cn`),
 and its lowercase mapping from that file's simple lowercase field together with the unconditional
-entries of `SpecialCasing.txt`. The table below is the check. The package holds the permitted code
-points as one table generated from Unicode 16.0.0, so it answers the same on every Python.
+entries of `SpecialCasing.txt`. The table below is the check. The package holds the email and
+identifier sets in one generated Unicode 16.0.0 module, so it answers the same on every Python.
 
 | `email`, in JSON string notation or by code point | Read? |
 |---|---|
@@ -225,9 +227,11 @@ without its `email_how`, or an `email_how` without its `email`; `all_readers_int
 `reader_emails` a list, anywhere but a `space` place with at least one Space; a `reader_emails`
 list that is empty, is not sorted or names an address twice. A history list is a list, never
 null. Only a `placed` place carries a revision, Spaces, history, `all_readers_internal`,
-`reader_emails`, `own` and `private_coverage`. A list is sorted by Unicode code point, which is
-the order of the addresses' UTF-8 bytes. The combinations of caller, operation and place, and
-the rules of `own` and `private_coverage`, are below.
+`reader_emails`, `own` and `private_coverage`. Only `reader_emails` is sorted by Unicode code
+point, the order of the addresses' UTF-8 bytes. Space and history lists keep their order. Space
+names are unique within each scope independently; the same Space may occur in both. The
+combinations of caller, operation and place, and the rules of `own` and `private_coverage`, are
+below.
 
 **The caller.** Each caller is what Daimon verified about how this call came in. It sends no
 `entry` or `attended` for a caller that does not need one: each is derived (the package's caller
@@ -238,13 +242,14 @@ records have both).
 | `live` | A verified person asking now, in a chat, direct message or the web app, who can answer a card. | `turn`, derived; attended | required | `read`, `card_write`, `gate_off` by `operator`, `rule` or `admin` | any |
 | `personal` | The person's own client, with their own key or sign-in. A credential held to a room is an `observer` instead. | `handle`, derived | required | `read` | `off`, `unplaced`, `unreadable`, or a `private` place |
 | `unattended` | A run that may act with nobody there: a `routine` (an acting watch starts one), a timer, scheduled wake or continuation (`turn`), a workflow action, agent step or approved proposal (`run`). | sent | see below | `read`, `gate_off` by `routine` | any; a `gate_off` only in a `placed` place |
-| `observer` | A caller that only reads: a reporting watch (`turn`), a verified credential held to a room (`handle`), a workflow poll or test (`run`). | sent | see below | `read` | any |
+| `observer` | A caller that only reads: a reporting watch (`turn`), a verified credential held to a room (`handle`), a workflow poll or test (`run`). | sent | see below; `handle` names nobody | `read` | `handle` is never private; other entries may use any place |
 | `agent` | An origin Daimon cannot verify. Which agent it is changes nothing. | `unknown`, derived | none: the caller has no `person` key | `read` | `off`, `unplaced` or `unreadable`; never placed |
 
-Only `live` is attended. An `unattended` or `observer` caller names a person exactly on a `read`
-in that person's own `private` place, and then must name them; in a room, on a write, and when
-off, unplaced or unreadable, `person` is null. An unattended write in a `private` place names
-nobody, and opens no personal credential or personal source.
+Only `live` is attended. An `unattended` caller, or an `observer` with `turn` or `run` entry,
+names a person exactly on a `read` in that person's own `private` place. Otherwise `person` is
+null. An `observer/handle` names nobody and cannot be placed private: its place is its effective
+room, in a Space or outside every Space. An unattended write in a `private` place names nobody;
+its verified sole-reader destination does not grant a personal credential or source.
 
 `person.account` is Daimon's id for the person, the one id to key the person's saved data,
 receipts and erasure by. `person.email` is the person's verified company email address, and
@@ -256,8 +261,8 @@ spelling and its evidence; the server must keep its own checks of the other serv
 domains it serves and the delegation and permissions it uses there.
 
 `person.github_id` is reserved: the person's GitHub account number, for a receiving server Daimon
-authorized to receive it. Daimon's first signer will send null to every server. It grants
-nothing.
+authorized to receive it. The first private-service signer sends null. It grants nothing. A
+server already authorized to receive it may use an active, unambiguous account tie.
 
 **The operation.** `read` authorizes a tool the server lists as a read. A write is authorized in
 one of two ways, both bound to exactly this call by `op` (section 5):
@@ -277,7 +282,7 @@ server's own data:
 | `outcome` | Meaning | Done with it |
 |---|---|---|
 | `off` | Spaces are off for this workspace. | The server runs the call with no Space and no history. The account is for attribution only. |
-| `placed` | Daimon decided where the answer goes: a `private` answer that only the caller can read (never a held room, a missing destination or an unknown audience), a room of a Space (`space`), or a room `outside` every Space. `policy_rev` is the revision of the Spaces policy it decided by. | The server runs the call with exactly the `spaces` and `history` listed. A `space` place may list no Space. |
+| `placed` | Daimon decided where the answer goes: a `private` destination with one verified reader (never a held room, a missing destination or an unknown audience), a room of a Space (`space`), or a room `outside` every Space. `policy_rev` is the revision of the Spaces policy it decided by. | The server runs the call with exactly the `spaces` and `history` listed. A `space` place may list no Space. |
 | `unplaced` | Daimon could not tie the call to a place: it `established` that there is none, or the facts that would place it are `missing` for now. | The server runs the call with nothing that depends on a place: no Space and no history. |
 | `unreadable` | Daimon could not read the facts it decides with. | The package refuses the call before the tool (`place_unreadable`); `retryable` says whether trying again may help. |
 
@@ -286,15 +291,17 @@ Each Space carries the asker's `standing` in it: `member`, or `guest` of one of 
 **History**, the server's to apply: the package hands over the lists and reads no chat. For each
 message the server would show, in this order:
 
-1. Its room must be in `rooms`, and pass the server's own exclusions.
+1. Its room must be in `rooms`, in the same workspace, and pass the server's own exclusions.
 2. A message of the whole room may show.
 3. A thread in `closed_threads` stays closed.
-4. A thread in `open_threads` may show, under its listed room. Evidence in the server's own copy
-   that it is a private thread, or under another room, closes it.
+4. Every thread needs an established authorized parent in `rooms`, in the same workspace. For a
+   thread in `open_threads`, the signed opening establishes its public type unless the server's
+   copy contradicts it. A private type or conflicting parent in the copy closes it.
 5. Any other thread may show only when `unlisted_threads` is `public_only`, the server's own copy
-   recorded that the chat platform made it a public thread, and its recorded parent is the listed
-   room, in the same workspace.
-6. A thread whose type or parent is missing, private or contradictory stays closed.
+   positively records a public thread and its matching authorized parent in this workspace.
+   Missing copy type closes an unlisted thread.
+6. Explicit closure, private evidence or conflicting evidence always closes a thread. Preserve
+   exclusions for limited threads and parents, including ids absent from current metadata.
 
 With `unlisted_threads` `closed`, every thread that neither list names stays closed, whatever the
 server's copy says. Dates the tool is asked for, and the server's own limits, apply on their own.
@@ -313,7 +320,8 @@ verify would make the whole value null. Even then it would grant no right to act
 person, and it would say nothing about who is staff. A server opens nothing because of it.
 
 **The comparison scope** (`own`). Only on a `live` caller's `read` in a `space` or `outside`
-place may `own` be an object; it is null everywhere else. It holds exactly `spaces` and `history`,
+place may `own` be an object; it is null on other `placed` calls and absent from the other place
+outcomes. It holds exactly `spaces` and `history`,
 each checked as the place's are: what the asker's own direct message with Daimon would open, from
 the same decision and revision. An `own` with no Space and no history says that comparison was
 made and opens nothing; null says no comparison was made. It opens nothing in the room's answer.
@@ -328,8 +336,14 @@ The server may use it only to compare:
 - treat a comparison that failed as no evidence, and never infer withholding from different Space
   names alone.
 
+A personal result requires a verified person and their private place. An eligible live shared
+read with `own` may independently check that person's private access for this comparison alone.
+It releases only the withholding Boolean. Room runs, unattended writes and unverified agents
+receive no personal authority.
+
 **Private coverage** (`private_coverage`). Every `read` in a `private` place carries one value;
-every other document carries null. It grants nothing; it says what the server may tell the person
+other `placed` calls carry null and the other place outcomes omit the field. It grants nothing;
+it says what the server may tell the person
 about their private chat history:
 
 | Value | Daimon sends it when | The server says |
@@ -373,7 +387,8 @@ fails decides the refusal. The server must answer each refusal as the table belo
 Steps 4 to 8 after the document is read are one check of the operation. `Door.recheck(call,
 tool)` makes it again on a verified call, for a server whose tool runs apart from where it called
 `Door.call`: `tool` must be the tool the call named (`different_call` otherwise), and the call's
-signed arguments string must still be the one its `op` signs.
+signed arguments string must still be the one its `op` signs. It returns the checked `Call` to
+execute, with freshly parsed signed arguments for a write.
 
 | Stage | Codes | The server answers |
 |---|---|---|
@@ -396,18 +411,20 @@ op = base64url_no_padding( SHA-256( UTF-8 of "<server>\n<tool>\n<arguments strin
 ```
 
 `<server>` is the document's `server`, `<tool>` is `params.name`, and `<arguments string>` the
-`daimon/arguments` string exactly as received. The package (`Door.call`):
+`daimon/arguments` string exactly as received. The package (`Door.call` and `Door.recheck`):
 
 1. requires the string, hashes it as above and compares the result with `op` in constant time;
 2. parses it as strict JSON (section 3: no repeated key, no `NaN`, `Infinity` or number too
    large to be finite) and requires one object;
-3. returns the parsed string as `call.arguments`, and the string as received as
+3. returns the parsed object as `call.arguments`, and the string as received as
    `call.signed_arguments`. The server must RUN THE TOOL ON IT: whatever `params.arguments` held
    is replaced by it before the tool's schema is checked. Nothing is compared between two copies
    of the arguments, so no language's number rules can disagree. A receiver written without the
    package whose parser loses big integers parses with a type that keeps them.
 
-Any failure is `different_call`, and nothing runs. A read is not touched: it runs on
+The document reader checks only the 43-character base64url shape of `op`. Approval checks its
+exact equality with the computed digest after the operation and restricted-write checks. Any
+failure is `different_call`, and nothing runs. A read is not touched: it runs on
 `params.arguments` and needs no string.
 
 ## 6. A write's answer
@@ -449,9 +466,10 @@ Each of these is the server's to keep; the package's checks are those of section
   closes only what the server keeps for rooms where every reader is staff.
 - That `reader_emails` or `github_id` grants anything. Both are reserved, and Daimon sends null
   (section 3).
-- That a caller names a person. A routine in a room, a workflow, an observer and an unverified
-  agent name nobody; without a person and a `private` place, open no personal credential, key or
-  source, and use only shared ones that are eligible on their own.
+- That a caller names a person. A personal result requires a verified person and their private
+  place. An eligible observer or unattended private read names that person. A live shared read
+  with `own` may check private access for comparison and release only the withholding Boolean.
+  Room runs, unattended writes and unverified agents have no personal authority.
 - That a write without a card is a person's. `gate_off` by `routine` was approved by nobody.
 - That `own` opens anything in the room's answer. It is for comparison only (section 3).
 - That an empty private result means the person's chat was searched: read `private_coverage`.
@@ -584,7 +602,9 @@ None of this is in Daimon yet. Each item lands with a written change to this fil
     explicit `ask` needs approval (an unattended run stops, unless a workflow's exact approved
     proposal satisfies it); an admitted read is `read`; a live person's write under a permission
     is `gate_off` by `rule`, `admin` or `operator`, otherwise a card; an admitted unattended write
-    is `gate_off` by `routine`. A card belongs to the run that asked for it and is used once.
+    is `gate_off` by `routine`. After a card press, check denial and disabled status again before
+    execution. The card belongs to the run that asked for it, is consumed once in that run, and
+    resumes that run after approval.
   - The caller's email only with imported evidence that passes section 3's rule, else two
     nulls; `github_id` null; `reader_emails` null.
   - Each Space's real settings for this server and the asker's standing, `policy_rev` as
@@ -593,6 +613,12 @@ None of this is in Daimon yet. Each item lands with a written change to this fil
     `closed_threads` even when the chat platform no longer lists it, `own` from the asker's real
     direct-message decision (null when the route does not take part or the comparison failed),
     and `private_coverage` chosen `unsupported`, then `unlinked`, then `stale`, else `checked`.
+    Member standing takes precedence when membership and guest access both apply. A guest's
+    access is pinned to the room for which it was verified. Failed identity lookup is an
+    unreadable decision, never an absent identity. Pending erasure cannot be treated as an
+    ordinary personal read. Stale private chat history gives `private_coverage: "stale"` only
+    after the private destination is established; failure to read the decision is `unreadable`.
+    Apply the same history rule in the room and `own` scopes.
   - The examples are then regenerated from Daimon's own sender as well.
 - **The entry.** Daimon's settings for a door server: its registered name, its one workspace,
   its tools as reads and writes and the writes that need a person (from the reviewed tool
@@ -600,9 +626,10 @@ None of this is in Daimon yet. Each item lands with a written change to this fil
   them.
 - **Approval cards.** The card a person presses for a write, its limits and plain words, and the
   refusals before any card (`card/`).
-- **Answers.** Reading `daimon/outcome` and `daimon/link` on a write's answer; a check before a
-  read's answer is released; reading and removing `daimon/withheld` before an answer is shown,
-  and the offer of a private answer it may lead to.
+- **Answers.** Record a write before returning its receipt; after a lost answer, never repeat
+  the write blindly. Read `daimon/outcome` and `daimon/link` on a write's answer. Check release
+  authority before consuming `daimon/withheld`, then remove that mark before showing the answer.
+  A private offer starts a freshly authorized answer.
 - **Every reader's email.** Whether Daimon collects and sends the verified addresses of everyone
   who can read an answer is not decided. Its form is reserved as `reader_emails` (section 3);
   until then Daimon sends null.

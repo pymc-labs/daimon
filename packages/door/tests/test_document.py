@@ -819,6 +819,7 @@ def test_a_private_read_says_whether_its_chat_could_be_checked(
 
 OWN_SHAPES: dict[str, tuple[object, str]] = {
     "empty": (EMPTY_OWN, "read"),
+    "same-space-in-both-scopes": ({**EMPTY_OWN, "spaces": [_space("alpha")]}, "read"),
     "a-space-and-history": (
         {
             "spaces": [_space("beta", standing="guest", settings={"k": [1]})],

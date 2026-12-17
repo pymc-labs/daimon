@@ -14,7 +14,7 @@ import hashlib
 import hmac
 import re
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final, Literal, Protocol, cast
@@ -222,9 +222,9 @@ class Door:
         *,
         workspace: str,
         spent: SpentIds,
-        reads: Collection[str],
-        writes: Collection[str],
-        needs_a_person: Collection[str] = (),
+        reads: Iterable[str],
+        writes: Iterable[str],
+        needs_a_person: Iterable[str] = (),
         issuer: str = "daimon",
         clock: Callable[[], float] = time.time,
     ) -> None:

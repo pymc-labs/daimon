@@ -318,7 +318,7 @@ SHARED = '{"record":"launch-plan","to":"partner@example.test"}'
 OWN_EMPTY = {"spaces": [], "history": NO_CHAT}
 """The asker's own scope, established and empty: their direct message opens nothing here."""
 OWN = {
-    "spaces": [ALPHA, {**BETA, "standing": "guest"}],
+    "spaces": [ALPHA, BETA],
     "history": {
         **NO_CHAT,
         "rooms": ["chat:workspace-1:room-1", "chat:workspace-1:room-4"],
@@ -542,7 +542,8 @@ EXAMPLES = [
     example(64, "personal-read", "a read from the person's own client, in their private place",
         ran("records_search", SEARCH), signed=document(caller=PERSONAL, place=DM)),
     example(65, "personal-write", "a person's own client carrying a card: it only reads",
-        refused("document", "document_unreadable"), signed=document(caller=PERSONAL, place=DM,
+        refused("document", "document_unreadable"), signed=document(caller=PERSONAL,
+        place={**DM, "private_coverage": None},
         operation=card()), tool="records_add", approved=APPROVED),
     example(66, "observer-read", "a workflow's poll reading in a room, naming nobody",
         ran("records_search", SEARCH), signed=document(caller=observer("run"))),
@@ -613,7 +614,24 @@ def written() -> dict[str, str]:
     }
 
 
+def written_sums() -> str:
+    """The frozen contract, cards and erasure examples in sha256sum format."""
+    names = (
+        "CONTRACT.md",
+        "card/confirmation-card.json",
+        "card/dropped-read.json",
+        "card/personal-write-refused.json",
+        "card/result-link.json",
+        "erasure-erase.json",
+        "erasure-preview.json",
+    )
+    return "".join(
+        f"{hashlib.sha256((FOLDER / name).read_bytes()).hexdigest()}  {name}\n" for name in names
+    )
+
+
 if __name__ == "__main__":
     for name, content in written().items():
         (FOLDER / name).write_text(content, encoding="utf-8")
+    (FOLDER / "SHA256SUMS").write_text(written_sums(), encoding="utf-8")
     print(f"wrote {len(EXAMPLES)} examples to {FOLDER}")
