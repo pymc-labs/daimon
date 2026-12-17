@@ -20,6 +20,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
 import pytest
 from daimon.adapters.mcp.identity_relay import TurnWait
+from daimon.core.audience_facts import RoomFacts
 from daimon.core.config import SignedIdentityServer
 from daimon.core.mcp_identity import (
     TOKEN_TTL,
@@ -31,6 +32,7 @@ from daimon.core.mcp_identity import (
     routine_destination_key,
     routine_revision,
 )
+from daimon.core.stores.audience_facts import StoredRoom
 from daimon.core.stores.domain import Role, helper_thread_key
 from daimon.core.stores.routines import get_routine
 from daimon.core.stores.turn_origins import bind_origin_session, create_origin
@@ -81,7 +83,7 @@ TIMER_THREAD = "chan-1-thr"
 
 
 @pytest.fixture(autouse=True)
-def _watches_on(monkeypatch: pytest.MonkeyPatch) -> None:
+def watches_on(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
 
 
@@ -183,7 +185,12 @@ _JOURNEYS: dict[str, Callable[[Sessions], Awaitable[_Journey]]] = {
     "channel routine": _channel_routine,
     "DM routine": _dm_routine,
 }
-_ROOMS = {"chan-1": TEAM, TIMER_THREAD: NARROW, REPORT_PARENT: TEAM, NEW_THREAD: NARROW}
+_ROOMS: dict[str, RoomFacts | StoredRoom] = {
+    "chan-1": TEAM,
+    TIMER_THREAD: NARROW,
+    REPORT_PARENT: TEAM,
+    NEW_THREAD: NARROW,
+}
 
 
 async def _world(factory: Sessions, journey: str) -> _Journey:
@@ -286,9 +293,22 @@ def _thread(channel: str, parent: str) -> dict[str, object]:
     return {"place_type": "thread", "channel_id": channel, "parent_channel_id": parent}
 
 
-_CHANNEL_1 = {"place_type": "channel", "channel_id": "chan-1", "parent_channel_id": None}
-_UNOPENED_DM = {"place_type": "dm", "channel_id": None, "parent_channel_id": None}
-_PERSON = {"sub": "discord:user-1", "channel": "chan-1", "msg": "msg-chan-1", "room": "team"}
+_CHANNEL_1: dict[str, object] = {
+    "place_type": "channel",
+    "channel_id": "chan-1",
+    "parent_channel_id": None,
+}
+_UNOPENED_DM: dict[str, object] = {
+    "place_type": "dm",
+    "channel_id": None,
+    "parent_channel_id": None,
+}
+_PERSON: dict[str, object] = {
+    "sub": "discord:user-1",
+    "channel": "chan-1",
+    "msg": "msg-chan-1",
+    "room": "team",
+}
 
 #: What each caller signs beyond `_base`, with every claim setting (`ALL`) and with none
 #: (`PLAIN`), and the requester fields both forward. With every setting a routine's run also
