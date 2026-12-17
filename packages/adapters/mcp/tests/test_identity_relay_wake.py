@@ -461,6 +461,11 @@ def watches_on(monkeypatch: pytest.MonkeyPatch) -> None:
 
 #: A change that leaves a report's watch no longer running it.
 _STOPPED = "UPDATE watches SET expires_at = now() - interval '1 minute'"
+#: A firing of more events than a report's turn is ever run with.
+_CROWDED = (
+    "UPDATE watch_firings SET events ="
+    " (SELECT jsonb_agg(jsonb_build_object('n', i::text)) FROM generate_series(1, 21) i)"
+)
 
 
 @pytest.mark.usefixtures("watches_on")
@@ -480,7 +485,7 @@ async def test_a_watch_report_in_the_new_thread_its_firing_made_signs_wake_there
 
 
 @pytest.mark.usefixtures("watches_on")
-@pytest.mark.parametrize("case", ["another-thread-recorded", "watch-stopped"])
+@pytest.mark.parametrize("case", ["another-thread-recorded", "watch-stopped", "over-20-events"])
 async def test_a_new_thread_report_its_firing_does_not_vouch_for_signs_no_wake(
     db_session_factory: async_sessionmaker[AsyncSession], case: str
 ) -> None:
@@ -489,8 +494,8 @@ async def test_a_new_thread_report_its_firing_does_not_vouch_for_signs_no_wake(
     _, key = await _fired(db_session_factory, person, "new_thread")
     recorded = "4999" if case == "another-thread-recorded" else None
     token = await _report_turn(db_session_factory, person, key, dm=False, recorded=recorded)
-    if case == "watch-stopped":
-        await _sql(db_session_factory, _STOPPED)
+    if case != "another-thread-recorded":
+        await _sql(db_session_factory, _STOPPED if case == "watch-stopped" else _CROWDED)
     on, off = await _today(db_session_factory, token, WAKE_SERVER)
     assert "wake" not in on and on == off, f"{case}: what it signs today"
 
@@ -529,6 +534,7 @@ async def test_a_watch_report_in_its_owners_dm_signs_wake_the_owner_and_the_dm(
         ("not-a-dm-watch", "UPDATE watches SET delivery = 'new_thread'", DM_WAKE_SERVER),
         ("another-owner", "UPDATE watches SET owner_external_id = 'user-9'", DM_WAKE_SERVER),
         ("watch-stopped", _STOPPED, DM_WAKE_SERVER),
+        ("over-20-events", _CROWDED, DM_WAKE_SERVER),
         ("lease-lost", "UPDATE task_continuations SET lease_owner = 'other'", DM_WAKE_SERVER),
     ],
 )
