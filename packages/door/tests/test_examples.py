@@ -11,12 +11,13 @@ from __future__ import annotations
 import asyncio
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from daimon_door import (
     Call,
     CardWrite,
+    Code,
     Document,
     Door,
     Erasure,
@@ -30,7 +31,9 @@ from . import write_examples
 from .support import FOLDER
 
 EXAMPLES = sorted(FOLDER.glob("*.json"))
-CALLS = [path for path in EXAMPLES if not path.stem.startswith("erasure-")]
+KEPT = {"erasure-preview.json", "erasure-erase.json"}
+"""The two accepted erasure requests, kept from the earlier examples and frozen by checksum."""
+WRITTEN = [path for path in EXAMPLES if path.name not in KEPT]
 
 
 def _load(path: Path) -> dict[str, Any]:
@@ -102,11 +105,17 @@ def reading(document: Document) -> dict[str, Any]:
 
 def test_the_examples_are_exactly_what_their_writer_writes() -> None:
     """The files are `write_examples.py`'s output: an example changes only there."""
-    files = {path.name: path.read_text(encoding="utf-8") for path in CALLS}
+    files = {path.name: path.read_text(encoding="utf-8") for path in WRITTEN}
     assert files == write_examples.written(), "run packages/door/tests/write_examples.py"
 
 
-@pytest.mark.parametrize("path", CALLS, ids=lambda path: path.stem)
+def test_every_refusal_code_has_an_example() -> None:
+    """CONTRACT section 4's codes, each shown by at least one example."""
+    shown = {_load(path)["expected"].get("code") for path in EXAMPLES}
+    assert sorted(set(get_args(Code)) - shown) == [], "a code no example shows"
+
+
+@pytest.mark.parametrize("path", WRITTEN, ids=lambda path: path.stem)
 def test_every_example_call_ends_where_the_example_says(path: Path) -> None:
     example = _load(path)
     expected = example["expected"]

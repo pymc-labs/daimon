@@ -149,11 +149,13 @@ def wire(**change: Any) -> dict[str, Any]:
     }
 
 
-def run_tool(text: str, tool: str = "records_search", **params: Any) -> tuple[Call, list[str]]:
+def run_tool(
+    text: str, tool: str = "records_search", ran: list[str] | None = None, **params: Any
+) -> tuple[Call, list[str]]:
     """The call sent as Daimon sends it, with `text` as its signed document, through `Door.call`
     to a server that runs the tool it names only when the call is verified: the verified call
-    and the tools that ran."""
-    ran: list[str] = []
+    and the tools that ran, recorded in `ran` when given, so a refusal leaves its record."""
+    ran = [] if ran is None else ran
     meta = {"daimon/audience": text, **params.pop("meta", {})}
     call = door().call(identity_of(sign(text)), {"name": tool, "_meta": meta, **params})
     ran.append(call.tool)
@@ -499,7 +501,7 @@ def test_a_signed_document_that_breaks_the_contract_never_reaches_a_tool(
     code = data.draw(st.sampled_from(BREAKS))(document_wire, data)
     ran: list[str] = []
     with pytest.raises(Refused) as refused:
-        _, ran = run_tool(text_of(document_wire), arguments={})
+        run_tool(text_of(document_wire), ran=ran, arguments={})
     assert (refused.value.stage, refused.value.code) == ("document", code), "refused"
     assert ran == [], "no tool ran"
 
@@ -741,6 +743,7 @@ def test_any_call_params_are_checked_or_refused_never_another_error(params: dict
         {"name": "records_search", "arguments": {"n": float("nan")}},
         {"name": "records_search", "arguments": {1: "x"}},
         {"name": "records_search", "_meta": "x"},
+        {"name": "records_search", "_meta": None},
     ],
 )
 def test_a_call_that_is_no_call_is_refused(params: dict[str, Any]) -> None:

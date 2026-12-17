@@ -212,12 +212,12 @@ class Door:
         signed document, that Daimon decided where the answer goes, and that the operation Daimon
         authorized is the tool's registered kind; a card write then runs on exactly the approved
         arguments. `Refused` at stage `document` or `approval` otherwise."""
-        tool, meta = params.get("name"), params.get("_meta")
+        tool, meta = params.get("name"), params.get("_meta", {})
         if not isinstance(tool, str):
             raise Refused("bad_call", "the call names no tool")
-        if not (meta is None or isinstance(meta, Mapping)):
+        if not isinstance(meta, Mapping):  # absent is `{}`; null is not an object
             raise Refused("bad_call", "the call's _meta is not an object")
-        meta = cast("Mapping[str, object]", meta or {})
+        meta = cast("Mapping[str, object]", meta)
         document = self._document(identity, meta)
         if isinstance(document.place, Unreadable):
             raise Refused("place_unreadable", retryable=document.place.retryable)

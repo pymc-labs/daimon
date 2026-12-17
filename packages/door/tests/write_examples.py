@@ -36,6 +36,11 @@ TEST_ONLY_OTHER_KEY = Ed25519PrivateKey.from_private_bytes(
     hashlib.sha256(b"daimon door examples: a key the server does not hold").digest()
 )
 """For tests only: a key the example server does not hold."""
+PUBLIC_KEY_PEM = (
+    TEST_ONLY_KEY.public_key()
+    .public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+    .decode()
+)
 
 ISSUER = "daimon-examples"
 SERVER = "acme-records"
@@ -147,9 +152,11 @@ def example(
     approved: str | None = None,
     key: Ed25519PrivateKey = TEST_ONLY_KEY,
     claims: dict[str, Any] | None = None,
+    params_change: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One `tools/call` to `/mcp`. `signed` is the document whose hash the token signs (a dict
-    is written as its text); `sent` the `daimon/audience` sent, when it is not that text."""
+    is written as its text); `sent` the `daimon/audience` sent, when it is not that text;
+    `params_change` replaces members of the call's `params`."""
     signed_text = text(signed) if isinstance(signed, dict) else signed
     payload: dict[str, Any] = {
         "iss": ISSUER,
@@ -162,24 +169,17 @@ def example(
     if signed_text is not None:
         payload["aud_sha"] = digest(signed_text)
     payload |= claims or {}
-    token = jwt.PyJWS().encode(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(),
-        key,
-        algorithm="EdDSA",
-        headers={"kid": key_id(key)},
-    )
     meta: dict[str, Any] = {"daimon/audience": signed_text if sent is None else sent}
     if approved is not None:
         meta["daimon/arguments"] = approved
     params = {"name": tool, "arguments": SEARCH if arguments is None else arguments, "_meta": meta}
+    params |= params_change or {}
     request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params}
     return {
         "name": name,
         "why": why,
         "path": "/mcp",
-        "public_key_pem": TEST_ONLY_KEY.public_key()
-        .public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
-        .decode(),
+        "public_key_pem": PUBLIC_KEY_PEM,
         "issuer": ISSUER,
         "server_name": SERVER,
         "workspace": WORKSPACE,
@@ -188,10 +188,50 @@ def example(
         "verify_at": VERIFY_AT,
         "claims": payload,
         "document": signed_text,
-        "token": token,
+        "token": sign(payload, key),
         "request_body": json.dumps(request, separators=(",", ":"), ensure_ascii=False),
         "expected": expected,
     }
+
+
+def erasure(
+    number: int, name: str, why: str, expected: dict[str, Any], *, body: str, signed_body: str
+) -> dict[str, Any]:
+    """One erasure request (CONTRACT section 8): `body` sent, its token signing `signed_body`."""
+    request = json.loads(signed_body)
+    payload = {
+        "iss": ISSUER,
+        "aud": SERVER,
+        "iat": ISSUED_AT,
+        "exp": ISSUED_AT + 120,
+        "jti": f"example-v2-{number:03d}",
+        "purpose": "erasure",
+        "op": request["op"],
+        "body_sha": b64(hashlib.sha256(signed_body.encode()).digest()),
+    }
+    return {
+        "name": name,
+        "why": why,
+        "path": "/daimon/v1/erasure",
+        "public_key_pem": PUBLIC_KEY_PEM,
+        "issuer": ISSUER,
+        "server_name": SERVER,
+        "verify_at": VERIFY_AT,
+        "claims": payload,
+        "token": sign(payload),
+        "request_body": body,
+        "expected": expected,
+    }
+
+
+def sign(payload: dict[str, Any], key: Ed25519PrivateKey = TEST_ONLY_KEY) -> str:
+    """The token: header `alg` EdDSA, `typ` JWT and `kid` (CONTRACT section 2)."""
+    return jwt.PyJWS().encode(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode(),
+        key,
+        algorithm="EdDSA",
+        headers={"kid": key_id(key)},
+    )
 
 
 THREAD = {
@@ -230,13 +270,23 @@ ROUTINE = {"kind": "routine", "person": {"account": ACCOUNT}}
 UNREADABLE = {"outcome": "unreadable", "retryable": True}
 OTHER_ARGUMENTS = '{"table":"launches","values":[{"column":"Name","new":"Gamma"}]}'
 VERSION_1 = {
-    "v": 1,
-    "server": SERVER,
-    "place": "space",
-    "spaces": [{"name": "alpha", "standing": "member", "settings": {}}],
-    "proof": {"kind": "none"},
-}
-"""A version-1 document, in its old shape: no longer read."""
+    "v": 1, "server": SERVER, "entry": "turn", "attended": True, "place": "space",
+    "room": "room-1", "thread": None, "policy_rev": 1, "facts_generation": 1,
+    "person": {"account": ACCOUNT, "sub": "chat:user-1", "email": "ana@example.test",
+               "email_how": "imported"},
+    "spaces": [{"name": "alpha", "settings": {"folders": ["folder-a"]}, "standing": "member"}],
+    "chat_rooms": ["chat:workspace-1:room-1"], "closed_threads": [], "open_threads": None,
+    "unlisted_threads": "open", "readers": ["user-1"], "proof": {"kind": "none"},
+    "reason": "every viewer holds this Space's roles",
+}  # fmt: skip
+"""The room search's complete, valid version-1 document, as the version-1 examples had it: only
+its version decides its refusal."""
+ERASE = (
+    '{"op":"erase","person":{"account_id":"00000000-0000-4000-8000-0000000000a2",'
+    '"chat_users":[{"platform":"chat","user_id":"user-1"}],"emails":[],"github_ids":[]},'
+    '"request_id":"d5b0ce24-cade-5be5-affc-3214b68d4473","v":1}'
+)
+"""A valid erasure request body."""
 REPEATED_ROOM = text(document()).replace('"room":"room-1"', '"room":"room-1","room":"room-9"')
 
 EXAMPLES = [
@@ -319,6 +369,22 @@ EXAMPLES = [
         "no routine caller, so it is refused, never read as a person or as private",
         refused("document", "document_unreadable"),
         signed=document(caller=ROUTINE, place=NO_PLACE)),
+    example(31, "token-with-a-version-1-claim", "a token with a claim outside its route's set",
+        refused("door", "bad_token"), signed=document(), claims={"sub": "chat:user-1"}),
+    example(32, "token-expired", "a token whose time ended an hour before the call",
+        refused("door", "expired"), signed=document(),
+        claims={"iat": ISSUED_AT - 3600, "exp": ISSUED_AT - 3480}),
+    example(33, "erasure-token-on-a-call", "a token made for the erasure route, on a tool call",
+        refused("door", "other_route"), signed=document(), claims={"purpose": "erasure"}),
+    example(34, "null-meta", "a call whose _meta is null instead of an object",
+        refused("document", "bad_call"), signed=document(), params_change={"_meta": None}),
+    erasure(35, "erasure-body-differs", "an erasure request whose body is not the one signed",
+        refused("door", "erasure_body_differs"), body=ERASE.replace("user-1", "user-2"),
+        signed_body=ERASE),
+    erasure(36, "erasure-malformed", "an erasure request without its request id",
+        refused("door", "erasure_malformed"),
+        body=ERASE.replace(',"request_id":"d5b0ce24-cade-5be5-affc-3214b68d4473"', ""),
+        signed_body=ERASE.replace(',"request_id":"d5b0ce24-cade-5be5-affc-3214b68d4473"', "")),
 ]  # fmt: skip
 
 

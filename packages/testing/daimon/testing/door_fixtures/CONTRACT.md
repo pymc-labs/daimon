@@ -248,23 +248,26 @@ already erased answers `erased: true` with every count 0.
 ## 9. The examples
 
 The JSON files beside this one are requests a receiver can be sent, each with the outcome the
-contract gives it. They are written by `packages/door/tests/write_examples.py`, by hand, from
-this text: it imports nothing from the package, so replaying them tests the package against the
-contract. A receiver in another language can replay the same files.
+contract gives it, and every refusal code is shown by at least one. All but two are written by
+`packages/door/tests/write_examples.py`, by hand, from this text: it imports nothing from the
+package, so replaying them tests the package against the contract. A receiver in another
+language can replay the same files.
 
-They are for a made-up server `acme-records` in the workspace `chat:workspace-1`, whose read is
-`records_search` and whose write is `records_add`. Each file gives the public key, issuer,
-server name, workspace, tools and the time to verify at (`verify_at`), the token, the request
-body and `expected`:
+They are for a made-up server `acme-records`, whose read is `records_search` and whose write is
+`records_add`. Each file gives the public key, issuer, server name, the time to verify at
+(`verify_at`), the token, the path, the request body and `expected`; a tool call's file also
+gives the workspace (`chat:workspace-1`) and the tools:
 
 - a call that runs: `"outcome": "ran"`, the `tool`, the `arguments` it runs on, and the
   `reading`, the whole document as the receiver reads it, flat;
-- a refused call: `"outcome": "refused"`, its `stage`, `code` and `retryable`; it runs nothing
-  (`"tools_run": 0`). `sent_twice` means the same request is sent twice and the second is
-  refused.
+- a refused request: `"outcome": "refused"`, its `stage`, `code` and `retryable`; it runs
+  nothing (`"tools_run": 0`). `sent_twice` means the same request is sent twice and the second
+  is refused.
 
 Every example that runs is also refused when its token is sent again. `erasure-preview.json`
-and `erasure-erase.json` are the two erasure requests, read as their body says.
+and `erasure-erase.json`, the two accepted erasure requests, are kept from the earlier examples
+(not written by `write_examples.py`) and read as their body says; they name no workspace and no
+tools.
 
 The signing key is FOR TESTS ONLY: it is derived from a public phrase in `write_examples.py`,
 so anyone can sign with it.
