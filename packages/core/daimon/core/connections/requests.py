@@ -34,6 +34,7 @@ from daimon.core.connections.model import (
     SkillsMode,
     Waiting,
     manages,
+    may_resume,
 )
 from daimon.core.connections.signing import DirectCallRefused, direct_claims
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
@@ -422,7 +423,9 @@ async def _set_paused(
             return Refused(agents.GONE)
         if not manages(actor, conn):
             return Refused(_NOT_YOURS)
-        if not paused and not actor.admin and await _has_approved_share(session, conn):
+        if not paused and not may_resume(
+            actor, conn, shared=await _has_approved_share(session, conn)
+        ):
             return Refused(
                 "This connection is shared, so only an admin can resume it. Ask an admin."
             )

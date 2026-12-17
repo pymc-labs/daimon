@@ -113,6 +113,12 @@ def manages(actor: Actor, conn: ConnectionRow) -> bool:
     return actor.admin or conn.added_by == actor.person.account_id
 
 
+def may_resume(actor: Actor, conn: ConnectionRow, *, shared: bool) -> bool:
+    """An admin turns a paused connection back on; so does the person who added it while
+    nothing is shared. Resuming gives back the reach others had, so it counts as approving."""
+    return actor.admin or (conn.added_by == actor.person.account_id and not shared)
+
+
 @dataclass(frozen=True, slots=True)
 class Reach:
     """A connection a person reaches. `tester` is the person who added it, before anyone
@@ -171,5 +177,6 @@ __all__ = [
     "ToolState",
     "Waiting",
     "manages",
+    "may_resume",
     "tool_permission",
 ]
