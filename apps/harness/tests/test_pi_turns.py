@@ -353,7 +353,8 @@ async def test_cancel_and_deadline_end_interrupted(tmp_path, monkeypatch, stop):
         events = stream_events(await stream)
         (start,) = fake.records("start")
         commands = [command["type"] for command in fake.records("command")]
-    assert of(events, "turn_ended") == [{"outcome": "interrupted"}], "interrupted"
+    reason = {"cancel": "cancelled", "deadline": "deadline"}[stop]
+    assert of(events, "turn_ended") == [{"outcome": "interrupted", "reason": reason}]
     assert commands == ["prompt", "abort"], "pi was asked to abort"
     assert not alive(start["pid"]), "and is gone"
     assert len(of(events, "usage" if stop == "deadline" else "model_request_started")) == 1

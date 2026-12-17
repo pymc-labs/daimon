@@ -713,6 +713,24 @@ class Journal:
         with self.connection(session_id) as db:
             db.execute("INSERT OR REPLACE INTO history VALUES (1, ?)", (json.dumps(history),))
 
+    def usages(self, request: TurnRequest) -> list[dict[str, JsonValue]]:
+        """Every usage the turn recorded, workers' included, and any paid response still
+        waiting for its event sequence."""
+        db = self.connection(request.session_id)
+        found: dict[str, dict[str, JsonValue]] = {}
+        for (body,) in db.execute(
+            "SELECT body FROM events WHERE turn_id=? AND type='usage'", (request.turn_id,)
+        ):
+            data = Event.model_validate_json(body).data
+            found[str(data.get("request_id"))] = data
+        for request_id, body in db.execute(
+            "SELECT request_id, body FROM pending_usage WHERE turn_id=?", (request.turn_id,)
+        ):
+            record = json.loads(body)
+            # A row written before worker threads holds the usage data alone.
+            found.setdefault(request_id, record["data"] if "thread_id" in record else record)
+        return list(found.values())
+
     def pending_requests(self, request: TurnRequest) -> dict[str, str | None]:
         """Model requests of the turn without a usage outcome, by request id: their thread."""
         pending: dict[str, str | None] = {}

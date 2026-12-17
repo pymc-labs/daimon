@@ -14,9 +14,10 @@ import sqlite3
 import subprocess
 import sys
 import threading
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, TypeVar, cast
 
@@ -37,6 +38,7 @@ from mux.drivers.selfhosted.wire import (
     FilePart,
     HealthResponse,
     InvocationEnvelope,
+    ModelPrice,
     ModelsResponse,
     OutputContent,
     OutputDeleted,
@@ -53,6 +55,7 @@ from pydantic import JsonValue, ValidationError
 from starlette.requests import Request
 
 from .auth import Authenticator
+from .budget import spent
 from .catalog import Catalog, ModelsUnavailableError
 from .checkpoints import Checkpoints, Snapshot, configured_checkpoints, sync_directory
 from .codex_adapter import CodexModelAdapter
@@ -106,6 +109,10 @@ OWNER_TAIL_MARGIN = 5.0
 CLEANUP_BACKOFF_CAP = 30.0
 
 
+async def no_price(_model: str) -> ModelPrice | None:
+    return None
+
+
 def served_registry(loop: str, registry: ProviderRegistry) -> ProviderRegistry:
     """The providers a loop can reach: pi every one, the other loops the Azure one only."""
     if loop == "pi":
@@ -119,7 +126,7 @@ def capabilities(loop: str, registry: ProviderRegistry) -> frozenset[str]:
     named for a loop only once it works there."""
     names = set(CAPABILITIES)
     if loop == "pi":
-        names |= {"effort", "routing", "steer", "web_search", "workers"}
+        names |= {"cost_limit", "effort", "routing", "steer", "web_search", "workers"}
     if served_registry(loop, registry).providers:
         # `/v0/complete` calls the relay directly, whatever the loop.
         names |= {"providers", "complete"}
@@ -226,6 +233,21 @@ class Supervisor:
         self.unhealthy = False
         self.sealed_sessions: set[str] = set()
         self.watchdogs: set[asyncio.Task[None]] = set()
+        # Why a running turn is being stopped: the first reason stands (`turn_ended.reason`).
+        self.stops: dict[str, str] = {}
+        self.price_of: Callable[[str], Awaitable[ModelPrice | None]] = no_price
+
+    def stop(self, turn_id: str, reason: str) -> None:
+        """End a turn from outside its task, or from inside it when the caller raises."""
+        self.stops.setdefault(turn_id, reason)
+        owner = self.tasks.get(turn_id)
+        if owner is not None and owner is not asyncio.current_task() and not owner.done():
+            owner.cancel()
+
+    def over_budget(self, request: TurnRequest, price: ModelPrice | None) -> bool:
+        """The turn's recorded cost, every thread, has reached its limit."""
+        limit = request.limits.max_cost_usd
+        return limit is not None and spent(self.journal.usages(request), price) >= Decimal(limit)
 
     def attach_durability(self) -> None:
         if self.checkpoints is not None:
@@ -467,7 +489,7 @@ class Supervisor:
         await self.watchdog_delay(request)
         owner = self.tasks.get(request.turn_id)
         if owner is not None and not owner.done():
-            owner.cancel()
+            self.stop(request.turn_id, "deadline")
             self.start_cleanup(request.turn_id)
 
     def cleanup_error(self) -> dict[str, JsonValue]:
@@ -791,6 +813,7 @@ class Supervisor:
                     "turn_ended",
                     {
                         "outcome": "interrupted",
+                        "reason": "restart",
                         "error": {
                             "kind": "sandbox_lost" if sandbox_lost else "process_interrupted",
                             "message": "Harness restarted during the turn",
@@ -831,6 +854,10 @@ class Supervisor:
                 return
             if kind == "usage":
                 usage_count += 1
+            if kind == "model_request_started" and await self.io(self.over_budget, request, price):
+                # Nothing is recorded or sent: the request never starts.
+                self.stop(request.turn_id, "budget")
+                raise HarnessError("budget_exceeded", "The turn's cost limit is reached")
             if kind == "error" and data.get("kind") != "checkpoint_warning":
                 failure = {"kind": data["kind"], "message": data["message"]}
             snapshot = await self.io(
@@ -851,7 +878,10 @@ class Supervisor:
         outcome = "completed"
         context: TurnContext | None = None
         workers_stopped = False
+        price: ModelPrice | None = None
         try:
+            if request.limits.max_cost_usd is not None:
+                price = await self.price_of(request.model)
             await self.write_ahead(request)
             await self.io(self.deliver_checkpoint_notice, request)
             sandbox, uid = await self.io(self.journal.sandbox, request.session_id)
@@ -893,15 +923,18 @@ class Supervisor:
                 request.session_id,
                 cast(list[JsonValue], redact(history, credentials)),
             )
-        except (asyncio.CancelledError, TimeoutError):
+        except (asyncio.CancelledError, TimeoutError) as exc:
             outcome = "interrupted"
+            if isinstance(exc, TimeoutError):
+                self.stops.setdefault(request.turn_id, "deadline")
         except Exception as exc:
-            outcome = "errored"
+            # A stop that was asked for wins over the failure it caused.
+            outcome = "interrupted" if request.turn_id in self.stops else "errored"
             # SDK exception messages can include credentials and request bodies.
             kind = exc.kind if isinstance(exc, HarnessError) else type(exc).__name__
             if isinstance(exc, HarnessError):
                 failure = {"kind": kind, "message": str(exc)}
-            if failure is None:
+            if failure is None and outcome == "errored":
                 await emit(
                     "error",
                     {
@@ -942,6 +975,8 @@ class Supervisor:
                 else:
                     outcome_for_terminal = outcome
                 data: dict[str, JsonValue] = {"outcome": outcome_for_terminal}
+                if outcome_for_terminal == "interrupted":
+                    data["reason"] = self.stops.get(request.turn_id, "cancelled")
                 if outcome_for_terminal == "errored":
                     error = failure or {"kind": "harness", "message": "Harness turn failed"}
                     if error.get("kind") == "durability_unavailable":
@@ -950,6 +985,7 @@ class Supervisor:
                 try:
                     await emit("turn_ended", data)
                 finally:
+                    self.stops.pop(request.turn_id, None)
                     credentials.clear()
                     self.changed.set()
 
@@ -1062,8 +1098,9 @@ class Supervisor:
                 return
 
     async def close(self) -> None:
-        for task in self.tasks.values():
+        for turn_id, task in self.tasks.items():
             if not task.done() and not task.cancelling():
+                self.stops.setdefault(turn_id, "restart")
                 task.cancel()
         if self.tasks:
             done, _ = await asyncio.wait(set(self.tasks.values()), timeout=CLEANUP_TIMEOUT)
@@ -1224,6 +1261,21 @@ def create_app(
     )
     if isinstance(selected, PiModelAdapter):
         selected.catalog = catalog
+
+    async def price_of(model: str) -> ModelPrice | None:
+        """The model's listed price, for a turn that has a cost limit."""
+        try:
+            qualified = served.resolve(model).qualified_id
+        except UnknownModelError:
+            return None
+        with suppress(ModelsUnavailableError):
+            return next(
+                (entry.price for entry in (await catalog.get()).models if entry.id == qualified),
+                None,
+            )
+        return None
+
+    supervisor.price_of = price_of
     # Key values are read here, before `protect_process` clears the environment.
     completions = Completions(
         supervisor.journal.root,
@@ -1339,6 +1391,13 @@ def create_app(
                 check_extras(resolved.provider, request.routing, request.web_search)
             except HarnessError as exc:
                 raise HTTPException(status_code=422, detail=exc.kind) from None
+            if (
+                request.limits.max_cost_usd is not None
+                and resolved.provider.price == "table"
+                and await price_of(request.model) is None
+            ):
+                # A limit nothing can measure would never stop the turn.
+                raise HTTPException(status_code=422, detail="unpriced_model")
         audit_logger.info(
             json.dumps(
                 {
@@ -1478,6 +1537,7 @@ def create_app(
         if task.done():
             return CancelResponse(cancelled=False)
         if not task.cancelling():
+            supervisor.stops.setdefault(turn_id, "cancelled")
             task.cancel()
         done, _ = await asyncio.wait({task}, timeout=CANCEL_JOIN_TIMEOUT)
         if not done:

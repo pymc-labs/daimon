@@ -484,7 +484,16 @@ def test_capabilities_are_decided_per_loop_and_registry() -> None:
     both = ProviderRegistry({"azure": azure("http://a"), "openrouter": openrouter()}, None)
     only_openrouter = ProviderRegistry({"openrouter": openrouter()}, None)
     base = {"file_parts", "keys_file", "open_events", "repositories", "search_tools"}
-    pi = base | {"effort", "routing", "steer", "web_search", "workers", "providers", "complete"}
+    pi = base | {
+        "cost_limit",
+        "effort",
+        "routing",
+        "steer",
+        "web_search",
+        "workers",
+        "providers",
+        "complete",
+    }
     assert capabilities("pi", only_openrouter) == pi
     assert capabilities("pi", ProviderRegistry({}, None)) == pi - {"providers", "complete"}
     for loop in ("agents_sdk", "codex"):

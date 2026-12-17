@@ -160,7 +160,8 @@ async def test_cancel_and_deadline_stop_every_worker(tmp_path, monkeypatch, stop
         events = stream_events(await stream)
         starts = fake.records("start")
         commands = [command["type"] for command in fake.records("command")]
-    assert of(events, "turn_ended") == [{"outcome": "interrupted"}]
+    reason = {"cancel": "cancelled", "deadline": "deadline"}[stop]
+    assert of(events, "turn_ended") == [{"outcome": "interrupted", "reason": reason}]
     assert [data["outcome"] for data in of(events, "thread_ended")] == ["interrupted"] * 2
     assert commands.count("abort") == 3, "the turn's pi and each worker were asked to stop"
     assert not any(alive(start["pid"]) for start in starts), "and are gone"
