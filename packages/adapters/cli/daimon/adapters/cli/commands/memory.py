@@ -8,6 +8,7 @@ never moves, edits or deletes a memory.
 
 from __future__ import annotations
 
+import uuid
 from typing import Annotated
 
 import typer
@@ -20,10 +21,19 @@ from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.memory_personal_scan import scan_shared_memory
+from daimon.core.memory_store import (
+    AnthropicMemoryStore,
+    MemoryStore,
+    SelfHostedMemoryStore,
+    selfhosted_store,
+)
+from daimon.core.memory_view import get_memory_content, list_memory_paths
 from daimon.core.mux_backend import resource_scope
-from daimon.core.mux_compat import list_memory_entries, read_memory, retrieve_memory_store
+from daimon.core.mux_compat import retrieve_memory_store
+from daimon.core.stores import selfhosted_memory
 from daimon.core.stores.agent_memory_stores import get_memory_store_id, list_memory_stores
 from daimon.core.stores.domain import Platform
+from daimon.core.stores.selfhosted_memory import SHARED_SCOPE
 from pydantic import BaseModel
 from rich.console import Console
 
@@ -52,19 +62,25 @@ class _MemoryPathRow(BaseModel):
     path: str
 
 
-async def _resolve_store_id(
+async def _resolve_store(
     rt: CliRuntime, *, platform: str, workspace: str, agent: str
-) -> str | None:
-    validated_platform = _validate_platform(platform)
-    tenant_id = derive_tenant_uuid(platform=validated_platform, workspace_id=workspace)
+) -> MemoryStore | None:
+    tenant_id = derive_tenant_uuid(platform=_validate_platform(platform), workspace_id=workspace)
     ma_agent = await find_agent_by_daimon_tag(
         rt.anthropic, tenant_id=tenant_id, name=agent, records=rt.sessionmaker
     )
     if ma_agent is None:
         raise DaimonError(f"agent {agent!r} not found for {platform}/{workspace}")
     agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(ma_agent.id))
+    if str(ma_agent.id).startswith("sh_agent_"):
+        return await selfhosted_store(
+            rt.sessionmaker, tenant_id=tenant_id, agent_id=agent_uuid, scope=SHARED_SCOPE
+        )
     async with rt.sessionmaker() as session:
-        return await get_memory_store_id(session, tenant_id=tenant_id, agent_id=agent_uuid)
+        store_id = await get_memory_store_id(session, tenant_id=tenant_id, agent_id=agent_uuid)
+    if store_id is None:
+        return None
+    return AnthropicMemoryStore(rt.anthropic, store_id, resource_scope(tenant_id=str(tenant_id)))
 
 
 async def memory_list_impl(
@@ -76,26 +92,14 @@ async def memory_list_impl(
     agent: str,
     as_json: bool,
 ) -> None:
-    store_id = await _resolve_store_id(rt, platform=platform, workspace=workspace, agent=agent)
-    if store_id is None:
+    store = await _resolve_store(rt, platform=platform, workspace=workspace, agent=agent)
+    paths = [] if store is None else await list_memory_paths(store)
+    if not paths:
         console.print("No memories yet.")
         return
-    rows: list[_MemoryPathRow] = []
-    scope = resource_scope(
-        tenant_id=str(
-            derive_tenant_uuid(platform=_validate_platform(platform), workspace_id=workspace)
-        )
-    )
-    async for item in list_memory_entries(rt.anthropic, store_id, path_prefix="/", scope=scope):
-        if item.type == "memory":
-            rows.append(_MemoryPathRow(path=item.path))
-    if not rows:
-        console.print("No memories yet.")
-        return
-    rows.sort(key=lambda r: r.path)
     emit_rows(
         console,
-        rows,
+        [_MemoryPathRow(path=path) for path in paths],
         columns=("path",),
         as_json=as_json,
     )
@@ -110,21 +114,14 @@ async def memory_show_impl(
     workspace: str,
     agent: str,
 ) -> None:
-    store_id = await _resolve_store_id(rt, platform=platform, workspace=workspace, agent=agent)
-    if store_id is None:
+    store = await _resolve_store(rt, platform=platform, workspace=workspace, agent=agent)
+    if store is None:
         raise DaimonError("agent has no memory store")
-    scope = resource_scope(
-        tenant_id=str(
-            derive_tenant_uuid(platform=_validate_platform(platform), workspace_id=workspace)
-        )
-    )
-    async for item in list_memory_entries(rt.anthropic, store_id, path_prefix="/", scope=scope):
-        if item.type == "memory" and item.path == path:
-            mem = await read_memory(rt.anthropic, store_id, item.id, scope=scope)
-            # untrusted agent-written text — never interpret as Rich markup
-            console.print(mem.content or "", markup=False, highlight=False)
-            return
-    raise DaimonError(f"no memory at {path!r}")
+    content = await get_memory_content(store, path)
+    if content is None:
+        raise DaimonError(f"no memory at {path!r}")
+    # untrusted agent-written text — never interpret as Rich markup
+    console.print(content, markup=False, highlight=False)
 
 
 @memory_app.command("list")
@@ -206,17 +203,33 @@ async def memory_personal_report_impl(
     )
     async with rt.sessionmaker() as session:
         bound = await list_memory_stores(session, tenant_id=tenant_id)
-    rows: list[_PersonalReportRow] = []
+        own = await selfhosted_memory.list_shared_stores(session, tenant_id=tenant_id)
+    found: list[tuple[uuid.UUID, str, MemoryStore]] = []
     for store_tenant, agent_id, store_id in bound:
         scope = resource_scope(tenant_id=str(store_tenant))
-        store = await retrieve_memory_store(rt.anthropic, store_id, scope=scope)
-        scan = await scan_shared_memory(
-            rt.anthropic, store_id, max_examples=max_examples, scope=scope
+        named = await retrieve_memory_store(rt.anthropic, store_id, scope=scope)
+        found.append(
+            (
+                store_tenant,
+                named.name or str(agent_id),
+                AnthropicMemoryStore(rt.anthropic, store_id, scope),
+            )
         )
+    for store_tenant, agent_id, store_id in own:
+        found.append(
+            (
+                store_tenant,
+                str(agent_id),
+                SelfHostedMemoryStore(rt.sessionmaker, store_tenant, store_id),
+            )
+        )
+    rows: list[_PersonalReportRow] = []
+    for store_tenant, name, store in found:
+        scan = await scan_shared_memory(store, max_examples=max_examples)
         rows.append(
             _PersonalReportRow(
                 tenant_id=str(store_tenant),
-                agent=store.name or str(agent_id),
+                agent=name,
                 memories=scan.memories,
                 looks_personal=scan.flagged,
                 examples=" | ".join(scan.examples),
