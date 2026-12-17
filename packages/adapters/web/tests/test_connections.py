@@ -10,8 +10,9 @@ from typing import Any
 import httpx
 import pytest
 from daimon.core.config import Settings
-from daimon.core.connections import calls
+from daimon.core.connections import agents, calls
 from daimon.core.connections.upstream import Refused as Unreached
+from daimon.core.connections.words import UNSYNCED
 from daimon.core.stores import security_audit
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -77,6 +78,14 @@ async def test_the_feature_gates_every_route_and_the_capability(
     assert "connections.use" not in caps_off, "a member lacks the capability with it off"
     assert "connections.use" in caps_on, "a member holds it with the feature on"
     assert allowed.status_code == 200, allowed.text
+
+
+async def test_the_feature_gates_an_admin_too(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory, on=False) as (admin, _, _admin):
+        refused = await admin.get(f"{BASE}/requests")
+    assert refused.status_code == 403, "managing integrations does not open Connections"
 
 
 async def test_a_members_share_waits_for_an_admin_and_an_admins_applies(
@@ -155,3 +164,35 @@ async def test_a_write_is_recorded(
         ("panel:connection_change", "allowed", "add:done"),
         ("panel:connection_change", "allowed", "share:waiting"),
     ], rows
+
+
+async def test_a_person_who_does_not_manage_a_connection_reads_its_host_not_its_address(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, _):
+        conn = await _add(admin)
+        await admin.post(f"{BASE}/{conn['id']}/shares", json={"audience": "everyone"}, headers=OWN)
+        listed = await member.get(BASE)
+        detail = await member.get(f"{BASE}/{conn['id']}")
+        managed = await admin.get(f"{BASE}/{conn['id']}")
+    assert listed.json()["connections"][0]["host"] == "docs.example.com", listed.text
+    assert detail.json()["host"] == "docs.example.com" and detail.json()["url"] is None
+    assert URL not in listed.text + detail.text, "the address is not theirs to read"
+    assert managed.json()["url"] == URL, "who manages a connection reads it"
+
+
+async def test_a_change_that_left_agents_out_of_date_says_so(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def unsynced(*_args: Any, **_kwargs: Any) -> tuple[str, ...]:
+        return ("ag_w",)
+
+    monkeypatch.setattr(agents, "sync", unsynced)
+    async with _two_clients(db_session, db_session_factory) as (_, member, _admin):
+        conn = await _add(member, sign_in="key")
+        paused = await member.post(f"{BASE}/{conn['id']}/pause", headers=OWN)
+        saved = await member.put(f"{BASE}/{conn['id']}/key", json={"key": KEY}, headers=OWN)
+    assert paused.headers["X-Daimon-Notice"] == UNSYNCED, "a route that answers a body"
+    assert saved.headers["X-Daimon-Notice"] == UNSYNCED, "a route that answers 204"
