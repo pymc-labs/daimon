@@ -243,6 +243,7 @@ __all__ = [
     "get_profile",
     "meters_cache_writes_for",
     "emits_legacy_events_for",
+    "fixed_default_model",
     "native_agent_tools",
     "network_effect",
     "neutral_catalog_profile_for",
@@ -323,12 +324,19 @@ def open_models(backend: Provider) -> bool:
 RUNNABLE_PROFILES: frozenset[str] = frozenset(map(backend_profile, _BACKEND_SELECTIONS))
 
 
-def backend_selection(backend: Provider) -> ResolvedBackend:
-    """The supported admin selection; provider choices stay in the profile seam.
+def backend_selection(backend: Provider, model: str | None = None) -> ResolvedBackend:
+    """The supported admin selection, on `model` when one is given.
 
-    An open backend has no default model: `InvalidConfig("model_required")`.
+    An open backend has no default model: without one, `InvalidConfig("model_required")`.
     """
-    return resolve_default(_declared(backend).config)
+    config = _declared(backend).config
+    return resolve_default(config if model is None else config.model_copy(update={"model": model}))
+
+
+def fixed_default_model(backend: Provider) -> str | None:
+    """The model `backend` runs when none is picked; None for an open backend (the host's)."""
+    declared = _declared(backend)
+    return None if declared.open_models else resolve_default(declared.config).model
 
 
 def selectable_models(backend: Provider) -> tuple[str, ...]:

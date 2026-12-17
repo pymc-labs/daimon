@@ -8,6 +8,7 @@ from mux.errors import InvalidConfig, UnsupportedCapability
 from mux.profiles import (
     backend_profile,
     backend_selection,
+    fixed_default_model,
     get_profile,
     open_models,
     runnable_selection,
@@ -24,6 +25,9 @@ def test_selfhosted_is_open_with_no_default_model() -> None:
     assert selectable_models("selfhosted") == (), "the host offer lists self-hosted models"
     with pytest.raises(InvalidConfig, match="model_required"):
         backend_selection("selfhosted")
+    assert backend_selection("selfhosted", "gateway/m").model == "gateway/m"
+    assert fixed_default_model("selfhosted") is None
+    assert fixed_default_model("openai") == backend_selection("openai").model is not None
     with pytest.raises(InvalidConfig, match="model_required"):
         resolve_default(BackendConfig(backend="selfhosted", profile="selfhosted.loop"))
     with pytest.raises(InvalidConfig, match="no default profile"):
