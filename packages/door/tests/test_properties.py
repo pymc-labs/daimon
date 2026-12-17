@@ -551,6 +551,7 @@ def test_any_signed_text_as_the_document_reads_or_is_refused_never_another_error
         assert refused.stage == "document", refused.code
 
 
+OFF = {"outcome": "off"}
 OTHER_SERVER = text_of(wire(server="another-server"))
 VERSION_1 = text_of(wire(v=1))
 
@@ -897,9 +898,10 @@ def test_a_signed_string_the_reader_gives_up_on_is_refused_at_its_step(
 def test_read_arguments_too_deep_to_walk_are_refused_at_the_document_step(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A read's arguments are walked as JSON after the framework parsed them."""
+    """A read's arguments are walked as JSON after the framework parsed them. (Spaces off: a
+    Space's settings are walked too, when its document is read.)"""
     monkeypatch.setattr(_json, "_walk", _gives_up)
-    assert refusal(lambda: run_tool(text_of(wire()), arguments={"q": "x"})) == (
+    assert refusal(lambda: run_tool(text_of(wire(place=OFF)), arguments={"q": "x"})) == (
         "document",
         "bad_call",
     )

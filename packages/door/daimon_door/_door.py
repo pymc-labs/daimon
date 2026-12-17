@@ -323,9 +323,12 @@ class Door:
             raise Refused("bad_token", "the token's times are not whole seconds")
         if not isinstance(token_id, str) or not token_id:
             raise Refused("bad_token", "the token has no id")
-        document_sha = claims.get("aud_sha")
-        if "aud_sha" in claims and not isinstance(document_sha, str):
-            raise Refused("bad_token", "the token's document hash is not a string")
+        document_sha: str | None = None
+        if "aud_sha" in claims:
+            given_sha = claims["aud_sha"]
+            if not isinstance(given_sha, str):
+                raise Refused("bad_token", "the token's document hash is not a string")
+            document_sha = given_sha
         if not all(isinstance(claims[name], str) for name in required - {"iat", "exp"}):
             raise Refused("bad_token", "the token's names are not strings")
         now = self._clock()

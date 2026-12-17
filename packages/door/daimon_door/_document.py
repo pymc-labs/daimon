@@ -3,9 +3,11 @@ authorized, and where the answer will appear, as one strict wire model.
 
 Daimon builds a `Document` and writes it once with `document_text`; a receiver reads that exact
 string with `read_document`. Both sides use these types, so they cannot disagree on a field.
-Every rule a document must keep is checked when a record is made, whoever makes it, and a
-record that breaks one raises `ValueError`. Reading is strict throughout: every key is required
-and no other key is read, except inside a Space's `settings`, which is the one opaque object.
+Every rule a document must keep, its types included, is checked when a record is made, whoever
+makes it, by the same checks the reader uses: a record that breaks one raises `ValueError`, and
+a record that is made is written and read back as itself. Reading is strict throughout: every
+key is required and no other key is read, except inside a Space's `settings`, which is the one
+opaque object.
 """
 
 from __future__ import annotations
@@ -15,9 +17,9 @@ import re
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Final, Literal, get_args
+from typing import Final, Literal, cast, get_args
 
-from daimon_door._json import JsonValue, strict_json
+from daimon_door._json import JsonValue, json_value, strict_json
 from daimon_door._refused import Refused
 
 VERSION: Final = 2
@@ -35,6 +37,57 @@ _DIGEST: Final = re.compile(r"[A-Za-z0-9_-]{43}")
 """base64url without padding of a SHA-256: 43 characters."""
 
 
+# ---- the checks a record and the reader share -------------------------------------------------
+
+
+def _choice[T: str](value: object, where: str, choices: tuple[T, ...]) -> T:
+    for choice in choices:
+        if isinstance(value, str) and value == choice:
+            return choice
+    raise ValueError(f"{where} must be one of {', '.join(choices)}")
+
+
+def _text(value: object, where: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{where} must be a string")
+    return value
+
+
+def _identifier(value: object, where: str) -> str:
+    text = _text(value, where)
+    if not _is_identifier(text):
+        raise ValueError(f"{where} must be one word of printable characters")
+    return text
+
+
+def _flag(value: object, where: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{where} must be true or false")
+    return value
+
+
+def _instance(value: object, kind: type | tuple[type, ...], where: str) -> None:
+    if not isinstance(value, kind):
+        raise ValueError(f"{where} is not of version 2's type for it")
+
+
+def _is_identifier(value: str) -> bool:
+    """One word of printable characters: not empty, no space, no control or hidden character."""
+    return bool(value) and value.isprintable() and not any(c.isspace() for c in value)
+
+
+def _is_history_key(value: str) -> bool:
+    parts = value.split(":")
+    return _is_identifier(value) and len(parts) == 3 and all(parts)
+
+
+def _is_uuid(value: str) -> bool:
+    try:
+        return str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
+
+
 @dataclass(frozen=True, slots=True)
 class Person:
     """A person Daimon verified: `account` is their account id, a canonical lowercase UUID, the
@@ -43,7 +96,7 @@ class Person:
     account: str
 
     def __post_init__(self) -> None:
-        if not _is_uuid(self.account):
+        if not _is_uuid(_text(self.account, "caller.person.account")):
             raise ValueError("a person's account must be a canonical lowercase UUID")
 
 
@@ -53,6 +106,9 @@ class LiveCaller:
     version 2: other callers are not part of it yet."""
 
     person: Person
+
+    def __post_init__(self) -> None:
+        _instance(self.person, Person, "caller.person")
 
 
 Caller = LiveCaller
@@ -74,9 +130,8 @@ class CardWrite:
     op: str
 
     def __post_init__(self) -> None:
-        if not _is_identifier(self.id):
-            raise ValueError("a card write needs its approval id")
-        if not _DIGEST.fullmatch(self.op):
+        _identifier(self.id, "operation.id")
+        if not _DIGEST.fullmatch(_text(self.op, "operation.op")):
             raise ValueError("a card write's op must be a base64url SHA-256 digest")
 
 
@@ -88,15 +143,22 @@ Operation = Read | CardWrite
 class Space:
     """A Space that attaches this server here, with its settings block for this server: an
     opaque JSON object, `{}` when the Space attaches the server with no settings. What its keys
-    open is the server's own rule. The block is the plain object of this one call; never
-    change it."""
+    open is the server's own rule. It is kept as a plain JSON object of this one call (a copy
+    of the one given); never change it."""
 
     name: str
     settings: Mapping[str, JsonValue] = field(default_factory=dict[str, JsonValue])
 
     def __post_init__(self) -> None:
-        if not _is_identifier(self.name) or self.name == WORKSPACE_SPACE:
+        if _identifier(self.name, "a Space's name") == WORKSPACE_SPACE:
             raise ValueError(f"{self.name!r} is not a Space this server can be attached to")
+        try:
+            settings = json_value(self.settings)
+        except ValueError:
+            settings = None
+        if not isinstance(settings, dict):
+            raise ValueError("a Space's settings must be a JSON object of finite values")
+        object.__setattr__(self, "settings", settings)
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,9 +178,11 @@ class History:
             ("closed_threads", self.closed_threads),
             ("open_threads", self.open_threads),
         ):
-            if not all(_is_history_key(key) for key in keys):
+            _instance(keys, tuple, f"history.{name}")
+            texts = [_text(key, f"history.{name}") for key in cast("tuple[object, ...]", keys)]
+            if not all(_is_history_key(key) for key in texts):
                 raise ValueError(f"history {name} must be <platform>:<workspace>:<id> keys")
-            if len(set(keys)) != len(keys):
+            if len(set(texts)) != len(texts):
                 raise ValueError(f"history {name} names a key twice")
         if set(self.closed_threads) & set(self.open_threads):
             raise ValueError("a thread cannot be both closed and open")
@@ -137,12 +201,18 @@ class Unreadable:
 
     retryable: bool
 
+    def __post_init__(self) -> None:
+        _flag(self.retryable, "place.retryable")
+
 
 @dataclass(frozen=True, slots=True)
 class Unplaced:
     """No destination Daimon can stand behind: nothing that depends on a place."""
 
     evidence: Evidence
+
+    def __post_init__(self) -> None:
+        _choice(self.evidence, "place.evidence", get_args(Evidence))
 
 
 @dataclass(frozen=True, slots=True)
@@ -159,12 +229,18 @@ class Placed:
     history: History = History()
 
     def __post_init__(self) -> None:
+        _choice(self.kind, "place.kind", get_args(PlaceKind))
+        for id_, where in ((self.room, "place.room"), (self.thread, "place.thread")):
+            if id_ is not None:
+                _identifier(id_, where)
+        _instance(self.spaces, tuple, "place.spaces")
+        for space in cast("tuple[object, ...]", self.spaces):
+            _instance(space, Space, "a Space")
+        _instance(self.history, History, "place.history")
         if self.kind == "private" and (self.room is not None or self.thread is not None):
             raise ValueError("a private place has no room and no thread")
         if self.kind != "private" and self.room is None:
             raise ValueError(f"a {self.kind} place needs its room")
-        if not all(_is_identifier(id_) for id_ in (self.room, self.thread) if id_ is not None):
-            raise ValueError("a room or thread id must be one word of printable characters")
         if self.thread is not None and self.thread == self.room:
             raise ValueError("a thread is not its own room")
         if self.kind == "outside" and self.spaces:
@@ -189,8 +265,10 @@ class Document:
     place: Place
 
     def __post_init__(self) -> None:
-        if not _is_identifier(self.server):
-            raise ValueError("a document names the server it is for")
+        _identifier(self.server, "server")
+        _instance(self.caller, LiveCaller, "caller")
+        _instance(self.operation, (Read, CardWrite), "operation")
+        _instance(self.place, (Off, Unreadable, Unplaced, Placed), "place")
 
 
 def document_text(document: Document) -> str:
@@ -257,10 +335,7 @@ def _place(value: JsonValue) -> Place:
             return Off()
         case "unreadable":
             fields = _exactly(value, "an unreadable place", "outcome", "retryable")
-            retryable = fields["retryable"]
-            if not isinstance(retryable, bool):
-                raise ValueError("place.retryable must be true or false")
-            return Unreadable(retryable)
+            return Unreadable(_flag(fields["retryable"], "place.retryable"))
         case "unplaced":
             fields = _exactly(value, "an unplaced place", "outcome", "evidence")
             return Unplaced(_choice(fields["evidence"], "place.evidence", get_args(Evidence)))
@@ -281,7 +356,7 @@ def _space(value: JsonValue) -> Space:
     fields = _exactly(value, "a Space", "name", "settings")
     settings = fields["settings"]
     if not isinstance(settings, dict):
-        raise ValueError("a Space's settings must be an object")
+        raise ValueError("a Space's settings must be a JSON object of finite values")
     return Space(_text(fields["name"], "a Space's name"), settings)
 
 
@@ -310,19 +385,6 @@ def _tag[T: str](value: JsonValue, where: str, key: str, tags: tuple[T, ...]) ->
     return _choice(value.get(key), f"{where}.{key}", tags)
 
 
-def _choice[T: str](value: JsonValue, where: str, choices: tuple[T, ...]) -> T:
-    for choice in choices:
-        if isinstance(value, str) and value == choice:
-            return choice
-    raise ValueError(f"{where} must be one of {', '.join(choices)}")
-
-
-def _text(value: JsonValue, where: str) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"{where} must be a string")
-    return value
-
-
 def _optional_text(value: JsonValue, where: str) -> str | None:
     return None if value is None else _text(value, where)
 
@@ -335,23 +397,6 @@ def _list(value: JsonValue, where: str) -> list[JsonValue]:
 
 def _texts(value: JsonValue, where: str) -> tuple[str, ...]:
     return tuple(_text(item, where) for item in _list(value, where))
-
-
-def _is_identifier(value: str) -> bool:
-    """One word of printable characters: not empty, no space, no control or hidden character."""
-    return bool(value) and value.isprintable() and not any(c.isspace() for c in value)
-
-
-def _is_history_key(value: str) -> bool:
-    parts = value.split(":")
-    return _is_identifier(value) and len(parts) == 3 and all(parts)
-
-
-def _is_uuid(value: str) -> bool:
-    try:
-        return str(uuid.UUID(value)) == value
-    except ValueError:
-        return False
 
 
 # ---- writing --------------------------------------------------------------------------------

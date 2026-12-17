@@ -22,16 +22,30 @@ from daimon_door import (
     Refused,
     Space,
     Unplaced,
+    Unreadable,
     document_text,
     read_document,
 )
 from hypothesis import given
 from hypothesis import strategies as st
 
-from .support import NAME, Drawn, add_a_key, documents, remove_a_key, retype_a_value, text_of
+from .support import (
+    DIGESTS,
+    JSON,
+    KEYS,
+    NAME,
+    WORDS,
+    Drawn,
+    add_a_key,
+    documents,
+    remove_a_key,
+    retype_a_value,
+    text_of,
+)
 
 ACCOUNT = "00000000-0000-4000-8000-0000000000a2"
 DIGEST = "A" * 43
+UUIDS = st.uuids().map(str)
 
 
 def refusal(text: str) -> str:
@@ -226,18 +240,88 @@ def test_each_kind_of_document_is_read_whole() -> None:
         assert read_document(text_of(wire)) == Document(NAME, person, operation, place), wire
 
 
+PERSON = LiveCaller(Person(ACCOUNT))
+
+
 @pytest.mark.parametrize(
     "make",
     [
         lambda: Person("not-a-uuid"),
+        lambda: Person(7),
+        lambda: LiveCaller(ACCOUNT),
         lambda: CardWrite("", DIGEST),
+        lambda: CardWrite("p", 7),
         lambda: Space("*"),
+        lambda: Space(7),
+        lambda: Space("alpha", "folders"),
+        lambda: Space("alpha", {"n": float("nan")}),
+        lambda: Space("alpha", {"n": float("inf")}),
+        lambda: Space("alpha", {1: "x"}),
+        lambda: Space("alpha", {"pair": (1, 2)}),
+        lambda: Space("alpha", {"when": object()}),
         lambda: History(closed_threads=("a:b:c",), open_threads=("a:b:c",)),
+        lambda: History(rooms=["a:b:c"]),
+        lambda: History(rooms=("a:b",)),
+        lambda: History(rooms=(7,)),
+        lambda: Unreadable(1),
+        lambda: Unreadable("yes"),
+        lambda: Unplaced("later"),
         lambda: Placed("private", "room-1", None),
         lambda: Placed("outside", "room-1", None, (Space("alpha"),)),
+        lambda: Placed("team", "room-1", None),
+        lambda: Placed("space", 7, None),
+        lambda: Placed("space", "room-1", None, [Space("alpha")]),
+        lambda: Placed("space", "room-1", None, ("alpha",)),
+        lambda: Placed("space", "room-1", None, history={"rooms": []}),
+        lambda: Document("", PERSON, Read(), Off()),
+        lambda: Document(NAME, ACCOUNT, Read(), Off()),
+        lambda: Document(NAME, PERSON, "read", Off()),
+        lambda: Document(NAME, PERSON, Read(), "off"),
     ],
 )
 def test_daimon_cannot_build_a_document_the_receiver_would_refuse(make: Any) -> None:
-    """The rules are kept when a record is made, so the signer and the reader share them."""
+    """The rules are kept when a record is made, by the same checks the reader uses, so the
+    signer and the reader share them: a value of the wrong type, a settings block that is not a
+    JSON object of finite values, and every malformed or impossible field."""
     with pytest.raises(ValueError):
         make()
+
+
+ANY = st.none() | st.booleans() | st.integers() | st.floats() | st.text(max_size=4)
+"""Any value at all for a field, right or wrong."""
+SETTINGS = (
+    st.dictionaries(st.text(max_size=4), JSON, max_size=3)
+    | ANY
+    | st.dictionaries(st.integers() | st.text(max_size=2), ANY | st.tuples(ANY), max_size=2)
+)
+
+
+@given(st.data())
+def test_every_document_daimon_can_build_is_read_back_as_itself(data: st.DataObject) -> None:
+    """A record that builds is one the receiver reads as exactly that record: drawn from
+    right and wrong values alike, each either refuses to be built or survives writing and
+    reading unchanged."""
+    words = WORDS | st.sampled_from(["*", "", "a b", "a:b:c"]) | ANY
+    keys = st.lists(KEYS | words, max_size=3).map(tuple)
+    draw = data.draw
+    try:
+        place = draw(st.sampled_from(["off", "unreadable", "unplaced", "placed"]))
+        made: Any
+        if place == "off":
+            made = Off()
+        elif place == "unreadable":
+            made = Unreadable(draw(ANY))
+        elif place == "unplaced":
+            made = Unplaced(draw(st.sampled_from(["established", "missing"]) | ANY))
+        else:
+            spaces = tuple(
+                Space(draw(words), draw(SETTINGS)) for _ in range(draw(st.integers(0, 2)))
+            )
+            history = History(draw(keys), draw(keys), draw(keys))
+            kind = draw(st.sampled_from(["private", "space", "outside"]) | ANY)
+            made = Placed(kind, draw(st.none() | words), draw(st.none() | words), spaces, history)
+        operation = Read() if draw(st.booleans()) else CardWrite(draw(words), draw(DIGESTS | ANY))
+        document = Document(draw(words), LiveCaller(Person(draw(UUIDS | ANY))), operation, made)
+    except ValueError:
+        return
+    assert read_document(document_text(document)) == document, "read back as itself"
