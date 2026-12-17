@@ -33,6 +33,7 @@ from daimon.core.place_decision import (
     Off,
     Operation,
     Placed,
+    Restriction,
     Unknown,
     Unplaced,
     Unreadable,
@@ -638,14 +639,23 @@ async def test_a_renamed_tool_s_new_row_hides_its_old_one_before_anything_is_dro
 async def test_rules_are_of_the_operation_s_server_alone(
     world: World, committing_sessionmaker: Sessions
 ) -> None:
+    """Rules are found by the server's address and the tool, whatever name the agent
+    attached the server under: the same address attached as `team-data` is the same server,
+    and the strictest of its names' rules holds under the operation's own key. Another
+    server's rule for a tool of the same name does not."""
+    other = "https://other.example.com/mcp"
     await _on(
         committing_sessionmaker, world,
-        _rule(world.tenant_id, world.workspace, "tools/delete", "deny"),
-        _rule(world.tenant_id, world.workspace, "other/delete", "deny", url="https://other.example.com/mcp"),
+        _rule(world.tenant_id, world.workspace, "tools/delete", "allow"),
+        _rule(world.tenant_id, world.workspace, "team-data/delete", "deny"),
+        _rule(world.tenant_id, world.workspace, "team-data/send", "ask"),
+        _rule(world.tenant_id, world.workspace, "tools/read", "deny", url=other),
+        _rule(world.tenant_id, world.workspace, "other/move", "deny", url=other),
     )  # fmt: skip
     found = await _decide(committing_sessionmaker, world.turn)
     assert isinstance(found, Placed), found
-    assert _rules(found) == {("tools/delete", "deny")}
+    assert _rules(found) == {("tools/delete", "deny"), ("tools/send", "ask")}
+    assert rule_for(found, "tools/delete") == Restriction("tools/delete", "deny", "chat")
 
 
 # ---- A read that fails ----------------------------------------------------------------------

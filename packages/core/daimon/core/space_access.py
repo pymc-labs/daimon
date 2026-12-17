@@ -46,7 +46,6 @@ from daimon.core.stores import spaces as space_store
 from daimon.core.stores.access_policy import load_access_policy, spaces_on
 from daimon.core.stores.agent_tool_rules import (
     _NEW_KEY,  # pyright: ignore[reportPrivateUsage]
-    _OLD_KEY,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.stores.spaces import GrantRow, KeyRow, RuleRow, SignInRow, SpaceIds, SpaceRows
 from daimon.core.tool_safety import ResolvedAgentToolRule, stricter_agent_tool_rule
@@ -303,47 +302,52 @@ def resolve_credentials(
     return {url: found for url, (_, found) in best.items()}
 
 
-def resolve_tool_rule(
-    place: Place, spaces: Spaces, *, rules: Iterable[RuleRow], tool_key: str, server_url: str
-) -> ResolvedAgentToolRule | None:
-    """The strictest rule in reach for one tool call, or None for the tool's default.
+def server_rules(
+    place: Place, spaces: Spaces, *, rules: Iterable[RuleRow], server_url: str
+) -> dict[str, ResolvedAgentToolRule]:
+    """The strictest rule in reach for each tool of the server at `server_url`, by the tool's
+    current name; a tool with none has its default.
 
-    A renamed tool's rule under its old key stands until the same Space and room has a row,
-    set or cleared, under the new key, as `daimon.core.stores.agent_tool_rules` reads them.
-    A row no Space holds yet (the calling agent's own, which the caller reads for that agent
-    alone: `stores.spaces.rule_rows`) holds wherever its room does, and only a deny or an ask
-    of it, as a narrowing Space's."""
+    A row is the server's by its address, never by the name an agent attached the server
+    under: one server attached under several names is one server, and the strictest of the
+    rules its names hold is the one that holds. A renamed tool's rule under its old key
+    stands until the same Space and room has a row, set or cleared, under the new key, as
+    `daimon.core.stores.agent_tool_rules` reads them. A row no Space holds yet (the calling
+    agent's own, which the caller reads for that agent alone: `stores.spaces.rule_rows`)
+    holds wherever its room does, and only a deny or an ask of it, as a narrowing Space's."""
     visible = visible_spaces(place, spaces)
-    names = {tool_key, *([_OLD_KEY[tool_key]] if tool_key in _OLD_KEY else [])}
     sources = rule_sources(place, spaces)
     # Every row that may speak here, cleared and allowing ones included, so that a row under
     # a renamed tool's new key hides its old key before anything is dropped.
     rows = [
         r
         for r in rules
-        if r.tool_key in names
-        and (r.channel_id is None or r.channel_id == visible.room)
+        if (r.channel_id is None or r.channel_id == visible.room)
         and (r.space_id is None or r.space_id in sources)
     ]
     held = {(r.space_id, r.channel_id, r.tool_key) for r in rows}
-    found: ResolvedAgentToolRule | None = None
+    found: dict[str, ResolvedAgentToolRule] = {}
     for r in rows:
-        new = _NEW_KEY.get(r.tool_key)
-        if new is not None and (r.space_id, r.channel_id, new) in held:
+        key = current_tool_key(r.tool_key)
+        if key != r.tool_key and (r.space_id, r.channel_id, key) in held:
             continue
         if r.rule is None or not same_mcp_url(r.server_url, server_url):
             continue
         if r.space_id not in visible.order and r.rule not in ("deny", "ask"):
             continue  # outside the Spaces in reach, only a rule that narrows holds
-        found = stricter_agent_tool_rule(
-            found, ResolvedAgentToolRule(rule=r.rule, scope=r.rule_scope)
-        )
+        tool, rule = _tool(key), ResolvedAgentToolRule(rule=r.rule, scope=r.rule_scope)
+        found[tool] = stricter_agent_tool_rule(found.get(tool), rule) or rule
     return found
 
 
 def current_tool_key(tool_key: str) -> str:
     """The key a tool goes by now: a renamed tool's new key for its old one."""
     return _NEW_KEY.get(tool_key, tool_key)
+
+
+def _tool(tool_key: str) -> str:
+    """The tool a `server/tool` key names."""
+    return tool_key.partition("/")[2]
 
 
 def rule_sources(place: Place, spaces: Spaces) -> tuple[uuid.UUID, ...]:
@@ -479,13 +483,10 @@ async def resolve_place(session: AsyncSession, place: Place) -> Access:
 
 def rule_for(access: Access, tool_key: str, server_url: str) -> ResolvedAgentToolRule | None:
     """The tool rule for one call at the place `access` was read for."""
-    return resolve_tool_rule(
-        access.place,
-        access.spaces,
-        rules=access.rows.rules,
-        tool_key=tool_key,
-        server_url=server_url,
+    rules = server_rules(
+        access.place, access.spaces, rules=access.rows.rules, server_url=server_url
     )
+    return rules.get(_tool(current_tool_key(tool_key)))
 
 
 __all__ = [
@@ -511,9 +512,9 @@ __all__ = [
     "resolve_credentials",
     "resolve_place",
     "resolve_repo_grants",
-    "resolve_tool_rule",
     "rule_for",
     "rule_sources",
+    "server_rules",
     "spaces_from",
     "visible_spaces",
 ]

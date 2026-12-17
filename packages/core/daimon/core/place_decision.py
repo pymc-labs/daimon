@@ -48,8 +48,8 @@ from daimon.core.space_access import (
     Spaces,
     Standing,
     current_tool_key,
-    resolve_tool_rule,
     rule_sources,
+    server_rules,
     spaces_from,
 )
 from daimon.core.spaces import Audience, SignedRoomClaim
@@ -201,8 +201,9 @@ class Release:
 
 @dataclass(frozen=True, slots=True)
 class Restriction:
-    """The one rule that holds here for a tool of the operation's server, from every row that
-    may speak for it resolved together (`space_access.resolve_tool_rule`)."""
+    """The one rule that holds here for a tool of the operation's server, under the
+    operation's own key, from every row that may speak for it resolved together
+    (`space_access.server_rules`)."""
 
     tool_key: str
     rule: RuleValue
@@ -430,23 +431,21 @@ def _effective_room(caller: CallPlace) -> str | None:
 async def _restrictions(
     session: AsyncSession, place: Place, spaces_now: Spaces, operation: Operation
 ) -> tuple[Restriction, ...]:
-    """The rule of each tool of the operation's server at `place`, from every row that may
-    speak for it there (`space_access.rule_sources`, and the operation's agent's own rows that
-    no Space holds yet). Each tool is resolved over all of them at once, cleared and allowing
-    rows included, so a renamed tool's new row hides its old one before anything is dropped;
-    the resolver keeps the server's rows only."""
+    """The rule of each tool of the operation's server at `place`, under the operation's own
+    key, from every row that may speak for it there (`space_access.rule_sources`, and the
+    operation's agent's own rows that no Space holds yet), resolved by the server's address
+    (`space_access.server_rules`)."""
     rows = await rule_rows(
         session,
         tenant_id=place.tenant_id,
         spaces=rule_sources(place, spaces_now),
         agent=operation.agent,
     )
-    url = operation.server_url
-    found = (
-        (key, resolve_tool_rule(place, spaces_now, rules=rows, tool_key=key, server_url=url))
-        for key in sorted({current_tool_key(r.tool_key) for r in rows})
+    found = server_rules(place, spaces_now, rules=rows, server_url=operation.server_url)
+    return tuple(
+        Restriction(f"{operation.server}/{tool}", rule.rule, rule.scope)
+        for tool, rule in sorted(found.items())
     )
-    return tuple(Restriction(key, rule.rule, rule.scope) for key, rule in found if rule is not None)
 
 
 def _open_spaces(facts: dict[str, Any], found: Audience) -> tuple[OpenSpace, ...]:
