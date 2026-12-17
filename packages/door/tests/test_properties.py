@@ -19,7 +19,7 @@ import sys
 import uuid
 from collections.abc import Callable
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, NoReturn, get_args
+from typing import Any, NamedTuple, NoReturn, get_args
 
 import jwt
 import pytest
@@ -186,38 +186,57 @@ def identity_of(token: str, *, now: float = NOW, method: str = TOOL_CALL) -> Ide
     return asyncio.run(door(now=now).token(token, method))
 
 
-def refusal(run: Callable[[], object]) -> tuple[Stage, Code]:
-    """The stage and code `run` is refused with; a request it returns is awaited."""
-    with pytest.raises(Refused) as refused:
-        result = run()
-        if inspect.iscoroutine(result):
-            asyncio.run(result)
-    return refused.value.stage, refused.value.code
-
-
-class Kept:
-    """A store that records what `Door` asks it to keep."""
+class Recorded:
+    """A spent-id store that records each id `Door` keeps, and refuses one it already kept."""
 
     def __init__(self) -> None:
-        self.asked: list[tuple[str, int]] = []
+        self.kept: list[tuple[str, int]] = []
 
     async def spend(self, token_id: str, retain_until: int) -> bool:
-        self.asked.append((token_id, retain_until))
+        if any(token_id == kept for kept, _ in self.kept):
+            return False
+        self.kept.append((token_id, retain_until))
         return True
 
 
+class Refusal(NamedTuple):
+    """What a refused request ends in: section 4's stage and code, whether trying again may help,
+    and how many token ids the door kept while refusing it."""
+
+    stage: Stage
+    code: Code
+    retryable: bool
+    spent: int
+
+
+def refused(code: Code, *, spent: int = 0, retryable: bool = False) -> Refusal:
+    """The refusal section 4 gives `code`, with `spent` ids kept: 0 for a refused token, 1 when
+    the token passed and a later step refused the request."""
+    return Refusal(STAGES[code], code, retryable, spent)
+
+
 Send = Callable[[Door], object]
-"""A request sent through a door: `Door.call`'s result, or `Door.token`'s or `Door.erasure`'s to
-await."""
+"""A request sent through a door: `Door.call`'s result, or a request to await."""
 
 
-def unspent_refusal(send: Send) -> tuple[Stage, Code]:
-    """The refusal of `send` through a door whose store records every id it is asked to spend,
-    with nothing spent."""
-    kept = Kept()
-    refused = refusal(lambda: send(door(kept)))
-    assert kept.asked == [], "nothing spent"
-    return refused
+def sent(
+    send: Send,
+    *,
+    store: Recorded | None = None,
+    keys: str | list[Any] | None = None,
+    now: float = NOW,
+) -> Refusal:
+    """`send` through a door on `store` (a fresh one when None) at `now`: its refusal, and the
+    ids the store kept for it. A request that is not refused fails here."""
+    store = store or Recorded()
+    before = len(store.kept)
+    through = door(store, keys, now=now)
+    with pytest.raises(Refused) as caught:
+        result = send(through)
+        if inspect.iscoroutine(result):
+            asyncio.run(result)
+    refusal = caught.value
+    return Refusal(refusal.stage, refusal.code, refusal.retryable, len(store.kept) - before)
 
 
 def on_mcp(token: object, method: object = TOOL_CALL) -> Send:
@@ -228,6 +247,23 @@ def on_mcp(token: object, method: object = TOOL_CALL) -> Send:
 def on_erasure(token: object, body: object = ERASE_BODY) -> Send:
     """`token` on an erasure request with `body`."""
     return lambda d: d.erasure(token, body)
+
+
+def on_call(token: str, params: dict[str, Any]) -> Send:
+    """A `tools/call` as a server handles it: `token` checked, then `params` with the identity
+    the door returned for this request."""
+
+    async def send(d: Door) -> Call:
+        return d.call(await d.token(token, TOOL_CALL), params)
+
+    return send
+
+
+def calling(text: str, tool: str = "records_search", **params: Any) -> Send:
+    """A call of `tool` whose token signs the document `text`, sent with it as Daimon sends it;
+    `meta` adds to its `_meta`, other `params` are the call's own."""
+    meta = {"daimon/audience": text, **params.pop("meta", {})}
+    return on_call(sign(text), {"name": tool, "_meta": meta, **params})
 
 
 def wire(**change: Any) -> dict[str, Any]:
@@ -260,17 +296,12 @@ def card(arguments: str = "{}", *, tool: str = "records_add", server: str = NAME
     return text_of(wire(operation={"kind": "card_write", "id": "p-1", "op": op}))
 
 
-def run_tool(
-    text: str, tool: str = "records_search", ran: list[str] | None = None, **params: Any
-) -> tuple[Call, list[str]]:
-    """The call sent as Daimon sends it, with `text` as its signed document, through `Door.call`
-    to a server that runs the tool it names only when the call is verified: the verified call
-    and the tools that ran, recorded in `ran` when given, so a refusal leaves its record."""
-    ran = [] if ran is None else ran
-    meta = {"daimon/audience": text, **params.pop("meta", {})}
-    call = door().call(identity_of(sign(text)), {"name": tool, "_meta": meta, **params})
-    ran.append(call.tool)
-    return call, ran
+def run_tool(text: str, tool: str = "records_search", **params: Any) -> tuple[Call, list[str]]:
+    """The call sent as Daimon sends it (`calling`) to a server that runs the tool it names only
+    when the call is verified: the verified call and the tools that ran."""
+    call = run(calling(text, tool, **params))
+    assert isinstance(call, Call)
+    return call, [call.tool]
 
 
 # --- the token -------------------------------------------------------------------------------
@@ -285,7 +316,8 @@ def test_a_token_changed_in_any_byte_is_never_accepted(data: st.DataObject) -> N
     raw = bytearray(base64.urlsafe_b64decode(parts[which] + "=" * (-len(parts[which]) % 4)))
     raw[data.draw(st.integers(0, len(raw) - 1))] ^= data.draw(st.integers(1, 255))
     parts[which] = b64(bytes(raw))
-    assert refusal(lambda: identity_of(".".join(parts)))[0] == "door"
+    refusal = sent(on_mcp(".".join(parts)))
+    assert (refusal.stage, refusal.retryable, refusal.spent) == ("door", False, 0)
 
 
 ANY_CHARACTER = st.characters(exclude_categories=()) | st.characters(categories=["Cs"])
@@ -323,8 +355,8 @@ def test_any_credential_is_verified_or_refused_at_the_door_never_another_error(t
     or a bearer header with any string. Always tried too: `NESTED_TOKENS`."""
     try:
         identity_of(text)
-    except Refused as refused:
-        assert refused.stage == "door", refused.code
+    except Refused as caught:
+        assert caught.stage == "door", caught.code
 
 
 @given(at=st.integers(0), character=ANY_CHARACTER)
@@ -337,7 +369,8 @@ def test_a_token_with_one_character_replaced_is_refused_at_the_door(
     at %= len(token)
     assume(character != token[at])
     changed = token[:at] + character + token[at + 1 :]
-    assert refusal(lambda: identity_of(changed))[0] == "door"
+    refusal = sent(on_mcp(changed))
+    assert (refusal.stage, refusal.retryable, refusal.spent) == ("door", False, 0)
 
 
 TOKEN_RULES: dict[str, tuple[Callable[[], str], Code]] = {
@@ -441,7 +474,7 @@ TOKEN_RULES: dict[str, tuple[Callable[[], str], Code]] = {
 def test_a_token_that_breaks_one_rule_is_refused_at_the_door_with_its_code(
     token: Callable[[], str], code: Code
 ) -> None:
-    assert unspent_refusal(on_mcp(token())) == ("door", code), "refused at the door"
+    assert sent(on_mcp(token())) == refused(code), "refused at the door, nothing spent"
 
 
 ROUTE_CLAIMS = ("iss", "aud", "iat", "exp", "jti", "ws")
@@ -493,7 +526,7 @@ def test_the_two_routes_accept_only_their_own_claim_sets(
     send = (
         on_mcp(sign(**change)) if route == "mcp" else on_erasure(sign_erasure(ERASE_BODY, **change))
     )
-    assert unspent_refusal(send) == ("door", code)
+    assert sent(send) == refused(code)
 
 
 def test_a_token_lives_at_most_the_120_seconds_daimon_signs() -> None:
@@ -530,11 +563,10 @@ def test_only_a_tool_call_token_signs_a_document(method: str) -> None:
     `Door.token` refuses any other method whose token signs a document, even a null one, before
     its id is spent: the same token is then accepted on its own `tools/call`."""
     assert identity_of(sign(), method=method).document_sha is None, "a handshake signs nothing"
-    null = sign(aud_sha=None)
-    assert refusal(lambda: identity_of(null, method=method)) == ("door", "bad_token"), "null"
-    one, signed = door(MemorySpentIds(lambda: NOW)), sign(TEXT)
-    assert refusal(lambda: one.token(signed, method)) == ("door", "bad_token")
-    assert asyncio.run(one.token(signed, TOOL_CALL)).document_sha == digest(TEXT), (
+    assert sent(on_mcp(sign(aud_sha=None), method)) == refused("bad_token"), "null"
+    store, signed = Recorded(), sign(TEXT)
+    assert sent(on_mcp(signed, method), store=store) == refused("bad_token")
+    assert asyncio.run(door(store).token(signed, TOOL_CALL)).document_sha == digest(TEXT), (
         "its id was not spent: its own tools/call is accepted"
     )
 
@@ -550,14 +582,9 @@ def test_a_rotation_holds_both_keys_and_dropping_the_old_one_refuses_its_tokens(
     for key in (KEY, OTHER):
         assert asyncio.run(door(keys=both).token(sign(key=key), TOOL_CALL)).issuer == "daimon"
     crossed = sign(key=OTHER, headers={"kid": KID})
-    assert refusal(lambda: door(keys=both).token(crossed, TOOL_CALL)) == ("door", "bad_token"), (
-        "signed by the other held key"
-    )
-    token = sign(key=OTHER)
-    assert refusal(lambda: door(keys=[KEY.public_key()]).token(token, TOOL_CALL)) == (
-        "door",
-        "unknown_key",
-    ), "the dropped key's tokens are refused"
+    assert sent(on_mcp(crossed), keys=both) == refused("bad_token"), "the other held key's"
+    dropped = sent(on_mcp(sign(key=OTHER)), keys=[KEY.public_key()])
+    assert dropped == refused("unknown_key"), "the dropped key's tokens are refused"
     assert asyncio.run(door(keys=[KEY.public_key()] * 2).token(sign(), TOOL_CALL)).token_id
     monkeypatch.setattr(_door, "key_id", lambda key: "one-kid")
     with pytest.raises(ValueError, match="one key id"):
@@ -626,10 +653,7 @@ def test_the_keys_are_read_in_each_form_daimon_prints_them(keys: Any) -> None:
     assert asyncio.run(door(keys=keys).token(sign(), TOOL_CALL)).token_id
     labelled = json.dumps([{**JWK, "kid": "admin-label"}])
     by_label = sign(headers={"kid": "admin-label"})
-    labelled_door = door(keys=labelled)
-    assert refusal(lambda: labelled_door.token(by_label, TOOL_CALL)) == ("door", "unknown_key"), (
-        "a label is no key"
-    )
+    assert sent(on_mcp(by_label), keys=labelled) == refused("unknown_key"), "a label is no key"
 
 
 @pytest.mark.parametrize("keys", NOT_KEYS.values(), ids=NOT_KEYS.keys())
@@ -711,24 +735,21 @@ def test_a_spent_id_is_kept_until_the_last_second_its_token_is_accepted_and_no_l
     its `iat` to `LEEWAY` seconds after its `exp`, and refused as expired outside. Its id is kept
     until exactly the last second it is accepted: accepted then, refused one second later."""
     token = sign(iat=NOW, exp=NOW + lifetime, jti="t")
-    kept = Kept()
+    store = Recorded()
     try:
-        asyncio.run(door(kept, now=NOW + at).token(token, TOOL_CALL))
-    except Refused as refused:
-        assert refused.code == "expired", refused.code
+        asyncio.run(door(store, now=NOW + at).token(token, TOOL_CALL))
+    except Refused as caught:
+        assert caught.code == "expired", caught.code
         assert not -LEEWAY <= at <= lifetime + LEEWAY, "refused only outside its time"
         return
     assert -LEEWAY <= at <= lifetime + LEEWAY, "accepted only inside its time"
-    ((_, retain_until),) = kept.asked
+    ((_, retain_until),) = store.kept
     assert retain_until == NOW + lifetime + LEEWAY, "kept until the last second it is accepted"
     for now in (retain_until, NOW - LEEWAY):
-        assert asyncio.run(door(Kept(), now=now).token(token, TOOL_CALL)).token_id == "t", now
+        assert asyncio.run(door(Recorded(), now=now).token(token, TOOL_CALL)).token_id == "t", now
     # One second later it is expired, so the id may go; so is a fraction of a second outside.
     for now in (retain_until + 1, retain_until + 0.001, NOW - LEEWAY - 0.001):
-        assert refusal(lambda now=now: door(Kept(), now=now).token(token, TOOL_CALL)) == (
-            "door",
-            "expired",
-        ), now
+        assert sent(on_mcp(token), now=now) == refused("expired"), now
 
 
 def test_the_memory_store_forgets_an_id_only_after_its_retain_until() -> None:
@@ -764,7 +785,7 @@ def test_a_refused_token_spends_no_id(send: Send, code: Code) -> None:
     """Section 2: every token check of either route runs before the id is spent, the request's
     method included, and a method that is not a plain string is refused before anything. Each
     refusal of `TOKEN_RULES`, `CLAIM_SETS` and `ENTRY` is checked to spend nothing as well."""
-    assert unspent_refusal(send) == ("door", code)
+    assert sent(send) == refused(code)
 
 
 def test_a_store_or_clock_that_fails_is_the_servers_error_never_a_refusal() -> None:
@@ -783,7 +804,7 @@ def test_a_store_or_clock_that_fails_is_the_servers_error_never_a_refusal() -> N
         NAME,
         [KEY.public_key()],
         workspace=WORKSPACE,
-        spent=Kept(),
+        spent=Recorded(),
         reads=READS,
         writes=WRITES,
         clock=stopped,
@@ -799,35 +820,61 @@ def test_a_store_or_clock_that_fails_is_the_servers_error_never_a_refusal() -> N
 def test_a_spent_id_is_shared_by_the_mcp_and_erasure_routes(erasure_first: bool) -> None:
     """Section 2: both routes accept each token id once, from one store, whichever route and
     whichever door on that store spends it first."""
-    shared = MemorySpentIds(lambda: NOW)
-    erasures, calls = door(shared), door(shared)
-    erase, call = (
-        lambda: erasures.erasure(sign_erasure(ERASE_BODY, jti="one"), ERASE_BODY),
-        lambda: calls.token(sign(jti="one"), TOOL_CALL),
-    )
+    shared = Recorded()
+    erase, call = on_erasure(sign_erasure(ERASE_BODY, jti="one")), on_mcp(sign(jti="one"))
     first, second = (erase, call) if erasure_first else (call, erase)
-    asyncio.run(first())
-    assert refusal(second) == ("door", "already_used")
+    asyncio.run(first(door(shared)))  # type: ignore[arg-type]
+    assert sent(second, store=shared) == refused("already_used"), "another door, the same store"
 
 
-def test_a_refused_call_or_erasure_body_leaves_its_token_spent() -> None:
+def _tampered(token: str) -> Send:
+    """`token`'s call with its document changed by a space after it was signed."""
+    return on_call(token, {"name": "records_search", "_meta": {"daimon/audience": TEXT + " "}})
+
+
+NO_ID = erase_body(request_id=ABSENT)
+CARD = card()
+SPENT_THEN_REFUSED: dict[str, tuple[Callable[[], str], Callable[[str], Send], Code]] = {
+    "document": (lambda: sign(TEXT), _tampered, "document_not_signed"),
+    "unapproved-write": (
+        lambda: sign(TEXT),
+        lambda token: on_call(token, {"name": "records_add", "_meta": {"daimon/audience": TEXT}}),
+        "needs_a_card",
+    ),
+    "different-arguments": (
+        lambda: sign(CARD),
+        lambda token: on_call(
+            token,
+            {"name": "records_add", "_meta": {"daimon/audience": CARD, "daimon/arguments": "{ }"}},
+        ),
+        "different_call",
+    ),
+    "erasure-body": (
+        lambda: sign_erasure(ERASE_BODY),
+        lambda token: on_erasure(token, ERASE_BODY + b" "),
+        "erasure_body_differs",
+    ),
+    "erasure-request": (
+        lambda: sign_erasure(NO_ID),
+        lambda token: on_erasure(token, NO_ID),
+        "erasure_malformed",
+    ),
+}
+"""A request whose token passes and whose call, approval or erasure body is then refused."""
+
+
+@pytest.mark.parametrize(
+    ("token", "request_with", "code"), SPENT_THEN_REFUSED.values(), ids=SPENT_THEN_REFUSED.keys()
+)
+def test_a_refused_call_or_erasure_body_leaves_its_token_spent(
+    token: Callable[[], str], request_with: Callable[[str], Send], code: Code
+) -> None:
     """Section 2: the id is spent once every token check passed. A call, document, approval or
-    erasure body refused after that leaves it spent: the same token sent again is refused."""
-    one = door()
-    token = sign(TEXT)
-    identity = asyncio.run(one.token(token, TOOL_CALL))
-    tampered = {"name": "records_search", "_meta": {"daimon/audience": TEXT + " "}}
-    assert refusal(lambda: one.call(identity, tampered)) == ("document", "document_not_signed")
-    assert refusal(lambda: one.token(token, TOOL_CALL)) == ("door", "already_used")
-    no_id = erase_body(request_id=ABSENT)
-    for signed, sent, code in (
-        (ERASE_BODY, ERASE_BODY + b" ", "erasure_body_differs"),
-        (no_id, no_id, "erasure_malformed"),
-    ):
-        erasure = sign_erasure(signed)
-        assert refusal(lambda e=erasure, b=sent: one.erasure(e, b)) == ("door", code)
-        again = refusal(lambda e=erasure, b=signed: one.erasure(e, b))
-        assert again == ("door", "already_used"), code
+    erasure body refused after that leaves it spent: the same request sent again is refused as
+    already used, and keeps nothing more."""
+    store, signed = Recorded(), token()
+    assert sent(request_with(signed), store=store) == refused(code, spent=1)
+    assert sent(request_with(signed), store=store) == refused("already_used"), "sent again"
 
 
 async def _spent_then(d: Door, token: str) -> object:
@@ -837,8 +884,8 @@ async def _spent_then(d: Door, token: str) -> object:
 
 
 def _call(text: str | None, params: dict[str, Any]) -> Send:
-    """A call whose token signs `text`, sent with `params`."""
-    return lambda d: d.call(identity_of(sign(text) if text else sign()), params)
+    """A call whose token signs `text` (none when None), sent with `params`."""
+    return on_call(sign(text) if text else sign(), params)
 
 
 def _params(tool: str, document: str) -> dict[str, Any]:
@@ -848,52 +895,58 @@ def _params(tool: str, document: str) -> dict[str, Any]:
 
 UNREADABLE_OTHER = text_of(wire(server="x", place={"outcome": "unreadable", "retryable": True}))
 CARD_ON_A_READ = text_of(wire(operation={"kind": "card_write", "id": "p", "op": "A" * 43}))
-FIRST_FAILED: dict[str, tuple[Send, Code]] = {
+FIRST_FAILED: dict[str, tuple[Send, Code, int]] = {
     # The token: its key, then its route, then its claims, its time, its lifetime, its
     # workspace and its one use, in that order.
-    "key-before-issuer": (on_mcp(sign(key=OTHER, iss="x")), "unknown_key"),
-    "route-before-time": (on_mcp(sign(purpose="erasure", iat=NOW - 300)), "other_route"),
+    "key-before-issuer": (on_mcp(sign(key=OTHER, iss="x")), "unknown_key", 0),
+    "route-before-time": (on_mcp(sign(purpose="erasure", iat=NOW - 300)), "other_route", 0),
     "method-before-time": (
         on_mcp(sign(TEXT, iat=NOW - 200, exp=NOW - 100), "tools/list"),
         "bad_token",
+        0,
     ),
-    "time-before-lifetime": (on_mcp(sign(iat=NOW - 1000, exp=NOW - 500)), "expired"),
-    "lifetime-before-workspace": (on_mcp(sign(exp=NOW + 121, ws="other")), "lives_too_long"),
+    "time-before-lifetime": (on_mcp(sign(iat=NOW - 1000, exp=NOW - 500)), "expired", 0),
+    "lifetime-before-workspace": (on_mcp(sign(exp=NOW + 121, ws="other")), "lives_too_long", 0),
     "workspace-before-use": (
         lambda d: _spent_then(d, sign(jti="t", ws="other")),
         "other_workspace",
+        1,
     ),
     # The erasure request: its token before its body, its digest before its reading.
     "erasure-token-before-body": (
         on_erasure(sign_erasure(ERASE_BODY, exp=NOW + 121), ERASE_BODY + b" "),
         "lives_too_long",
+        0,
     ),
     "erasure-digest-before-reading": (
         on_erasure(sign_erasure(ERASE_BODY), b"not json"),
         "erasure_body_differs",
+        1,
     ),
     # The call: its shape, then its document, its server, its place, its tool, its operation
     # and its approval.
-    "shape-before-document": (_call(None, {"_meta": None}), "bad_call"),
-    "hash-before-document": (_call(None, {"name": "records_search"}), "no_document"),
-    "signature-before-version": (_call(TEXT, _params("x", VERSION_1)), "document_not_signed"),
+    "shape-before-document": (_call(None, {"_meta": None}), "bad_call", 1),
+    "hash-before-document": (_call(None, {"name": "records_search"}), "no_document", 1),
+    "signature-before-version": (_call(TEXT, _params("x", VERSION_1)), "document_not_signed", 1),
     "server-before-place": (
         _call(UNREADABLE_OTHER, _params("x", UNREADABLE_OTHER)),
         "other_server",
+        1,
     ),
     "operation-before-approval": (
         _call(CARD_ON_A_READ, _params("records_search", CARD_ON_A_READ)),
         "wrong_operation",
+        1,
     ),
 }
 
 
-@pytest.mark.parametrize(("send", "code"), FIRST_FAILED.values(), ids=FIRST_FAILED.keys())
-def test_the_first_failed_check_decides_the_refusal(send: Send, code: Code) -> None:
+@pytest.mark.parametrize(("send", "code", "spent"), FIRST_FAILED.values(), ids=FIRST_FAILED.keys())
+def test_the_first_failed_check_decides_the_refusal(send: Send, code: Code, spent: int) -> None:
     """Sections 2, 4 and 8: each request breaks two checks of successive steps, and the
     refusal is the first step's. (The place, tool and operation steps are crossed in full by
     `test_an_operation_runs_only_on_its_registered_kind_of_tool_and_never_unreadable`.)"""
-    assert refusal(lambda: send(door())) == (STAGES[code], code)
+    assert sent(send) == refused(code, spent=spent)
 
 
 class _Text(str):
@@ -937,7 +990,7 @@ def test_invalid_entry_values_are_refused_without_another_exception(send: Send, 
     """The input shapes a server can get wrong, each refused with its step's code before
     anything is verified or spent: a credential or method that is not a plain string, an
     erasure body that is not bytes, and a call without an identity and a params mapping."""
-    assert unspent_refusal(send) == (STAGES[code], code)
+    assert sent(send) == refused(code)
 
 
 # --- the document at the call ------------------------------------------------------------------
@@ -975,33 +1028,24 @@ def test_a_signed_document_that_breaks_the_contract_never_reaches_a_tool(
     JSON type. Even signed, such a document is refused at the document stage and runs nothing."""
     document_wire, _ = drawn
     code = data.draw(st.sampled_from(BREAKS))(document_wire, data)
-    ran: list[str] = []
-    with pytest.raises(Refused) as refused:
-        run_tool(text_of(document_wire), ran=ran, arguments={})
-    assert (refused.value.stage, refused.value.code) == ("document", code), "refused"
-    assert ran == [], "no tool ran"
+    assert sent(calling(text_of(document_wire), arguments={})) == refused(code, spent=1)
 
 
 @given(st.data())
 def test_a_document_changed_in_any_character_is_never_read(data: st.DataObject) -> None:
     """Oracle: only the exact string whose hash the token signed is read (section 4)."""
-    identity = identity_of(sign(TEXT))
     at = data.draw(st.integers(0, len(TEXT) - 1))
     other = data.draw(ANY_CHARACTER.filter(lambda c: c != TEXT[at]))
     changed = {"daimon/audience": TEXT[:at] + other + TEXT[at + 1 :]}
-    params = {"name": "records_search", "_meta": changed}
-    assert refusal(lambda: door().call(identity, params)) == (
-        "document",
-        "document_not_signed",
-    ), repr(other)
+    send = on_call(sign(TEXT), {"name": "records_search", "_meta": changed})
+    assert sent(send) == refused("document_not_signed", spent=1), repr(other)
 
 
 def test_the_document_is_hashed_exactly_as_sent_never_as_parsed() -> None:
     """Section 4: the same JSON with spaces is another string, so it was not signed."""
-    identity = identity_of(sign(TEXT))
     spaced = {"daimon/audience": json.dumps(wire(), sort_keys=True)}
-    params = {"name": "records_search", "_meta": spaced}
-    assert refusal(lambda: door().call(identity, params)) == ("document", "document_not_signed")
+    send = on_call(sign(TEXT), {"name": "records_search", "_meta": spaced})
+    assert sent(send) == refused("document_not_signed", spent=1)
 
 
 def _deep(depth: int) -> str:
@@ -1024,8 +1068,8 @@ def test_any_signed_text_as_the_document_reads_or_is_refused_never_another_error
     identity = identity_of(sign(aud_sha=signed))
     try:
         door().call(identity, {"name": "records_search", "_meta": {"daimon/audience": text}})
-    except Refused as refused:
-        assert refused.stage == "document", refused.code
+    except Refused as caught:
+        assert caught.stage == "document", caught.code
 
 
 OFF = {"outcome": "off"}
@@ -1059,9 +1103,8 @@ def test_a_tool_call_needs_the_signed_version_2_document_for_this_server(
     token: Callable[[], str], meta: dict[str, Any], code: Code
 ) -> None:
     """Section 4: a tool call without a signed document is refused, never read as anything."""
-    identity = identity_of(token())
     params = {"name": "records_search", "arguments": {}, "_meta": meta}
-    assert refusal(lambda: door().call(identity, params)) == ("document", code)
+    assert sent(on_call(token(), params)) == refused(code, spent=1)
 
 
 # --- the operation and the place at the call ---------------------------------------------------
@@ -1077,18 +1120,18 @@ PLACES: dict[str, dict[str, Any]] = {
 TOOLS = {"read": "records_search", "write": "records_add", "unknown": "records_drop", "unnamed": ""}
 
 
-def contract_says(operation: str, tool: str, place: str) -> tuple[Stage, Code] | None:
+def contract_says(operation: str, tool: str, place: str) -> Code | None:
     """Sections 3 and 4, in their words and order: an unreadable place refuses the call; a tool
     the server did not register is refused; a read runs only a registered read and a card write
     only a registered write. None: the tool runs."""
     if place.startswith("unreadable"):
-        return "document", "place_unreadable"
+        return "place_unreadable"
     if tool in ("unknown", "unnamed"):
-        return "document", "unknown_tool"
+        return "unknown_tool"
     if operation == "read" and tool == "write":
-        return "approval", "needs_a_card"
+        return "needs_a_card"
     if operation == "card_write" and tool == "read":
-        return "document", "wrong_operation"
+        return "wrong_operation"
     return None
 
 
@@ -1107,10 +1150,9 @@ def test_an_operation_runs_only_on_its_registered_kind_of_tool_and_never_unreada
             call, ran = run_tool(text, name, meta={"daimon/arguments": arguments})
             assert ran == [name] and call.tool == name, case
             continue
-        with pytest.raises(Refused) as refused:
-            run_tool(text, name, meta={"daimon/arguments": arguments})
-        assert (refused.value.stage, refused.value.code) == expected, case
-        assert refused.value.retryable == (place == "unreadable, retryable"), case
+        retryable = place == "unreadable, retryable"
+        send = calling(text, name, meta={"daimon/arguments": arguments})
+        assert sent(send) == refused(expected, spent=1, retryable=retryable), case
 
 
 # --- a card write, at the call -----------------------------------------------------------------
@@ -1138,9 +1180,8 @@ def test_a_card_write_runs_only_for_exactly_this_call_and_only_on_the_signed_arg
     runs = own_call and server == NAME and signed_tool == "records_add"
     meta = {"daimon/arguments": text}
     if not runs:
-        assert refusal(
-            lambda: run_tool(document, "records_add", arguments=given_arguments, meta=meta)
-        ) == ("approval", "different_call")
+        send = calling(document, "records_add", arguments=given_arguments, meta=meta)
+        assert sent(send) == refused("different_call", spent=1)
         return
     call, _ = run_tool(document, "records_add", arguments=given_arguments, meta=meta)
     assert call.arguments == approved, "it runs on the signed string, always"
@@ -1168,10 +1209,8 @@ def test_a_card_write_without_one_approved_json_object_never_runs(
     (Strict JSON inside it: `test_each_signed_json_value_has_one_meaning`.)"""
     meta = {} if given is ABSENT else {"daimon/arguments": given}
     document = card(approved)
-    assert refusal(lambda: run_tool(document, "records_add", arguments={}, meta=meta)) == (
-        "approval",
-        "different_call",
-    )
+    send = calling(document, "records_add", arguments={}, meta=meta)
+    assert sent(send) == refused("different_call", spent=1)
 
 
 # --- the call itself -----------------------------------------------------------------------------
@@ -1196,14 +1235,15 @@ def test_any_call_params_are_checked_or_refused_never_another_error(params: dict
     identity = identity_of(sign(TEXT))
     try:
         door().call(identity, params)
-    except Refused as refused:
-        assert refused.stage in ("document", "approval"), refused.code
+    except Refused as caught:
+        assert caught.stage in ("document", "approval"), caught.code
 
 
 CYCLE: dict[str, object] = {}
 CYCLE["self"] = CYCLE
 NO_CALL: dict[str, dict[str, Any]] = {
     "no-name": {"arguments": {}},
+    "name-number": {"name": 7, "arguments": {}},
     "arguments-list": {"name": "records_search", "arguments": [1]},
     "arguments-nan": {"name": "records_search", "arguments": {"n": float("nan")}},
     "arguments-number-key": {"name": "records_search", "arguments": {1: "x"}},
@@ -1223,9 +1263,8 @@ NO_CALL: dict[str, dict[str, Any]] = {
 
 @pytest.mark.parametrize("params", NO_CALL.values(), ids=NO_CALL.keys())
 def test_a_call_that_is_no_call_is_refused(params: dict[str, Any]) -> None:
-    identity = identity_of(sign(TEXT))
     call = {"_meta": {"daimon/audience": TEXT}, **params}
-    assert refusal(lambda: door().call(identity, call)) == ("document", "bad_call"), (
+    assert sent(on_call(sign(TEXT), call)) == refused("bad_call", spent=1), (
         "MCP's tools/call is a tool name and an arguments object of JSON"
     )
 
@@ -1275,33 +1314,54 @@ MALFORMED = {
     **({"long-integer": '"k":1' + "0" * LIMIT} if LIMIT else {}),
 }
 """Members of a JSON object with no one meaning, as JSON text."""
-SIGNED_AT: dict[str, tuple[Stage, Code]] = {
-    "header": ("door", "bad_token"),
-    "claims": ("door", "bad_token"),
-    "document": ("document", "document_unreadable"),
-    "arguments": ("approval", "different_call"),
-    "erasure": ("door", "erasure_malformed"),
+SIGNED_AT: dict[str, Refusal] = {
+    "header": refused("bad_token"),
+    "claims": refused("bad_token"),
+    "document": refused("document_unreadable", spent=1),
+    "arguments": refused("different_call", spent=1),
+    "erasure": refused("erasure_malformed", spent=1),
 }
-"""Each signed JSON location, and the refusal of a value read there."""
+"""Each signed JSON location, and the refusal of a value read there: in the token, before its
+id is spent; after it, everywhere else."""
+NO_JTI = json.dumps({k: v for k, v in claims().items() if k != "jti"})
 
 
-def _send_with(location: str, members: str) -> object:
+def _in_place_of(member: str, members: str) -> str:
+    """`members` as the value of `member`, an allowed one, when they are one `"k"` member."""
+    return members.replace('"k":', f'"{member}":') if members.startswith('"k":') else members
+
+
+def _send_with(location: str, members: str) -> Send:
     """A request whose JSON object at `location` holds `members`, signed as Daimon signs it:
-    the token's header or claims, a Space's settings in the document, the approved arguments,
-    or the erasure body (whose other members are ignored)."""
+    the token's header (as its `kid`) or claims (as its `jti`), so that no extra member is what
+    refuses them, a Space's settings in the document, the approved arguments, or the erasure body
+    (whose other members are ignored)."""
     match location:
         case "header":
-            return identity_of(sign_raw(HEADER[:-1] + "," + members + "}", claims()))
+            if members.startswith('"k":'):
+                header = HEADER.replace(f'"kid":"{KID}"', _in_place_of("kid", members))
+            else:
+                header = HEADER[:-1] + "," + members + "}"
+            return on_mcp(sign_raw(header, claims()))
         case "claims":
-            return identity_of(sign_raw(HEADER, json.dumps(claims())[:-1] + "," + members + "}"))
+            payload = NO_JTI[:-1] + "," + _in_place_of("jti", members) + "}"
+            if not members.startswith('"k":'):
+                payload = json.dumps(claims())[:-1] + "," + members + "}"
+            return on_mcp(sign_raw(HEADER, payload))
         case "document":
-            return run_tool(TEXT.replace('"folders":["a"]', members), arguments={})
+            return calling(TEXT.replace('"folders":["a"]', members), arguments={})
         case "arguments":
             text = "{" + members + "}"
-            return run_tool(card(text), "records_add", meta={"daimon/arguments": text})
+            return calling(card(text), "records_add", meta={"daimon/arguments": text})
         case _:
             body = ERASE_BODY[:-1] + b"," + members.encode() + b"}"
-            return asyncio.run(door().erasure(sign_erasure(body), body))
+            return on_erasure(sign_erasure(body), body)
+
+
+def run(send: Send) -> object:
+    """`send` through a fresh door, its answer awaited."""
+    result = send(door())
+    return asyncio.run(result) if inspect.iscoroutine(result) else result
 
 
 @pytest.mark.parametrize("location", SIGNED_AT)
@@ -1310,11 +1370,11 @@ def test_each_signed_json_value_has_one_meaning(location: str, members: str) -> 
     """Section 3's strict JSON, one rule at every signed location: a repeated key, invalid
     syntax, NaN, either infinity, either overflow, an integer longer than the interpreter reads,
     nesting deeper than the reader goes, and an unpaired surrogate in a string or a key are each
-    refused with the code of the field being read. Where the location takes another member,
-    the same member written validly is read."""
-    if location in ("document", "arguments", "erasure"):
-        _send_with(location, '"k":1')
-    assert refusal(lambda: _send_with(location, members)) == SIGNED_AT[location]
+    refused with the code of the field being read. The same member written validly is read
+    (in the token, as a key id or token id)."""
+    valid = {"header": f'"k":"{KID}"', "claims": '"k":"t"'}.get(location, '"k":1')
+    run(_send_with(location, valid))
+    assert sent(_send_with(location, members)) == SIGNED_AT[location]
 
 
 def _gives_up(*_: object, **__: object) -> NoReturn:
@@ -1322,12 +1382,12 @@ def _gives_up(*_: object, **__: object) -> NoReturn:
 
 
 CLAIMS_TEXT = json.dumps(claims())
-GIVES_UP: dict[str, tuple[str, Callable[[], object]]] = {
-    "header": (HEADER, lambda: identity_of(sign_raw(HEADER, CLAIMS_TEXT))),
-    "claims": (CLAIMS_TEXT, lambda: identity_of(sign_raw(HEADER, CLAIMS_TEXT))),
-    "document": (card(), lambda: run_tool(card(), "records_add")),
-    "arguments": ("{}", lambda: run_tool(card(), "records_add", meta={"daimon/arguments": "{}"})),
-    "erasure": (ERASE_BODY.decode(), lambda: door().erasure(sign_erasure(ERASE_BODY), ERASE_BODY)),
+GIVES_UP: dict[str, tuple[str, Send]] = {
+    "header": (HEADER, on_mcp(sign_raw(HEADER, CLAIMS_TEXT))),
+    "claims": (CLAIMS_TEXT, on_mcp(sign_raw(HEADER, CLAIMS_TEXT))),
+    "document": (CARD, calling(CARD, "records_add")),
+    "arguments": ("{}", calling(CARD, "records_add", meta={"daimon/arguments": "{}"})),
+    "erasure": (ERASE_BODY.decode(), on_erasure(ERASE_TOKEN)),
 }
 """At each signed location, the valid text read there, and a request that reads it."""
 
@@ -1347,7 +1407,7 @@ def test_a_signed_string_the_reader_gives_up_on_is_refused_at_its_step(
         return _gives_up() if given == text else loads(given, **options)
 
     monkeypatch.setattr(_json, "json", SimpleNamespace(loads=read))
-    assert refusal(send) == SIGNED_AT[location]
+    assert sent(send) == SIGNED_AT[location]
 
 
 def test_read_arguments_too_deep_to_walk_are_refused_at_the_document_step(
@@ -1363,10 +1423,8 @@ def test_read_arguments_too_deep_to_walk_are_refused_at_the_document_step(
         return _gives_up() if value is arguments else walk(value)
 
     monkeypatch.setattr(_json, "_walk", walk_or_give_up)
-    assert refusal(lambda: run_tool(text_of(wire(place=OFF)), arguments=arguments)) == (
-        "document",
-        "bad_call",
-    )
+    send = calling(text_of(wire(place=OFF)), arguments=arguments)
+    assert sent(send) == refused("bad_call", spent=1)
 
 
 # --- the erasure request -----------------------------------------------------------------------
@@ -1393,12 +1451,12 @@ def test_an_erasure_is_read_only_when_its_token_signs_this_body_and_operation() 
     assert (read.account_id, read.chat_users, read.emails, read.github_ids) == (None, (), (), ())
     preview = erase_body(op="preview")
     assert asyncio.run(door().erasure(sign_erasure(preview, op="preview"), preview)).op == "preview"
-    for token, sent, code in [
+    for token, received, code in [
         (sign_erasure(body), body + b" ", "erasure_body_differs"),
         (sign_erasure(body, body_sha="not a digest"), body, "erasure_body_differs"),
         (sign_erasure(body, op="preview"), body, "erasure_malformed"),
     ]:
-        assert refusal(lambda t=token, s=sent: door().erasure(t, s)) == ("door", code), code
+        assert sent(on_erasure(token, received)) == refused(code, spent=1), code
 
 
 def _chat_users(*users: object) -> bytes:
@@ -1448,10 +1506,7 @@ def test_an_erasure_request_that_does_not_fit_section_8_is_refused(body: bytes) 
     """Section 8: strict UTF-8 JSON, one object, `v` the integer 1, `op` `preview` or `erase`,
     a request id that is not blank, a `person` object, its collections lists, each chat user an
     object with a `platform` and a `user_id`, and every id a string."""
-    assert refusal(lambda: door().erasure(sign_erasure(body), body)) == (
-        "door",
-        "erasure_malformed",
-    )
+    assert sent(on_erasure(sign_erasure(body), body)) == refused("erasure_malformed", spent=1)
 
 
 @given(st.one_of(st.binary(max_size=60), JSON.map(lambda v: json.dumps(v).encode())))
@@ -1459,8 +1514,8 @@ def test_any_signed_erasure_body_reads_or_is_refused_never_another_error(body: b
     """Oracle: section 8 answers a request that does not fit with a 401 (stage `door`)."""
     try:
         erasure = asyncio.run(door().erasure(sign_erasure(body), body))
-    except Refused as refused:
-        assert refused.code == "erasure_malformed", refused.code
+    except Refused as caught:
+        assert caught.code == "erasure_malformed", caught.code
         return
     assert isinstance(erasure, Erasure) and erasure.op == "erase", "an erase, as signed"
     assert erasure.request_id.strip(), "with its request id"
