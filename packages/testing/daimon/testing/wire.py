@@ -2,10 +2,30 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import inspect
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import cast
 
 import httpx
+
+
+def recorded_transport(
+    handler: Callable[[httpx.Request], httpx.Response | Awaitable[httpx.Response]],
+    expected: Iterable[Mapping[str, object]],
+) -> httpx.MockTransport:
+    """Compare each raw outgoing request before the receiver reads its contents."""
+    remaining = iter(expected)
+
+    async def receive(request: httpx.Request) -> httpx.Response:
+        try:
+            recorded = next(remaining)
+        except StopIteration:
+            raise AssertionError("unexpected outgoing request") from None
+        compare_wire(request, recorded)
+        response = handler(request)
+        return await response if inspect.isawaitable(response) else response
+
+    return httpx.MockTransport(receive)
 
 
 def compare_wire(

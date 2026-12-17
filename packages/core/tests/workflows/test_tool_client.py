@@ -22,7 +22,7 @@ from daimon.core.turn.approvals import RuleLookup
 from daimon.core.workflows import tool_client
 from daimon.core.workflows.action_step import NotClaimed, ToolFailed
 from daimon.core.workflows.tool_client import McpToolClient, failure_text
-from daimon.testing.wire import compare_wire
+from daimon.testing.wire import compare_wire, recorded_transport
 
 URL = "https://mcp.example.com/mcp"
 CALL_WIRE = [
@@ -228,7 +228,7 @@ async def test_an_agents_tool_call_keeps_its_complete_upstream_requests(
 
     def session(url: str, token: str | None, **kwargs: Any) -> Any:
         return real_mcp_tool_session(
-            url, token, resolve=public, transport=httpx.MockTransport(upstream), **kwargs
+            url, token, resolve=public, transport=recorded_transport(upstream, CALL_WIRE), **kwargs
         )
 
     monkeypatch.setattr(tool_client, "mcp_tool_session", session)

@@ -442,6 +442,7 @@ async def _send(
             sessions=signed.sessions if signed else None,  # type: ignore[arg-type]
             signer=signed.signer(key) if signed else _PinnedSigner(key),
             beside=beside,
+            expected_wire=[_WIRE[wire_case]],
         ) as client:  # fmt: skip
             response = await client.post(
                 "/mcp-identity/tools",
@@ -848,10 +849,35 @@ async def test_existing_special_calls_keep_their_complete_exchange(
         ALL,
         clock=lambda: _FIXED_NOW,
         signer=_PinnedSigner(_PINNED_KEY),
+        expected_wire=[_SPECIAL_WIRE[case]],
     ) as client:
         response = await _post(client, token, _tool_call())
     assert len(upstream.requests) == 1
     compare_wire(upstream.requests[0], _SPECIAL_WIRE[case], response=response)
+
+
+async def test_malformed_outgoing_token_fails_the_record_before_receiver_parsing(
+    db_session_factory: Sessions,
+) -> None:
+    person = await _person(db_session_factory)
+    token = await _token(db_session_factory, person, RelayBinding("Agent A"))
+    upstream = _Listing(_PINNED_KEY)
+
+    class MalformedSigner(IdentitySigner):
+        def token(self, claims: IdentityClaims, *, now: dt.datetime) -> str:
+            return "malformed-outgoing-token"
+
+    async with _relay(
+        db_session_factory,
+        upstream,
+        _PINNED_KEY,
+        clock=lambda: _FIXED_NOW,
+        signer=MalformedSigner(_PINNED_KEY),
+        expected_wire=[_SPECIAL_WIRE["old credential"]],
+    ) as client:
+        with pytest.raises(AssertionError, match="ordered request headers changed"):
+            await _post(client, token, _LIST)
+    assert upstream.requests == [], "the receiver did not parse the malformed credential"
 
 
 class _MethodPages(_Upstream):
@@ -911,6 +937,7 @@ async def test_other_methods_keep_their_complete_exchange(
             bearers=_BEARERS,
             clock=lambda: _FIXED_NOW,
             signer=_PinnedSigner(_PINNED_KEY),
+            expected_wire=[_METHOD_WIRE[f"{receiver}:{name}"] for name, _ in _METHOD_BODIES],
         ) as client:
             responses = [
                 await client.post(
@@ -986,20 +1013,6 @@ _LISTED = {
 }
 
 
-class _PinnedListing(_Listing):
-    def handle(self, request: httpx.Request) -> httpx.Response:
-        self.requests.append(request)
-        claims = pyjwt.decode(
-            request.headers["authorization"].removeprefix("Bearer "),
-            self.key.public_key(),
-            algorithms=["EdDSA"],
-            audience=SERVER.audience,
-            options={"verify_exp": False},
-        )
-        tools = [{"name": "search"}, *([{"name": "shared_find"}] if "sub" in claims else [])]
-        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}})
-
-
 @pytest.mark.parametrize("turn", list(_LISTED))
 async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
     committing_sessionmaker: Sessions, turn: str, fixed_row_ids: None
@@ -1015,7 +1028,13 @@ async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
     grant = "g-new" if turn == "a person's message" else "g-wake"
     token = await _token(factory, person, RelayBinding("Agent A", mapping_id, grant=grant))
     key = _PINNED_KEY
-    upstream = _PinnedListing(key)
+    upstream = _Listing(key)
+
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            return _FIXED_NOW
+
     looked = asyncio.Event()
     original = relay_module.session_turn
 
@@ -1027,6 +1046,7 @@ async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
 
     with (
         patch.object(relay_module, "session_turn", observed),
+        patch.object(pyjwt.api_jwt, "datetime", Clock),
         structlog.testing.capture_logs() as logs,
     ):
         async with _relay(
@@ -1036,6 +1056,7 @@ async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
             turn_wait=SLOW,
             clock=lambda: _FIXED_NOW,
             signer=_PinnedSigner(key),
+            expected_wire=[_SPECIAL_WIRE[f"pending:{turn}"]],
         ) as client:
             listing = asyncio.create_task(_post(client, token, _LIST))
             await asyncio.wait_for(looked.wait(), 1)
@@ -1045,6 +1066,7 @@ async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
                 await _continuation(factory, person, thread="thr-1", mapping_id=mapping_id)
             response = await listing
     assert response.status_code == 200, "answered once the turn holds the session"
+    assert len(upstream.requests) == 1, "exactly one pending listing reached the receiver"
     compare_wire(upstream.requests[0], _SPECIAL_WIRE[f"pending:{turn}"], response=response)
     assert upstream.requests[0].content == (
         b'{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}'

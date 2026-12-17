@@ -56,7 +56,7 @@ from daimon.core.turn.mcp_context import (
 )
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.ma_models import ma_agent, ma_environment
-from daimon.testing.wire import compare_wire
+from daimon.testing.wire import compare_wire, recorded_transport
 from pydantic import JsonValue, PostgresDsn, SecretStr
 
 URL = "https://context.example.com/mcp"
@@ -197,6 +197,7 @@ def _rig(
     loader: Loader | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     memo: ContextMemo | None = None,
+    expected_wire: list[dict[str, object]] | None = None,
     **settings: object,
 ) -> Rig:
     server = server or FakeServer()
@@ -206,7 +207,12 @@ def _rig(
         McpContextSettings.model_validate({"enabled": True, **settings}),
         credentials=loader,
         id_key=KEY,
-        transport=transport or httpx.MockTransport(server.handle),
+        transport=transport
+        or (
+            recorded_transport(server.handle, expected_wire)
+            if expected_wire is not None
+            else httpx.MockTransport(server.handle)
+        ),
         memo=memo,
     )
     assert fetch is not None, "an enabled setting builds a fetch"
@@ -330,7 +336,7 @@ def test_expiring_forgets_the_least_recently_used_past_its_size() -> None:
 
 
 async def test_a_new_server_is_looked_up_in_the_background_then_asked() -> None:
-    rig = _rig()
+    rig = _rig(expected_wire=CONTEXT_WIRE)
 
     with patch("daimon.core.turn.mcp_context.uuid.uuid4", return_value=uuid.UUID(int=1)):
         assert await rig.ask() == "", "the first turn does not wait for the lookup"

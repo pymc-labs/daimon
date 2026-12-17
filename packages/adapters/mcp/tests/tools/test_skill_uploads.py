@@ -13,8 +13,9 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import anthropic
 import httpx
@@ -32,6 +33,7 @@ from daimon.adapters.mcp.tools.skill_uploads import (
     AddSkillResult,
     _add_skill_impl,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.core import mcp_identity
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.config import SignedIdentityServer
 from daimon.core.defaults.metadata import tenant_scoped_display_title
@@ -60,6 +62,7 @@ from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.mcp_skills import SkillsServer, skill_md
 from daimon.testing.settings_mock import mock_settings
+from daimon.testing.wire import compare_wire
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import (
     FakeMAState,
@@ -74,6 +77,8 @@ from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ..test_identity_relay_callers import fixed_row_ids
 
 ROOM = "111111111111111111"
 USER = "444444444444444444"
@@ -231,9 +236,10 @@ async def _chat_turn(
     live: bool = True,
     responder: str = "agent_helper",
     channel: str | None = None,
+    now: datetime | None = None,
 ) -> tuple[AuthIdentity, str]:
     """A Discord chat turn in ROOM: its caller and verified origin, with a live session."""
-    now = datetime.now(UTC)
+    now = now or datetime.now(UTC)
     async with world.runtime.session_factory.begin() as session:
         origin = await create_origin(
             session,
@@ -1442,6 +1448,13 @@ async def test_a_repo_skill_uses_the_agents_app_grant_for_an_admin(
 
 
 _MCP_URL = "https://skills.example.com/mcp"
+SIGNED_SKILL_WIRE = [
+    json.loads(line)
+    for line in Path(__file__)
+    .parent.parent.joinpath("signed_skill_fetch_wire.jsonl")
+    .read_text()
+    .splitlines()
+]
 
 
 async def _mcp_world(
@@ -1608,11 +1621,13 @@ async def test_a_server_that_signs_people_in_is_not_read(
     assert server.requests == [], "the server is not asked"
 
 
+@pytest.mark.usefixtures(fixed_row_ids.__name__)
 async def test_a_relay_server_is_asked_for_the_person_and_the_channel(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Behind the identity relay, the signed token names who asked and where."""
-    key = Ed25519PrivateKey.generate()
+    key = Ed25519PrivateKey.from_private_bytes(b"\x01" * 32)
     pem = key.private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
     ).decode()
@@ -1626,20 +1641,38 @@ async def test_a_relay_server_is_asked_for_the_person_and_the_channel(
     world, server = await _mcp_world(
         db_session_factory, monkeypatch, url=relay_url(public_url, "tickets"), token=None
     )
+    server.expected_wire = SIGNED_SKILL_WIRE
     settings = world.runtime.settings
     settings.mcp.public_url = public_url
     settings.mcp_identity.signing_key = SecretStr(pem)
     settings.mcp_identity.servers = [tickets]
-    auth, origin = await _chat_turn(world, channel=ROOM)
+    fixed_now = datetime(2027, 1, 1, tzinfo=UTC)
+    auth, origin = await _chat_turn(world, channel=ROOM, now=fixed_now)
 
-    await _mcp_add(world, auth, origin, "triage")
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed_now
+
+    with (
+        patch.object(skill_uploads, "datetime", Clock),
+        patch.object(jwt.api_jwt, "datetime", Clock),
+        patch.object(mcp_identity.uuid, "uuid4", return_value=uuid.UUID(int=42)),
+    ):
+        await _mcp_add(world, auth, origin, "triage")
+    assert len(server.raw_requests) == len(SIGNED_SKILL_WIRE), "the complete signed fetch"
+    for request, response, recorded in zip(
+        server.raw_requests, server.raw_responses, SIGNED_SKILL_WIRE, strict=True
+    ):
+        compare_wire(request, recorded, response=response)
 
     authorizations = [request.headers["authorization"] for request in server.raw_requests]
     assert len(authorizations) == len(server.requests) == 4 and len(set(authorizations)) == 1, (
         "one signed token is reused through discovery, listing and resource reads"
     )
     token = authorizations[0].removeprefix("Bearer ")
-    claims = jwt.decode(token, key.public_key(), algorithms=["EdDSA"], audience="tickets")
+    with patch.object(jwt.api_jwt, "datetime", Clock):
+        claims = jwt.decode(token, key.public_key(), algorithms=["EdDSA"], audience="tickets")
     assert claims["sub"] == f"discord:{USER}", "the token names the person asking"
     assert claims["channel"] == ROOM, "and the channel they asked in"
     assert claims["agent"] == str(

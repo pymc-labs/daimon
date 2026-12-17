@@ -48,6 +48,7 @@ def _server() -> SkillsServer:
 async def test_a_skill_is_found_by_name_or_uri_and_every_file_verified(skill: str) -> None:
     """The listing is walked, then each manifest file read once and checked."""
     server = _server()
+    server.expected_wire = RAW_FETCH
 
     with patch.object(uuid, "uuid4", side_effect=[uuid.UUID(int=n) for n in range(1, 7)]):
         async with server.client() as http:
