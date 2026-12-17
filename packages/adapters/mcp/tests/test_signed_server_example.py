@@ -109,11 +109,11 @@ def _plain(fixture: dict[str, Any]) -> tuple[ModuleType, Ran]:
     vars(module).update(
         NAME=fixture["server_name"],
         WORKSPACE=fixture["workspace"],
-        TOOLS={
-            "records_search": (read, kinds["records_search"], {}),
-            "records_add": (writing("records_add"), kinds["records_add"], {}),
-            "records_share": (writing("records_share"), kinds["records_share"], {}),
-        },
+        TOOLS=(
+            ("records_search", read, kinds["records_search"], {}),
+            ("records_add", writing("records_add"), kinds["records_add"], {}),
+            ("records_share", writing("records_share"), kinds["records_share"], {}),
+        ),
         NOTES=list(NOTES),
     )
     module.Handler.door = module.make_door(
@@ -570,6 +570,17 @@ def test_the_plain_example_lists_each_tool_as_a_read_or_a_write(
         "add_note": "write",
         "publish_note": "needs_a_person",
     }, "and its door agrees"
+
+
+@pytest.mark.parametrize("kind", ["read", "write"], ids=["same-kind", "conflicting-kind"])
+def test_the_plain_example_refuses_duplicate_tool_declarations(
+    kind: ToolKind, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _plain_own(monkeypatch)
+    name, run, _, schema = module.TOOLS[0]
+    module.TOOLS = (*module.TOOLS, (name, run, kind, schema))
+    with pytest.raises(ValueError, match="duplicate tool"):
+        module.make_door(PUBLIC_KEY, MemorySpentIds())
 
 
 UNCLASSIFIED: dict[str, tuple[ToolAnnotations | None, ToolKind]] = {

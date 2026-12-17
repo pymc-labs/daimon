@@ -106,12 +106,12 @@ NOTE_SCHEMA: dict[str, JsonValue] = {
     "properties": {"space": {"type": "string"}, "text": {"type": "string"}},
     "required": ["space", "text"],
 }
-TOOLS: dict[str, tuple[Tool, ToolKind, dict[str, JsonValue]]] = {
-    # name: (what it runs, its kind, the JSON Schema of its arguments)
-    "search_notes": (search_notes, "read", {"type": "object", "properties": {}}),
-    "add_note": (add_note, "write", NOTE_SCHEMA),
-    "publish_note": (publish_note, "needs_a_person", NOTE_SCHEMA),
-}
+TOOLS: tuple[tuple[str, Tool, ToolKind, dict[str, JsonValue]], ...] = (
+    # name, what it runs, its kind, the JSON Schema of its arguments
+    ("search_notes", search_notes, "read", {"type": "object", "properties": {}}),
+    ("add_note", add_note, "write", NOTE_SCHEMA),
+    ("publish_note", publish_note, "needs_a_person", NOTE_SCHEMA),
+)
 
 
 def make_door(
@@ -124,7 +124,7 @@ def make_door(
         keys,
         workspace=WORKSPACE,
         spent=spent,
-        tools=tuple((name, kind) for name, (_, kind, _) in TOOLS.items()),
+        tools=tuple((name, kind) for name, _, kind, _ in TOOLS),
         issuer=issuer,
         clock=clock,
     )
@@ -141,7 +141,7 @@ def tools() -> list[JsonValue]:
             else {"readOnlyHint": False, "destructiveHint": False},
             "inputSchema": schema,
         }
-        for name, (run, kind, schema) in TOOLS.items()
+        for name, run, kind, schema in TOOLS
     ]
 
 
@@ -154,7 +154,7 @@ def call(door: Door, identity: Identity, params: dict[str, JsonValue]) -> Result
         if refused.stage == "approval":
             return answer("Nothing changed: this change was not approved as sent.", failed=True)
         return answer("Nothing was done: Daimon's signed call could not be checked.", failed=True)
-    run, _, _ = TOOLS[checked.tool]
+    run = next(run for name, run, _, _ in TOOLS if name == checked.tool)
     return run(checked.document, checked.arguments)
 
 

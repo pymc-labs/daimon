@@ -25,7 +25,15 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, load_pem_public_key
 from jwt.utils import base64url_decode
 
-from daimon_door._document import CardWrite, Document, GateOff, Read, Unreadable, read_document
+from daimon_door._document import (
+    CardWrite,
+    Document,
+    GateOff,
+    Read,
+    Unreadable,
+    _identifier,  # pyright: ignore[reportPrivateUsage]  # shared validator
+    read_document,
+)
 from daimon_door._json import JsonValue, json_value, strict_json
 from daimon_door._refused import Refused
 
@@ -239,6 +247,8 @@ class Door:
             tool, kind = pair
             if type(tool) is not str or not tool:
                 raise ValueError("each tool needs a nonempty plain string name")
+            if any(ord(character) <= 0x1F or 0x7F <= ord(character) <= 0x9F for character in tool):
+                raise ValueError("tool names cannot contain control characters")
             if type(kind) is not str or kind not in ("read", "write", "needs_a_person"):
                 raise ValueError("each tool needs a valid plain string kind")
             if tool in checked:
@@ -255,6 +265,7 @@ class Door:
             raise ValueError(
                 "a door needs the server's name, the workspace it serves and a key of Daimon's"
             )
+        _identifier(name, "server")
         self.name = name
         self.workspace = workspace
         self._tools = MappingProxyType(checked)

@@ -60,13 +60,15 @@ its PEM block, or its JWK object without its label. During rotation, give both k
 outputs or PEM blocks, in any mix (or as one JSON list of JWKs). Only whitespace may surround
 them; a printed JWK and PEM block must name the same key.
 
-`workspace` is the one chat workspace your server serves. In `tools`, declare each tool once:
+The server name must be a nonempty Unicode 16.0.0 identifier. `workspace` is the one chat
+workspace your server serves. In `tools`, declare each tool once:
 `read` changes nothing, `write` may change something, and `needs_a_person` is a write only a
 person asking in chat may approve. A routine's or saved allow's approval is refused for that
 kind (`needs_a_card`). An undeclared tool is refused. Give Daimon the same classifications.
 
-Supply a plain tuple of plain two-member tuples, each with a nonempty plain string name and
-one of those three plain string kinds. `()` is allowed. Other shapes and duplicate names are
+Supply a plain tuple of plain two-member tuples, each with a nonempty plain string name without
+control characters (`U+0000`–`U+001F`, `U+007F`–`U+009F`) and one of those three plain string
+kinds. `()` is allowed. Other shapes and duplicate names are
 refused when the door is built.
 
 Call `door.token` on every MCP request, including initialization, notifications and tool

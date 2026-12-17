@@ -60,10 +60,12 @@ The HTTP route determines which check the server calls. On the MCP route, pass t
 returned by `Door.token` for this request to `Door.call`. Never construct an identity for a
 request or reuse one from another request. On the erasure route, call `Door.erasure` alone.
 
-`tools` is a required plain tuple of plain two-member tuples. Each pair has a nonempty plain
-string name and one plain string kind: `read`, `write`, or `needs_a_person`. Empty registration
-is allowed. Duplicate names and other shapes raise `ValueError` before serving. The door reads
-the declarations once into its own immutable table, so later changes to the caller's objects
+The server name must be a nonempty Unicode 16.0.0 identifier. `tools` is a required plain tuple
+of plain two-member tuples. Each pair has a nonempty plain string name without control
+characters (`U+0000`–`U+001F`, `U+007F`–`U+009F`) and one plain string kind: `read`, `write`, or
+`needs_a_person`. Empty registration is allowed. Duplicate names and other shapes raise
+`ValueError` before serving. The door reads the declarations once into its own immutable table,
+so later changes to the caller's objects
 do not change it. The server owns its policy and must declare the right kind for each tool.
 The door catches ordinary construction mistakes and checks untrusted requests. Deliberate
 mislabeling, code acting against the server from inside its Python process, tampering with the
