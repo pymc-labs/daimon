@@ -9,6 +9,7 @@ backend takes new input mid-turn). Pure: the caller stores and sends.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from xml.sax.saxutils import escape
 
@@ -92,13 +93,16 @@ _NOTICE_BYTES = 1800
 """Under the notice store's text key; past it the notice drops descriptions, then names."""
 
 
+_LOADABLE_HEAD = (
+    "This conversation loads these skills only when needed, instead of having them "
+    "attached. Before a task one of them fits, load it with the `load_skill` tool "
+    "(find it with `search_tools`) and follow it: "
+)
+
+
 def loadable_skills_notice(skills: Sequence[tuple[str, str]]) -> str:
     """The skills (name, description) this conversation loads instead of having attached."""
-    head = (
-        "This conversation loads these skills only when needed, instead of having them "
-        "attached. Before a task one of them fits, load it with the `load_skill` tool "
-        "(find it with `search_tools`) and follow it: "
-    )
+    head = _LOADABLE_HEAD
     tail = ". `list_loadable_skills` lists them again."
 
     def entry(name: str, description: str, described: bool) -> str:
@@ -124,3 +128,11 @@ def render_agent_notices(notices: Sequence[str]) -> str:
         f"{lines}\n"
         "</daimon_notices>"
     )
+
+
+def without_skill_notice(prefix: str) -> str:
+    """`prefix` without its rendered `loadable_skills_notice` block: a replaced session's,
+    which its replacement's own notice supersedes."""
+    start, head, end = render_agent_notices([_LOADABLE_HEAD]).partition(_LOADABLE_HEAD)
+    block = re.compile(re.escape(start + head) + r"[^\n]*" + re.escape(end))
+    return "\n\n".join(part for part in prefix.split("\n\n") if not block.fullmatch(part))

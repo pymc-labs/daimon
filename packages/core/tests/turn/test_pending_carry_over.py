@@ -19,6 +19,7 @@ from daimon.core.stores.pending_carry_overs import (
     record_pending_carry_over,
 )
 from daimon.core.turn import run as run_module
+from daimon.core.turn.agent_notices import loadable_skills_notice, render_agent_notices
 from daimon.core.turn.driver import SEND_ATTEMPTED, SEND_CLAIM
 from daimon.core.turn.prepare import CONTINUED, ContinuityOutcome
 from daimon.core.turn.state import TurnState
@@ -233,6 +234,45 @@ async def test_a_new_sessions_skill_notice_reaches_it_exactly_once(
     async with db_session_factory() as db:
         kept = await get_pending_carry_over(db, tenant_id=tenant.id, session_id="sess_plain")
     assert kept is None, "a new session with nothing to load keeps nothing, as before"
+
+
+async def test_an_unsent_new_session_replaced_hands_on_one_skill_notice(
+    monkeypatch: pytest.MonkeyPatch, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A Dynamic session replaced before its first send: the replacement's first message
+    carries its own skill notice once, and the earlier session's gives way to it."""
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db)
+        account = await make_account(db, tenant=tenant)
+    common: dict[str, Any] = {"tenant_id": tenant.id, "account_id": account.id, "origin": "chat"}
+    old, new = (render_agent_notices([loadable_skills_notice([(n, "")])]) for n in ("a", "b"))
+    loads = SessionSnapshot.model_validate(
+        {**_SNAPSHOT, "loadable_skills": [["skill_a", "latest"]]}
+    )
+    await _turn(
+        monkeypatch,
+        db_session_factory,
+        continuity=replace(CONTINUED, user_prefix=old),
+        sends=False,
+        reused=False,
+        snapshot=loads,
+        session_id="sess_a",
+        **common,
+    )
+    swap = ContinuityOutcome(
+        state="replaced", user_prefix=f"EARLIER\n\n{new}", predecessor_session_id="sess_a"
+    )
+    handed = await _turn(
+        monkeypatch,
+        db_session_factory,
+        continuity=swap,
+        sends=True,
+        reused=False,
+        snapshot=loads,
+        session_id="sess_b",
+        **common,
+    )
+    assert handed.user_prefix == swap.user_prefix, f"one notice, the new one: {handed!r}"
 
 
 async def test_a_framing_older_than_a_week_is_swept(

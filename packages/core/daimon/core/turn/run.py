@@ -110,6 +110,7 @@ from daimon.core.turn.agent_notices import (
     LOST_WORKSPACE_NOTICE,
     mcp_failure_notices,
     render_agent_notices,
+    without_skill_notice,
 )
 from daimon.core.turn.approvals import (
     agent_rule_lookup,
@@ -1137,14 +1138,16 @@ async def _with_pending_carry_over(
     """
     continuity = prepared.continuity
     replaced = continuity.state in ("replaced", "replaced_after_loss")
+    # Only a replacement's, or a new, session not yet sent to can hold one.
+    if not replaced and prepared.watermark is not None:
+        return prepared, False
     # A new session with loadable skills keeps its notice the same way (`skill_notice`).
     framed = replaced or (
         not prepared.reused
         and prepared.snapshot is not None
         and bool(prepared.snapshot.loadable_skills)
     )
-    # Only a replacement's, or such a new, session not yet sent to can hold one.
-    if not framed and (prepared.watermark is not None or not prepared.reused):
+    if not framed and not prepared.reused:
         return prepared, False
     session_id = prepared.ma_session_id
     try:
@@ -1157,10 +1160,12 @@ async def _with_pending_carry_over(
             )
             merged = continuity
             if kept is not None:
+                # A replaced session's skill notice gives way to its replacement's own.
+                prior = without_skill_notice(kept.user_prefix) if replaced else kept.user_prefix
                 merged = replace(
                     continuity,
                     user_prefix="\n\n".join(
-                        text for text in (kept.user_prefix, continuity.user_prefix) if text
+                        text for text in (prior, continuity.user_prefix) if text
                     ),
                     system_blocks=(*kept.system_blocks, *continuity.system_blocks),
                 )
