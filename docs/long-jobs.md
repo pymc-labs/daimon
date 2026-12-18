@@ -71,9 +71,9 @@ interrupts and archives the worker.
 The worker has built-in sandbox tools (only Bash when self-hosted) and no skills,
 MCP servers, custom tools, credential vaults, shared memory or repository mounts.
 It runs the frozen command and waits in Bash calls of at most 280 seconds, or in
-one call its self-hosted harness lets run to the deadline; a harness without
-`command_limit` fails the job. Output is kept in session files or the harness's
-outputs folder. The result records an exit code, a bounded summary tail, output
+one call its self-hosted harness lets run to the deadline. A harness without
+`command_limit` or `cost_limit` fails the job; the `pi` loop has both. Output
+is kept in session files or the harness's outputs folder. The result records an exit code, a bounded summary tail, output
 file names and accounted cost. Command output and summaries are untrusted evidence.
 
 ## Completion and recovery

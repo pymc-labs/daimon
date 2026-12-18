@@ -40,6 +40,7 @@ async def test_health_lists_only_working_capabilities(
 ) -> None:
     client, _, _ = harness
     assert (await client.get("/v0/healthz")).json()["capabilities"] == [
+        "command_limit",
         "file_parts",
         "keys_file",
         "open_events",
@@ -410,6 +411,7 @@ async def test_models_are_served_and_providers_listed_only_with_a_provider(
 ) -> None:
     async with serve_harness(tmp_path / "none", FakeModelAdapter()) as (client, _, _):
         assert (await client.get("/v0/healthz")).json()["capabilities"] == [
+            "command_limit",
             "file_parts",
             "keys_file",
             "open_events",
@@ -481,12 +483,12 @@ async def test_qualified_turn_ids_reach_azure_only_on_these_loops(
 
 def test_capabilities_are_decided_per_loop_and_registry() -> None:
     """pi serves every provider and offers effort, routing, search, steering and workers; the
-    other loops reach Azure only."""
+    other loops reach Azure only. Every loop's Bash takes a turn's command limit."""
     both = ProviderRegistry({"azure": azure("http://a"), "openrouter": openrouter()}, None)
     only_openrouter = ProviderRegistry({"openrouter": openrouter()}, None)
-    base = {"file_parts", "keys_file", "open_events", "repositories", "search_tools"}
+    base = {"command_limit", "file_parts", "keys_file", "open_events", "repositories"}
+    base |= {"search_tools"}
     pi = base | {
-        "command_limit",
         "cost_limit",
         "effort",
         "routing",

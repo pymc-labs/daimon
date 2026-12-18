@@ -107,7 +107,10 @@ T = TypeVar("T")
 
 LOOPS = ("agents_sdk", "codex", "pi")
 # What every loop lists; `capabilities` adds what a loop and its providers bring.
-CAPABILITIES = frozenset({"file_parts", "keys_file", "open_events", "repositories", "search_tools"})
+# Every loop runs its commands through the harness's own Bash, so every loop has `command_limit`.
+CAPABILITIES = frozenset(
+    {"command_limit", "file_parts", "keys_file", "open_events", "repositories", "search_tools"}
+)
 MODELS_TIMEOUT_S = 15.0
 COMPLETE_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
 
@@ -142,7 +145,6 @@ def capabilities(loop: str, registry: ProviderRegistry) -> frozenset[str]:
     names = set(CAPABILITIES)
     if loop == "pi":
         names |= {
-            "command_limit",
             "cost_limit",
             "effort",
             "routing",
