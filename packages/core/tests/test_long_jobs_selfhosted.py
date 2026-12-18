@@ -39,7 +39,7 @@ def make_job(**changes: Any) -> LongJob:
         thread_id="thread",
         parent_session_id="sh_session_parent",
         tool_use_id="call",
-        source_metadata={mod.MODEL_KEY: "model-x"},
+        source_metadata={mod.MODEL_KEY: "model-x", mod.AGENT_KEY: "sh_agent_1"},
         command="sleep 600",
         title="fit",
         deadline_minutes=60,
@@ -157,13 +157,14 @@ class _Driver:
         )
 
 
+@pytest.mark.parametrize("answering", ["sh_agent_1", "sh_agent_2", "dm_agent_3", "agent_4"])
 @pytest.mark.parametrize("change", [None, "environment", "agent"])
 async def test_the_turn_is_capped_and_fenced_to_the_jobs_tenant(
-    monkeypatch: pytest.MonkeyPatch, change: str | None
+    monkeypatch: pytest.MonkeyPatch, change: str | None, answering: str
 ) -> None:
-    job = make_job()
+    job = make_job(agent_id=answering)  # runs on the harness record whichever agent answered
     setup = SimpleNamespace(
-        agent_id="sh_agent_other" if change == "agent" else job.agent_id,
+        agent_id="sh_agent_other" if change == "agent" else "sh_agent_1",
         environment_id=job.environment_id,
         infrastructure_usd=Decimal("0"),
     )
@@ -183,15 +184,16 @@ async def test_the_turn_is_capped_and_fenced_to_the_jobs_tenant(
         return
     worker = await port._worker(job, pinned=True)  # pyright: ignore[reportPrivateUsage]
     driver: Any = worker.driver
+    spec = driver.sessions.create.await_args.args[1]
     options = driver.kwargs["turn"]
     assert options.max_cost_usd <= job.max_usd and options.command_s == 3600
     assert driver.kwargs["deadline_s"] == 3600 and options.keys_file is None
     assert not options.read_only and options.workers is None and not options.web_search
     allowed = driver.kwargs["authorization"]
-    assert allowed(port.scope(job), "agent", job.agent_id)
+    assert allowed(port.scope(job), "agent", "sh_agent_1")
     assert not allowed(port.scope(job), "agent", "sh_agent_other")
+    assert spec.agent.id == "sh_agent_1"
     assert not allowed(port.scope(make_job()), "session", None)
-    spec = driver.sessions.create.await_args.args[1]
     assert spec.agent_revision.local == job.agent_version
 
 
@@ -199,5 +201,6 @@ async def test_jobs_go_to_their_own_agents_worker() -> None:
     managed, selfhosted = AsyncMock(), AsyncMock()
     port = mod.RoutedLongJobPort(managed, selfhosted)
     await port.settle(make_job())
-    await port.settle(make_job(agent_id="agent_ma"))
-    assert selfhosted.settle.await_count == managed.settle.await_count == 1
+    await port.settle(make_job(agent_id="agent_ma"))  # answered a self-hosted conversation
+    await port.settle(make_job(agent_id="agent_ma", source_metadata={}))
+    assert (selfhosted.settle.await_count, managed.settle.await_count) == (2, 1)

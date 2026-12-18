@@ -50,8 +50,10 @@ from mux.errors import ContinuityLost, ProviderError, ScopeViolation, Unsupporte
 from mux.state.store import binding_slot
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-#: The `source_metadata` key holding the model the approving conversation ran on.
+#: `source_metadata` keys holding the model and the harness record the approving
+#: conversation ran on; the job's agent is the one that answered there.
 MODEL_KEY = "daimon_selfhosted_model"
+AGENT_KEY = "daimon_selfhosted_agent"
 #: Why a harness without the command limit (`command_limit`) runs no job.
 NO_COMMAND_LIMIT = (
     "This agent's harness cannot keep a command running for more than five minutes, "
@@ -63,6 +65,11 @@ _INTERRUPTED: Mapping[str, LongJobState] = {
     "cancelled": "cancelled",
     "restart": "lost",
 }
+
+
+def harness_agent(job: LongJob) -> str | None:
+    """The harness record a job approved in a self-hosted conversation runs on, else None."""
+    return job.source_metadata.get(AGENT_KEY) if MODEL_KEY in job.source_metadata else None
 
 
 def worker_prompt(job: LongJob) -> str:
@@ -121,8 +128,8 @@ async def approved_environment(
 
 
 class _WorkerAgents(SelfHostedAgents):
-    """Serves the job's agent as a shell worker: its own instructions, no MCP servers or
-    skills, and Bash when the `long_job` entry point allows built-ins."""
+    """Serves the harness record as a shell worker: the worker's instructions, no MCP
+    servers or skills, and Bash when the `long_job` entry point allows built-ins."""
 
     async def retrieve(self, scope: Scope, ref: ResourceRef) -> Agent:
         agent = await super().retrieve(scope, ref)
@@ -204,8 +211,8 @@ class SelfHostedLongJobPort:
     async def _worker(self, job: LongJob, *, pinned: bool = False) -> _Worker:
         """The job's driver and session, built afresh; `pinned` also proves the approved
         agent version and environment still hold, as a launch must."""
-        model = job.source_metadata.get(MODEL_KEY)
-        if not job.agent_id.startswith("sh_agent_") or model is None:
+        model, agent_id = job.source_metadata.get(MODEL_KEY), harness_agent(job)
+        if model is None or agent_id is None:
             raise WorkerVanished("Long jobs are not available for this agent")
         async with self.sm() as db:
             try:
@@ -215,10 +222,10 @@ class SelfHostedLongJobPort:
             except AdmissionDenied as exc:
                 raise WorkerVanished("The job's model is no longer offered here") from exc
         setup = turn.setup
-        if (setup.agent_id, setup.environment_id) != (job.agent_id, job.environment_id):
+        if (setup.agent_id, setup.environment_id) != (agent_id, job.environment_id):
             raise WorkerVanished("Approved agent or environment is no longer this harness's")
         if pinned and job.environment_updated_at != await approved_environment(
-            self.sm, job.tenant_id, agent_id=job.agent_id, environment_id=job.environment_id
+            self.sm, job.tenant_id, agent_id=agent_id, environment_id=job.environment_id
         ):
             raise WorkerVanished("Approved agent version or environment changed; launch refused")
         try:
@@ -248,7 +255,7 @@ class SelfHostedLongJobPort:
         )
         records = resource_scope(tenant_id=str(job.tenant_id))
         spec = SessionSpec(
-            agent=agents.record_ref(records, job.agent_id),
+            agent=agents.record_ref(records, agent_id),
             agent_revision=Revision(local=job.agent_version if pinned else 0),
             environment=environments.record_ref(records, job.environment_id),
             config_revision=0,
@@ -389,13 +396,14 @@ def _running(events: tuple[Event, ...]) -> set[str]:
 
 
 class RoutedLongJobPort:
-    """Each job on its own agent's worker: self-hosted agents on the harness."""
+    """Each job on its conversation's worker: one approved in a self-hosted conversation
+    on the harness, whichever agent answered there."""
 
     def __init__(self, managed: WorkerPort, selfhosted: WorkerPort) -> None:
         self.managed, self.selfhosted = managed, selfhosted
 
     def _for(self, job: LongJob) -> WorkerPort:
-        return self.selfhosted if job.agent_id.startswith("sh_agent_") else self.managed
+        return self.selfhosted if harness_agent(job) is not None else self.managed
 
     async def create_or_find(self, job: LongJob) -> str:
         return await self._for(job).create_or_find(job)

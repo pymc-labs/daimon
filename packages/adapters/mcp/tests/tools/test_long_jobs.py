@@ -14,7 +14,7 @@ from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import _conversation_calls
 from daimon.adapters.mcp.tools import long_jobs as tools
 from daimon.core.config import AnthropicSettings, DatabaseSettings, Settings
-from daimon.core.long_jobs_selfhosted import MODEL_KEY
+from daimon.core.long_jobs_selfhosted import AGENT_KEY, MODEL_KEY
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import long_jobs as store
 from daimon.core.stores.domain import FeatureTarget, Role
@@ -180,9 +180,15 @@ async def test_start_binds_approved_provider_identity_before_any_launch(
         await ma.close()
 
 
+#: Whichever agent answers a self-hosted reply: the setup's own, another self-hosted
+#: record, or an agent stored on another backend on its own choice of model.
+ANSWERING = ["sh_agent_setup", "sh_agent_1", "dm_agent_2", "agent_3"]
+
+
+@pytest.mark.parametrize("responder", ANSWERING)
 @pytest.mark.parametrize("mode", ["approved", "unapproved", "environment_changed"])
 async def test_a_selfhosted_start_binds_its_journaled_approval_without_anthropic(
-    db_engine, db_clean, monkeypatch, mode
+    db_engine, db_clean, monkeypatch, mode, responder
 ):
     sm = async_sessionmaker(db_engine, expire_on_commit=False)
     settings = Settings(
@@ -202,7 +208,12 @@ async def test_a_selfhosted_start_binds_its_journaled_approval_without_anthropic
             surface="chat",
         )
     auth = auth_identity(
-        owner.id, tenant.id, role=Role.USER, platform="discord", platform_user_id="user"
+        owner.id,
+        tenant.id,
+        role=Role.USER,
+        platform="discord",
+        platform_user_id="user",
+        anthropic_disabled=True,
     )
     origin_id = str(uuid.uuid4())
     origin = SimpleNamespace(
@@ -211,7 +222,7 @@ async def test_a_selfhosted_start_binds_its_journaled_approval_without_anthropic
         platform="discord",
         parent_channel_id="channel",
         thread_id="thread",
-        responder_ma_agent_id="sh_agent_1",
+        responder_ma_agent_id=responder,
         responder_name="worker",
     )
     arguments = dict(command="sleep 600", title="fit", origin_context_id=origin_id)
@@ -224,6 +235,7 @@ async def test_a_selfhosted_start_binds_its_journaled_approval_without_anthropic
             ),
         ),
         late_auto_calls=True,
+        agent_id="sh_agent_setup",
         agent_version=4,
         environment_id="sh_env_1",
         model="model-x",
@@ -255,13 +267,14 @@ async def test_a_selfhosted_start_binds_its_journaled_approval_without_anthropic
         if rows:
             [row] = rows
             assert (row.agent_id, row.agent_version, row.environment_id) == (
-                "sh_agent_1",
+                responder,
                 4,
                 "sh_env_1",
             )
             assert row.environment_updated_at == approved_at
             assert row.parent_session_id == "sh_session_parent" and row.tool_use_id == "call-1"
             assert row.source_metadata[MODEL_KEY] == "model-x"
+            assert row.source_metadata[AGENT_KEY] == "sh_agent_setup"
     finally:
         await ma.close()
 

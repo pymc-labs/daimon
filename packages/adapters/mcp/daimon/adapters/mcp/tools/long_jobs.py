@@ -20,7 +20,7 @@ from daimon.core.errors import StoreError
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.long_job_models import LongJob, LongJobCancelReply, LongJobRedacted
 from daimon.core.long_jobs import require_admission
-from daimon.core.long_jobs_selfhosted import MODEL_KEY, approved_environment
+from daimon.core.long_jobs_selfhosted import AGENT_KEY, MODEL_KEY, approved_environment
 from daimon.core.permissions import limiting_ids_at
 from daimon.core.scope import ScopeContext
 from daimon.core.session_seal import child_seal_ids, origin_stamp
@@ -61,9 +61,9 @@ def register_long_job_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
         if origin.platform != "discord":
             raise ToolError("long jobs report back only in Discord threads for now")
-        if origin.responder_ma_agent_id.startswith(DAIMON_ID_PREFIXES) and not (
-            origin.responder_ma_agent_id.startswith("sh_agent_")
-        ):
+        # A self-hosted reply's job runs on its harness, whichever agent answers there.
+        selfhosted = auth.anthropic_disabled
+        if not selfhosted and origin.responder_ma_agent_id.startswith(DAIMON_ID_PREFIXES):
             raise ToolError("Long jobs are not available for this agent")
         if (
             not origin.attended
@@ -82,7 +82,6 @@ def register_long_job_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         )
         if gap is not None:
             raise ToolError("Approval of this exact command is required in this conversation")
-        selfhosted = origin.responder_ma_agent_id.startswith("sh_agent_")
         async with runtime.session_factory.begin() as db:
             config = await resolve(
                 db,
@@ -126,10 +125,12 @@ def register_long_job_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 await approved_environment(
                     runtime.session_factory,
                     auth.tenant_id,
-                    agent_id=origin.responder_ma_agent_id,
+                    agent_id=record.agent_id,
                     environment_id=environment_id,
                 )
-                if environment_id is not None and record.model is not None
+                if environment_id is not None
+                and record.agent_id is not None
+                and record.model is not None
                 else None
             )
         else:
@@ -162,8 +163,9 @@ def register_long_job_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         if MA_METADATA_KEY_PRIVATE_DM in record.metadata:
             provenance[MA_METADATA_KEY_PRIVATE_DM] = record.metadata[MA_METADATA_KEY_PRIVATE_DM]
         if selfhosted:
-            # The job's turn runs on the model its approval was given on.
+            # The job's turn runs on the harness record and model its approval was given on.
             provenance[MODEL_KEY] = str(record.model)
+            provenance[AGENT_KEY] = str(record.agent_id)
         job = LongJob(
             id=uuid.uuid4(),
             tenant_id=auth.tenant_id,
