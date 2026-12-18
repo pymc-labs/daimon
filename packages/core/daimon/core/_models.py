@@ -5223,7 +5223,7 @@ class AgentBackendRevisionRecord(Base):
     thread_mode: Mapped[str | None]
     # The agent's reasoning effort on its non-default provider; null keeps the model's own.
     effort: Mapped[str | None]
-    # Set only by revisions from before 0275; the setup and catalog now pick the model.
+    # Set only by revisions from before 0276; the setup and catalog now pick the model.
     environment: Mapped[str | None]
 
 
