@@ -96,15 +96,15 @@ class World:
     outcomes: tuple[Status, ...]
     writes: tuple[Saved, ...] = ()
     existing: tuple[Saved, ...] = ()
-    placed: bool = False
-    claim_after: bool = False
+    claim_at: int | None = None
+    blockers: tuple[str, ...] = ()
 
 
 ALLOW_WRITE = World((Saved("source/send_note", "allow"),), ("allowance_left",))
 CLEAR_CURRENT = World(
     (Saved("daimon-mcp/fly_list_files", "deny"), Saved("daimon-mcp/compute_list_files", None)),
     ("superseded", "cleared"),
-    placed=True,
+    claim_at=0,
 )
 SEND_DENY = Saved("source/send_note", "deny")
 SEND_ASK = Saved("source/send_note", "ask")
@@ -117,6 +117,13 @@ SAVED_SLASH = Saved("destination/post_note", "deny", DESTINATION + "/", revision
 STAND_IN_CLEAR = Saved("destination/post_note", None, DESTINATION, agent="space", revision=2)
 ALIAS_DENY = Saved("destination-alias/post_note", "deny", DESTINATION, revision=3)
 ROOM_TWO = Saved("destination/post_note", "ask", DESTINATION, room="room-two", revision=2)
+STAND_IN_DENY = Saved("source-alias/push_note", "deny", agent="space")
+INDEPENDENT_ASK = Saved("source/same_note", "ask")
+INDEPENDENT_WRITE = Saved("destination/same_note", "ask", DESTINATION)
+OWNER_BLOCKER = "A saved rule at that key has a different owner or placement."
+ADDRESS_BLOCKER = "A saved rule at that key points to a different address."
+PLACEMENT_BLOCKER = "The original owner writes to a different placement."
+COMPETING_BLOCKER = "More than one proposed edit needs the same destination key."
 WORLDS = {
     "allow_read": World((Saved("source/look_note", "allow"),), ("allowance_left",)),
     "allow_write": ALLOW_WRITE,
@@ -152,18 +159,28 @@ WORLDS = {
         (Saved("destination/post_note", "ask", DESTINATION, revision=5),),
         (OCCUPIED_CLEAR,),
     ),
-    "occupied_other_endpoint": World((SEND_DENY, OTHER_URL), ("blocked",), existing=(OTHER_URL,)),
+    "occupied_other_endpoint": World(
+        (SEND_DENY, OTHER_URL), ("blocked",), existing=(OTHER_URL,), blockers=(ADDRESS_BLOCKER,)
+    ),
     "saved_destination_has_slash": World(
-        (SEND_DENY, SAVED_SLASH), ("blocked",), existing=(SAVED_SLASH,)
+        (SEND_DENY, SAVED_SLASH), ("blocked",), existing=(SAVED_SLASH,), blockers=(ADDRESS_BLOCKER,)
     ),
     "cleared_current_name": CLEAR_CURRENT,
+    "superseded_allowance": World(
+        (Saved("daimon-mcp/fly_list_files", "allow"), Saved("daimon-mcp/compute_list_files", None)),
+        ("superseded", "cleared"),
+    ),
+    "superseded_clear": World(
+        (Saved("daimon-mcp/fly_list_files", None), Saved("daimon-mcp/compute_list_files", None)),
+        ("superseded", "cleared"),
+    ),
     "cleared_current_name_at_another_url": World(
         (
             Saved("daimon-mcp/fly_list_files", "deny"),
             Saved("daimon-mcp/compute_list_files", None, OTHER),
         ),
         ("superseded",),
-        placed=True,
+        claim_at=0,
     ),
     "split_supersession": World(
         (
@@ -171,40 +188,81 @@ WORLDS = {
             Saved("daimon-mcp/compute_list_files", None, OTHER, agent="space"),
         ),
         ("blocked",),
-        placed=True,
+        claim_at=0,
+        blockers=("The agent and Space use different saved names for this rule.",),
     ),
     "room_only": World(
         (Saved("source/send_note", "deny", room="room-one"), ROOM_TWO),
         ("proposed",),
         (Saved("destination/post_note", "deny", DESTINATION, room="room-one"),),
-        placed=True,
+        claim_at=0,
     ),
     "space_stand_in_transfer": World(
         (Saved("source/send_note", "deny", room="room-one", agent="space"),),
         ("proposed",),
         (Saved("destination/post_note", "deny", DESTINATION, room="room-one", agent="space"),),
-        placed=True,
+        claim_at=0,
     ),
-    "writer_placement_changed": World((SEND_DENY,), ("blocked",), claim_after=True),
+    "writer_placement_changed": World(
+        (SEND_DENY,), ("blocked",), claim_at=1, blockers=(PLACEMENT_BLOCKER,)
+    ),
+    "unclaimed_source_placed_destination": World(
+        (SEND_DENY, OCCUPIED_DENY),
+        ("blocked",),
+        existing=(OCCUPIED_DENY,),
+        claim_at=1,
+        blockers=(OWNER_BLOCKER,),
+    ),
+    "same_agent_across_placements": World(
+        (SEND_DENY, Saved("source-alias/push_note", "deny")),
+        ("blocked", "proposed"),
+        (OCCUPIED_DENY,),
+        claim_at=1,
+        blockers=(PLACEMENT_BLOCKER,),
+    ),
     "space_key_held_by_stand_in": World(
-        (SEND_ASK, STAND_IN_CLEAR), ("blocked",), existing=(STAND_IN_CLEAR,), placed=True
+        (SEND_ASK, STAND_IN_CLEAR),
+        ("blocked",),
+        existing=(STAND_IN_CLEAR,),
+        claim_at=0,
+        blockers=(OWNER_BLOCKER,),
     ),
     "planned_inserts_share_a_space_key": World(
-        (
-            SEND_DENY,
-            Saved("source-alias/push_note", "deny", agent="space"),
-            Saved("source/same_note", "ask"),
-        ),
+        (SEND_DENY, STAND_IN_DENY, INDEPENDENT_ASK),
         ("blocked", "blocked", "proposed"),
-        (Saved("destination/same_note", "ask", DESTINATION),),
-        placed=True,
+        (INDEPENDENT_WRITE,),
+        claim_at=0,
+        blockers=(COMPETING_BLOCKER, COMPETING_BLOCKER),
+    ),
+    "occupied_update_with_stand_in": World(
+        (SEND_DENY, STAND_IN_DENY, INDEPENDENT_ASK, OCCUPIED_ALLOW),
+        ("proposed", "blocked", "proposed"),
+        (Saved("destination/post_note", "deny", DESTINATION, revision=3), INDEPENDENT_WRITE),
+        (OCCUPIED_ALLOW, OCCUPIED_ALLOW),
+        claim_at=0,
+        blockers=(OWNER_BLOCKER,),
+    ),
+    "already_saved_with_stand_in": World(
+        (SEND_DENY, STAND_IN_DENY, INDEPENDENT_ASK, OCCUPIED_DENY),
+        ("already_saved", "blocked", "proposed"),
+        (INDEPENDENT_WRITE,),
+        (OCCUPIED_DENY, OCCUPIED_DENY),
+        claim_at=0,
+        blockers=(OWNER_BLOCKER,),
     ),
     "occupied_allow_alias_deny": World(
         (SEND_ASK, OCCUPIED_ALLOW, ALIAS_DENY),
         ("proposed",),
         (Saved("destination/post_note", "ask", DESTINATION, revision=3),),
         (OCCUPIED_ALLOW, ALIAS_DENY),
-        placed=True,
+        claim_at=0,
+    ),
+    "placed_rule_with_unclaimed_alias": World(
+        (ALIAS_DENY, SEND_ASK),
+        ("proposed",),
+        (Saved("destination/post_note", "ask", DESTINATION),),
+        (ALIAS_DENY,),
+        claim_at=1,
     ),
     "attachment_resurrects_allow": World(
         (Saved("source/erase_note", "ask"), Saved("destination/post_note", "allow", DESTINATION)),
@@ -420,23 +478,23 @@ async def test_named_swap_worlds(
         monkeypatch.setenv("DAIMON_TOOL_SAFETY__DENIED", '["source/send_note"]')
         monkeypatch.setenv("DAIMON_TOOL_SAFETY__ENABLED", "true")
     tenant = await make_tenant(db_session)
-    if world.placed:
-        await _claim(db_session, tenant)
-    for row in world.rows:
+    claim_at = len(world.rows) if world.claim_at is None else world.claim_at
+    for row in world.rows[:claim_at]:
         await _save(db_session, tenant, row)
-    if world.claim_after:
+    if world.claim_at is not None:
         await _claim(db_session, tenant)
+    for row in world.rows[claim_at:]:
+        await _save(db_session, tenant, row)
     await db_session.commit()
 
     report = await _report(db_session, tenant, world=name)
     assert tuple(map(_saved, report.saved_rules)) == world.rows
     assert tuple(row.status for row in report.outcomes) == world.outcomes
     assert tuple(_saved(row) for move in report.moves for row in move.existing) == world.existing
+    assert tuple(row.reason for row in report.outcomes if row.status == "blocked") == world.blockers
     for outcome in report.outcomes:
         if outcome.status == "allowance_left":
             assert outcome.reason == ALLOWANCE_REASON
-        if outcome.status == "blocked":
-            assert outcome.reason
 
     edits = _edits(report)
     assert [(edit.tool_key, edit.channel_id, edit.expected_revision) for edit in edits] == [
@@ -444,7 +502,9 @@ async def test_named_swap_worlds(
     ]
     for edit, expected in zip(edits, world.writes, strict=True):
         assert edit.agent_id == _owner(tenant, expected.agent)
-        assert edit.space_id == (workspace_space_id(tenant.id) if world.placed else None)
+        assert edit.space_id == (
+            workspace_space_id(tenant.id) if world.claim_at is not None else None
+        )
         assert _saved(await _apply(db_session, tenant, edit)) == expected
     await db_session.commit()
 

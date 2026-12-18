@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import AsyncIterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, cast
 
 from anthropic.types.beta import BetaManagedAgentsAgent
@@ -132,7 +132,6 @@ class Group:
     sources: tuple[StoredAgentToolRule, ...]
     agent_name: str
     server_url: str
-    competing: bool
 
 
 @dataclass(frozen=True)
@@ -193,7 +192,9 @@ def _groups(
             successor = Name(successor.new, "The new server does not declare this tool.")
         status: Status
         reason = None
-        if row.rule is None:
+        if key not in agent_current and key not in space_current:
+            status = "superseded"
+        elif row.rule is None:
             status = "cleared"
         elif row.rule == "allow":
             status, reason = "allowance_left", ALLOWANCE_LEFT
@@ -202,8 +203,6 @@ def _groups(
                 "blocked",
                 "The agent and Space use different saved names for this rule.",
             )
-        elif key not in agent_current:
-            status = "superseded"
         elif successor.new is None or successor.new not in tools:
             status = "unmapped"
         else:
@@ -248,15 +247,15 @@ async def _preflight(
         else None
     )
     existing = tuple(row for row in (held, space_row) if row is not None)
-    aliases = holders.aliases.get((space or agent, room, key.partition("/")[2]), ())
-    evidence = tuple(dict.fromkeys((*existing, *aliases)))
+    tool = key.partition("/")[2]
+    agent_aliases = holders.aliases.get((agent, room, tool), ())
+    space_aliases = holders.aliases.get((space, room, tool), ()) if space is not None else ()
+    evidence = tuple(dict.fromkeys((*existing, *space_aliases, *agent_aliases)))
     reason = None
     if (space_row is not None and space_row != held) or (held and held.space_id != space):
         reason = "A saved rule at that key has a different owner or placement."
     elif held and held.server_url != group.server_url:
         reason = "A saved rule at that key points to a different address."
-    elif group.competing:
-        reason = "More than one proposed edit needs the same destination key."
     if reason:
         return RuleMove(key, group.sources, evidence, reason=reason)
 
@@ -297,28 +296,45 @@ async def _report(
     request: Request,
 ) -> SwapReport:
     groups, outcomes = _groups(rows, request.source_url, request.destination, request.names)
-    agent_keys = Counter((agent, room, key) for agent, _, room, key in groups)
-    space_keys = Counter((space, room, key) for _, space, room, key in groups if space is not None)
-    holders = Holders({_identity(row): row for row in rows}, defaultdict(list))
+    holders = Holders({}, defaultdict(list))
     for row in rows:
+        holders.saved[_identity(row)] = row
         if same_mcp_url(row.server_url, request.destination_url):
             tool = current_tool_key(row.tool_key).partition("/")[2]
             holders.aliases[row.space_id or row.agent_id, row.channel_id, tool].append(row)
     by_agent = {agent.id: agent.name for agent in inventory.agents}
-    moves: list[RuleMove] = []
+    checked: list[RuleMove] = []
     for placement, sources in groups.items():
-        agent, space, room, key = placement
+        agent = placement[0]
         group = Group(
             placement,
             tuple(sources),
             by_agent.get(agent, sources[0].agent_name),
             request.destination_url,
-            agent_keys[agent, room, key] > 1
-            or (space is not None and space_keys[space, room, key] > 1),
         )
-        move = await _preflight(session, request.tenant_id, group, holders)
+        checked.append(await _preflight(session, request.tenant_id, group, holders))
+
+    # Each agent writes to one placement in this snapshot. Only the Space key
+    # can be shared by groups that passed ownership, merge and writer checks.
+    space_keys = Counter(
+        (target.space_id, target.channel_id, target.tool_key)
+        for move in checked
+        if (target := move.target) is not None and target.space_id is not None
+    )
+    moves: list[RuleMove] = []
+    for move in checked:
+        if (
+            (target := move.target) is not None
+            and (space := target.space_id) is not None
+            and space_keys[space, target.channel_id, target.tool_key] > 1
+        ):
+            move = replace(
+                move,
+                target=None,
+                reason="More than one proposed edit needs the same destination key.",
+            )
         moves.append(move)
-        for row in sources:
+        for row in move.sources:
             outcome = outcomes[_identity(row)]
             status: Status = (
                 "blocked" if move.reason else "already_saved" if move.target is None else "proposed"
