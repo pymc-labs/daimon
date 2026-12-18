@@ -8466,6 +8466,8 @@ class AgentChatConversation(Base):
     surface: Mapped[str]
     personal_memory: Mapped[FalseFlag]
     billing_exempt: Mapped[str | None]
+    # The channel seal it started under (`format_seal_ids`): a later, wider one refuses it.
+    seal_ids: Mapped[str] = mapped_column(server_default="")
     agent_revision: Mapped[str]
     title: Mapped[str | None]
     session_id: Mapped[str | None]

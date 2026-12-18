@@ -14,10 +14,9 @@ running it; any other provider's fails with `RESTARTED`.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import contextvars
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -27,11 +26,12 @@ import structlog
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from daimon.core.authz import Surface
 from daimon.core.provider_turn_cost import LATE_TURN_COSTS
+from daimon.core.session_seal import format_seal_ids
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import mux_state
 from daimon.core.stores.agent_chat_conversations import AgentChatConversationRow
 from daimon.core.stores.domain import Role
-from daimon.core.thread_release import caller_slot, release_now
+from daimon.core.thread_release import release_ended
 from daimon.core.turn import steering
 from daimon.core.turn.admission import Admission, admit
 from daimon.core.turn.ceiling import turn_deadline
@@ -279,11 +279,13 @@ class AgentChats:
         message: str | None,
         title: str | None = None,
         personal_memory: bool = False,
+        seal: Collection[str] = (),
         lifecycle: TurnLifecycle | None = None,
         wait: bool = False,
     ) -> AgentChatConversationRow:
-        """Open a conversation with `agent_name` and, given a message, run its first turn
-        (to its end with `wait`). Raises `AdmissionDenied` as `admit` refuses."""
+        """Open a conversation with `agent_name`, kept under the channel `seal` it starts in,
+        and, given a message, run its first turn (to its end with `wait`). Raises
+        `AdmissionDenied` as `admit` refuses."""
         conversation_id = uuid.uuid4()
         channel_id = caller.channel_id or f"{CHANNEL_SCOPE_PREFIX}{conversation_id}"
         admission = await admit_agent_chat(
@@ -303,6 +305,7 @@ class AgentChats:
                 surface=caller.surface.value,
                 personal_memory=personal_memory,
                 billing_exempt=caller.billing_exempt,
+                seal_ids=format_seal_ids(seal),
                 agent_revision=agent_revision(admission),
                 title=title,
                 now=self._clock(),
@@ -598,36 +601,28 @@ class AgentChats:
     async def archive(
         self, tenant_id: uuid.UUID, conversation_id: uuid.UUID
     ) -> AgentChatConversationRow | None:
-        """Archive the conversation, stop its turn and release its session; None when it
-        was archived already."""
+        """Archive the conversation, stop its turn and release every slot of its scope;
+        None when there is none. Again on an archived one releases what a failed try left."""
+        key = {"tenant_id": tenant_id, "conversation_id": conversation_id}
         async with self._deps.sessionmaker.begin() as db:
-            row = await conversations.archive(
-                db, tenant_id=tenant_id, conversation_id=conversation_id, now=self._clock()
+            row = await conversations.archive(db, **key, now=self._clock())
+            row = row or await conversations.get(db, **key)
+            if row is None:
+                return None
+            slots = await mux_state.slots_of_thread(
+                db, tenant_id=tenant_id, thread_id=agent_chat_scope(row.id)
             )
-        if row is None:
-            return None
         await self.cancel(tenant_id, conversation_id)
-        store = self._deps.state_store
-        if store is not None:
-            slot = caller_slot(
+        store = self._deps.state_store or mux_state.PostgresStateStore(self._deps.sessionmaker)
+        for slot, generation in slots:
+            await release_ended(
+                store,
+                slot,
+                generation=generation,
                 tenant_id=tenant_id,
-                platform=row.platform,
-                channel_id=row.channel_id,
-                thread_id=agent_chat_scope(row.id),
-                account_id=row.account_id,
+                now=self._clock(),
+                openai_project=self._deps.openai_project,
             )
-            binding = await store.get_binding(slot)
-            if binding is not None:
-                with contextlib.suppress(Exception):  # a kept slot only costs its session
-                    await release_now(
-                        self._deps.sessionmaker,
-                        store,
-                        slot,
-                        generation=binding.generation,
-                        tenant_id=tenant_id,
-                        account_id=row.account_id,
-                        now=self._clock(),
-                    )
         return row
 
     async def wait(self) -> None:

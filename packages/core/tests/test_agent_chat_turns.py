@@ -16,6 +16,7 @@ from daimon.core import agent_chat_turns as chats
 from daimon.core.agent_chat_turns import AgentChats, ChatCaller, ConversationRefused, DriveRequest
 from daimon.core.scope import ResolvedConfig
 from daimon.core.stores import agent_chat_conversations as conversations
+from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.turn import steering
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps
@@ -25,7 +26,9 @@ from daimon.core.turn.unattended import SHELL_UNATTENDED
 from daimon.testing.factories import make_account
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
-from mux.contracts.ids import ChannelRef
+from mux.contracts.ids import ChannelRef, ThreadRef
+from mux.contracts.resources import ProviderBinding
+from mux.state.lease import Slot
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 12, 18, 12, tzinfo=UTC)
@@ -111,7 +114,12 @@ async def world(
     monkeypatch.setattr(chats, "LATE_TURN_COSTS", Costs())
     deps = cast(
         TurnDeps,
-        SimpleNamespace(sessionmaker=db_session_factory, markup=Decimal(2), state_store=None),
+        SimpleNamespace(
+            sessionmaker=db_session_factory,
+            markup=Decimal(2),
+            state_store=None,
+            openai_project=None,
+        ),
     )
     caller = ChatCaller(tenant_id=account.tenant_id, platform="discord", external_user_id="ann")
     return SimpleNamespace(
@@ -228,3 +236,33 @@ async def test_openai_is_refused_as_its_shell_cannot_run_unwatched(world, monkey
     with pytest.raises(AdmissionDenied) as refused:
         await AgentChats(world.deps).start(world.caller, agent_name="helper", message="hi")
     assert refused.value.detail == SHELL_UNATTENDED, "OpenAI stays refused unattended"
+
+
+async def test_archive_releases_the_slot_of_its_scope_even_when_shared(
+    world, db_session_factory
+) -> None:
+    harness = Harness()
+    harness.release.set()
+    agent_chats = AgentChats(world.deps, drive=harness)
+    row = await agent_chats.start(world.caller, agent_name="helper", message="hi", wait=True)
+    channel = ChannelRef(tenant_id=str(row.tenant_id), platform="discord", channel_id="any")
+    # A shared slot has no account: a caller-slot lookup would never find it.
+    slot = Slot(thread=ThreadRef(channel=channel, thread_id=chats.agent_chat_scope(row.id)))
+    store = PostgresStateStore(db_session_factory)
+    await store.put_binding(
+        ProviderBinding(
+            id=f"binding-{row.id}",
+            thread=slot.thread,
+            provider="selfhosted",
+            profile="selfhosted.loop",
+            native_refs={"session": "session-1"},
+            generation=1,
+            config_revision=0,
+        ),
+        expected_generation=0,
+    )
+    archived = await agent_chats.archive(row.tenant_id, row.id)
+    assert archived is not None and archived.archived_at is not None, "archived"
+    assert await store.get_binding(slot) is None, "its slot is released, not left bound"
+    again = await agent_chats.archive(row.tenant_id, row.id)
+    assert again is not None and again.archived_at == archived.archived_at, "archive is idempotent"

@@ -1030,6 +1030,22 @@ async def slot_of_binding(session: AsyncSession, binding_id: str) -> Slot | None
     return binding_slot(await _binding(session, binding_id, generation))
 
 
+async def slots_of_thread(
+    session: AsyncSession, *, tenant_id: uuid.UUID, thread_id: str
+) -> list[tuple[Slot, int]]:
+    """Every bound slot of one thread in the tenant, with its generation."""
+    rows = await session.execute(
+        select(ProviderBindingSlot.binding_id, ProviderBindingSlot.generation).where(
+            ProviderBindingSlot.tenant_id == tenant_id,
+            ProviderBindingSlot.thread_id == thread_id,
+        )
+    )
+    return [
+        (binding_slot(await _binding(session, row.binding_id, row.generation)), row.generation)
+        for row in rows.all()
+    ]
+
+
 async def agent_of_usage_session(
     session: AsyncSession, *, tenant_id: uuid.UUID, binding_id: str, managed_session_id: str
 ) -> str | None:

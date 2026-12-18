@@ -35,6 +35,7 @@ class AgentChatConversationRow(BaseModel):
     surface: str
     personal_memory: bool
     billing_exempt: str | None
+    seal_ids: str
     agent_revision: str
     title: str | None
     session_id: str | None
@@ -85,6 +86,7 @@ async def create(
     surface: str,
     personal_memory: bool,
     billing_exempt: str | None,
+    seal_ids: str = "",
     agent_revision: str,
     title: str | None,
     now: datetime,
@@ -102,6 +104,7 @@ async def create(
         surface=surface,
         personal_memory=personal_memory,
         billing_exempt=billing_exempt,
+        seal_ids=seal_ids,
         agent_revision=agent_revision,
         title=title,
         status="idle",

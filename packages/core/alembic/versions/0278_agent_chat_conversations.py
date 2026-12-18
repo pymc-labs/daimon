@@ -2,9 +2,10 @@
 
 `agent_chat_conversation` is one conversation an agent key, the hub or the CLI opened with
 an agent on OpenAI, Gemini or a self-hosted harness: whose it is, its billing posture, the
-agent revision and provider session it runs on, and its current turn (status, message, cost,
-a cancel request, the runner's last sign of life) plus one follow-up queued behind it. `agent_chat_bundle` holds a report bundle
-uploaded for such an agent until it expires. New tables; the previous release reads neither.
+channel seal it started under, the agent revision and provider session it runs on, and its
+current turn (status, message, cost, a cancel request, the runner's last sign of life) plus
+one follow-up queued behind it. `agent_chat_bundle` holds a report bundle uploaded for such
+an agent until it expires. New tables; the previous release reads neither.
 
 downgrade: destructive
 schema: expand
@@ -39,6 +40,7 @@ def upgrade() -> None:
         sa.Column("surface", sa.Text(), nullable=False),
         sa.Column("personal_memory", sa.Boolean(), server_default=sa.false(), nullable=False),
         sa.Column("billing_exempt", sa.Text(), nullable=True),
+        sa.Column("seal_ids", sa.Text(), server_default="", nullable=False),
         sa.Column("agent_revision", sa.Text(), nullable=False),
         sa.Column("title", sa.Text(), nullable=True),
         sa.Column("session_id", sa.Text(), nullable=True),
