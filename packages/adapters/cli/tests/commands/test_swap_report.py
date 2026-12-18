@@ -8,6 +8,7 @@ import uuid
 from collections import Counter
 from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, replace
+from typing import cast
 
 import pytest
 from alembic.migration import MigrationContext
@@ -24,6 +25,7 @@ from daimon.adapters.cli.commands.cutover.swap_report import (
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Subject
 from daimon.core.mcp_server_url import same_mcp_url
+from daimon.core.session_snapshot import session_mcp_servers
 from daimon.core.space_access import (
     NoRoom,
     Place,
@@ -31,6 +33,7 @@ from daimon.core.space_access import (
     Standing,
     load_spaces,
     rule_sources,
+    server_matches,
     server_rules,
 )
 from daimon.core.spaces import WORKSPACE, from_yaml_spaces
@@ -38,20 +41,25 @@ from daimon.core.stores import agent_tool_rules as store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, list_live_agent_facts
 from daimon.core.stores.spaces import (
+    RuleRow,
     named_space_id,
     put_named_spaces,
     rule_rows,
     workspace_space_id,
 )
 from daimon.core.tool_safety import (
+    DAIMON_SERVER_NAME,
     ResolvedAgentToolRule,
     ToolCall,
     ToolSafetyPolicy,
+    ToolVerdict,
     daimon_endpoint,
     decide_tool_call,
     stricter_agent_tool_rule,
+    trusted_servers_for,
 )
-from daimon.core.turn.approvals import agent_rule_lookup
+from daimon.core.turn.approvals import RuleRead, agent_rule_lookup, resolve_bound_rule
+from daimon.core.turn.unattended_capabilities import protected_tools
 from daimon.testing.db import statements
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import tenant_metadata
@@ -69,6 +77,8 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, a
 SOURCE = "https://source.example/mcp"
 DESTINATION = "https://destination.example/mcp"
 UNRELATED = "https://unrelated.example/mcp"
+POLICY = ToolSafetyPolicy(enabled=True, agent_rules=True)
+CONFIRMED_TOOLS = frozenset({"delete_post"})
 PINNED_ROOM = "1300000000000000041"
 NAMES = parse_table(
     {
@@ -113,19 +123,21 @@ class World:
     source: str | None = SOURCE
     destination: str | None = DESTINATION
     placed: bool = False
-    public_url: str | None = None
+    public_url: str = UNRELATED
     reserved_url: str | None = SOURCE
     second_source: bool = False
+    second_reserved_url: str | None = None
     second_destination: str = DESTINATION
     named_space: bool = False
     moved_owner: bool = False
     unclaimed: bool = False
-    policy: ToolSafetyPolicy | None = None
+    policy: ToolSafetyPolicy = POLICY
 
 
 CLEARED_CURRENT_NAME = World(
     (Saved("daimon-mcp/fly_list_files", "allow"), Saved("daimon-mcp/compute_list_files", None)),
     placed=True,
+    public_url=SOURCE,
 )
 OCCUPIED_OTHER_ENDPOINT = World(
     (
@@ -210,9 +222,54 @@ def world_agents(world: World, tenant: uuid.UUID) -> tuple[BetaManagedAgentsAgen
                     if world.second_source
                     else []
                 ),
+                *(
+                    [{"type": "url", "name": DAIMON_SERVER_NAME, "url": world.second_reserved_url}]
+                    if world.second_reserved_url is not None
+                    else []
+                ),
             ],
         ),
     )
+
+
+def session_urls(
+    agent: BetaManagedAgentsAgent, public_url: str, policy: ToolSafetyPolicy
+) -> dict[str, str]:
+    return {
+        server.name: server.url
+        for server in session_mcp_servers(
+            agent,
+            frozenset(),
+            tool_safety=policy,
+            public_url=public_url,
+            confirmed_tools=CONFIRMED_TOOLS,
+        )
+    }
+
+
+def runtime_for(
+    public_url: str, policy: ToolSafetyPolicy, agents: tuple[BetaManagedAgentsAgent, ...]
+) -> Runtime:
+    trusted = {
+        agent.id: trusted_servers_for(public_url, session_urls(agent, public_url, policy))
+        for agent in agents
+    }
+    unattended = CONFIRMED_TOOLS | protected_tools(policy)
+
+    def verdict(case: Case, rule: ResolvedAgentToolRule | None, attended: bool) -> ToolVerdict:
+        return decide_tool_call(
+            policy,
+            case.call,
+            attended=attended,
+            trusted_servers=trusted[case.agent_id],
+            annotations=None,
+            confirmed_tools=CONFIRMED_TOOLS if attended else unattended,
+            agent_rule=rule,
+            owner_tools=frozenset(),
+            routine_approved=False,
+        )
+
+    return Runtime(public_url, verdict)
 
 
 async def seed_world(session: AsyncSession, world: World) -> uuid.UUID:
@@ -305,6 +362,7 @@ async def observe_product(
     also = daimon_endpoint(world.public_url)
     for agent in agents:
         urls = {entry.name: entry.url for entry in agent.mcp_servers}
+        effective = session_urls(agent, world.public_url, world.policy)
         aliases = urls.keys() | also.keys() | saved_names | {"destination"}
         keys = sorted((alias, tool) for alias in aliases for tool in tools)
         rooms = (None, *sorted({r.room for r in world.rows if r.room}), "unmentioned-room")
@@ -320,20 +378,26 @@ async def observe_product(
                 also_urls=also,
             )
             for server, tool in keys:
-                observations[ObservedCall(agent.id, room, f"{server}/{tool}")] = await lookup(
-                    ToolCall(tool_use_id="call", server_name=server, tool_name=tool)
+                observations[ObservedCall(agent.id, room, f"{server}/{tool}")] = (
+                    await lookup(ToolCall(tool_use_id="call", server_name=server, tool_name=tool))
+                    if server in effective
+                    else None
                 )
             if "create_thread" in saved_tools:
                 for arguments in ((), (("new_thread", True),)):
                     observations[
                         ObservedCall(agent.id, room, "daimon-mcp/post", arguments=arguments)
-                    ] = await lookup(
-                        ToolCall(
-                            tool_use_id="call",
-                            server_name="daimon-mcp",
-                            tool_name="post",
-                            input=dict(arguments),
+                    ] = (
+                        await lookup(
+                            ToolCall(
+                                tool_use_id="call",
+                                server_name="daimon-mcp",
+                                tool_name="post",
+                                input=dict(arguments),
+                            )
                         )
+                        if DAIMON_SERVER_NAME in effective
+                        else None
                     )
             views = [((WORKSPACE,), False), ((WORKSPACE,), True)]
             if world.named_space:
@@ -353,21 +417,21 @@ async def observe_product(
                 )
                 by_address = {
                     url: server_rules(place, spaces, rules=rows, server_url=url)
-                    for url in set((urls | also).values())
+                    for url in set(effective.values())
                 }
                 for server, tool in keys:
                     observations[
                         ObservedCall(
                             agent.id, room, f"{server}/{tool}", True, outside, standing=names
                         )
-                    ] = by_address.get((urls | also).get(server, ""), {}).get(tool)
+                    ] = by_address.get(effective.get(server, ""), {}).get(tool)
                 if "create_thread" in saved_tools:
                     for arguments in ((), (("new_thread", True),)):
                         observations[
                             ObservedCall(
                                 agent.id, room, "daimon-mcp/post", True, outside, arguments, names
                             )
-                        ] = by_address.get((urls | also).get("daimon-mcp", ""), {}).get("post")
+                        ] = by_address.get(effective.get("daimon-mcp", ""), {}).get("post")
     return observations
 
 
@@ -415,22 +479,7 @@ async def check_swap(
             for agent in agents:
                 yield agent
 
-        runtime = (
-            None
-            if named == "unknown_reserved_endpoint"
-            else Runtime(
-                world.public_url,
-                verdict=(
-                    (
-                        lambda case, rule, attended: decide_tool_call(
-                            world.policy, case.call, attended=attended, agent_rule=rule
-                        )
-                    )
-                    if world.policy is not None
-                    else None
-                ),
-            )
-        )
+        runtime = runtime_for(world.public_url, world.policy, agents)
         with statements(connection.engine) as sent:
             keeps_current_name = named == "current_name_without_explicit_rename"
             names = NAMES
@@ -500,7 +549,7 @@ async def check_swap(
         assert Counter(map(identity, accounted)) == Counter(
             identity(row) for row in saved if same_mcp_url(row.server_url, SOURCE)
         )
-        await apply_and_check(session, tenant, world, agents, report, before, named)
+        await apply_and_check(session, tenant, world, agents, report, before, saved, runtime, named)
     finally:
         await outer.rollback()
         await session.execute(text("DELETE FROM tenants WHERE id = :tenant"), {"tenant": tenant})
@@ -523,10 +572,7 @@ WORLDS = {
     "already_effective": World(
         (Saved("source/send_note", "ask"), Saved("destination/post_note", "deny", DESTINATION))
     ),
-    "default_would_allow": World(
-        (Saved("source/send_note", "allow", scope="chat_and_routines"),),
-        policy=ToolSafetyPolicy(enabled=True, agent_rules=True),
-    ),
+    "default_would_allow": World((Saved("source/send_note", "allow", scope="chat_and_routines"),)),
     "default_already_allows": World(
         (Saved("source/send_note", "allow"),), policy=ToolSafetyPolicy()
     ),
@@ -549,12 +595,38 @@ WORLDS = {
         ),
         destination=None,
     ),
-    "known_reserved_endpoint": World(
+    "runtime_converging_rules": World(
+        (Saved("source/send_note", "allow"), Saved("daimon-mcp/create_thread", "deny")),
+        destination=None,
+        public_url=SOURCE,
+    ),
+    "shared_rule_through_runtime_alias": World(
+        (
+            Saved("source/send_note", "deny"),
+            Saved("destination/post_note", "deny", DESTINATION),
+        ),
+        placed=True,
+        public_url=SOURCE,
+        second_reserved_url=UNRELATED,
+        second_destination=UNRELATED,
+    ),
+    "reserved_endpoint_redirected_away_from_source": World(
+        (Saved("daimon-mcp/create_thread", "allow"),),
+        destination=None,
+        public_url=UNRELATED,
+        reserved_url=SOURCE,
+    ),
+    "reserved_endpoint_redirected_to_source": World(
         (Saved("daimon-mcp/create_thread", "deny"),),
         reserved_url=UNRELATED,
         public_url=SOURCE,
     ),
-    "unknown_reserved_endpoint": RESERVED_WILDCARD,
+    "redirected_allow_converges_with_live_deny": World(
+        (Saved("daimon-mcp/create_thread", "allow"), Saved("source/send_note", "deny")),
+        destination=None,
+        public_url=UNRELATED,
+        reserved_url=SOURCE,
+    ),
     "known_reserved_wildcard": RESERVED_WILDCARD,
     "space_stand_in_transfer": World(
         (Saved("source/send_note", "deny", agent="space"),), placed=True, second_source=True
@@ -581,7 +653,9 @@ WORLDS = {
         second_source=True,
         second_destination=UNRELATED,
     ),
-    "current_name_without_explicit_rename": World((Saved("daimon-mcp/fly_list_files", "deny"),)),
+    "current_name_without_explicit_rename": World(
+        (Saved("daimon-mcp/fly_list_files", "deny"),), public_url=SOURCE
+    ),
     "room_denial_reaches_the_other_agents_source_alias": World(
         (Saved("source-alias/push_note", "deny", room="room-one"),),
         placed=True,
@@ -650,6 +724,10 @@ def swap_worlds(draw: st.DrawFn) -> World:
         source=draw(st.sampled_from((SOURCE, SOURCE + "/", None))),
         destination=draw(st.sampled_from((DESTINATION, DESTINATION + "/", None))),
         placed=draw(st.booleans()),
+        public_url=draw(st.sampled_from((SOURCE, SOURCE + "/", UNRELATED, UNRELATED + "/"))),
+        reserved_url=draw(
+            st.sampled_from((SOURCE, SOURCE + "/", UNRELATED, UNRELATED + "/", None))
+        ),
         second_source=draw(st.booleans()),
     )
 
@@ -685,6 +763,73 @@ def observed_call(case: Case) -> ObservedCall:
     )
 
 
+async def assert_source_evidence(
+    session: AsyncSession,
+    tenant: uuid.UUID,
+    world: World,
+    agents: tuple[BetaManagedAgentsAgent, ...],
+    report: SwapReport,
+    before: dict[ObservedCall, ResolvedAgentToolRule | None],
+    saved: list[store.StoredAgentToolRule],
+) -> None:
+    spaces = await load_spaces(session, tenant)
+    also = daimon_endpoint(world.public_url)
+    bindings = {a.id: {s.name: s.url for s in a.mcp_servers} for a in agents}
+    effective = {a.id: session_urls(a, world.public_url, world.policy) for a in agents}
+    for case, answer in dict.fromkeys(
+        pair
+        for move in report.moves + report.occupied
+        for evidence in move.cases
+        for pair in evidence.sources
+    ):
+        address = effective[case.agent_id][case.call.server_name]
+        assert same_mcp_url(address, SOURCE)
+        assert answer.address is not None and same_mcp_url(answer.address, address)
+        assert answer.rule == before[observed_call(case)]
+        if case.place is None:
+
+            async def read_key(
+                key: str, url: str, room: str | None, agent_id: str = case.agent_id
+            ) -> RuleRead[store.StoredAgentToolRule]:
+                matches = store.call_matches(
+                    saved,
+                    tenant_id=tenant,
+                    agent_id=agent_id,
+                    tool_key=key,
+                    server_url=url,
+                    channel_id=room,
+                )
+                return store.resolve_call(matches), matches
+
+            _, matches = await resolve_bound_rule(
+                case.call,
+                read_key,
+                server_urls=bindings[case.agent_id],
+                channel_id=case.room,
+                also_urls=also,
+            )
+        else:
+            rules = await rule_rows(
+                session,
+                tenant_id=tenant,
+                spaces=rule_sources(case.place, spaces),
+                agent=case.agent_id,
+            )
+            matching_rules = {
+                row
+                for tool, row in server_matches(case.place, spaces, rules=rules, server_url=address)
+                if tool == case.call.tool_name
+            }
+            matches = tuple(
+                r
+                for r in saved
+                if (r.space_id is not None or r.agent_id == case.agent_id)
+                and RuleRow(r.space_id, r.tool_key, r.server_url, r.channel_id, r.rule, r.scope)
+                in matching_rules
+            )
+        assert {identity(row) for row in answer.matches} == {identity(row) for row in matches}
+
+
 async def apply_and_check(
     session: AsyncSession,
     tenant: uuid.UUID,
@@ -692,6 +837,8 @@ async def apply_and_check(
     agents: tuple[BetaManagedAgentsAgent, ...],
     report: SwapReport,
     before: dict[ObservedCall, ResolvedAgentToolRule | None],
+    saved: list[store.StoredAgentToolRule],
+    runtime: Runtime,
     named: str,
 ) -> None:
     inserts = [move.target for move in report.moves if move.target is not None]
@@ -734,9 +881,23 @@ async def apply_and_check(
         ]
     if named == "attachment_resurrects_allow":
         assert not inserts and report.attachment_collisions[0].existing_url is None
-    if named == "known_reserved_endpoint":
+    if named == "runtime_converging_rules":
         (target,) = inserts
-        assert target.rule == ResolvedAgentToolRule(rule="deny")
+        assert (target.tool_key, target.rule) == (
+            "destination/post_note",
+            ResolvedAgentToolRule(rule="deny"),
+        )
+        (move,) = report.moves
+        assert {(r.tool_key, r.revision) for r in move.sources} == {
+            ("source/send_note", 1),
+            ("daimon-mcp/create_thread", 1),
+        }
+    if named == "reserved_endpoint_redirected_to_source":
+        (target,) = inserts
+        assert (target.tool_key, target.rule) == (
+            "destination/post_note",
+            ResolvedAgentToolRule(rule="deny"),
+        )
         assert any(
             case.key == "daimon-mcp/post"
             and case.arguments == (("new_thread", True),)
@@ -759,28 +920,55 @@ async def apply_and_check(
             ("room-one", "deny"),
             ("unmentioned-room", "ask"),
         }
-    if named == "shared_rule_has_a_blocked_caller":
+    if named in {"shared_rule_has_a_blocked_caller", "shared_rule_through_runtime_alias"}:
+        assert not inserts
         (collision,) = report.occupied
         assert not collision.already_at_destination
         assert collision.reason and collision.target is None
         assert {case.case.agent_id for case in collision.cases} == {"agent-one", "agent-two"}
-    if named in {"unknown_reserved_endpoint", "known_reserved_wildcard"}:
+        if named == "shared_rule_through_runtime_alias":
+            assert {
+                case.key.split("/", 1)[0]
+                for evidence in collision.cases
+                for case, _ in evidence.sources
+                if case.agent_id == "agent-two"
+            } == {DAIMON_SERVER_NAME}
+    if named in {
+        "reserved_endpoint_redirected_away_from_source",
+        "redirected_allow_converges_with_live_deny",
+    }:
+        assert before[ObservedCall("agent-one", None, "daimon-mcp/create_thread")] == (
+            ResolvedAgentToolRule(rule="allow")
+        )
+        if named == "reserved_endpoint_redirected_away_from_source":
+            assert not inserts
+        else:
+            (target,) = inserts
+            assert (target.tool_key, target.rule) == (
+                "destination/post_note",
+                ResolvedAgentToolRule(rule="deny"),
+            )
+            (move,) = report.moves
+            assert [(r.tool_key, r.revision) for r in move.sources] == [("source/send_note", 1)]
+        (foreign,) = report.occupied
+        assert [(r.tool_key, r.revision) for r in foreign.sources] == [
+            ("daimon-mcp/create_thread", 1)
+        ]
+        assert foreign.reason == "This rule matches a call that reaches another server."
+        assert not foreign.already_at_destination and foreign.target is None
+    if named == "known_reserved_wildcard":
         assert before[ObservedCall("agent-one", None, "daimon-mcp/create_thread")] == (
             ResolvedAgentToolRule(rule="deny")
         )
+        assert before[ObservedCall("agent-one", None, "destination/post_note")] == (
+            ResolvedAgentToolRule(rule="allow")
+        )
+        assert not inserts
         (collision,) = [
             item for item in report.occupied if item.tool_key == "destination/post_note"
         ]
-        assert not collision.already_at_destination
-        if named == "unknown_reserved_endpoint":
-            assert collision.reason and "address is needed" in collision.reason
-            assert {
-                (r.tool_key, item.already_at_destination, item.target)
-                for item in report.occupied
-                for r in item.sources
-            } == {("daimon-mcp/*", False, None), ("daimon-mcp/create_thread", False, None)}
-        else:
-            assert {case.required.rule for case in collision.cases} == {"deny"}
+        assert not any(move.already_at_destination for move in report.moves + report.occupied)
+        assert {case.required.rule for case in collision.cases} == {"deny"}
     if named == "current_name_without_explicit_rename":
         (target,) = inserts
         assert (target.tool_key, target.rule.rule) == ("destination/compute_list_files", "deny")
@@ -828,6 +1016,8 @@ async def apply_and_check(
             ("agent-two", "destination/same_note")
         ]
 
+    await assert_source_evidence(session, tenant, world, agents, report, before, saved)
+
     for target in inserts:
         await store.set_rule(
             session,
@@ -863,10 +1053,14 @@ async def apply_and_check(
     also = daimon_endpoint(world.public_url)
     bindings = {a.id: {s.name: s.url for s in a.mcp_servers} for a in agents}
     source_aliases = {
-        agent: {name for name, url in urls.items() if same_mcp_url(url, SOURCE)}
-        | {name for name, url in also.items() if same_mcp_url(url, SOURCE)}
+        agent: {
+            name
+            for name, url in (urls | also).items()
+            if name in urls and same_mcp_url(url, SOURCE)
+        }
         for agent, urls in bindings.items()
     }
+    current = {a.id: session_urls(a, world.public_url, world.policy) for a in agents}
     blocked_agents = {collision.agent_id for collision in report.attachment_collisions}
     new_binding = next(s for s in AGENT.mcp_servers if s.name == "destination")
     post_agents = tuple(
@@ -877,7 +1071,7 @@ async def apply_and_check(
         else agent
         for agent in agents
     )
-    post_bindings = {a.id: {s.name: s.url for s in a.mcp_servers} for a in post_agents}
+    post_bindings = {a.id: session_urls(a, world.public_url, world.policy) for a in post_agents}
     after = await observe_product(session, tenant, post_agents, world)
     routes = (
         {"compute_list_files": ("compute_list_files",)}
@@ -906,7 +1100,7 @@ async def apply_and_check(
     for call, actual in after.items():
         previous = before[call]
         server, _, tool = call.key.partition("/")
-        address = bindings[call.agent].get(server)
+        address = current[call.agent].get(server)
         was_destination = address is not None and same_mcp_url(address, DESTINATION)
         now = post_bindings[call.agent].get(server)
         is_destination = now is not None and same_mcp_url(now, DESTINATION)
@@ -929,12 +1123,11 @@ async def apply_and_check(
             required = stricter_agent_tool_rule(required, source)
         if source_answers:
             required_answers[call] = required
-            if named != "unknown_reserved_endpoint":
-                assert call in compared, call
-                if not is_destination or actual != required:
-                    assert call in unresolved or (
-                        call.agent in blocked_agents and not is_destination
-                    ), call
+            assert call in compared, call
+            if not is_destination or actual != required:
+                assert call in unresolved or (
+                    call.agent in blocked_agents and not is_destination
+                ), call
         if actual == previous:
             continue
         assert mapped and is_destination, call
@@ -942,16 +1135,10 @@ async def apply_and_check(
         if actual is not None and actual.rule == "allow":
             assert any(answer.rule == "allow" for answer in source_answers)
             if previous is None and was_destination:
-                assert world.policy is not None
-                tool_call = ToolCall(tool_use_id="call", server_name=server, tool_name=tool)
+                case = Case(call.agent, call.room, None, call.key, call.arguments)
                 for attended in (True, False):
-                    expected = decide_tool_call(world.policy, tool_call, attended=attended).outcome
-                    observed = decide_tool_call(
-                        world.policy,
-                        tool_call,
-                        attended=attended,
-                        agent_rule=actual,
-                    ).outcome
+                    expected = runtime.verdict(case, None, attended).outcome
+                    observed = runtime.verdict(case, actual, attended).outcome
                     assert observed != "allow" or expected == "allow"
 
     for move in (*report.moves, *report.occupied):
@@ -959,24 +1146,15 @@ async def apply_and_check(
             assert move.cases and move.rule == move.target.rule
         for evidence in move.cases:
             lookup = observed_call(evidence.case)
-            for source_call, source_answer in evidence.sources:
-                assert source_answer.rule == before[observed_call(source_call)]
             assert evidence.destination.rule == before[lookup]
             assert evidence.projected.rule == after[lookup]
             assert evidence.required == required_answers[lookup]
             if move.already_at_destination:
                 server = lookup.key.partition("/")[0]
-                assert same_mcp_url(bindings[lookup.agent][server], DESTINATION)
+                assert same_mcp_url(current[lookup.agent][server], DESTINATION)
                 assert before[lookup] == evidence.required
             if move.target is not None:
                 assert after[lookup] == evidence.required
-
-
-async def _agents(tenant: uuid.UUID) -> AsyncIterator[BetaManagedAgentsAgent]:
-    yield AGENT.model_copy(update={"metadata": tenant_metadata(tenant, AGENT.name)})
-    yield ma_agent(
-        id="agent-two", name="Second", version=7, metadata=tenant_metadata(tenant, "Second")
-    )
 
 
 async def _report(
@@ -984,16 +1162,30 @@ async def _report(
     tenant_id: uuid.UUID,
     *,
     agents: AsyncIterable[BetaManagedAgentsAgent] | None = None,
+    public_url: str = UNRELATED,
+    first_agent: BetaManagedAgentsAgent = AGENT,
 ) -> SwapReport:
+    inventory = (
+        first_agent.model_copy(update={"metadata": tenant_metadata(tenant_id, first_agent.name)}),
+        ma_agent(
+            id="agent-two", name="Second", version=7, metadata=tenant_metadata(tenant_id, "Second")
+        ),
+    )
+
+    async def agent_stream() -> AsyncIterator[BetaManagedAgentsAgent]:
+        for agent in inventory:
+            yield agent
+
     return await read_swap_report(
         session,
         tenant_id=tenant_id,
-        agents=_agents(tenant_id) if agents is None else agents,
+        agents=agent_stream() if agents is None else agents,
         source_url=SOURCE,
         destination_name="destination",
         destination_url=DESTINATION,
         destination_tools=DESTINATION_TOOLS,
         names=NAMES,
+        runtime=runtime_for(public_url, POLICY, inventory),
     )
 
 
@@ -1018,6 +1210,47 @@ async def _save(
         set_by="admin",
         actor=Subject(is_admin=True),
     )
+
+
+@pytest.mark.parametrize("defect", ["absent-runtime", "empty-endpoint", "missing-verdict-provider"])
+async def test_report_refuses_missing_context_before_reading_agents_or_sql(
+    db_engine: AsyncEngine, defect: str
+) -> None:
+    valid = runtime_for(UNRELATED, POLICY, (AGENT,))
+    runtime = {
+        "absent-runtime": None,
+        "empty-endpoint": replace(valid, public_url=""),
+        "missing-verdict-provider": replace(valid, verdict=None),
+    }[defect]
+    consumed = False
+
+    async def agent_stream() -> AsyncIterator[BetaManagedAgentsAgent]:
+        nonlocal consumed
+        consumed = True
+        yield AGENT
+
+    inputs = {
+        "tenant_id": uuid.uuid4(),
+        "agents": agent_stream(),
+        "source_url": SOURCE,
+        "destination_name": "destination",
+        "destination_url": DESTINATION,
+        "destination_tools": DESTINATION_TOOLS,
+        "names": NAMES,
+    }
+    with statements(db_engine) as sent:
+        async with AsyncSession(db_engine) as caller:
+            with pytest.raises(IncompleteSwapRead) as caught:
+                await read_swap_report(caller, **inputs, runtime=cast(Runtime, runtime))
+            assert str(caught.value) == (
+                "Run this report with the deployment's tool server address and permission settings."
+            )
+            if defect == "absent-runtime":
+                with pytest.raises(TypeError, match="required keyword-only argument: 'runtime'"):
+                    await read_swap_report(caller, **inputs)
+            assert not caller.in_transaction()
+    assert not consumed
+    assert not sent
 
 
 @pytest.mark.parametrize(
@@ -1232,6 +1465,7 @@ async def test_failed_final_agent_read_refuses_without_writing(
             destination_url=DESTINATION,
             destination_tools=DESTINATION_TOOLS,
             names=NAMES,
+            runtime=runtime_for(UNRELATED, POLICY, (first,)),
         )
 
     assert caught.value.__cause__ is failure, "a partial walk must preserve the read failure"
@@ -1263,15 +1497,24 @@ async def test_two_entries_account_for_each_rule_and_repeat_without_writes(
     await db_session.commit()
 
     connection = await db_session.connection()
+    agent = ma_agent(
+        id=AGENT.id,
+        name=AGENT.name,
+        version=AGENT.version,
+        mcp_servers=[
+            {"type": "url", "name": server.name, "url": server.url} for server in AGENT.mcp_servers
+        ]
+        + [{"type": "url", "name": DAIMON_SERVER_NAME, "url": SOURCE}],
+    )
     with statements(connection.engine) as sent:
-        first = await _report(db_session, workspace.id)
-        second = await _report(db_session, workspace.id)
+        first = await _report(db_session, workspace.id, public_url=SOURCE, first_agent=agent)
+        second = await _report(db_session, workspace.id, public_url=SOURCE, first_agent=agent)
 
     assert first == second, "the same saved state gives the same report on a second read"
     assert_read_only(sent)
     assert first.tenant_id == workspace.id, "the report identifies its workspace"
     assert [(a.id, a.revision, a.source_names, a.destination_names) for a in first.agents] == [
-        ("agent-one", 3, ("source",), ("destination",)),
+        ("agent-one", 3, ("daimon-mcp", "source"), ("destination",)),
         ("agent-two", 7, (), ()),
     ], "the inventory includes an agent with no relevant server"
     assert len(first.saved_rules) == 13, "destination and unrelated rows stay in the inventory"
@@ -1309,13 +1552,11 @@ async def test_two_entries_account_for_each_rule_and_repeat_without_writes(
             "allow",
             False,
         ),
-        (
-            "destination/show_files",
-            (("agent-one", None, "daimon-mcp/fly_list_files", 1),),
-            "deny",
-            False,
-        ),
     }
+    (held_clear,) = [item for item in first.occupied if item.tool_key == "destination/show_files"]
+    assert [(row.tool_key, row.rule, row.revision) for row in held_clear.existing] == [
+        ("destination/show_files", None, 1)
+    ]
     assert [
         (identity(item.source), item.requested_tool, item.guidance) for item in first.unmapped
     ] == [
@@ -1324,4 +1565,7 @@ async def test_two_entries_account_for_each_rule_and_repeat_without_writes(
         (("agent-one", None, "source/move_note", 1), "save_note", ""),
     ]
     assert list(map(identity, first.cleared)) == [("agent-one", None, "source/cleared_note", 1)]
-    assert list(map(identity, first.inactive)) == [("agent-one", None, "source-alias/push_note", 1)]
+    assert set(map(identity, first.inactive)) == {
+        ("agent-one", None, "source-alias/push_note", 1),
+        ("agent-one", None, "daimon-mcp/fly_list_files", 1),
+    }

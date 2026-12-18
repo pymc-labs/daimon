@@ -8,6 +8,7 @@ from collections.abc import AsyncIterable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import reduce
 from itertools import combinations
+from typing import cast
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_view import is_tenant_agent
@@ -51,7 +52,7 @@ from daimon.core.tool_safety import (
     stricter_agent_tool_rule,
 )
 from daimon.core.turn.approvals import RuleRead, resolve_bound_rule
-from pydantic import ValidationError
+from pydantic import HttpUrl, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
@@ -60,6 +61,11 @@ from .names import Name, Table
 
 class IncompleteSwapRead(RuntimeError):
     """The workspace inventory cannot be used to calculate a swap."""
+
+
+_RUNTIME_REQUIRED = (
+    "Run this report with the deployment's tool server address and permission settings."
+)
 
 
 @dataclass(frozen=True)
@@ -162,8 +168,8 @@ class SwapReport:
 
 @dataclass(frozen=True)
 class Runtime:
-    public_url: str | None
-    verdict: Callable[[Case, ResolvedAgentToolRule | None, bool], ToolVerdict] | None = None
+    public_url: str
+    verdict: Callable[[Case, ResolvedAgentToolRule | None, bool], ToolVerdict]
 
 
 type Bindings = dict[str, dict[str, str]]
@@ -193,7 +199,7 @@ def _bindings(
         if len(urls) != len(agent.mcp_servers):
             raise IncompleteSwapRead("An agent returned the same server name twice.")
         before[agent.id] = after[agent.id] = urls
-        if not any(same_mcp_url(url, source) for url in (urls | dict(also)).values()):
+        if not any(same_mcp_url(also.get(server, url), source) for server, url in urls.items()):
             continue
         if (held := replaced_server_url(agent, server_name=name, url=destination)) is not None:
             collisions[agent.id] = AttachmentCollision(
@@ -289,11 +295,11 @@ async def _observe(
     for case in cases:
         server, _, tool = case.key.partition("/")
         urls = bindings[case.agent_id]
-        address = also.get(server, urls.get(server))
+        if server not in urls:
+            found[case] = Answer(None, None)
+            continue
+        address = also.get(server, urls[server])
         if case.place is not None:
-            if address is None:
-                found[case] = Answer(None, None)
-                continue
             key = (case.agent_id, case.place, address)
             if key not in space_reads:
                 matches = tuple(
@@ -350,26 +356,33 @@ def _mapped_answers(
     before: Observations,
     after: Observations,
     successors: Mapping[RowIdentity, str],
+    source: str,
     destination: str,
     name: str,
-) -> SourceAnswers:
+) -> tuple[SourceAnswers, dict[RowIdentity, set[ResolvedAgentToolRule]], set[RowIdentity]]:
     destinations: dict[tuple[str, str | None, Place | None, str], list[Case]] = defaultdict(list)
     for case, answer in after.items():
-        # Keep the requested name for each caller even if its binding is missing or occupied.
         if case.call.server_name == name or (
             case.place is not None and answer.reaches(destination)
         ):
             destinations[case.agent_id, case.room, case.place, case.call.tool_name].append(case)
+
     found: SourceAnswers = defaultdict(list)
+    live: dict[RowIdentity, set[ResolvedAgentToolRule]] = defaultdict(set)
+    elsewhere: set[RowIdentity] = set()
     for case, answer in before.items():
         if answer.rule is None or current_tool_key(case.key) != case.key:
             continue
-        for successor in sorted(
-            {successors[_identity(r)] for r in answer.matches if _identity(r) in successors}
-        ):
+        keys = {_identity(row) for row in answer.matches}
+        if not answer.reaches(source):
+            elsewhere.update(keys)
+            continue
+        for key in keys:
+            live[key].add(answer.rule)
+        for successor in sorted({successors[k] for k in keys if k in successors}):
             for target in destinations[case.agent_id, case.room, case.place, successor]:
                 found[target].append((case, answer))
-    return found
+    return found, dict(live), elsewhere.difference(live)
 
 
 async def _preflight(
@@ -447,7 +460,7 @@ def _project(
     )
 
 
-def _changes_default(case: Case, before: Answer, after: Answer, runtime: Runtime | None) -> bool:
+def _changes_default(case: Case, before: Answer, after: Answer, runtime: Runtime) -> bool:
     if (
         before.address is None
         or before.rule is not None
@@ -455,14 +468,10 @@ def _changes_default(case: Case, before: Answer, after: Answer, runtime: Runtime
         or after.rule.rule != "allow"
     ):
         return False
-    return (
-        runtime is None
-        or runtime.verdict is None
-        or any(
-            runtime.verdict(case, None, attended).outcome != "allow"
-            and runtime.verdict(case, after.rule, attended).outcome == "allow"
-            for attended in (True, False)
-        )
+    return any(
+        runtime.verdict(case, None, attended).outcome != "allow"
+        and runtime.verdict(case, after.rule, attended).outcome == "allow"
+        for attended in (True, False)
     )
 
 
@@ -475,7 +484,7 @@ async def _compare(
     before: Observations,
     proposals: Sequence[Proposal],
     required: Mapping[Case, ResolvedAgentToolRule],
-    runtime: Runtime | None,
+    runtime: Runtime,
 ) -> tuple[Observations, dict[WriteTarget, str], dict[str, Case]]:
     pending = {p.target: p for p in proposals if p.reason is None and not p.already}
     rejected: dict[WriteTarget, str] = {}
@@ -536,9 +545,9 @@ async def _report(
     destination: str,
     tools: frozenset[str],
     names: Table,
-    runtime: Runtime | None,
+    runtime: Runtime,
 ) -> SwapReport:
-    also = daimon_endpoint(runtime.public_url) if runtime is not None else {}
+    also = daimon_endpoint(runtime.public_url)
     current, proposed, attachments = _bindings(agents, source, name, destination, also)
     source_rows = tuple(r for r in rows if same_mcp_url(r.server_url, source))
     renames = {_identity(r): _successor(r, names) for r in source_rows}
@@ -550,28 +559,8 @@ async def _report(
     calls = tuple(_calls(tenant, rows, spaces, current, proposed, also, name, successors.values()))
     before = await _observe(rows, spaces, current, also, calls)
     attached = await _observe(rows, spaces, proposed, also, calls)
-    active = {
-        _identity(r)
-        for case, answer in before.items()
-        if current_tool_key(case.key) == case.key
-        for r in answer.matches
-    }
-    unknown_runtime = {
-        _identity(row)
-        for row in source_rows
-        if runtime is None
-        and row.rule is not None
-        and (
-            row.tool_key.startswith(f"{DAIMON_SERVER_NAME}/")
-            or (name == DAIMON_SERVER_NAME and _identity(row) in active)
-        )
-    }
-    mapped = _mapped_answers(
-        before,
-        attached,
-        {key: tool for key, tool in successors.items() if key not in unknown_runtime},
-        destination,
-        name,
+    mapped, live, elsewhere = _mapped_answers(
+        before, attached, successors, source, destination, name
     )
     required = {
         case: rule
@@ -601,7 +590,7 @@ async def _report(
         key = _identity(row)
         if row.rule is None:
             cleared.append(row)
-        elif key in unknown_runtime:
+        elif key in elsewhere:
             tool = successors.get(key)
             occupied.append(
                 RuleMove(
@@ -612,10 +601,10 @@ async def _report(
                     already_at_destination=False,
                     target=None,
                     cases=(),
-                    reason="The deployment's own tool server address is needed for this rule.",
+                    reason="This rule matches a call that reaches another server.",
                 )
             )
-        elif key not in active:
+        elif key not in live:
             inactive.append(row)
         elif key not in successors:
             rename = renames[key]
@@ -649,12 +638,7 @@ async def _report(
             agent, room, key
         ] > 1:
             reason = reason or "More than one proposed insert would occupy the destination key."
-        elif rule.rule == "allow" and not any(
-            answer.rule == rule
-            for case in relevant
-            for _, answer in mapped[case]
-            if any(row in sources for row in answer.matches)
-        ):
+        elif rule.rule == "allow" and not any(rule in live[_identity(r)] for r in sources):
             reason = (
                 reason or "The source rule does not grant this permission in any matching call."
             )
@@ -738,9 +722,15 @@ async def read_swap_report(
     destination_url: str,
     destination_tools: frozenset[str],
     names: Table,
-    runtime: Runtime | None = None,
+    runtime: Runtime,
 ) -> SwapReport:
     """Compare saved rules from one snapshot against the proposed bindings and edits."""
+    if not isinstance(cast(object, runtime), Runtime) or not callable(runtime.verdict):
+        raise IncompleteSwapRead(_RUNTIME_REQUIRED)
+    try:
+        HttpUrl(runtime.public_url)
+    except ValidationError:
+        raise IncompleteSwapRead(_RUNTIME_REQUIRED) from None
     if (
         not canonical_mcp_url(source_url)
         or not canonical_mcp_url(destination_url)
