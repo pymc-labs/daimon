@@ -214,6 +214,7 @@ async def project_revision(
         free_web_searches=searches.free,
         paid_web_searches=searches.paid,
         settled_usd=settled_usd,
+        estimated=observation.estimated,
     )
     inserted = await session.scalar(
         pg_insert(UsageEvent)
@@ -670,7 +671,7 @@ async def copy_channel_events(
     counts = (
         "model", "input_tokens", "output_tokens", "cache_read_input_tokens",
         "cache_creation_input_tokens", "observation_revision", "web_searches",
-        "free_web_searches", "paid_web_searches", "settled_usd",
+        "free_web_searches", "paid_web_searches", "settled_usd", "estimated",
     )  # fmt: skip
     source = select(
         literal(to_tenant_id).label("tenant_id"),

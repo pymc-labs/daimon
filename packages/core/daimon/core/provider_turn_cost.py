@@ -9,7 +9,8 @@ allowance is only claimed at settlement.
 A GPT turn's usage can arrive after the turn ended (`openai_late_usage`). The
 recorder hands each recorded revision, priced with the turn's own tariff and
 infrastructure, to `LATE_TURN_COSTS`: the footer takes its debit when it renders,
-or waits for it and edits it in.
+or waits for it and edits it in. A debit priced from an estimate
+(`UsageObservation.estimated`) shows as one until the exact report replaces it.
 """
 
 from __future__ import annotations
@@ -18,9 +19,10 @@ import asyncio
 import contextvars
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, localcontext
+from typing import Protocol
 
 import structlog
 from daimon.core.infrastructure_cost import ZERO_INFRASTRUCTURE_PROFILES, known_infrastructure_usd
@@ -39,8 +41,12 @@ from mux.profiles import get_profile
 
 log = structlog.get_logger(__name__)
 
-#: Edits a debit priced after the turn ended into the footer the turn posted; True once it did.
-type ShowDebit = Callable[[float], Awaitable[bool]]
+
+class ShowDebit(Protocol):
+    """Edits a debit priced after the turn ended into the footer the turn posted; True once
+    it did. `estimated`: priced from an estimate the provider has not reported yet."""
+
+    async def __call__(self, debit: float, *, estimated: bool = False) -> bool: ...
 
 
 def observation_debit(
@@ -107,8 +113,9 @@ class _Footer:
     context: contextvars.Context
     place: tuple[str, str, str | None] | None
     expires: float
-    shown: Decimal | None
-    latest: Decimal | None = None
+    #: The debit and whether it is an estimate, as shown and as last settled.
+    shown: tuple[Decimal, bool] | None
+    latest: tuple[Decimal, bool] | None = None
     final: bool = False
     #: The one edit in flight; it shows `latest` until that one landed.
     task: asyncio.Task[None] | None = None
@@ -141,7 +148,8 @@ class LateTurnCosts:
     ) -> None:
         self._max_waiting, self._max_age_s, self._retry_s = max_waiting, max_age_s, retry_s
         self._clock = clock
-        self._settled: OrderedDict[tuple[str, str], tuple[Decimal, bool]] = OrderedDict()
+        #: Each key's debit, whether it was final and whether it was an estimate.
+        self._settled: OrderedDict[tuple[str, str], tuple[Decimal, bool, bool]] = OrderedDict()
         self._waiting: OrderedDict[tuple[str, str], _Footer] = OrderedDict()
         self._shows: set[asyncio.Task[None]] = set()
 
@@ -159,10 +167,12 @@ class LateTurnCosts:
             settled = [self._settled.get((o.session.id, o.id)) for o in totals.selected]
             if guessed is not None or not settled or None in settled:
                 return guessed
-            return float(sum(debit for debit, _ in filter(None, settled)))
+            return float(sum(debit for debit, _, _ in filter(None, settled)))
         (observation,) = totals.selected
         key = (observation.session.id, observation.id)
-        debit, final = self._settled.get(key, (None, observation.final))
+        debit, final, estimated = self._settled.get(
+            key, (None, observation.final, observation.estimated)
+        )
         if not final:
             now = self._clock()
             while self._waiting and next(iter(self._waiting.values())).expires <= now:
@@ -173,10 +183,17 @@ class LateTurnCosts:
                 contextvars.copy_context(),
                 _place(current_outcome.get()),
                 now + self._max_age_s,
-                debit,
+                None if debit is None else (debit, estimated),
             )
             self._bound(self._waiting, key)
         return guessed if debit is None else float(debit)
+
+    def estimated(self, totals: UsageTotals) -> bool:
+        """Whether the debit `turn_debit` shows counts an estimate."""
+        if not isinstance(totals, ProviderUsageTotals):
+            return False
+        settled = ((self._settled.get((o.session.id, o.id)), o) for o in totals.selected)
+        return any(o.estimated if entry is None else entry[2] for entry, o in settled)
 
     def release(self, tenant_id: object, platform: str, thread_id: str | None) -> None:
         """A turn starts in this thread: earlier footers there take no later debit."""
@@ -212,17 +229,17 @@ class LateTurnCosts:
             return
         if footer is None:
             if debit is not None:  # settled before the footer rendered: it takes this one
-                self._settled[key] = (debit, observation.final)
+                self._settled[key] = (debit, observation.final, observation.estimated)
                 self._bound(self._settled, key)
             return
         if debit is None:
             if observation.final:
                 del self._waiting[key]
             return
-        footer.latest, footer.final = debit, observation.final
+        footer.latest, footer.final = (debit, observation.estimated), observation.final
         if footer.task is not None and not footer.task.done():
             return  # one edit per footer: the one in flight shows the newest debit next
-        if debit == footer.shown:
+        if footer.latest == footer.shown:
             if observation.final:
                 del self._waiting[key]
             return
@@ -241,20 +258,20 @@ class LateTurnCosts:
         delays, attempt, trying = (0.0, *self._retry_s), 0, footer.latest
         while attempt < len(delays):
             await asyncio.sleep(delays[attempt])
-            debit = footer.latest
-            if self._waiting.get(key) is not footer or debit is None:
+            latest = footer.latest
+            if self._waiting.get(key) is not footer or latest is None:
                 return  # released or expired
-            if debit == footer.shown:
+            if latest == footer.shown:
                 if footer.final:
                     del self._waiting[key]
                 return
             try:
-                applied = await footer.show(float(debit))
+                applied = await footer.show(float(latest[0]), estimated=latest[1])
             except Exception:  # a footer edit is cosmetic: a failed one is retried, then dropped
                 log.warning("late_turn_cost.show_failed", key=":".join(key), exc_info=True)
                 applied = False
             if applied:
-                footer.shown = debit
+                footer.shown = latest
             attempt = 0 if applied else attempt + 1
             if footer.latest != trying:  # settled meanwhile: the newest debit gets its own tries
                 attempt, trying = 0, footer.latest

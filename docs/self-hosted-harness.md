@@ -167,15 +167,16 @@ These variables of the `harness` service tune it; set one in
   Daimon's Approve card.
 - **Spend limit.** Each reply and side call checks the balance and limits
   first. A reply stops once its bill before markup, infrastructure included,
-  passes the setup's reply limit, or at its tool-call or time limit. A [long job](long-jobs.md) stops at its own limit.
+  passes the setup's reply limit, or at its tool-call or time limit. A
+  [long job](long-jobs.md) stops at its own limit.
   A team's turns on one model stop for the day at
   [`DAIMON_BILLING__SELFHOSTED_DAILY_MODEL_CAP_USD`](configuration.md#daimon_billing__selfhosted_daily_model_cap_usd),
   and all teams' at
   [`DAIMON_PROVIDER_DAILY_CEILING_USD__SELFHOSTED`](configuration.md#daimon_provider_daily_ceiling_usd__selfhosted).
 - **Billing.** A request bills the gateway's reported cost plus
   infrastructure; a free model bills only infrastructure. A report above ten
-  times the model's price waits in `daimon usage pending`. A stopped request
-  bills what OpenRouter reports later; elsewhere it stays unknown.
+  times the model's price waits in `daimon usage pending`. An unreported
+  request bills an estimate at the model's price until reported.
   [Billing](billing.md#what-is-metered) has the rest.
 - **Commands.** A command runs for 300 seconds at most, unless its turn sets
   another limit, and never past the turn's deadline. Its CPU limit never stops it sooner. When the call ends,

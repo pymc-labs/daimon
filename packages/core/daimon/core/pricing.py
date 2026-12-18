@@ -266,14 +266,13 @@ def cost_of_totals(
     return short_cost + long_cost
 
 
-def format_cost(amount: float | None) -> str | None:
-    """Max 3 decimals, trailing zeros stripped. Amounts < $0.001 render as `<$0.001`."""
+def format_cost(amount: float | None, *, estimated: bool = False) -> str | None:
+    """Max 3 decimals, trailing zeros stripped. Amounts < $0.001 render as `<$0.001`; an
+    `estimated` one ends in "(estimate)"."""
     if amount is None:
         return None
-    if amount < 0.001:
-        return "<$0.001"
-    s = f"{amount:.3f}".rstrip("0").rstrip(".")
-    return f"${s}"
+    s = "<$0.001" if amount < 0.001 else "$" + f"{amount:.3f}".rstrip("0").rstrip(".")
+    return s + " (estimate)" if estimated else s
 
 
 @dataclass(frozen=True)

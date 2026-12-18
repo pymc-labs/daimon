@@ -4,7 +4,10 @@
   plus the setup's infrastructure cost; a report above ten times that price
   waits in `daimon usage pending`. A free model bills only the infrastructure
   cost. With no cost reported, the frozen price bills: cache writes with no
-  listed rate at the input rate, and a search with no listed rate stays pending. Usage reported after its reply ended bills
+  listed rate at the input rate, and a search with no listed rate stays pending.
+  A request the gateway never reports bills the harness's estimate at the
+  frozen price, marked as an estimate in the footer and `daimon usage turns`
+  until the exact report replaces it. Usage reported after its reply ended bills
   that reply's person, and the scheduler reads it when nobody writes again. A
   reply stops once its bill before markup, infrastructure included, passes the
   setup's reply limit, 0.50 USD unless set. Spend limits, allowances and

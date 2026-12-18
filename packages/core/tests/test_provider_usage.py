@@ -501,7 +501,7 @@ async def test_late_driver_usage_reaches_the_waiting_footer_as_the_ledger_debit(
     """The OpenAI driver names no model: the footer gets the debit the recorder settled."""
     ref, turn, shown = observation().session, {"id": "late-turn", "usage": None}, list[float]()
 
-    async def show(debit: float) -> bool:
+    async def show(debit: float, *, estimated: bool = False) -> bool:
         shown.append(debit)
         return True
 
@@ -537,7 +537,7 @@ async def test_a_stale_revision_never_overwrites_the_newer_debit_in_the_footer(s
     """A revision recorded after a newer one is stale: the footer keeps the newer debit."""
     ref, turn, shown = observation().session, {"id": "stale-turn", "usage": None}, list[float]()
 
-    async def show(debit: float) -> bool:
+    async def show(debit: float, *, estimated: bool = False) -> bool:
         shown.append(debit)
         return True
 

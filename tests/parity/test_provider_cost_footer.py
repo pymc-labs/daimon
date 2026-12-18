@@ -4,7 +4,8 @@ Discord, Slack and Teams read one core rule (`LATE_TURN_COSTS.turn_debit`), the 
 the usage outbox settles with, markup included. An unpriced model, a partial reading or
 usage not reported yet shows no cost. A GPT turn's usage reported after the turn ended
 is edited into the footer it posted, until a later turn starts in its thread (that turn
-may edit the message). Deliberate gaps are recorded in `DELIBERATE_GAPS`.
+may edit the message). A debit priced from an estimate says so until the exact report
+replaces it. Deliberate gaps are recorded in `DELIBERATE_GAPS`.
 """
 
 from __future__ import annotations
@@ -273,6 +274,29 @@ async def test_a_selfhosted_footer_shows_the_settled_debit_of_its_requests(platf
     )
     footer = await _footer(platform, totals)
     assert "$0.03" in footer, f"{platform} footer should show both requests, got {footer!r}"
+
+
+@pytest.mark.parametrize("platform", _PLATFORMS)
+async def test_an_estimated_debit_is_marked_in_every_footer_until_reported(platform: str) -> None:
+    """At render, and when a late estimate is edited in; the exact report drops the mark."""
+    session = f"estimate-{platform}"
+    estimate = _observation("openai", "gpt-6-luna", revision=2, session=session)
+    _settle(estimate.model_copy(update={"estimated": True}))
+    shown = (await _finish_turn(platform, ProviderUsageTotals().add_observation(estimate)))()
+    assert any("$0.015 (estimate)" in write for write in shown), f"{platform}: {shown}"
+    late = f"late-estimate-{platform}"
+    unknown = _observation("openai", "gpt-6-luna", completeness="unknown", session=late)
+    writes = await _finish_turn(platform, ProviderUsageTotals().add_observation(unknown))
+    ended = len(writes())
+    guessed = _observation("openai", "gpt-6-luna", revision=2, session=late)
+    _settle(guessed.model_copy(update={"estimated": True}))
+    await LATE_TURN_COSTS.wait()
+    assert any("$0.015 (estimate)" in w for w in writes()[ended:]), f"{platform}: {writes()}"
+    ended = len(writes())
+    _settle(_observation("openai", "gpt-6-luna", revision=3, final=True, session=late))
+    await LATE_TURN_COSTS.wait()
+    exact = writes()[ended:]
+    assert exact and not any("estimate" in w for w in exact), f"{platform}: {exact}"
 
 
 def _calls(source: str, name: str) -> bool:

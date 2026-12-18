@@ -352,15 +352,25 @@ async def test_a_rate_the_model_does_not_list_never_leaves_a_request_unbilled(
 async def test_an_estimate_bills_at_the_listed_price_until_the_report_replaces_it(
     sessions, changes, debit
 ):
-    """The harness's estimate of a request the gateway never reported bills, never waits."""
+    """The harness's estimate of a request the gateway never reported bills, never waits,
+    and its usage row says so until the report replaces it."""
+    from daimon.core._models import UsageEvent
+    from sqlalchemy import select
+
+    async def marked() -> list[bool]:
+        async with sessions() as db:
+            return list(await db.scalars(select(UsageEvent.estimated)))
+
     await admit(sessions, tariff=REPORTED, key="estimate")
     estimate = observation(revision=2, estimated=True, **changes)
     assert await record(sessions, estimate, admission_key="estimate")
     assert await pending(sessions) == []
     assert await balance(sessions) == Decimal(debit)
+    assert await marked() == [True]
     exact = observation(revision=3, reported_cost_usd=Decimal("0.001"), **changes)
     assert await record(sessions, exact, admission_key="estimate")
     assert await balance(sessions) == Decimal("-0.001500"), "the report replaces it"
+    assert await marked() == [False]
     assert await spent(sessions) == pytest.approx(0.001)
 
 
