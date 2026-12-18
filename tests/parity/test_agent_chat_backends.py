@@ -26,7 +26,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import agent_chat
 from daimon.core import agent_chat_turns as chats
-from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.agent_chat_turns import conversation_of
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ACCOUNT,
@@ -294,7 +294,9 @@ async def test_a_follow_up_is_refused_in_the_same_words_on_both_backends(
     elif why == "sealed since start":
         async with db_session_factory.begin() as db:
             await set_access_policy(
-                db, tenant_id=world.tenant_id, policy=TenantAccessPolicy(sealed_channel_ids=("C1",))
+                db,
+                tenant_id=world.tenant_id,
+                policy=TenantAccessPolicy(channel_rules={"C1": ChannelRule(readers="inside")}),
             )
     else:
         await _move(db_session_factory, world.tenant_id)

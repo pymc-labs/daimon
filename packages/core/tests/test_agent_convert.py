@@ -32,6 +32,7 @@ from daimon.core.memory_view import (
     get_shared_memory_store,
 )
 from daimon.core.mux_backend import resource_scope
+from daimon.core.mux_compat import archive_memory_store
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.selfhosted_models import catalog_row
 from daimon.core.skills import selfhosted
@@ -115,7 +116,7 @@ async def test_convert_keeps_rules_and_archives_the_twin_raw(
     )
     assert record.spec.model.provider == "openai", "the record runs on the keyed provider"
     assert record.spec.system == "Analyse.", "the definition carries over"
-    assert record.spec.metadata.get(MA_METADATA_KEY_CONVERTED_FROM) == "agent_ma1", (
+    assert (record.spec.metadata or {}).get(MA_METADATA_KEY_CONVERTED_FROM) == "agent_ma1", (
         "the record names its old id, so tokens signed for it keep working"
     )
     assert archived == ["agent_ma1"], f"the MA twin is archived once: {archived}"
@@ -207,7 +208,7 @@ async def test_an_agent_stamped_as_a_reader_is_never_converted(
         with pytest.raises(ProviderError):
             await record
     else:
-        assert (await record).spec.metadata.get(MA_METADATA_KEY_READER_OF) == "hash", (
+        assert ((await record).spec.metadata or {}).get(MA_METADATA_KEY_READER_OF) == "hash", (
             "the record stays where it was"
         )
 
@@ -659,11 +660,11 @@ async def test_a_turn_reads_a_converted_records_skills_from_its_catalog_copy(
     )
     pins = (SkillRef(id="skill_a", version="1"),)
     monkeypatch.setattr(session_skills, "download_skill_version", deleted)
-    monkeypatch.setattr(
-        runtime_manifest,
-        "represented_source",
-        lambda *_a: SimpleNamespace(session_skills=pins, skill_names={}),
-    )
+
+    def represented(*_a: object) -> SimpleNamespace:
+        return SimpleNamespace(session_skills=pins, skill_names={})
+
+    monkeypatch.setattr(runtime_manifest, "represented_source", represented)
     request = SimpleNamespace(
         admission=SimpleNamespace(backend_revision_origin="agent"),
         source=SimpleNamespace(source=record),
@@ -882,14 +883,13 @@ async def test_a_carry_that_fails_part_way_loses_nothing_and_a_rerun_finishes_it
     client, state, seeded = await _memory_on_anthropic(
         db_session, _skill_router(tenant.id), tenant.id, person, agent="sh_agent_1"
     )
-    archive = memory_carry.archive_memory_store
     calls: list[str] = []
 
     async def fail_once(*args: Any, **kwargs: Any) -> None:
         calls.append(args[1])
         if len(calls) == 1:
             raise RuntimeError("cut")
-        await archive(*args, **kwargs)
+        await archive_memory_store(*args, **kwargs)
 
     async def carry() -> memory_carry.CarriedMemory | None:
         return await memory_carry.carry_memory(
