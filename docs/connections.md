@@ -100,7 +100,7 @@ claude mcp add --transport http daimon "https://mcp.example.com/discord/mcp"
 ```
 
 <!-- knowledge: web -->
-In the web app, the Connections tab shows the address with a copy button.
+In the web app, the **Use from a coding tool** button on the Connections tab shows the address and the Claude Code command, each with a copy button.
 <!-- /knowledge -->
 
 The coding tool then calls `what_can_i_use` to see the connections it reaches, workspace by workspace. `find_tools` and `use_tool` are always listed, and each tool is also listed as `<connection>__<tool>` at 40 tools or fewer. A tool the coding tool does not show yet runs with `use_tool`. `list_skills`, `read_skill` and `read_knowledge` read a connection's skills and knowledge. Every use passes the same checks as in chat. [The hub](plugin.md) page covers the login.
