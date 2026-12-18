@@ -1,6 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query"
 import { ReactFlowProvider } from "@xyflow/react"
-import { Eye, History as HistoryIcon, MessagesSquare, Plug, Plus, Blocks, SlidersHorizontal, Sparkles, Users } from "lucide-react"
+import { Eye, History as HistoryIcon, MessagesSquare, Plug, Plus, Blocks, SlidersHorizontal, Sparkles } from "lucide-react"
 import { useMemo } from "react"
 import { Link, useParams } from "react-router"
 
@@ -89,7 +89,6 @@ export function AgentPage() {
                   )
                 })}
                 <DropdownMenuItem onSelect={() => setNode("places")}><Blocks />Channel</DropdownMenuItem>
-                <DropdownMenuItem onSelect={() => setNode("helpers")}><Users />Helper</DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
           )}

@@ -182,8 +182,8 @@ export function useDataServerEdit(agentId: string) {
 
 /** The config being edited: the person's draft if any, else the current version. */
 function configOf(agent: Agent): AgentConfig {
-  const { name, purpose, avatar, model, system, skills, tools, mcp_servers, places, helpers } = agent
-  return { name, purpose, avatar, model, system, skills, tools, mcp_servers, places, helpers }
+  const { name, purpose, avatar, model, system, skills, tools, mcp_servers, places } = agent
+  return { name, purpose, avatar, model, system, skills, tools, mcp_servers, places }
 }
 
 /**
@@ -267,23 +267,10 @@ export function useRevert(id: string) {
   })
 }
 
-/** Set a seeded agent's helpers in place; only an admin may, and no draft carries it. */
-export function useSetHelpers(id: string) {
-  const qc = useQueryClient()
-  return useMutation({
-    mutationFn: (helpers: string[]) => api.put<Agent>(`/api/agents/${id}/helpers`, { helpers }),
-    onSuccess: (a) => {
-      qc.setQueryData(["agents", id], a)
-      qc.invalidateQueries({ queryKey: ["agents"], exact: true })
-    },
-    onError: (e) => toast.error(e.message),
-  })
-}
-
 /** What an edit to this node does once applied; mirrors the server's tagging. */
 export function nodeEffect(node: string, backend: Backend): Effect {
   // Connection nodes change on their own server, which applies it on the next call.
-  if (node === "agent" || node === "places" || node === "helpers" || node === "node") return "live"
+  if (node === "agent" || node === "places" || node === "node") return "live"
   if (backend !== "anthropic") return "threads"
   return ["instructions", "model", "skills", "skill"].includes(node.split(":")[0]!) ? "session" : "live"
 }
