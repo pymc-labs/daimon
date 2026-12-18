@@ -118,6 +118,7 @@ class World:
     second_destination: str = DESTINATION
     named_space: bool = False
     moved_owner: bool = False
+    unclaimed: bool = False
     policy: ToolSafetyPolicy | None = None
 
 
@@ -217,7 +218,7 @@ async def seed_world(session: AsyncSession, world: World) -> uuid.UUID:
             {"tenant": tenant, "agent": uuid.uuid4(), "space": workspace_space_id(tenant)},
         )
 
-    if world.placed:
+    if world.placed and not world.unclaimed:
         await map_agent()
     if world.named_space:
         policy = from_yaml_spaces(
@@ -284,6 +285,7 @@ async def observe_product(
         | {
             "destination/post_note",
             "destination/show_files",
+            "destination/compute_list_files",
             "daimon-mcp/compute_list_files",
             "destination-alias/post_note",
             "destination/same_note",
@@ -413,6 +415,10 @@ async def check_swap(
             )
         )
         with statements(connection.engine) as sent:
+            keeps_current_name = named == "current_name_without_explicit_rename"
+            names = NAMES
+            if keeps_current_name:
+                names = parse_table(NAMES.document() | {"renames": {}})
             report = await read_swap_report(
                 session,
                 tenant_id=tenant,
@@ -420,8 +426,9 @@ async def check_swap(
                 source_url=SOURCE,
                 destination_name="destination",
                 destination_url=DESTINATION,
-                destination_tools=DESTINATION_TOOLS,
-                names=NAMES,
+                destination_tools=DESTINATION_TOOLS
+                | ({"compute_list_files"} if keeps_current_name else set()),
+                names=names,
                 runtime=runtime,
             )
         assert sent
@@ -452,7 +459,8 @@ async def check_swap(
             (room_collision,) = [
                 m for m in report.moves + report.occupied if any(r.channel_id for r in m.sources)
             ]
-            assert room_collision.rule == ResolvedAgentToolRule(rule="deny")
+            assert room_collision.rule == ResolvedAgentToolRule(rule="allow")
+            assert {case.required.rule for case in room_collision.cases} == {"deny"}
             assert not room_collision.already_at_destination
         if named == "occupied_allow_alias_deny":
             assert before[ObservedCall("agent-one", None, "destination/post_note", True)] == (
@@ -550,6 +558,13 @@ WORLDS = {
             Saved("destination/post_note", "deny", DESTINATION, "room-one"),
         )
     ),
+    "occupied_global_keeps_its_rule": World(
+        (
+            Saved("source/send_note", "ask"),
+            Saved("destination/post_note", "deny", DESTINATION, "room-one"),
+            Saved("destination/post_note", "ask", DESTINATION),
+        )
+    ),
     "shared_rule_has_a_blocked_caller": World(
         (
             Saved("source/send_note", "deny"),
@@ -558,6 +573,13 @@ WORLDS = {
         placed=True,
         second_source=True,
         second_destination=UNRELATED,
+    ),
+    "current_name_without_explicit_rename": World((Saved("daimon-mcp/fly_list_files", "deny"),)),
+    "unclaimed_denials_stay_with_their_owners": World(
+        (Saved("source/send_note", "deny"), Saved("source/same_note", "deny", agent="agent-two")),
+        placed=True,
+        second_source=True,
+        unclaimed=True,
     ),
     "unrelated_space_exposure": World((Saved("source/send_note", "deny"),), placed=True),
     "writer_placement_changed": World((Saved("source/send_note", "deny"),), moved_owner=True),
@@ -635,6 +657,7 @@ ROUTES = {
     "post_note": ("source/send_note", "source-alias/push_note", "daimon-mcp/create_thread"),
     "same_note": ("source/same_note",),
     "show_files": ("daimon-mcp/compute_list_files",),
+    "compute_list_files": ("daimon-mcp/compute_list_files",),
 }
 
 
@@ -691,6 +714,15 @@ async def apply_and_check(
     if named == "room_keeps_stricter_destination":
         (move,) = report.moves
         assert move.rule == ResolvedAgentToolRule(rule="ask")
+    if named == "occupied_global_keeps_its_rule":
+        (collision,) = report.occupied
+        assert collision.already_at_destination
+        assert collision.rule == ResolvedAgentToolRule(rule="ask")
+        assert {(case.case.room, case.required.rule) for case in collision.cases} == {
+            (None, "ask"),
+            ("room-one", "deny"),
+            ("unmentioned-room", "ask"),
+        }
     if named == "shared_rule_has_a_blocked_caller":
         (collision,) = report.occupied
         assert not collision.already_at_destination
@@ -708,6 +740,22 @@ async def apply_and_check(
             assert collision.reason and "address is needed" in collision.reason
         else:
             assert {case.required.rule for case in collision.cases} == {"deny"}
+    if named == "current_name_without_explicit_rename":
+        (target,) = inserts
+        assert (target.tool_key, target.rule.rule) == ("destination/compute_list_files", "deny")
+        assert not report.unmapped
+    if named == "unclaimed_denials_stay_with_their_owners":
+        assert {
+            (move.tool_key, source.agent_id, row.agent_id)
+            for move in report.moves
+            for case in move.cases
+            for source, answer in case.sources
+            for row in answer.matches
+            if source.place is not None
+        } == {
+            ("destination/post_note", "agent-one", "agent-one"),
+            ("destination/same_note", "agent-two", "agent-two"),
+        }
     if named in {"unrelated_space_exposure", "writer_placement_changed"}:
         assert not inserts and report.occupied[0].reason
     if named == "overlapping_standings":
@@ -1150,7 +1198,7 @@ async def test_two_entries_account_for_each_rule_and_repeat_without_writes(
         (
             "destination/same_note",
             (("agent-one", None, "source/same_note", 1),),
-            "deny",
+            "ask",
             True,
         ),
         (

@@ -41,7 +41,7 @@ from daimon.core.stores.agent_tool_rules import (
     rule_writer_space,
     validate_rule_edit,
 )
-from daimon.core.stores.spaces import RuleRow
+from daimon.core.stores.spaces import RuleRow, rule_rows_for_agent
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     ResolvedAgentToolRule,
@@ -278,12 +278,8 @@ async def _observe(
         for r in rows
     ]
     linked = {id(rule): saved for rule, saved in placed}
-    by_agent = {
-        agent: tuple(
-            rule for rule, row in placed if row.space_id is not None or row.agent_id == agent
-        )
-        for agent in bindings
-    }
+    owners = tuple((row.agent_id, rule) for rule, row in placed)
+    by_agent = {agent: rule_rows_for_agent(owners, agent=agent) for agent in bindings}
     space_reads: dict[
         tuple[str, Place, str],
         tuple[dict[str, ResolvedAgentToolRule], dict[str, list[StoredAgentToolRule]]],
@@ -341,9 +337,12 @@ async def _observe(
 
 def _successor(row: StoredAgentToolRule, names: Table) -> Name:
     current = current_tool_key(row.tool_key).partition("/")[2]
+    saved = row.tool_key.partition("/")[2]
     renamed = names.renamed(current)
-    if renamed.new == current:
-        return names.renamed(row.tool_key.partition("/")[2])
+    if current != saved and renamed.new == current:
+        explicit = names.renamed(saved)
+        if explicit.new != saved:
+            return explicit
     return renamed
 
 
@@ -692,14 +691,12 @@ async def _report(
             CaseEvidence(case, tuple(mapped[case]), before[case], required[case], final[case])
             for case in p.relevant
         )
-        needed = reduce(stricter_agent_tool_rule, (case.required for case in cases), p.target.rule)
-        assert needed is not None
         target = p.target if reason is None and not p.already else None
         result = RuleMove(
             p.target.tool_key,
             p.sources,
             p.existing,
-            target.rule if target is not None else needed,
+            p.target.rule,
             p.already,
             target,
             cases,
