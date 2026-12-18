@@ -5,9 +5,8 @@
   `load_skill` when a task needs it. A skill with other files also comes with a
   command that saves them to disk, on Gemini and OpenAI only in a sandbox Daimon
   set up whose network reaches it; if it fails, the agent works from the skill's
-  text and loads its other files one at a time. Claude agents load every kind,
-  and Gemini and OpenAI agents their own and channel skills; built-in skills
-  stay attached, and where nothing can load them (routines, workflow steps,
+  text and loads its other files one at a time. Claude, Gemini and OpenAI
+  agents load every kind; built-in skills stay attached, and where nothing can load them (routines, workflow steps,
   shared threads, agent chat, self-hosted agents, pinned Gemini or OpenAI
   agents, agents whose Daimon tools are picked or ruled out) Dynamic attaches
   the skills as On. With no feature at Dynamic, conversations run as before,
