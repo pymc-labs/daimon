@@ -45,7 +45,8 @@ export type ToolKind = "read" | "change"
 export type Ref = { id: string; name: string }
 /** `person` or `space` names who the share is for; both are null for everyone. */
 export type Share = { id: string; audience: Audience; person: Ref | null; space: Ref | null; state: "pending" | "approved" }
-export type ConnectionTool = { name: string; description: string; suggested: ToolKind | null; kind: ToolKind | null; state: "waiting" | "approved" | "off" }
+/** One wording of a tool, or the server's instructions (`instructions`), which have no kind. */
+export type ConnectionTool = { name: string; description: string; suggested: ToolKind | null; kind: ToolKind | null; state: "waiting" | "approved" | "off"; instructions: boolean }
 export type ConnectionSkill = { uri: string; name: string; state: "waiting" | "approved" }
 
 /** One row of the list. `shares` holds approved and waiting shares; `waiting` counts what an admin still has to review. */

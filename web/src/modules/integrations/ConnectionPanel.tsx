@@ -74,7 +74,7 @@ function Body({ c }: { c: Connection }) {
       {c.can.review && <PanelRequests c={c} />}
       <PanelSection><Details c={c} /></PanelSection>
       {c.can.edit && <Block title="Shared with"><Shares c={c} /></Block>}
-      <Block title="Tools">{c.tools.length ? <div className="-mx-2 divide-y">{c.tools.map((t) => <Tool key={t.name} c={c} t={t} />)}</div> : <None>None yet</None>}</Block>
+      <Block title="Tools">{c.tools.length ? <div className="-mx-2 divide-y">{c.tools.map((t, i) => <Tool key={`${t.name}-${i}`} c={c} t={t} />)}</div> : <None>None yet</None>}</Block>
       {(c.skill_list.length > 0 || reviewing) && (
         <Block title="Skills">{c.skill_list.length ? <div className="-mx-2 divide-y">{c.skill_list.map((s) => <Skill key={s.uri} c={c} s={s} />)}</div> : <None>None yet</None>}</Block>
       )}
@@ -172,7 +172,7 @@ function Tool({ c, t }: { c: Connection; t: ConnectionTool }) {
   const [kind, setKind] = useState<ToolKind>(t.kind ?? t.suggested ?? "read")
   const set = useWrite((b: { kind?: ToolKind; state: "approved" | "off" }) => api.put(path(c, `/tools/${encodeURIComponent(t.name)}`), b))
   const waiting = t.state === "waiting"
-  const choose = c.can.review && (
+  const choose = c.can.review && !t.instructions && (
     <Select value={kind} onValueChange={(v) => { setKind(v as ToolKind); if (!waiting) set.mutate({ kind: v as ToolKind, state: "approved" }) }} disabled={t.state === "off" || set.isPending}>
       <SelectTrigger size="sm" aria-label={`${t.name} kind`} className="w-24"><SelectValue /></SelectTrigger>
       <SelectContent>{(Object.keys(KIND) as ToolKind[]).map((k) => <SelectItem key={k} value={k}>{KIND[k]}</SelectItem>)}</SelectContent>
@@ -182,7 +182,7 @@ function Tool({ c, t }: { c: Connection; t: ConnectionTool }) {
     <div className={cn("flex flex-wrap items-center gap-x-3 gap-y-1.5 px-2 py-2", t.state === "off" && "opacity-60")}>
       <div className="min-w-0 flex-1 basis-40">
         <div className="truncate font-mono text-[12.5px] font-medium">{t.name}</div>
-        <div className="truncate text-xs text-muted-foreground" title={t.description}>{t.description}</div>
+        <div className={cn("text-xs text-muted-foreground", t.instructions ? "whitespace-pre-wrap" : "truncate")} title={t.description}>{t.description}</div>
       </div>
       <div className="ml-auto flex flex-wrap items-center justify-end gap-x-3 gap-y-1.5">
         {waiting && (c.can.review || c.shares.length > 0) && <WaitingPill />}
@@ -193,7 +193,7 @@ function Tool({ c, t }: { c: Connection; t: ConnectionTool }) {
               ? <Button size="sm" variant="outline" disabled={set.isPending} onClick={() => set.mutate({ kind, state: "approved" })}>Approve</Button>
               : <Switch checked={t.state === "approved"} disabled={set.isPending} aria-label={`${t.name} on`} onCheckedChange={(on) => set.mutate({ kind, state: on ? "approved" : "off" })} />}
           </>
-        ) : (t.kind ?? t.suggested) && <Pill>{KIND[(t.kind ?? t.suggested)!]}</Pill>}
+        ) : !t.instructions && (t.kind ?? t.suggested) && <Pill>{KIND[(t.kind ?? t.suggested)!]}</Pill>}
       </div>
     </div>
   )

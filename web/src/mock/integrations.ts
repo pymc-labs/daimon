@@ -119,7 +119,7 @@ const SPACES: Ref[] = [{ id: "sp_data", name: "Data science" }, { id: "sp_field"
 /** The spaces each person is in. */
 const IN_SPACE: Record<string, string[]> = { p_priya: ["sp_data"], p_jonas: ["sp_data", "sp_field"], p_maya: ["sp_data"] }
 const tool = (name: string, description: string, suggested: "read" | "change", state: ConnectionTool["state"] = "approved", kind: "read" | "change" | null = suggested): ConnectionTool =>
-  ({ name, description, suggested, kind: state === "waiting" ? null : kind, state })
+  ({ name, description, suggested, kind: state === "waiting" ? null : kind, state, instructions: false })
 let seq = 0
 const share = (audience: Audience, who?: Ref, state: Share["state"] = "approved"): Share => ({
   id: `sh_${++seq}`, audience, person: audience === "person" ? who! : null, space: audience === "space" ? who! : null, state,

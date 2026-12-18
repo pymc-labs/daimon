@@ -43,6 +43,7 @@ from daimon.core.connections.model import (
     shown_host,
 )
 from daimon.core.connections.requests import ConnectionStatus
+from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.connections.upstream import Refused as Unreached
 from daimon.core.connections.words import UNSYNCED
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
@@ -91,11 +92,14 @@ class Share(BaseModel):
 
 
 class Tool(BaseModel):
+    """One wording of a tool, or the server's instructions (`instructions`), which have no kind."""
+
     name: str
     description: str
     suggested: ToolKind | None
     kind: ToolKind | None
     state: Literal["waiting", "approved", "off"]
+    instructions: bool
 
 
 class Skill(BaseModel):
@@ -394,6 +398,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
                     suggested=t.suggested,
                     kind=t.kind,
                     state=t.state,
+                    instructions=t.name == INSTRUCTIONS,
                 )
                 for t in found.tools
             ],
@@ -722,6 +727,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             suggested=row.suggested,
             kind=row.kind,
             state=row.state,
+            instructions=row.name == INSTRUCTIONS,
         )
 
     @router.put(f"{base}/{{connection_id}}/skills/{{uri:path}}")
