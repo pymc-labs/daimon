@@ -18,7 +18,7 @@ export function AgentShares({ id, ro }: { id: string; ro?: boolean }) {
   if (!on || !q.data) return null
   const { shares, refusal } = q.data
   return (
-    <Section title="Shared with">
+    <Section title="Use from a coding tool">
       {refusal ? <div className="text-sm text-muted-foreground">{refusal}</div> : (
         <ShareEditor shares={shares} disabled={ro || add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
       )}

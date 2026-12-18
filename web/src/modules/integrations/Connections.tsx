@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
 
+import { CopyButton, Mono } from "@/components/common"
 import { Button } from "@/components/ui/button"
 import { Drawer } from "@/components/Drawer"
 import { Empty, Facet, FilterBar, SearchInput } from "@/components/filters"
@@ -11,14 +12,12 @@ import { plural } from "@/lib/format"
 import { useCan } from "@/lib/hooks"
 import { AddConnection } from "./AddConnection"
 import { ConnectionPanel } from "./ConnectionPanel"
-import { BASE, CHANGES, KEY, sharedWith, SIGN_IN } from "./connection-words"
+import { BASE, CHANGES, KEY, sharedWith, SIGN_IN, STATUS } from "./connection-words"
 import { StatusPill } from "./connection-bits"
 import { Mcp } from "./Mcp"
 import { Requests } from "./Requests"
 import { Section } from "./shared"
-import type { ConnectionRow, Connections as Data, ConnectionStatus } from "./types"
-
-const STATUS: Record<ConnectionStatus, string> = { ready: "Ready", waiting: "Waiting", review: "Needs review", paused: "Paused" }
+import type { ConnectionRow, Connections as Data } from "./types"
 
 /** Outside servers of tools, skills and knowledge linked to the workspace, then the servers behind each agent. */
 export function Connections() {
@@ -27,12 +26,17 @@ export function Connections() {
   return (
     <>
       {can("integrations.manage") && q.data && q.data.pending > 0 && <Requests />}
-      <Section title="Connections">
+      <Section title="Connections" aside={q.data?.hub_address && <CodingToolAddress address={q.data.hub_address} />}>
         <QueryState query={q}>{(d) => <List d={d} />}</QueryState>
       </Section>
       {can("integrations.view") && <Section title="Agent servers"><Mcp /></Section>}
     </>
   )
+}
+
+/** What a person adds to their coding tool to use their connections there. */
+function CodingToolAddress({ address }: { address: string }) {
+  return <span className="flex items-center gap-1">Coding tool<Mono>{address}</Mono><CopyButton text={address} label="Copy coding tool address" className="size-6" /></span>
 }
 
 function List({ d }: { d: Data }) {
@@ -54,7 +58,7 @@ function List({ d }: { d: Data }) {
         <Empty className="flex flex-col items-center gap-3">No connections yet<Button variant="outline" size="sm" onClick={() => open("new")}>Add connection</Button></Empty>
       ) : !shown.length ? <Empty>Nothing matches</Empty> : <Rows rows={shown} onOpen={open} />}
       <Drawer param="connection" title="Connection" ids={d.connections.map((c) => c.id)} unlinked="new">
-        {(id) => (id === "new" ? <AddConnection signedServers={d.signed_servers} /> : <ConnectionPanel key={id} id={id} />)}
+        {(id) => (id === "new" ? <AddConnection signedServers={d.signed_servers} door={d.door} /> : <ConnectionPanel key={id} id={id} />)}
       </Drawer>
     </>
   )

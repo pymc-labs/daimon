@@ -1,6 +1,6 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 
-import type { Changes, Share, SignIn, SkillsMode } from "./types"
+import type { Changes, ConnectionStatus, Share, SignIn, SkillsMode } from "./types"
 
 export const BASE = "/api/integrations/connections"
 export const KEY = ["integrations", "connections"]
@@ -10,6 +10,7 @@ export const SIGN_IN: Record<SignIn, string> = {
 }
 export const CHANGES: Record<Changes, string> = { reads: "Reads only", ask: "Changes ask first", allowed: "Changes allowed" }
 export const SKILLS: Record<SkillsMode, string> = { review: "Wait for review", free: "Flow freely" }
+export const STATUS: Record<ConnectionStatus, string> = { ready: "Ready", waiting: "Waiting", review: "Needs review", paused: "Paused" }
 
 /** Who a share is for, in words. */
 export const who = (s: Share) => (s.audience === "everyone" ? "Everyone" : (s.person ?? s.space)!.name)

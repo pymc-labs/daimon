@@ -68,6 +68,10 @@ export type Connections = {
   pending: number
   /** The operator's signed servers, offered to admins adding a Signed or Door connection. */
   signed_servers: string[]
+  /** Whether "Signed by Daimon, with Spaces" can be chosen: only where personal sign-in is set up. */
+  door: boolean
+  /** What to add to a coding tool to use these connections there; null where that is not set up. */
+  hub_address: string | null
 }
 
 /** `GET /{id}`. Tools a person may not see are left out; the adder sees all of them while testing. */

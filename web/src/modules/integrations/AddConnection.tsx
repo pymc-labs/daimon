@@ -13,7 +13,7 @@ import { BASE, SIGN_IN, useWrite } from "./connection-words"
 import type { Connection, NewConnection, SignIn } from "./types"
 
 /** Add a connection; the adder is the only one who can use it until a share is approved. */
-export function AddConnection({ signedServers }: { signedServers: string[] }) {
+export function AddConnection({ signedServers, door }: { signedServers: string[]; door: boolean }) {
   const admin = useCan()("integrations.manage")
   const [, open] = useParam("connection")
   const [name, setName] = useState("")
@@ -29,7 +29,7 @@ export function AddConnection({ signedServers }: { signedServers: string[] }) {
     if (signIn === "key") await api.put(`${BASE}/${c.id}/key`, { key: key.trim() }).catch(() => toast.error("Added, but the key wasn't saved. Add it again."))
     return c
   }, (c) => { open(c.id); toast("Connection added") }, true)
-  const kinds = (Object.keys(SIGN_IN) as SignIn[]).filter((k) => admin || (k !== "signed" && k !== "door"))
+  const kinds = (Object.keys(SIGN_IN) as SignIn[]).filter((k) => (admin || (k !== "signed" && k !== "door")) && (door || k !== "door"))
   return (
     <div className="flex flex-1 flex-col">
       <PanelHead icon={<Plug className="size-5" />} title="New connection" />

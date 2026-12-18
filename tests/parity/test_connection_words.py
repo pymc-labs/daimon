@@ -27,7 +27,7 @@ def _labels(file: str, name: str) -> dict[str, str]:
         ("connection-words.ts", "SIGN_IN", words.SIGN_IN),
         ("connection-words.ts", "CHANGES", words.CHANGES),
         ("connection-words.ts", "SKILLS", words.SKILLS),
-        ("Connections.tsx", "STATUS", words.STATUS),
+        ("connection-words.ts", "STATUS", words.STATUS),
     ],
 )
 def test_chat_and_the_web_app_use_the_same_words(

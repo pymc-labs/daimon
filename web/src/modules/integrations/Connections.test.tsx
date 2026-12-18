@@ -14,15 +14,15 @@ const row = (id: string, name: string): ConnectionRow => ({
   id, name, host: `${id}.example.com`, sign_in: "none", changes: "reads", paused: false, status: "ready",
   shares: [], added_by: { id: "p1", name: "Ada" }, mine: true,
 })
-const list: Connections = { connections: [row("docs", "Docs search"), { ...row("wiki", "Team wiki"), mine: false }], pending: 1, signed_servers: [] }
+const list: Connections = { connections: [row("docs", "Docs search"), { ...row("wiki", "Team wiki"), mine: false }], pending: 1, signed_servers: [], door: false, hub_address: "https://daimon.example.com/discord/mcp" }
 const request = { id: "r1", kind: "share", connection: { id: "docs", name: "Docs search", host: "docs.example.com" }, agent: null, requested_by: null, created_at: new Date().toISOString(), detail: "Everyone", first_share: false }
 
-function show(capabilities: Capability[], requests: unknown[] = [request]) {
+function show(capabilities: Capability[], requests: unknown[] = [request], data: Connections = list) {
   Element.prototype.scrollIntoView = () => {}
   vi.mocked(api.get).mockImplementation(async (path: string) =>
     (path === "/api/me" ? { capabilities, workspace: { name: "Acme" } }
       : path.endsWith("/requests") ? requests
-        : path.endsWith("/connections") ? list : { servers: [] }) as never)
+        : path.endsWith("/connections") ? data : { servers: [] }) as never)
   renderAt("/integrations/mcp", "/integrations/*", <TooltipProvider><Integrations /></TooltipProvider>)
 }
 
@@ -50,6 +50,18 @@ describe("Connections", () => {
     show(["connections.use"])
     expect(await screen.findByText("Team wiki")).toBeInTheDocument()
     expect(screen.getAllByText("Not shared")).toHaveLength(1)
+  })
+
+  it("shows the address to add to a coding tool only where there is one", async () => {
+    show(["connections.use"])
+    expect(await screen.findByText("https://daimon.example.com/discord/mcp")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Copy coding tool address" })).toBeInTheDocument()
+  })
+
+  it("shows no address where the hub is not set up", async () => {
+    show(["connections.use"], [], { ...list, hub_address: null })
+    expect(await screen.findByText("Docs search")).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Copy coding tool address" })).not.toBeInTheDocument()
   })
 
   it("keeps the tab as Tool servers with the feature off", async () => {

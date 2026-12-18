@@ -6,19 +6,14 @@ import { MultiPicker, type PickItem } from "@/components/picker"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { Pill } from "../agents/bits"
-import { BASE, KEY, who } from "./connection-words"
+import { BASE, KEY, STATUS, who } from "./connection-words"
 import type { AudienceOptions, ConnectionStatus, Share, ShareBody } from "./types"
 
 /** Every waiting state, from a connection to one tool, wears this tone. */
 const WAIT = "bg-warning/10 text-warning"
-const STATUS: Record<ConnectionStatus, { label: string; cls: string }> = {
-  ready: { label: "Ready", cls: "bg-success/10 text-success" },
-  waiting: { label: "Waiting", cls: WAIT },
-  review: { label: "Needs review", cls: "bg-warning/10 text-warning" },
-  paused: { label: "Paused", cls: "bg-muted text-muted-foreground" },
-}
+const TONE: Record<ConnectionStatus, string> = { ready: "bg-success/10 text-success", waiting: WAIT, review: WAIT, paused: "bg-muted text-muted-foreground" }
 export const WaitingPill = ({ children = "Waiting" }: { children?: React.ReactNode }) => <Pill className={cn("border-transparent", WAIT)}>{children}</Pill>
-export const StatusPill = ({ status }: { status: ConnectionStatus }) => <Pill className={cn("border-transparent", STATUS[status].cls)}>{STATUS[status].label}</Pill>
+export const StatusPill = ({ status }: { status: ConnectionStatus }) => <Pill className={cn("border-transparent", TONE[status])}>{STATUS[status]}</Pill>
 
 const shareKey = (s: Share) => (s.audience === "everyone" ? "everyone" : `${s.audience}:${(s.person ?? s.space)!.id}`)
 const ICON = { everyone: <Globe className="size-3.5" />, space: <Users className="size-3.5" />, person: <User className="size-3.5" /> }

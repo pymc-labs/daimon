@@ -255,7 +255,7 @@ export const connectionsHandlers: HttpHandler[] = [
     if (off()) return forbidden("Ask an admin.")
     if (connectionsMode() === "error") return HttpResponse.json({ detail: "Connections can't be reached right now." }, { status: 500 })
     const list = connectionsMode() === "empty" ? [] : recs.filter(visible)
-    const body: Connections = { connections: list.map(row), pending: writer() ? reqs.length : 0, signed_servers: writer() ? SIGNED : [] }
+    const body: Connections = { connections: list.map(row), pending: writer() ? reqs.length : 0, signed_servers: writer() ? SIGNED : [], door: true, hub_address: "https://daimon.example.com/discord/mcp" }
     return HttpResponse.json(body)
   }),
   http.post(BASE, async ({ request }) => {
