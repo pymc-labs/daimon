@@ -13,6 +13,7 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.authz import Subject
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.channel_settings import tool_server_url
+from daimon.core.db import read_only_snapshot
 from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.mcp_attach import build_attached_spec, replaced_server_url
 from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
@@ -51,9 +52,8 @@ from daimon.core.tool_safety import (
 )
 from daimon.core.turn.approvals import RuleRead, resolve_bound_rule
 from pydantic import ValidationError
-from sqlalchemy import Text, cast, func, select
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 from .names import Name, Table
 
@@ -746,23 +746,19 @@ async def read_swap_report(
     ):
         raise IncompleteSwapRead("The agent list contains an invalid workspace identity.")
 
-    # Callers may already own the transaction. Matching PostgreSQL snapshots bound the
-    # reads without changing their isolation level or issuing a transaction-control statement.
-    snapshot = select(cast(func.pg_catalog.pg_current_snapshot(), Text))
+    bind = session.bind
+    reads = async_sessionmaker(bind.engine if isinstance(bind, AsyncConnection) else bind)
     try:
-        with session.no_autoflush:
-            if not session.in_transaction() and isinstance(session.bind, AsyncEngine):
-                await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
-            start = await session.scalar(snapshot)
-            rows = tuple(await list_stored_rules(session, tenant_id=tenant_id))
+        async with read_only_snapshot(reads) as read_session:
+            rows = tuple(await list_stored_rules(read_session, tenant_id=tenant_id))
             if any(row.tenant_id != tenant_id for row in rows):
                 raise IncompleteSwapRead("The saved rules belong to more than one workspace.")
-            report = await _report(
-                session,
+            return await _report(
+                read_session,
                 tenant=tenant_id,
                 agents=sorted(inventory, key=lambda a: a.id),
                 rows=rows,
-                spaces=await load_spaces(session, tenant_id),
+                spaces=await load_spaces(read_session, tenant_id),
                 source=source_url,
                 name=destination_name,
                 destination=destination_url,
@@ -770,11 +766,6 @@ async def read_swap_report(
                 names=names,
                 runtime=runtime,
             )
-            if start is None or start != await session.scalar(snapshot):
-                raise IncompleteSwapRead(
-                    "Saved rules changed during the read. Try the report again."
-                )
-            return report
     except ChannelChangeRefused as exc:
         raise IncompleteSwapRead("An agent returned an invalid tool server binding.") from exc
     except (SQLAlchemyError, ValidationError) as exc:

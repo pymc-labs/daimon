@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
 import uuid
 from collections import Counter
 from collections.abc import AsyncIterator
@@ -51,6 +53,7 @@ from daimon.core.tool_safety import (
 from daimon.core.turn.approvals import agent_rule_lookup
 from daimon.testing.db import statements
 from daimon.testing.factories import make_tenant
+from daimon.testing.ma_models import tenant_metadata
 from daimon.testing.migrations import load_migration
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
@@ -58,7 +61,7 @@ from mux.contracts.ids import ModelRef, Scope
 from mux.contracts.resources import AgentSpec, MCPConnection
 from mux.testing.drivers.anthropic.ma_models import ma_agent
 from pydantic import ValidationError
-from sqlalchemy import Connection, text
+from sqlalchemy import Connection, event, inspect, text
 from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -155,7 +158,6 @@ OCCUPIED_ALLOW_ALIAS_DENY = World(
 
 @pytest.fixture
 async def migrated_rules(db_session: AsyncSession) -> None:
-    await db_session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
     schema = await db_session.scalar(text("SELECT quote_ident(current_schema())"))
     connection = await db_session.connection()
     migration = load_migration("spaces_stage_a")
@@ -167,7 +169,7 @@ async def migrated_rules(db_session: AsyncSession) -> None:
     await connection.run_sync(install)
 
 
-def world_agents(world: World) -> tuple[BetaManagedAgentsAgent, ...]:
+def world_agents(world: World, tenant: uuid.UUID) -> tuple[BetaManagedAgentsAgent, ...]:
     bindings = [
         ("source", world.source),
         ("source-alias", world.source),
@@ -180,6 +182,7 @@ def world_agents(world: World) -> tuple[BetaManagedAgentsAgent, ...]:
             id="agent-one",
             name="First",
             version=3,
+            metadata=tenant_metadata(tenant, "First"),
             mcp_servers=[
                 {"type": "url", "name": name, "url": url} for name, url in bindings if url
             ],
@@ -188,6 +191,7 @@ def world_agents(world: World) -> tuple[BetaManagedAgentsAgent, ...]:
             id="agent-two",
             name="Second",
             version=7,
+            metadata=tenant_metadata(tenant, "Second"),
             mcp_servers=[
                 {"type": "url", "name": "destination", "url": DESTINATION},
                 *(
@@ -351,15 +355,35 @@ def identity(row: store.AgentToolRule) -> tuple[uuid.UUID, str, str | None, str,
     return row.tenant_id, row.agent_id, row.channel_id, row.tool_key, row.revision
 
 
+def assert_read_only(sent: list[str]) -> None:
+    assert all(
+        sql.lstrip().startswith(
+            (
+                "SELECT",
+                "SET TRANSACTION ",
+                "SAVEPOINT ",
+                "RELEASE SAVEPOINT ",
+                "ROLLBACK TO SAVEPOINT ",
+            )
+        )
+        for sql in sent
+    ), sent
+    assert not any(
+        re.search(r"\bFOR\s+(?:(?:NO\s+KEY\s+)?UPDATE|(?:KEY\s+)?SHARE)\b|pg_advisory", sql, re.I)
+        for sql in sent
+    ), sent
+
+
 async def check_swap(
     session: AsyncSession,
     world: World,
     named: str = "",
 ) -> None:
+    tenant = await seed_world(session, world)
+    await session.commit()
     outer = await session.begin_nested()
     try:
-        tenant = await seed_world(session, world)
-        agents = world_agents(world)
+        agents = world_agents(world, tenant)
         before = await observe_product(session, tenant, agents, world)
         connection = await session.connection()
 
@@ -391,7 +415,8 @@ async def check_swap(
                 names=NAMES,
                 runtime=runtime,
             )
-        assert sent and all(sql.lstrip().startswith("SELECT") for sql in sent)
+        assert sent
+        assert_read_only(sent)
 
         if named == "cleared_current_name":
             assert (
@@ -444,6 +469,8 @@ async def check_swap(
         await apply_and_check(session, tenant, world, agents, report, before, named)
     finally:
         await outer.rollback()
+        await session.execute(text("DELETE FROM tenants WHERE id = :tenant"), {"tenant": tenant})
+        await session.commit()
 
 
 WORLDS = {
@@ -688,7 +715,7 @@ async def apply_and_check(
         world.public_url or world.reserved_url or "", SOURCE
     )
     if world.destination is None and first_uses_source and not report.attachment_collisions:
-        post_agents = world_agents(replace(world, destination=DESTINATION))
+        post_agents = world_agents(replace(world, destination=DESTINATION), tenant)
         # The operator adds one name. An alias detached before the swap stays detached.
         post_agents[0].mcp_servers = [
             s for s in post_agents[0].mcp_servers if s.name != "destination-alias"
@@ -761,16 +788,18 @@ async def apply_and_check(
                 assert after[lookup] == evidence.required
 
 
-async def _agents() -> AsyncIterator[BetaManagedAgentsAgent]:
-    yield AGENT
-    yield ma_agent(id="agent-two", name="Second", version=7)
+async def _agents(tenant: uuid.UUID) -> AsyncIterator[BetaManagedAgentsAgent]:
+    yield AGENT.model_copy(update={"metadata": tenant_metadata(tenant, AGENT.name)})
+    yield ma_agent(
+        id="agent-two", name="Second", version=7, metadata=tenant_metadata(tenant, "Second")
+    )
 
 
 async def _report(session: AsyncSession, tenant_id: uuid.UUID) -> SwapReport:
     return await read_swap_report(
         session,
         tenant_id=tenant_id,
-        agents=_agents(),
+        agents=_agents(tenant_id),
         source_url=SOURCE,
         destination_name="destination",
         destination_url=DESTINATION,
@@ -803,6 +832,103 @@ async def _save(
 
 
 @pytest.mark.fresh_schema
+async def test_report_leaves_pending_rule_edit_untouched_in_shadow_mode(
+    db_session: AsyncSession, migrated_rules: None
+) -> None:
+    workspace = (await make_tenant(db_session, platform="discord")).id
+    await _save(db_session, workspace, "source/send_note", SOURCE, "ask")
+    await db_session.execute(
+        text(
+            "INSERT INTO feature_values (tenant_id, tier, key, value, surface)"
+            " VALUES (:tenant, 'workspace', 'audience_hold', 'shadow', 'cli')"
+        ),
+        {"tenant": workspace},
+    )
+    await db_session.commit()
+    loaded = []
+    event.listen(
+        db_session.sync_session,
+        "loaded_as_persistent",
+        lambda _, row: loaded.append(row),
+        once=True,
+    )
+    assert (
+        await store.get_rule(
+            db_session, tenant_id=workspace, agent_id="agent-one", tool_key="source/send_note"
+        )
+        is not None
+    )
+    (pending,) = loaded
+    pending.rule = "deny"
+    history = inspect(pending).attrs.rule.history
+    connection = await db_session.connection()
+
+    with statements(connection.engine) as sent:
+        report = await _report(db_session, workspace)
+
+    assert_read_only(sent)
+    assert any(sql.startswith("SAVEPOINT ") for sql in sent), "exercise the shadow policy read"
+    assert pending in db_session.dirty
+    assert inspect(pending).attrs.rule.history == history
+    assert [row.rule for row in report.saved_rules] == ["ask"]
+
+
+@pytest.mark.fresh_schema
+async def test_unrelated_workspace_can_commit_while_the_report_reads(
+    db_session: AsyncSession, migrated_rules: None
+) -> None:
+    workspace = (await make_tenant(db_session)).id
+    other = (await make_tenant(db_session)).id
+    await _save(db_session, workspace, "source/send_note", SOURCE, "ask")
+    await db_session.commit()
+    await db_session.execute(text("SELECT 1"))
+    engine = (await db_session.connection()).engine
+    committed = False
+
+    async def commit_other_workspace(_driver: object) -> None:
+        async with async_sessionmaker(engine).begin() as writer:
+            await _save(writer, other, "source/send_note", SOURCE, "deny")
+
+    def after_read(connection: Connection, _cursor: object, sql: str, *_: object) -> None:
+        nonlocal committed
+        if not committed and sql.lstrip().startswith("SELECT"):
+            committed = True
+            adapter = connection.connection.dbapi_connection
+            adapter.run_async(
+                lambda driver: asyncio.wait_for(commit_other_workspace(driver), timeout=2)
+            )
+
+    event.listen(engine.sync_engine, "after_cursor_execute", after_read)
+    try:
+        report = await _report(db_session, workspace)
+    finally:
+        event.remove(engine.sync_engine, "after_cursor_execute", after_read)
+
+    assert committed
+    assert [(row.tenant_id, row.rule) for row in report.saved_rules] == [(workspace, "ask")]
+
+
+@pytest.mark.fresh_schema
+async def test_second_report_sees_a_rule_edit_committed_after_the_first(
+    db_session: AsyncSession, migrated_rules: None
+) -> None:
+    workspace = (await make_tenant(db_session)).id
+    await _save(db_session, workspace, "source/send_note", SOURCE, "ask")
+    await db_session.commit()
+    engine = (await db_session.connection()).engine
+    await db_session.rollback()
+
+    async with async_sessionmaker(engine)() as caller:
+        first = await _report(caller, workspace)
+        await _save(db_session, workspace, "source/send_note", SOURCE, "deny")
+        await db_session.commit()
+        second = await _report(caller, workspace)
+        assert [(row.rule, row.revision) for row in first.saved_rules] == [("ask", 1)]
+        assert [(row.rule, row.revision) for row in second.saved_rules] == [("deny", 2)]
+        assert not caller.in_transaction()
+
+
+@pytest.mark.fresh_schema
 @pytest.mark.parametrize(
     ("damage", "cause"),
     [
@@ -822,6 +948,7 @@ async def test_failed_rule_read_refuses_without_writing(
     await db_session.execute(text(damage))
     if cause is ValidationError:
         await db_session.execute(text("UPDATE agent_tool_rules SET scope = 'invalid'"))
+    await db_session.commit()
 
     connection = await db_session.connection()
     assert isinstance(connection, AsyncConnection)
@@ -829,7 +956,8 @@ async def test_failed_rule_read_refuses_without_writing(
         await _report(db_session, workspace.id)
 
     assert isinstance(caught.value.__cause__, cause)
-    assert sent and all(sql.lstrip().startswith("SELECT") for sql in sent)
+    assert sent
+    assert_read_only(sent)
 
 
 async def test_failed_final_agent_read_refuses_without_writing(
@@ -868,7 +996,9 @@ async def test_failed_final_agent_read_refuses_without_writing(
 
     async def broken_pages() -> AsyncIterator[BetaManagedAgentsAgent]:
         yield first
-        yield ma_agent(id="agent-two", name="Second")
+        yield ma_agent(
+            id="agent-two", name="Second", metadata=tenant_metadata(workspace.id, "Second")
+        )
         raise failure
 
     with statements(db_engine) as sent, pytest.raises(IncompleteSwapRead) as caught:
@@ -884,7 +1014,7 @@ async def test_failed_final_agent_read_refuses_without_writing(
         )
 
     assert caught.value.__cause__ is failure, "a partial walk must preserve the read failure"
-    assert all(sql.lstrip().startswith("SELECT") for sql in sent), "no writes may reach Postgres"
+    assert_read_only(sent)
 
 
 @pytest.mark.fresh_schema
@@ -909,6 +1039,7 @@ async def test_two_entries_account_for_each_rule_and_repeat_without_writes(
     )
     for key, url, rule in saved:
         await _save(db_session, workspace.id, key, url, rule)
+    await db_session.commit()
 
     connection = await db_session.connection()
     with statements(connection.engine) as sent:
@@ -916,7 +1047,7 @@ async def test_two_entries_account_for_each_rule_and_repeat_without_writes(
         second = await _report(db_session, workspace.id)
 
     assert first == second, "the same saved state gives the same report on a second read"
-    assert all(sql.lstrip().startswith("SELECT") for sql in sent), "both reads are read-only"
+    assert_read_only(sent)
     assert first.tenant_id == workspace.id, "the report identifies its workspace"
     assert [(a.id, a.revision, a.source_names, a.destination_names) for a in first.agents] == [
         ("agent-one", 3, ("source",), ("destination",)),
