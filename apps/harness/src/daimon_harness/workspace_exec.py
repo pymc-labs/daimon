@@ -1,9 +1,9 @@
 """Write a turn's inputs into the tool home and clone checkouts, run only as the tool identity.
 
 Standard library only (`python -I`). Every write opens by descriptor with O_NOFOLLOW. File
-contents, keys and tokens never reach stderr. On stdout the caller learns the saved paths
-and the checkouts that failed, or, for a continued turn's redaction set only, the keys file
-and repository tokens read back.
+contents and keys never reach stderr, and no repository token ever reaches this process. On
+stdout the caller learns the saved paths, the checkouts that failed and, for a continued
+turn's redaction set only, the keys file read back.
 """
 
 from __future__ import annotations
@@ -20,11 +20,11 @@ import sys
 from contextlib import suppress
 from pathlib import Path
 from typing import NotRequired, TypedDict
-from urllib.parse import quote, unquote, urlsplit
 
 CLONE_TIMEOUT = 120
 READ_MAX = 1024 * 1024
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+GIT_INCLUDE = "~/.daimon/gitconfig"
 
 
 class Checkout(TypedDict):
@@ -33,18 +33,14 @@ class Checkout(TypedDict):
     ref: str | None
 
 
-class Stored(TypedDict):
-    keys_file: str
-    tokens: dict[str, str]
-
-
 class Payload(TypedDict):
     """A turn's inputs; a steer input's payload holds `files` only and leaves the rest as is."""
 
     files: list[tuple[str, str]]
     keys_file: NotRequired[str | None]
-    tokens: NotRequired[dict[str, str]]
+    forward: NotRequired[dict[str, str]]  # repository URL: the forwarder URL git uses instead
     repositories: NotRequired[list[Checkout]]
+    read: NotRequired[bool]  # also report the keys file, for a continued turn's redaction
 
 
 def open_directory(parent: int, name: str, *, create: bool) -> int | None:
@@ -97,32 +93,30 @@ def save_upload(uploads: int, filename: str, data: bytes) -> str:
     raise FileExistsError("no free upload name")
 
 
-def credential_lines(tokens: dict[str, str]) -> bytes:
-    """One `git credential-store` line per repository path, with and without `.git`."""
+def git_config(forward: dict[str, str]) -> bytes:
+    """Git reaches each granted repository through the harness's forwarder, never a proxy."""
     lines: list[str] = []
-    for url, token in tokens.items():
-        parts = urlsplit(url)
-        path = parts.path.removesuffix(".git")
-        secret = quote(token, safe="")
-        lines += [
-            f"https://x-access-token:{secret}@{parts.netloc}{path}{end}\n" for end in ("", ".git")
-        ]
+    for url, base in forward.items():
+        origin = base.rsplit("/", 1)[0]
+        lines += [f'[url "{base}"]\n\tinsteadOf = "{url.removesuffix(".git")}"\n']
+        lines += [f'[http "{origin}"]\n\tproxy = ""\n']
     return "".join(lines).encode()
 
 
-def configure_git(work: int, tokens: dict[str, str]) -> None:
-    # Tokens rotate, so the store is rewritten every turn; a turn without tokens clears it.
-    replace_private(work, "", ".git-credentials", credential_lines(tokens) if tokens else None)
-    if tokens:
-        for key, value in (("credential.helper", "store"), ("credential.useHttpPath", "true")):
-            subprocess.run(
-                ["git", "config", "--global", key, value],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=10,
-                check=True,
-            )
+def configure_git(work: int, forward: dict[str, str]) -> None:
+    # Grants change every turn, so the file is rewritten; a turn without one removes it.
+    replace_private(work, "", ".git-credentials", None)  # written by earlier versions
+    replace_private(work, ".daimon", "gitconfig", git_config(forward) if forward else None)
+    if forward:
+        subprocess.run(
+            ["git", "config", "--global", "--fixed-value", "--replace-all"]
+            + ["include.path", GIT_INCLUDE, GIT_INCLUDE],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=True,
+        )
 
 
 def clone(work: Path, url: str, path: str, ref: str | None) -> bool:
@@ -151,9 +145,10 @@ def clone(work: Path, url: str, path: str, ref: str | None) -> bool:
     return True
 
 
-def prepare(work: Path, payload: Payload) -> dict[str, list[str]]:
+def prepare(work: Path, payload: Payload) -> dict[str, object]:
     root = os.open(work, DIRECTORY)
     saved: list[str] = []
+    keys = ""
     try:
         if payload["files"]:
             uploads = open_directory(root, "uploads", create=True)
@@ -165,9 +160,12 @@ def prepare(work: Path, payload: Payload) -> dict[str, list[str]]:
             finally:
                 os.close(uploads)
         if "keys_file" in payload:
-            keys = payload["keys_file"]
-            replace_private(root, ".daimon", ".env", None if keys is None else keys.encode())
-            configure_git(root, payload.get("tokens", {}))
+            text = payload["keys_file"]
+            replace_private(root, ".daimon", ".env", None if text is None else text.encode())
+        if "forward" in payload:
+            configure_git(root, payload["forward"])
+        if payload.get("read"):
+            keys = read_private(root, ".daimon", ".env")
     finally:
         os.close(root)
     failed = [
@@ -175,7 +173,7 @@ def prepare(work: Path, payload: Payload) -> dict[str, list[str]]:
         for checkout in payload.get("repositories", [])
         if not clone(work, checkout["url"], checkout["path"], checkout["ref"])
     ]
-    return {"saved": saved, "failed": failed}
+    return {"saved": saved, "failed": failed, "keys_file": keys}
 
 
 def read_private(parent: int, directory: str, name: str) -> str:
@@ -196,22 +194,6 @@ def read_private(parent: int, directory: str, name: str) -> str:
         return source.read(READ_MAX).decode(errors="replace")
 
 
-def stored_secrets(work: Path) -> Stored:
-    """The keys file and repository tokens a turn's setup wrote, for its continuation."""
-    root = os.open(work, DIRECTORY)
-    try:
-        keys = read_private(root, ".daimon", ".env")
-        lines = read_private(root, "", ".git-credentials").splitlines()
-    finally:
-        os.close(root)
-    tokens: dict[str, str] = {}
-    for number, line in enumerate(lines):
-        with suppress(ValueError):
-            if secret := urlsplit(line).password:
-                tokens[str(number)] = unquote(secret)
-    return {"keys_file": keys, "tokens": tokens}
-
-
 def main() -> None:
     for limit, value in (
         (resource.RLIMIT_CORE, 0),
@@ -224,7 +206,7 @@ def main() -> None:
         if ctypes.CDLL(None, use_errno=True).prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
             raise OSError("cannot disable privilege escalation")
         payload, work = json.load(sys.stdin), Path(sys.argv[1])
-        print(json.dumps(stored_secrets(work) if payload.get("read") else prepare(work, payload)))
+        print(json.dumps(prepare(work, payload)))
     except Exception:
         # Paths, contents and tokens can be in an exception; the caller needs only failure.
         print(json.dumps({"error": "workspace setup failed"}))

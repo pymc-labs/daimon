@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 from pathlib import Path
 
 import httpx
@@ -31,6 +32,8 @@ from .test_pi_turns import (
 from .test_steer import commands, user
 
 KEY = "key-value-7c2f9e1d"
+TOKEN = "ghs_token7c2f9e1d"
+URL = "https://127.0.0.1:9/owner/name"  # refused at once: the clone fails, the turn goes on
 CONTENT = b"parked-file-7c2f9e1d"
 CALL: JsonValue = {
     "type": "toolCall",
@@ -56,6 +59,7 @@ async def park(
     monkeypatch: pytest.MonkeyPatch,
     call: JsonValue = CALL,
     sent: JsonValue = None,
+    tokens: dict[str, str] | None = None,
     **fields: object,
 ) -> str:
     """A turn parked on its `call` approval, then a harness shutdown; the action id. The
@@ -70,7 +74,7 @@ async def park(
     body = pi_turn(
         input=[{"type": "text", "text": "hi"}, part],
         tool_policy={str(call["name"]): "ask"},
-        secrets={"keys_file": f'export API_KEY="{KEY}"\n'},
+        secrets={"keys_file": f'export API_KEY="{KEY}"\n', "repository_tokens": tokens or {}},
         **fields,
     )
     async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
@@ -243,6 +247,36 @@ async def test_a_continued_turn_hides_the_keys_file_as_its_first_run_did(tmp_pat
     for path in (tmp_path / "home").rglob("*"):
         if path.is_file() and path.name != ".env":
             assert KEY.encode() not in path.read_bytes(), path.name
+
+
+async def test_a_continued_turn_reaches_its_repository_through_a_new_grant(tmp_path, monkeypatch):
+    """The restart revoked the first run's grant; the continuation grants again from the
+    tokens the service kept, and no file a tool can read holds one."""
+    read = {
+        "type": "toolCall",
+        "id": "c1",
+        "name": "read",
+        "arguments": {"path": ".daimon/gitconfig"},
+    }
+    repositories = [{"url": URL, "path": "owner/name"}]
+    action_id = await park(
+        tmp_path, monkeypatch, call=read, repositories=repositories, tokens={URL: TOKEN}
+    )
+    (config,) = (tmp_path / "home").rglob("work/.daimon/gitconfig")
+    capability = re.compile(r"127\.0\.0\.1:[0-9]+/([0-9a-f]{32})")
+    (first,) = capability.findall(config.read_text())
+    async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
+        server.script([say("Done")])
+        fake.script([{"expect": "prompt"}, REQUEST, *reply("Done"), SETTLED])
+        body = {"action_id": action_id, "decision": "allow"}
+        assert (await client.post("/v0/turns/turn-1/actions", json=body)).status_code == 200
+        events = await ended(client)
+    (result,) = of(events, "tool_result")
+    (second,) = capability.findall(str(result["output"]))
+    assert second != first and URL in str(result["output"])
+    for path in (tmp_path / "home").rglob("*"):
+        if path.is_file() and path.name != "repository-tokens.json":
+            assert TOKEN.encode() not in path.read_bytes(), path
 
 
 def blocks(message: dict[str, JsonValue]) -> list[dict[str, JsonValue]]:

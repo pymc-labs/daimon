@@ -102,13 +102,14 @@ from .relay import (
     unseen_ending,
     usage_record,
 )
+from .repository_forward import RepositoryForwarder
 from .runtime import PendingInput, TurnContext, current_thread, discard_event, thread_emit
 from .storage_worker import StorageWorker
 from .workspace_setup import (
     prepare_workspace,
+    resume_workspace,
     save_input_files,
     secret_values,
-    stored_secret_values,
 )
 
 T = TypeVar("T")
@@ -286,6 +287,7 @@ class Supervisor:
         self.registry = ProviderRegistry({}, None)
         self.provider_keys: Mapping[str, Mapping[str, str]] = {}
         self.reported: set[str] = set()  # sessions whose unsettled requests were taken up
+        self.repositories = RepositoryForwarder()
 
     def stop(self, turn_id: str, reason: str) -> None:
         """End a turn from outside its task, or from inside it when the caller raises."""
@@ -1082,10 +1084,9 @@ class Supervisor:
             watchdog.add_done_callback(self.watchdogs.discard)
             async with asyncio.timeout(request.limits.deadline_s):
                 if resume is None:
-                    context.request = await prepare_workspace(context)
+                    context.request = await prepare_workspace(context, self.repositories)
                 else:
-                    # The journal holds no secret: hide what the first run hid.
-                    credentials.update(await stored_secret_values(context))
+                    credentials.update(await resume_workspace(context, self.repositories))
                 history = await self.adapter.run(context, previous)
             if not usage_count:
                 raise HarnessError("usage_missing", "Turn completed without measured usage")
@@ -1169,6 +1170,7 @@ class Supervisor:
                 await finalization
             finally:
                 credentials.clear()
+                self.repositories.revoke(request.turn_id)
                 # Retain the context until worker cleanup succeeds (I5).
                 if workers_stopped:
                     self.contexts.pop(request.turn_id, None)
@@ -1282,6 +1284,7 @@ class Supervisor:
                 return
 
     async def close(self) -> None:
+        self.repositories.close()
         # A pending late report is left to the next start (`report_unsettled`).
         for lookup in list(lookups.values()):
             lookup.cancel()

@@ -15,7 +15,7 @@ from daimon_harness.checkpoint_archive import export_work
 from daimon_harness.checkpoints import Checkpoints
 from daimon_harness.journal import Journal
 from daimon_harness.runtime import TurnContext
-from daimon_harness.workspace_exec import clone, credential_lines, stored_secrets
+from daimon_harness.workspace_exec import clone, prepare
 from daimon_harness.workspace_setup import secret_values
 from mux.drivers.selfhosted.wire import Event, TextPart, TurnRequest, TurnSecrets
 from pydantic import JsonValue
@@ -41,7 +41,7 @@ class InputAdapter(FakeModelAdapter):
         self.requests.append(context.request)
 
         async def execute() -> JsonValue:
-            return await context.bash("cat ~/.daimon/.env ~/.git-credentials 2>/dev/null; true")
+            return await context.bash("cat ~/.daimon/.env 2>/dev/null; true")
 
         await context.tool("call-0", "bash", {"command": "cat"}, execute)
         return await super().run(context, history)
@@ -90,10 +90,13 @@ async def test_file_parts_keys_file_and_repositories_reach_the_tool_home_and_nev
         assert first[-1].data["outcome"] == "completed", "a failed clone does not fail the turn"
         work = home / "sessions" / hashlib.sha256(b"session-1").hexdigest()[:32] / "work"
         saved = [work / "uploads/notes.txt", work / "uploads/notes-1.txt"]
-        private = [work / ".daimon/.env", work / ".git-credentials"]
+        # The token stays in the service's own session directory, which no tool can enter.
+        kept = home / ".daimon/sessions/session-1/repository-tokens.json"
+        private = [work / ".daimon/.env", kept]
         assert [path.read_bytes() for path in saved] == [CONTENT, CONTENT], "-1 on a collision"
         assert [mode(path) for path in saved + private] == [0o600] * 4, "inputs are private"
         assert KEY in private[0].read_text() and TOKEN in private[1].read_text()
+        assert URL in (work / ".daimon/gitconfig").read_text(), "git uses the forwarder"
         assert not (work / "owner/name").exists(), "a failed clone leaves no partial checkout"
 
         loop_request = model.requests[0]
@@ -173,17 +176,16 @@ def test_secret_values_redact_keys_file_values_of_eight_characters_or_more() -> 
     assert secret_values(None) == {}
 
 
-def test_stored_secrets_read_back_what_setup_wrote_and_follow_no_link(tmp_path: Path) -> None:
-    """A continued turn hides the keys file and repository tokens its first run wrote."""
+def test_a_continued_turn_reads_back_the_keys_file_and_follows_no_link(tmp_path: Path) -> None:
+    """A continued turn hides the keys file its first run wrote."""
     keys = f'export API_KEY="{KEY}"\n'
     (tmp_path / ".daimon").mkdir()
     (tmp_path / ".daimon" / ".env").write_text(keys)
-    (tmp_path / ".git-credentials").write_bytes(credential_lines({URL: TOKEN + "/+"}))
-    stored = stored_secrets(tmp_path)
-    assert stored["keys_file"] == keys and set(stored["tokens"].values()) == {TOKEN + "/+"}
+    assert prepare(tmp_path, {"files": [], "read": True})["keys_file"] == keys
     (tmp_path / ".daimon" / ".env").unlink()
-    (tmp_path / ".daimon" / ".env").symlink_to(tmp_path / ".git-credentials")
-    assert stored_secrets(tmp_path)["keys_file"] == ""
+    (tmp_path / ".daimon" / ".env").symlink_to(tmp_path / "elsewhere")
+    (tmp_path / "elsewhere").write_text(keys)
+    assert prepare(tmp_path, {"files": [], "read": True})["keys_file"] == ""
 
 
 def test_clone_copies_a_local_repository_once_and_never_fetches_it_again(tmp_path: Path) -> None:

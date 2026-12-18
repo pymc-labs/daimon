@@ -183,10 +183,11 @@ These variables of the `harness` service tune it; set one in
 - **Connectors.** The agent's own connectors run through Daimon's relay, with
   the person's sign-in, and `github` with App tokens for that reply. The harness
   sees neither. The agent's working repo is cloned into `~/workspace/<owner>/<repo>`
-  with an App token that ends with the reply. A server with a
-  `credential_ref` keeps the operator's own credential and is called directly.
-  Outside a shared thread, the harness asks the person about `ask` rules itself;
-  Daimon trusts the operator's harness to have asked and runs the call.
+  with an App token that ends with the reply. Only the harness holds it, adding
+  it to git's requests, so agent commands cannot read it. A server with a
+  `credential_ref` is called directly with the operator's own credential.
+  Outside a shared thread, the harness asks the person about `ask` rules, and
+  Daimon runs the call.
 - **Skills.** Custom, channel, GitHub-synced and pinned library skills (copied
   once) stay in Daimon's catalog, never at a provider. A skill is up to 28 MiB and a reply's
   skills 56 MiB, unpacked; more is refused or left out. A skill is read only

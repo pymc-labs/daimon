@@ -31,7 +31,7 @@ async def refuse_busy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     writer.close()
 
 
-async def _pipe(source: asyncio.StreamReader, target: asyncio.StreamWriter) -> None:
+async def pipe(source: asyncio.StreamReader, target: asyncio.StreamWriter) -> None:
     try:
         while data := await source.read(CHUNK):
             target.write(data)
@@ -60,7 +60,7 @@ async def forward_loopback(port: int, socket: Path, limit: int = TUNNELS) -> asy
             writer.close()
             return
         try:
-            await asyncio.gather(_pipe(reader, upstream_writer), _pipe(upstream_reader, writer))
+            await asyncio.gather(pipe(reader, upstream_writer), pipe(upstream_reader, writer))
         finally:
             held -= 1
             writer.close()

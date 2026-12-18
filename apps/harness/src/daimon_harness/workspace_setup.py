@@ -1,4 +1,4 @@
-"""Per-turn inputs in the tool home: uploaded files, the keys file, git credentials, checkouts."""
+"""Per-turn inputs in the tool home: uploaded files, the keys file, git access, checkouts."""
 
 from __future__ import annotations
 
@@ -17,20 +17,19 @@ from pydantic import BaseModel, ValidationError
 from .credentials import redact
 from .errors import HarnessError
 from .isolation import tool_identity
+from .repository_forward import RepositoryForwarder
 from .runtime import TurnContext, tool_env
 
 # Shorter keys-file values are too common to redact without mangling ordinary text.
 REDACTED_VALUE_MIN = 8
+#: A turn's repository tokens, in the service's own session directory, for its continuation.
+TOKENS_FILE = "repository-tokens.json"
 
 
 class SetupReply(BaseModel):
     saved: list[str]
     failed: list[str]
-
-
-class StoredSecrets(BaseModel):
     keys_file: str
-    tokens: dict[str, str]
 
 
 def secret_values(secrets: TurnSecrets | None) -> dict[str, str]:
@@ -68,20 +67,46 @@ def setup_note(request: TurnRequest | None, saved: list[str], failed: list[str])
     return "\n".join(["~ is your home directory; file tools take these paths without ~/.", *lines])
 
 
-async def prepare_workspace(context: TurnContext) -> TurnRequest:
+def keep_tokens(context: TurnContext, tokens: dict[str, str]) -> None:
+    """Keep the tokens where only the service reads them; no tokens remove the file."""
+    assert context.state_dir is not None
+    context.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = context.state_dir / TOKENS_FILE
+    if not tokens:
+        path.unlink(missing_ok=True)
+        return
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    with os.fdopen(os.open(path, flags, 0o600), "w") as output:
+        json.dump(tokens, output)
+
+
+def kept_tokens(context: TurnContext) -> dict[str, str]:
+    assert context.state_dir is not None
+    try:
+        with os.fdopen(
+            os.open(context.state_dir / TOKENS_FILE, os.O_RDONLY | os.O_NOFOLLOW)
+        ) as source:
+            return json.load(source)
+    except FileNotFoundError:
+        return {}
+
+
+async def prepare_workspace(context: TurnContext, forwarder: RepositoryForwarder) -> TurnRequest:
     """Write the turn's inputs as the tool identity and return the request the loop runs.
 
     The loop's request holds no secrets and no file parts; a note says where the files and
-    checkouts are and which clones failed. A failed clone does not fail the turn.
+    checkouts are and which clones failed. A failed clone does not fail the turn. Repository
+    tokens stay with the service: git reaches those repositories through `forwarder`.
     """
     request = context.request
     secrets = request.secrets or TurnSecrets()
+    keep_tokens(context, secrets.repository_tokens)
     reply = await setup(
         context,
         {
             "files": files(request.input),
             "keys_file": secrets.keys_file,
-            "tokens": secrets.repository_tokens,
+            "forward": await forwarder.grant(request.turn_id, secrets.repository_tokens),
             "repositories": [
                 {"url": repo.url, "path": repo.path, "ref": repo.ref}
                 for repo in request.repositories
@@ -107,12 +132,14 @@ async def save_input_files(context: TurnContext, parts: list[Part]) -> list[Part
     ]
 
 
-async def stored_secret_values(context: TurnContext) -> dict[str, str]:
-    """A continued turn's redaction set, read back from the keys file and git credentials its
-    first run wrote: the journal holds neither."""
-    stored = await setup(context, {"read": True}, StoredSecrets)
+async def resume_workspace(context: TurnContext, forwarder: RepositoryForwarder) -> dict[str, str]:
+    """Give a continued turn its first run's repository access again, and return its
+    redaction set, read back from what that run kept: the journal holds no secret."""
+    tokens = kept_tokens(context)
+    forward = await forwarder.grant(context.request.turn_id, tokens)
+    stored = await setup(context, {"files": [], "forward": forward, "read": True}, SetupReply)
     return secret_values(
-        TurnSecrets.model_construct(keys_file=stored.keys_file, repository_tokens=stored.tokens)
+        TurnSecrets.model_construct(keys_file=stored.keys_file, repository_tokens=tokens)
     )
 
 
