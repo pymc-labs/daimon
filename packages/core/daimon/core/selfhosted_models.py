@@ -165,10 +165,10 @@ def harness_matches(config: HarnessConfig, setup: SelfHostedSetupRow) -> bool:
 
 
 def harness_on(settings: Settings | None) -> bool:
-    """The `selfhosted_harness` deployment switch; on without settings, as by default."""
+    """The `selfhosted_harness` deployment switch; without settings the process env answers."""
     from daimon.core.features.snapshot import deployment_on
 
-    return settings is None or deployment_on(settings, "selfhosted_harness", "*")
+    return deployment_on(settings, "selfhosted_harness", "*")
 
 
 async def harness_transport(

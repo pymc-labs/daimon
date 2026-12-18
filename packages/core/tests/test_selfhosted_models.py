@@ -378,6 +378,36 @@ async def test_a_turn_refuses_a_stale_or_missing_price(
         assert refused.value.cause == "provider_not_configured", "no harness, no turn"
 
 
+async def test_a_reader_without_settings_obeys_the_harness_switch(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A conversation's effort choices read the switch from the process env: off, none."""
+    from daimon.core.features.deployment import env_features
+    from daimon.core.thread_models import thread_efforts
+
+    setup = await _setup(db_session)
+    row = catalog_row(
+        ModelEntry.model_validate(_entry(ASTRA)),
+        tenant_id=setup.tenant_id,
+        environment_id=setup.environment_id,
+        now=datetime.now(UTC),
+    )
+    await selfhosted_catalog.replace_models(
+        db_session, tenant_id=setup.tenant_id, environment_id=setup.environment_id, rows=[row]
+    )
+    await db_session.commit()
+    efforts = await thread_efforts(db_session, setup.tenant_id, "selfhosted", ASTRA["id"])
+    assert efforts == ("low", "medium", "high"), "the model takes an effort"
+    monkeypatch.setenv("DAIMON_FEATURES__SELFHOSTED_HARNESS", "off")
+    env_features.cache_clear()
+    try:
+        efforts = await thread_efforts(db_session, setup.tenant_id, "selfhosted", ASTRA["id"])
+    finally:
+        monkeypatch.delenv("DAIMON_FEATURES__SELFHOSTED_HARNESS")
+        env_features.cache_clear()
+    assert efforts == (), "switched off, the harness offers nothing"
+
+
 async def test_a_keyless_tenant_with_a_setup_defaults_to_its_selfhosted_model(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],

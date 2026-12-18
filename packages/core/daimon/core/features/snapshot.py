@@ -330,8 +330,9 @@ def may_turn_on(settings: Settings, key: str, platform: str) -> bool:
     return resolved.unavailable is None and (resolved.on or not resolved.locked)
 
 
-def deployment_on(settings: Settings, key: str, platform: str) -> bool:
-    """Whether a deployment-only feature is on for `platform`: its value and its setup."""
+def deployment_on(settings: Settings | None, key: str, platform: str) -> bool:
+    """Whether a deployment-only feature is on for `platform`: its value and its setup.
+    Without `settings` the process env answers."""
     place = FeaturePlace(uuid.UUID(int=0), platform)
     return resolve_one(FEATURES[key], settings, place, ()).on
 
