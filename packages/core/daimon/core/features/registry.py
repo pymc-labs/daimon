@@ -422,9 +422,9 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "The agent's own skills. Off leaves them out of new conversations, unless a Gemini "
-            "or OpenAI agent is pinned; Dynamic loads them when needed. On Claude they need "
-            f"the read tool. {_KEPT}"
+            "The agent's own skills. Off leaves them out, except on pinned Gemini or OpenAI "
+            "agents; Dynamic loads them when needed. On Claude they need the read tool. "
+            f"{_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
