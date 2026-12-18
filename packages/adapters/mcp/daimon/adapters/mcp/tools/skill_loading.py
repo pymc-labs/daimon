@@ -20,6 +20,7 @@ from daimon.core.skill_loading import (
     fetch_loadable_skill,
     fetch_loadable_skills,
     fetch_skill_files,
+    search_loadable_skills,
     servable_text,
 )
 from daimon.core.stores.thread_sessions import get_live_thread_session
@@ -29,6 +30,10 @@ from mux.contracts.ids import Scope
 
 _NONE = "This conversation has no skills to load: any skills it has are already attached."
 _UNSERVABLE = f"can't be loaded: binary or over {MAX_EDIT_BYTES:,} bytes"
+_NOT_ON_DISK = (
+    "These files are not on disk. Load one you need by `path`, and save it before you run "
+    f"it. Binary files and files over {MAX_EDIT_BYTES:,} bytes can't be loaded."
+)
 
 
 async def session_skills(runtime: McpRuntime, auth: AuthIdentity) -> tuple[tuple[str, str], ...]:
@@ -83,12 +88,19 @@ async def _find(runtime: McpRuntime, auth: AuthIdentity, name: str) -> LoadableS
 
 def register_skill_loading_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool
-    async def list_loadable_skills(ctx: Context) -> str:  # pyright: ignore[reportUnusedFunction]
+    async def list_loadable_skills(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context, query: str = ""
+    ) -> str:
         """List the skills this conversation loads only when needed, with what each is for.
 
-        Load one with load_skill before a task it fits.
+        With `query`, only those whose name or description has one of its words, best
+        match first. Load one with load_skill before a task it fits.
         """
         skills = await _skills(runtime, await _auth(ctx))
+        if query.strip():
+            skills = search_loadable_skills(skills, query)
+            if not skills:
+                return f"No skill to load matches `{query}`. Call this without a query to see all."
         return "\n".join(
             f"- {skill.name} (id `{skill.skill_id}`)"
             + (f": {skill.description}" if skill.description else "")
@@ -125,4 +137,6 @@ def register_skill_loading_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         if text is None:
             raise ToolError(f"`{path}` {_UNSERVABLE}. Its files:\n{listing}")
         head = f"Skill `{skill.name}`, version {skill.version}. Its files:\n{listing}"
+        if len(files) > 1:
+            head += f"\n\n{_NOT_ON_DISK}"
         return f"{head}\n\n{path}:\n{text}"

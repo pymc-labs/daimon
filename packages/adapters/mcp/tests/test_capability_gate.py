@@ -765,6 +765,7 @@ async def test_the_loader_serves_only_the_calling_sessions_skills(
     by_id = await call("grant-a", account, "skill_a", **held)
     assert "# Report" in served and "logo.png" in served, served
     assert f"over {MAX_EDIT_BYTES:,} bytes" in served, "a file it can't serve is named"
+    assert "not on disk" in served and "save it before you run" in served, "how to use them"
     assert "# Report" in by_id, f"a held turn loads its own skill, by id too: {by_id}"
     assert (await call("grant-a", account, "Secret")).startswith("refused"), "another session's"
     assert (await call("grant-a", account, "skill_b")).startswith("refused"), "by id neither"
