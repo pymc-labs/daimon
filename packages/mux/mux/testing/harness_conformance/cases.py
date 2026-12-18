@@ -13,7 +13,9 @@ from pydantic import JsonValue
 
 from mux.drivers.selfhosted.wire import (
     BUILTIN_TOOLS,
+    CALL_META,
     ActionRequest,
+    CallRef,
     Event,
     InlineSkill,
     MCPServer,
@@ -434,6 +436,10 @@ async def mcp_delivery(ctx: CaseContext) -> None:
             e for e in run.events if e.type == "tool_use" and is_call(e.data["call_id"], "mcp-call")
         ]
         check(bool(use) and use[0].data["executor"] == "mcp", "tool_use should carry executor=mcp")
+        meta = mcp.calls[0].get("_meta") or {}
+        sent = CallRef.model_validate(meta.get(CALL_META) or {"call_id": "missing"})
+        named = CallRef(call_id=use[0].data["call_id"], thread_id=use[0].thread_id)
+        check(sent == named, f"tools/call _meta names {sent}, its tool_use {named}")
 
         ctx.script(say("again"))
         denied = ctx.turn_request(mcp_servers=[server], tool_policy={f"{SERVER_NAME}/*": "deny"})
