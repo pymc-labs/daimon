@@ -542,8 +542,8 @@ compares the entire recovered event suffix against the durable journal.
 
 `HARNESS_LOOP=agents_sdk` is the default. `HARNESS_LOOP=codex` selects the
 open-source Codex app-server loop; invalid values refuse startup. The image
-includes the linux/amd64 Codex 0.162.1 binary from the upstream release, verified
-by the SHA-256 in the Dockerfile. Local runs need the same version on PATH, or
+includes the Codex 0.162.1 binary for linux/amd64 and linux/arm64 from the
+upstream release, each verified by the SHA-256 in the Dockerfile. Local runs need the same version on PATH, or
 an absolute `HARNESS_CODEX_BINARY` path. Initialization checks the version.
 The upstream Apache-2.0 LICENSE and NOTICE are in `licenses/` and the image's
 `/usr/local/share/licenses/codex/` directory.
