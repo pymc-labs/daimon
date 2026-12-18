@@ -309,6 +309,19 @@ async def load_access_policy(session: AsyncSession, *, tenant_id: uuid.UUID) -> 
     )
 
 
+async def selfhosted_allowlist(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> tuple[str, ...] | None:
+    """The tenant's self-hosted model allowlist; None: every model. Read apart from the
+    policy, so it is listed even when the policy row is unreadable."""
+    allowed = await session.scalar(
+        select(TenantAccessPolicyRecord.selfhosted_models).where(
+            TenantAccessPolicyRecord.tenant_id == tenant_id
+        )
+    )
+    return None if allowed is None else tuple(allowed)
+
+
 async def load_backend_policy(
     session: AsyncSession, *, tenant_id: uuid.UUID
 ) -> TenantBackendPolicy:
@@ -317,12 +330,7 @@ async def load_backend_policy(
     `revision` changes whenever either changes, so an editor can refuse a stale write.
     """
     policy = await load_access_policy(session, tenant_id=tenant_id)
-    allowed = await session.scalar(
-        select(TenantAccessPolicyRecord.selfhosted_models).where(
-            TenantAccessPolicyRecord.tenant_id == tenant_id
-        )
-    )
-    models = None if allowed is None else tuple(allowed)
+    models = await selfhosted_allowlist(session, tenant_id=tenant_id)
     facts = policy.model_dump(mode="json")
     if models is not None:
         facts["selfhosted_models"] = list(models)

@@ -42,6 +42,7 @@ from daimon.core.stores.access_policy import (
     lock_access_policy,
     lock_policy_writes_exclusive,
     policy_write_transaction,
+    selfhosted_allowlist,
     set_access_policy,
 )
 from daimon.core.stores.domain import Platform, TenantBackendPolicy
@@ -1045,6 +1046,13 @@ def tenants_access_policy_set_command(
             help="Let --clear drop agent rules too, leaving those agents running anywhere.",
         ),
     ] = False,
+    drop_selfhosted_models: Annotated[
+        bool,
+        typer.Option(
+            "--drop-selfhosted-models",
+            help="Let --clear drop the self-hosted model allowlist too, allowing every model.",
+        ),
+    ] = False,
     clear: Annotated[
         bool,
         typer.Option(
@@ -1063,7 +1071,9 @@ def tenants_access_policy_set_command(
     --invoker replaces the stored list.
     Rules are set with `daimon channels rule set` and `daimon agents rule set`.
     --clear drops the whole policy, rules included; with agent rules stored it
-    needs --drop-agent-rules, since those agents would then run anywhere.
+    needs --drop-agent-rules, since those agents would then run anywhere, and with
+    a self-hosted model allowlist --drop-selfhosted-models, since every model is
+    then allowed.
     """
     settings = load_settings()
     console = Console(highlight=False)
@@ -1084,6 +1094,7 @@ def tenants_access_policy_set_command(
                 clear_invoker_roles=clear_invoker_roles,
                 invoker_admin_bypass=invoker_admin_bypass,
                 drop_agent_rules=drop_agent_rules,
+                drop_selfhosted_models=drop_selfhosted_models,
                 clear=clear,
                 as_json=as_json,
             )
@@ -1115,6 +1126,7 @@ async def tenants_access_policy_set(
     clear_team_roles: bool = False,
     invoker_admin_bypass: bool | None = None,
     drop_agent_rules: bool = False,
+    drop_selfhosted_models: bool = False,
     clear: bool = False,
     as_json: bool = False,
 ) -> None:
@@ -1161,6 +1173,8 @@ async def tenants_access_policy_set(
         changes["invoker_admin_bypass"] = invoker_admin_bypass
     if drop_agent_rules and not clear:
         raise typer.BadParameter("--drop-agent-rules only applies to --clear")
+    if drop_selfhosted_models and not clear:
+        raise typer.BadParameter("--drop-selfhosted-models only applies to --clear")
     if clear and changes:
         raise typer.BadParameter("--clear can't be combined with other policy flags")
     if not clear and not changes:
@@ -1207,6 +1221,13 @@ async def tenants_access_policy_set(
                     f"--clear would drop every agent rule and leave {', '.join(dropped)} "
                     "running anywhere. Pass --drop-agent-rules to clear them too. Nothing "
                     "was changed."
+                )
+            allowlist = await selfhosted_allowlist(session, tenant_id=tenant_id)
+            if allowlist is not None and not drop_selfhosted_models:
+                raise typer.BadParameter(
+                    "--clear would drop the self-hosted model allowlist "
+                    f"({', '.join(allowlist) or 'no models'}) and allow every model. Pass "
+                    "--drop-selfhosted-models to clear it too. Nothing was changed."
                 )
             try:
                 lifted = (await load_access_policy(session, tenant_id=tenant_id)).backends_explicit
