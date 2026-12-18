@@ -70,9 +70,13 @@ a channel can add its own.
 Each skill feature (platform, agent and channel skills) is On, Dynamic or Off, as are
 artifacts, notebooks, Microsoft 365 and workflows. With Dynamic, an agent in a chat is told
 the skills' names and loads one only when a task needs it. Built-in skills stay attached,
-and a capability keeps its tools. Where the agent's sandbox can reach Daimon, loading a
-skill also gives a command that saves its other files to disk. Moving a capability between
-On and Dynamic reaches running conversations; the skill features wait for a new one.
+and a capability keeps its tools. Moving a capability between On and Dynamic reaches
+running conversations; the skill features wait for a new one.
+
+Loading a skill with other files gives a command that saves them to disk, except on Gemini
+and in an OpenAI sandbox that can't reach Daimon. If the command fails, the agent works from
+the skill's text and loads its other files one at a time. Binary files and files over
+200,000 bytes load only through the command.
 
 Claude agents load every kind. Gemini and OpenAI agents load channel skills, and their
 other skills stay attached. A conversation that can't load skills runs Dynamic as On: a

@@ -53,3 +53,7 @@ async def test_skills_whose_folder_names_collide_get_folders_of_their_own() -> N
 
 async def test_a_conversation_that_cannot_download_gets_no_command() -> None:
     assert "curl" not in await _text(_SKILLS[0], downloads=False)
+
+
+async def test_the_download_text_says_what_to_do_when_the_command_fails() -> None:
+    assert "If the command fails, work from the text above" in await _text(_SKILLS[2])

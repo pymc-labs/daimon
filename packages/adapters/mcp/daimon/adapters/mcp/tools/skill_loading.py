@@ -122,7 +122,8 @@ async def files_download(
         f"To run this skill's scripts or use its other files, save them all to `{folder}` with "
         "this command. Paths in the skill then mean files under that folder.\n"
         f'mkdir -p {folder} && curl -fsSL "{root}/skill-files/{token}" | tar -xz -C {folder}\n'
-        f"The link works for {minutes} minutes; load the skill again for a new one."
+        f"The link works for {minutes} minutes; load the skill again for a new one. If the "
+        "command fails, work from the text above and the files you can load by `path`."
     )
 
 
