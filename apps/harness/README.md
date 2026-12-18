@@ -1,9 +1,9 @@
 # Daimon harness
 
-A standalone `daimon-harness/0` service. It runs the OpenAI Agents SDK locally
-against an Azure OpenAI deployment through `ModelAdapter`, with an opt-in
-Codex app-server loop; it never imports the
-Daimon host. Tracing to OpenAI is disabled and API retries are disabled so one
+A standalone `daimon-harness/0` service. It runs each turn on pi, the OpenAI
+Agents SDK (through `ModelAdapter`, against Azure OpenAI) or an opt-in Codex
+app-server loop, chosen by `HARNESS_LOOP`; the pool manager runs pi. It never
+imports the Daimon host. Tracing to OpenAI is disabled and API retries are disabled so one
 model request has one usage observation.
 
 ## Run locally
@@ -12,7 +12,7 @@ From the repository root:
 
 ```sh
 uv sync --all-packages --all-extras
-# Supply HARNESS_TOKEN and Azure credentials through your environment.
+# Supply HARNESS_TOKEN and a provider key through your environment.
 uv run --package daimon-harness python -m daimon_harness
 docker build --platform linux/amd64 -f apps/harness/Dockerfile -t daimon-harness .
 docker run --rm -p 8088:8088 --env-file /path/to/private/harness.env \
@@ -48,7 +48,7 @@ mode platform checks only with its mandatory fake adapter and no credentials.
 | `HARNESS_DEFAULT_PROVIDER` | Provider a bare model id belongs to; default `azure` when enabled, else the only provider |
 | `HARNESS_MODELS_TTL_S` | Seconds a discovered model list stays fresh (default 3600) |
 | `HARNESS_SESSION_MODE` | `single` (default, persistent session binding) or `multi` (verified proc/tmp/UID isolation required) |
-| `HARNESS_AUTH_MODE` | `bearer` (default) or `entra`; `foundry_gateway` refuses startup |
+| `HARNESS_AUTH_MODE` | `bearer` (default) or `entra`; `foundry_gateway` refuses startup. Daimon's host sends only a bearer token |
 | `HARNESS_TOKEN` | Local/direct HTTP bearer secret; no default |
 | `HARNESS_MCP_CRED_BINDINGS` | Required for operator MCP credentials: JSON list of `{name, origin, tenants}` objects |
 | `HARNESS_DAIMON_MCP_URL` | Approved URL (normalized before comparison) for the reserved `daimon-mcp` server |
@@ -162,6 +162,10 @@ are retained together.
 
 ## Foundry hosted-agent deployment
 
+Daimon's host does not use the Invocations transport or Entra sign-in: it
+reaches a harness with a bearer token over HTTP(S). This section is for other
+clients.
+
 The image is Linux amd64, serves port 8088, and exposes `/readiness` for platform
 health probes. Build it, publish it to ACR, then register an agent version using
 the image digest and the Invocations 2.0.0 protocol. The Foundry project identity
@@ -214,7 +218,7 @@ The gateway strips `Authorization`; unsigned `x-agent-*` headers can also be
 forged by tool processes over loopback. `HARNESS_AUTH_MODE=foundry_gateway`
 therefore refuses startup until a verified platform proof or network boundary
 is available. The initial deployment uses direct ACA transport with private
-ingress and bearer or Entra authentication. Foundry hosted deployment remains
+ingress and bearer authentication. Foundry hosted deployment remains
 pending verification of a secure gateway proof and UID switching.
 [Gateway headers and runtime contract](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agent-contract).
 
@@ -226,41 +230,14 @@ environment before using it for a tenant.
 
 ## Azure Container Apps session-pool routing
 
-For `HARNESS_SESSION_MODE=single`, configure the environment's native
-`HarnessConfig` with `session_pool: true`, `transport: "direct"`,
-`harness_url` set to the existing pool's `properties.poolManagementEndpoint`,
-`auth_mode: "entra"` and `auth_ref: "https://dynamicsessions.io"`.
-The host obtains tokens for `https://dynamicsessions.io/.default`; grant its
-identity Azure ContainerApps Session Executor scoped to that pool. Bind that
-audience to the exact pool endpoint origin and permitted tenants in
-`DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS`.
+Daimon's host does not route through a session pool or sign in with Entra.
+`DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS` is ignored, and an environment
+record that uses a session pool or another sign-in is refused as not
+configured. A harness on a session pool therefore needs a token the host
+holds; verify live that `Authorization` reaches the container. Each sandbox is
+ephemeral: use a long timed cooldown, and checkpoint and restore durable
+state before relying on workspace persistence after sandbox destruction.
 
-The direct transport appends `identifier=sh-<session hash>` to every unchanged
-C3 path, including submit, actions, cancel and event polling. Other query
-parameters and replay bodies are preserved. Reconstructing the driver derives
-the same identifier. The transport resolves the credential for each attempt;
-pool tokens and per-turn MCP credentials are never persisted in native state.
-Ordinary direct routing remains the default.
-
-These paths and the fixed token audience follow the
-[ACA session-pool routing documentation](https://learn.microsoft.com/en-us/azure/container-apps/sessions-usage).
-The host requires `DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS` to bind audience
-`https://dynamicsessions.io` to the exact pool endpoint origin and tenant. An
-unbound audience or different origin is refused before acquiring a token.
-
-Pool authorization does not replace harness caller authentication. Configure the
-container with `HARNESS_AUTH_MODE=entra`,
-`HARNESS_ENTRA_AUDIENCE=https://dynamicsessions.io`, the pool tenant in
-`HARNESS_ENTRA_TENANT_ID`, and the host principal's object or app ID in
-`HARNESS_ALLOWED_CALLERS`. The pool bearer is an Entra token for that audience;
-a harness left in shared-secret bearer mode will reject it with 401. The host
-refuses this audience unless `session_pool=true`, and transports refuse empty
-session IDs before sending a request. Verify live
-that `Authorization` and `X-Daimon-*` reach the container before enabling
-admission. If forwarding fails, keep admission disabled until the verified
-per-session authentication alternative is implemented. Each sandbox is ephemeral:
-use a long timed cooldown, and checkpoint/restore durable state before relying
-on workspace persistence after sandbox destruction.
 ## Pool manager
 
 `python -m daimon_harness pool` runs the manager. It starts as root, makes its
@@ -313,7 +290,7 @@ environment. It requires the header-protected `IDENTITY_ENDPOINT` and
 keys or connection strings. The workspace exporter uses a dedicated signal identity with
 a minimal environment; only the service can access the archive, journal and
 storage client. If the live pool exposes only a tool-reachable session identity,
-keep admission disabled until a host-minted, per-session SAS carrier exists.
+run no ephemeral sessions until a host-minted, per-session SAS carrier exists.
 Live authentication and identity isolation still require deployment verification.
 
 Before any model I/O, the service writes a compact turn claim to
@@ -443,7 +420,7 @@ Blob access follows the Azure SDK's
 and [download](https://learn.microsoft.com/en-us/azure/storage/blobs/storage-blob-download-python)
 APIs. The harness also runs without checkpoint configuration for local persistent
 volumes; ephemeral production pools must configure and verify recovery before
-admission is enabled.
+you run turns on it.
 
 ## Tests
 

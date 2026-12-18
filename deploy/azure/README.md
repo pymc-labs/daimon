@@ -274,10 +274,12 @@ your local parameter file's
 "modelCapacity": { "value": 1 }
 ```
 
-Select that deployment with `daimon selfhosted init --model gpt-6-luna` for
-the smoke-test agent. Turns are priced from the model list the harness serves;
-a model it lists without a price is refused before any harness call. Use rates
-verified for your Azure region, SKU and contract.
+List that deployment with its prices in the harness's providers file
+(`HARNESS_PROVIDERS_FILE`) and select it with
+`daimon selfhosted init --default-model azure/gpt-6-luna`. Turns are priced from
+the model list the harness serves; a model it lists without a price is refused
+before any harness call. Use rates verified for your Azure region, SKU and
+contract.
 
 ## Teams bot
 
@@ -434,7 +436,11 @@ Daimon setup procedure. Provisioning an AI account alone does not switch Daimon'
 backend or prove a turn works. There is no persistent `/app/runtime` mount in
 this baseline; the existing OpenAI hosted-backend runtime-file setup needs
 additional storage/mount configuration if used. The selfhosted driver uses its
-separate environment/agent records and harness deployment.
+separate environment/agent records and harness deployment. Daimon reaches that
+harness with a bearer token over HTTP(S): set `HARNESS_TOKEN` on the harness
+and the same value in `DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY`. It does not
+sign in with Entra or use a session pool, and `daimon selfhosted init` must be
+run again for an environment set up earlier.
 
 For upgrades, stop traffic and serving processes before a migration that
 requires exclusive access. Run init once with the new image, verify it succeeds,

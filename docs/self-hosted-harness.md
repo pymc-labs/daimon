@@ -2,7 +2,7 @@
 
 Run turns through a `daimon-harness/0` service that you operate, instead of
 Anthropic, OpenAI or Gemini. See [model providers](providers.md) for how it
-compares and how a channel selects it.
+compares and how a model is chosen.
 
 Each caller gets a separate persistent session. Its memory is kept in Daimon's
 own database, never at Anthropic.
@@ -27,13 +27,18 @@ Docker Engine 26 or newer and a key for a model gateway such as OpenRouter.
    ```
 
 3. Connect a tenant. This reads the running harness's model list, so it comes
-   after step 2. Name a model as `<provider>/<model>`:
+   after step 2. Name a model as `<provider>/<model>`, such as
+   `openrouter/<vendor>/<model>`:
 
    ```bash
    docker compose run --rm init "daimon selfhosted init \
      --harness-url http://harness:8088 --allow-insecure-http \
-     --default-model openrouter/<model>"
+     --default-model openrouter/<vendor>/<model>"
    ```
+
+4. Mention the bot in a channel. A tenant with no provider key has its default
+   agents on the harness, so it answers. Otherwise add `--agent <name>` to
+   step 3, or pick a model with `/model` or the agent's panel.
 
 Nothing else is merged by hand. The harness publishes no port, so only the
 Compose services reach `http://harness:8088`. Plain HTTP is safe there, and
@@ -61,8 +66,8 @@ first message is answered. It ends with one line for each thing left to do.
 | `--default-model` | The `<provider>/<model>` new selections get. Optional when the harness offers one model. |
 | `--side-call-model` | The model for thread titles, reply checks and owner notices, billed like a reply. Default: `--default-model`. |
 | `--agent <name>` | Repeatable. Moves that agent to the self-hosted backend on the default model, with the same offer check and audit entry as an admin's change. |
-| `--infrastructure-usd` | Your audited cost per model request. |
-| `--reply-limit-usd` | The most one reply may spend. |
+| `--infrastructure-usd` | Your audited cost per model request, added to each request's bill. Default 0. |
+| `--reply-limit-usd` | The most one reply may spend, in whole cents. Default 0.50. |
 | `--name`, `--environment-name` | Both default to `default`. |
 | `--system-file` | Read the system prompt from a file. |
 | `--auth-ref` | A variable name, never its value. Default `DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY`. |
@@ -99,10 +104,6 @@ refused, even for a pick saved earlier.
    harness call. The price and listed abilities are frozen when the turn is
    admitted, so a later change never reprices it. A turn omits an effort or
    search the model lacks, and any search unattended.
-3. `selfhosted.loop` rows in the runtime file no longer run channel turns, and
-   `DAIMON_SELFHOSTED__ADMISSION_ENABLED`,
-   `DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS` and `DAIMON_BILLING__SELFHOSTED`
-   are ignored. Each logs a warning at startup naming `daimon selfhosted init`.
 
 Daimon's MCP public URL and JWT secret must be set. Each turn passes the
 harness a caller-bound MCP token that is revoked when the turn ends. Daimon
@@ -156,13 +157,22 @@ These variables of the `harness` service tune it; set one in
 
 ## Know the limits
 
-- **Where it applies.** A channel pin or an agent's model, from the models
-  the harness offers; a channel pin outranks the agent's. A shared
-  thread is one session for everyone, without each person's own sign-ins. `ask` rules and
-  publishing confirmations pause for Daimon's Approve card.
-- **No spend limit.** A reply or routine is bounded by the
-  row's `max_tool_calls` and `deadline_s`; a [long job](long-jobs.md) has one.
-  Daimon's page-reading tool is available.
+- **Models.** Whoever may change an agent's model, a conversation's or a
+  channel pin can pick any model the workspace offers, with no operator grant.
+  With none named, the setup's default is used. A channel pin outranks the
+  agent's.
+- **Where it applies.** A shared thread is one session for everyone, without
+  each person's own sign-ins. `ask` rules and publishing confirmations pause
+  for Daimon's Approve card.
+- **Spend limit.** Each reply and side call is checked against the balance
+  and limits before it runs. A reply stops once its usage passes the setup's
+  reply limit, checked every few seconds, so it can end slightly over. The
+  setup's tool-call and time limits also bound it; a [long job](long-jobs.md)
+  has its own limit.
+- **Billing.** A request is billed what the gateway reports, capped at the
+  model's price when the turn was admitted, plus the infrastructure cost; a
+  free model bills only that cost. [Billing](billing.md#what-is-metered) has
+  the rest.
 - **Commands.** A command runs for 300 seconds at most, unless its turn sets
   another limit on a harness that lists `command_limit`, and never past the
   turn's deadline. Its CPU limit never stops it sooner. When the call ends,
@@ -216,10 +226,21 @@ Running replies are interrupted and conversations resume on the new image.
 A later `up -d` without `--profile harness` leaves the manager running, as with
 the other profiles.
 
-An install that ran the earlier single-container harness runs
-`daimon selfhosted init` again, so its model list and setup are read from the
-harness. Reach the harness with a bearer token; Entra sign-in and session
-pools are not used.
+An install set up before models came from the harness has three steps:
+
+1. Run `daimon selfhosted init` again for each tenant, so its model list and
+   setup are read from the harness. It replaces the tenant's model catalog.
+2. Pick again any agent, conversation or channel pin saved with a model id that
+   lacks its provider, such as a bare Azure deployment name. Its replies say
+   the model is not offered until you pick `<provider>/<model>`.
+3. Reach the harness with a bearer token, set as in the steps above. Entra
+   sign-in, Foundry and session pools are not used.
+
+Daimon ignores `selfhosted.loop` rows in the runtime file,
+`DAIMON_SELFHOSTED__ADMISSION_ENABLED`,
+`DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS` and `DAIMON_BILLING__SELFHOSTED`,
+and warns at startup. Turns already admitted settle at their old rates, and
+earlier self-hosted usage counts as zero toward limits.
 
 ## Run the published image
 
@@ -250,7 +271,8 @@ The image holds NumPy, pandas, PyMC and PyMC-Marketing. Port 8088 serves
 authenticated `/v0/*` requests. Use private ingress and a bearer token.
 
 - **Credentials.** Supply `HARNESS_TOKEN`, `AZURE_OPENAI_ENDPOINT` and
-  `AZURE_OPENAI_API_KEY`. Startup refuses file-backed credentials, certificate
+  `AZURE_OPENAI_API_KEY`, or set `HARNESS_LOOP=pi` and a gateway key to serve
+  every provider. Startup refuses file-backed credentials, certificate
   paths and tool-readable files on external mounts.
 - **Storage.** Mount a persistent home at `/home/harness` and run one worker
   per home. Keep the image's tini process as PID 1 in custom entrypoints.
@@ -260,9 +282,8 @@ authenticated `/v0/*` requests. Use private ingress and a bearer token.
   needs `hidepid=2,gid=60002` process visibility and shared scratch directories,
   including `/tmp`, `/var/tmp` and `/dev/shm`, that tools cannot write. Startup
   refuses it otherwise.
-- **Checkpoints.** Ephemeral sandboxes need Blob checkpoints before you enable
-  admission. Set `HARNESS_CHECKPOINT_ACCOUNT_URL` and
-  `HARNESS_CHECKPOINT_CONTAINER` to an existing private container, grant the
+- **Checkpoints.** Ephemeral sandboxes need Blob checkpoints. Set
+  `HARNESS_CHECKPOINT_ACCOUNT_URL` and `HARNESS_CHECKPOINT_CONTAINER` to an existing private container, grant the
   service identity Storage Blob Data Contributor, and use single-session mode.
   `HARNESS_CHECKPOINT_KEEP` defaults to three snapshots. Without one,
   a destroyed sandbox loses its files and history.

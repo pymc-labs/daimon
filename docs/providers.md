@@ -9,9 +9,9 @@ in one conversation.
 
 | | Anthropic (default) | OpenAI | Gemini | Self-hosted harness |
 | --- | --- | --- | --- | --- |
-| Needs | Anthropic API key | OpenAI key and project | Gemini key | Your own harness service and Azure OpenAI |
-| Models | The agent's own model | `gpt-6-luna`, `gpt-6-astra`, `gpt-6.2-astra`, `gpt-6.3-astra`, `gpt-6.2-sol` | `gemini-3.8-flash`, `gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-4-neon` | The deployment you name (default `gpt-6.1-sol`) |
-| Set as an agent's model or a thread's | Yes | Yes | Yes | An agent's, once the operator grants it; not a thread's |
+| Needs | Anthropic API key | OpenAI key and project | Gemini key | A harness you run and a model gateway key |
+| Models | The agent's own model | `gpt-6-luna`, `gpt-6-astra`, `gpt-6.2-astra`, `gpt-6.3-astra`, `gpt-6.2-sol` | `gemini-3.8-flash`, `gemini-4-argon`, `gemini-4-carbon`, `gemini-4-hydrogen`, `gemini-4-neon` | Any model the harness lists, as `<provider>/<model>` |
+| Set as an agent's model or a thread's | Yes | Yes | Yes | Yes |
 | Shared threads | Yes | Yes, without Daimon's tools unless the agent itself picks OpenAI | Yes, without Daimon's tools | Yes |
 | Tools that need a confirmation | Yes | Daimon's Approve card | Daimon's Approve card | Daimon's Approve card |
 | The agent's own connectors | Yes | Through Daimon | Through Daimon | Through Daimon |
@@ -25,7 +25,7 @@ in one conversation.
 | [Eval sandboxes](evals.md#sandboxes) | Yes | Yes | Yes | Yes |
 | A message sent while it replies | Waits for the next reply | Waits for the next reply | Waits for the next reply | Its asker's is taken into the reply, marked 👀, unless it has files |
 | Reasoning effort | Yes | Low, medium, high | None | Low, medium, high, if the model lists it |
-| Spend limit for one reply | Yes | Daimon stops the reply | Daimon stops the reply | Not supported |
+| Spend limit for one reply | Yes | Daimon stops the reply | Daimon stops the reply | Daimon stops the reply |
 | Routines | Yes | With sandbox tools turned on | Yes | Yes |
 | Workspace export and import | Yes | Not supported | Not supported | Not supported |
 | Skills | Full | Custom and agent skills, up to 28 MiB each | Custom and channel skills, up to 28 MiB each; small text skills share 2 MiB | Custom and channel skills, 8 MiB each |
@@ -39,8 +39,7 @@ pypdf) instead.
 
 ### What is not supported yet
 
-- **Self-hosted:** a spend limit,
-  workspace export and import.
+- **Self-hosted:** workspace export and import.
 - **OpenAI and Gemini:** watch reports. OpenAI's hosted shell cannot be left
   out, so its routines need
   [sandbox tools](unattended.md#opt-a-routine-into-sandbox-tools) and its timers
@@ -63,10 +62,11 @@ model. Selecting another backend uses its default model unless you pass
 docker compose run --rm init "daimon agents backend set <agent-name-or-id> openai"
 ```
 
-This sends every channel that uses the agent to OpenAI. To route single
+This sends every channel that uses the agent to OpenAI. For self-hosted,
+`--model <provider>/<model>` picks a model the harness offers, else the setup's
+default applies. To route single
 channels instead, use `daimon channels rule set` and scope the runtime file row
 with `--platform`, `--channel-id` and `--account-id` on `daimon openai init`.
-A self-hosted model is any model the tenant's harness offers, for a channel pin or an agent.
 
 <!-- knowledge: web -->
 An admin can also pin a channel from its page in the web app.
@@ -130,7 +130,7 @@ queued wakes, pending approvals or running jobs.
 
 Set only an OpenAI or Gemini key. `init` seeds the default agents on the first
 keyed provider at its default model, and agents you create later live there
-too. Each is pinned and replies with no Anthropic request. Thread titles and
+too, and `daimon selfhosted init` does the same on a harness. Each is pinned and replies with no Anthropic request. Thread titles and
 participation checks use a small model from that provider. An agent still on Anthropic gets a card offering a copy on
 another provider, or asking whoever runs Daimon to add the Anthropic key.
 Memory settings show as needing setup.
@@ -168,7 +168,7 @@ Memory settings show as needing setup.
 - **Effort.** OpenAI takes low, medium or high, kept with the model or set for one
   conversation; Gemini takes none. Fast stays on Claude.
 - **Spend limit.** The host prices a reply's usage while it runs, as the runtime
-  file section below describes.
+  file section below describes. A self-hosted reply stops at its setup's limit.
 
 <!-- knowledge: web -->
 On the web app, the Approve and Deny card appears in the chat.
@@ -341,6 +341,5 @@ In a row, name the profile `gemini.inline_reuse` and the model
 ## Run a self-hosted harness
 
 The `selfhosted.loop` backend sends turns to a `daimon-harness/0` service that
-you operate. It is only ever a channel pin, never an agent's model. Setup, the
-admission settings and the harness container are in
-[self-hosted harness](self-hosted-harness.md).
+you operate, on any model it lists. Setup, the model list and the harness
+container are in [self-hosted harness](self-hosted-harness.md).

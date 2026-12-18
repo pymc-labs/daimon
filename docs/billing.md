@@ -6,6 +6,8 @@ Daimon records model usage and checks each tenant's balance before work runs. Ad
 
 The unit is one model call, not one turn. A turn can make several calls. Daimon records and debits each call once, including calls made after a stream disconnects or an interruption. Calls that use a model for media or classification are metered too.
 
+A self-hosted request is billed the cost its gateway reports, never more than the model's price when the turn was admitted, plus the infrastructure cost set in `daimon selfhosted init`. A free model bills only the infrastructure cost. Thread titles, reply checks and owner notices run on the setup's side-call model; each is checked against the balance and limits first and billed as one request. See [the self-hosted harness](self-hosted-harness.md#know-the-limits).
+
 Unreported usage remains unknown; Daimon does not record it as zero. Use `daimon usage pending <tenant-uuid> --limit 1000 --json` to review usage that still needs reconciliation. Add `--cursor <next-cursor>` to read another page. The command is read-only.
 
 ## The gates

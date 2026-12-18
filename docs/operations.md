@@ -403,7 +403,6 @@ writers.
 ## Meter self-hosted harness usage
 
 Self-hosted turns are priced from the model list each tenant's harness serves,
-frozen when a turn is admitted. See
-[the self-hosted harness](self-hosted-harness.md#what-a-turn-reads).
-Spend limits, allowances and spend summaries count each request at the cost
-it billed, infrastructure included.
+frozen at admission. Spend limits, allowances and summaries count each request
+at the cost it billed, infrastructure included. See
+[billing](billing.md#what-is-metered).
