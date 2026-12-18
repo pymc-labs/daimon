@@ -79,7 +79,7 @@ Removing a connection takes it from its agents, then deletes it with its shares,
 
 The person who added a connection, or an admin, gives it to an agent they may change. The agent gets the reviewed tools the changes setting allows, and it asks first where the setting says so. A paused connection gives the agent no tools.
 
-Daimon updates the agent after each review and each change of settings. When an update fails, Daimon says so. An admin then pauses and resumes the connection, which updates every agent that holds it.
+Daimon updates the agent after each review and each change of settings. When an update fails, Daimon says so and tries again by itself every few minutes until it goes through.
 
 Daimon notices a changed tool the next time a person lists the connection's tools. Until then, an agent keeps that tool.
 

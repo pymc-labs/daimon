@@ -8423,7 +8423,8 @@ class ConnectionSkill(Base):
 
 class ConnectionAgent(Base):
     """An agent a connection was given to; `agent_id` is the Managed Agents id the attach
-    calls take. Erasure only clears who gave it."""
+    calls take. `sync_due_at` is when an update that failed is tried again. Erasure only clears
+    who gave it."""
 
     __tablename__ = "connection_agents"
     __table_args__ = (
@@ -8437,6 +8438,7 @@ class ConnectionAgent(Base):
     agent_id: Mapped[str]
     given_by: Mapped[AccountSetNull]
     given_at: Mapped[TsNow]
+    sync_due_at: Mapped[datetime | None]
 
 
 class ConnectionRequest(Base):

@@ -19,10 +19,10 @@ from typing import Final, Literal, Protocol
 
 import structlog
 from daimon.core.config import Settings, env_admits
-from daimon.core.connections import inbox, requests, words
+from daimon.core.connections import agents, inbox, requests, words
 from daimon.core.connections.deps import hub_address
 from daimon.core.connections.inbox import Asked
-from daimon.core.connections.model import Actor, Deps, Refused, shown_host
+from daimon.core.connections.model import RETRY_AFTER, Actor, Deps, Refused, shown_host
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.posted_controls import CardButton, PostedCard
@@ -48,8 +48,8 @@ UNAVAILABLE: Final = "This card is unavailable. Open the connection requests in 
 GONE: Final = "This request is gone. Nothing changed."
 NO_ADMIN: Final = "Ask an admin to ask Daimon for the open connection requests."
 USE_IT: Final = "Use it from your coding tool."
-#: How long a card or an answer that cannot go out yet waits before it is tried again.
-RETRY_AFTER: Final = timedelta(minutes=10)
+#: How long a request waits for its cards before the requester is told no admin can get it.
+TELL_AFTER: Final = timedelta(hours=1)
 
 #: Sends a card to one person privately: `(workspace, chat user id, card)`, where it went.
 CardSender = Callable[[uuid.UUID, str, PostedCard], Awaitable[object | None]]
@@ -253,8 +253,10 @@ async def follow_connection_requests(
     """One round, by private message: each new request to its admins
     (`publish_asks.reviewers`), each decision to its requester wherever it was decided, and
     each share to the one person it names. A failed send is tried again next round, and one
-    that cannot go out yet (connections off, no admin to reach) later; the others go on."""
+    that cannot go out yet (connections off, no admin to reach) later; the others go on. Agent
+    updates that failed and are due go first."""
     sm = deps.sessions
+    await agents.retry_unsynced(deps, platform=platform, now=now)
     async with sm.begin() as session:
         fresh = await queue.claim_uncarded(session, platform=platform, now=now)
         decided = await queue.claim_untold(session, platform=platform, now=now)
@@ -353,6 +355,8 @@ async def _send_request(
         sent += 1
     if sent:
         return sent
+    if admins and now - request.created_at < TELL_AFTER:
+        return None  # the cards go out on a later try
     async with sm.begin() as session:
         first = await queue.mark_no_admin(session, request.id, now)
     if first:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Final, Literal
 from urllib.parse import urlsplit
 
@@ -31,6 +31,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 #: Sign-in kinds only an admin may add: they reach servers an operator named.
 ADMIN_ONLY_SIGN_IN: Final[frozenset[SignIn]] = frozenset({"signed", "door"})
+
+#: How long what could not go out yet (a card, an answer, an agent update) waits before it is
+#: tried again.
+RETRY_AFTER: Final = timedelta(minutes=10)
 
 #: What a refusal says to someone who may not change a connection they did not add.
 NOT_YOURS: Final = (
@@ -195,6 +199,7 @@ __all__ = [
     "NOT_YOURS",
     "Offered",
     "Outcome",
+    "RETRY_AFTER",
     "Person",
     "Reach",
     "Refused",

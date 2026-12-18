@@ -126,6 +126,7 @@ class ConnectionAgentRow(BaseModel):
     agent_id: str
     given_by: uuid.UUID | None
     given_at: datetime
+    sync_due_at: datetime | None
 
 
 @dataclass(frozen=True)
@@ -638,6 +639,47 @@ async def list_agents(
         .order_by(ConnectionAgent.agent_id)
     )
     return [ConnectionAgentRow.model_validate(r) for r in rows]
+
+
+async def set_sync_due(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    connection_id: uuid.UUID,
+    agent_id: str,
+    due: datetime | None,
+) -> None:
+    """Note when an agent's failed update is tried again; None once it went through."""
+    await session.execute(
+        update(ConnectionAgent)
+        .where(
+            ConnectionAgent.tenant_id == tenant_id,
+            ConnectionAgent.connection_id == connection_id,
+            ConnectionAgent.agent_id == agent_id,
+        )
+        .values(sync_due_at=due)
+    )
+
+
+async def claim_unsynced(
+    session: AsyncSession, *, platform: str, now: datetime, retry_at: datetime, limit: int = 20
+) -> list[ConnectionAgentRow]:
+    """Agents on `platform` whose failed update is due, claimed by moving `sync_due_at` to
+    `retry_at`, so two processes never take the same one."""
+    rows = await session.scalars(
+        select(ConnectionAgent)
+        .where(
+            ConnectionAgent.sync_due_at <= now,
+            ConnectionAgent.tenant_id.in_(select(Tenant.id).where(Tenant.platform == platform)),
+        )
+        .order_by(ConnectionAgent.sync_due_at)
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    )
+    claimed = list(rows)
+    for row in claimed:
+        row.sync_due_at = retry_at
+    return [ConnectionAgentRow.model_validate(r) for r in claimed]
 
 
 async def agent_connections(

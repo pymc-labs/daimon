@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime
 
 import pytest
-from daimon.core._models import PlatformPrincipal
+from daimon.core._models import ConnectionRequest, PlatformPrincipal
 from daimon.core.connections import chat_cards, inbox, requests
 from daimon.core.connections.model import Decided, Done, Waiting
 from daimon.core.posted_controls import PostedCard
@@ -17,6 +17,7 @@ from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.web_links import TenantLinks
 from daimon.testing.workflows import make_settings
+from sqlalchemy import update
 
 from .conftest import NOW, World
 
@@ -26,8 +27,11 @@ class _Chat:
         self.world = world
         self.sent: list[tuple[str, PostedCard]] = []
         self.broken = False
+        self.down = False
 
     async def _send(self, _: uuid.UUID, user: str, card: PostedCard) -> object:
+        if self.down and user != "u2":  # the requester
+            raise RuntimeError("the chat is down")
         self.sent.append((user, card))
         return object()
 
@@ -187,6 +191,34 @@ async def test_with_no_admin_to_reach_the_request_waits_and_its_requester_is_tol
     await _admins(world, Role.ADMIN)
     assert await chat.round(NOW + chat_cards.RETRY_AFTER) == 2, "the card was not marked sent"
     assert sorted(user for user, _ in chat.sent) == ["u0", "u1"]
+
+
+async def test_cards_that_fail_to_send_tell_the_requester_only_after_an_hour(
+    world: World,
+) -> None:
+    chat = await _chat(world)
+    request_id = await _share_request(world)
+    async with world.deps.sessions.begin() as session:
+        await session.execute(
+            update(ConnectionRequest)
+            .where(ConnectionRequest.id == request_id)
+            .values(created_at=NOW)
+        )
+    chat.down = True
+    assert await chat.round() == 0
+    chat.down = False
+    assert not chat.sent, "nobody is told while the cards are tried again"
+
+    chat.down = True
+    assert await chat.round(NOW + chat_cards.RETRY_AFTER) == 0
+    chat.down = False
+    assert not chat.sent
+
+    chat.down = True
+    assert await chat.round(NOW + chat_cards.TELL_AFTER) == 0
+    chat.down = False
+    [(user, card)] = chat.sent
+    assert user == "u2" and card.headline.startswith("🔐 No admin can get your request")
 
 
 async def test_a_card_and_an_answer_held_while_connections_are_off_go_out_when_on(

@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections import agents, keys, requests
-from daimon.core.connections.model import NOT_YOURS, Actor, Done, Refused
+from daimon.core.connections.model import NOT_YOURS, RETRY_AFTER, Actor, Done, Refused
 from daimon.core.connections.personal_route import NOT_SET_UP_TEXT
 from daimon.core.github_credentials import decrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
@@ -271,3 +271,32 @@ async def test_an_agent_holding_a_connection_refuses_edits_to_that_server(world:
     assert await refusal("other") is None and await refusal() is None
     assert await agents.held_refusal(world.deps.sessions, tenant, AGENT_ID, None) is not None
     assert await agents.held_refusal(world.deps.sessions, tenant, "agent_other", None) is None
+
+
+async def test_a_failed_update_is_due_again_and_the_round_updates_it(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = await _given(world)
+    assert isinstance(await agents.give(world.deps, world.member, conn.id, AGENT_ID), Done)
+    attach, down = agents._attach, True
+
+    async def flaky(*args: Any, **kwargs: Any) -> Refused | None:
+        if down:
+            raise RuntimeError("the provider is down")
+        return await attach(*args, **kwargs)
+
+    async def due() -> Any:
+        async with world.deps.sessions() as session:
+            held = await store.list_agents(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+        return held[0].sync_due_at
+
+    monkeypatch.setattr(agents, "_attach", flaky)
+    assert await agents.sync(world.deps, conn.tenant_id, conn.id) == (AGENT_ID,)
+    assert await due() == NOW + RETRY_AFTER
+    assert await agents.retry_unsynced(world.deps, platform="discord", now=NOW) == 0
+
+    down = False
+    later = NOW + RETRY_AFTER
+    assert await agents.retry_unsynced(world.deps, platform="discord", now=later) == 1
+    assert await due() is None, "a good update clears it"
+    assert await agents.retry_unsynced(world.deps, platform="discord", now=later) == 0

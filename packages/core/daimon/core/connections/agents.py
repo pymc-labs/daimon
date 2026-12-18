@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Collection
+from datetime import datetime
 from typing import Final
 
 import anthropic
@@ -39,6 +40,7 @@ from daimon.core.agent_mcp_credentials import (
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.connections.model import (
     NOT_YOURS,
+    RETRY_AFTER,
     Actor,
     Deps,
     Done,
@@ -353,7 +355,9 @@ async def held_refusal(
 
 async def sync(deps: Deps, tenant_id: uuid.UUID, connection_id: uuid.UUID) -> tuple[str, ...]:
     """Bring every agent that holds the connection in line with its review, changes setting,
-    key and pause. Returns the agents that could not be updated, after trying all of them."""
+    key and pause. Returns the agents that could not be updated, after trying all of them; each
+    is marked to be tried again after `RETRY_AFTER` (see `retry_unsynced`), and one that went
+    through is cleared."""
     async with deps.sessions() as session:
         conn = await store.get_connection(session, tenant_id=tenant_id, connection_id=connection_id)
         held = (
@@ -374,12 +378,40 @@ async def sync(deps: Deps, tenant_id: uuid.UUID, connection_id: uuid.UUID) -> tu
             log.warning(
                 "connection_agent.sync_failed", agent_id=row.agent_id, error=type(err).__name__
             )
-            failed.append(row.agent_id)
+            refused = Refused("")
         else:
             if refused is not None:
                 log.warning("connection_agent.sync_refused", agent_id=row.agent_id)
-                failed.append(row.agent_id)
+        if refused is not None:
+            failed.append(row.agent_id)
+        async with deps.sessions.begin() as session:
+            await store.set_sync_due(
+                session,
+                tenant_id=tenant_id,
+                connection_id=connection_id,
+                agent_id=row.agent_id,
+                due=None if refused is None else deps.clock() + RETRY_AFTER,
+            )
     return tuple(failed)
+
+
+async def retry_unsynced(deps: Deps, *, platform: str, now: datetime) -> int:
+    """One round: bring the connections of the agents whose update failed and is due on
+    `platform` in line again, once per connection. The agents taken are held back for
+    `RETRY_AFTER`, so two processes never run one; a failure never stops the others. How many
+    connections were tried."""
+    async with deps.sessions.begin() as session:
+        due = await store.claim_unsynced(
+            session, platform=platform, now=now, retry_at=now + RETRY_AFTER
+        )
+    tried = {(row.tenant_id, row.connection_id) for row in due}
+    for tenant_id, connection_id in tried:
+        try:
+            await sync(deps, tenant_id, connection_id)
+        except Exception as err:
+            # Boundary: the provider and the database; the agents are due again later.
+            log.warning("connection_agent.retry_failed", error=type(err).__name__)
+    return len(tried)
 
 
 __all__ = [
@@ -389,6 +421,7 @@ __all__ = [
     "detach",
     "give",
     "held_refusal",
+    "retry_unsynced",
     "sync",
     "take",
     "toolset_config",

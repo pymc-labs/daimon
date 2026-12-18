@@ -24,11 +24,11 @@ STATUS: Final[dict[ConnectionStatus, str]] = {
     "review": "Needs review",
     "paused": "Paused",
 }
-#: Added to a change's answer when `unsynced` names agents. Pausing and resuming each update
-#: every agent that holds the connection, whatever the change was.
+#: Added to a change's answer when `unsynced` names agents; the agents are tried again by
+#: themselves.
 UNSYNCED: Final = (
-    "Some agents could not be updated and keep their old settings. "
-    "An admin can pause and resume the connection to update them."
+    "Some agents could not be updated yet and keep their old settings. "
+    "Daimon tries again in a few minutes."
 )
 
 __all__ = ["CHANGES", "SIGN_IN", "SKILLS", "STATUS", "UNSYNCED"]
