@@ -30,7 +30,7 @@ from mux.contracts.resources import Agent
 from mux.errors import ScopeViolation
 from mux.profiles import neutral_catalog_profile_for
 from mux.state.lease import Slot
-from sqlalchemy import ColumnElement, delete, select, text
+from sqlalchemy import ColumnElement, delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -54,6 +54,17 @@ class SkillVersion:
     principal_id: str
     display_title: str
     bundle: SkillBundle
+
+
+@dataclass(frozen=True)
+class TenantSkill:
+    """One stored skill version of a workspace, without its bytes."""
+
+    skill_id: str
+    version: str
+    agent_name: str
+    display_title: str
+    size: int
 
 
 type CatalogTable = type[NeutralAgentRevision] | type[NeutralSkillVersion]
@@ -402,6 +413,27 @@ class PostgresNeutralCatalog:
                 .order_by(NeutralSkillVersion.skill_id, NeutralSkillVersion.version)
             )
             return tuple(self._skill(row) for row in rows)
+
+
+async def list_tenant_skills(
+    session: AsyncSession, *, tenant_id: uuid.UUID, provider: str
+) -> tuple[TenantSkill, ...]:
+    """Every skill version the workspace's accounts stored, once each (the library's view)."""
+    rows = await session.execute(
+        select(
+            NeutralSkillVersion.skill_id,
+            NeutralSkillVersion.version,
+            NeutralSkillVersion.agent_name,
+            NeutralSkillVersion.display_title,
+            func.length(NeutralSkillVersion.zip_bytes),
+        ).where(
+            NeutralSkillVersion.tenant_id == tenant_id,
+            NeutralSkillVersion.provider == provider,
+            NeutralSkillVersion.account_scope_id == str(tenant_id),
+        )
+    )
+    unique = {(r[0], r[1]): TenantSkill(r[0], r[1], r[2], r[3], r[4]) for r in rows}
+    return tuple(unique.values())
 
 
 async def delete_account_rows(session: AsyncSession, *, account_id: uuid.UUID) -> None:
