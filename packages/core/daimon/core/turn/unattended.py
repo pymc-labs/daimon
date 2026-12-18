@@ -161,6 +161,12 @@ def shell_always_on(profile_id: str) -> bool:
     return get_profile(profile_id).implicit_execution and profile_id != SELFHOSTED_LOOP.profile_id
 
 
+def runs_scope_timers(profile_id: str) -> bool:
+    """Whether a DM or channel timer can fire on `profile_id`: any provider whose shell can be
+    left out of a turn nobody waits on (Managed Agents, Gemini, a self-hosted harness)."""
+    return not shell_always_on(profile_id)
+
+
 def require_explicit_execution(profile_id: str, *, sandbox: bool) -> None:
     """Refuse a provider whose shell is always on (`shell_always_on`) unless built-ins
     are granted. Preflight reads the same rule, so a workflow step is refused before its

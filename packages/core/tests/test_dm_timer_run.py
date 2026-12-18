@@ -31,6 +31,7 @@ from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.turn_fakes import deps_for
 from mux.profiles.gemini import INLINE_REUSE_ID
+from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 OWNER = "555"
@@ -114,12 +115,13 @@ async def test_a_timer_runs_in_a_fresh_private_scope_with_its_prompt(
     assert kwargs["prompt"] == "seed text" and kwargs["watch_row"] is None
 
 
-async def test_a_dm_timer_runs_on_gemini_as_its_owners_private_turn(
-    db_session_factory: async_sessionmaker, monkeypatch
+@pytest.mark.parametrize("profile", [INLINE_REUSE_ID, SELFHOSTED_LOOP.profile_id])
+async def test_a_dm_timer_runs_on_another_provider_as_its_owners_private_turn(
+    db_session_factory: async_sessionmaker, monkeypatch, profile: str
 ):
-    """A timer of a Gemini agent takes the DM routine's provider path, not a refusal."""
+    """A timer of a Gemini or self-hosted agent takes the DM routine's provider path."""
     tenant, account, row = await seed(db_session_factory)
-    revision = SimpleNamespace(profile=INLINE_REUSE_ID, backend="gemini")
+    revision = SimpleNamespace(profile=profile, backend=profile.split(".")[0])
     admission = replace(
         admission_for(tenant, account.id, "ag_target"),
         backend_revision=revision,  # pyright: ignore[reportArgumentType]

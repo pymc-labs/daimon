@@ -14,6 +14,7 @@ pauses for the host (`ConfiguredTransport`). A job wake takes the `wake` policy.
 from __future__ import annotations
 
 import ast
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +23,10 @@ from typing import Any
 import pytest
 from daimon.core import provider_routine
 from daimon.core.turn.errors import AdmissionDenied
-from daimon.core.turn.unattended import is_provider_turn, shell_always_on
+from daimon.core.turn.unattended import is_provider_turn, runs_scope_timers, shell_always_on
+from mux.profiles import PROFILES
+from mux.profiles.anthropic import MANAGED_AGENTS
+from mux.profiles.openai import PERSISTENT_WORKSPACE
 
 CORE = Path(__file__).resolve().parents[2] / "packages" / "core" / "daimon" / "core"
 #: Where a routine, timer or workflow step is admitted or refused before its turn.
@@ -71,6 +75,28 @@ def test_only_openai_keeps_a_shell_the_turn_cannot_turn_off() -> None:
     assert not shell_always_on("selfhosted.loop") and not shell_always_on("gemini.inline_reuse")
     managed = SimpleNamespace(backend_revision=SimpleNamespace(profile="anthropic.managed_agents"))
     assert not is_provider_turn(managed), "Managed Agents runs routines in its own sessions"
+
+
+@pytest.mark.parametrize("profile", sorted(set(PROFILES) - {MANAGED_AGENTS.profile_id}))
+async def test_go_live_holds_exactly_the_timers_the_runtime_refuses(profile: str) -> None:
+    """The go-live gate (`runs_scope_timers`) is the rule a timer's turn is admitted by: a
+    self-hosted agent's held timers are scheduled, OpenAI's stay held."""
+    revision = SimpleNamespace(profile=profile, backend=profile.split(".")[0])
+    admission = _Admitted(revision, "agent")
+    try:
+        await provider_routine.with_routine_sandbox(
+            SimpleNamespace(),  # pyright: ignore[reportArgumentType]
+            admission,  # pyright: ignore[reportArgumentType]
+            None,
+            tenant_id=uuid.uuid4(),
+            platform="discord",
+            refusal=provider_routine.TIMER_NEEDS_NO_SHELL,
+        )
+        runs = True
+    except AdmissionDenied:
+        runs = False
+    assert runs_scope_timers(profile) is runs, profile
+    assert runs_scope_timers(profile) is (profile != PERSISTENT_WORKSPACE.profile_id)
 
 
 def test_no_fire_path_refuses_a_selfhosted_place() -> None:
