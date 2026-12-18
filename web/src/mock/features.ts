@@ -13,8 +13,8 @@ const schema = (key: string, name: string, tiers: Tier[] = ALL, fallback = "on",
 const DYNAMIC = [{ value: "on", label: "On" }, { value: "dynamic", label: "Dynamic" }, { value: "off", label: "Off" }]
 const SKILLS = { category: "model_input", categoryName: "What the agent sees", values: DYNAMIC }
 const GUARDRAILS = { category: "guardrails", categoryName: "Guardrails", default: "off" }
-/** The agent whose model provider can't load skills on demand, so its Dynamic runs as On. */
-const FALLBACK_AGENT = "ag_pricing"
+/** The agent on a non-Claude model, which cannot load skills on demand, so its Dynamic runs as On. */
+const FALLBACK_AGENT = "ag_support"
 const KEPT: Tier[] = ["deployment", "workspace", "agent"]
 const SCHEMA = [
   schema("progress_plans", "Progress plans"), schema("participation", "Thread participation"),
@@ -35,7 +35,7 @@ const REASON = "Needs a sandbox. Ask an admin."
 const own = new Map<string, string>([["ag_review//|agent|direct_messages", "off"], ["//|workspace|support_escalation", "on"], [`/${NO_SANDBOX}/|channel|tool.bash`, "off"], [`/${NO_SANDBOX}/t_launch|thread|tool.bash`, "off"]])
 /** Set `?support=unmet` to see Ask a person without a request channel. */
 const flag = () => (typeof location === "undefined" ? "" : new URLSearchParams(location.search).get("support") ?? "")
-/** Dynamic skills: one agent where it takes effect, and `FALLBACK_AGENT` where it runs as On. */
+/** Dynamic skills: a Claude agent where it takes effect, and `FALLBACK_AGENT` (another model provider) where it runs as On. */
 own.set("ag_review//|agent|agent_skills", "dynamic")
 own.set("ag_review//|agent|artifacts", "dynamic")
 own.set(`${FALLBACK_AGENT}//|agent|agent_skills`, "dynamic")
