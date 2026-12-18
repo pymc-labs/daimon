@@ -529,8 +529,9 @@ class Admission:
     # (`turn_platform_skills`, on the Anthropic backend only), then the
     # channel's (`daimon.core.channel_skills`).
     channel_skills: tuple[MaSkill, ...] = ()
-    # Which of `channel_skills` are the platform's, so a create the provider
-    # refuses for one of them can run without it (`create_ma_session`).
+    # Which of `channel_skills` and `skills_left_out` are the platform's or a capability's, so
+    # a create the provider refuses for one can run without it (`create_ma_session`), and a
+    # conversation without them is not told it left one out (`fit_attached`).
     platform_skill_ids: frozenset[str] = frozenset()
     # The capability skills among them whose capability is Dynamic here.
     dynamic_skill_ids: frozenset[str] = frozenset()
@@ -3559,7 +3560,7 @@ async def _with_feature_skills(
         admission,
         channel_skills=(*added, *admission.channel_skills),
         skills_left_out=(*admission.skills_left_out, *fit.over),
-        platform_skill_ids=platform_ids | {skill.skill_id for skill in added},
+        platform_skill_ids=platform_ids | {skill.skill_id for skill in (*added, *fit.over)},
         dynamic_skill_ids=admission.dynamic_skill_ids
         | (frozenset(s.skill_id for s in added) & built.dynamic_skills),
     )

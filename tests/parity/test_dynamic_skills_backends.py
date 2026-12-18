@@ -271,7 +271,9 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
         skill: BetaManagedAgentsCustomSkill = _CHANNEL,
         recorded: SessionIdentity | None = None,
         reuse: bool = True,
+        left: tuple[BetaManagedAgentsCustomSkill, ...] = (),
     ) -> tuple[object, ...]:
+        """Attached, loadable, the agent's own; with `left`, what it is told it left out."""
         admission = SimpleNamespace(
             identity=SessionIdentity.of(_found(key, backend, value)),
             recorded_identity=recorded,
@@ -283,7 +285,7 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
             backend_revision=revision,
             backend_revision_origin=origin,
             channel_skills=(skill,),
-            skills_left_out=(),
+            skills_left_out=left,
             platform_skill_ids=frozenset({_PLATFORM.skill_id}),
         )
 
@@ -298,6 +300,8 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
                 transfer=None,
             )
             found = session_channel_skills(cast(Any, request))
+            if left:
+                return found.left_out
             return found.attached, found.loadable, found.identity.own_skills(admission.agent.skills)
 
         # A capture runs before the tenant's OpenAI environment is known; its turn knows it.
@@ -326,6 +330,10 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
     assert platform("agent", recorded=old) == alone, "a conversation made before: kept as is"
     assert platform("agent", recorded=old, reuse=False) == placed, "its successor carries them"
     assert platform("channel") == alone, "a channel's own deployment: without them"
+    past = (_PLATFORM, _CHANNEL)
+    assert split("agent", left=past) == past, "told what it left out"
+    assert split("channel", left=past) == (_CHANNEL,), "never a skill it goes without anyway"
+    assert split("agent", recorded=old, left=past) == (_CHANNEL,), "nor a kept one made before"
     assert split("channel") == on, "a channel's own deployment: On"
     assert agents("channel") == (on, on), "the agent's own skills run as On there"
     rows = capture_template_rows(str(tenant), openai_project=None)

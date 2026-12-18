@@ -132,3 +132,35 @@ async def test_every_backend_but_self_hosted_gets_the_capabilities_skills(
     assert [s.skill_id for s in got.channel_skills] == ["skill_artifacts"], "the artifacts skill"
     assert got.platform_skill_ids == {"skill_artifacts"}, "as a platform skill"
     assert got.dynamic_skill_ids == {"skill_marimo"}, "the notebooks guide to the loader"
+
+
+async def test_a_capability_skill_past_the_cap_is_marked_as_the_platforms() -> None:
+    """Left out past the attached cap, it is still marked (`platform_skill_ids`), so a
+    conversation that goes without the platform's skills is never told it missed it."""
+    from anthropic.types.beta import BetaManagedAgentsCustomSkill
+    from daimon.core.channel_skills import AGENT_SKILL_CAP
+
+    fields = {
+        "anthropic": build_fake_anthropic(
+            lambda _r: httpx.Response(200, json={"data": _ROWS, "next_page": None})
+        ),
+        "mcp": _MCP,
+        "platform_skill_memory": PlatformSkillMemory(),
+        "resolver_cache": None,
+    }
+    deps = cast(TurnDeps, SimpleNamespace(**fields))
+    own = [
+        {"type": "custom", "skill_id": f"skill_{i}", "version": "1"}
+        for i in range(AGENT_SKILL_CAP - 1)
+    ]
+    channel = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_c", version="1")
+    admission = replace(
+        _admission("on", artifacts="on"),
+        agent=ma_agent(id="a", mcp_servers=[_SERVER], skills=own),
+        channel_skills=(channel,),
+    )
+    got = await _with_feature_skills(
+        deps, admission, tenant_id=_TENANT, platform="discord", now=datetime.now(UTC)
+    )
+    assert [s.skill_id for s in got.skills_left_out] == ["skill_artifacts"], "past the cap"
+    assert got.platform_skill_ids == {"skill_artifacts"}, "and marked"
