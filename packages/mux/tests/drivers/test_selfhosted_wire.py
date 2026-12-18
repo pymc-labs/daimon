@@ -51,7 +51,8 @@ def test_event_round_trip(kind: str) -> None:
     "kind,data",
     [
         ("usage", {**DATA["usage"], "input_tokens": -1}),
-        ("turn_ended", {"outcome": "unknown"}),
+        # An unknown outcome now reads as errored (a newer harness may add one); none at all is invalid.
+        ("turn_ended", {"outcome": None}),
         ("agent_message", {"parts": [{"type": "artifact_ref"}]}),
     ],
 )
