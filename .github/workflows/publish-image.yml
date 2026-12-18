@@ -23,6 +23,7 @@ on:
       - "docker/**"
       - "apps/harness/Dockerfile"
       - "apps/harness/pyproject.toml"
+      - "uv.lock"
       - ".github/workflows/publish-image.yml"
   workflow_dispatch:
     inputs:
@@ -37,7 +38,8 @@ permissions:
 jobs:
   # Tags and manual runs build both images. A pull request builds the ones whose
   # build recipe it touches: the harness build compiles the data stack for two
-  # platforms, so it must not run for source changes or for the main image alone. On a pull request HEAD is
+  # platforms, so it must not run for source changes or for the main image alone,
+  # but a lock change can break it on arm64. On a pull request HEAD is
   # the merge of the PR into its base, so HEAD^1 is the base.
   plan:
     name: Plan images
@@ -64,7 +66,7 @@ jobs:
               harness=true
             fi
             if grep -Eq '^(Dockerfile|docker/)' <<<"$files"; then main=true; fi
-            if grep -Eq '^apps/harness/(Dockerfile|pyproject\.toml)$' <<<"$files"; then harness=true; fi
+            if grep -Eq '^(apps/harness/(Dockerfile|pyproject\.toml)|uv\.lock)$' <<<"$files"; then harness=true; fi
           fi
           images=$(jq -cn --argjson main "$main" --argjson harness "$harness" '[
             (if $main then {name: "daimon", file: "Dockerfile", suffix: "",
