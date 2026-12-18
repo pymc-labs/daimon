@@ -131,12 +131,13 @@ def of(events: list[Event], kind: str) -> list[dict[str, JsonValue]]:
 
 
 def assert_one_usage_outcome_each(events: list[Event]) -> None:
-    """Every model request has exactly one usage outcome."""
+    """Every model request has one usage, or `usage_unavailable` and at most its estimate."""
     started = [data["request_id"] for data in of(events, "model_request_started")]
-    outcomes = [data["request_id"] for data in of(events, "usage")] + [
-        data["request_id"] for data in of(events, "error") if data["kind"] == "usage_unavailable"
-    ]
-    assert sorted(map(str, outcomes)) == sorted(map(str, started)), "one outcome per request"
+    usages = [data["request_id"] for data in of(events, "usage")]
+    unknown = [d["request_id"] for d in of(events, "error") if d["kind"] == "usage_unavailable"]
+    assert len(set(started)) == len(started) and len(set(usages)) == len(usages)
+    assert len(set(unknown)) == len(unknown), "one outcome per request"
+    assert set(usages) | set(unknown) == set(started), "one outcome per request"
 
 
 async def pending_action(client: httpx.AsyncClient) -> dict[str, JsonValue]:
@@ -424,7 +425,8 @@ async def test_relay_failure_ends_errored_whatever_pi_says(tmp_path, monkeypatch
         events = stream_events(await client.post("/v0/turns", json=pi_turn()))
     (ended,) = of(events, "turn_ended")
     assert (ended["outcome"], ended["error"]["kind"]) == ("errored", "model_failed")  # type: ignore[index]
-    assert [e["kind"] for e in of(events, "error")].count("usage_unavailable") == 1
+    # The request never left, so it is metered as nothing rather than unknown.
+    assert [(e["input_tokens"], e["output_tokens"]) for e in of(events, "usage")] == [(0, 0)]
     assert_one_usage_outcome_each(events)
 
 

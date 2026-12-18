@@ -169,7 +169,8 @@ async def test_cancel_and_deadline_stop_every_worker(tmp_path, monkeypatch, stop
 
 
 async def test_a_failed_turn_stops_every_worker(tmp_path, monkeypatch):
-    """A worker's request that cannot be metered fails the turn and stops the other worker."""
+    """A worker's request that cannot reach the provider fails the turn and stops the other
+    worker."""
     async with pi_loop(tmp_path, monkeypatch, reachable=False) as (client, _, fake):
         fake.script({"main": MAIN, "worker": WORKER})
         body = workers_turn(tool_policy={"write": "ask"})
@@ -184,8 +185,8 @@ async def test_a_failed_turn_stops_every_worker(tmp_path, monkeypatch):
     outcomes = {e.thread_id: e.data["outcome"] for e in events if e.type == "thread_ended"}
     other = "w2" if first.thread_id == "w1" else "w1"
     assert outcomes == {first.thread_id: "errored", other: "interrupted"}
-    (unmetered,) = [e for e in events if e.data.get("kind") == "usage_unavailable"]
-    assert unmetered.thread_id == first.thread_id
+    (unsent,) = [e for e in events if e.type == "usage"]  # never sent: metered as nothing
+    assert (unsent.thread_id, unsent.data["input_tokens"]) == (first.thread_id, 0)
     assert not thread(events, None, "agent_message"), "the turn's own pi stops at the failure"
     assert_one_usage_outcome_each(events)
     assert not any(alive(start["pid"]) for start in starts)

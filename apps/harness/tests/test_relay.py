@@ -130,6 +130,13 @@ def assert_private(result: Call, caplog: pytest.LogCaptureFixture) -> None:
     assert ACCOUNT not in seen
 
 
+def reported(usage: Usage) -> dict[str, object]:
+    """A measured usage as its event carries it: `estimated` only when true."""
+    data = asdict(usage)
+    del data["estimated"]
+    return data
+
+
 def usage_of(result: Call) -> Usage:
     (data,) = [data for kind, data in result.events if kind == "usage"]
     assert data.pop("model") == "fake/m"
@@ -274,8 +281,9 @@ MESSAGE_USAGE = {
     "cache_read_input_tokens": 4,
     "cost": 0.01,
     "server_tool_use": {"web_search_requests": 1},
+    "output_tokens_details": {"thinking_tokens": 3},
 }
-MESSAGES_EXPECTED = Usage(50, 4, 9, 0, 6, 1, "0.01", "Anthropic", "gen-m")
+MESSAGES_EXPECTED = Usage(50, 4, 9, 3, 6, 1, "0.01", "Anthropic", "gen-m")
 
 
 @pytest.mark.parametrize(
@@ -312,6 +320,23 @@ MESSAGES_EXPECTED = Usage(50, 4, 9, 0, 6, 1, "0.01", "Anthropic", "gen-m")
             ).encode(),
             Usage(100, 0, 20, 5, None, 2),
             id="chat-no-cost-no-cache",
+        ),
+        pytest.param(
+            "chat_completions",
+            "application/json",
+            json.dumps(
+                {
+                    "usage": {
+                        **CHAT_USAGE,
+                        "is_byok": True,
+                        "cost_details": {"upstream_inference_cost": 0.002},
+                    }
+                }
+            ).encode(),
+            replace(
+                CHAT_EXPECTED, cost_usd="0.002123456789", upstream_provider=None, generation_id=None
+            ),
+            id="chat-own-key-adds-the-upstream-cost",
         ),
         pytest.param(
             "responses",
@@ -405,6 +430,10 @@ async def test_refused_requests_never_reach_upstream(
             {"error": {"message": "bad model", "code": 400}},
         ),
         ("upstream says no", {"error": {"message": "upstream request failed"}}),
+        (
+            {"error": {"message": "Provider returned error", "metadata": {"raw": ACCOUNT}}},
+            {"error": {"message": "Provider returned error"}},
+        ),
     ],
 )
 @pytest.mark.parametrize("stream", [False, True])
@@ -474,9 +503,17 @@ async def test_answer_without_usage_is_usage_unavailable_and_stops_the_relay(
     result = await call(
         httpx.MockTransport(respond), "chat_completions", {"model": "m", "stream": True}, requests=2
     )
-    kinds = [(kind, data.get("kind")) for kind, data in result.events]
-    assert kinds == [("model_request_started", None), ("error", "usage_unavailable")]
-    assert result.events[1][1]["request_id"] == result.events[0][1]["request_id"]
+    await asyncio.gather(*relay_module.lookups.values())
+    kinds = [(kind, data.get("kind"), data.get("estimated")) for kind, data in result.events]
+    if status is None:
+        assert kinds == [
+            ("model_request_started", None, None),
+            ("error", "usage_unavailable", None),
+            ("usage", None, True),  # no lookup: the estimate at once
+        ]
+    else:  # nothing was sent, so nothing was paid
+        assert kinds == [("model_request_started", None, None), ("usage", None, None)]
+    assert {data["request_id"] for _, data in result.events} == {result.events[0][1]["request_id"]}
     assert result.relay.failure is not None
     # The second request is refused: nothing more goes upstream unmetered.
     first = result.responses[0]
@@ -596,6 +633,10 @@ RECORD: dict[str, JsonValue] = {
     ("record", "expected"),
     [
         (RECORD, Usage(40, 8, 11, 3, None, 0, "0.000123", "Upstream", "gen-1")),
+        (
+            {**RECORD, "num_search_results": 5, "is_byok": True, "upstream_inference_cost": 0.01},
+            Usage(40, 8, 11, 3, None, 1, "0.010123", "Upstream", "gen-1"),
+        ),
         ({**RECORD, "native_tokens_completion": None}, None),
     ],
 )
@@ -631,16 +672,18 @@ async def test_a_cut_request_reports_the_usage_its_gateway_records_later(
     ):
         assert b"".join([chunk async for chunk in reply.chunks()]) == cut
     assert [data.get("kind") for _, data in events] == [None, "usage_unavailable"]
-    await asyncio.gather(*relay_module.lookups)
+    await asyncio.gather(*relay_module.lookups.values())
     asks = 2 if expected else 3  # an incomplete record is asked again until the last delay
     assert [str(r.url) for r in lookups] == ["http://upstream.test/v1/generation?id=gen-1"] * asks
     assert all(r.headers["authorization"] == f"Bearer {KEY}" for r in lookups)
     late = [data for kind, data in events if kind == "usage"]
     request_id = events[0][1]["request_id"]
-    if expected is None:
-        assert late == []
+    assert events[1][1]["generation_id"] == "gen-1"
+    if expected is None:  # never recorded in full: the estimate
+        (estimate,) = late
+        assert (estimate["estimated"], estimate["cost_usd"]) == (True, None)
     else:
-        assert late == [{"request_id": request_id, "model": "fake/m", **asdict(expected)}]
+        assert late == [{"request_id": request_id, "model": "fake/m", **reported(expected)}]
         UsageData.model_validate(late[0])
         assert ACCOUNT not in repr(late)
 
@@ -697,10 +740,73 @@ async def test_the_gateway_header_names_the_generation(
         forward(client, gateway, {}, "fake/m", b"{}", emit) as reply,
     ):
         assert b"".join([chunk async for chunk in reply.chunks()]) == answer
-    await asyncio.gather(*relay_module.lookups)
+    await asyncio.gather(*relay_module.lookups.values())
     usages = [data for kind, data in events if kind == "usage"]
     assert [u["generation_id"] for u in usages] == ["gen-h"]
     assert [r.url.params["id"] for r in asks] == ([] if answer else ["gen-h"])
+
+
+STREAM_ERROR = {
+    "id": "gen-1",
+    "error": {"code": 502, "message": "Provider returned error", "metadata": {"raw": ACCOUNT}},
+}
+
+
+async def test_a_failure_inside_a_stream_reaches_the_loop_scrubbed_and_fails_as_the_model(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    answer = FIRST_CHUNK + b"event: error\n" + sse(STREAM_ERROR)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=answer)
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        pass
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client,
+        forward(client, provider("chat_completions"), {}, "fake/m", b"{}", emit) as reply,
+    ):
+        seen = b"".join([chunk async for chunk in reply.chunks()])
+    assert seen == FIRST_CHUNK + b"event: error\n" + sse(
+        {"id": "gen-1", "error": {"code": 502, "message": "Provider returned error"}}
+    )
+    result = await call(httpx.MockTransport(respond), "chat_completions", {"model": "m"})
+    assert result.relay.failure is not None and result.relay.failure.kind == "model_failed"
+    assert_private(result, caplog)
+
+
+async def test_a_cut_request_is_estimated_from_what_it_sent_and_received() -> None:
+    """Without a lookup the estimate lands at once: input from the bytes sent, an image at an
+    image's tokens, output from the text seen; `response.created` names the generation."""
+    created = {"type": "response.created", "response": {"id": "gen-r", "usage": None}}
+    delta = {"type": "response.output_text.delta", "delta": "x" * 40}
+    done = {"type": "response.output_text.done", "text": "x" * 40}
+    cut = sse(created, delta, done)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=cut)
+
+    events: list[tuple[str, dict[str, JsonValue]]] = []
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        events.append((kind, data))
+
+    image = "data:image/png;base64," + "A" * 400_000
+    body = json.dumps({"model": "m", "input": [{"type": "input_image", "image_url": image}]})
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client,
+        forward(client, provider("responses"), {}, "fake/m", body.encode(), emit) as reply,
+    ):
+        _ = [chunk async for chunk in reply.chunks()]
+    await asyncio.gather(*relay_module.lookups.values())
+    sent = -(-(len(body) - 400_000) // 4) + relay_module.IMAGE_TOKENS
+    assert events[0][1]["estimated_input_tokens"] == sent
+    assert events[1][1]["estimate"] == {"input_tokens": sent, "output_tokens": 10}
+    assert events[1][1]["generation_id"] == "gen-r"
+    estimate = UsageData.model_validate(events[2][1])
+    assert (estimate.estimated, estimate.cost_usd, estimate.generation_id) == (True, None, "gen-r")
+    assert (estimate.input_tokens, estimate.output_tokens) == (sent, 10)
 
 
 NAMES = st.sampled_from(

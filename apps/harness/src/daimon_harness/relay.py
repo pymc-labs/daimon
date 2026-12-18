@@ -16,6 +16,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import socket
 from abc import ABC, abstractmethod
@@ -66,6 +67,7 @@ class Usage:
     cost_usd: str | None = None
     upstream_provider: str | None = None
     generation_id: str | None = None
+    estimated: bool = False  # the harness's estimate of a request never reported
 
 
 # A refused request: the provider billed nothing.
@@ -105,6 +107,17 @@ def reported_cost(value: object) -> str | None:
     except InvalidOperation:
         return None
     return str(amount) if amount.is_finite() and amount >= 0 else None
+
+
+def gateway_cost(usage: Mapping[str, object], cost: str = "cost") -> str | None:
+    """The reported cost. With the operator's own provider key (`is_byok`) the gateway's
+    cost is only its fee: the upstream's inference cost is added, or the cost is unknown."""
+    reported = reported_cost(usage.get(cost))
+    if reported is None or usage.get("is_byok") is not True:
+        return reported
+    details = fields(usage.get("cost_details")) or usage
+    upstream = reported_cost(details.get("upstream_inference_cost"))
+    return None if upstream is None else str(Decimal(reported) + Decimal(upstream))
 
 
 def checked(usage: Usage) -> Usage:
@@ -168,7 +181,7 @@ class ChatCompletionsMeter(Meter):
                 web_searches=count_or_zero(
                     fields(usage.get("server_tool_use_details")).get("web_search_requests")
                 ),
-                cost_usd=reported_cost(usage.get("cost")),
+                cost_usd=gateway_cost(usage),
                 upstream_provider=self.provider,
                 generation_id=self.generation_id,
             )
@@ -180,8 +193,11 @@ class ResponsesMeter(Meter):
 
     def __init__(self) -> None:
         self.response: Mapping[str, object] | None = None
+        self.generation_id: str | None = None
 
     def feed(self, event: Mapping[str, object]) -> None:
+        if isinstance(event.get("response"), dict):  # `response.created` names it first
+            self.generation_id = text(fields(event.get("response")).get("id")) or self.generation_id
         if text(event.get("type")) in RESPONSES_TERMINAL:
             event = fields(event.get("response"))
         elif event.get("object") != "response":
@@ -207,7 +223,7 @@ class ResponsesMeter(Meter):
                     fields(usage.get("input_tokens_details")).get("cache_write_tokens")
                 ),
                 web_searches=searches,
-                cost_usd=reported_cost(usage.get("cost")),
+                cost_usd=gateway_cost(usage),
                 upstream_provider=text(response.get("provider")),
                 generation_id=text(response.get("id")),
             )
@@ -253,12 +269,14 @@ class MessagesMeter(Meter):
                 input_tokens=fresh + read + (written or 0),
                 cached_input_tokens=read,
                 output_tokens=count(usage.get("output_tokens")),
-                reasoning_tokens=0,
+                reasoning_tokens=count_or_zero(
+                    fields(usage.get("output_tokens_details")).get("thinking_tokens")
+                ),
                 cache_write_tokens=written,
                 web_searches=count_or_zero(
                     fields(usage.get("server_tool_use")).get("web_search_requests")
                 ),
-                cost_usd=reported_cost(usage.get("cost")),
+                cost_usd=gateway_cost(usage),
                 upstream_provider=text(self.message.get("provider")),
                 generation_id=text(self.message.get("id")),
             )
@@ -286,34 +304,61 @@ def parse(payload: bytes) -> Mapping[str, object] | None:
 
 
 class EventStream:
-    """Splits server-sent event bytes into the `data` payload of each event."""
+    """Splits server-sent event bytes into whole events: each one's raw bytes and its `data`
+    payload (None for a comment-only block)."""
 
     def __init__(self) -> None:
         self.buffer = b""
+        self.raw = b""
         self.data: list[bytes] = []
 
-    def feed(self, chunk: bytes) -> list[bytes]:
+    def feed(self, chunk: bytes) -> list[tuple[bytes, bytes | None]]:
         *lines, self.buffer = (self.buffer + chunk).split(b"\n")
-        payloads: list[bytes] = []
+        found: list[tuple[bytes, bytes | None]] = []
         for line in lines:
+            self.raw += line + b"\n"
             line = line.removesuffix(b"\r")
-            if not line and self.data:
-                payloads.append(b"\n".join(self.data))
-                self.data = []
+            if not line:
+                found.append((self.raw, b"\n".join(self.data) if self.data else None))
+                self.raw, self.data = b"", []
             elif line.startswith(b"data:"):
                 self.data.append(line[5:].removeprefix(b" "))
-        return payloads
+        return found
+
+    def rest(self) -> bytes:
+        """The unfinished event's bytes, taken back to be fed again whole."""
+        rest, self.raw, self.buffer, self.data = self.raw + self.buffer, b"", b"", []
+        return rest
+
+
+ERROR_FIELDS = ("code", "message", "type")
+
+
+def upstream_error(error: object) -> dict[str, JsonValue] | str:
+    """An upstream error's code, message and type only: its metadata can carry the upstream's
+    raw text, which names the operator's account."""
+    if isinstance(error, str):
+        return error
+    kept: dict[str, JsonValue] = {
+        name: value
+        for name in ERROR_FIELDS
+        if isinstance(value := fields(error).get(name), str | int) and not isinstance(value, bool)
+    }
+    return kept or {"message": "upstream request failed"}
 
 
 def error_body(raw: bytes) -> bytes:
-    """Only the `error` object of an upstream error: the rest can name the operator's account."""
+    """An upstream refusal as `{"error": ...}`, nothing else of its body."""
     try:
         error: object = fields(json.loads(raw)).get("error")
     except (ValueError, RecursionError):
         error = None
-    if not isinstance(error, dict | str):
-        error = {"message": "upstream request failed"}
-    return json.dumps({"error": error}).encode()
+    return json.dumps({"error": upstream_error(error)}).encode()
+
+
+def failed(event: Mapping[str, object]) -> bool:
+    """A stream event that reports an upstream failure in place of the answer."""
+    return event.get("type") in {"error", "response.failed"} or isinstance(event.get("error"), dict)
 
 
 class Reply:
@@ -329,28 +374,59 @@ class Reply:
             else upstream.headers.get("content-type", "application/json")
         )
         self.meter = meter(style)
+        self.errored = False  # the stream reported a failure
+        self.output = 0  # characters of model output seen, for an estimate
         # A gateway that records generations names this one before the body: a request cut
         # before its first byte still has it, and a messages body names the upstream message.
         self.generation_id = text(upstream.headers.get("x-generation-id"))
 
     async def chunks(self) -> AsyncIterator[bytes]:
+        """The answer as sent; a body or stream event that reports a failure keeps only its
+        error's code, message and type."""
         if self.refused:
             yield error_body(await self.upstream.aread())
             return
-        events = EventStream() if "text/event-stream" in self.content_type else None
-        body = bytearray()
+        if "text/event-stream" not in self.content_type:
+            body = b"".join([chunk async for chunk in self.upstream.aiter_bytes()])
+            yield self.read(body) or body
+            return
+        events = EventStream()
         async for chunk in self.upstream.aiter_bytes():
-            if events is None:
-                body += chunk
-            else:
-                self.feed(events.feed(chunk))
-            yield chunk
-        self.feed(events.feed(b"\n\n") if events is not None else [bytes(body)])
+            for raw, payload in events.feed(chunk):
+                yield self.event(raw, payload)
+        if rest := events.rest():  # a last event the stream did not close
+            for raw, payload in events.feed(rest + b"\n\n"):
+                yield self.event(raw, payload)
 
-    def feed(self, payloads: list[bytes]) -> None:
-        for payload in payloads:
-            if (event := parse(payload)) is not None:
-                self.meter.feed(event)
+    def event(self, raw: bytes, payload: bytes | None) -> bytes:
+        scrubbed = self.read(payload) if payload is not None else None
+        if scrubbed is None:
+            return raw
+        kept = [line for line in raw.split(b"\n") if line.strip() and not line.startswith(b"data:")]
+        return b"\n".join([*kept, b"data: " + scrubbed]) + b"\n\n"
+
+    def read(self, payload: bytes) -> bytes | None:
+        """Meter one event or body; a failure's scrubbed bytes, or None to pass it as sent."""
+        if (event := parse(payload)) is None:
+            return None
+        self.meter.feed(event)
+        if not str(event.get("type", "")).endswith(".done"):  # a `.done` event repeats deltas
+            self.output += generated(event)
+        if not failed(event):
+            return None
+        self.errored = True
+        scrubbed = {key: value for key, value in event.items() if key != "metadata"}
+        if "error" in scrubbed:
+            scrubbed["error"] = upstream_error(scrubbed["error"])
+        if isinstance(scrubbed.get("response"), dict):
+            inner = fields(scrubbed["response"])
+            scrubbed["response"] = {**inner, "error": upstream_error(inner.get("error"))}
+        return json.dumps(scrubbed, default=str).encode()
+
+    def estimate(self, sent: int) -> Usage:
+        """This request's usage estimated from the tokens sent and the output seen."""
+        named = self.generation_id or self.meter.generation_id
+        return Usage(sent, 0, tokens(self.output), 0, generation_id=named, estimated=True)
 
     def usage(self) -> Usage | None:
         if self.refused:
@@ -382,17 +458,101 @@ LOOKUP_TIMEOUT_S = 10.0
 # What a lookup reads of the gateway's record; the pool manager passes on nothing else.
 LOOKUP_FIELDS = (
     "total_cost",
+    "is_byok",
+    "upstream_inference_cost",
     "native_tokens_prompt",
     "native_tokens_cached",
     "native_tokens_completion",
     "native_tokens_reasoning",
+    "num_search_results",
     "provider_name",
 )
-lookups: set[asyncio.Task[None]] = set()  # running lookups, held until they end
+# Requests closed as `usage_unavailable` whose usage is still to come, by request id.
+lookups: dict[str, asyncio.Task[None]] = {}
+
+# An estimate counts about 4 bytes a token, and an image (a long base64 run) at a typical
+# image's tokens rather than its bytes.
+BYTES_PER_TOKEN = 4
+IMAGE_TOKENS = 1600
+BASE64_RUN = re.compile(rb"[A-Za-z0-9+/]{1024,}={0,2}")
+# The fields of a stream event that carry what the model generated.
+GENERATED = frozenset(
+    {
+        "content",
+        "text",
+        "delta",
+        "thinking",
+        "reasoning",
+        "reasoning_content",
+        "arguments",
+        "partial_json",
+        "refusal",
+    }
+)
+
+
+def tokens(size: int) -> int:
+    return -(-size // BYTES_PER_TOKEN)
+
+
+def input_estimate(body: bytes) -> int:
+    """The tokens a request body sends, estimated from its size."""
+    rest, images = BASE64_RUN.subn(b"", body)
+    return tokens(len(rest)) + images * IMAGE_TOKENS
+
+
+def generated(value: object, name: str = "") -> int:
+    """The characters of model output in one stream event."""
+    if isinstance(value, str):
+        return len(value) if name in GENERATED else 0
+    if isinstance(value, dict):
+        items = cast(dict[str, object], value).items()
+        return sum(generated(item, key) for key, item in items)
+    if isinstance(value, list):
+        return sum(generated(item, name) for item in cast(list[object], value))
+    return 0
+
+
+def unavailable(
+    request_id: str, estimate: Usage, message: str = "Model request ended without usage"
+) -> dict[str, JsonValue]:
+    """The `usage_unavailable` error, with what a later report needs: the generation the
+    gateway records and the estimate."""
+    data: dict[str, JsonValue] = {
+        "kind": "usage_unavailable",
+        "request_id": request_id,
+        "message": message,
+        "retryable": False,
+        "estimate": {
+            "input_tokens": estimate.input_tokens,
+            "output_tokens": estimate.output_tokens,
+        },
+    }
+    if estimate.generation_id is not None:
+        data["generation_id"] = estimate.generation_id
+    return data
+
+
+def recorded_estimate(error: Mapping[str, object]) -> Usage | None:
+    """The estimate a `usage_unavailable` error recorded; None when it holds none."""
+    counts = fields(error.get("estimate"))
+    try:
+        return Usage(
+            count(counts.get("input_tokens")),
+            0,
+            count(counts.get("output_tokens")),
+            0,
+            generation_id=text(error.get("generation_id")),
+            estimated=True,
+        )
+    except ValueError:
+        return None
 
 
 def generation_usage(record: Mapping[str, object], generation_id: str) -> Usage | None:
-    """A gateway's record of one generation as usage, or None when a count is missing."""
+    """A gateway's record of one generation as usage, or None when a count is missing. It
+    counts search results, not searches: any result is at least one search."""
+    results = record.get("num_search_results")
     try:
         return checked(
             Usage(
@@ -400,7 +560,8 @@ def generation_usage(record: Mapping[str, object], generation_id: str) -> Usage 
                 cached_input_tokens=count_or_zero(record.get("native_tokens_cached")),
                 output_tokens=count(record.get("native_tokens_completion")),
                 reasoning_tokens=count_or_zero(record.get("native_tokens_reasoning")),
-                cost_usd=reported_cost(record.get("total_cost")),
+                web_searches=int(type(results) is int and results > 0),
+                cost_usd=gateway_cost(record, "total_cost"),
                 upstream_provider=text(record.get("provider_name")),
                 generation_id=generation_id,
             )
@@ -427,29 +588,84 @@ async def look_up(provider: Provider, auth: Mapping[str, str], generation_id: st
     return None
 
 
+def usage_record(request_id: str, model: str, usage: Usage) -> dict[str, JsonValue]:
+    """A `usage` event's data: `estimated` only when true."""
+    data = cast(dict[str, JsonValue], asdict(usage))
+    if not usage.estimated:
+        del data["estimated"]
+    return {"request_id": request_id, "model": model, **data}
+
+
 def usage_event(
     provider: Provider, request_id: str, model: str, usage: Usage
 ) -> dict[str, JsonValue]:
-    if provider.price == "free":
-        usage = replace(usage, cost_usd="0")
-    return {"request_id": request_id, "model": model, **cast(dict[str, JsonValue], asdict(usage))}
+    return usage_record(
+        request_id, model, replace(usage, cost_usd="0") if provider.price == "free" else usage
+    )
+
+
+def unseen_ending(
+    started: Mapping[str, JsonValue], message: str
+) -> list[tuple[EventType, dict[str, JsonValue]]]:
+    """How a request nobody saw end is closed, from its `model_request_started` data:
+    `usage_unavailable`, then its estimate when the start recorded what it sent."""
+    request_id, sent = str(started.get("request_id")), started.get("estimated_input_tokens")
+    if type(sent) is not int:  # a loop whose relay records no estimate
+        return [
+            (
+                "error",
+                {
+                    "kind": "usage_unavailable",
+                    "request_id": request_id,
+                    "message": message,
+                    "retryable": False,
+                },
+            )
+        ]
+    estimate = Usage(sent, 0, 0, 0, estimated=True)
+    return [
+        ("error", unavailable(request_id, estimate, message)),
+        ("usage", usage_record(request_id, str(started.get("model")), estimate)),
+    ]
 
 
 async def report_late(
     provider: Provider,
     auth: Mapping[str, str],
-    generation_id: str,
     emit: Emit,
     request_id: str,
     model: str,
+    estimate: Usage,
 ) -> None:
-    """The `usage` of a request already closed as `usage_unavailable`, when the provider
-    reports it later. It may land after the turn ended; the host bills it then."""
+    """The `usage` of a request already closed as `usage_unavailable`: the provider's record of
+    it when the provider keeps one, else the estimate. It may land after the turn ended; the
+    host bills it then. A cancelled report emits nothing: the journal still shows the request
+    open, and the next start reports it (`Supervisor.report_unsettled`)."""
     try:
-        if (usage := await look_up(provider, auth, generation_id)) is not None:
-            await emit("usage", usage_event(provider, request_id, model, usage))
+        found = None
+        if provider.usage_lookup is not None and estimate.generation_id is not None:
+            found = await look_up(provider, auth, estimate.generation_id)
+        await emit("usage", usage_event(provider, request_id, model, found or estimate))
     except Exception as exc:
         logger.warning("relay.lookup_failed request_id=%s error=%s", request_id, type(exc).__name__)
+
+
+def report(
+    provider: Provider,
+    auth: Mapping[str, str],
+    emit: Emit,
+    request_id: str,
+    model: str,
+    estimate: Usage,
+) -> asyncio.Task[None]:
+    """Start `report_late` in its own task, once per request: a stop neither waits for it nor
+    cancels it."""
+    if (running := lookups.get(request_id)) is not None:
+        return running
+    task = asyncio.create_task(report_late(provider, auth, emit, request_id, model, estimate))
+    lookups[request_id] = task
+    task.add_done_callback(lambda _: lookups.pop(request_id, None))
+    return task
 
 
 def check_extras(provider: Provider, web_search: bool) -> None:
@@ -489,23 +705,29 @@ async def forward(
     query: str = "",
     headers: Mapping[str, str] | None = None,
     web_search: bool = False,
+    request_id: str | None = None,
 ) -> AsyncIterator[Reply]:
     """Send one metered model request upstream, never retried.
 
     `auth` is the provider's key headers; `model` is the id events carry. `web_search`
     adds the provider's search tool to the body (see `with_extras`); a refused search raises
-    before anything is recorded. On exit exactly one usage outcome is emitted;
-    `usage_unavailable` starts a lookup when the provider has one and the gateway named its
-    generation. Transport failures raise `HarnessError` with a fixed
-    message, so no URL or upstream text travels on.
+    before anything is recorded. On exit exactly one usage outcome is emitted: a request that
+    never connected is a zero `usage`, and one that ended without usage is
+    `usage_unavailable`, followed by its usage from `report`. Transport failures raise
+    `HarnessError` with a fixed message, so no URL or upstream text travels on.
     """
     body = with_extras(provider, body, web_search)
-    request_id = str(uuid4())
-    await emit("model_request_started", {"request_id": request_id, "model": model})
+    request_id = request_id or str(uuid4())
+    sent = input_estimate(body)
+    await emit(
+        "model_request_started",
+        {"request_id": request_id, "model": model, "estimated_input_tokens": sent},
+    )
     url = (
         provider.base_url.rstrip("/") + "/" + ROUTES[provider.api] + (f"?{query}" if query else "")
     )
     reply: Reply | None = None
+    unsent = False
     try:
         async with client.stream(
             "POST",
@@ -515,35 +737,20 @@ async def forward(
         ) as upstream:
             reply = Reply(upstream, provider.api)
             yield reply
-    except httpx.HTTPError:
+    except httpx.HTTPError as exc:
+        unsent = reply is None and isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout)
         raise HarnessError("model_failed", "Model request failed") from None
     finally:
-        usage = reply.usage() if reply is not None else None
+        usage = REFUSED if unsent else reply.usage() if reply is not None else None
         if usage is None:
             logger.warning("relay.usage_unavailable request_id=%s", request_id)
+            estimate = (
+                reply.estimate(sent) if reply is not None else Usage(sent, 0, 0, 0, estimated=True)
+            )
             try:
-                await settle(
-                    emit(
-                        "error",
-                        {
-                            "kind": "usage_unavailable",
-                            "request_id": request_id,
-                            "message": "Model request ended without usage",
-                            "retryable": False,
-                        },
-                    )
-                )
+                await settle(emit("error", unavailable(request_id, estimate)))
             finally:
-                generation_id = (
-                    reply.generation_id or reply.meter.generation_id if reply is not None else None
-                )
-                if provider.usage_lookup is not None and generation_id is not None:
-                    # Its own task: a stop does not wait for the lookup, nor cancel it.
-                    task = asyncio.create_task(
-                        report_late(provider, auth, generation_id, emit, request_id, model)
-                    )
-                    lookups.add(task)
-                    task.add_done_callback(lookups.discard)
+                report(provider, auth, emit, request_id, model, estimate)
         else:
             await settle(emit("usage", usage_event(provider, request_id, model, usage)))
 
@@ -714,6 +921,8 @@ class ModelRelay:
                 await downstream.prepare(request)
                 async for chunk in reply.chunks():
                     await downstream.write(chunk)
+            if reply.usage() is None and reply.errored:  # the provider failed mid-answer
+                raise HarnessError("model_failed", "Model request failed")
             if reply.usage() is None:
                 raise HarnessError("usage_unavailable", "Model request ended without usage")
             # The answer is whole and metered; a loop may hang up before the closing chunk
