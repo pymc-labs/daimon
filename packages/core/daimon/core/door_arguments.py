@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import json
-import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
 from typing import cast
 
+import regex
 from daimon.core.config import SignedServerName
-from daimon.core.observability import is_secret_name
+from daimon.core.confirmation import is_control_or_format
+from daimon.core.observability import is_approval_secret_name
 from daimon.core.stores.agent_tool_rules import valid_tool_name
 from daimon.core.tool_safety import WILDCARD_TOOL
 from daimon_door import digest, strict_json
@@ -22,6 +23,7 @@ _MAX_VALUE_CHARS = 8_000
 # Allow escaped Unicode in raw JSON, and bound the whole encoded tree separately.
 _MAX_INPUT_BYTES = 128 * 1024
 _MAX_RENDERED_CHARS = 6 * _MAX_VALUE_CHARS
+_HIDDEN_UNICODE = regex.compile(r"[\p{Default_Ignorable_Code_Point}\p{Cs}]")
 
 
 class Missing(Enum):
@@ -47,14 +49,13 @@ def _pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def _quoted(value: str, *, key: bool = False) -> str:
-    if len(value) > _MAX_VALUE_CHARS or any(
-        unicodedata.category(char) in {"Cf", "Cs"}
-        or 127 <= ord(char) <= 159
-        or (key and ord(char) < 32)
-        for char in value
+    if (
+        len(value) > _MAX_VALUE_CHARS
+        or _HIDDEN_UNICODE.search(value)
+        or any((key or char not in "\n\t") and is_control_or_format(char) for char in value)
     ):
         raise ValueError("unsafe argument text")
-    if key and (is_secret_name(value) or any(char in value for char in "[]")):
+    if key and (is_approval_secret_name(value) or any(char in value for char in "[]")):
         raise ValueError("unsafe argument key")
     return (
         json.dumps(value, ensure_ascii=False)
@@ -104,7 +105,10 @@ def _pieces(value: object, *, compare: bool, raw: bool, depth: int = 0) -> Itera
         case int():
             yield _number(value, compare=compare)
         case float():
-            yield _number(Decimal(repr(value)), compare=compare)
+            decimal = Decimal(repr(value))
+            if value.is_integer() and decimal != int(value):
+                raise ValueError("receiver would read a different integer")
+            yield _number(decimal, compare=compare)
         case list():
             yield "["
             for index, item in enumerate(cast("list[object]", value)):

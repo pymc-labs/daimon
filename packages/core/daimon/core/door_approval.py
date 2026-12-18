@@ -56,7 +56,7 @@ def decide(
         return Decision.REFUSE
     if declared == "read":
         return Decision.REFUSE if explicit_ask or operator_write else Decision.READ
-    if not attended_write:
+    if declared not in ("write", "needs_a_person") or not attended_write:
         return Decision.REFUSE
     if declared == "needs_a_person" or explicit_ask:
         return Decision.ASK

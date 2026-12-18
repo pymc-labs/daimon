@@ -4,6 +4,7 @@ import itertools
 import uuid
 from dataclasses import replace
 from decimal import Decimal
+from typing import cast
 
 import pytest
 from daimon.core.door_approval import Decision, decide, decision_id, proof_id, run_id
@@ -52,9 +53,23 @@ def test_exact_digests_and_scale() -> None:
         b'{"x":1e400}',
         b'{"x":1e-400}',
         b'{"x":9007199254740993.0}',
+        pytest.param(b'{"x":1000000000000000100.0}', id="rounded-integral-decimal"),
+        pytest.param({"x": 1000000000000000100.0}, id="rounded-integral-float"),
         b'{"x":0.10000000000000001}',
         b'{"x":0e-100000000}',
         b'{"x":{"access_token":"example"}}',
+        pytest.param({"access_token": "example"}, id="access-token-key"),
+        pytest.param({"sessions_access_token": "example"}, id="session-token-key"),
+        pytest.param({"x": [{"sessions_access_token": "example"}]}, id="nested-session-token-key"),
+        pytest.param({"cache_access_token": "example"}, id="cache-access-token-key"),
+        pytest.param({"x": "A\u034fB"}, id="invisible-joiner-value"),
+        pytest.param({"pass\u034fword": "example"}, id="invisible-joiner-key"),
+        pytest.param({"x": "A\ufe0f"}, id="invisible-variation-selector"),
+        pytest.param({"x": "a\x00b"}, id="nul-value"),
+        pytest.param({"x": "a\x08b"}, id="backspace-value"),
+        pytest.param({"x": "a\x1bb"}, id="escape-value"),
+        pytest.param({"x\t": "example"}, id="tab-key"),
+        pytest.param({"x\r": "example"}, id="carriage-return-key"),
         {"x": "\u0085"},
         {"\u202e": "x"},
         {"x[0]": "forged path"},
@@ -76,9 +91,23 @@ def test_refuses_unrepresentable_values(raw: object) -> None:
 
 
 def test_native_values_and_unicode() -> None:
-    args = prepare_arguments("sample", "change", {"max_tokens": 2, "text": "é\r\n\u2028\u2029"})
-    assert args.ordered == '{"max_tokens":2,"text":"é\\n\\u2028\\u2029"}'
-    assert strict_json(args.ordered) == {"max_tokens": 2, "text": "é\n\u2028\u2029"}
+    args = prepare_arguments(
+        "sample",
+        "change",
+        {"max_tokens": 2, "text": "e\u0301\r\n\t\u2028\u2029", "author_name": "Ada"},
+    )
+    assert (
+        args.ordered == '{"max_tokens":2,"text":"e\u0301\\n\\t\\u2028\\u2029","author_name":"Ada"}'
+    )
+    assert strict_json(args.ordered) == {
+        "max_tokens": 2,
+        "text": "e\u0301\n\t\u2028\u2029",
+        "author_name": "Ada",
+    }
+    assert (
+        prepare_arguments("sample", "change", {"cache_read_input_tokens": 2}).ordered
+        == '{"cache_read_input_tokens":2}'
+    ), "named cache counts are ordinary metadata"
     assert prepare_arguments("sample", "change").ordered == "{}"
     for first, second in (
         (9007199254740992, 9007199254740993),
@@ -90,6 +119,13 @@ def test_native_values_and_unicode() -> None:
         assert not prepare_arguments("sample", "change", {"x": first}).matches(
             prepare_arguments("sample", "change", {"x": second})
         )
+
+
+def test_large_integer_stays_exact() -> None:
+    args = prepare_arguments("sample", "change", b'{"x":1000000000000000100}')
+    assert args.ordered == '{"x":1000000000000000100}'
+    assert strict_json(args.ordered) == {"x": 1000000000000000100}
+    assert args.matches(prepare_arguments("sample", "change", {"x": 1000000000000000100}))
 
 
 def test_display_boundary_and_quoted_keys() -> None:
@@ -120,6 +156,7 @@ def test_decision_identity_preserves_unicode() -> None:
         ("write", {"reserved": False, "verified": False}, Decision.ORDINARY),
         ("read", {"verified": False}, Decision.REFUSE),
         (None, {}, Decision.UNDECLARED),
+        (cast("ToolKind", "unknown"), {"automatic": False}, Decision.REFUSE),
         ("needs_a_person", {"denied": True, "explicit_ask": True}, Decision.REFUSE),
         ("write", {"read_only": True, "explicit_ask": True}, Decision.REFUSE),
         ("read", {"read_only": True, "attended_write": False}, Decision.READ),

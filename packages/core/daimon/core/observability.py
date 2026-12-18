@@ -104,18 +104,31 @@ _SECRET_NAME_EXACT: frozenset[str] = frozenset(
         "accountkey",
     }
 )
-_SECRET_NAME_PATTERN = re.compile(
+_SECRET_NAME_STEMS = (
     r"token|secret|passw|pass[_-]?phrase|pwd|api[_-]?key|apikey|auth|cookie|session|signature|"
     r"credential|"
-    r"private[_-]?key|verifier|bearer|(?:^|[_.-])(?:keys?|sig|dsn)$"
+    r"private[_-]?key|verifier|bearer"
 )
+_SECRET_NAME_SUFFIXES = r"keys?|sig|dsn"
+_SECRET_NAME_PATTERN = re.compile(rf"{_SECRET_NAME_STEMS}|(?:^|[_.-])(?:{_SECRET_NAME_SUFFIXES})$")
+_TOKEN_COUNT_PREFIXES = r"input|output|prompt|completion|total|num|max|min|reasoning"
+_TOKEN_COUNT_NAME = rf"(?:{_TOKEN_COUNT_PREFIXES}|cache(?:_[a-z]+)*)_tokens?"
 # Names that contain a secret-looking word but carry counts, ids or labels.
 _SECRET_NAME_ALLOW = re.compile(
     r"^(?:author|authors|authored|authority|author_id|key_name|key_names|idempotency_key)$"
-    r"|^(?:input|output|prompt|completion|total|num|max|min|reasoning|cache(?:_[a-z]+)*)_tokens?$"
+    rf"|^{_TOKEN_COUNT_NAME}$"
     # Ids, counts and flags: `ma_session_id`, `sessions_deleted`,
     # `exempt_sessions`, `token_present`, `key_count`.
     r"|session_id$|^sessions_[a-z_]+$|^[a-z_]+_sessions$|_present$|_count$"
+)
+_APPROVAL_SECRET_WORDS = re.compile(
+    rf"(?<![^\W_])(?:{_SECRET_NAME_STEMS}|{_SECRET_NAME_SUFFIXES}|"
+    + "|".join(re.escape(name) for name in sorted(_SECRET_NAME_EXACT))
+    + r")s?(?![^\W_])"
+)
+_APPROVAL_TOKEN_COUNTS = re.compile(
+    rf"(?:{_TOKEN_COUNT_PREFIXES}|cache|cache_creation_input|cache_read|cache_read_input|"
+    r"cache_write|cache_write_input)_tokens"
 )
 # OAuth's `code` and `state` are bearer material, but common words in prose, so
 # they are secret only in a query string (handled there) or an OAuth context.
@@ -211,6 +224,15 @@ def is_secret_name(name: str, *, oauth: bool = False) -> bool:
     if _SECRET_NAME_ALLOW.search(lowered):
         return False
     return lowered in _SECRET_NAME_EXACT or _SECRET_NAME_PATTERN.search(lowered) is not None
+
+
+def is_approval_secret_name(name: str) -> bool:
+    """Match secret words inside approval keys, with underscores as word separators."""
+    lowered = name.strip().lower()
+    return (
+        _APPROVAL_TOKEN_COUNTS.fullmatch(lowered) is None
+        and _APPROVAL_SECRET_WORDS.search(lowered) is not None
+    )
 
 
 def _redact_value(value: object, *, oauth: bool = False, depth: int = 0) -> object:
