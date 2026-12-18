@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -42,6 +44,22 @@ NOW = datetime(2026, 10, 10, tzinfo=UTC)
 MARKDOWN = "---\nname: planning\ndescription: Plan tasks\n---\nMake a plan.\n"
 type Provider = Literal["openai", "gemini"]
 type Setup = tuple[async_sessionmaker[AsyncSession], Scope, Scope, Scope]
+
+
+@pytest.mark.parametrize(
+    "module", ["daimon.core.stores.neutral_catalog", "daimon.core.skills.ingest"]
+)
+def test_the_catalog_imports_on_its_own(module: str) -> None:
+    """The defaults package loads the skill services, which load the catalog: neither may need
+    the other half-loaded."""
+    run = subprocess.run(
+        [sys.executable, "-c", f"import {module}"],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert run.returncode == 0, run.stderr
 
 
 @pytest_asyncio.fixture
