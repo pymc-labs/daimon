@@ -1,40 +1,26 @@
-"""Read saved permissions and compare their answers before and after a server swap."""
+"""Read saved restrictions and their destination keys before a server swap."""
 
 from __future__ import annotations
 
 import uuid
 from collections import Counter, defaultdict
-from collections.abc import AsyncIterable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterable, Sequence
 from dataclasses import dataclass
-from functools import reduce
-from itertools import combinations
-from typing import cast
+from typing import Literal, cast
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.agent_view import is_tenant_agent
 from daimon.core.authz import Subject
-from daimon.core.channel_changes import ChannelChangeRefused
-from daimon.core.channel_settings import tool_server_url
+from daimon.core.config import DoorServer
 from daimon.core.db import read_only_snapshot
-from daimon.core.mcp_attach import build_attached_spec, replaced_server_url
-from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
-from daimon.core.own_tools import REPLACED_BY, candidate_old_names, replacement_call_inputs
-from daimon.core.space_access import (
-    NoRoom,
-    Place,
-    Room,
-    Spaces,
-    Standing,
-    current_tool_key,
-    load_spaces,
-    resolve_server_matches,
-    server_matches,
-)
-from daimon.core.spaces import WORKSPACE
+from daimon.core.mcp_attach import replaced_server_url
+from daimon.core.mcp_identity import relay_url
+from daimon.core.mcp_server_url import same_mcp_url
+from daimon.core.space_access import current_space_rows, current_tool_key
 from daimon.core.stores.agent_tool_rules import (
     AgentToolRule,
     StoredAgentToolRule,
-    call_matches,
+    current_agent_rows,
     get_rule,
     get_space_rule,
     list_stored_rules,
@@ -42,16 +28,8 @@ from daimon.core.stores.agent_tool_rules import (
     rule_writer_space,
     validate_rule_edit,
 )
-from daimon.core.stores.spaces import RuleRow, rule_rows_for_agent
-from daimon.core.tool_safety import (
-    DAIMON_SERVER_NAME,
-    ResolvedAgentToolRule,
-    ToolCall,
-    ToolVerdict,
-    daimon_endpoint,
-    stricter_agent_tool_rule,
-)
-from daimon.core.turn.approvals import RuleRead, resolve_bound_rule
+from daimon.core.stores.tenants import get_tenant
+from daimon.core.tool_safety import ResolvedAgentToolRule, stricter_agent_tool_rule
 from pydantic import HttpUrl, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
@@ -63,9 +41,17 @@ class IncompleteSwapRead(RuntimeError):
     """The workspace inventory cannot be used to calculate a swap."""
 
 
-_RUNTIME_REQUIRED = (
-    "Run this report with the deployment's tool server address and permission settings."
+ALLOWANCE_LEFT = (
+    "Allowance left on the old server. Eligible reads run without approval. "
+    "The new server does not yet support standing permission for changes."
 )
+
+type RowIdentity = tuple[uuid.UUID, str, str | None, str, int]
+type Placement = tuple[str, uuid.UUID | None, str | None, str]
+type AliasKey = tuple[uuid.UUID | str, str | None, str]
+type Status = Literal[
+    "cleared", "superseded", "unmapped", "allowance_left", "blocked", "already_saved", "proposed"
+]
 
 
 @dataclass(frozen=True)
@@ -78,10 +64,17 @@ class AgentSnapshot:
 
 
 @dataclass(frozen=True)
-class UnmappedRule:
-    source: StoredAgentToolRule
-    requested_tool: str | None
-    guidance: str
+class AttachmentCollision:
+    agent_id: str
+    server_name: str
+    existing_url: str
+    requested_url: str
+
+
+@dataclass(frozen=True)
+class AgentInventory:
+    agents: tuple[AgentSnapshot, ...]
+    attachment_collisions: tuple[AttachmentCollision, ...]
 
 
 @dataclass(frozen=True)
@@ -93,62 +86,24 @@ class WriteTarget:
     tool_key: str
     server_url: str
     rule: ResolvedAgentToolRule
-
-
-@dataclass(frozen=True)
-class Case:
-    agent_id: str
-    room: str | None
-    place: Place | None
-    key: str
-    arguments: tuple[tuple[str, str | bool], ...] = ()
-
-    @property
-    def call(self) -> ToolCall:
-        server, _, tool = self.key.partition("/")
-        return ToolCall(
-            tool_use_id="swap", server_name=server, tool_name=tool, input=dict(self.arguments)
-        )
-
-
-@dataclass(frozen=True)
-class Answer:
-    address: str | None
-    rule: ResolvedAgentToolRule | None
-    matches: tuple[StoredAgentToolRule, ...] = ()
-
-    def reaches(self, endpoint: str) -> bool:
-        return self.address is not None and same_mcp_url(self.address, endpoint)
-
-
-@dataclass(frozen=True)
-class CaseEvidence:
-    case: Case
-    sources: tuple[tuple[Case, Answer], ...]
-    destination: Answer
-    required: ResolvedAgentToolRule
-    projected: Answer
+    expected_revision: int
 
 
 @dataclass(frozen=True)
 class RuleMove:
     tool_key: str
     sources: tuple[StoredAgentToolRule, ...]
-    existing: tuple[AgentToolRule, ...]
-    rule: ResolvedAgentToolRule
-    already_at_destination: bool
-    target: WriteTarget | None
-    cases: tuple[CaseEvidence, ...]
+    existing: tuple[StoredAgentToolRule, ...]
+    target: WriteTarget | None = None
     reason: str | None = None
 
 
 @dataclass(frozen=True)
-class AttachmentCollision:
-    agent_id: str
-    server_name: str
-    existing_url: str | None
-    requested_url: str
-    reason: str
+class RuleOutcome:
+    source: StoredAgentToolRule
+    status: Status
+    successor: Name
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -156,189 +111,58 @@ class SwapReport:
     tenant_id: uuid.UUID
     source_url: str
     destination_url: str
-    agents: tuple[AgentSnapshot, ...]
+    inventory: AgentInventory
     saved_rules: tuple[StoredAgentToolRule, ...]
+    outcomes: tuple[RuleOutcome, ...]
     moves: tuple[RuleMove, ...]
-    occupied: tuple[RuleMove, ...]
-    unmapped: tuple[UnmappedRule, ...]
-    cleared: tuple[StoredAgentToolRule, ...]
-    inactive: tuple[StoredAgentToolRule, ...]
-    attachment_collisions: tuple[AttachmentCollision, ...]
 
 
 @dataclass(frozen=True)
-class Runtime:
-    public_url: str
-    verdict: Callable[[Case, ResolvedAgentToolRule | None, bool], ToolVerdict]
+class Request:
+    tenant_id: uuid.UUID
+    source_url: str
+    destination: DoorServer
+    destination_url: str
+    names: Table
 
 
-type Bindings = dict[str, dict[str, str]]
-type RowIdentity = tuple[uuid.UUID, str, str | None, str, int]
-type Observations = dict[Case, Answer]
-type SourceAnswers = dict[Case, list[tuple[Case, Answer]]]
+@dataclass(frozen=True)
+class Group:
+    placement: Placement
+    sources: tuple[StoredAgentToolRule, ...]
+    agent_name: str
+    server_url: str
+    competing: bool
+
+
+@dataclass(frozen=True)
+class Holders:
+    saved: dict[RowIdentity, StoredAgentToolRule]
+    aliases: dict[AliasKey, list[StoredAgentToolRule]]
+
+
+type Groups = tuple[dict[Placement, list[StoredAgentToolRule]], dict[RowIdentity, RuleOutcome]]
 
 
 def _identity(row: AgentToolRule) -> RowIdentity:
     return row.tenant_id, row.agent_id, row.channel_id, row.tool_key, row.revision
 
 
-def _bindings(
-    agents: Sequence[BetaManagedAgentsAgent],
-    source: str,
-    name: str,
-    destination: str,
-    also: Mapping[str, str],
-) -> tuple[Bindings, Bindings, dict[str, AttachmentCollision]]:
-    before: Bindings = {}
-    after: Bindings = {}
-    collisions: dict[str, AttachmentCollision] = {}
-    for agent in agents:
-        urls = {
-            entry.name: tool_server_url(agent, f"{entry.name}/*") for entry in agent.mcp_servers
-        }
-        if len(urls) != len(agent.mcp_servers):
-            raise IncompleteSwapRead("An agent returned the same server name twice.")
-        before[agent.id] = after[agent.id] = urls
-        if not any(same_mcp_url(also.get(server, url), source) for server, url in urls.items()):
-            continue
-        if (held := replaced_server_url(agent, server_name=name, url=destination)) is not None:
-            collisions[agent.id] = AttachmentCollision(
-                agent.id, name, held, destination, "The attachment name already points elsewhere."
-            )
-        elif name not in urls:
-            servers, _ = build_attached_spec(agent, server_name=name, url=destination)
-            after[agent.id] = {entry["name"]: entry["url"] for entry in servers}
-    return before, after, collisions
-
-
-def _calls(
-    tenant: uuid.UUID,
-    rows: Sequence[StoredAgentToolRule],
-    spaces: Spaces,
-    before: Bindings,
-    after: Bindings,
-    also: Mapping[str, str],
-    destination_name: str,
-    successors: Iterable[str],
-) -> Iterable[Case]:
-    rooms = {r.channel_id for r in rows if r.channel_id is not None} | spaces.pinned.keys()
-    other = "unmentioned-room"
-    while other in rooms:
-        other += "-"
-    names = (WORKSPACE, *sorted(spaces.named))
-    standings = dict.fromkeys(((), *((name,) for name in names), *combinations(names, 2), names))
-    tools = (
-        {r.tool_key.partition("/")[2] for r in rows}
-        | {current_tool_key(r.tool_key).partition("/")[2] for r in rows}
-        | set(successors)
-    )
-    saved_names = {r.tool_key.partition("/")[0] for r in rows}
-    variants: dict[str, list[tuple[tuple[str, str | bool], ...]]] = {}
-    for new, old in REPLACED_BY.items():
-        if new not in tools and old.isdisjoint(tools):
-            continue
-        choices = {
-            candidate_old_names(new, args): tuple(args.items())
-            for args in reversed(replacement_call_inputs(new))
-        }
-        variants[new] = list(choices.values())
-
-    for agent in before:
-        for room in (None, *sorted(rooms), other):
-            room_fact = Room(room) if room is not None else NoRoom("a call without a room")
-            places = (
-                None,
-                Place(tenant, "web", room_fact, None, outside_room=True, known=True),
-                *(
-                    Place(tenant, "web", room_fact, None, standing=Standing(s), known=True)
-                    for s in standings
-                    if s
-                ),
-            )
-            for place in places:
-                for server in sorted(
-                    before[agent].keys()
-                    | after[agent].keys()
-                    | also.keys()
-                    | saved_names
-                    | {destination_name}
-                ):
-                    for tool in sorted(
-                        tools | (variants.keys() if server == DAIMON_SERVER_NAME else set())
-                    ):
-                        for args in (
-                            variants.get(tool, [()]) if server == DAIMON_SERVER_NAME else [()]
-                        ):
-                            yield Case(agent, room, place, f"{server}/{tool}", args)
-
-
-async def _observe(
-    rows: Sequence[StoredAgentToolRule],
-    spaces: Spaces,
-    bindings: Bindings,
-    also: Mapping[str, str],
-    cases: Iterable[Case],
-) -> Observations:
-    placed = [
-        (RuleRow(r.space_id, r.tool_key, r.server_url, r.channel_id, r.rule, r.scope), r)
-        for r in rows
-    ]
-    linked = {id(rule): saved for rule, saved in placed}
-    owners = tuple((row.agent_id, rule) for rule, row in placed)
-    by_agent = {agent: rule_rows_for_agent(owners, agent=agent) for agent in bindings}
-    space_reads: dict[
-        tuple[str, Place, str],
-        tuple[dict[str, ResolvedAgentToolRule], dict[str, list[StoredAgentToolRule]]],
-    ] = {}
-    own_rows = {agent: [r for r in rows if r.agent_id == agent] for agent in bindings}
-    found: Observations = {}
-    for case in cases:
-        server, _, tool = case.key.partition("/")
-        urls = bindings[case.agent_id]
-        if server not in urls:
-            found[case] = Answer(None, None)
-            continue
-        address = also.get(server, urls[server])
-        if case.place is not None:
-            key = (case.agent_id, case.place, address)
-            if key not in space_reads:
-                matches = tuple(
-                    server_matches(
-                        case.place, spaces, rules=by_agent[case.agent_id], server_url=address
-                    )
-                )
-                evidence: dict[str, list[StoredAgentToolRule]] = defaultdict(list)
-                for name, row in matches:
-                    evidence[name].append(linked[id(row)])
-                space_reads[key] = resolve_server_matches(matches), evidence
-            rules, evidence = space_reads[key]
-            found[case] = Answer(address, rules.get(tool), tuple(evidence.get(tool, ())))
-        else:
-            agent = case.agent_id
-
-            async def read(
-                key: str,
-                url: str,
-                room: str | None,
-                saved: Sequence[StoredAgentToolRule] = own_rows[agent],
-            ) -> RuleRead[StoredAgentToolRule]:
-                if not saved:
-                    return None, ()
-                matched = call_matches(
-                    saved,
-                    tenant_id=saved[0].tenant_id,
-                    agent_id=saved[0].agent_id,
-                    tool_key=key,
-                    server_url=url,
-                    channel_id=room,
-                )
-                return resolve_call(matched), matched
-
-            rule, saved = await resolve_bound_rule(
-                case.call, read, server_urls=urls, channel_id=case.room, also_urls=also
-            )
-            found[case] = Answer(address, rule, saved)
-    return found
+def _inventory(
+    agents: Sequence[BetaManagedAgentsAgent], source_url: str, destination_url: str, name: str
+) -> AgentInventory:
+    snapshots: list[AgentSnapshot] = []
+    collisions: list[AttachmentCollision] = []
+    for agent in sorted(agents, key=lambda a: a.id):
+        urls = {entry.name: entry.url for entry in agent.mcp_servers}
+        if len(urls) != len(agent.mcp_servers) or any(not url for url in urls.values()):
+            raise IncompleteSwapRead("An agent returned an invalid tool server binding.")
+        source = tuple(sorted(n for n, u in urls.items() if same_mcp_url(u, source_url)))
+        dest = tuple(sorted(n for n, u in urls.items() if same_mcp_url(u, destination_url)))
+        snapshots.append(AgentSnapshot(agent.id, agent.name, agent.version, source, dest))
+        if source and (held := replaced_server_url(agent, server_name=name, url=destination_url)):
+            collisions.append(AttachmentCollision(agent.id, name, held, destination_url))
+    return AgentInventory(tuple(snapshots), tuple(collisions))
 
 
 def _successor(row: StoredAgentToolRule, names: Table) -> Name:
@@ -352,363 +176,162 @@ def _successor(row: StoredAgentToolRule, names: Table) -> Name:
     return renamed
 
 
-def _mapped_answers(
-    before: Observations,
-    after: Observations,
-    successors: Mapping[RowIdentity, str],
-    source: str,
-    destination: str,
-    name: str,
-) -> tuple[SourceAnswers, dict[RowIdentity, set[ResolvedAgentToolRule]], set[RowIdentity]]:
-    destinations: dict[tuple[str, str | None, Place | None, str], list[Case]] = defaultdict(list)
-    for case, answer in after.items():
-        if case.call.server_name == name or (
-            case.place is not None and answer.reaches(destination)
-        ):
-            destinations[case.agent_id, case.room, case.place, case.call.tool_name].append(case)
+def _groups(
+    rows: Sequence[StoredAgentToolRule], source_url: str, destination: DoorServer, names: Table
+) -> Groups:
+    agent_current = {_identity(row) for row in current_agent_rows(rows)}
+    space_current = {_identity(row) for row in current_space_rows(rows)}
+    tools = dict(destination.door.tools)
+    grouped: dict[Placement, list[StoredAgentToolRule]] = defaultdict(list)
+    outcomes: dict[RowIdentity, RuleOutcome] = {}
+    for row in rows:
+        if not same_mcp_url(row.server_url, source_url):
+            continue
+        key = _identity(row)
+        successor = _successor(row, names)
+        if successor.new not in tools and not successor.say:
+            successor = Name(successor.new, "The new server does not declare this tool.")
+        status: Status
+        reason = None
+        if row.rule is None:
+            status = "cleared"
+        elif row.rule == "allow":
+            status, reason = "allowance_left", ALLOWANCE_LEFT
+        elif (key in agent_current) != (key in space_current):
+            status, reason = (
+                "blocked",
+                "The agent and Space use different saved names for this rule.",
+            )
+        elif key not in agent_current:
+            status = "superseded"
+        elif successor.new is None or successor.new not in tools:
+            status = "unmapped"
+        else:
+            placement = (
+                row.agent_id,
+                row.space_id,
+                row.channel_id,
+                f"{destination.name}/{successor.new}",
+            )
+            grouped[placement].append(row)
+            status = "proposed"
+        outcomes[key] = RuleOutcome(row, status, successor, reason)
+    return grouped, outcomes
 
-    found: SourceAnswers = defaultdict(list)
-    live: dict[RowIdentity, set[ResolvedAgentToolRule]] = defaultdict(set)
-    elsewhere: set[RowIdentity] = set()
-    for case, answer in before.items():
-        if answer.rule is None or current_tool_key(case.key) != case.key:
-            continue
-        keys = {_identity(row) for row in answer.matches}
-        if not answer.reaches(source):
-            elsewhere.update(keys)
-            continue
-        for key in keys:
-            live[key].add(answer.rule)
-        for successor in sorted({successors[k] for k in keys if k in successors}):
-            for target in destinations[case.agent_id, case.room, case.place, successor]:
-                found[target].append((case, answer))
-    return found, dict(live), elsewhere.difference(live)
+
+def _merge(
+    sources: Sequence[StoredAgentToolRule],
+    held: StoredAgentToolRule | None,
+) -> tuple[ResolvedAgentToolRule, int, bool]:
+    if not sources or any(r.rule not in ("ask", "deny") for r in sources):
+        raise ValueError("Expected saved restrictions.")
+    required = resolve_call(sources)
+    existing = resolve_call((held,)) if held and held.rule is not None else None
+    winner = stricter_agent_tool_rule(required, existing)
+    assert winner is not None and winner.rule != "allow"
+    return winner, held.revision if held else 0, winner == existing
 
 
 async def _preflight(
-    session: AsyncSession,
-    tenant: uuid.UUID,
-    target: WriteTarget,
-) -> tuple[tuple[AgentToolRule, ...], str | None]:
-    key, channel = target.tool_key, target.channel_id
-    agent = await get_rule(
-        session, tenant_id=tenant, agent_id=target.agent_id, tool_key=key, channel_id=channel
+    session: AsyncSession, tenant_id: uuid.UUID, group: Group, holders: Holders
+) -> RuleMove:
+    agent, space, room, key = group.placement
+    agent_row = await get_rule(
+        session, tenant_id=tenant_id, agent_id=agent, tool_key=key, channel_id=room
     )
-    space = (
+    held = holders.saved[_identity(agent_row)] if agent_row is not None else None
+    space_row = (
         await get_space_rule(
-            session, tenant_id=tenant, space_id=target.space_id, tool_key=key, channel_id=channel
+            session, tenant_id=tenant_id, space_id=space, tool_key=key, channel_id=room
         )
-        if target.space_id is not None
+        if space is not None
         else None
     )
-    existing = tuple(row for row in (agent, space) if row is not None)
-    if existing:
-        return existing, "A saved rule already occupies the destination key."
-    if (
-        await rule_writer_space(session, tenant_id=tenant, agent_id=target.agent_id)
-        != target.space_id
-    ):
-        return (), "The original rule owner no longer writes to that placement."
+    existing = tuple(row for row in (held, space_row) if row is not None)
+    aliases = holders.aliases.get((space or agent, room, key.partition("/")[2]), ())
+    evidence = tuple(dict.fromkeys((*existing, *aliases)))
+    reason = None
+    if (space_row is not None and space_row != held) or (held and held.space_id != space):
+        reason = "A saved rule at that key has a different owner or placement."
+    elif held and held.server_url != group.server_url:
+        reason = "A saved rule at that key points to a different address."
+    elif group.competing:
+        reason = "More than one proposed edit needs the same destination key."
+    if reason:
+        return RuleMove(key, group.sources, evidence, reason=reason)
+
+    rule, revision, already = _merge(group.sources, held)
+    if already:
+        return RuleMove(key, group.sources, evidence)
+    if await rule_writer_space(session, tenant_id=tenant_id, agent_id=agent) != space:
+        return RuleMove(
+            key,
+            group.sources,
+            evidence,
+            reason="The original owner writes to a different placement.",
+        )
     try:
         await validate_rule_edit(
             session,
-            tenant_id=tenant,
-            agent_name=target.agent_name,
-            server_url=target.server_url,
-            rule=target.rule.rule,
-            scope=target.rule.scope,
+            tenant_id=tenant_id,
+            agent_name=group.agent_name,
+            server_url=group.server_url,
+            rule=rule.rule,
+            scope=rule.scope,
             actor=Subject(is_admin=True),
             tool_key=key,
-            channel_id=channel,
+            channel_id=room,
         )
     except (PermissionError, ValueError) as exc:
-        return (), str(exc)
-    return (), None
-
-
-@dataclass(frozen=True)
-class Proposal:
-    target: WriteTarget
-    sources: tuple[StoredAgentToolRule, ...]
-    relevant: tuple[Case, ...]
-    existing: tuple[StoredAgentToolRule, ...]
-    already: bool
-    reason: str | None
-
-
-def _project(
-    rows: Sequence[StoredAgentToolRule], pending: Iterable[Proposal]
-) -> tuple[StoredAgentToolRule, ...]:
-    return (
-        *rows,
-        *(
-            p.sources[0].model_copy(
-                update={
-                    "agent_id": p.target.agent_id,
-                    "agent_name": p.target.agent_name,
-                    "channel_id": p.target.channel_id,
-                    "space_id": p.target.space_id,
-                    "tool_key": p.target.tool_key,
-                    "server_url": p.target.server_url,
-                    "rule": p.target.rule.rule,
-                    "scope": p.target.rule.scope,
-                    "revision": 1,
-                }
-            )
-            for p in pending
-        ),
+        return RuleMove(key, group.sources, evidence, reason=str(exc))
+    target = WriteTarget(
+        agent, group.agent_name, space, room, key, group.server_url, rule, revision
     )
-
-
-def _changes_default(case: Case, before: Answer, after: Answer, runtime: Runtime) -> bool:
-    if (
-        before.address is None
-        or before.rule is not None
-        or after.rule is None
-        or after.rule.rule != "allow"
-    ):
-        return False
-    return any(
-        runtime.verdict(case, None, attended).outcome != "allow"
-        and runtime.verdict(case, after.rule, attended).outcome == "allow"
-        for attended in (True, False)
-    )
-
-
-async def _compare(
-    rows: Sequence[StoredAgentToolRule],
-    spaces: Spaces,
-    current: Bindings,
-    proposed: Bindings,
-    also: Mapping[str, str],
-    before: Observations,
-    proposals: Sequence[Proposal],
-    required: Mapping[Case, ResolvedAgentToolRule],
-    runtime: Runtime,
-) -> tuple[Observations, dict[WriteTarget, str], dict[str, Case]]:
-    pending = {p.target: p for p in proposals if p.reason is None and not p.already}
-    rejected: dict[WriteTarget, str] = {}
-    attachments: dict[str, Case] = {}
-    while True:
-        bindings = {a: (current[a] if a in attachments else urls) for a, urls in proposed.items()}
-        projected_rows = _project(rows, pending.values())
-        after = await _observe(projected_rows, spaces, bindings, also, before)
-        removed: dict[WriteTarget, str] = {}
-        for case, destination in before.items():
-            answer = after[case]
-            related = {t for t, p in pending.items() if case in p.relevant}
-            needs = required.get(case)
-            if _changes_default(case, destination, answer, runtime):
-                reason = "The call's default permission cannot be preserved with this allowance."
-            elif answer.rule != destination.rule and (needs is None or answer.rule != needs):
-                reason = "This change would alter another effective rule."
-            elif related and (needs is None or answer.rule != needs):
-                reason = "The complete set of edits does not preserve this call's required rule."
-            else:
-                continue
-            if related:
-                removed.update(dict.fromkeys(related, reason))
-
-            # A write can change a call through supersession even if it supplies no match there.
-            for target, row in zip(pending, projected_rows[len(rows) :], strict=True):
-                if target in removed:
-                    continue
-                if row in answer.matches:
-                    removed[target] = reason
-                    continue
-                remaining = (p for t, p in pending.items() if t != target)
-                without = await _observe(_project(rows, remaining), spaces, bindings, also, (case,))
-                if without[case].rule != answer.rule:
-                    removed[target] = reason
-
-            if bindings[case.agent_id] != current[case.agent_id]:
-                original = {case.agent_id: current[case.agent_id]}
-                without = await _observe(projected_rows, spaces, original, also, (case,))
-                if without[case].rule != answer.rule and not related:
-                    attachments[case.agent_id] = case
-        if not removed and all(bindings[a] == current[a] for a in attachments):
-            return after, rejected, attachments
-        for target in removed:
-            del pending[target]
-        rejected.update(removed)
+    return RuleMove(key, group.sources, evidence, target)
 
 
 async def _report(
     session: AsyncSession,
-    *,
-    tenant: uuid.UUID,
-    agents: Sequence[BetaManagedAgentsAgent],
+    inventory: AgentInventory,
     rows: tuple[StoredAgentToolRule, ...],
-    spaces: Spaces,
-    source: str,
-    name: str,
-    destination: str,
-    tools: frozenset[str],
-    names: Table,
-    runtime: Runtime,
+    request: Request,
 ) -> SwapReport:
-    also = daimon_endpoint(runtime.public_url)
-    current, proposed, attachments = _bindings(agents, source, name, destination, also)
-    source_rows = tuple(r for r in rows if same_mcp_url(r.server_url, source))
-    renames = {_identity(r): _successor(r, names) for r in source_rows}
-    successors = {
-        key: rename.new
-        for key, rename in renames.items()
-        if rename.new is not None and rename.new in tools
-    }
-    calls = tuple(_calls(tenant, rows, spaces, current, proposed, also, name, successors.values()))
-    before = await _observe(rows, spaces, current, also, calls)
-    attached = await _observe(rows, spaces, proposed, also, calls)
-    mapped, live, elsewhere = _mapped_answers(
-        before, attached, successors, source, destination, name
-    )
-    required = {
-        case: rule
-        for case, sources in mapped.items()
-        if (
-            rule := reduce(
-                stricter_agent_tool_rule,
-                (a.rule for _, a in sources),
-                before[case].rule if before[case].reaches(destination) else None,
-            )
-        )
-        is not None
-    }
-    by_source: dict[RowIdentity, list[Case]] = defaultdict(list)
-    for case, answers in mapped.items():
-        for key in dict.fromkeys(_identity(row) for _, answer in answers for row in answer.matches):
-            if successors.get(key) == case.call.tool_name:
-                by_source[key].append(case)
-    cleared: list[StoredAgentToolRule] = []
-    inactive: list[StoredAgentToolRule] = []
-    unmapped: list[UnmappedRule] = []
-    occupied: list[RuleMove] = []
-    groups: dict[tuple[str, uuid.UUID | None, str | None, str], list[StoredAgentToolRule]] = (
-        defaultdict(list)
-    )
-    for row in source_rows:
-        key = _identity(row)
-        if row.rule is None:
-            cleared.append(row)
-        elif key in elsewhere:
-            tool = successors.get(key)
-            occupied.append(
-                RuleMove(
-                    f"{name}/{tool}" if tool is not None else row.tool_key,
-                    (row,),
-                    (),
-                    ResolvedAgentToolRule(rule=row.rule, scope=row.scope),
-                    already_at_destination=False,
-                    target=None,
-                    cases=(),
-                    reason="This rule matches a call that reaches another server.",
-                )
-            )
-        elif key not in live:
-            inactive.append(row)
-        elif key not in successors:
-            rename = renames[key]
-            unmapped.append(UnmappedRule(row, rename.new, rename.say))
-        else:
-            groups[row.agent_id, row.space_id, row.channel_id, f"{name}/{successors[key]}"].append(
-                row
-            )
-
-    # Both indexes omit the endpoint. A planned insert can occupy either key for another insert.
-    space_keys = Counter((s, room, key) for _, s, room, key in groups if s is not None)
-    agent_keys = Counter((a, room, key) for a, _, room, key in groups)
-    proposals: list[Proposal] = []
-    by_agent = {a.id: a.name for a in agents}
-    for (agent, space, room, key), sources in groups.items():
-        relevant = tuple(
-            dict.fromkeys(case for row in sources for case in by_source[_identity(row)])
-        )
-        address = proposed.get(agent, {}).get(name, destination)
-        rule = resolve_call(sources)
-        assert rule is not None
-        target = WriteTarget(
-            agent, by_agent.get(agent, sources[0].agent_name), space, room, key, address, rule
-        )
-        holders, reason = await _preflight(session, tenant, target)
-        if agent in attachments or any(c.agent_id in attachments for c in relevant):
-            reason = "A destination attachment would replace a different server."
-        elif not relevant or any(not attached[case].reaches(destination) for case in relevant):
-            reason = "A call with this source rule cannot reach the proposed destination."
-        elif (space is not None and space_keys[space, room, key] > 1) or agent_keys[
-            agent, room, key
-        ] > 1:
-            reason = reason or "More than one proposed insert would occupy the destination key."
-        elif rule.rule == "allow" and not any(rule in live[_identity(r)] for r in sources):
-            reason = (
-                reason or "The source rule does not grant this permission in any matching call."
-            )
-
-        evidence = {_identity(row) for row in holders}
-        evidence.update(
-            _identity(row)
-            for case in relevant
-            if before[case].reaches(destination)
-            for row in before[case].matches
-        )
-        existing = tuple(row for row in rows if _identity(row) in evidence)
-        already = bool(relevant) and all(
-            before[case].reaches(destination) and before[case].rule == required[case]
-            for case in relevant
-        )
-        proposals.append(Proposal(target, tuple(sources), relevant, existing, already, reason))
-
-    final, rejected, unsafe = await _compare(
-        rows, spaces, current, proposed, also, before, proposals, required, runtime
-    )
-    for agent, case in unsafe.items():
-        attachments[agent] = AttachmentCollision(
-            agent,
-            name,
-            current[agent].get(name),
-            destination,
-            f"Attaching this server would change the effective rule for {case.key}.",
-        )
+    groups, outcomes = _groups(rows, request.source_url, request.destination, request.names)
+    agent_keys = Counter((agent, room, key) for agent, _, room, key in groups)
+    space_keys = Counter((space, room, key) for _, space, room, key in groups if space is not None)
+    holders = Holders({_identity(row): row for row in rows}, defaultdict(list))
+    for row in rows:
+        if same_mcp_url(row.server_url, request.destination_url):
+            tool = current_tool_key(row.tool_key).partition("/")[2]
+            holders.aliases[row.space_id or row.agent_id, row.channel_id, tool].append(row)
+    by_agent = {agent.id: agent.name for agent in inventory.agents}
     moves: list[RuleMove] = []
-    for p in proposals:
-        reason = p.reason or rejected.get(p.target)
-        cases = tuple(
-            CaseEvidence(case, tuple(mapped[case]), before[case], required[case], final[case])
-            for case in p.relevant
+    for placement, sources in groups.items():
+        agent, space, room, key = placement
+        group = Group(
+            placement,
+            tuple(sources),
+            by_agent.get(agent, sources[0].agent_name),
+            request.destination_url,
+            agent_keys[agent, room, key] > 1
+            or (space is not None and space_keys[space, room, key] > 1),
         )
-        target = p.target if reason is None and not p.already else None
-        result = RuleMove(
-            p.target.tool_key,
-            p.sources,
-            p.existing,
-            p.target.rule,
-            p.already,
-            target,
-            cases,
-            reason,
-        )
-        (moves if reason is None else occupied).append(result)
-
-    return SwapReport(
-        tenant,
-        source,
-        destination,
-        tuple(
-            AgentSnapshot(
-                a.id,
-                a.name,
-                a.version,
-                tuple(sorted(n for n, u in current[a.id].items() if same_mcp_url(u, source))),
-                tuple(sorted(n for n, u in current[a.id].items() if same_mcp_url(u, destination))),
+        move = await _preflight(session, request.tenant_id, group, holders)
+        moves.append(move)
+        for row in sources:
+            outcome = outcomes[_identity(row)]
+            status: Status = (
+                "blocked" if move.reason else "already_saved" if move.target is None else "proposed"
             )
-            for a in agents
-        ),
+            outcomes[_identity(row)] = RuleOutcome(row, status, outcome.successor, move.reason)
+    return SwapReport(
+        request.tenant_id,
+        request.source_url,
+        request.destination_url,
+        inventory,
         rows,
+        tuple(outcomes.values()),
         tuple(moves),
-        tuple(occupied),
-        tuple(unmapped),
-        tuple(cleared),
-        tuple(inactive),
-        tuple(attachments.values()),
     )
 
 
@@ -718,24 +341,17 @@ async def read_swap_report(
     tenant_id: uuid.UUID,
     agents: AsyncIterable[BetaManagedAgentsAgent],
     source_url: str,
-    destination_name: str,
-    destination_url: str,
-    destination_tools: frozenset[str],
+    destination: DoorServer,
+    public_url: str,
     names: Table,
-    runtime: Runtime,
 ) -> SwapReport:
-    """Compare saved rules from one snapshot against the proposed bindings and edits."""
-    if not isinstance(cast(object, runtime), Runtime) or not callable(runtime.verdict):
-        raise IncompleteSwapRead(_RUNTIME_REQUIRED)
-    try:
-        HttpUrl(runtime.public_url)
-    except ValidationError:
-        raise IncompleteSwapRead(_RUNTIME_REQUIRED) from None
-    if (
-        not canonical_mcp_url(source_url)
-        or not canonical_mcp_url(destination_url)
-        or same_mcp_url(source_url, destination_url)
-    ):
+    """Read the workspace and saved rules from a dedicated read-only snapshot."""
+    if not isinstance(cast(object, destination), DoorServer):
+        raise ValueError("Choose a configured receiver for the new tool server.")
+    HttpUrl(public_url)
+    HttpUrl(source_url)
+    destination_url = relay_url(public_url, destination.name)
+    if same_mcp_url(source_url, destination_url):
         raise ValueError("Choose two distinct tool server addresses.")
     try:
         inventory = [agent async for agent in agents]
@@ -747,28 +363,21 @@ async def read_swap_report(
         raise IncompleteSwapRead("The agent list returned the same agent twice.")
     if any(not a.id or not is_tenant_agent(a, tenant_id) for a in inventory):
         raise IncompleteSwapRead("The agent list contains an invalid workspace identity.")
+    attachments = _inventory(inventory, source_url, destination_url, destination.name)
 
     bind = session.bind
     reads = async_sessionmaker(bind.engine if isinstance(bind, AsyncConnection) else bind)
     try:
         async with read_only_snapshot(reads) as read_session:
+            tenant = await get_tenant(read_session, tenant_id)
+            if tenant is None or f"{tenant.platform}:{tenant.external_id}" not in (
+                destination.workspaces or ()
+            ):
+                raise IncompleteSwapRead("The receiver is not configured for this workspace.")
             rows = tuple(await list_stored_rules(read_session, tenant_id=tenant_id))
             if any(row.tenant_id != tenant_id for row in rows):
                 raise IncompleteSwapRead("The saved rules belong to more than one workspace.")
-            return await _report(
-                read_session,
-                tenant=tenant_id,
-                agents=sorted(inventory, key=lambda a: a.id),
-                rows=rows,
-                spaces=await load_spaces(read_session, tenant_id),
-                source=source_url,
-                name=destination_name,
-                destination=destination_url,
-                tools=destination_tools,
-                names=names,
-                runtime=runtime,
-            )
-    except ChannelChangeRefused as exc:
-        raise IncompleteSwapRead("An agent returned an invalid tool server binding.") from exc
+            request = Request(tenant_id, source_url, destination, destination_url, names)
+            return await _report(read_session, attachments, rows, request)
     except (SQLAlchemyError, ValidationError) as exc:
         raise IncompleteSwapRead("Couldn't read the saved rules. Try the report again.") from exc
