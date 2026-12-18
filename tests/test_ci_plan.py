@@ -168,14 +168,14 @@ def test_a_migration_runs_the_upgrade_check_and_nothing_else_does() -> None:
     )
 
 
-def test_a_door_change_runs_the_door_and_the_examples_replay() -> None:
+def test_a_door_change_runs_the_door_and_its_importers() -> None:
     for path in (
         "packages/door/daimon_door/_door.py",
         "packages/testing/daimon/testing/door_fixtures/CONTRACT.md",
         "docs/examples/fastmcp_server.py",
     ):
         suites, _ = _tests([path])
-        assert suites == {"door", "door-standalone", "mcp", "lint"}, path
+        assert suites == {"door", "door-standalone", "core", "mcp", "lint"}, path
 
 
 def test_a_journey_file_runs_the_journeys() -> None:

@@ -185,9 +185,8 @@ SUITES: dict[str, tuple[str, ...]] = {
     "notebook-host": (*DAIMON, "notebook-host", "image-notebook-host"),
     "report-host": (*DAIMON, "report-host", "image-report-host"),
     "compute-session": ("compute-session", "image-compute-session", "lint"),
-    # The package (in the workspace and alone, from its wheel), its contract and the example
-    # servers built on it.
-    "door": ("door", "door-standalone", "mcp", "lint"),
+    # Core settings and the MCP tests import the receiver package.
+    "door": ("door", "door-standalone", "core", "mcp", "lint"),
 }
 #: Suites every change runs, whatever its paths. Servers outside this repository are built against
 #: the door's contract and examples, so their replay and the cards' hash test run on every pull
