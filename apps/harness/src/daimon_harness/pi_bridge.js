@@ -28,7 +28,7 @@ export default function (pi) {
   pi.on("before_agent_start", (event) => {
     event.systemPromptOptions.sections.cwd = manifest.cwd;
   });
-  pi.registerCommand("daimon-continue", {
+  pi.registerCommand(manifest.resume, {
     description: "Resume after a tool approval",
     handler: async () =>
       pi.sendMessage({ customType: "daimon-resume", content: CONTINUE, display: false }, { triggerTurn: true }),

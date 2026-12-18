@@ -71,7 +71,6 @@ PI_SETTINGS: dict[str, JsonValue] = {
 
 # Dialog methods pi waits on; the others (notify, status, widgets, titles) need no answer.
 DIALOGS = frozenset({"select", "confirm", "input", "editor"})
-RESUME = "/daimon-continue"  # the bridge's command: continue after the tool results
 
 Effort = Literal["low", "medium", "high"]
 Message = dict[str, JsonValue]
@@ -175,10 +174,13 @@ def pi_models(
     }
 
 
-def bridge_manifest(cwd: Path, tools: Iterable[HarnessTool]) -> dict[str, JsonValue]:
-    """`bridge.json`: the tool workspace pi names in its prompt, and the permitted tools."""
+def bridge_manifest(cwd: Path, tools: Iterable[HarnessTool], resume: str) -> dict[str, JsonValue]:
+    """`bridge.json`: the tool workspace pi names in its prompt, the permitted tools, and the
+    name of the command that continues after the tool results. pi runs a prompt that starts
+    with a command's name as that command, so the name is one no member can type."""
     return {
         "cwd": str(cwd),
+        "resume": resume,
         "tools": [
             {
                 "name": tool.name,
@@ -529,7 +531,7 @@ class PiModelAdapter:
                 )
                 files = pi_files(
                     pi_models(provider, entry, relay.base_url(provider), capability),
-                    bridge_manifest(context.work, granted.values()),
+                    bridge_manifest(context.work, granted.values(), resume),
                     system,
                 )
                 nonlocal session
@@ -580,6 +582,7 @@ class PiModelAdapter:
                     return message_text(last)
 
                 tools["delegate"] = delegate_tool(context, request.workers.max_parallel, worker)
+            resume = f"daimon-continue-{secrets.token_hex(8)}"
             # The history an approval parks with: in memory until pi runs, then pi's file.
             snapshot: list[JsonValue] = history
             session: Path | None = None
@@ -614,7 +617,7 @@ class PiModelAdapter:
                 while not context.inputs.empty():
                     held.append(context.inputs.get_nowait())
                 parts = [part for item in held for part in item.parts]
-                initial = pi_message(parts) if held else cast(Message, {"message": RESUME})
+                initial = pi_message(parts) if held else cast(Message, {"message": f"/{resume}"})
             _, entries = await launch(None, initial, tools, history)
             return entries
         raise AssertionError("unreachable")

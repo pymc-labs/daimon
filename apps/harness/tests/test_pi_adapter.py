@@ -119,7 +119,11 @@ def fake_binary(directory: Path, script: list[JsonValue] | None = None) -> str:
 
 def files_for(base_url: str, tools: list[HarnessTool]) -> dict[str, bytes]:
     models = pi_models(PROVIDER, ENTRY, base_url, CAPABILITY)
-    return pi_files(models, bridge_manifest(Path("/work"), tools), "You are a test agent.")
+    return pi_files(
+        models,
+        bridge_manifest(Path("/work"), tools, "daimon-continue-test"),
+        "You are a test agent.",
+    )
 
 
 @asynccontextmanager

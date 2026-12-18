@@ -502,3 +502,18 @@ async def test_real_pi_never_retries_a_failed_request(tmp_path, monkeypatch, api
     assert of(events, "turn_ended")[0]["outcome"] == "errored", "the failure ends the turn"
     assert len(server.requests) == 1, "nothing is retried"
     assert_one_usage_outcome_each(events)
+
+
+async def test_real_pi_gives_the_model_a_message_that_names_the_bridge_command(
+    tmp_path, monkeypatch
+):
+    """pi runs a prompt that starts with a command's name as that command; a member's text
+    never does, so it reaches the model as written."""
+    binary = real_binary()
+    async with pi_loop(tmp_path, monkeypatch, binary=binary) as (client, server, _):
+        server.script([say("Done")])
+        text = "/daimon-continue with the report"
+        events = stream_events(await client.post("/v0/turns", json=pi_turn(text)))
+    assert of(events, "turn_ended") == [{"outcome": "completed"}], "the turn completes"
+    (request,) = server.requests
+    assert text in json.dumps(request.body), "the model reads the member's text"

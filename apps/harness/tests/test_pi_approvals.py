@@ -149,7 +149,9 @@ async def test_an_approval_outlives_a_restart_and_its_call_runs_once(
     resumed = [json.loads(line) for line in str(starts[1]["session"]).splitlines()]
     (answer,) = [e["message"] for e in resumed if e.get("message", {}).get("role") == "toolResult"]
     assert answer["toolCallId"] == "c1" and answer["isError"] is (decision == "deny")
-    assert prompt["message"] == "/daimon-continue", "pi continues after the result"
+    resume = json.loads(str(starts[1]["bridge"]))["resume"]
+    assert prompt["message"] == f"/{resume}", "pi continues after the result, by the bridge"
+    assert resume != json.loads(str(starts[0]["bridge"]))["resume"], "under a name nobody types"
 
 
 async def test_a_resumed_call_runs_the_arguments_the_bridge_sent(tmp_path, monkeypatch):

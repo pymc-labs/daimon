@@ -60,7 +60,9 @@ async def probe(home: Path) -> None:
     binary = shutil.which(os.environ.get("HARNESS_PI_BINARY", "pi"))
     assert binary is not None, "pinned pi binary required"
     models = pi_models(PROVIDER, ENTRY, PROVIDER.base_url, "probe-capability")
-    files = pi_files(models, bridge_manifest(context.work, []), "You are a probe.")
+    files = pi_files(
+        models, bridge_manifest(context.work, [], "daimon-continue-probe"), "You are a probe."
+    )
     with process_directory(home / "pi", files, PI_UID) as directory:
         pi = await PiProcess.start(
             binary, directory, pi_argv(directory, "probe", "model", None), PI_UID
