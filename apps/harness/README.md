@@ -156,12 +156,20 @@ Its generated request ID is reused by exactly one measured usage or
 which only a late usage (below) may follow.
 The driver can hold unmatched starts as unknown usage if the process crashes.
 Successful model responses must include usage; one event is recorded immediately
-per response. Missing usage fails the turn with `usage_missing`. A failed or
-cancelled request with no measurement emits `usage_unavailable` with its request
-identifier; no zero-token usage is invented. When its provider has a usage lookup
-(OpenRouter's `/generation`), the relay asks it for up to 45 seconds and records the
-measured usage under the same request ID, after `turn_ended` if the turn is over. A hard crash between receiving a
-response and committing usage leaves its request start for host reconciliation. Conversation
+per response. Missing usage fails the turn with `usage_missing`. A request that
+never connected is a zero usage. A failed or cancelled request with no
+measurement emits `usage_unavailable` with its request identifier, its generation
+and an estimate from the bytes sent and received. When its provider has a usage
+lookup (OpenRouter's `/generation`), the relay asks it for up to 45 seconds and
+records the measured usage under the same request ID, after `turn_ended` if the
+turn is over; else it records the estimate, marked `estimated`. A lookup a stop
+cut short is taken up again at the next start, and holds the worker busy until
+then. A request a restart found open closes with the estimate its start recorded.
+An own-key request's cost adds the provider's charge to the gateway's fee.
+`/v0/complete` streams its call and records the same way: a call cut or failed
+after it was sent answers `completed` with no text and its usage, also after a
+restart. A turn's cost limit holds each unmeasured request at the dearest
+measured one. Conversation
 history includes encrypted reasoning items requested for stateless Azure Responses
 continuity ([Azure reference](https://learn.microsoft.com/azure/cognitive-services/openai/quickstart#encrypted-reasoning-items))
 and is committed at successful turn completion. User input and redacted tool
