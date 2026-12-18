@@ -87,14 +87,14 @@ stop.
 
 Picking a model on another provider is the switch. `/model` on Discord, the
 Model shortcut on Slack, the `model` command on Teams and the agent panels all list
-every model your install can run with its price. A pick applies at once, like any
+every model your workspace offers with its price. A pick applies at once, like any
 model change. What the new
 provider can't carry is off there and named after the pick, until you switch
 back. Earlier messages carry over, and so do saved files where the new provider
 keeps a workspace. A refusal names its cause and changes nothing.
 
 <!-- knowledge: web -->
-The web app's model editor and chat header list the same models.
+The web app's model editor, create form and chat header list the same models, grouped by provider, with a search box.
 <!-- /knowledge -->
 
 Asking an agent in chat to move itself or the conversation to another provider
@@ -230,9 +230,9 @@ Every key you set turns its provider on: a tenant whose admin never chose may
 use Anthropic and every provider whose deployment key is set, such as
 `DAIMON_CHANNEL_OPENAI_KEY` or `DAIMON_CHANNEL_GEMINI_KEY`, with or without an
 Anthropic key. A key under another name through `--api-key-env` does not count.
-Self-hosted models are on for a tenant once `daimon selfhosted init` set it up.
-An admin's own list always wins,
-so an admin can narrow it to Anthropic or add what is missing.
+Self-hosted models are on for a tenant once `daimon selfhosted init` set it up,
+and an admin [chooses which](self-hosted-harness.md#choose-the-models-a-workspace-offers).
+An admin's own list wins: it narrows to Anthropic or adds what is missing.
 
 An admin changes the list in chat by asking Daimon and confirming the card.
 On Discord, an operator can do the same from the CLI. Each call checks that

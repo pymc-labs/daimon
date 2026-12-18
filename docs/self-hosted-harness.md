@@ -69,6 +69,25 @@ first message is answered. It ends with one line for each thing left to do.
 | `--allow-insecure-http` | Permit HTTP on internal names and private addresses. |
 | `--packages-note` | A free-text packages note kept with the environment. |
 
+## Choose the models a workspace offers
+
+A tenant offers every model its harness lists until an admin chooses some. An
+admin asks Daimon in chat to set the self-hosted models and confirms the card. An
+operator can set them for a Discord server from the CLI.
+
+<!-- knowledge: web -->
+In the web app, an admin picks them under Providers in the workspace settings,
+from a searchable list of the harness's current models, or turns on All models.
+<!-- /knowledge -->
+
+```bash
+daimon tenants backend-policy apply discord <guild-id> --actor-user <admin-user-id> --snapshot before.json --selfhosted-models 'openrouter/openai/*,local/qwen-coder' --yes
+```
+
+`*` matches any part of an id, and `--selfhosted-models all` offers every model
+again. A model off the list is never shown or picked, and a turn on it is
+refused, even for a pick saved earlier.
+
 ## What a turn reads
 
 1. The tenant's setup, stored by `daimon selfhosted init`: the harness origin,
