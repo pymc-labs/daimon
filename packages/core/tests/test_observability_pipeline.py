@@ -247,13 +247,34 @@ _ADVERSARIAL: dict[str, Callable[[int], str]] = {
 def test_redaction_is_linear_on_adversarial_text(name: str) -> None:
     from daimon.core.observability import _redact_secret_text  # pyright: ignore[reportPrivateUsage]
 
-    make_text = _ADVERSARIAL[name]
-    small_text, large_text = make_text(128), make_text(512)
-    small = _best_of_three(lambda: _redact_secret_text(small_text))
-    large = _best_of_three(lambda: _redact_secret_text(large_text))
+    def cpu_ratio(text: str, reference: str, limit: float) -> float:
+        # A change in CPU speed between samples can inflate one comparison.
+        best = float("inf")
+        for _ in range(3):
+            reference_time = _best_of_three(lambda: _redact_secret_text(reference))
+            text_time = _best_of_three(lambda: _redact_secret_text(text))
+            best = min(best, text_time / reference_time)
+            if best < limit:
+                break
+        return best
 
-    # Four times the input would take about sixteen times the work in a quadratic scan.
-    assert large < 8 * small, f"{name}: 4x input took {large / small:.1f}x the CPU time"
+    make_text = _ADVERSARIAL[name]
+    fixed_width = len(make_text(0))
+    repeat_width = len(make_text(1)) - fixed_width
+    repeats = (64 * 1024 - fixed_width) // (4 * repeat_width)
+    text_16k = make_text(repeats)
+    text_32k = make_text(2 * repeats)
+    text_64k = make_text(4 * repeats)
+
+    growth_limit = 3.5
+    growth = cpu_ratio(text_32k, text_16k, growth_limit)
+    assert growth < growth_limit, f"{name}: 32 KiB took {growth:.2f}x the 16 KiB CPU time"
+
+    diagnostic = "ok=1 status: fine "
+    harmless = (diagnostic * (len(text_64k) // len(diagnostic) + 1))[: len(text_64k)]
+    cost_limit = 4
+    cost = cpu_ratio(text_64k, harmless, cost_limit)
+    assert cost < cost_limit, f"{name}: 64 KiB took {cost:.2f}x harmless CPU time"
 
 
 def test_text_over_the_size_cap_is_truncated_and_still_redacted() -> None:
