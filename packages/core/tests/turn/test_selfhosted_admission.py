@@ -193,29 +193,29 @@ async def test_bound_responder_is_an_exact_id_never_a_name(db_session, db_sessio
 async def test_agent_selected_selfhosted_is_refused_before_anthropic(
     db_session, db_session_factory, monkeypatch, agent_backends
 ):
-    from uuid import uuid4
-
+    """A record agent's stored self-hosted choice the tenant's offer cannot run (here a
+    legacy one with no model) is refused at its preference, never reaching Anthropic."""
+    from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.stores import agent_backends as preferences
 
     monkeypatch.delenv("DAIMON_ANTHROPIC__API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
     await make_tenant_config(
         db_session, tenant=tenant, agent_name="daimon", environment_name="default"
     )
-    from sqlalchemy import text
-
-    # Model an invalid legacy row inside this test's isolated DDL schema.
-    await db_session.execute(
-        text(
-            "ALTER TABLE agent_backend_revision DROP CONSTRAINT ck_agent_backend_provider,"
-            " DROP CONSTRAINT ck_agent_backend_environment"
-        )
+    await set_funding_mode(db_session, tenant_id=tenant.id, funding_mode="operator_funded")
+    await db_session.commit()
+    authorized = scope(str(tenant.id), str(account.id))
+    agent = await SelfHostedAgents(db_session_factory).create(authorized, agent_spec(), key="agent")
+    await SelfHostedEnvironments(db_session_factory).create(
+        authorized, environment_spec(), key="env"
     )
     await preferences.put_revision(
         db_session,
         tenant_id=tenant.id,
-        agent_id=uuid4(),
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent.ref.id),
         local=1,
         backend=LOOP.provider,
         digest="legacy",
@@ -229,7 +229,7 @@ async def test_agent_selected_selfhosted_is_refused_before_anthropic(
         channel_backends=True,
         agent_backends=agent_backends,
     )
-    with pytest.raises(AdmissionDenied, match="backend_unsupported"):
+    with pytest.raises(AdmissionDenied, match="backend_unsupported") as refused:
         await admit(
             deps,
             origin="chat",
@@ -240,6 +240,7 @@ async def test_agent_selected_selfhosted_is_refused_before_anthropic(
             channel_id="channel",
             now=datetime.now(UTC),
         )
+    assert refused.value.cause == "agent_backend"
     await drain_outcomes()
 
 
