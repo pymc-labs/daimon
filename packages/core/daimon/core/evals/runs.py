@@ -44,6 +44,7 @@ from daimon.core.evals.service import (
     EvalService,
 )
 from daimon.core.evals.validate import suite_problems
+from daimon.core.pricing import ProviderPrice
 from daimon.core.stores import eval_runs, eval_target_logins
 from daimon.core.stores import evals as store
 from pydantic import BaseModel, ConfigDict, Field
@@ -159,14 +160,15 @@ class RunService:
             arms.append(Arm.model_validate(row.document))
         if not any(a.kind == "live" and a.live is not None for a in arms):
             raise EvalRefused("Pick at least one arm to run.")
-        harness = {a.live.model for a in arms if a.live is not None and a.live.backend == "harness"}
-        if harness:
+        models = {a.live.model for a in arms if a.live is not None and a.live.backend == "harness"}
+        harness: dict[str, ProviderPrice] = {}
+        if models:
             tenant = await eval_tenant(self._sessions)
-            harness = {
-                model
-                for model in harness
-                if await harness_price(session, tenant, model, settings=self._settings) is not None
-            }
+            for model in models:
+                if (
+                    found := await harness_price(session, tenant, model, settings=self._settings)
+                ) is not None:
+                    harness[model] = found  # fmt: skip
         if any(a.live is not None and not priced(a.live, harness) for a in arms):
             raise EvalRefused("An arm's model has no known price, so a cap can't hold it. "
                               "Pick another model.")  # fmt: skip
@@ -199,7 +201,7 @@ class RunService:
             [c for _, c in cases], arms, draft.repeats, [offered[j] for j in draft.judge_ids],
             prior=prior, simulator_model=settings.simulator_model,
             sandbox_rate_usd_per_hour=float(settings.sandbox_rate_usd_per_hour), at=self._clock(),
-            markup=float(self._settings.billing.markup),
+            markup=float(self._settings.billing.markup), harness=harness,
         )  # fmt: skip
         return _Plan(
             suite=suite, version=number, cases=cases, arms=arms,
