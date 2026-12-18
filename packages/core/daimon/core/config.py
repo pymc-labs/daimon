@@ -2787,12 +2787,14 @@ class DoorServer(SignedIdentityServer):
             raise ValueError("invalid door URL") from None
         valid_url = (
             parts.scheme == "https"
-            and bool(parts.hostname and parts.path and remote.host and remote.path != "/")
+            and bool(parts.hostname and parts.path and remote.host)
             and (port is None or 1 <= port <= 65535)
             and parts.username is None
             and parts.password is None
             and not any(char in self.url for char in ("\\", "?", "#"))
-            and not any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in self.url)
+            and not any(
+                char.isspace() or ord(char) < 32 or 127 <= ord(char) <= 159 for char in self.url
+            )
         )
         if not valid_url:
             raise ValueError("invalid door URL")
@@ -4007,7 +4009,7 @@ class Settings(BaseSettings):
         super().__setattr__(name, value)
 
     def __delattr__(self, name: str) -> None:
-        if name == "mcp_identity" and self.mcp_identity.door_names:
+        if name == "mcp_identity":
             raise ValueError("door membership requires fresh settings")
         super().__delattr__(name)
 

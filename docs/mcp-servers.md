@@ -106,6 +106,8 @@ excluded from ordinary server listings and their relay route returns an empty
 503 response. The public settings dump omits doors, so do not use that dump as
 a backup of a mixed deployment configuration.
 
+Ordinary JSON decoding keeps the last duplicate member and validation sees only the effective input.
+
 <p>Registering a door does not yet prevent another connection, including one under a different name, from sending its address an operator bearer, a signed identity, a personal, session, agent or watch token, a pasted token, OAuth codes, verifiers, refresh tokens or client secrets, requester and conversation details, wake links, message text, prompts, tool arguments or workflow and poll data.</p>
 <p>Do not register a door on a real deployment until outbound information protection and the private registration comparison have both passed.</p>
 

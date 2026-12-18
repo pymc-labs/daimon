@@ -1460,15 +1460,7 @@ def test_overridden_identity_sources_keep_the_effective_empty_list(
 
 
 def _declared_door() -> DoorServer:
-    return DoorServer(
-        name="orchard-ledger",
-        url="https://orchard.example/mcp",
-        issuer="daimon",
-        audience="orchard-ledger",
-        workspaces=["discord:1"],
-        agents=["Orchard"],
-        door={"tools": []},
-    )
+    return DoorServer.model_validate({**_door_input(), "agents": ["Orchard"]})
 
 
 def _door_input() -> dict[str, object]:
@@ -1518,6 +1510,7 @@ def test_declared_door_partitions_with_original_order_and_revalidation(
         ({"name": "daimon-actions"}, "name"),
         ({"audience": "billing"}, "audience"),
         ({"url": "https://orchard.example/mcp?"}, "URL"),
+        ({"url": "https://orchard.example/\u0081"}, "URL"),
         ({"workspaces": ["discord:1", "discord:1"]}, "workspace"),
         ({"workspaces": ["unknown:1"]}, "workspace"),
         ({"issuer": " "}, "audience"),
@@ -1550,6 +1543,13 @@ def test_declared_door_refuses_ordinary_audience_collision_in_either_order() -> 
     for items in ([ordinary, _door_input()], [_door_input(), ordinary]):
         with pytest.raises(ValidationError, match="invalid door audience"):
             McpIdentitySettings.model_validate({"servers": items})
+
+
+def test_declared_door_accepts_a_bare_root_path() -> None:
+    identity = McpIdentitySettings.model_validate(
+        {"servers": [{**_door_input(), "url": "https://orchard.example/"}]}
+    )
+    assert identity.doors[0].url == "https://orchard.example/"
 
 
 def test_an_ordinary_signed_entry_may_share_the_door_address_under_another_name() -> None:
@@ -1661,3 +1661,16 @@ def test_identity_reassignment_cannot_change_live_door_membership() -> None:
     with pytest.raises(ValueError, match="fresh settings"):
         del settings.mcp_identity
     assert settings.mcp_identity.door_names == frozenset({"orchard-ledger"})
+
+
+def test_deleting_empty_identity_cannot_introduce_a_door() -> None:
+    settings = Settings(
+        _env_file=None,
+        database=DatabaseSettings(url="postgresql+asyncpg://u:p@h:5432/d"),
+        mcp_identity=McpIdentitySettings(),
+    )
+    with pytest.raises(ValueError, match="fresh settings"):
+        del settings.mcp_identity
+    with pytest.raises(ValueError, match="fresh settings"):
+        settings.mcp_identity = McpIdentitySettings(servers=[_declared_door()])
+    assert settings.mcp_identity.door_names == frozenset()
