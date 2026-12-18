@@ -70,6 +70,9 @@ def segment(value: str) -> str:
 
 # The wire name of a capability, where mux names it otherwise.
 MUX_CAPABILITY = {"workers": "multiagent"}
+# How far before the persisted cursor a fresh driver starts reading, in events. The read
+# widens until it holds the end of a turn: the turn after it is the only one still open.
+REPLAY_WINDOW = 1_000
 
 
 def refusal(parts: Iterable[wire.Part], missing: Iterable[str]) -> UnsupportedCapability:
@@ -184,6 +187,11 @@ class SelfHostedEvents:
             raise ValueError("invalid turn limits")
         self._model, self._max_tool_calls, self._deadline_s = model, max_tool_calls, deadline_s
         self._history: dict[ResourceRef, dict[int, wire.Event]] = {}
+        # The seq a fresh read started after: earlier turns had ended and were persisted.
+        self._floor: dict[ResourceRef, int] = {}
+        # Each request's newest observation, and the turns that have one.
+        self._observed: dict[ResourceRef, dict[str, UsageObservation]] = {}
+        self._metered: dict[ResourceRef, set[str]] = {}
         self._sends: dict[tuple[ResourceRef, str], tuple[str, SendReceipt]] = {}
         self._locks: dict[ResourceRef, asyncio.Lock] = {}
         self._intents: dict[tuple[ResourceRef, str], str] = {}
@@ -214,27 +222,26 @@ class SelfHostedEvents:
         previous = history.get(raw.seq)
         if previous is not None and previous != raw:
             raise ContinuityLost(ref.id, ("harness changed a committed event",))
-        if raw.type == "usage":
+        if raw.type in ("usage", "model_request_started") or (
+            raw.type == "error" and raw.data.get("kind") in ("usage_unavailable", "usage_missing")
+        ):
             observation = usage(raw, ref)
-            for old in history.values():
-                if old.seq != raw.seq and old.type == "usage":
-                    prior = usage(old, ref)
-                    if prior.id == observation.id:
-                        if prior.model_dump(
-                            exclude={"observed_at", "native_meter"}
-                        ) == observation.model_dump(exclude={"observed_at", "native_meter"}):
-                            # Keep the raw seq for continuity, but deliver and
-                            # account for this logical model response only once.
-                            history[raw.seq] = raw
-                            return None
-                        raise ProviderError(
-                            "upstream", retryable=False, native_code="duplicate_usage"
-                        )
+            observed = self._observed.setdefault(ref, {})
+            prior = observed.get(observation.id)
+            if raw.type == "usage" and prior is not None and prior.completeness == "measured":
+                same = {"observed_at", "native_meter"}
+                if prior.model_dump(exclude=same) != observation.model_dump(exclude=same):
+                    raise ProviderError("upstream", retryable=False, native_code="duplicate_usage")
+                # Keep the raw seq for continuity, but deliver and account for this
+                # logical model response only once.
+                history[raw.seq] = raw
+                return None
+            if prior is None or observation.revision > prior.revision:
+                observed[observation.id] = observation
+            self._metered.setdefault(ref, set()).add(raw.turn_id)
         normalized = normalize(raw, ref)
         history[raw.seq] = raw
-        if raw.type == "turn_ended" and not any(
-            observation.turn_id == raw.turn_id for observation in self.observations(ref)
-        ):
+        if raw.type == "turn_ended" and raw.turn_id not in self._metered.get(ref, set()):
             self.unresolved_turns.setdefault(ref, set()).add(raw.turn_id)
             payload = TurnEndedPayload(
                 root_turn_id=raw.turn_id,
@@ -257,7 +264,7 @@ class SelfHostedEvents:
             persisted,
             self._high_water.get(session, 0),
             self._stream_cursors.get(session, 0),
-            max(self._history.get(session, {}), default=0),
+            next(reversed(self._history.get(session, {})), 0),
         )
         if not 0 <= value <= 2**53:
             raise ValueError("invalid session high-water")
@@ -278,36 +285,34 @@ class SelfHostedEvents:
             raise ContinuityLost(binding.id, ("environment changed since session creation",))
         self._c.check_environment(environment)
         after = await self.cursor(ref)
-        replay_after = max(self._history.get(ref, {}), default=0)
-        query = {"after_seq": after}
-        if replay_after < after:
-            query["replay_after_seq"] = replay_after
-        raw = await self._c.transport.request(
-            "GET",
-            f"/v0/sessions/{segment(ref.id)}/events?{urlencode(query)}",
-            session_id=ref.id,
-            after_seq=after,
-            deadline=deadline,
-        )
-        try:
-            response = wire.EventsResponse.model_validate(raw)
-        except ValidationError:
-            raise ProviderError(
-                "upstream", retryable=False, native_code="malformed_replay"
-            ) from None
-        if len(response.events) > 100_000:
-            raise ProviderError("upstream", retryable=False, native_code="replay_limit")
+        if ref in self._floor:
+            start = next(reversed(self._history.get(ref, {})), self._floor[ref])
+            response = await self._read(ref, after, start, deadline)
+        else:
+            # Everything up to the cursor is persisted; only the turn open across it
+            # needs its earlier events, so read back to the end of the turn before it.
+            window = REPLAY_WINDOW
+            while True:
+                start = max(0, after - window)
+                response = await self._read(ref, after, start, deadline)
+                ends = [e.seq for e in response.events if e.type == "turn_ended" and e.seq <= after]
+                if ends or start == 0:
+                    break
+                window *= 4
+            self._floor[ref] = max(ends, default=0)
         result: list[Event] = []
         last = -1
         for event in response.events:
             if event.seq <= last:
                 raise ProviderError("upstream", retryable=False, native_code="unordered_replay")
+            last = event.seq
+            if event.seq <= self._floor[ref]:
+                continue
             if event.seq not in self._history.get(ref, {}):
                 if remembered := self._remember(ref, event):
                     result.append(remembered)
             elif self._history[ref][event.seq] != event:
                 raise ContinuityLost(ref.id, ("harness changed a committed event",))
-            last = event.seq
         result = list(self._normalized.get(ref, {}).values())
         pending = {
             receipt.turn_id
@@ -316,6 +321,27 @@ class SelfHostedEvents:
         }
         ended = {event.turn_id for event in result if event.type == "session.turn_ended"}
         return tuple(result), response.complete and pending.issubset(ended)
+
+    async def _read(
+        self, ref: ResourceRef, after: int, start: int, deadline: datetime | None
+    ) -> wire.EventsResponse:
+        """The session's events after `start`, fenced at `after`."""
+        query = {"after_seq": after}
+        if start < after:
+            query["replay_after_seq"] = start
+        raw = await self._c.transport.request(
+            "GET",
+            f"/v0/sessions/{segment(ref.id)}/events?{urlencode(query)}",
+            session_id=ref.id,
+            after_seq=after,
+            deadline=deadline,
+        )
+        try:
+            return wire.EventsResponse.model_validate(raw)
+        except ValidationError:
+            raise ProviderError(
+                "upstream", retryable=False, native_code="malformed_replay"
+            ) from None
 
     @staticmethod
     def projection(ref: ResourceRef, events: Sequence[Event], complete: bool) -> ProjectionSnapshot:
@@ -990,17 +1016,8 @@ class SelfHostedEvents:
         )
 
     def observations(self, session: ResourceRef) -> tuple[UsageObservation, ...]:
-        observations: dict[str, UsageObservation] = {}
-        for event in sorted(self._history.get(session, {}).values(), key=lambda event: event.seq):
-            if event.type in ("usage", "model_request_started") or (
-                event.type == "error"
-                and event.data.get("kind") in ("usage_unavailable", "usage_missing")
-            ):
-                observation = usage(event, session)
-                previous = observations.get(observation.id)
-                if previous is None or observation.revision > previous.revision:
-                    observations[observation.id] = observation
-        return tuple(observations.values())
+        """Each request's newest observation among the events read."""
+        return tuple(self._observed.get(session, {}).values())
 
     async def aclose(self) -> None:
         """Polling holds no outstanding connection between calls."""

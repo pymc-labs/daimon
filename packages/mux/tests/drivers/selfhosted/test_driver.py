@@ -98,12 +98,12 @@ class Harness:
         if path.endswith("/events"):
             session_id = path.split("/")[-2]
             values = [event for event in self.events if event["session_id"] == session_id]
+            after = int(query.get("after_seq", 0))
+            start = min(after, int(query.get("replay_after_seq", after)))
             return httpx.Response(
                 200,
                 json={
-                    "events": [
-                        event for event in values if event["seq"] > int(query.get("after_seq", 0))
-                    ],
+                    "events": [event for event in values if event["seq"] > start],
                     "complete": not values or values[-1]["type"] == "turn_ended",
                 },
             )
@@ -409,6 +409,54 @@ async def test_cancel_wait_and_foreign_scope_refusal():
         foreign = SCOPE.model_copy(update={"tenant_id": "other"})
         with pytest.raises(ScopeViolation):
             await driver.events.reconcile(foreign, session.ref)
+
+
+@pytest.mark.parametrize("open_turn", [False, True])
+async def test_a_fresh_driver_reads_back_only_to_the_turn_open_at_the_persisted_cursor(open_turn):
+    """A driver built per turn never replays a long session from its start, and still
+    reads the whole of a long turn that is open across the persisted cursor."""
+    fake, starts = Harness(), []
+
+    def handle(request):
+        if request.url.path.endswith("/events"):
+            params = request.url.params
+            starts.append(int(params.get("replay_after_seq", params["after_seq"])))
+        return fake.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        _, session = await setup(client, fake)
+
+        def journal(turn_id, deltas, ended=True):
+            fake.request = {"session_id": session.ref.id, "turn_id": turn_id}
+            fake.emit("status_running", {})
+            usage = dict(input_tokens=1, cached_input_tokens=0, output_tokens=1)
+            fake.emit("usage", dict(request_id=turn_id, model="m", reasoning_tokens=0, **usage))
+            for _ in range(deltas):
+                fake.emit("agent_message_delta", {"text": "x"})
+            if ended:
+                fake.finish()
+
+        for n in range(2):
+            journal(f"old-{n}", 1200)
+        journal("open", 2500, ended=not open_turn)
+        cursor = len(fake.events)
+
+        async def high_water(ref):
+            return cursor
+
+        driver, _ = await setup(client, fake, high_water=high_water)
+        if not open_turn:
+            journal("next", 3)
+        events, _ = await driver.events.replay(SCOPE, session.ref)
+        expected = "open" if open_turn else "next"
+        assert min(starts) > 0, "a fresh driver must not replay the session from its start"
+        assert {event.turn_id for event in events} == {expected}, "only the open turn is read"
+        assert events[0].type == "session.status_running", "the open turn is read from its start"
+        snapshot = driver.events.projection(session.ref, events, False)
+        if open_turn:
+            assert snapshot.active_root_turn == "open", "the open turn stays active"
+        else:
+            assert events[-1].payload["outcome"] == "completed", "its usage is still seen"
 
 
 async def test_unmetered_completion_is_retained_unresolved_and_next_turn_works():
