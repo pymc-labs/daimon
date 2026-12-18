@@ -50,6 +50,7 @@ from daimon.core.connections.model import (
     tool_permission,
 )
 from daimon.core.connections.personal_route import NOT_SET_UP_TEXT
+from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.github_credentials import decrypt_token
 from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.ma_identity import derive_agent_uuid
@@ -91,10 +92,13 @@ _NAME_TAKEN: Final = (
 def toolset_config(conn: ConnectionRow, tools: list[ConnectionToolRow]) -> McpToolsetConfig:
     """What an agent's setup says about each tool of the connection. Everything is off by
     default; only a reviewed tool the changes setting allows is on, and it asks first when
-    that setting says so. A paused connection turns on nothing."""
+    that setting says so. The agent's own server reads the tool in a wording Daimon does not
+    see, so a tool is on only while every wording of it is approved. A paused connection turns
+    on nothing."""
+    unapproved = {t.name for t in tools if t.state != "approved" or t.kind is None}
     configs: list[BetaManagedAgentsMCPToolConfigParams] = []
-    for tool in tools if not conn.paused else ():
-        if tool.state != "approved" or tool.kind is None:
+    for tool in {t.name: t for t in tools}.values() if not conn.paused else ():
+        if tool.name in unapproved or tool.name == INSTRUCTIONS or tool.kind is None:
             continue
         permission = tool_permission(conn.changes, tool.kind)
         if permission == "auto":

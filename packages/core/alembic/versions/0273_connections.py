@@ -2,9 +2,10 @@
 
 `connections` is one server (its sign-in kind, its stored key, the changes people may make
 through it); `connection_shares` says who reaches a connection or an agent, and waits for an
-admin's approval; `connection_tools` and `connection_skills` hold what a server lists, each
-with a digest so a changed one goes back to waiting; `connection_agents` records the agents
-a connection was given to; `connection_requests` holds the decisions admins are asked for.
+admin's approval; `connection_tools` (one row per wording of a tool) and `connection_skills`
+hold what a server lists, each with a digest so a changed one goes back to waiting;
+`connection_agents` records the agents a connection was given to; `connection_requests` holds
+the decisions admins are asked for.
 The credential form gains the `connection_key` and `connection_sign_in` kinds. Contract only for
 the replaced check on `credential_requests.kind`: it accepts every kind the release still
 running writes.
@@ -158,7 +159,8 @@ def upgrade() -> None:
         sa.Column("snapshot", postgresql.JSONB(), nullable=False),
         sa.Column("reviewed_by", _UUID, nullable=True),
         sa.Column("reviewed_at", sa.DateTime(timezone=True), nullable=True),
-        sa.PrimaryKeyConstraint("connection_id", "name", name="pk_connection_tools"),
+        _now("noted_at"),
+        sa.PrimaryKeyConstraint("connection_id", "name", "digest", name="pk_connection_tools"),
         tenant_key,
         _connection("connection_tools"),
         _account("connection_tools", "reviewed_by"),

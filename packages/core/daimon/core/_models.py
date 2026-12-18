@@ -8372,13 +8372,14 @@ class ConnectionShare(Base):
 
 
 class ConnectionTool(Base):
-    """A tool a connection lists, as an admin reviews it. `digest` hashes its name,
-    description and input schema: a new digest sends it back to `waiting`. `suggested` is
-    what the server's own hints say; `kind` is what the admin decided."""
+    """One wording of a tool a connection lists, as an admin reviews it. `digest` hashes its
+    name, description and input schema: each wording is reviewed once, and a new one waits.
+    `suggested` is what the server's own hints say; `kind` is what the admin decided, the same
+    on every wording of the tool."""
 
     __tablename__ = "connection_tools"
     __table_args__ = (
-        PrimaryKeyConstraint("connection_id", "name", name="pk_connection_tools"),
+        PrimaryKeyConstraint("connection_id", "name", "digest", name="pk_connection_tools"),
         _one_of("suggested", ("read", "change"), "connection_tools"),
         _one_of("kind", ("read", "change"), "connection_tools", nullable=True),
         _one_of("state", ("waiting", "approved", "off"), "connection_tools"),
@@ -8399,6 +8400,7 @@ class ConnectionTool(Base):
     snapshot: Mapped[dict[str, Any]] = mapped_column(JSONB)
     reviewed_by: Mapped[AccountSetNull]
     reviewed_at: Mapped[datetime | None]
+    noted_at: Mapped[TsNow]
 
 
 class ConnectionSkill(Base):

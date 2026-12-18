@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from typing import get_args
@@ -28,6 +29,7 @@ from daimon.core.connections.model import (
     tool_permission,
 )
 from daimon.core.connections.requests import ConnectionStatus, status
+from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.connections.signing import DirectCallRefused, direct_claims
 from daimon.core.connections.upstream import NeedsSignIn, Refused, plan_upstream
 from daimon.core.ma_identity import derive_agent_uuid
@@ -139,20 +141,27 @@ def _usable_tools(
     rows: list[ConnectionToolRow],
     offered: list[Offered] | NeedsSignIn | Refused,
 ) -> list[ConnectionToolRow]:
-    """The tool rows someone who does not manage the connection may see: those offered now,
-    or, where the server was not asked, those approved as last noted and not held to reads."""
+    """The tool rows someone who does not manage the connection may see: the wordings offered
+    to them now, or, where the server was not asked, each tool approved and not held to reads,
+    without its description where it has more than one wording (another person's wording is
+    not theirs to read)."""
     if isinstance(offered, list):
-        names = {tool.name for tool in offered}
-        return [row for row in rows if row.name in names]
+        worded = {(tool.name, tool.digest) for tool in offered}
+        return [row for row in rows if (row.name, row.digest) in worded]
     if conn.paused:
         return []
-    return [
-        row
-        for row in rows
-        if row.state == "approved"
-        and row.kind is not None
-        and tool_permission(conn.changes, row.kind) != "disabled"
-    ]
+    wordings = Counter(row.name for row in rows)
+    usable: dict[str, ConnectionToolRow] = {}
+    for row in rows:
+        if (
+            row.state == "approved"
+            and row.name != INSTRUCTIONS
+            and row.kind is not None
+            and tool_permission(conn.changes, row.kind) != "disabled"
+        ):
+            one = wordings[row.name] == 1
+            usable.setdefault(row.name, row if one else row.model_copy(update={"snapshot": {}}))
+    return list(usable.values())
 
 
 def _usable_skills(

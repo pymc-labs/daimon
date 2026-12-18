@@ -101,6 +101,7 @@ def _row(tool: dict[str, JsonValue], state: ToolState, kind: ToolKind | None) ->
         snapshot={},
         reviewed_by=None,
         reviewed_at=NOW if state != "waiting" else None,
+        noted_at=NOW,
     )
 
 

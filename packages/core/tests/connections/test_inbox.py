@@ -28,7 +28,7 @@ async def test_open_requests_come_oldest_first_with_what_a_decision_needs(world:
     async with world.deps.sessions.begin() as session:
         await store.note_tools(
             session, tenant_id=conn.tenant_id, connection_id=conn.id,
-            listed=[ToolNote("look", "d", "read", {}), ToolNote("edit", "d", "change", {})],
+            listed=[ToolNote("look", "d-look", "read", {}), ToolNote("edit", "d-edit", "change", {})],
         )  # fmt: skip
     first = await requests.share(
         world.deps, world.member, conn.id, audience="space", space_id=space
@@ -38,7 +38,7 @@ async def test_open_requests_come_oldest_first_with_what_a_decision_needs(world:
     async with world.deps.sessions.begin() as session:
         tools = await queue.open_request(
             session, tenant_id=conn.tenant_id, kind="tools", connection_id=conn.id,
-            payload={"tools": {"edit": "d", "gone": "d"}}, requested_by=None,
+            payload={"tools": {"d-edit": "edit", "d-gone": "gone"}}, requested_by=None,
         )  # fmt: skip
 
     waiting = await inbox.open_requests(world.deps.sessions, world.tenant_id)

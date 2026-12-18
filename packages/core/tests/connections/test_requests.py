@@ -133,11 +133,11 @@ async def test_only_the_first_share_approves_tools_and_only_those_it_named(world
     assert isinstance(decided, Decided) and decided.request.share_id is not None
     assert await _tools(world, conn) == {
         "look": ("approved", "read"),
-        "edit": ("waiting", None),
-    }, "a tool that changed after the request was named stays waiting"
+        "edit": ("waiting", "change"),
+    }, "a wording that came after the request was named stays waiting"
     async with world.deps.sessions() as session:
         asks = await queue.list_open(session, tenant_id=conn.tenant_id)
-    assert [r.payload for r in asks if r.kind == "tools"] == [{"tools": {"edit": "d-edit-2"}}], (
+    assert [r.payload for r in asks if r.kind == "tools"] == [{"tools": {"d-edit-2": "edit"}}], (
         "and gets a request of its own"
     )
 
@@ -146,7 +146,7 @@ async def test_only_the_first_share_approves_tools_and_only_those_it_named(world
     )
     again = await requests.share(world.deps, world.admin, conn.id, audience="everyone")
     assert isinstance(again, Done) and again.text == "Shared.", "after a review, no share approves"
-    assert (await _tools(world, conn))["edit"] == ("waiting", None)
+    assert (await _tools(world, conn))["edit"] == ("waiting", "change")
 
 
 async def test_an_admins_own_first_share_says_which_tools_it_approved(world: World) -> None:
@@ -454,6 +454,7 @@ def test_status_is_paused_then_waiting_then_review_then_ready() -> None:
             "snapshot": {},
             "reviewed_by": None,
             "reviewed_at": None,
+            "noted_at": NOW,
         }
     )
     pending, approved = share("pending"), share("approved")
@@ -506,7 +507,7 @@ async def test_an_approval_covers_only_what_its_card_showed(world: World) -> Non
     async with world.deps.sessions.begin() as session:
         stale = await queue.open_request(
             session, tenant_id=conn.tenant_id, kind="tools", connection_id=conn.id,
-            payload={"tools": {"look": "stale", "edit": digest(tool("edit", "v2"))}},
+            payload={"tools": {"stale": "look", digest(tool("edit", "v2")): "edit"}},
             requested_by=None,
         )  # fmt: skip
     decided = await requests.decide(world.deps, world.admin, stale.id, approve=True)

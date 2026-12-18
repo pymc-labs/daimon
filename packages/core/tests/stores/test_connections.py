@@ -87,7 +87,7 @@ async def test_a_share_asked_twice_is_one_row_approved_once(db_session: AsyncSes
     assert [s.id for s in await store.list_shares(db_session, tenant_id=tenant.id)] == [first.id]
 
 
-async def test_a_changed_tool_waits_again_and_an_unchanged_one_keeps_its_decision(
+async def test_a_new_wording_waits_and_a_known_one_keeps_its_decision(
     db_session: AsyncSession,
 ) -> None:
     tenant = await make_tenant(db_session)
@@ -98,26 +98,40 @@ async def test_a_changed_tool_waits_again_and_an_unchanged_one_keeps_its_decisio
     def note(name: str, digest: str) -> ToolNote:
         return ToolNote(name, digest, "read", {"description": name})
 
+    def of(tools: list[store.ConnectionToolRow], name: str) -> dict[str, tuple[str, str | None]]:
+        return {t.digest: (t.state, t.kind) for t in tools if t.name == name}
+
     assert await store.note_tools(
         db_session, **ids, listed=[note("find", "a"), note("save", "a")]
     ) == ["find", "save"], "both are new"
     for name in ("find", "save"):
         await store.set_tool(
-            db_session, **ids, name=name, state="approved", kind="read", by=admin.id, now=NOW
+            db_session, **ids, name=name, state="approved", kind="change", by=admin.id, now=NOW
         )
     assert await store.note_tools(
         db_session, **ids, listed=[note("find", "a"), note("save", "b")]
-    ) == ["save"], "only the changed tool waits again"
-    tools = {t.name: t for t in await store.list_tools(db_session, **ids)}
-    assert (tools["find"].state, tools["find"].kind) == ("approved", "read")
-    assert (tools["save"].state, tools["save"].kind) == ("waiting", None)
+    ) == ["save"], "only the new wording waits"
+    assert await store.note_tools(db_session, **ids, listed=[note("save", "a")]) == []
+    tools = await store.list_tools(db_session, **ids)
+    assert of(tools, "find") == {"a": ("approved", "change")}
+    assert of(tools, "save") == {"a": ("approved", "change"), "b": ("waiting", "change")}, (
+        "the approved wording stays; the new one takes the tool's kind"
+    )
 
     await store.set_tool(
-        db_session, **ids, name="find", state="off", kind=None, by=admin.id, now=NOW
+        db_session, **ids, name="save", state="off", kind=None, by=admin.id, now=NOW
     )
-    assert await store.note_tools(db_session, **ids, listed=[note("find", "c")]) == []
-    off = {t.name: t for t in await store.list_tools(db_session, **ids)}["find"]
-    assert (off.state, off.digest, off.reviewed_by) == ("off", "c", admin.id), "off stays off"
+    assert await store.note_tools(db_session, **ids, listed=[note("save", "c")]) == []
+    assert set(of(await store.list_tools(db_session, **ids), "save").values()) == {("off", None)}, (
+        "off turns every wording off, and a new one arrives off"
+    )
+
+    for n in range(store.WORDINGS + 2):
+        await store.note_tools(db_session, **ids, listed=[note("find", f"f{n}")])
+    kept = of(await store.list_tools(db_session, **ids), "find")
+    assert len(kept) == store.WORDINGS and kept["a"] == ("approved", "change"), (
+        "a tool keeps at most WORDINGS wordings, the waiting ones going first"
+    )
 
     with pytest.raises(Exception, match="ck_connection_tools_approved_kind"):
         async with db_session.begin_nested():

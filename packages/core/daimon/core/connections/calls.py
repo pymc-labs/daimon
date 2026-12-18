@@ -406,9 +406,10 @@ async def _used[T](
 async def _listed(
     deps: CallDeps, person: Person, reach: Reach, *, patient: bool = False
 ) -> tuple[review.Listed, ...]:
-    """The server's tools as listed for this person: from the cache, else asked and noted
-    for review. Raises `_Stop` where the server cannot be reached. A call is `patient`: it
-    waits as long as the call itself may, whatever a listing just found."""
+    """The server's tools as listed for this person, with its instructions
+    (`review.with_instructions`): from the cache, else asked and noted for review. Raises
+    `_Stop` where the server cannot be reached. A call is `patient`: it waits as long as the
+    call itself may, whatever a listing just found."""
     conn = reach.connection
     plan = await plan_upstream(deps.upstream, person, conn)
     if isinstance(plan, NeedsSignIn | Refused):
@@ -429,7 +430,9 @@ async def _listed(
             )
             if isinstance(opened, NeedsSignIn | Refused):
                 raise _unreached(opened)
-            listed = review.one_per_name(await opened.list_tools())
+            listed = review.with_instructions(
+                review.one_per_name(await opened.list_tools()), opened.instructions
+            )
     except McpCallError as err:
         if not patient and _is_down(err):
             deps.failed.note(asker)
@@ -476,6 +479,18 @@ async def list_tools(
             return NeedsSignIn(stop.sign_in)
         return Refused(stop.text)
     return review.offered(reach, listed, await _tool_rows(deps, reach.connection))
+
+
+async def instructions(deps: CallDeps, person: Person, reach: Reach) -> str | None:
+    """The server's instructions this person may read: approved as they are now worded, None
+    otherwise or where the server cannot be asked. Nothing is recorded."""
+    if decide_read(reach).verdict == "refuse":
+        return None
+    try:
+        listed = await _listed(deps, person, reach)
+    except _Stop:
+        return None
+    return review.instructions(reach, listed, await _tool_rows(deps, reach.connection))
 
 
 async def call(
@@ -702,6 +717,7 @@ __all__ = [
     "Result",
     "call",
     "end_sign_in",
+    "instructions",
     "list_knowledge",
     "list_skills",
     "list_tools",

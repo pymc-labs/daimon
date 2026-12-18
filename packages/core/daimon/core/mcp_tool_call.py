@@ -252,6 +252,8 @@ class McpToolSession:
         if token is not None:
             self._headers["Authorization"] = f"Bearer {token}"
         self._next_id = 1
+        self.instructions: str | None = None
+        """What the server's initialize answer says about using it, unread and unchecked."""
 
     async def _post(self, body: Mapping[str, object]) -> tuple[int, str, bytes]:
         request = self._http.build_request(
@@ -333,7 +335,7 @@ class McpToolSession:
         return result
 
     async def initialize(self) -> None:
-        await self._rpc(
+        result = await self._rpc(
             "initialize",
             {
                 "protocolVersion": PROTOCOL_VERSION,
@@ -341,6 +343,8 @@ class McpToolSession:
                 "clientInfo": {"name": "daimon-watch", "version": "0"},
             },
         )
+        instructions = result.get("instructions")
+        self.instructions = instructions if isinstance(instructions, str) else None
         status, _, _ = await self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
         if status not in (200, 202, 204):
             raise McpCallError("refused", status=status)

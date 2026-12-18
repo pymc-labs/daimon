@@ -27,7 +27,7 @@ from daimon.core.errors import StoreError
 from daimon.core.stores import locked_batch_ids
 from daimon.core.stores.connection_requests import TELL_FOR
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import CursorResult, case, delete, func, select, update
+from sqlalchemy import CursorResult, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -43,6 +43,10 @@ ToolState = Literal["waiting", "approved", "off"]
 SkillState = Literal["waiting", "approved"]
 Audience = Literal["person", "everyone", "space"]
 ShareState = Literal["pending", "approved"]
+
+WORDINGS: Final = 8
+"""The most wordings a tool keeps, so a server that words a tool anew each time cannot fill
+the store."""
 
 
 class ConnectionTaken(StoreError):
@@ -105,6 +109,7 @@ class ConnectionToolRow(BaseModel):
     snapshot: dict[str, Any]
     reviewed_by: uuid.UUID | None
     reviewed_at: datetime | None
+    noted_at: datetime
 
 
 class ConnectionSkillRow(BaseModel):
@@ -458,40 +463,56 @@ async def note_tools(
     connection_id: uuid.UUID,
     listed: Sequence[ToolNote],
 ) -> list[str]:
-    """Record what the server lists now. A new tool, or one whose digest changed, waits for
-    review again (its earlier decision is cleared); a tool an admin turned off stays off, with
-    its decision, and only what the server says is updated. Returns the names that now wait.
-    A tool the server no longer lists keeps its row."""
-    if not listed:
+    """Record what the server lists now. Each wording (digest) of a tool is kept apart and
+    reviewed once: a new one waits, or is off where an admin turned the tool off, and takes
+    the tool's kind; one already kept stays as it is, so another person's wording never takes
+    an approved one away. Returns the names with a new waiting wording. A tool keeps at most
+    `WORDINGS` wordings: past that the oldest go, waiting ones first. A tool the server no
+    longer lists keeps its rows."""
+    rows = await list_tools(session, tenant_id=tenant_id, connection_id=connection_id)
+    known = {(row.name, row.digest) for row in rows}
+    new = [tool for tool in listed if (tool.name, tool.digest) not in known]
+    if not new:
         return []
-    stmt = insert(ConnectionTool).values(
-        [
-            {
-                "tenant_id": tenant_id,
-                "connection_id": connection_id,
-                "name": tool.name,
-                "digest": tool.digest,
-                "suggested": tool.suggested,
-                "snapshot": tool.snapshot,
-            }
-            for tool in listed
-        ]
+    by_name: dict[str, list[ConnectionToolRow]] = {}
+    for row in rows:
+        by_name.setdefault(row.name, []).append(row)
+
+    def state(name: str) -> ToolState:
+        return "off" if any(r.state == "off" for r in by_name.get(name, ())) else "waiting"
+
+    stmt = (
+        insert(ConnectionTool)
+        .values(
+            [
+                {
+                    "tenant_id": tenant_id,
+                    "connection_id": connection_id,
+                    "name": tool.name,
+                    "digest": tool.digest,
+                    "suggested": tool.suggested,
+                    "kind": next((r.kind for r in by_name.get(tool.name, ()) if r.kind), None),
+                    "state": state(tool.name),
+                    "snapshot": tool.snapshot,
+                }
+                for tool in new
+            ]
+        )
+        .on_conflict_do_nothing(index_elements=["connection_id", "name", "digest"])
+        .returning(ConnectionTool.name, ConnectionTool.state)
     )
-    off = ConnectionTool.state == "off"
-    stmt = stmt.on_conflict_do_update(
-        index_elements=["connection_id", "name"],
-        set_={
-            "digest": stmt.excluded.digest,
-            "suggested": stmt.excluded.suggested,
-            "snapshot": stmt.excluded.snapshot,
-            "kind": case((off, ConnectionTool.kind)),
-            "state": case((off, ConnectionTool.state), else_="waiting"),
-            "reviewed_by": case((off, ConnectionTool.reviewed_by)),
-            "reviewed_at": case((off, ConnectionTool.reviewed_at)),
-        },
-        where=ConnectionTool.digest != stmt.excluded.digest,
-    ).returning(ConnectionTool.name, ConnectionTool.state)
-    return [name for name, state in await session.execute(stmt) if state == "waiting"]
+    added = list(await session.execute(stmt))
+    for name, _ in added:
+        kept = sorted(by_name.get(name, ()), key=lambda r: (r.state == "approved", r.noted_at))
+        for row in kept[: max(0, len(kept) + 1 - WORDINGS)]:
+            await session.execute(
+                delete(ConnectionTool).where(
+                    ConnectionTool.connection_id == connection_id,
+                    ConnectionTool.name == name,
+                    ConnectionTool.digest == row.digest,
+                )
+            )
+    return list(dict.fromkeys(name for name, state in added if state == "waiting"))
 
 
 async def set_tool(
@@ -504,16 +525,22 @@ async def set_tool(
     kind: ToolKind | None,
     by: uuid.UUID,
     now: datetime,
+    digest: str | None = None,
 ) -> bool:
-    """An admin's decision on a tool: `approved` needs a kind; `off` and `waiting` may
-    keep or drop it. False when the tool is not listed."""
+    """An admin's decision on a tool, for every wording of it, or only the wording `digest`
+    (its kind still goes to every wording: a tool has one kind). `approved` needs a kind;
+    `off` and `waiting` may keep or drop it. False when the tool is not listed."""
+    named = (
+        ConnectionTool.tenant_id == tenant_id,
+        ConnectionTool.connection_id == connection_id,
+        ConnectionTool.name == name,
+    )
+    if digest is not None:
+        await session.execute(update(ConnectionTool).where(*named).values(kind=kind))
+        named = (*named, ConnectionTool.digest == digest)
     result = await session.execute(
         update(ConnectionTool)
-        .where(
-            ConnectionTool.tenant_id == tenant_id,
-            ConnectionTool.connection_id == connection_id,
-            ConnectionTool.name == name,
-        )
+        .where(*named)
         .values(state=state, kind=kind, reviewed_by=by, reviewed_at=now)
     )
     if not _changed(result):
@@ -524,10 +551,11 @@ async def set_tool(
 async def list_tools(
     session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
 ) -> list[ConnectionToolRow]:
+    """Every wording of every tool, by name, oldest wording first."""
     rows = await session.scalars(
         select(ConnectionTool)
         .where(ConnectionTool.tenant_id == tenant_id, ConnectionTool.connection_id == connection_id)
-        .order_by(ConnectionTool.name)
+        .order_by(ConnectionTool.name, ConnectionTool.noted_at, ConnectionTool.digest)
     )
     return [ConnectionToolRow.model_validate(r) for r in rows]
 

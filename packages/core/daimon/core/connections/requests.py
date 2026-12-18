@@ -181,9 +181,32 @@ async def add(
 
 
 async def _waiting_tools(session: AsyncSession, conn: ConnectionRow) -> dict[str, str]:
-    """Each waiting tool with its digest, as a first share request names them."""
+    """Each waiting wording by its digest, with its tool's name, as a first share request
+    names them."""
     tools = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-    return {t.name: t.digest for t in tools if t.state == "waiting"}
+    return {t.digest: t.name for t in tools if t.state == "waiting"}
+
+
+async def _approve_wording(
+    session: AsyncSession,
+    conn: ConnectionRow,
+    tool: ConnectionToolRow,
+    by: uuid.UUID,
+    now: datetime,
+) -> None:
+    """Approve one waiting wording with the tool's kind, or, for a tool not yet decided,
+    its suggested kind."""
+    await store.set_tool(
+        session,
+        tenant_id=conn.tenant_id,
+        connection_id=conn.id,
+        name=tool.name,
+        state="approved",
+        kind=tool.kind or tool.suggested,
+        by=by,
+        now=now,
+        digest=tool.digest,
+    )
 
 
 async def _first_share_effects(
@@ -195,7 +218,7 @@ async def _first_share_effects(
     by: uuid.UUID,
     now: datetime,
 ) -> list[ConnectionToolRow]:
-    """A connection's first share approves the waiting tools `named` (each by its digest) by
+    """A connection's first share approves the waiting wordings `named` (by digest) by
     their suggested kind, sets the skills mode an admin chose, and marks the connection
     reviewed, so no later share approves a tool. A waiting tool it did not name gets a
     request of its own. Returns the tools it approved."""
@@ -204,8 +227,8 @@ async def _first_share_effects(
         for tool in await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
         if tool.state == "waiting"
     ]
-    approved = [tool for tool in waiting if named.get(tool.name) == tool.digest]
-    if unnamed := {tool.name: tool.digest for tool in waiting if tool not in approved}:
+    approved = [tool for tool in waiting if tool.digest in named]
+    if unnamed := {tool.digest: tool.name for tool in waiting if tool not in approved}:
         await queue.open_request(
             session,
             tenant_id=conn.tenant_id,
@@ -215,16 +238,7 @@ async def _first_share_effects(
             requested_by=None,
         )
     for tool in approved:
-        await store.set_tool(
-            session,
-            tenant_id=conn.tenant_id,
-            connection_id=conn.id,
-            name=tool.name,
-            state="approved",
-            kind=tool.suggested,
-            by=by,
-            now=now,
-        )
+        await _approve_wording(session, conn, tool, by, now)
     await store.mark_reviewed(session, tenant_id=conn.tenant_id, connection_id=conn.id)
     if skills is not None:
         await store.set_skills_mode(
@@ -450,7 +464,7 @@ async def set_skills_mode(
 async def review_tool(
     deps: Deps, actor: Actor, connection_id: uuid.UUID, name: str, choice: ToolChoice
 ) -> Outcome:
-    """An admin sets one tool to read, change or off."""
+    """An admin sets one tool, every wording of it, to read, change or off."""
     if not actor.admin:
         return Refused(ADMIN_ONLY)
     async with deps.sessions.begin() as session:
@@ -774,17 +788,8 @@ async def _carry_out(
                 return None
             shown = inbox.named(req, "tools")
             for tool in await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id):
-                if tool.state == "waiting" and shown.get(tool.name) == tool.digest:
-                    await store.set_tool(
-                        session,
-                        tenant_id=tenant_id,
-                        connection_id=conn.id,
-                        name=tool.name,
-                        state="approved",
-                        kind=tool.suggested,
-                        by=by,
-                        now=now,
-                    )
+                if tool.state == "waiting" and tool.digest in shown:
+                    await _approve_wording(session, conn, tool, by, now)
             return conn
         case "skills":
             assert conn is not None, "a skills request names its connection"

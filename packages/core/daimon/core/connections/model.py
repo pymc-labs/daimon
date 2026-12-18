@@ -161,12 +161,14 @@ class Reach:
 
 @dataclass(frozen=True, slots=True)
 class Offered:
-    """A tool a person may be given: what the server lists, and whether it changes anything."""
+    """A tool a person may be given: what the server lists, and whether it changes anything.
+    `digest` names the wording it was offered as."""
 
     name: str
     description: str
     schema: dict[str, JsonValue]
     kind: ToolKind
+    digest: str = ""
 
 
 @dataclass(frozen=True, slots=True)

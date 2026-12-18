@@ -12,6 +12,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Final, Literal, cast
 
+from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores.connection_requests import ConnectionRequestRow
@@ -60,7 +61,8 @@ class Asked:
 
 
 def named(request: ConnectionRequestRow, key: Literal["tools", "skills"]) -> dict[str, str]:
-    """What a `tools` or `skills` request names: each tool or skill with the digest it showed."""
+    """What a `tools` or `skills` request names: each wording's digest with its tool's name, or
+    each skill with the digest it showed."""
     held: object = request.payload.get(key)
     if not isinstance(held, dict):
         return {}
@@ -116,7 +118,7 @@ async def _asked(
             tools = tuple(
                 t
                 for t in await store.list_tools(session, tenant_id=tenant_id, connection_id=conn.id)
-                if t.state == "waiting" and shown.get(t.name) == t.digest
+                if t.state == "waiting" and t.digest in shown
             )
         if conn is not None and request.kind == "skills":
             shown = named(request, "skills")
@@ -143,8 +145,10 @@ async def _asked(
 
 
 def tool_list(tools: Iterable[ConnectionToolRow]) -> str:
-    """Each tool with the kind an approval gives it."""
-    return ", ".join(f"{t.name} ({t.suggested})" for t in tools)
+    """Each tool with the kind an approval gives it; the server's instructions have none."""
+    return ", ".join(
+        t.name if t.name == INSTRUCTIONS else f"{t.name} ({t.kind or t.suggested})" for t in tools
+    )
 
 
 def audience(entry: Asked, *, who: str | None = None) -> str:
