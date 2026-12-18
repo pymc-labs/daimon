@@ -446,7 +446,9 @@ async def test_memory_in_a_self_hosted_channel_shows_the_agents_one_memory(
 
     async def as_recorded(*args: Any, **kwargs: Any) -> Any:
         found = await find_agent_by_daimon_tag(*args, **kwargs)
-        return found.model_copy(update={"id": "sh_agent_1"}) if found and selfhosted_record else found
+        return (
+            found.model_copy(update={"id": "sh_agent_1"}) if found and selfhosted_record else found
+        )
 
     monkeypatch.setattr(memory_view, "find_agent_by_daimon_tag", as_recorded)
     card = await _chat_card(db_session_factory, teams_api_fake, anthropic)
