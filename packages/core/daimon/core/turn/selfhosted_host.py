@@ -57,7 +57,11 @@ from daimon.core.turn.replace_binding import (
     replace_binding,
 )
 from daimon.core.turn.runtimes import HostedBackend
-from daimon.core.turn.selfhosted_state import invocation_baseline, skipped_skill_notice
+from daimon.core.turn.selfhosted_state import (
+    RecordedEvents,
+    invocation_baseline,
+    skipped_skill_notice,
+)
 from daimon.core.usage_recording import record_provider_usage
 from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
@@ -242,6 +246,7 @@ def _codec(request: TurnCodecRequest) -> TurnIO:
         persistence=active,
         baseline_loader=invocation_baseline,
         spend_guard=runtime.spend_guard,
+        message_key=active.operation_key,
         explicit_ask=runtime.explicit_ask,
         history_cursor=runtime.history_cursor,
         notice_loader=lambda session: skipped_skill_notice(
@@ -482,13 +487,14 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
     runtime = runtime_for(request.deps.turn_runtimes.get(PROFILE), revision)
     # A shared thread binds the account-less slot and its session runs as the
     # thread's own owner; the caller's relay credential hides personal sign-ins.
-    # An agent's own choice (an operator's per-agent grant) runs per caller only.
+    # An agent's own copy arrives in the owner's scope (`prepare`); each asker's MCP
+    # credential stays its own (`caller_scope`).
     shared = request.admission.shared_owner
     origin = request.admission.backend_revision_origin
+    owned = shared is not None and origin == "agent"
     if (
         not request.deps.channel_backends
         or origin not in ("channel", "agent")
-        or (origin == "agent" and shared is not None)
         or revision.thread_mode != ("shared" if shared is not None else "per_caller")
     ):
         raise AdmissionDenied(reason="backend_unsupported")
@@ -496,7 +502,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
     if (
         revision.channel.tenant_id != request.scope.tenant_id
         or revision.channel.platform != request.platform
-        or request.scope.account_id != str(request.admission.account_id)
+        or request.scope.account_id != (str(shared) if owned else str(request.admission.account_id))
         or scope.account_id != str(request.session_account_id)
     ):
         raise ScopeViolation(request.thread_id, "self-hosted thread differs from admitted scope")
@@ -621,6 +627,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                     binding=old,
                     ref=session_ref(old),
                     backend=driver(runtime, revision, scope, old, store=store),
+                    transcript=RecordedEvents(store, session_ref(old)),
                 )
                 if readable
                 else None,
@@ -766,7 +773,10 @@ def _old_session(
         account_id=scope.account_id,
     )
     return OldSession(
-        binding=binding, ref=ref, backend=driver(host, revision, scope, binding, store=store)
+        binding=binding,
+        ref=ref,
+        backend=driver(host, revision, scope, binding, store=store),
+        transcript=RecordedEvents(store, ref),
     )
 
 

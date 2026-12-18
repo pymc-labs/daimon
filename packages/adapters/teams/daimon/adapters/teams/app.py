@@ -1967,11 +1967,9 @@ class TeamsApp:
             new_responder=name,
             owner=owner,
             channel="this chat",
-            offer_button=not selfhosted,
+            offer_button=True,
             new_thread_hint=not direct_chat,
         )
-        if selfhosted:
-            return text, ()
         return text, (hand_over_button(agent_id=agent.id, agent_name=name, offer=text),)
 
     async def _bind_and_run(

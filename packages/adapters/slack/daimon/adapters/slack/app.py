@@ -2971,22 +2971,12 @@ class SlackApp:
                     new_responder=admission.agent.name,
                     owner=owner_name,
                     channel=f"<#{channel}>",
-                    offer_button=not (
-                        admission.backend_revision is not None
-                        and admission.backend_revision.backend == "selfhosted"
-                    ),
+                    offer_button=True,
                 )
-                hand_over = (
-                    []
-                    if (
-                        admission.backend_revision is not None
-                        and admission.backend_revision.backend == "selfhosted"
-                    )
-                    else build_hand_over_blocks(
-                        text=explanation,
-                        agent_id=admission.agent.id,
-                        agent_name=admission.agent.name,
-                    )
+                hand_over = build_hand_over_blocks(
+                    text=explanation,
+                    agent_id=admission.agent.id,
+                    agent_name=admission.agent.name,
                 )
                 if lifecycle.status_ts is not None:
                     await web_client.chat_update(  # pyright: ignore[reportUnknownMemberType]  # SDK kwargs

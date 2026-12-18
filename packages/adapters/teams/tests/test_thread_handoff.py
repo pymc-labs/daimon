@@ -280,7 +280,7 @@ async def test_selfhosted_mismatch_uses_generic_owner_without_anthropic(
         mismatch, ma_agent(name="New agent"), direct_chat=False, tenant_id=TENANT, selfhosted=True
     )
     assert "the previous agent" in text
-    assert not actions
+    assert len(actions) == 1, "a self-hosted conversation is handed over as any other"
 
 
 async def test_selfhosted_tool_turn_when_outputs_then_sweeps_and_holds_controls(

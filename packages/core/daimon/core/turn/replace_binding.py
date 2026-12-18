@@ -51,11 +51,12 @@ from daimon.core.turn.persistence import TurnPersistence
 from daimon.core.turn.prepare import ContinuityOutcome
 from mux.contracts.events import (
     AgentMessagePayload,
+    Event,
     TextPart,
     ToolUsePayload,
     UserMessagePayload,
 )
-from mux.contracts.ids import PageRequest, ResourceRef, Scope
+from mux.contracts.ids import Page, PageRequest, ResourceRef, Scope
 from mux.contracts.ports import ManagedAgents
 from mux.contracts.resources import Artifact, ProviderBinding, ResourceBinding
 from mux.errors import BindingConflict, MuxError, UnsupportedCapability
@@ -165,6 +166,12 @@ def binding_decision(
     )
 
 
+class EventPages(Protocol):
+    async def list(
+        self, scope: Scope, session: ResourceRef, *, page: PageRequest
+    ) -> Page[Event]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class OldSession:
     """The session being replaced, and a driver that may read and terminate it."""
@@ -174,6 +181,8 @@ class OldSession:
     backend: ManagedAgents | None
     # Where the session was authorized, when not the caller's: a shared thread's own owner.
     scope: Scope | None = None
+    # Where its conversation is read, when not the driver's events: the host's record.
+    transcript: EventPages | None = None
 
     @property
     def session_id(self) -> str | None:
@@ -255,9 +264,10 @@ async def read_turns(scope: Scope, old: OldSession) -> OldConversation | None:
     texts: list[tuple[Literal["user", "agent"], str]] = []
     had_files = False
     page = PageRequest(limit=100, order="desc")
+    source = old.transcript or old.backend.events
     try:
         for _ in range(MAX_EVENT_PAGES):
-            result = await old.backend.events.list(scope, old.ref, page=page)
+            result = await source.list(scope, old.ref, page=page)
             for event in result.data:
                 payload = event.typed_payload()
                 had_files = had_files or _touches_workspace(payload)

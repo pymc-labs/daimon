@@ -6425,16 +6425,12 @@ class DaimonBot(commands.Bot):
                 new_responder=agent.name,
                 owner=owner_name,
                 channel=f"<#{parent_channel_id}>",
-                offer_button=not agent.id.startswith("sh_agent_"),
+                offer_button=True,
             )
             # Local import: thread_handoff imports this module.
             from daimon.adapters.discord.thread_handoff import hand_over_controls
 
-            controls = (
-                []
-                if agent.id.startswith("sh_agent_")
-                else hand_over_controls(agent_id=agent.id, agent_name=agent.name)
-            )
+            controls = hand_over_controls(agent_id=agent.id, agent_name=agent.name)
             summary, separator, remaining = error_text.partition("\nNew thread → ")
             responder, _, request_id_line = remaining.partition("\n`rid: ")
             handoff_card = card_view(

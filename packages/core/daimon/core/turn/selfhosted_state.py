@@ -3,10 +3,17 @@
 from datetime import UTC, datetime
 
 from daimon.core.turn.persistence import TurnPersistence, current_persistence
-from mux.contracts.actions import UserToolConfirmation
-from mux.contracts.events import AgentMessagePayload, Event, NativeProvenance, TextPart
-from mux.contracts.ids import ResourceRef
-from mux.errors import ScopeViolation
+from mux.contracts.actions import UserMessage, UserToolConfirmation
+from mux.contracts.events import (
+    AgentMessagePayload,
+    Event,
+    NativeProvenance,
+    TextPart,
+    UserMessagePayload,
+)
+from mux.contracts.ids import Page, PageRequest, ResourceRef, Scope
+from mux.errors import ProviderError, ScopeViolation
+from mux.state.store import StateStore
 
 
 def persistence(session: ResourceRef) -> TurnPersistence:
@@ -68,6 +75,69 @@ def decision_event(
             provider="selfhosted", api_revision=DECISION_REVISION, event_id=identity, cursor=cursor
         ),
     )
+
+
+#: The host's record of a person's message: the harness reports a sent one not at
+#: all and a steered one without its text, so a reader of the conversation would lose it.
+MESSAGE_REVISION = "daimon-host-message@1"
+
+
+def message_event(
+    session: ResourceRef, message: UserMessage, key: str, *, cursor: str | None
+) -> Event:
+    """The journal record of ``message``, keyed by its send (``key``).
+
+    ``cursor`` keeps the projection's harness cursor where it is."""
+    identity = "selfhosted:message:" + key
+    return Event(
+        type="user.message",
+        payload=UserMessagePayload(
+            input_id=identity, content=message.content, mode=message.mode
+        ).model_dump(mode="json"),
+        id=identity,
+        session_id=session.id,
+        sequence=0,
+        observed_at=datetime.now(UTC),
+        authority="record",
+        native=NativeProvenance(
+            provider="selfhosted", api_revision=MESSAGE_REVISION, event_id=identity, cursor=cursor
+        ),
+    )
+
+
+class RecordedEvents:
+    """A released session's events as the host journaled them, each person's message
+    with its text (`message_event`); a reader of its conversation reads these."""
+
+    def __init__(self, store: StateStore, session: ResourceRef) -> None:
+        self._store, self._session = store, session
+
+    async def list(self, scope: Scope, session: ResourceRef, *, page: PageRequest) -> Page[Event]:
+        if session != self._session:
+            raise ScopeViolation(session.id, "recorded events belong to another session")
+        values: list[Event] = []
+        after = -1
+        for _ in range(100):
+            rows = await self._store.read_events(session.id, after=after, limit=1000)
+            if not rows:
+                break
+            values.extend(rows)
+            after = rows[-1].sequence
+        else:
+            raise ProviderError("upstream", retryable=False, native_code="record_limit")
+        cursor = int(page.cursor) if page.cursor is not None else None
+        if page.order == "desc":
+            values = [e for e in reversed(values) if cursor is None or e.sequence < cursor]
+        else:
+            values = [e for e in values if cursor is None or e.sequence > cursor]
+        count = page.limit or 100
+        more = len(values) > count
+        values = values[:count]
+        return Page(
+            data=tuple(values),
+            has_more=more,
+            next_cursor=str(values[-1].sequence) if more else None,
+        )
 
 
 async def invocation_baseline(

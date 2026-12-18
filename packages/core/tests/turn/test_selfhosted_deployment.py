@@ -85,20 +85,20 @@ def test_a_channel_turn_on_its_setup_passes_preflight(reached):
         build_selfhosted_runtime(facts())
 
 
-@pytest.mark.parametrize("case", ["shared", "no_spec"])
-def test_an_agent_turn_needs_its_own_spec_and_caller(case):
+def test_an_agent_turn_needs_its_own_spec():
     request = facts()
     request.admission.backend_revision_origin = "agent"
-    request.admission.shared_owner = object() if case == "shared" else None
-    request.target_spec = object() if case == "shared" else None
     with pytest.raises(AdmissionDenied, match="backend_unsupported"):
         build_selfhosted_runtime(request)
 
 
-def test_an_agent_turn_serves_its_spec_without_a_runtime_row(reached):
+@pytest.mark.parametrize("shared", [False, True], ids=["caller", "shared"])
+def test_an_agent_turn_serves_its_spec_without_a_runtime_row(reached, shared):
+    """As OpenAI's, an agent's own copy also runs in a shared thread, as its owner."""
     request = facts()
     request.admission.backend_revision_origin = "agent"
     request.admission.agent = SimpleNamespace(id="agent_source")
+    request.admission.shared_owner = uuid.uuid4() if shared else None
     request.target_spec = object()
     with pytest.raises(reached):
         build_selfhosted_runtime(request)

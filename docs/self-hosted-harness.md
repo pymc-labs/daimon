@@ -157,8 +157,7 @@ These variables of the `harness` service tune it; set one in
 ## Know the limits
 
 - **Where it applies.** A channel pin or an agent's model, from the models
-  the harness offers; a channel pin outranks the agent's. Never a shared
-  thread's agent choice. A shared
+  the harness offers; a channel pin outranks the agent's. A shared
   thread is one session for everyone, without each person's own sign-ins. `ask` rules and
   publishing confirmations pause for Daimon's Approve card.
 - **No spend limit.** A reply is bounded by the

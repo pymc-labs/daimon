@@ -338,7 +338,7 @@ async def test_a_shared_thread_serves_a_second_person_from_the_owner_session(com
 async def test_a_second_person_runs_a_real_turn_in_the_shared_thread(composed):
     from daimon.core.turn.outcomes import drain_outcomes
 
-    request, wire, _, _ = composed
+    request, wire, store, _ = composed
     for index, (account, user) in enumerate(((ACCOUNT, "alice"), (BOB, "bob"))):
         asked = shared_request(request, account)
         prepared = await bind_session_impl(
@@ -374,6 +374,21 @@ async def test_a_second_person_runs_a_real_turn_in_the_shared_thread(composed):
         await drain_outcomes()
         assert outcome.state.error is None, outcome.state.error
     assert wire.posts == 2 and len({t["session_id"] for t in wire.turns.values()}) == 1
+    # The harness replays no person's message; a move or hand-over reads the host's record.
+    from daimon.core.turn.replace_binding import read_turns
+
+    binding = await store.get_binding(
+        Slot(thread=ThreadRef(channel=BASE.channel, thread_id="thread"))
+    )
+    assert binding is not None
+    runtime = request.deps.turn_runtimes[PROFILE]
+    old = selfhosted_host._old_session(runtime, SHARED, SCOPE, binding, store)  # pyright: ignore[reportPrivateUsage]
+    conversation = await read_turns(OWNER_SCOPE, old)
+    assert conversation is not None
+    turns = [(turn.role, turn.text) for turn in conversation.turns]
+    assert [role for role, _ in turns] == ["user", "agent", "user", "agent"]
+    assert "question 0" in turns[0][1] and "question 1" in turns[2][1]
+    assert turns[1][1] == "answer 1" and turns[3][1] == "answer 2"
 
 
 async def test_a_non_owner_cannot_reach_the_owners_session_or_its_checkpoint(composed):
@@ -2157,14 +2172,13 @@ async def test_live_and_replayed_approval_permissions_match(composed, explicit, 
 
 
 async def test_an_agent_saved_on_a_selfhosted_model_runs_a_reply(composed):
-    """The agent's own choice prepares and replies like a channel pin; shared stays refused.
+    """The agent's own choice prepares and replies like a channel pin, shared threads too.
 
     No agent revision is retained here, as for a record born on its provider, and the
     host re-puts the revision with none. The OpenAI host does the same for a born
     record and refuses a switch that lost its association
     (`test_agent_origin_openai_host_preserves_its_switch_before_paid_request`).
     """
-    from daimon.core.turn.errors import AdmissionDenied
     from daimon.core.turn.outcomes import drain_outcomes
 
     request, wire, _, _ = composed
@@ -2193,10 +2207,32 @@ async def test_an_agent_saved_on_a_selfhosted_model_runs_a_reply(composed):
     assert outcome.state.error is None, outcome.state.error
     assert wire.posts == 1
 
-    shared = shared_request(request, ACCOUNT)
-    shared = replace(shared, admission=replace(shared.admission, backend_revision_origin="agent"))
-    with pytest.raises(AdmissionDenied, match="backend_unsupported"):
-        await prepare_selfhosted(shared)
+
+async def test_an_agents_own_copy_serves_a_shared_thread_from_its_owner(composed):
+    """As OpenAI's: the copy and session are the owner's (`prepare` hands it the owner's
+    scope), one session for everyone; an asker's own scope there is refused."""
+    request, wire, store, _ = composed
+
+    def owned(account):
+        asked = shared_request(request, account)
+        admission = replace(asked.admission, backend_revision_origin="agent")
+        return replace(asked, admission=admission, scope=OWNER_SCOPE)
+
+    first = await prepare_selfhosted(owned(ACCOUNT))
+    second = await prepare_selfhosted(owned(BOB))
+    assert first.session_ref == second.session_ref and second.reused
+    assert first.session_ref.account_id == str(OWNER)
+    binding = await store.get_binding(
+        Slot(thread=ThreadRef(channel=BASE.channel, thread_id="thread"))
+    )
+    assert binding is not None and binding.id == str(OWNER)
+    assert binding.legacy_account_id is None
+    mine = shared_request(request, BOB)
+    with pytest.raises(ScopeViolation):
+        await prepare_selfhosted(
+            replace(mine, admission=replace(mine.admission, backend_revision_origin="agent"))
+        )
+    assert wire.posts == 0
 
 
 @pytest.mark.parametrize("origin", ["agent", "thread"])

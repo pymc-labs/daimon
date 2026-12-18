@@ -190,6 +190,11 @@ async def test_a_dm_burst_drops_what_its_reply_took():
 async def test_a_selfhosted_reply_steers_into_its_own_turn_only(monkeypatch):
     sent: list[tuple[Any, str, str | None]] = []
     cancels: list[str] = []
+    recorded: list[Any] = []
+
+    class Journal:
+        async def record(self, session, event, *, source_key=None):
+            recorded.append(event)
 
     class Events:
         async def send(self, scope, session, events, *, key, expected_turn=None):
@@ -221,7 +226,11 @@ async def test_a_selfhosted_reply_steers_into_its_own_turn_only(monkeypatch):
             account_id="a",
         )
         return SelfHostedTurnIO(
-            cast(Any, backend), scope, session, persistence=cast(Any, None), root_turn_id="root"
+            cast(Any, backend),
+            scope,
+            session,
+            persistence=cast(Any, Journal()),
+            root_turn_id="root",
         )
 
     reply = steering.begin()
@@ -233,6 +242,9 @@ async def test_a_selfhosted_reply_steers_into_its_own_turn_only(monkeypatch):
     assert await steering.offer(reply, "ann", "also this", "m1")
     ((events, key, root),) = sent
     assert (events[0].mode, key, root) == ("steer", "m1", "root"), "only into its own turn"
+    # The harness reports a steered input without its text: the record keeps it.
+    ((message,),) = [[e.typed_payload() for e in recorded if e.type == "user.message"]]
+    assert (message.mode, message.content[0].text) == ("steer", "also this")
     await io._end()
     await io.interrupt(timeout_s=1)
     await io._end()

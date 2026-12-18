@@ -906,6 +906,7 @@ class SelfHostedTurnIO(HostedTurnIO):
         notice_loader: Callable[[ResourceRef], Awaitable[Event | None]] | None = None,
         baseline_loader: SelfHostedBaselineLoader | None = None,
         spend_guard: SpendGuard | None = None,
+        message_key: str | None = None,
     ) -> None:
         super().__init__(
             backend,
@@ -915,6 +916,8 @@ class SelfHostedTurnIO(HostedTurnIO):
             root_turn_id=root_turn_id,
             spend_guard=spend_guard,
         )
+        #: The turn's durable key, which names the person's message in the record.
+        self._message_key = message_key
         self._baseline_loader = baseline_loader
         self._notice_loader = notice_loader
         self._history_cursor = history_cursor
@@ -983,7 +986,17 @@ class SelfHostedTurnIO(HostedTurnIO):
         receipt = await self._backend.events.send(
             self._scope, self._session, (message,), key=key, expected_turn=self._root
         )
+        if receipt.status in ("queued", "processed"):
+            await self._record_message(message, "steer:" + key)
         return receipt.status
+
+    async def _record_message(self, message: UserMessage, key: str) -> None:
+        """Journal a person's message with its text (`selfhosted_state.message_event`)."""
+        cursor = None
+        if self._history_cursor is not None:
+            cursor = str(await self._history_cursor(self._session))
+        event = selfhosted_state.message_event(self._session, message, key, cursor=cursor)
+        await self._persistence.record(self._session, event, source_key=event.id)
 
     def _shown(self, event: Event) -> Event | None:
         """A worker's approval shows on the reply, as Claude's threads post theirs."""
@@ -1100,6 +1113,12 @@ class SelfHostedTurnIO(HostedTurnIO):
                 thread_id=thread_id,
             )
             await self._persistence.record(self._session, decision, source_key=decision.id)
+        if (
+            self._message_key is not None
+            and len(resolved) == 1
+            and isinstance(message := resolved[0], UserMessage)
+        ):
+            await self._record_message(message, self._message_key)
         return tuple(resolved)
 
     def _expected_turn(self, new_turn: bool) -> str | None:

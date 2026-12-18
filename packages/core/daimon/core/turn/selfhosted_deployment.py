@@ -132,7 +132,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     # An agent's own choice serves its spec on the setup's harness record.
     agent_origin = request.admission.backend_revision_origin == "agent"
     served = request.target_spec if agent_origin else None
-    if agent_origin and (served is None or request.admission.shared_owner is not None):
+    if agent_origin and served is None:
         raise AdmissionDenied(reason="backend_unsupported")
     if not agent_origin and (
         request.admission.agent.id != setup.agent_id
@@ -361,6 +361,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
 
     async def mint_reply_credential() -> MintedMcpAuthorization:
         """This reply's MCP credential: its limits, valid to its deadline at most."""
+        from daimon.core.turn.runtime_manifest import caller_scope
         from daimon.core.turn.selfhosted_tools import mint_turn_mcp_authorization
         from daimon.core.turn.template_mcp import origin_read_only
 
@@ -369,7 +370,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             raise AdmissionDenied(reason="backend_unsupported")
         return await mint_turn_mcp_authorization(
             request.deps.sessionmaker,
-            scope=scope,
+            scope=caller_scope(request),
             agent=agent_ref,
             agents=agents,
             secret=signing_secret.get_secret_value().encode(),
@@ -792,4 +793,5 @@ BACKEND = replace(
     HOST,
     runtime=build_selfhosted_runtime,
     prepare_runtime=prepare_selfhosted_turn,
+    shares_agent_threads=True,
 )
