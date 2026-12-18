@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 import hashlib
 import io
 import json
@@ -347,13 +348,14 @@ def framing(prepared) -> str:
 
 
 def notes_archive() -> bytes:
-    """`notes.txt` in a working directory, as the harness archives it."""
+    """`notes.txt` in a working directory, as the harness archives it; the same bytes on
+    every call, as a gzip header holds no time."""
     buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
         member = tarfile.TarInfo("notes.txt")
         member.size = 4
         archive.addfile(member, io.BytesIO(b"plan"))
-    return buffer.getvalue()
+    return gzip.compress(buffer.getvalue(), mtime=0)
 
 
 async def test_changed_environment_keeps_the_working_files_in_place(thread):
