@@ -340,6 +340,7 @@ class WebTurns:
                         channel_id=place,
                         thread_id=key,
                         caller_id=principal.external_id,
+                        default=self.deps.deployment_default,
                     ):
                         await self._admitted(
                             person,

@@ -25,7 +25,6 @@ from daimon.core.continuity.wakes import (
     claim_wake,
     is_transient_denial,
     release_wake,
-    report_wake_failed,
     settle_wake,
     start_wake,
 )
@@ -80,16 +79,9 @@ async def dispatch_scope_timer(
             with wake_turn(claim.owner):
                 await run_timer(row, render_timer_seed(row.requested_work or ""))
         except AnthropicDisabled:
+            # Anthropic stays off for this timer: settled, never offered again.
             log.warning("scope_timer.provider_guard_denied", row_id=str(row.id))
-            report_wake_failed(
-                sessionmaker,
-                row.tenant_id,
-                row.reason,
-                "provider_guard_denied",
-                thread_id=row.thread_id,
-            )
-            await release_wake(sessionmaker, claim, retry_at=busy_retry_at(row, now=now()))
-            return
+            skip_reason = "provider_guard_denied"
         except SessionBusyError as busy:
             # Nothing ran: the row goes back to pending with its claim refunded.
             retry_at = busy_retry_at(row, now=now(), not_before=busy.retry_after)

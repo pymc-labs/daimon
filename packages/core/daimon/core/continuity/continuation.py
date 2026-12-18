@@ -32,7 +32,7 @@ from datetime import datetime
 from typing import Final, Literal, get_args
 
 from anthropic import AsyncAnthropic
-from daimon.core.anthropic_guard import AnthropicDisabled
+from daimon.core.anthropic_guard import AnthropicDisabled, independent_wake_provider_context
 from daimon.core.continuity.messages import (
     render_current_work_must_finish,
     render_timer_seed,
@@ -109,18 +109,14 @@ async def can_start_turn(
     caller_id: str | None,
 ) -> bool:
     """Whether a queued first turn for this agent would run here, as the dispatcher sees
-    it: a self-hosted agent needs its runtime, a Daimon-owned one is read locally, and
-    any other one a thread whose effective backend is not self-hosted
-    (`guard_selfhosted_channel`)."""
-    from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
-
+    it: a self-hosted agent, or any agent whose turn here runs self-hosted
+    (`effective_thread_backend`), needs the self-hosted runtime; any other one runs."""
     if target_ma_agent_id.startswith("sh_agent_"):
         return _selfhosted_runtime_ready()
-    if target_ma_agent_id.startswith(DAIMON_ID_PREFIXES):
-        return True
-    from daimon.core.channel_backend import effective_thread_backend
+    from daimon.core.channel_backend import AnsweringAgent, effective_thread_backend
     from mux.errors import ScopeViolation
 
+    agent = AnsweringAgent.of(tenant_id, target_ma_agent_id)
     try:
         backend = await effective_thread_backend(
             session,
@@ -129,10 +125,12 @@ async def can_start_turn(
             channel_id=channel_id,
             thread_id=thread_id,
             caller_id=caller_id,
+            agent_id=agent.agent_id,
+            daimon_record=agent.daimon_record,
         )
     except ScopeViolation:
         return False
-    return backend != "selfhosted"
+    return backend != "selfhosted" or _selfhosted_runtime_ready()
 
 
 def sanitize_requested_work(text: str | None, *, echoes: Sequence[str]) -> str | None:
@@ -519,17 +517,17 @@ async def decide_continuation(
             )
     else:
         try:
-            # Daimon-owned agents are read locally; any other reaches Anthropic, which a
-            # self-hosted thread's guard refuses.
-            await get_setup_agent(
-                anthropic,
-                tenant_id=request.tenant_id,
-                ma_agent_id=request.target_ma_agent_id,
-                records=sessionmaker,
-            )
+            # Daimon-owned agents are read locally. A Managed Agents agent lives on
+            # Anthropic, so its record is read there even when its reply runs self-hosted.
+            async with independent_wake_provider_context():
+                await get_setup_agent(
+                    anthropic,
+                    tenant_id=request.tenant_id,
+                    ma_agent_id=request.target_ma_agent_id,
+                    records=sessionmaker,
+                )
         except AnthropicDisabled:
-            # A provider prohibition says nothing about whether the target exists.
-            # The dispatcher releases this claim instead of discarding the work.
+            # No Anthropic key: says nothing about whether the target exists.
             raise
         except DaimonError:
             # `get_setup_agent` already distinguishes "gone" from "not yours" and

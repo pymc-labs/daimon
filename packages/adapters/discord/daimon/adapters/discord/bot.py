@@ -5726,6 +5726,7 @@ class DaimonBot(commands.Bot):
             if isinstance(message.channel, discord.Thread)
             else None,
             caller_id=str(message.author.id),
+            default=self.runtime.deployment_default,
             force=False,
         ):
             return await self._orchestrate_observed_guarded(

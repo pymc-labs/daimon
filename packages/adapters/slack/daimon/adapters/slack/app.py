@@ -2472,6 +2472,7 @@ class SlackApp:
             channel_id=channel,
             thread_id=thread_id,
             caller_id=str(event.get("user") or ""),
+            default=self.runtime.deployment_default,
             force=False,
         ):
             return await self._run_thread_turn_observed_guarded(

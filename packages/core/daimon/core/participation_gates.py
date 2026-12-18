@@ -20,7 +20,7 @@ from typing import Final, Protocol
 
 import structlog
 from anthropic import AsyncAnthropic
-from daimon.core.channel_backend import effective_thread_backend
+from daimon.core.channel_backend import answering_agent, effective_thread_backend
 from daimon.core.config import Settings, ThreadParticipationSettings
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.snapshot import FeaturePlace, place_feature
@@ -135,6 +135,14 @@ class ParticipationGates:
         `recent` is read only once every gate has passed. A self-hosted thread is judged on
         its tenant's harness and never reaches Anthropic; without one it stays mention-only.
         """
+        agent = await answering_agent(
+            self._sessionmaker,
+            tenant_id=tenant_id,
+            platform=self._platform,
+            channel_id=channel_id,
+            thread_id=thread_id,
+            default=self._deployment_default or DeploymentDefault(),
+        )
         async with self._sessionmaker() as session:
             backend = await effective_thread_backend(
                 session,
@@ -143,6 +151,8 @@ class ParticipationGates:
                 channel_id=channel_id,
                 thread_id=thread_id,
                 caller_id=caller_id,
+                agent_id=agent.agent_id if agent is not None else None,
+                daimon_record=agent is not None and agent.daimon_record,
             )
             selfhosted = backend == "selfhosted"
             in_window = await count_auto_responses_since(

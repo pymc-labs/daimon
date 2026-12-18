@@ -741,3 +741,39 @@ async def test_a_self_hosted_destination_starts_only_where_its_runtime_runs(
         caller_id="42",
     )
     assert started is ready
+
+
+@pytest.mark.parametrize("ready", [True, False])
+async def test_a_claude_agent_on_a_self_hosted_model_starts_where_the_runtime_runs(
+    ready: bool, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from daimon.core.continuity.continuation import can_start_turn
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.stores import agent_backends
+
+    def _runtime(_name: str) -> object:
+        return object() if ready else None
+
+    monkeypatch.setattr("daimon.core.turn.runtimes.hosted_backend", _runtime)
+    tenant = await make_tenant(db_session)
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_x"),
+        local=1,
+        backend="selfhosted",
+        digest="d",
+        previous_local=None,
+        agent_name="x",
+        preview_digest="d",
+    )
+    started = await can_start_turn(
+        db_session,
+        target_ma_agent_id="agent_x",
+        tenant_id=tenant.id,
+        platform="discord",
+        channel_id="C",
+        thread_id="T",
+        caller_id="42",
+    )
+    assert started is ready

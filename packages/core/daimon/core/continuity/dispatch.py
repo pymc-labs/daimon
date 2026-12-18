@@ -24,7 +24,7 @@ from daimon.core.anthropic_guard import (
     independent_wake_provider_context,
 )
 from daimon.core.bot_access import BOT_ACCESS_RETRY_DELAY, BotAccessUnavailable
-from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.channel_backend import AnsweringAgent, backend_refusal_causes
 from daimon.core.continuity.continuation import (
     ContinuationDecision,
     ContinuationRequest,
@@ -40,7 +40,6 @@ from daimon.core.continuity.wakes import (
     keep_wake,
     list_dispatchable_wakes,
     release_wake,
-    report_wake_failed,
     settle_wake,
     start_wake,
 )
@@ -57,6 +56,11 @@ from daimon.core.turn.protection import protection_state
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
+
+PROVIDER_REFUSED = (
+    "This follow-up can't run: its agent runs on Claude, and Claude isn't available "
+    "in this conversation."
+)
 
 
 class ContinuationContextUnavailable(Exception):
@@ -174,6 +178,15 @@ async def dispatch_pending_continuations(
             "continuation.notice_withheld", row_id=str(row.id), reason=reason, state=state.value
         )
 
+    async def refused(row: TaskContinuationRow, claim: WakeClaim) -> None:
+        """Anthropic is off for this wake for good: settle it and say so, never retry."""
+        log.warning("continuation.provider_guard_denied", row_id=str(row.id))
+        if settle_before_notice:
+            await _settle(sessionmaker, claim, "provider_guard_denied", now, row=row)
+        await notify(row, PROVIDER_REFUSED, reason="provider_guard_denied")
+        if not settle_before_notice:
+            await _settle(sessionmaker, claim, "provider_guard_denied", now, row=row)
+
     rows = await list_dispatchable_wakes(
         sessionmaker,
         tenant_id=tenant_id,
@@ -192,6 +205,7 @@ async def dispatch_pending_continuations(
                 thread_id=row.thread_id,
                 caller_id=row.requester_external_user_id,
                 force=row.target_ma_agent_id.startswith("sh_agent_"),
+                agent=AnsweringAgent.of(row.tenant_id, row.target_ma_agent_id),
             ),
         ):
             claim = await claim_wake(sessionmaker, idempotency_key=row.idempotency_key, now=now())
@@ -243,15 +257,7 @@ async def dispatch_pending_continuations(
                         active_turn=active_turn,
                     )
             except AnthropicDisabled:
-                log.warning("continuation.provider_guard_denied", row_id=str(row.id))
-                report_wake_failed(
-                    sessionmaker,
-                    row.tenant_id,
-                    row.reason,
-                    "provider_guard_denied",
-                    thread_id=row.thread_id,
-                )
-                await release_wake(sessionmaker, claim, retry_at=busy_retry_at(row, now=now()))
+                await refused(row, claim)
                 continue
             except WatchFeatureUnreadable:
                 # Unread, not Off: the wake stays pending and is offered again.
@@ -291,15 +297,7 @@ async def dispatch_pending_continuations(
                         assert run_follow_up is not None and seed is not None
                         await run_follow_up(row, seed)
             except AnthropicDisabled:
-                log.warning("continuation.provider_guard_denied", row_id=str(row.id))
-                report_wake_failed(
-                    sessionmaker,
-                    row.tenant_id,
-                    row.reason,
-                    "provider_guard_denied",
-                    thread_id=row.thread_id,
-                )
-                await release_wake(sessionmaker, claim, retry_at=busy_retry_at(row, now=now()))
+                await refused(row, claim)
             except BotAccessUnavailable:
                 # The bot cannot reach the thread's channel yet; nothing ran, nothing is paused.
                 log.info("continuation.bot_access_unavailable", row_id=str(row.id))

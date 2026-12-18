@@ -40,7 +40,7 @@ from daimon.core.access_policy import (
 )
 from daimon.core.agent_identity import shown_name
 from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
-from daimon.core.anthropic_guard import anthropic_configured
+from daimon.core.anthropic_guard import anthropic_configured, independent_wake_provider_context
 from daimon.core.approval_gate import ApprovalGate, resolve_approval_gate
 from daimon.core.authz import (
     Action,
@@ -1604,69 +1604,82 @@ async def _admit_gates(
                 public_url=deps.public_url,
             )
 
-        # --- Resolve agent/environment via ma_resolver (self-heals on
-        # archive/recreate); MAResolverMissError propagates unwrapped. This path
-        # always passes cached_id=None, so the resolver's own liveness step never
-        # runs here, and its short TTL cache can hand back an id for an agent
-        # archived since it was cached -- the retrieve below is what settles it. ---
-        agent_id = config.responder_ma_agent_id
-        if agent_id is None:
-            agent_id = await resolve_agent(
+        # A Managed Agents agent lives on Anthropic: its record is read there even when
+        # its reply runs self-hosted, whose guard forbids every other Anthropic call.
+        async with independent_wake_provider_context():
+            # --- Resolve agent/environment via ma_resolver (self-heals on
+            # archive/recreate); MAResolverMissError propagates unwrapped. This path
+            # always passes cached_id=None, so the resolver's own liveness step never
+            # runs here, and its short TTL cache can hand back an id for an agent
+            # archived since it was cached -- the retrieve below is what settles it. ---
+            agent_id = config.responder_ma_agent_id
+            if agent_id is None:
+                agent_id = await resolve_agent(
+                    deps.anthropic,
+                    tenant_id=tenant_id,
+                    daimon_tag=config.agent_name,
+                    cached_id=None,
+                    apply_callable=_apply,
+                    cache=deps.resolver_cache,
+                )
+            env_id = await resolve_environment(
                 deps.anthropic,
                 tenant_id=tenant_id,
-                daimon_tag=config.agent_name,
+                daimon_tag=config.environment_name,
                 cached_id=None,
                 apply_callable=_apply,
                 cache=deps.resolver_cache,
             )
-        env_id = await resolve_environment(
-            deps.anthropic,
-            tenant_id=tenant_id,
-            daimon_tag=config.environment_name,
-            cached_id=None,
-            apply_callable=_apply,
-            cache=deps.resolver_cache,
-        )
 
-        # A bound thread resolves its responder by concrete id, never by name: a
-        # recreated namesake must not inherit the conversation. Which concrete
-        # lookup depends on why the thread is bound -- a setup conversation must
-        # answer as the built-in Daimon (`get_setup_responder` asserts that), while
-        # a thread whose task was handed to another agent answers as that agent,
-        # which is an ordinary tenant-and-archive-checked retrieve.
-        if config.thread_binding_kind in ("handoff", "owner", "web", "helper"):
-            agent = await get_setup_agent(
-                deps.anthropic, tenant_id=tenant_id, ma_agent_id=agent_id, records=deps.sessionmaker
-            )
-        elif config.thread_binding_id is not None:
-            agent = await get_setup_responder(
-                deps.anthropic, tenant_id=tenant_id, ma_agent_id=agent_id, records=deps.sessionmaker
-            )
-        else:
+            # A bound thread resolves its responder by concrete id, never by name: a
+            # recreated namesake must not inherit the conversation. Which concrete
+            # lookup depends on why the thread is bound -- a setup conversation must
+            # answer as the built-in Daimon (`get_setup_responder` asserts that), while
+            # a thread whose task was handed to another agent answers as that agent,
+            # which is an ordinary tenant-and-archive-checked retrieve.
+            if config.thread_binding_kind in ("handoff", "owner", "web", "helper"):
+                agent = await get_setup_agent(
+                    deps.anthropic,
+                    tenant_id=tenant_id,
+                    ma_agent_id=agent_id,
+                    records=deps.sessionmaker,
+                )
+            elif config.thread_binding_id is not None:
+                agent = await get_setup_responder(
+                    deps.anthropic,
+                    tenant_id=tenant_id,
+                    ma_agent_id=agent_id,
+                    records=deps.sessionmaker,
+                )
+            else:
+                try:
+                    agent = await retrieve_agent_cached(
+                        deps.anthropic, deps.resolver_cache, tenant_id, agent_id
+                    )
+                except APIStatusError as err:
+                    if err.status_code not in (400, 404):
+                        raise
+                    deps.resolver_cache.pop((tenant_id, "agent", config.agent_name), None)
+                    raise MAResolverMissError(
+                        kind="agent", tenant_id=tenant_id, daimon_tag=config.agent_name
+                    ) from err
+            if (observation := current_outcome.get()) is not None:
+                observation.agent_id = agent.id
             try:
-                agent = await retrieve_agent_cached(
-                    deps.anthropic, deps.resolver_cache, tenant_id, agent_id
+                environment = await retrieve_environment_cached(
+                    deps.anthropic,
+                    deps.resolver_cache,
+                    tenant_id,
+                    env_id,
+                    records=deps.sessionmaker,
                 )
             except APIStatusError as err:
                 if err.status_code not in (400, 404):
                     raise
-                deps.resolver_cache.pop((tenant_id, "agent", config.agent_name), None)
+                deps.resolver_cache.pop((tenant_id, "environment", config.environment_name), None)
                 raise MAResolverMissError(
-                    kind="agent", tenant_id=tenant_id, daimon_tag=config.agent_name
+                    kind="environment", tenant_id=tenant_id, daimon_tag=config.environment_name
                 ) from err
-        if (observation := current_outcome.get()) is not None:
-            observation.agent_id = agent.id
-        try:
-            environment = await retrieve_environment_cached(
-                deps.anthropic, deps.resolver_cache, tenant_id, env_id, records=deps.sessionmaker
-            )
-        except APIStatusError as err:
-            if err.status_code not in (400, 404):
-                raise
-            deps.resolver_cache.pop((tenant_id, "environment", config.environment_name), None)
-            raise MAResolverMissError(
-                kind="environment", tenant_id=tenant_id, daimon_tag=config.environment_name
-            ) from err
     mark("agent_environment")
 
     # --- Liveness check on the already-retrieved agent: it was archived out of

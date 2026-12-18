@@ -86,7 +86,7 @@ from mux.contracts.config import (
 from mux.contracts.ids import PROVIDERS, ChannelRef, ModelRef, Provider, ThreadRef
 from mux.contracts.profile import SUPPORTED, Capability, Effort, Profile
 from mux.contracts.resources import AgentSpec
-from mux.errors import InvalidConfig, ScopeViolation, UnsupportedCapability
+from mux.errors import InvalidConfig, ProviderError, ScopeViolation, UnsupportedCapability
 from mux.profiles import (
     INLINE_REUSE,
     MANAGED_AGENTS,
@@ -111,6 +111,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.core.config import Settings
+    from daimon.core.scope import DeploymentDefault
     from daimon.core.selfhosted_models import ModelOffer
     from daimon.core.stores.domain import SelfHostedModelRow
 
@@ -180,6 +181,7 @@ async def effective_thread_backend(
     thread_id: str | None,
     caller_id: str | None,
     agent_id: uuid.UUID | None = None,
+    daimon_record: bool = False,
 ) -> Provider:
     """Honor the retained shared/caller binding before the current channel selection.
 
@@ -187,7 +189,9 @@ async def effective_thread_backend(
     are read, so deciding whether provider access is allowed cannot itself
     send conversation content to a provider. With `agent_id`, a revision kept for
     another agent is passed over, as admission passes it (`resolve_preference`),
-    and a channel nobody pinned runs that agent's own choice of backend.
+    and a channel nobody pinned runs the conversation's pick (`thread_backend`, a
+    Claude pick only for a Managed Agents record, not a `daimon_record`), else
+    that agent's own choice of backend.
     """
     channel = channel_ref(tenant_id, platform, channel_id)
     latest, ever_shared = await current_backend_and_sharing(session, channel)
@@ -207,8 +211,103 @@ async def effective_thread_backend(
         or await mux_state.config_origin(session, channel, latest.local) != "channel_clear"
     ):
         return latest.backend
-    own = await agent_backends.current(session, tenant_id, agent_id) if agent_id else None
-    return own.backend if own is not None and own.backend is not None else DEFAULT_BACKEND
+    if agent_id is None:
+        return DEFAULT_BACKEND
+    from daimon.core.thread_models import thread_backend
+
+    picked = await thread_backend(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        conversation_id=thread_id or channel_id,
+        agent_id=agent_id,
+        daimon_record=daimon_record,
+    )
+    revision = (
+        picked.consent
+        if picked is not None
+        else await agent_backends.current(session, tenant_id, agent_id)
+    )
+    return revision.backend if revision is not None and revision.backend else DEFAULT_BACKEND
+
+
+@dataclass(frozen=True)
+class AnsweringAgent:
+    """The agent whose turn a conversation runs, as `effective_thread_backend` weighs it."""
+
+    agent_id: uuid.UUID
+    daimon_record: bool
+
+    @classmethod
+    def of(cls, tenant_id: uuid.UUID, ma_agent_id: str) -> AnsweringAgent:
+        from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
+
+        return cls(
+            derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id),
+            ma_agent_id.startswith(DAIMON_ID_PREFIXES),
+        )
+
+
+async def answering_agent(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_id: str,
+    thread_id: str | None,
+    default: DeploymentDefault,
+) -> AnsweringAgent | None:
+    """The agent that answers here, read locally as admission picks it: the thread's
+    private copy or responder, else a Daimon record the name holds, else the name's own
+    backend revision. None when no agent or no revision is found."""
+    from daimon.core.defaults.owned import owned_scope, resolve_owned_agent
+    from daimon.core.scope import ScopeContext
+    from daimon.core.stores.scoped_config_read import resolve
+    from daimon.core.stores.thread_agent_bindings import get_binding
+
+    async with sessionmaker() as session:
+        binding = (
+            await get_binding(
+                session,
+                tenant_id=tenant_id,
+                platform=platform,
+                parent_channel_id=channel_id,
+                thread_id=thread_id,
+            )
+            if thread_id is not None
+            else None
+        )
+        if binding is not None and binding.kind == "owner" and not binding.deleted:
+            return AnsweringAgent.of(tenant_id, binding.responder_ma_agent_id)
+        try:
+            config = await resolve(
+                session,
+                context=ScopeContext(
+                    tenant_id=tenant_id,
+                    channel_id=channel_id,
+                    platform=platform,
+                    thread_id=thread_id,
+                ),
+                default=default,
+            )
+        except DaimonError:
+            return None
+        if config.responder_ma_agent_id is not None:
+            return AnsweringAgent.of(tenant_id, config.responder_ma_agent_id)
+        if config.agent_name is None:
+            return None
+        named = await agent_backends.current_by_name(
+            session, tenant_id=tenant_id, agent_name=config.agent_name
+        )
+    try:
+        record = await resolve_owned_agent(
+            sessionmaker, owned_scope(tenant_id, None), config.agent_name
+        )
+    except ProviderError as miss:
+        if miss.category != "not_found":
+            raise
+        return AnsweringAgent(named.agent_id, daimon_record=False) if named else None
+    return AnsweringAgent.of(tenant_id, record.ref.id)
 
 
 async def kept_thread_backend(
