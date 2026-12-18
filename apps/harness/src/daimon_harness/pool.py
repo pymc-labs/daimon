@@ -25,8 +25,17 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Set
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Set,
+)
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -34,6 +43,7 @@ from pathlib import Path
 from typing import Annotated, Any, Final, Literal, cast
 from urllib.parse import urlsplit
 
+import httpcore
 import httpx
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -268,6 +278,42 @@ class Named:
     busy_until: float = 0.0
 
 
+class _SocketOnly(httpcore.AsyncNetworkBackend):
+    """Connects to the Unix socket at the path itself, never through a link: a container can
+    replace its own socket's path, for example with a link to the Docker socket."""
+
+    def __init__(self) -> None:
+        self.anyio = cast(httpcore.AsyncNetworkBackend, httpcore.AnyIOBackend())
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[httpcore.SOCKET_OPTION] | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        try:
+            descriptor = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+        except OSError as exc:
+            raise httpcore.ConnectError(type(exc).__name__) from None
+        try:
+            if not stat.S_ISSOCK(os.fstat(descriptor).st_mode):
+                raise httpcore.ConnectError("not a socket")
+            return await self.anyio.connect_unix_socket(
+                f"/proc/self/fd/{descriptor}", timeout, socket_options
+            )
+        finally:
+            os.close(descriptor)
+
+    async def sleep(self, seconds: float) -> None:
+        await self.anyio.sleep(seconds)
+
+
+class _SocketTransport(httpx.AsyncHTTPTransport):
+    def __init__(self, path: Path) -> None:
+        super().__init__()
+        self._pool = httpcore.AsyncConnectionPool(uds=str(path), network_backend=_SocketOnly())
+
+
 class _Relayed(StreamingResponse):
     """A streamed answer whose `done` runs however it ends: finished, cut by the client, or
     never started."""
@@ -406,7 +452,7 @@ class Pool:
         token = derive(self.secret, "harness", conversation.key, nonce)
         conversation.nonce = nonce
         conversation.client = httpx.AsyncClient(
-            transport=httpx.AsyncHTTPTransport(uds=str(socket_path)),
+            transport=_SocketTransport(socket_path),
             base_url="http://conversation",
             headers={"Authorization": f"Bearer {token}"},
             timeout=httpx.Timeout(None, connect=CONNECT_TIMEOUT_S),

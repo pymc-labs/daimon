@@ -930,6 +930,28 @@ async def test_eviction_passes_over_a_conversation_locked_while_it_probes(
         assert refused.value.detail == "pool_full"
 
 
+async def test_the_manager_never_follows_a_link_at_a_containers_socket(setup: Setup) -> None:
+    """A container can replace its socket's path, say with a link to the Docker socket."""
+    await setup.client.get(events())
+    reached: list[bool] = []
+
+    async def decoy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        reached.append(True)
+        writer.close()
+
+    server = await asyncio.start_unix_server(decoy, setup.root / "decoy.sock")
+    path = setup.root / "run" / "conv" / KEY / "harness.sock"
+    path.unlink()
+    path.symlink_to(setup.root / "decoy.sock")
+    conversation = setup.pool.conversations[KEY]
+    assert conversation.client is not None
+    await conversation.client.aclose()
+    setup.pool.connect(conversation, setup.nonce(KEY))  # no connection kept from before
+    async with server:
+        assert await setup.pool.state(conversation) == "broken"
+    assert not reached
+
+
 async def test_a_restarted_manager_adopts_running_containers(setup: Setup) -> None:
     await setup.client.get(events(1))
     await setup.client.get(events(2))
