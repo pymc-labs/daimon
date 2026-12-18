@@ -488,6 +488,7 @@ RUNS_NO_AGENT = frozenset(
         "_sweep_retired_turn_card_intents",
         "_sweep_routine_outputs",
         "_sweep_secret_shares",
+        "_sweep_selfhosted_catalogs",
         "_sweep_slack_event_dedup",
         "_sweep_wizard_sessions",
         "_usage_sweep_once",
