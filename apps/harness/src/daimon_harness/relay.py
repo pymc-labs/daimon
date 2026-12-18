@@ -403,7 +403,7 @@ def generation_usage(record: Mapping[str, object], generation_id: str) -> Usage 
 
 
 async def look_up(provider: Provider, auth: Mapping[str, str], generation_id: str) -> Usage | None:
-    """Ask the provider what one request cost, a few times while it records it."""
+    """Ask the provider what one request cost, a few times while it records it in full."""
     assert provider.usage_lookup is not None
     url = provider.base_url.rstrip("/") + "/" + provider.usage_lookup
     async with httpx.AsyncClient(
@@ -415,7 +415,8 @@ async def look_up(provider: Provider, auth: Mapping[str, str], generation_id: st
                 found = await client.get(url, params={"id": generation_id}, headers=dict(auth))
                 if found.status_code == 200:
                     record = fields((parse(found.content) or {}).get("data"))
-                    return generation_usage(record, generation_id)
+                    if (usage := generation_usage(record, generation_id)) is not None:
+                        return usage  # a record still being filled in is asked again
     return None
 
 

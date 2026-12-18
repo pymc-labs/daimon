@@ -642,7 +642,8 @@ async def test_a_cut_request_reports_the_usage_its_gateway_records_later(
         assert b"".join([chunk async for chunk in reply.chunks()]) == cut
     assert [data.get("kind") for _, data in events] == [None, "usage_unavailable"]
     await asyncio.gather(*relay_module.lookups)
-    assert [str(r.url) for r in lookups] == ["http://upstream.test/v1/generation?id=gen-1"] * 2
+    asks = 2 if expected else 3  # an incomplete record is asked again until the last delay
+    assert [str(r.url) for r in lookups] == ["http://upstream.test/v1/generation?id=gen-1"] * asks
     assert all(r.headers["authorization"] == f"Bearer {KEY}" for r in lookups)
     late = [data for kind, data in events if kind == "usage"]
     request_id = events[0][1]["request_id"]
@@ -652,6 +653,25 @@ async def test_a_cut_request_reports_the_usage_its_gateway_records_later(
         assert late == [{"request_id": request_id, "model": "fake/m", **asdict(expected)}]
         UsageData.model_validate(late[0])
         assert ACCOUNT not in repr(late)
+
+
+async def test_a_record_still_being_filled_in_is_asked_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    partial = {**RECORD, "native_tokens_completion": None}
+    answers = iter([partial, partial, RECORD])
+    asks: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        asks.append(request)
+        return httpx.Response(200, json={"data": next(answers)})
+
+    monkeypatch.setattr(relay_module, "upstream_transport", lambda: httpx.MockTransport(upstream))
+    monkeypatch.setattr(relay_module, "LOOKUP_DELAYS_S", (0, 0, 0))
+    gateway = replace(provider("chat_completions"), usage_lookup="generation")
+    found = await relay_module.look_up(gateway, {}, "gen-1")
+    assert found is not None and found.output_tokens == 11
+    assert len(asks) == 3
 
 
 NAMES = st.sampled_from(
