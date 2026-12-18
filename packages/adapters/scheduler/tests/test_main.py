@@ -2694,6 +2694,7 @@ async def test_fire_closure_threads_public_url_from_settings(
         session_factory: object,
         defaults_root: object,
         *,
+        door_names: frozenset[str],
         tenant_id: uuid.UUID,
         public_url: str | None = None,
     ) -> object:
