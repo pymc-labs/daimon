@@ -155,6 +155,7 @@ class Connection(Row):
     knowledge: list[Knowledge]
     agents: list[Held]
     can: Can
+    note: str | None
 
 
 class Mentioned(BaseModel):
@@ -400,6 +401,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             knowledge=[Knowledge(uri=address, name=name) for name, address in found.knowledge],
             agents=[Held(id=a.id, name=_agent_name(a), avatar=faces.get(a.id)) for a in held],
             can=Can(edit=found.can_edit, resume=found.can_resume, review=found.can_review),
+            note=found.note,
         )
 
     async def share_doc(actor: Actor, share_id: uuid.UUID | None) -> Share:

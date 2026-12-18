@@ -183,6 +183,7 @@ async def test_a_person_who_does_not_manage_a_connection_reads_its_host_not_its_
     assert detail.json()["host"] == "docs.example.com" and detail.json()["url"] is None
     assert URL not in listed.text + detail.text, "the address is not theirs to read"
     assert managed.json()["url"] == URL, "who manages a connection reads it"
+    assert detail.json()["note"] == "The server did not answer.", "why a panel may be out of date"
 
 
 async def test_a_change_that_left_agents_out_of_date_says_so(
