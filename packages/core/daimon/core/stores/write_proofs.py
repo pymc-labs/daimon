@@ -335,13 +335,10 @@ class _Facts:
     row: WriteProofRow | None
     authority: LockedAuthority
 
-    def proof_authority(self, row: WriteProofRow) -> Authority:
-        return _authority_at(
+    def target_authority(self, row: WriteProofRow) -> Authority:
+        individual = _authority_at(
             self.authority.proofs.get(row.id, Unavailable.UNKNOWN), row.evidence, self.now
         )
-
-    def target_authority(self, row: WriteProofRow) -> Authority:
-        individual = self.proof_authority(row)
         execution = _authority_at(self.authority.execution, row.evidence, self.now)
         if Unavailable.INVALIDATED in (individual, execution):
             return Unavailable.INVALIDATED
@@ -500,7 +497,7 @@ async def _transition(session: AsyncSession, event: Event, facts: _Facts) -> Res
             # Incomplete, failed or uncertain posting retires still-pending work.
             return await _retire_pending(session, facts, row)
         case EnableAck():
-            return _enable_ack(facts, row)
+            return await _enable_ack(session, facts, row)
         case EnableFailed():
             # Failed or uncertain enable, or restart without established completion.
             return await _retire_pending(session, facts, row)
@@ -548,6 +545,21 @@ async def _finish(
     return await _change(
         session, row, status=status, finished_at=_transition_time(now, row), **values
     )
+
+
+async def _refresh_unused(
+    session: AsyncSession,
+    facts: _Facts,
+    row: WriteProofRow,
+    authority: Authority,
+    **values: object,
+) -> tuple[WriteProofRow, Outcome | None]:
+    if row.status in _UNUSED:
+        if not _timely(facts.now, row):
+            return await _finish(session, row, "expired", facts.now, **values), Outcome.EXPIRED
+        if authority == Unavailable.INVALIDATED:
+            return await _finish(session, row, "retired", facts.now, **values), Outcome.RETIRED
+    return row, None
 
 
 async def _retire_unused(
@@ -605,13 +617,9 @@ async def _issue(session: AsyncSession, event: Issue, facts: _Facts) -> Result:
         return Result(Outcome.REFUSED)
     # Exact replay, including after uncertainty or the loss of live execution.
     if original is not None:
-        if original.status in _UNUSED and not _timely(facts.now, original):
-            original = await _finish(session, original, "expired", facts.now)
-        elif (
-            original.status in _UNUSED
-            and facts.target_authority(original) == Unavailable.INVALIDATED
-        ):
-            original = await _finish(session, original, "retired", facts.now)
+        original, _ = await _refresh_unused(
+            session, facts, original, facts.target_authority(original)
+        )
         return Result(Outcome.REPLAYED, original)
 
     # Ordinary reads use their independent entrance without write evidence or preparation.
@@ -635,8 +643,7 @@ async def _issue(session: AsyncSession, event: Issue, facts: _Facts) -> Result:
         return Result(Outcome.REFUSED)
 
     for row in facts.rows:
-        if row.status in _UNUSED and not _timely(facts.now, row):
-            await _finish(session, row, "expired", facts.now)
+        await _refresh_unused(session, facts, row, Unavailable.UNKNOWN)
     expires = min(
         facts.now + event.timeout,
         subject.evidence.execution.recovery_deadline - timedelta(seconds=5),
@@ -687,8 +694,13 @@ async def _record_post(
     session: AsyncSession, event: Post, facts: _Facts, row: WriteProofRow
 ) -> Result:
     ids = row.card.message_ids
-    # Previously recorded fragment acknowledgement.
+    authority = facts.target_authority(row)
     if 0 <= event.position < len(ids) and ids[event.position] == event.message_id:
+        row, ended = await _refresh_unused(session, facts, row, authority)
+        if ended is not None:
+            return Result(ended, row)
+        if row.status in _UNUSED and not isinstance(authority, Live):
+            return Result(Outcome.DISABLE, row)
         return Result(Outcome.UNCHANGED, row)
     # Conflicting acknowledgement is a posting failure. Completed locators are immutable.
     if (
@@ -697,57 +709,43 @@ async def _record_post(
         or event.message_id in ids
         or not _valid_identifier(event.message_id)
     ):
-        return await _retire_pending(session, facts, row)
+        return await _retire_pending(session, facts, row, authority=authority)
 
     card = ProofCard(message_ids=(*ids, event.message_id), posted=False)
-    # A new confirmed locator returns after Stop, expiry or retirement.
+    card_data = card.model_dump(mode="json")
+    row, ended = await _refresh_unused(session, facts, row, authority, card=card_data)
+    if ended is not None:
+        return Result(ended, row)
+    # Only live pending work can complete posting.
     if row.status != "pending":
-        return Result(
-            Outcome.LATE_FRAGMENT, await _change(session, row, card=card.model_dump(mode="json"))
-        )
-    # Posting returns after the pending row's deadline or authority ended.
-    if not _timely(facts.now, row):
-        return Result(
-            Outcome.EXPIRED,
-            await _finish(session, row, "expired", facts.now, card=card.model_dump(mode="json")),
-        )
-    authority = facts.proof_authority(row)
-    if authority == Unavailable.INVALIDATED:
-        return Result(
-            Outcome.RETIRED,
-            await _finish(session, row, "retired", facts.now, card=card.model_dump(mode="json")),
-        )
+        return Result(Outcome.LATE_FRAGMENT, await _change(session, row, card=card_data))
     if not isinstance(authority, Live):
-        return Result(
-            Outcome.DISABLE, await _change(session, row, card=card.model_dump(mode="json"))
-        )
-    # Proper intermediate fragment.
+        return Result(Outcome.DISABLE, await _change(session, row, card=card_data))
     if not event.complete:
-        return Result(
-            Outcome.FRAGMENT_RECORDED,
-            await _change(session, row, card=card.model_dump(mode="json")),
-        )
-    # Complete ordered face commits before enabling controls.
+        return Result(Outcome.FRAGMENT_RECORDED, await _change(session, row, card=card_data))
     complete = ProofCard(message_ids=card.message_ids, posted=True)
     return Result(
         Outcome.POSTED, await _change(session, row, card=complete.model_dump(mode="json"))
     )
 
 
-async def _retire_pending(session: AsyncSession, facts: _Facts, row: WriteProofRow) -> Result:
+async def _retire_pending(
+    session: AsyncSession,
+    facts: _Facts,
+    row: WriteProofRow,
+    *,
+    authority: Authority = Unavailable.UNKNOWN,
+) -> Result:
     if row.status == "pending":
         return Result(Outcome.RETIRED, await _finish(session, row, "retired", facts.now))
+    row, _ = await _refresh_unused(session, facts, row, authority)
     return Result(Outcome.DISABLE, row)
 
 
-def _enable_ack(facts: _Facts, row: WriteProofRow) -> Result:
-    # Success or late acknowledgement preserves the record and projects current state.
-    if (
-        row.status == "pending"
-        and row.card.posted
-        and _timely(facts.now, row)
-        and isinstance(facts.target_authority(row), Live)
-    ):
+async def _enable_ack(session: AsyncSession, facts: _Facts, row: WriteProofRow) -> Result:
+    authority = facts.target_authority(row)
+    row, _ = await _refresh_unused(session, facts, row, authority)
+    if row.status == "pending" and row.card.posted and isinstance(authority, Live):
         return Result(Outcome.ENABLED, row)
     return Result(Outcome.DISABLE, row)
 
@@ -763,16 +761,12 @@ def _authentic_press(event: Press, row: WriteProofRow) -> bool:
 
 
 async def _answer(session: AsyncSession, event: Press, facts: _Facts, row: WriteProofRow) -> Result:
-    # Repeated press returns the original state without another answer.
+    authority = facts.target_authority(row)
+    row, ended = await _refresh_unused(session, facts, row, authority)
+    if ended is not None:
+        return Result(ended, row)
     if row.status != "pending":
         return Result(Outcome.UNCHANGED, row)
-    # Pending press after expiry.
-    if not _timely(facts.now, row):
-        return Result(Outcome.EXPIRED, await _finish(session, row, "expired", facts.now))
-    # Disqualifying authority change.
-    authority = facts.target_authority(row)
-    if authority == Unavailable.INVALIDATED:
-        return Result(Outcome.RETIRED, await _finish(session, row, "retired", facts.now))
     group = _repeat_group(facts.rows, _subject(row), _stored_arguments(row))
     # Pending press against a blocked repeat key.
     if any(peer.unconfirmed_at is not None for peer in group):
@@ -808,10 +802,8 @@ async def _stop(session: AsyncSession, event: Stop, facts: _Facts) -> Result:
 
 
 async def _expire(session: AsyncSession, facts: _Facts, row: WriteProofRow) -> Result:
-    # Unused work reaches its fixed expiry.
-    if row.status in _UNUSED and not _timely(facts.now, row):
-        return Result(Outcome.EXPIRED, await _finish(session, row, "expired", facts.now))
-    return Result(Outcome.UNCHANGED)
+    row, ended = await _refresh_unused(session, facts, row, Unavailable.UNKNOWN)
+    return Result(ended, row) if ended is not None else Result(Outcome.UNCHANGED)
 
 
 async def _confirm_failed(session: AsyncSession, facts: _Facts, row: WriteProofRow) -> Result:
@@ -822,13 +814,8 @@ async def _confirm_failed(session: AsyncSession, facts: _Facts, row: WriteProofR
 
 
 async def _confirm_unknown(session: AsyncSession, facts: _Facts, row: WriteProofRow) -> Result:
-    # Unknown acknowledgement preserves only the original usable authority until expiry or R.
-    if row.status in _UNUSED:
-        if not _timely(facts.now, row):
-            return Result(Outcome.EXPIRED, await _finish(session, row, "expired", facts.now))
-        if facts.target_authority(row) == Unavailable.INVALIDATED:
-            return Result(Outcome.RETIRED, await _finish(session, row, "retired", facts.now))
-    return Result(Outcome.UNCHANGED)
+    row, ended = await _refresh_unused(session, facts, row, facts.target_authority(row))
+    return Result(ended, row) if ended is not None else Result(Outcome.UNCHANGED)
 
 
 async def _claim(session: AsyncSession, event: Claim, facts: _Facts) -> Result:
@@ -840,34 +827,24 @@ async def _claim(session: AsyncSession, event: Claim, facts: _Facts) -> Result:
         return Result(Outcome.REFUSED)
     group = _repeat_group(facts.rows, subject, arguments)
     authority = _authority_at(facts.authority.execution, subject.evidence, facts.now)
-    if not isinstance(authority, Live):
-        await _retire_unused(
-            session,
-            [
-                row
-                for row in group
-                if _subject(row) == subject
-                and facts.proof_authority(row) == Unavailable.INVALIDATED
-            ],
-            facts.now,
-        )
-        return Result(Outcome.REFUSED)
-
-    # Construct exact candidates and update the group before evaluating its ordered rows.
+    # Refresh exact candidates before using the repeat group's ordered state.
     eligible: list[WriteProofRow] = []
     for index, row in enumerate(group):
         if row.status not in _UNUSED or _subject(row) != subject:
             continue
-        if not _timely(facts.now, row):
-            group[index] = await _finish(session, row, "expired", facts.now)
-            continue
-        individual = facts.proof_authority(row)
-        if individual == Unavailable.INVALIDATED:
-            group[index] = await _finish(session, row, "retired", facts.now)
-            continue
-        if isinstance(individual, Live) and row.status == "approved" and row.card.posted:
+        combined = facts.target_authority(row)
+        row, ended = await _refresh_unused(session, facts, row, combined)
+        group[index] = row
+        if (
+            ended is None
+            and isinstance(combined, Live)
+            and row.status == "approved"
+            and row.card.posted
+        ):
             eligible.append(row)
 
+    if not isinstance(authority, Live):
+        return Result(Outcome.REFUSED)
     # Claim against a blocked key, including pending and different-attempt siblings.
     if any(row.unconfirmed_at is not None for row in group):
         await _retire_unused(session, group, facts.now)
