@@ -185,11 +185,11 @@ These variables of the `harness` service tune it; set one in
   `credential_ref` keeps the operator's own credential and is called directly.
   Outside a shared thread, the harness asks the person about `ask` rules itself;
   Daimon trusts the operator's harness to have asked and runs the call.
-- **Skills.** Custom skills, channel skills and new versions are kept in Daimon's
-  own catalog, never uploaded to a provider. One skill is up to 28 MiB and a
-  reply's skills together 56 MiB, unpacked; more is refused or left out with a
-  notice. A skill is read only inside its workspace. Library and server skills
-  stay Anthropic only.
+- **Skills.** Custom skills, channel skills and new versions stay in Daimon's
+  catalog, never at a provider. A skill is up to 28 MiB and a reply's skills
+  56 MiB, unpacked; more is refused or left out. A skill is read only inside its
+  workspace. Library and server skills stay Anthropic only. Office skills are
+  Daimon's open copies; skill settings apply.
 - **Agent edits.** Editing an agent applies to an open thread at its next
   message, on the same harness session. A reply already running finishes on its
   old configuration, and a message sent meanwhile is told to wait. A different

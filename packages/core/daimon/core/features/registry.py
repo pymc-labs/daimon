@@ -75,12 +75,6 @@ _OFF_ON: Final[Mapping[str, str]] = {"off": "Off", "on": "On"}
 """A guardrail's on/off: On is the stricter value, so it comes last."""
 EVERY_PLATFORM: Final[frozenset[str]] = frozenset({"*"})
 """`platforms` for a feature that applies wherever a turn runs, chat or not (web, CLI, MCP)."""
-_MANAGED_AGENTS_ONLY: Final[Mapping[str, tuple[Tier, ...]]] = {
-    _GEMINI: (),
-    _OPENAI: (),
-    _SELFHOSTED: (),
-}
-"""Runs only on Claude agent turns; Gemini, OpenAI and self-hosted agents never get it."""
 BACKEND_NAMES: Final[Mapping[str, str]] = {
     _ANTHROPIC: "Claude",
     _GEMINI: "Gemini",
@@ -412,9 +406,9 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         doc=(
             "The skills Daimon adds for the chat app, such as its formatting. They need the read "
             "tool, so they are off wherever it is. A conversation keeps what it started with "
-            "until /new. Claude agents only."
+            "until /new. Not for OpenAI or Gemini."
         ),
-        backend_tiers=_MANAGED_AGENTS_ONLY,
+        backend_tiers={_GEMINI: (), _OPENAI: ()},
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
         authority=Authority(DelegatedAction.SKILLS),

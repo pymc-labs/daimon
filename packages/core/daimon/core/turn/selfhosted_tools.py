@@ -33,6 +33,7 @@ from daimon.core.skills.ingest import (
 )
 from daimon.core.stores.domain import ChannelSkillRow
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
+from daimon.core.turn.session_skills import OPEN_SKILLS
 from mux.contracts.ids import ResourceRef, Scope, SkillRef
 from mux.contracts.ports import Agents
 from mux.contracts.resources import Agent, MCPConnection, SkillUpload, SkillUploadFile
@@ -46,6 +47,7 @@ from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
+    from daimon.core.features.session_identity import SessionIdentity
     from daimon.core.turn_hold import TurnHold
 
 DAIMON_MCP_SERVER = "daimon-mcp"
@@ -441,6 +443,32 @@ async def mint_turn_mcp_authorization(
         requester_account_id=requester_account_id,
     )
     return MintedMcpAuthorization(SecretStr(f"Bearer {token}"), jti, expires_at)
+
+
+def switched_skills(
+    identity: SessionIdentity,
+    *,
+    agent: Sequence[SkillRef],
+    platform: Sequence[SkillRef],
+    channel: Sequence[ChannelSkillRow],
+) -> tuple[tuple[SkillRef, ...], tuple[SkillRef, ...], list[ChannelSkillRow]]:
+    """The agent, platform and channel skills a reply keeps under the place's switches.
+
+    A built-in office skill is Daimon's open copy of it, which loads from the local seeds.
+    """
+
+    def copy(ref: SkillRef) -> SkillRef:
+        return (
+            SkillRef(id=OPEN_SKILLS[ref.id])
+            if is_builtin_skill(ref) and ref.id in OPEN_SKILLS
+            else ref
+        )
+
+    return (
+        tuple(map(copy, agent)) if identity.agent_skills else (),
+        tuple(map(copy, platform)) if identity.on("platform_skills") else (),
+        list(channel) if identity.on("channel_skills") else [],
+    )
 
 
 def load_seeded_turn_skill_bundles(

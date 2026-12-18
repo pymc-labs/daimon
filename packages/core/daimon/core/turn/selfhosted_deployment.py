@@ -271,6 +271,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         from daimon.core.turn.selfhosted_tools import (
             build_turn_tools,
             load_turn_skill_bundles,
+            switched_skills,
         )
 
         public_url, signing_secret = request.deps.mcp.public_url, request.deps.mcp.jwt_secret
@@ -282,13 +283,6 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             ),
             *feature_skill_refs(preparation.admission.features),
         )
-        platform_refs = tuple(
-            SkillRef(
-                id=skill.skill_id,
-                source=MANAGED_AGENTS.provider if skill.type != "custom" else None,
-            )
-            for skill in platform_authored
-        )
         async with request.deps.sessionmaker() as session:
             channel_rows = await list_channel_skills(
                 session,
@@ -296,12 +290,24 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 platform=request.platform,
                 channel_id=revision.channel.channel_id,
             )
+        own_refs, platform_refs, channel_rows = switched_skills(
+            preparation.admission.identity,
+            agent=agent.spec.skills or (),
+            platform=tuple(
+                SkillRef(
+                    id=skill.skill_id,
+                    source=MANAGED_AGENTS.provider if skill.type != "custom" else None,
+                )
+                for skill in platform_authored
+            ),
+            channel=channel_rows,
+        )
         names = tuple(
             dict.fromkeys(
                 name for name in (agent.spec.name, preparation.admission.config.agent_name) if name
             )
         )
-        refs = tuple(agent.spec.skills or ()) + platform_refs
+        refs = own_refs + platform_refs
         held = {skill.id for skill in refs}
         refs += tuple(
             SkillRef(id=row.skill_id, version=row.version)
@@ -350,7 +356,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 connection.model_copy(update={"tool_policy": {}})
                 for connection in agent.spec.mcp_servers or ()
             ),
-            agent_skills=agent.spec.skills or (),
+            agent_skills=own_refs,
             platform_skills=platform_refs,
             channel_skills=channel_rows,
         )

@@ -15,6 +15,7 @@ from typing import cast
 import jwt
 import pytest
 from daimon.core.config import McpCredentialBinding, SelfHostedSettings, Settings
+from daimon.core.features.session_identity import DEFAULT_IDENTITY, SessionIdentity
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.neutral_resources import skill_upload
 from daimon.core.skills.ingest import SkillBundle, SkillIngestError, bundle_from_files
@@ -27,6 +28,7 @@ from daimon.core.turn.selfhosted_tools import (
     load_seeded_turn_skill_bundles,
     load_turn_skill_bundles,
     mint_turn_mcp_authorization,
+    switched_skills,
 )
 from mux.contracts.ids import ModelRef, ResourceRef, Revision, Scope, SkillRef
 from mux.contracts.ports import Agents
@@ -653,7 +655,7 @@ def test_unavailable_channel_pin_is_skipped_without_using_latest() -> None:
     assert tools.skipped == (SkippedSkill("pin", "pinned_bundle_unavailable"),)
 
 
-async def test_real_shipped_daimon_agent_builds_with_expected_builtin_skips() -> None:
+async def test_real_shipped_daimon_agent_builds_with_the_open_office_skills() -> None:
     from daimon.core.defaults.loader import load_agent_specs
 
     defaults = Path(__file__).resolve().parents[3] / "defaults"
@@ -670,21 +672,38 @@ async def test_real_shipped_daimon_agent_builds_with_expected_builtin_skips() ->
         principal_id="caller",
         authorization_id="admitted",
     )
+    own, teams, _ = switched_skills(DEFAULT_IDENTITY, agent=own, platform=teams, channel=[])
     bundles = await load_turn_skill_bundles(defaults / "skills", (*own, *teams), scope=scope)
     # The production async host must keep packaging/decompression off its loop.
     import asyncio
 
     tools = await asyncio.to_thread(build, refs=own, platform_refs=teams, bundles=bundles)
-    assert {skip.name for skip in tools.skipped} == {"docx", "pptx", "xlsx"}
-    assert all(skip.reason == "provider_builtin" for skip in tools.skipped)
-    assert {skill.name for skill in tools.skills} == {
-        ref.id for ref in (*own, *teams) if ref.id not in {"docx", "pptx", "xlsx"}
-    }
+    assert tools.skipped == ()
+    assert {skill.name for skill in tools.skills} == {ref.id for ref in (*own, *teams)}
+    assert {"open-docx", "open-pptx", "open-xlsx"} <= {skill.name for skill in tools.skills}
     assert "marimo_notebooks" in {skill.name for skill in tools.skills}
     art = next(skill for skill in tools.skills if skill.name == "pymc-artifact-style")
     assert art.binary_files, "the real artwork/font assets must reach the harness"
     for skill in tools.skills:
         assert skill.sha256 and "SKILL.md" in skill.files
+
+
+@pytest.mark.parametrize("off", ["agent_skills", "platform_skills", "channel_skills", None])
+def test_session_switches_leave_their_skills_out(off: str | None) -> None:
+    identity = SessionIdentity({off: "off"} if off else {})
+    agent, platform, channel = switched_skills(
+        identity,
+        agent=(SkillRef(id="own"), SkillRef(id="pdf")),
+        platform=(SkillRef(id="docx", source="anthropic"), SkillRef(id="fmt")),
+        channel=[row("chan", "chan")],
+    )
+    assert bool(agent) is (off != "agent_skills")
+    assert bool(platform) is (off != "platform_skills")
+    assert bool(channel) is (off != "channel_skills")
+    if agent:
+        assert [ref.id for ref in agent] == ["own", "open-pdf"]
+    if platform:
+        assert [ref.id for ref in platform] == ["open-docx", "fmt"]
 
 
 async def test_retained_channel_pin_loads_exact_authorized_catalog_bytes(
