@@ -8,12 +8,15 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import helpers as tool
 from daimon.adapters.mcp.tools.setup_target import require_turn_origin
+from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.anthropic_guard import without_anthropic
 from daimon.core.config import AnthropicSettings, DatabaseSettings, McpSettings, Settings
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, MA_METADATA_KEY_TENANT
 from daimon.core.features.service import set_workspace_feature
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import helper_asks
+from daimon.core.stores import agent_owners, helper_asks
+from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import Role, TurnOriginRow, UploadedFile
 from daimon.core.stores.file_uploads import create_upload, store_upload_content
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
@@ -58,9 +61,14 @@ async def _setup(
     *,
     serving: bool = True,
     helper_of: uuid.UUID | None = None,
+    sender_foreign: bool = False,
+    role: Role = Role.USER,
 ) -> tuple[_World, AuthIdentity, TurnOriginRow]:
+    """A Slack turn in C1 whose person may ask argon (theirs) and other (pinned to C1),
+    but not theirs (another member's), elsewhere (pinned to C9) or gated (by role)."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
+    someone = await make_account(db_session, tenant=tenant)
     now = datetime.now(UTC)
     origin = await create_origin(
         db_session,
@@ -74,7 +82,7 @@ async def _setup(
         configuration_target_ma_agent_id=None,
         configuration_target_name=None,
         role=Role.USER,
-        sender_foreign=False,
+        sender_foreign=sender_foreign,
         shared_channel=False,
         expires_at=now + timedelta(minutes=10),
         now=now,
@@ -83,6 +91,29 @@ async def _setup(
     )
     if serving:
         await mark_serving_helpers(db_session, origin_id=origin.id)
+    for agent_id, owner in (
+        ("ag_argon", account),
+        ("ag_elsewhere", account),
+        ("ag_theirs", someone),
+    ):
+        await agent_owners.set_owner(
+            db_session,
+            tenant_id=tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id),
+            owner_account_id=owner.id,
+            source="created",
+        )
+    await set_access_policy(
+        db_session,
+        tenant_id=tenant.id,
+        policy=TenantAccessPolicy(
+            agent_rules={
+                "other": AgentRule(runs_in=("C1",)),
+                "gated": AgentRule(runs_in=("C1",), invoker_role_ids=("123",)),
+                "elsewhere": AgentRule(runs_in=("C9",)),
+            },
+        ),
+    )
     await db_session.commit()
     world = _World(sessionmaker)
     for agent_id, name in (
@@ -90,6 +121,9 @@ async def _setup(
         ("ag_argon", "argon"),
         ("ag_gone", "gone"),
         ("ag_other", "other"),
+        ("ag_theirs", "theirs"),
+        ("ag_elsewhere", "elsewhere"),
+        ("ag_gated", "gated"),
     ):
         world.agents.append(
             ma_agent_payload(
@@ -101,12 +135,17 @@ async def _setup(
             )
         )
     auth = auth_identity(
-        account.id, tenant.id, role=Role.USER, platform="slack", chat_session_id="test-session"
+        account.id,
+        tenant.id,
+        role=role,
+        platform="slack",
+        platform_user_id="U1",
+        chat_session_id="test-session",
     )
     return world, auth, origin
 
 
-async def test_the_roster_lists_every_other_live_agent(
+async def test_the_roster_lists_the_agents_the_person_may_use_here(
     db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
 ) -> None:
     world, auth, origin = await _setup(db_session, committing_sessionmaker)
@@ -118,7 +157,35 @@ async def test_the_roster_lists_every_other_live_agent(
     assert [(h.agent_id, h.name, h.purpose) for h in listed.helpers] == [
         ("ag_argon", "argon", "Reads papers"),
         ("ag_other", "other", None),
-    ], "with no setup; the answering agent itself and an archived agent never show"
+    ], (
+        "their own agent and one pinned here, with no setup; never the answering agent, an "
+        "archived one, another member's unrouted agent, one pinned elsewhere or a role-gated one"
+    )
+
+
+@pytest.mark.parametrize(
+    ("role", "sender_foreign", "names"),
+    [
+        (Role.ADMIN, False, ["argon", "other", "theirs"]),
+        (Role.USER, True, []),
+    ],
+)
+async def test_an_admin_also_asks_unrouted_agents_and_a_foreign_sender_none(
+    db_session: AsyncSession,
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    role: Role,
+    sender_foreign: bool,
+    names: list[str],
+) -> None:
+    world, auth, origin = await _setup(
+        db_session, committing_sessionmaker, role=role, sender_foreign=sender_foreign
+    )
+
+    listed = await tool._list_helpers_impl(  # pyright: ignore[reportPrivateUsage]
+        world.runtime(), auth, origin_context_id=str(origin.id)
+    )
+
+    assert [h.name for h in listed.helpers] == names
 
 
 async def test_with_ask_agents_off_only_copies_of_self_may_be_asked(
@@ -179,7 +246,15 @@ async def test_a_self_hosted_agent_lists_the_other_self_hosted_agents(
         ).ref.id
         for name in ("lead-sh", "argon-sh")
     ]
-    origin = origin.model_copy(update={"responder_ma_agent_id": ids[0]})
+    async with committing_sessionmaker.begin() as session:
+        await agent_owners.set_owner(
+            session,
+            tenant_id=auth.tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=ids[1]),
+            owner_account_id=auth.account_id,
+            source="created",
+        )
+    origin = origin.model_copy(update={"responder_ma_agent_id": ids[0], "serves_helpers": True})
 
     with without_anthropic():
         roster = await tool.askable_agents(world.runtime(), auth, origin)

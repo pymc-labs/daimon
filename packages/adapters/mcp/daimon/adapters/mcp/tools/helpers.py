@@ -17,17 +17,21 @@ from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
-from daimon.adapters.mcp.tools._rule_view import load_isolation_view
+from daimon.adapters.mcp.tools._owner import caller_owned_ids, owned_in
+from daimon.adapters.mcp.tools._rule_view import load_caller_view, load_policy_or_refuse
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
 from daimon.core.anthropic_guard import anthropic_disabled
+from daimon.core.authz import Action, AgentReach, Place, authorize, build_agent_ref, build_subject
 from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.helpers import MAX_ASKS
+from daimon.core.scope import ScopeContext
 from daimon.core.self_helpers import SELF
 from daimon.core.stores import helper_asks
 from daimon.core.stores.domain import HelperAskRow, HelperAskStatus, TurnOriginRow
 from daimon.core.stores.file_uploads import list_landed_uploads
+from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.selfhosted_resources import list_live_agent_facts
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -125,27 +129,67 @@ async def _workspace_agents(
 async def askable_agents(
     runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow
 ) -> list[HelperAgent]:
-    """The agents this turn may ask: `self` first when it may ask copies of itself, then
-    every other live, named agent the person may use where the turn runs, if `ask_agents`
-    is on there."""
+    """The agents this turn may ask: `self` first when it may ask copies of itself, then,
+    in a turn that serves asks with `ask_agents` on, every other live, named agent the
+    person may find (`list_agents`) and ask here (`Action.ASK_AGENT`). A person from
+    another organisation asks copies only."""
     roster = (
         [HelperAgent(agent_id=origin.responder_ma_agent_id, name=SELF, purpose=COPY_PURPOSE)]
         if origin.self_helpers
         else []
     )
-    if not await _asks_others(runtime, auth, origin):
+    if (
+        not origin.serves_helpers
+        or origin.sender_foreign
+        or not await _asks_others(runtime, auth, origin)
+    ):
         return roster
     agents = await _workspace_agents(runtime, auth)
-    view = await load_isolation_view(
-        runtime, auth, agents=agents, location_channel_id=origin.parent_channel_id
+    caller = await load_caller_view(
+        runtime,
+        auth,
+        agents=agents,
+        location_channel_id=origin.parent_channel_id,
+        location_thread_id=origin.thread_id,
+    )
+    # The view's policy is open for an admin, who finds every agent; asking still obeys it.
+    policy = await load_policy_or_refuse(runtime, auth.tenant_id)
+    owned = await caller_owned_ids(runtime, auth)
+    async with runtime.session_factory() as session:
+        channel = await resolve(
+            session,
+            context=ScopeContext(
+                tenant_id=auth.tenant_id,
+                channel_id=origin.parent_channel_id,
+                platform=origin.platform,
+            ),
+            default=runtime.deployment_default,
+        )
+    subject = build_subject(
+        is_admin=auth.is_platform_admin,
+        platform_user_id=auth.platform_user_id,
+        via_agent_key=auth.is_external_agent,
+        role_ids=auth.verified_role_ids,
+        verified_membership=True if auth.verified_role_ids else None,
+        client=auth.client,
+    )
+    place = Place.from_origin(
+        parent_channel_id=origin.parent_channel_id, thread_id=origin.thread_id
     )
     for agent in agents:
         name = agent.metadata.get(MA_METADATA_KEY_NAME)
-        if (
-            agent.archived_at is None
-            and name
-            and agent.id != origin.responder_ma_agent_id
-            and view.sees_agent(agent)
+        if agent.archived_at is not None or not name or agent.id == origin.responder_ma_agent_id:
+            continue
+        mine = owned_in(owned, auth, agent.id)
+        if (mine or caller.sees_agent(agent)) and authorize(
+            policy,
+            subject=subject,
+            action=Action.ASK_AGENT,
+            agent=build_agent_ref(agent.name, agent.metadata, name),
+            place=place,
+            answers_here=channel.agent_name == name,
+            reach=AgentReach(owned=mine),
+            hold=auth.hold,
         ):
             roster.append(
                 HelperAgent(agent_id=agent.id, name=name, purpose=agent.description or None)
@@ -187,6 +231,8 @@ async def _ask_helper_impl(
     files: list[str] | None = None,
 ) -> HelperAnswer:
     origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
+    if not origin.serves_helpers and await _asks_others(runtime, auth, origin):
+        raise ToolError("Helpers can't be asked from this conversation.")
     roster = await askable_agents(runtime, auth, origin)
     chosen = next((h for h in roster if helper.strip() in (h.agent_id, h.name)), None)
     if chosen is None:
@@ -200,8 +246,6 @@ async def _ask_helper_impl(
             if names
             else "There is no other agent you can ask here."
         )
-    if not origin.serves_helpers:
-        raise ToolError("Helpers can't be asked from this conversation.")
     if not message.strip():
         raise ToolError("Say what the helper should do.")
     handles = list(dict.fromkeys(h.strip() for h in files or []))
@@ -292,9 +336,9 @@ def register_helper_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Ask another agent (`list_helpers`) to do part of this turn's work, on its own model, and get its reply.
 
         It works for the same person in this conversation, with its own tools, keys and
-        rules; nothing it writes is posted, and its writes need approval as strictly as
-        yours or its own, whichever is stricter. Asking the same agent again continues its
-        conversation in this thread. `self`, when listed, is a fresh copy of you each time:
+        rules; nothing it writes is posted, and a write skips its approval card only when
+        both your Approvals setting and its own allow writes. Asking the same agent again
+        continues its conversation in this thread. `self`, when listed, is a fresh copy of you each time:
         ask it several times without waiting to work in parallel. To ask a copy of yourself
         on another model, make it with `fork_agent(as_helper=true)` and ask that copy. While
         `status` is `queued` or `running`, call `wait_for_helpers` with the `ask_id`.
