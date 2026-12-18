@@ -24,14 +24,18 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.errors import UserFacingError
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.memory_store import selfhosted_store
 from daimon.core.mux_backend import resource_scope
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.selfhosted_models import catalog_row
 from daimon.core.skills import selfhosted
 from daimon.core.skills.add import SkillAddResult
+from daimon.core.stores import agent_memory_stores as bindings
 from daimon.core.stores import selfhosted_catalog
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
+from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, personal_scope
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn import session_skills
@@ -42,7 +46,13 @@ from mux.drivers.selfhosted.wire import ModelEntry
 from mux.errors import ProviderError
 from mux.profiles import PERSISTENT_WORKSPACE
 from mux.profiles.selfhosted import LOOP
-from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+from mux.testing.drivers.anthropic.ma import (
+    FakeMemoryStoreState,
+    MARouter,
+    build_fake_anthropic,
+    combine_handlers,
+    make_fake_memory_store_handler,
+)
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -365,7 +375,8 @@ async def test_convert_to_a_self_hosted_model_carries_skills_as_to_openai(
         resource_scope(tenant_id=str(setup.tenant_id)), "analyst"
     )
     assert record.spec.model == ModelRef(provider=LOOP.provider, id=FLASH["id"])
-    assert agent_convert.skill_receipt(converted) == (
+    assert agent_convert.move_receipt(converted) == (
+        "No memory to copy.",
         "Skills copied: skill-a-v1, skill-b-v2.",
         "Skills left off: xlsx (built in).",
     ), "the receipt names what came along and what did not"
@@ -390,7 +401,7 @@ async def test_convert_without_a_person_only_lists_the_skills(
         "xlsx (built in)",
     ), f"each skill is listed with why: {converted.dropped_skills}"
     assert await _catalog_rows(db_session) == [], "no catalog copy without an owner"
-    assert agent_convert.skill_receipt(converted)[-1].startswith("Skills left off: skill_a"), (
+    assert agent_convert.move_receipt(converted)[-1].startswith("Skills left off: skill_a"), (
         "the receipt names them"
     )
 
@@ -475,7 +486,7 @@ async def test_a_rerun_by_another_admin_keeps_the_first_copy(
 
     assert (copied, kept) == ((), ("skill-a-v1", "skill-b-v2")), "nothing is copied twice"
     assert dropped == ("xlsx (built in)",)
-    receipt = agent_convert.skill_receipt(
+    receipt = agent_convert.move_receipt(
         agent_convert.ConvertedAgent(converted.agent, dropped, copied, kept)
     )
     assert receipt == (
@@ -671,3 +682,110 @@ async def test_a_turn_reads_a_converted_records_skills_from_its_catalog_copy(
 
     assert copies == (SkillRef(id="copy-a", version="1"),), f"the copy still uploads: {copies}"
     assert uploaded == [("SKILL.md",)], f"from the catalog bundle: {uploaded}"
+
+
+async def test_convert_carries_every_memory_both_ways_and_names_it(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One memory per agent: a convert copies the shared, personal and channel memory to the
+    new record's side, retires the old stores and tells the person what came along."""
+    tenant = await make_tenant(db_session)
+    person = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    state = FakeMemoryStoreState()
+    router = _skill_router(tenant.id)
+    client = build_fake_anthropic(
+        combine_handlers(make_fake_memory_store_handler(state), router.dispatch)
+    )
+    old = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_ma1")
+    seeded: dict[str, str] = {}
+    for scope, content in (
+        (SHARED_SCOPE, "team"),
+        (personal_scope(person.id), "mine"),
+        (channel_scope("discord", "c1"), "room\x00"),
+    ):
+        store = await client.beta.memory_stores.create(name=scope)
+        await client.beta.memory_stores.memories.create(store.id, path="/m.md", content=content)
+        seeded[scope] = store.id
+    keys = {"tenant_id": tenant.id, "agent_id": old}
+    await bindings.insert_memory_store(db_session, memory_store_id=seeded[SHARED_SCOPE], **keys)
+    await bindings.insert_personal_memory_store(
+        db_session,
+        account_id=person.id,
+        memory_store_id=seeded[personal_scope(person.id)],
+        **keys,
+    )
+    await bindings.insert_channel_memory_store(
+        db_session,
+        platform="discord",
+        channel_id="c1",
+        memory_store_id=seeded[channel_scope("discord", "c1")],
+        **keys,
+    )
+    await db_session.commit()
+    _downloads(monkeypatch)
+    moved = await convert_agent_to_daimon(
+        client,
+        db_session_factory,
+        tenant_id=tenant.id,
+        name="analyst",
+        subject=Subject(is_admin=True),
+        account_id=person.id,
+    )
+
+    assert agent_convert.move_receipt(moved)[0] == (
+        "Memory copied: shared memory (1 file), personal memory of 1 person (1 file),"
+        " memory of 1 channel (1 file)."
+    ), moved
+    new = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=moved.agent.id)
+    for scope, content in (
+        (SHARED_SCOPE, "team"),
+        (personal_scope(person.id), "mine"),
+        (channel_scope("discord", "c1"), "room\ufffd"),
+    ):
+        store = await selfhosted_store(
+            db_session_factory, tenant_id=tenant.id, agent_id=new, scope=scope
+        )
+        assert store is not None, f"copied into Daimon's store: {scope}"
+        [record] = await store.records()
+        assert await store.read(record) == content, scope
+    assert state.stores[seeded[SHARED_SCOPE]]["archived_at"], "the shared store is archived"
+    assert seeded[personal_scope(person.id)] not in state.stores, "a person's is deleted"
+    async with db_session_factory() as session:
+        assert (
+            await bindings.get_memory_store_id(session, tenant_id=tenant.id, agent_id=new) is None
+        )
+
+    created = ma_agent(id="agent_ma2", name="analyst", tenant_id=tenant.id)
+
+    async def none(*_a: object, **_k: object) -> list[object]:
+        return []
+
+    async def agent(*_a: object, **_k: object) -> object:
+        return created
+
+    monkeypatch.setattr(agent_convert, "find_agents_by_daimon_tag", none)
+    monkeypatch.setattr(agent_convert, "create_agent", agent)
+    monkeypatch.setattr(agent_convert, "retrieve_agent", agent)
+    back = await convert_agent_to_anthropic(
+        client,
+        db_session_factory,
+        tenant_id=tenant.id,
+        name="analyst",
+        subject=Subject(is_admin=True),
+        public_url=None,
+    )
+
+    assert agent_convert.move_receipt(back)[0] == agent_convert.move_receipt(moved)[0]
+    claude = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_ma2")
+    async with db_session_factory() as session:
+        shared = await bindings.get_memory_store_id(session, tenant_id=tenant.id, agent_id=claude)
+    assert shared is not None and [m["content"] for m in state.memories[shared]] == ["team"]
+    assert (
+        await selfhosted_store(
+            db_session_factory, tenant_id=tenant.id, agent_id=claude, scope=SHARED_SCOPE
+        )
+        is None
+    ), "Daimon's copy is retired"

@@ -36,6 +36,7 @@ from daimon.core.defaults.metadata import (
 from daimon.core.defaults.owned import create_owned_record, keyless_model, owned_scope
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.memory_carry import CarriedMemory, carry_memory, memory_receipt
 from daimon.core.mux_backend import managed_agents, resource_ref, resource_scope
 from daimon.core.mux_compat import create_agent, legacy_call, retrieve_agent, source_agent_record
 from daimon.core.routine_sandbox import clear_agent_opt_ins
@@ -63,18 +64,19 @@ _SKILL_ERRORS = (AnthropicError, DaimonError, MuxError, ValueError, zipfile.BadZ
 
 @dataclass(frozen=True)
 class ConvertedAgent:
-    """The new agent, the skills it carries over, and the ones left off with why."""
+    """The new agent, the skills and memory it carries over, and the skills left off."""
 
     agent: BetaManagedAgentsAgent
     dropped_skills: tuple[str, ...]
     copied_skills: tuple[str, ...] = ()
     kept_skills: tuple[str, ...] = ()
     """Skills an earlier run of the same move already copied."""
+    memory: CarriedMemory | None = None
 
 
-def skill_receipt(converted: ConvertedAgent) -> tuple[str, ...]:
-    """The lines telling the person which skills came along and which did not."""
-    lines: list[str] = []
+def move_receipt(converted: ConvertedAgent) -> tuple[str, ...]:
+    """The lines telling the person what came along (skills, memory) and what did not."""
+    lines: list[str] = [] if converted.memory is None else [memory_receipt(converted.memory)]
     if converted.copied_skills:
         lines.append(f"Skills copied: {', '.join(converted.copied_skills)}.")
     if converted.kept_skills:
@@ -162,6 +164,7 @@ async def convert_agent_to_daimon(
         await _move_rows(
             sessionmaker, tenant_id=tenant_id, name=name, old_id=source.id, new_id=created.id
         )
+        memory = await _carry(anthropic, sessionmaker, tenant_id, name, created.id)
         backend = managed_agents(
             anthropic, scope=scope, resources=frozenset({("agent", source.id)})
         )
@@ -184,7 +187,7 @@ async def convert_agent_to_daimon(
         agent_id=created.id,
         provider=target.provider,
     )
-    return ConvertedAgent(created, dropped, copied, kept)
+    return ConvertedAgent(created, dropped, copied, kept, memory)
 
 
 async def convert_agent_to_anthropic(
@@ -240,6 +243,7 @@ async def convert_agent_to_anthropic(
         await _move_rows(
             sessionmaker, tenant_id=tenant_id, name=name, old_id=record.ref.id, new_id=created.id
         )
+        memory = await _carry(anthropic, sessionmaker, tenant_id, name, created.id)
         records, writer = SelfHostedAgents(sessionmaker), owned_scope(tenant_id, None)
         await records.archive(
             writer, records.record_ref(writer, record.ref.id), key=f"convert:{record.ref.id}"
@@ -258,7 +262,7 @@ async def convert_agent_to_anthropic(
         agent_id=created.id,
         provider=DEFAULT_BACKEND,
     )
-    return ConvertedAgent(created, dropped, copied)
+    return ConvertedAgent(created, dropped, copied, memory=memory)
 
 
 async def _copy_skills_to_record(
@@ -540,6 +544,24 @@ async def _refuse_open_work(
     async with sessionmaker() as session:
         if await open_agent_work(session, tenant_id=tenant_id, agent_id=agent_id):
             raise UserFacingError(f"{name} is still working. Try again when it's done.")
+
+
+async def _carry(
+    anthropic: AsyncAnthropic,
+    sessionmaker: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    name: str,
+    new_id: str,
+) -> CarriedMemory:
+    """One memory per agent: the moved stores' memory, copied to the ones the record keeps."""
+    return await carry_memory(
+        anthropic,
+        sessionmaker,
+        tenant_id=tenant_id,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=new_id),
+        ma_agent_id=new_id,
+        agent_name=name,
+    )
 
 
 async def _move_rows(

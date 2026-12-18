@@ -123,9 +123,10 @@ An admin runs it. Without `--to` it picks the first provider that has a key.
 A move to OpenAI, Gemini or the team's default self-hosted model keeps the
 agent's name, owner, channels and agent rules; skills only Claude has are left
 off, each named. `--to anthropic` makes it a Claude
-agent again with the same owner, threads, routines, memory, settings and grants.
-Both are safe to re-run after a failure. They are refused while the agent has
-queued wakes, pending approvals or running jobs.
+agent again with the same owner, threads, routines, settings and grants.
+Memory is copied; the receipt names it. Both are safe to re-run after a
+failure. They are refused while the agent has queued wakes, pending approvals
+or running jobs.
 
 ## Run without an Anthropic key
 

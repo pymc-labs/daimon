@@ -176,7 +176,7 @@ async def _convert_record_to_claude(
     actor: AgentActor,
     edit: AgentEditDeps,
 ) -> str:
-    from daimon.core.agent_convert import convert_agent_to_anthropic, skill_receipt
+    from daimon.core.agent_convert import convert_agent_to_anthropic, move_receipt
     from daimon.core.agent_editing import AgentEditError
 
     if not anthropic_configured(edit.client):
@@ -198,4 +198,4 @@ async def _convert_record_to_claude(
     except UserFacingError as error:
         raise AgentEditError(str(error), kind="conflict") from error
     moved = f"Moved {agent.name} to {provider_name(DEFAULT_BACKEND)}."
-    return " ".join((moved, *skill_receipt(converted)))
+    return " ".join((moved, *move_receipt(converted)))

@@ -243,6 +243,22 @@ async def archive_stores_for_agent(
     return len(result.all())
 
 
+async def list_live_stores_for_agent(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
+) -> list[tuple[str, uuid.UUID | None, uuid.UUID]]:
+    """Each live store of the agent as `(scope, account_id, store_id)`."""
+    rows = await session.execute(
+        select(
+            SelfHostedMemoryStore.scope, SelfHostedMemoryStore.account_id, SelfHostedMemoryStore.id
+        ).where(
+            SelfHostedMemoryStore.tenant_id == tenant_id,
+            SelfHostedMemoryStore.agent_id == agent_id,
+            SelfHostedMemoryStore.archived_at.is_(None),
+        )
+    )
+    return list(rows.tuples())
+
+
 async def list_live_personal_stores(
     session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID
 ) -> list[tuple[uuid.UUID, uuid.UUID]]:
