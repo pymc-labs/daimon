@@ -60,6 +60,13 @@ async def capabilities(ctx: CaseContext) -> None:
     turns = {
         "effort": ctx.turn_request(effort="low"),
         "file_parts": ctx.turn_request(files=[part]),
+        "video": ctx.turn_request(
+            files=[
+                part.model_copy(
+                    update={"media_type": "video/mp4", "filename": "probe.mp4", "watch": True}
+                )
+            ]
+        ),
         "keys_file": ctx.turn_request(secrets={"keys_file": "PROBE_KEY=probe-value-1234\n"}),
         "repositories": ctx.turn_request(repositories=[repository.model_dump()]),
         "web_search": ctx.turn_request(web_search=True),
