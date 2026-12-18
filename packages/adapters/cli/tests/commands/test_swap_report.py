@@ -346,16 +346,16 @@ async def _apply(
     )
 
 
-async def _agents(tenant: TenantRow, world: str = "") -> AsyncIterator[BetaManagedAgentsAgent]:
-    bindings = [("source", SOURCE), ("destination", DESTINATION)]
+async def _agents(
+    tenant: TenantRow, world: str = "", *, destination_binding: str = DESTINATION
+) -> AsyncIterator[BetaManagedAgentsAgent]:
+    bindings = [("source", SOURCE), ("destination", destination_binding)]
     if world == "detached_deny":
         bindings = [("destination", DESTINATION)]
     if world == "attachment_resurrects_allow":
         bindings = [("source", SOURCE)]
     if world == "redirected_allow":
         bindings = [("daimon-mcp", SOURCE), ("destination", DESTINATION)]
-    if world == "attachment_collision":
-        bindings = [("source", SOURCE), ("destination", OTHER)]
     tools = (
         [
             {
@@ -898,8 +898,13 @@ async def test_unrelated_workspace_can_commit_while_the_report_reads(
     assert [(row.tenant_id, row.rule) for row in report.saved_rules] == [(tenant.id, "ask")]
 
 
+@pytest.mark.parametrize(
+    ("binding", "destination_names"),
+    [(OTHER, ()), (DESTINATION + "/", ("destination",))],
+    ids=["different-server", "trailing-slash"],
+)
 async def test_report_repeats_and_accounts_for_left_rows_and_literal_attachments(
-    db_session: AsyncSession,
+    db_session: AsyncSession, binding: str, destination_names: tuple[str, ...]
 ) -> None:
     tenant = await make_tenant(db_session)
     rows = (
@@ -917,8 +922,12 @@ async def test_report_repeats_and_accounts_for_left_rows_and_literal_attachments
 
     async with async_sessionmaker(engine)() as caller:
         with statements(engine) as sent:
-            first = await _report(caller, tenant, world="attachment_collision")
-            repeated = await _report(caller, tenant, world="attachment_collision")
+            first = await _report(
+                caller, tenant, agents=_agents(tenant, destination_binding=binding)
+            )
+            repeated = await _report(
+                caller, tenant, agents=_agents(tenant, destination_binding=binding)
+            )
         assert first == repeated
         assert_read_only(sent)
         assert not caller.in_transaction()
@@ -935,7 +944,7 @@ async def test_report_repeats_and_accounts_for_left_rows_and_literal_attachments
             expected_revision=1,
         )
         await db_session.commit()
-        changed = await _report(caller, tenant, world="attachment_collision")
+        changed = await _report(caller, tenant, agents=_agents(tenant, destination_binding=binding))
 
     assert [_saved(item.source) for item in first.outcomes] == list(rows[:4])
     assert [item.status for item in first.outcomes] == [
@@ -955,7 +964,7 @@ async def test_report_repeats_and_accounts_for_left_rows_and_literal_attachments
         (agent.id, agent.revision, agent.source_names, agent.destination_names)
         for agent in first.inventory.agents
     ] == [
-        ("agent-one", 3, ("source",), ()),
+        ("agent-one", 3, ("source",), destination_names),
         ("agent-two", 7, (), ()),
     ]
     (collision,) = first.inventory.attachment_collisions
@@ -964,4 +973,4 @@ async def test_report_repeats_and_accounts_for_left_rows_and_literal_attachments
         collision.server_name,
         collision.existing_url,
         collision.requested_url,
-    ) == ("agent-one", "destination", OTHER, DESTINATION)
+    ) == ("agent-one", "destination", binding, DESTINATION)

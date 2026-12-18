@@ -13,7 +13,6 @@ from daimon.core.agent_view import is_tenant_agent
 from daimon.core.authz import Subject
 from daimon.core.config import DoorServer
 from daimon.core.db import read_only_snapshot
-from daimon.core.mcp_attach import replaced_server_url
 from daimon.core.mcp_identity import relay_url
 from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.space_access import current_space_rows, current_tool_key
@@ -159,7 +158,7 @@ def _inventory(
         source = tuple(sorted(n for n, u in urls.items() if same_mcp_url(u, source_url)))
         dest = tuple(sorted(n for n, u in urls.items() if same_mcp_url(u, destination_url)))
         snapshots.append(AgentSnapshot(agent.id, agent.name, agent.version, source, dest))
-        if source and (held := replaced_server_url(agent, server_name=name, url=destination_url)):
+        if source and (held := urls.get(name)) is not None and held != destination_url:
             collisions.append(AttachmentCollision(agent.id, name, held, destination_url))
     return AgentInventory(tuple(snapshots), tuple(collisions))
 
