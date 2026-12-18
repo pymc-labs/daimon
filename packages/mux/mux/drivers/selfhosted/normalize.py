@@ -18,6 +18,15 @@ def identity(session_id: str, seq: int) -> str:
     return f"selfhosted:{session_id}:{seq}"
 
 
+def wire_id(value: str) -> str:
+    """A harness call or thread id with `%` and `/` escaped: `thread/call` names one call."""
+    return value.replace("%", "%25").replace("/", "%2F")
+
+
+def thread_of(event: wire.Event) -> str | None:
+    return None if event.thread_id is None else wire_id(event.thread_id)
+
+
 def usage(event: wire.Event, session: ResourceRef) -> UsageObservation:
     if event.type in ("error", "model_request_started"):
         request_id = event.data.get("request_id") or str(event.seq)
@@ -26,7 +35,7 @@ def usage(event: wire.Event, session: ResourceRef) -> UsageObservation:
             revision=1,
             session=session,
             turn_id=event.turn_id,
-            thread_id=event.thread_id,
+            thread_id=thread_of(event),
             model=ModelRef(provider="selfhosted", id=str(event.data["model"]))
             if "model" in event.data
             else None,
@@ -48,7 +57,7 @@ def usage(event: wire.Event, session: ResourceRef) -> UsageObservation:
         revision=2,
         session=session,
         turn_id=event.turn_id,
-        thread_id=event.thread_id,
+        thread_id=thread_of(event),
         model=ModelRef(provider="selfhosted", id=data.model),
         grain="model_request",
         basis="increment",
@@ -94,7 +103,7 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
             session_id=session.id,
             sequence=event.seq,
             turn_id=event.turn_id,
-            thread_id=event.thread_id,
+            thread_id=thread_of(event),
             type=threads.get(event.type, "native.selfhosted." + event.type),
             observed_at=event.at,
             occurred_at=event.at,
@@ -145,7 +154,7 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
             type_, payload = (
                 "agent.tool_use",
                 mux.ToolUsePayload(
-                    call_id=data.call_id,
+                    call_id=wire_id(data.call_id),
                     tool_name=data.name,
                     input=object_input(data.input),
                     executor=data.executor,
@@ -155,7 +164,7 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
             type_, payload = (
                 "agent.tool_result",
                 mux.ToolResultPayload(
-                    call_id=data.call_id,
+                    call_id=wire_id(data.call_id),
                     content=(
                         mux.TextPart(
                             text=data.output
@@ -174,8 +183,10 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
                         mux.RequiredAction(
                             id=data.action_id,
                             kind=data.kind,
-                            call_id=data.call_id,
-                            payload={"name": data.name, "input": data.input},
+                            call_id=wire_id(data.call_id),
+                            # A worker's action names its thread, as a batch holds every thread's.
+                            payload={"name": data.name, "input": data.input}
+                            | ({} if event.thread_id is None else {"thread_id": thread_of(event)}),
                         ),
                     )
                 ),
@@ -222,7 +233,7 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
         session_id=session.id,
         sequence=event.seq,
         turn_id=event.turn_id,
-        thread_id=event.thread_id,
+        thread_id=thread_of(event),
         type=type_,
         item_id=str(event.data["message_id"])
         if event.type in ("agent_message", "agent_message_delta")

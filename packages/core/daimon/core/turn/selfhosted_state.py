@@ -28,7 +28,9 @@ DECISION_REVISION = "daimon-host-decision@1"
 
 
 def call_key(call_id: str, thread_id: str | None) -> str:
-    """A call's identity across a reply's threads: each worker names its calls itself."""
+    """A call's identity across a reply's threads: each worker names its calls itself.
+
+    The driver escapes `/` in both ids (`wire_id`), so no two calls share a key."""
     return call_id if thread_id is None else thread_id + "/" + call_id
 
 

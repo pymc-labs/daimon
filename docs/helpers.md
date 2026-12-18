@@ -33,7 +33,8 @@ reply to the asking agent, and the person never sees it.
 
 Pass `wait=false` to `ask_helper` to start a helper and ask others before waiting. A
 roster entry of `self` gives a fresh copy of the asking agent for each ask, so one
-agent can fan out. Copies share no files with it. Files go both ways by link: the agent
+agent can fan out. Copies share no files with it, except as self-hosted workers. Files go
+both ways by link: the agent
 uploads with `create_file_upload_url`, and a helper's files return as download links
 that expire after an hour.
 

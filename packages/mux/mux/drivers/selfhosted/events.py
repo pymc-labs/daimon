@@ -31,7 +31,7 @@ from mux.contracts.resources import AgentSpec, ProjectionSnapshot
 from mux.contracts.usage import UsageObservation
 from mux.drivers.selfhosted import wire
 from mux.drivers.selfhosted.context import Context
-from mux.drivers.selfhosted.normalize import normalize, usage
+from mux.drivers.selfhosted.normalize import normalize, thread_of, usage, wire_id
 from mux.drivers.selfhosted.options import FILE_NAMESPACE, Abilities, ModelAbilities, TurnOptions
 from mux.drivers.selfhosted.sessions import SelfHostedSessions
 from mux.drivers.selfhosted.transport import secure_url
@@ -334,9 +334,12 @@ class SelfHostedEvents:
                 state, active = "idle", None
                 actions.clear()
             elif event.type in ("agent.tool_use", "agent.tool_result"):
-                call_id = event.payload.get("call_id")
+                # Threads name their calls apart: only the call's own thread clears it.
+                call = event.payload.get("call_id"), event.thread_id
                 actions = {
-                    key: action for key, action in actions.items() if action.call_id != call_id
+                    key: action
+                    for key, action in actions.items()
+                    if (action.call_id, action.payload.get("thread_id")) != call
                 }
                 state, active = "running", event.turn_id
         return ProjectionSnapshot.model_validate(
@@ -733,6 +736,7 @@ class SelfHostedEvents:
             if requested is None:
                 raise ProviderError("conflict", retryable=False, native_code="action_not_pending")
             turn_id = requested.turn_id
+            call = wire_id(str(requested.data.get("call_id"))), thread_of(requested)
             if isinstance(event, UserToolConfirmation):
                 body = wire.ActionRequest(action_id=event.action_id, decision=event.decision)
             else:
@@ -752,7 +756,7 @@ class SelfHostedEvents:
             settled = any(
                 value.turn_id == turn_id
                 and value.type == "agent.tool_result"
-                and value.payload.get("call_id") == requested.data.get("call_id")
+                and (value.payload.get("call_id"), value.thread_id) == call
                 for value in values
             )
             snapshot = self.projection(session, values, False)
@@ -795,7 +799,7 @@ class SelfHostedEvents:
                     settled = any(
                         value.turn_id == turn_id
                         and value.type == "agent.tool_result"
-                        and value.payload.get("call_id") == requested.data.get("call_id")
+                        and (value.payload.get("call_id"), value.thread_id) == call
                         for value in values
                     )
                     if settled:

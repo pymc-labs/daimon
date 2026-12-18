@@ -317,3 +317,28 @@ def test_turn_end_reason_and_open_types_reach_the_mux_event() -> None:
     future = normalize.normalize(event("from_the_future", {}), SESSION)
     assert future.type == "native.selfhosted.from_the_future"
     assert datetime.now(UTC) >= opened.observed_at
+
+
+def test_a_pending_approval_is_cleared_only_by_its_own_threads_call() -> None:
+    """Providers number calls per process, so the reply and its workers share call ids."""
+    from mux.drivers.selfhosted.events import SelfHostedEvents
+
+    def ask(seq: int, action: str, thread: str | None) -> Event:
+        data = {"action_id": action, "kind": "tool_confirmation", "call_id": "tool_0_write"}
+        data |= {"name": "write", "input": {}}
+        return event("requires_action", data, seq=seq, thread_id=thread)
+
+    result = {"call_id": "tool_0_write", "output": "ok", "is_error": False}
+    raw = [ask(1, "main", None), ask(2, "one", "w1"), ask(3, "two", "w2")]
+    raw.append(event("tool_result", result, seq=4, thread_id="w1"))
+    events = [normalize.normalize(value, SESSION) for value in raw]
+    pending = SelfHostedEvents.projection(SESSION, events, False).required_actions
+    assert [(a.id, a.payload.get("thread_id")) for a in pending] == [("main", None), ("two", "w2")]
+
+
+def test_call_and_thread_ids_are_escaped_so_a_threads_call_has_one_name() -> None:
+    use = {"call_id": "w1/a%b", "name": "write", "input": {}, "executor": "agent"}
+    main = normalize.normalize(event("tool_use", use), SESSION)
+    worker = normalize.normalize(event("tool_use", use, thread_id="x/y"), SESSION)
+    assert main.payload["call_id"] == "w1%2Fa%25b" and main.thread_id is None
+    assert worker.thread_id == "x%2Fy"

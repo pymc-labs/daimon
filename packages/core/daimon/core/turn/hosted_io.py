@@ -987,18 +987,21 @@ class SelfHostedTurnIO(HostedTurnIO):
 
     def _shown(self, event: Event) -> Event | None:
         """A worker's approval shows on the reply, as Claude's threads post theirs."""
-        if event.thread_id is None or event.type != "session.requires_action":
+        if event.type != "session.requires_action":
             return super()._shown(event)
         payload = RequiresActionPayload.model_validate(event.payload)
-        actions: list[RequiredAction] = []
-        for action in payload.actions:
-            if action.call_id:
-                key = selfhosted_state.call_key(action.call_id, event.thread_id)
-                self._worker_calls[key] = (event.thread_id, action.call_id)
-                action = action.model_copy(update={"call_id": key})
-            actions.append(action)
-        shown = RequiresActionPayload(actions=tuple(actions)).model_dump(mode="json")
+        actions = tuple(self._keyed(action) for action in payload.actions)
+        shown = RequiresActionPayload(actions=actions).model_dump(mode="json")
         return Event.model_validate({**event.model_dump(), "thread_id": None, "payload": shown})
+
+    def _keyed(self, action: RequiredAction) -> RequiredAction:
+        """A worker's action under its own call key (`call_key`), never its bare call id."""
+        thread_id = action.payload.get("thread_id")
+        if not action.call_id or not isinstance(thread_id, str):
+            return action
+        key = selfhosted_state.call_key(action.call_id, thread_id)
+        self._worker_calls[key] = (thread_id, action.call_id)
+        return action.model_copy(update={"call_id": key})
 
     def _learn_actions(self, payload: RequiresActionPayload) -> None:
         for action in payload.actions:
@@ -1046,7 +1049,7 @@ class SelfHostedTurnIO(HostedTurnIO):
                 )
                 if snapshot.session != self._session:
                     raise ScopeViolation(self._session.id, "foreign SelfHosted confirmation")
-                for action in snapshot.required_actions:
+                for action in map(self._keyed, snapshot.required_actions):
                     if action.call_id:
                         self._action_ids[action.call_id] = action.id
                 # Completed actions have left the pending projection. Their

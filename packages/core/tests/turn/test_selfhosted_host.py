@@ -1743,7 +1743,8 @@ async def test_a_workers_approval_shows_on_the_reply_and_is_journaled_with_its_t
     composed, monkeypatch
 ):
     """As Claude's threads post theirs: the card names the worker's call, and its answer
-    reaches that worker's action and is journaled with its thread."""
+    reaches that worker's action and is journaled with its thread. The reply and its worker
+    number their calls alike, so both wait under one call id, each on its own card."""
     from daimon.core.turn.hosted_io import SelfHostedTurnIO
     from daimon.core.turn.posture import approved_on_card
     from mux.contracts.actions import UserMessage
@@ -1759,17 +1760,18 @@ async def test_a_workers_approval_shows_on_the_reply_and_is_journaled_with_its_t
     )
     root = wire.events[0]["turn_id"]
     wire.events = wire.events[:2]
-    wire.events.append(
-        dict(
-            seq=3,
-            session_id=prepared.session_ref.id,
-            turn_id=root,
-            thread_id="w1",
-            at=datetime.now(UTC).isoformat(),
-            type="requires_action",
-            data=dict(action_id="act-w", call_id="call-1", name="write", input={"path": "w"}),
+    for action, thread in (("act-m", None), ("act-w", "w1")):
+        wire.events.append(
+            dict(
+                seq=len(wire.events) + 1,
+                session_id=prepared.session_ref.id,
+                turn_id=root,
+                at=datetime.now(UTC).isoformat(),
+                type="requires_action",
+                data=dict(action_id=action, call_id="call-1", name="write", input={}),
+                **({"thread_id": thread} if thread else {}),
+            )
         )
-    )
     actions, decisions = [], []
     original = wire.handle
 
@@ -1798,35 +1800,32 @@ async def test_a_workers_approval_shows_on_the_reply_and_is_journaled_with_its_t
 
     monkeypatch.setattr(httpx.AsyncClient, "request", http)
 
-    def io():
+    def io(**kwargs):
         return SelfHostedTurnIO(
-            prepared.backend,
-            SCOPE,
-            prepared.session_ref,
-            persistence=Persistence(),
-            root_turn_id=root,
-            baseline_loader=baseline,
+            prepared.backend, SCOPE, prepared.session_ref, persistence=Persistence(), **kwargs
         )
 
-    card = "selfhosted:tool:w1/call-1"
-    shown = await io().replay()
-    assert [(e.type, e.id) for e in shown if e.type == "agent.tool_use"] == [
-        ("agent.tool_use", card)
-    ]
-    (idle,) = [e for e in shown if e.type == "session.status_idle"]
-    assert idle.stop_reason.event_ids == [card]
+    main, card = "selfhosted:tool:call-1", "selfhosted:tool:w1/call-1"
+    shown = await io(root_turn_id=root, baseline_loader=baseline).replay()
+    assert {e.id for e in shown if e.type == "agent.tool_use"} == {main, card}
+    pauses = [e.stop_reason.event_ids for e in shown if e.type == "session.status_idle"]
+    assert pauses[-1] == [main, card], "the pause lists both cards"
     token = approved_on_card.set(frozenset({card}))
     try:
-        # A fresh reader, as after a restart: it finds the worker's action in the record.
-        await io().send([dict(type="user.tool_confirmation", tool_use_id=card, result="allow")])
+        # Fresh readers, as after a restart: each finds its action by reconciling.
+        for answer in ((card, "allow"), (main, "deny")):
+            confirmation = dict(type="user.tool_confirmation", tool_use_id=answer[0])
+            await io(root_turn_id=root).send([{**confirmation, "result": answer[1]}])
     finally:
         approved_on_card.reset(token)
-    assert actions == [dict(action_id="act-w", decision="allow")]
-    (decision,) = decisions
-    assert decision.thread_id == "w1"
-    assert dict(decision.payload) == dict(
-        call_id="call-1", action_id="act-w", decision="allow", on_card=True
-    )
+    assert actions == [
+        dict(action_id="act-w", decision="allow"),
+        dict(action_id="act-m", decision="deny"),
+    ]
+    assert [(d.thread_id, dict(d.payload)) for d in decisions] == [
+        ("w1", dict(call_id="call-1", action_id="act-w", decision="allow", on_card=True)),
+        (None, dict(call_id="call-1", action_id="act-m", decision="deny", on_card=False)),
+    ]
 
 
 @pytest.mark.parametrize("delta_count", [0, 5100])
@@ -1983,9 +1982,11 @@ async def test_a_reply_past_its_spend_limit_is_stopped_by_the_host_guard(
         spend_guard=SpendGuard(limit_cents=1, price=price, notify=notify, provider="selfhosted"),
     )
     source = await io.open_stream(read_timeout_s=10)
+    # Bounded: a reply the guard misses waits on its turn forever.
     with pytest.raises(InterruptedDuringRecovery):
-        async for _ in source:
-            pass
+        async with asyncio.timeout(20):
+            async for _ in source:
+                pass
     assert told == ["notified"], "the agent is told why the reply stopped"
     assert len(cancellations) == 1, "the harness turn is cancelled"
 

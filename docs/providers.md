@@ -155,14 +155,15 @@ Memory settings show as needing setup.
   `mcp_connector_relay` feature off to keep them out.
 - **Keys.** The agent's saved keys go with it as a `.env` file in the provider's
   sandbox, at `/workspace/.daimon/.env`, or `~/.daimon/.env` when self-hosted, so
-  the provider receives them. Copies of itself get none. Turn it off with the `provider_keys_file` feature.
+  the provider receives them. Copies get none, except self-hosted workers. The
+  `provider_keys_file` feature turns it off.
 - **Confirmations.** A tool that needs one posts an Approve and Deny card on
   Discord, Slack and Teams. Only the asker answers, and an approved
   call runs once. An unattended reply runs only what its rules allow. An agent's
   `ask` and channel tool rules use the same card, and a built-in tool a channel
   or thread switches off leaves the reply. Turn the card off with the
   `host_call_gate` feature; an `ask` rule then refuses the call.
-- **Copies of itself.** `ask_helper` with `self` starts a fresh copy per ask; a
+- **Copies of itself.** `ask_helper` with `self` starts a copy per ask; a
   self-hosted reply runs them as its workers. [Helpers](helpers.md#run-helpers-in-parallel)
   lists their limits.
 - **Effort.** OpenAI takes low, medium or high, kept with the model or set for one

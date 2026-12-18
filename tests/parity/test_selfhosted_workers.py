@@ -19,11 +19,14 @@ from daimon.adapters.mcp.tools import _conversation_calls
 from daimon.core.helpers import asks_copies, copies_as_workers
 from daimon.core.stores import mux_state
 from daimon.core.turn.admission import Admission
-from daimon.core.turn.selfhosted_state import decision_event
+from daimon.core.turn.hosted_codec import SELFHOSTED
+from daimon.core.turn.selfhosted_state import call_key, decision_event
 from mux.contracts.actions import UserToolConfirmation
 from mux.contracts.events import Event, NativeProvenance
 from mux.contracts.ids import ResourceRef
 from mux.contracts.usage import UsageObservation
+from mux.drivers.selfhosted import wire
+from mux.drivers.selfhosted.normalize import normalize
 from mux.drivers.selfhosted.usage import SelfHostedUsage
 
 SESSION = ResourceRef(
@@ -97,13 +100,7 @@ def _use(call_id: str, thread_id: str | None) -> Event:
     )
 
 
-async def test_a_workers_call_is_proved_by_the_replys_record(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The worker's approval proves its own call, never the reply's call of the same id."""
-    allow = UserToolConfirmation(action_id="act-w", decision="allow")
-    approval = decision_event(SESSION, "call-1", allow, cursor=None, on_card=True, thread_id="w1")
-    journal = [_use("call-1", None), _use("call-1", "w1"), approval]
+async def _record(monkeypatch: pytest.MonkeyPatch, journal: list[Event]) -> list[tuple[str, bool]]:
     binding = SimpleNamespace(
         provider="selfhosted", native_refs={"session": SESSION.id, "agent": "agent"}
     )
@@ -130,4 +127,40 @@ async def test_a_workers_call_is_proved_by_the_replys_record(
     runtime: Any = SimpleNamespace(session_factory=db)
     record = await _conversation_calls.journal_calls(runtime, auth, origin)
     assert record is not None
-    assert [(c.id, c.approved) for c in record.calls] == [("call-1", False), ("w1/call-1", True)]
+    return [(c.id, c.approved) for c in record.calls]
+
+
+def _approval(call_id: str, thread_id: str | None) -> Event:
+    allow = UserToolConfirmation(action_id="act-w", decision="allow")
+    return decision_event(SESSION, call_id, allow, cursor=None, on_card=True, thread_id=thread_id)
+
+
+async def test_a_workers_call_is_proved_by_the_replys_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The worker's approval proves its own call, never the reply's call of the same id."""
+    journal = [_use("call-1", None), _use("call-1", "w1"), _approval("call-1", "w1")]
+    calls = await _record(monkeypatch, journal)
+    assert calls == [("call-1", False), ("w1/call-1", True)]
+
+
+async def test_a_replys_call_never_shares_a_name_with_a_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reply's call `w1/call-1` and worker w1's `call-1` get two keys, cards and records."""
+
+    def wire_use(call_id: str, thread_id: str | None) -> Event:
+        data = {"call_id": call_id, "name": "write", "input": {}, "executor": "agent"}
+        value = wire.Event.model_validate(
+            {"seq": 1, "session_id": SESSION.id, "turn_id": "t", "at": "2026-10-20T00:00:00Z"}
+            | {"type": "tool_use", "data": data, "thread_id": thread_id}
+        )
+        return normalize(value, SESSION)
+
+    main, worker = wire_use("w1/call-1", None), wire_use("call-1", "w1")
+    ids = [(e.payload["call_id"], e.thread_id) for e in (main, worker)]
+    keys = [call_key(call_id, thread_id) for call_id, thread_id in ids]
+    assert keys == ["w1%2Fcall-1", "w1/call-1"]
+    assert len({SELFHOSTED.tool_display_id(key) for key in keys}) == 2
+    journal = [_use(*ids[0]), _use(*ids[1]), _approval(*ids[1])]
+    assert await _record(monkeypatch, journal) == [(keys[0], False), (keys[1], True)]
