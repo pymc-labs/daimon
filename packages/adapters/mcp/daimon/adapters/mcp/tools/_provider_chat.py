@@ -56,7 +56,8 @@ READ_ONLY = (
 )
 UNMEASURED = (
     "A model request since this turn started is not measured yet and has no estimate, "
-    "so its cost is not known yet. Ask again in a minute. Nothing was summed."
+    "so its cost is not known. It is usually measured within minutes; one never measured "
+    "stays unknown. Nothing was summed."
 )
 UNRECORDED = (
     "A model request in this thread since then has no recorded cost: it is not measured "

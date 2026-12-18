@@ -1623,3 +1623,117 @@ async def test_the_scheduler_gives_up_on_unreported_usage_after_a_day(sessions, 
     gave_up = [log for log in logs if log["event"] == "selfhosted_late_usage.gave_up"]
     assert len(gave_up) == 1, "logged once"
     assert len(await pending(sessions)) == 1, "left pending, never dropped"
+
+
+async def marked(sessions):
+    from daimon.core._models import UsageEvent
+    from sqlalchemy import select
+
+    async with sessions() as db:
+        return list(await db.scalars(select(UsageEvent.estimated)))
+
+
+async def awaited(sessions, now=NOW):
+    async with sessions() as db:
+        found = await contexts.awaited_usage(db, seen_since=now - timedelta(days=2), limit=10)
+    return [(each.request_id, each.estimated) for each in found]
+
+
+@pytest.mark.parametrize("named", [True, False], ids=["named", "unnamed"])
+async def test_an_estimate_naming_its_generation_is_awaited_until_its_record(sessions, named):
+    meter = {"request_id": "request-1"} | ({"generation_id": "gen-1"} if named else {})
+    estimate = observation(revision=2, estimated=True, native_meter=meter, output_tokens=0)
+    assert await record(sessions, estimate.model_copy(update={"output_reasoning_tokens": 0}))
+    assert await awaited(sessions) == ([(estimate.id, True)] if named else [])
+    assert await record(sessions, observation(revision=3, native_meter=meter))
+    assert await awaited(sessions) == []
+    assert await balance(sessions) == Decimal("-0.004050"), "the record replaces the estimate"
+
+
+def _estimate_then_record():
+    named = {"request_id": "r1", "model": "underlying-model", "generation_id": "gen-1"}
+    started = {**named, "estimated_input_tokens": 500}
+    estimate = {
+        **named,
+        "input_tokens": 500,
+        "cached_input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "estimated": True,
+    }
+    return [
+        _harness_event(1, "model_request_started", started),
+        _harness_event(2, "usage", estimate),
+        _harness_event(3, "turn_ended", {"outcome": "interrupted"}),
+        _harness_event(4, "usage", {**HARNESS_EVENTS[2]["data"], "generation_id": "gen-1"}),
+    ]
+
+
+def _harness(monkeypatch, events):
+    """The scheduler's harness serving `events`, and the reads it saw."""
+    from types import SimpleNamespace
+
+    from daimon.core import selfhosted_models
+    from daimon.core.stores import selfhosted_catalog
+
+    reads = []
+
+    class Harness:
+        async def request(self, method, path, *, session_id, after_seq, **_):
+            reads.append(after_seq)
+            return {"events": [e for e in events if e["seq"] > after_seq], "complete": True}
+
+    async def transport(*_):
+        return Harness()
+
+    async def setup(*_, **__):
+        return SimpleNamespace(infrastructure_usd=Decimal(0), deadline_s=300.0, agent_id="a")
+
+    monkeypatch.setattr(selfhosted_models, "harness_transport", transport)
+    monkeypatch.setattr(selfhosted_catalog, "get_setup", setup)
+    return reads
+
+
+async def test_the_scheduler_reads_on_until_the_record_replaces_an_estimate(sessions, monkeypatch):
+    """Past the reply's deadline a request billed by an estimate naming its generation is
+    still read; the record that appears later settles it, and nothing more is read."""
+    from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+
+    await admit(sessions, key="selfhosted:turn:turn-a")
+    events = _estimate_then_record()
+    assert await _replay(sessions, events[:3], after=0, person="person-a") == 3
+    assert await balance(sessions) == Decimal("-0.001500")
+    served = events[:3]
+    reads, rereads = _harness(monkeypatch, served), SelfhostedRereads()
+    for minutes in (10, 12, 14):
+        if minutes == 12:
+            served.append(events[3])  # the gateway's record reached the harness
+        await rereads.run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(minutes=minutes))
+        await rereads.wait()
+    assert reads == [3, 3]
+    assert await balance(sessions) == Decimal("-0.004050")
+    assert await awaited(sessions) == []
+    assert await marked(sessions) == [False], "the record replaces the estimate"
+
+
+@pytest.mark.parametrize("ends", ["gave_up", "last_read"])
+async def test_a_request_never_reported_is_billed_its_estimate_once(sessions, monkeypatch, ends):
+    """When the scheduler stops waiting on a request still unknown, its estimate is billed,
+    marked; a later pass, or the harness's own estimate, bills nothing more."""
+    from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+
+    await admit(sessions, key="selfhosted:turn:turn-a")
+    started = _estimate_then_record()[0]
+    assert await _replay(sessions, [started], after=0, person="person-a") == 1
+    reads, rereads = _harness(monkeypatch, [started]), SelfhostedRereads()
+    first = timedelta(hours=25) if ends == "gave_up" else timedelta(minutes=10)
+    for at in (first, first + timedelta(hours=2)):
+        await rereads.run(sessions, markup=Decimal("1.5"), now=NOW + at)
+        await rereads.wait()
+    assert reads == ([] if ends == "gave_up" else [1])
+    assert await balance(sessions) == Decimal("-0.001500")
+    assert await pending(sessions) == [] and await marked(sessions) == [True]
+    late = _estimate_then_record()[1]
+    late["data"] = {**late["data"], "output_tokens": 40}  # counted from a cut stream
+    assert await _replay(sessions, [late], after=1, person="person-a") == 2
+    assert await balance(sessions) == Decimal("-0.001500"), "a second estimate adds nothing"

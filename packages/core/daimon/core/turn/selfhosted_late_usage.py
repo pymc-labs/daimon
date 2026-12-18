@@ -13,7 +13,9 @@ A read that succeeds once the reply could have ended (the setup's deadline plus
 `TAKE_AFTER`) is the binding's last: a failed request is never reported, and an unread
 tail is then read to its end. Each read runs in
 the background. A failed read backs off and retries; it gives up a day after the request was
-seen. Both log once.
+seen. Both log once, and a request still unknown then bills the estimate it shows
+(`bill_estimate`). A request billed by an estimate that names its generation is read on for
+that day too: the harness reports the gateway's record when it appears, which replaces it.
 A turn reading the same session meanwhile records each revision once, and the replay
 cursor only moves forward.
 """
@@ -49,6 +51,9 @@ DELAYS_S = (60.0, 120.0, 240.0, 480.0, 960.0, 1920.0)
 
 #: A request seen this long ago is given up on: logged once, left pending.
 GIVE_UP_AFTER = timedelta(days=1)
+
+#: The revision of a harness's estimate (`mux.drivers.selfhosted.normalize.usage`).
+ESTIMATE_REVISION = 2
 
 #: Most sessions read at once, and bindings one pass looks at.
 PASS_READS, PASS_ROWS = 4, 200
@@ -101,7 +106,11 @@ class SelfhostedRereads:
                 continue
             if now - seen > self._give_up_after:
                 self._ended.add(key)
-                log.warning("selfhosted_late_usage.gave_up", binding_id=key[0], seen_at=str(seen))
+                if not each.estimated:  # an estimate whose record never appeared stands
+                    log.warning(
+                        "selfhosted_late_usage.gave_up", binding_id=key[0], seen_at=str(seen)
+                    )
+                    await bill_estimate(sessionmaker, each, markup=markup)
                 continue
             attempt, at = self._due.get(key, (0, now))
             if at <= now and len(self._tasks) < self._reads:
@@ -154,6 +163,51 @@ class SelfhostedRereads:
         self._due[key] = (attempt + 1, now + timedelta(seconds=delay))
 
 
+async def bill_estimate(
+    sessionmaker: async_sessionmaker[AsyncSession], waiting: AwaitedUsage, *, markup: Decimal
+) -> None:
+    """Bill a paid request the scheduler stops waiting on, still unknown, at the estimate
+    its cost shows (`unmeasured_estimate`), marked: as the harness's own estimate revision,
+    so it is billed once and a later report still replaces it."""
+    from daimon.core.selfhosted_usage import (
+        record_selfhosted_usage,
+        turn_admission_key,
+        unmeasured_estimate,
+    )
+    from daimon.core.stores import selfhosted_catalog
+
+    if (
+        waiting.observation is None
+        or (estimate := unmeasured_estimate(waiting.observation)) is None
+    ):
+        return
+    try:
+        async with sessionmaker() as db:
+            setup = await selfhosted_catalog.get_setup(db, tenant_id=waiting.tenant_id)
+        if setup is None:
+            return
+        await record_selfhosted_usage(
+            sessionmaker=sessionmaker,
+            binding_id=waiting.binding_id,
+            observation=estimate.model_copy(update={"revision": ESTIMATE_REVISION}),
+            tenant_id=waiting.tenant_id,
+            platform_user_id=waiting.platform_user_id,
+            infrastructure_usd=setup.infrastructure_usd,
+            admission_key=None
+            if estimate.turn_id is None
+            else turn_admission_key(estimate.turn_id),
+            markup=markup,
+            channel_id=waiting.channel_id,
+            agent_id=setup.agent_id,
+        )
+    except Exception as error:  # the next scheduler process tries again
+        log.warning(
+            "selfhosted_late_usage.estimate_failed",
+            binding_id=waiting.binding_id,
+            error_class=type(error).__name__,
+        )
+
+
 async def reread(
     sessionmaker: async_sessionmaker[AsyncSession],
     waiting: AwaitedUsage,
@@ -165,7 +219,9 @@ async def reread(
 ) -> bool:
     """Read the session's events past the binding's replay cursor and record their usage;
     False when its thread moved to another session, or once its reply could have ended:
-    the waiting request still unmeasured, or the unread tail read to its end (unmarked)."""
+    the waiting request still unmeasured (billed its estimate), or the unread tail read to its
+    end (unmarked). A request billed by an estimate awaiting its record is read on: only a
+    revision that is no estimate measures it."""
     from daimon.core.selfhosted_models import harness_transport
     from daimon.core.selfhosted_usage import (
         record_selfhosted_usage,
@@ -180,6 +236,7 @@ async def reread(
     tenant_id, binding_id, native = waiting.tenant_id, waiting.binding_id, waiting.session
 
     async def done() -> bool:
+        await bill_estimate(sessionmaker, waiting, markup=markup)
         async with sessionmaker() as db, db.begin():
             if waiting.request_id is None:
                 await contexts.clear_unread_tail(
@@ -213,7 +270,7 @@ async def reread(
     measured: set[str] = set()
 
     async def record(value: UsageObservation) -> bool:
-        if value.completeness != "unknown":
+        if value.completeness != "unknown" and not (waiting.estimated and value.estimated):
             measured.add(value.id)
         # The person and channel of the waiting request, and the setup's agent (the one a
         # channel's turn runs), stand in for an admission saved before it named whom it bills.
@@ -240,8 +297,10 @@ async def reread(
         record=record,
     )
     seen = waiting.seen_at
-    if waiting.request_id in measured or now - seen <= (
-        timedelta(seconds=setup.deadline_s) + TAKE_AFTER
+    if (
+        waiting.request_id in measured
+        or waiting.estimated
+        or now - seen <= timedelta(seconds=setup.deadline_s) + TAKE_AFTER
     ):
         return True
     if waiting.request_id is not None:

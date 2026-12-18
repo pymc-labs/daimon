@@ -28,7 +28,7 @@ from mux.errors import ScopeViolation
 from mux.state.operations import OperationRecord
 from mux.state.usage_ledger import AppliedUsage, OutboxRow
 from pydantic import JsonValue
-from sqlalchemy import and_, delete, select, text, update
+from sqlalchemy import and_, delete, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -376,11 +376,18 @@ async def note_unread_tail(
     )
 
 
+def awaits_record(usage: ObservedUsage) -> bool:
+    """An estimate naming the generation its gateway records: the harness asks for that
+    record for about a day, and a revision measuring it replaces the estimate."""
+    return usage.estimated and isinstance(usage.native_meter.get("generation_id"), str)
+
+
 async def note_unmeasured_exempt(
     session: AsyncSession, *, tenant_id: uuid.UUID, binding_id: str, request: ObservedUsage
 ) -> None:
-    """Mark a request no person pays for as still unmeasured: it writes no usage row, so
-    this lists it for the scheduler (`awaited_usage`) as a paid one's row does."""
+    """Mark a request no person pays for as still unmeasured, or billed by an estimate
+    that awaits its record (`awaits_record`): it writes no usage row, so this lists it for
+    the scheduler (`awaited_usage`) as a paid one's row does."""
     await _put_mark(
         session,
         tenant_id=tenant_id,
@@ -391,6 +398,7 @@ async def note_unmeasured_exempt(
             "request_id": request.id,
             "session": request.session.model_dump(mode="json"),
             "at": request.observed_at.isoformat(),
+            "estimated": request.estimated,
         },
     )
 
@@ -458,8 +466,9 @@ async def clear_unread_tail(
 @dataclass(frozen=True)
 class AwaitedUsage:
     """A self-hosted binding the scheduler reads on: its newest request whose usage is
-    still unknown, a request no person pays for still unmeasured, or (`request_id` None)
-    its session's tail a reply could not read."""
+    still unknown, its newest billed by an estimate that awaits its record (`estimated`), a
+    request no person pays for still unmeasured, or (`request_id` None) its session's tail
+    a reply could not read. `observation` is a paid request's newest revision."""
 
     tenant_id: uuid.UUID
     binding_id: str
@@ -468,13 +477,16 @@ class AwaitedUsage:
     seen_at: datetime
     platform_user_id: str | None
     channel_id: str | None
+    estimated: bool = False
+    observation: ObservedUsage | None = None
 
 
 async def awaited_usage(
     session: AsyncSession, *, seen_since: datetime, limit: int
 ) -> list[AwaitedUsage]:
     """One per self-hosted binding with a request seen since `seen_since` whose newest
-    revision is still unknown and unbilled (its newest such request), and each unread
+    revision is still unknown and unbilled (its newest such request), one more for its
+    newest whose newest revision is a billed estimate awaiting its record, and each unread
     tail and unmeasured exempt request marked since; newest first."""
     newer = aliased(AccountingOutbox)
     superseded = (
@@ -487,6 +499,8 @@ async def awaited_usage(
         .exists()
     )
     seen = UsageObservation.observed_at
+    observed = AccountingOutbox.row["observation"]
+    estimated = observed["estimated"].astext == "true"
     newest = (
         select(
             AccountingOutbox.tenant_id,
@@ -494,6 +508,7 @@ async def awaited_usage(
             AccountingOutbox.platform_user_id,
             AccountingOutbox.channel_id,
             seen.label("seen_at"),
+            estimated.label("estimated"),
         )
         .join(
             UsageObservation,
@@ -507,12 +522,21 @@ async def awaited_usage(
         .where(
             UsageObservation.provider == "selfhosted",
             seen >= seen_since,
-            AccountingOutbox.applied_at.is_(None),
-            AccountingOutbox.row["observation"]["completeness"].astext == "unknown",
+            or_(
+                and_(
+                    AccountingOutbox.applied_at.is_(None),
+                    observed["completeness"].astext == "unknown",
+                ),
+                and_(
+                    AccountingOutbox.applied_at.is_not(None),
+                    estimated,
+                    observed["native_meter"]["generation_id"].astext.is_not(None),
+                ),
+            ),
             ~superseded,
         )
-        .distinct(AccountingOutbox.binding_id)
-        .order_by(AccountingOutbox.binding_id, seen.desc())
+        .distinct(AccountingOutbox.binding_id, estimated)
+        .order_by(AccountingOutbox.binding_id, estimated, seen.desc())
         .subquery()
     )
     rows = await session.execute(select(newest).order_by(newest.c.seen_at.desc()).limit(limit))
@@ -528,6 +552,8 @@ async def awaited_usage(
                 seen_at=row.observation.observed_at,
                 platform_user_id=each.platform_user_id,
                 channel_id=each.channel_id,
+                estimated=bool(each.estimated),
+                observation=row.observation,
             )
         )
     tails = await session.scalars(
@@ -552,6 +578,7 @@ async def awaited_usage(
                 seen_at=datetime.fromisoformat(str(tail["at"])),
                 platform_user_id=_text(tail.get("platform_user_id")),
                 channel_id=_text(tail.get("channel_id")),
+                estimated=tail.get("estimated") is True,
             )
         )
     return sorted(found, key=lambda each: each.seen_at, reverse=True)[:limit]

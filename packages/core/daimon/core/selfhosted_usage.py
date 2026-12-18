@@ -437,14 +437,18 @@ async def record_selfhosted_usage(
         await contexts.check_session(
             db, tenant_id=tenant_id, binding_id=binding_id, native=observation.session
         )
-        if observation.completeness == "unknown":
+        if observation.completeness == "unknown" or observation.estimated:
             # A request's start and its cut are one unknown revision, often read apart
-            # (a stop lands after the read that saw the start): the later adds nothing.
+            # (a stop lands after the read that saw the start): the later adds nothing. Nor
+            # does a second estimate, the harness's after the scheduler's (`bill_estimate`).
             await db.execute(
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                 {"key": f"mux.usage\x1f{binding_id}\x1f{observation.id}"},
             )
-            if await get_newest_usage_revision(db, binding_id, observation.id) is not None:
+            newest = await get_newest_usage_revision(db, binding_id, observation.id)
+            if newest is not None and (
+                observation.completeness == "unknown" or newest >= observation.revision
+            ):
                 return False
         stored_model = await contexts.recorded_model(
             db, tenant_id=tenant_id, binding_id=binding_id, observation_id=observation.id
@@ -598,7 +602,9 @@ async def record_selfhosted_usage(
             await long_jobs.settle_cost(db, tenant_id=tenant_id, session_id=observation.session.id)
             if bound is not None:
                 capped_report(observation, bound, tenant_id=str(tenant_id))
-        if exempt and observation.completeness == "unknown":
+        if exempt and (
+            observation.completeness == "unknown" or contexts.awaits_record(observation)
+        ):
             await contexts.note_unmeasured_exempt(
                 db, tenant_id=tenant_id, binding_id=binding_id, request=observation
             )
