@@ -64,6 +64,8 @@ export type Providers = {
   allowed: string[]
   /** Whether the list follows the deployment default (`default_enabled_backends`). */
   followed: boolean
+  /** The harness's current models and the ones offered (null: every model); null when it lists none. */
+  selfhosted: { models: { id: string; label: string; group: string }[]; allowed: string[] | null } | null
 }
 
 export type WorkspaceSettings = {
@@ -77,6 +79,7 @@ export type SettingsPatch = {
   default_agent?: string
   invokers?: { everyone: boolean; people: string[] }
   providers?: string[] | "default"
+  selfhosted_models?: string[] | "all"
 }
 
 export type FeedbackReason = { code: string; label: string; count: number | null }

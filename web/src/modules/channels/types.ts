@@ -163,7 +163,7 @@ export type ChannelSettings = {
   tool_rules: { editable: boolean; rules: ToolRule[] }
   provider_pin: { backend: string; model: string | null; model_label: string | null; local: number } | null
   /** The models an admin may pin, `value` as `provider:id`; empty for a member. */
-  pin_choices: { value: string; label: string; provider: string; price: string | null }[]
+  pin_choices: { value: string; label: string; provider: string; group: string; price: string | null }[]
   channel_copy: { name: string; agent_id: string } | null
   /** Threads with their own setting; `value` is the mode, "readers/writers", or the agent handed to. */
   threads: { thread_id: string; name: string | null; kind: ThreadOverrideKind; value: string }[]
