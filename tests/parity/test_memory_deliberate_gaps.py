@@ -1,11 +1,13 @@
 """Executable record of where an agent's memory lives, and when it has none.
 
-One memory per agent, whatever model replies. An agent with a Claude record (a Claude,
-OpenAI or Gemini agent) keeps its memory with Anthropic, self-hosted replies included,
-through Daimon's own memory tools (`daimon.core.host_memory`), so it needs an Anthropic
-key: without one every memory feature shows as needing setup. An agent whose record is
-Daimon's (`sh_agent_`, `dm_agent_`) keeps its memory in Daimon's database and never calls Anthropic.
-Converting an agent copies its shared, personal and channel memory to the new side.
+One memory per agent, whatever model replies. An agent that lives on Claude, OpenAI or
+Gemini (an MA or `dm_agent_` record) keeps its memory with Anthropic, self-hosted replies
+included, through Daimon's own memory tools (`daimon.core.host_memory`), so it needs an
+Anthropic key: without one every memory feature shows as needing setup. Only an agent that
+lives on self-hosted (`sh_agent_`) keeps its memory in Daimon's database and never calls
+Anthropic. Converting an agent to or from self-hosted copies its shared, personal and channel
+memory to the new side; between Claude, OpenAI and Gemini the Anthropic stores stay as they
+are.
 """
 
 from __future__ import annotations
@@ -52,7 +54,7 @@ def _target(provider: Provider, allowed: tuple[str, ...] = HOST_MEMORY_TOOLS) ->
 
 @pytest.mark.parametrize("key", MEMORY_FEATURES)
 def test_memory_feature_when_no_anthropic_key_then_needs_setup(key: str) -> None:
-    place = FeaturePlace(uuid.uuid4(), "discord", "c1", agent_id="a", backend="openai")
+    place = FeaturePlace(uuid.uuid4(), "discord", "c1", agent_id="dm_agent_1", backend="openai")
     spec = FEATURES[key]
     assert unavailable_reason(spec, _settings(None), place) == "requires", f"{key} keyless"
     assert unavailable_reason(spec, _settings("k"), place) != "requires", f"{key} with a key"
@@ -66,21 +68,21 @@ def test_host_memory_when_hosted_target_lists_the_tools_then_represented(
     assert not host_memory_represented(_target(provider, HOST_MEMORY_TOOLS[:1])), "all four tools"
 
 
-@pytest.mark.parametrize("record", ["sh_agent_1", "dm_agent_1"])
 @pytest.mark.parametrize("key", MEMORY_FEATURES)
-def test_memory_feature_when_daimon_record_then_available_with_no_anthropic_key(
+def test_memory_feature_when_self_hosted_record_then_available_with_no_anthropic_key(
+    key: str,
+) -> None:
+    place = FeaturePlace(uuid.uuid4(), "discord", "c1", agent_id="sh_agent_1", backend="selfhosted")
+    reason = unavailable_reason(FEATURES[key], _settings(None), place)
+    assert reason != "requires", f"{key} needs no Anthropic key on self-hosted"
+
+
+@pytest.mark.parametrize("record", ["agent_1", "dm_agent_1"])
+@pytest.mark.parametrize("key", MEMORY_FEATURES)
+def test_memory_feature_when_anthropic_record_replies_self_hosted_then_still_needs_the_key(
     key: str, record: str
 ) -> None:
     place = FeaturePlace(uuid.uuid4(), "discord", "c1", agent_id=record, backend="selfhosted")
-    reason = unavailable_reason(FEATURES[key], _settings(None), place)
-    assert reason != "requires", f"{key} needs no Anthropic key for a Daimon record"
-
-
-@pytest.mark.parametrize("key", MEMORY_FEATURES)
-def test_memory_feature_when_claude_record_replies_self_hosted_then_still_needs_the_key(
-    key: str,
-) -> None:
-    place = FeaturePlace(uuid.uuid4(), "discord", "c1", agent_id="agent_1", backend="selfhosted")
     spec = FEATURES[key]
     assert unavailable_reason(spec, _settings(None), place) == "requires", f"{key} keyless"
     assert unavailable_reason(spec, _settings("k"), place) != "requires", f"{key} with a key"

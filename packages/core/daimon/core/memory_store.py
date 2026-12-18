@@ -1,8 +1,8 @@
 """One memory store, whoever keeps it: the port behind the memory tools, commands and views.
 
-One memory per agent (`keeps_daimon_memory`): an agent whose record is on Claude keeps its
-memory in Managed Agents memory stores (`AnthropicMemoryStore`) for every reply, on Claude,
-OpenAI, Gemini or a self-hosted model alike. An agent whose record is Daimon's own keeps it in
+One memory per agent (`keeps_daimon_memory`): an agent that lives on Claude, OpenAI or
+Gemini keeps its memory in Managed Agents memory stores (`AnthropicMemoryStore`) for every
+reply, a self-hosted one included. Only an agent that lives on self-hosted keeps it in
 Daimon's database (`SelfHostedMemoryStore`) and never calls Anthropic. The same paths and
 rules apply to both.
 """
@@ -15,7 +15,6 @@ from typing import Final, Protocol
 
 import anthropic as anthropic_errors
 from anthropic import AsyncAnthropic
-from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.mux_compat import (
     create_memory,
     delete_memory,
@@ -28,20 +27,22 @@ from mux.contracts.ids import Scope
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 ANTHROPIC_MEMORY_UNAVAILABLE: Final = (
-    "This agent's memory is kept with Anthropic, and this Daimon install has no Anthropic "
-    "key, so its memory can't be read or written."
+    "This agent's memory needs an Anthropic key, and this Daimon install has none."
 )
+# The record prefix of an agent that lives on self-hosted: the one that decides the store.
+SELFHOSTED_AGENT_PREFIX: Final = "sh_agent_"
 
 # 404: already gone. 409/412: changed since it was listed.
 _STALE = (404, 409, 412)
 
 
 def keeps_daimon_memory(ma_agent_id: str) -> bool:
-    """Whether the agent's one memory is Daimon's own: its record is Daimon's, not Claude's.
+    """Whether the agent's one memory is Daimon's own: it lives on self-hosted.
 
-    The model a reply runs on never changes it, so every path finds the same memory.
+    An OpenAI or Gemini record (`dm_agent_`) keeps its memory on Anthropic. The model a
+    reply runs on never changes it, so every path finds the same memory.
     """
-    return ma_agent_id.startswith(DAIMON_ID_PREFIXES)
+    return ma_agent_id.startswith(SELFHOSTED_AGENT_PREFIX)
 
 
 @dataclass(frozen=True, slots=True)

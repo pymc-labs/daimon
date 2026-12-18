@@ -101,9 +101,9 @@ def _adapter_set_up(settings: Settings, platform: str) -> bool:
 
 
 def _memory_store_set_up(settings: Settings, agent_id: str | None) -> bool:
-    """One memory per agent, whatever model replies: a Daimon record's is in Daimon's own
+    """One memory per agent, whatever model replies: a self-hosted agent's is in Daimon's own
     database, any other agent's with Anthropic, so it needs the Anthropic key. With no agent
-    named, every agent the install can reach has one: without the key, only Daimon records."""
+    named, every agent the install can reach has one: without the key, only self-hosted ones."""
     return (
         agent_id is None or keeps_daimon_memory(agent_id) or settings.anthropic.api_key is not None
     )

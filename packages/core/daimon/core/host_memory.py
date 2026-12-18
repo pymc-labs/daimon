@@ -4,9 +4,9 @@ A backend without native memory stores (OpenAI, Gemini, a self-hosted model) rea
 same shared, personal and channel stores a Claude session mounts, through the host.
 The store follows the turn's credential (`choose_store`), never an argument
 that could name another place or person. One memory per agent
-(`memory_store.keeps_daimon_memory`): an agent whose record is on Claude reaches its
-Anthropic stores on every model, a self-hosted one included; an agent whose record is
-Daimon's own gets the same stores kept by Daimon and never calls Anthropic.
+(`memory_store.keeps_daimon_memory`): a Claude, OpenAI or Gemini agent reaches its
+Anthropic stores on every model, a self-hosted one included; an agent that lives on
+self-hosted gets the same stores kept by Daimon and never calls Anthropic.
 """
 
 from __future__ import annotations
@@ -98,7 +98,7 @@ class HostMemoryPlace:
     read_only: bool
     # A routine fire whose result reaches more than its owner (`mounts_personal_memory`).
     routine_posts: bool = False
-    # The agent's record is Daimon's: its memory is Daimon's own store, never Anthropic's.
+    # The agent lives on self-hosted: its memory is Daimon's own store, never Anthropic's.
     daimon_memory: bool = False
 
 
@@ -166,7 +166,7 @@ def check_content(content: str) -> str:
 class HostMemory:
     """One turn's memory store, provisioned on first use like a session mount.
 
-    A Daimon record's place (`HostMemoryPlace.daimon_memory`) keeps it in Daimon's own store.
+    A self-hosted agent's place (`HostMemoryPlace.daimon_memory`) keeps it in Daimon's store.
     Any other agent's is on Anthropic, reached even from a self-hosted turn, whose guard
     is lifted for these calls only.
     """

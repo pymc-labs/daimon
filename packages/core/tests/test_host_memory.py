@@ -223,7 +223,7 @@ async def test_host_memory_when_claude_record_and_no_anthropic_key_then_says_so(
     await db_session.commit()
     keyless = AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
     memory = HostMemory(keyless, db_session_factory, _place(tenant.id), "shared")
-    with pytest.raises(HostMemoryError, match="no Anthropic key"):
+    with pytest.raises(HostMemoryError, match="needs an Anthropic key"):
         await memory.view("/")
 
 

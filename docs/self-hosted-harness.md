@@ -4,8 +4,8 @@ Run turns through a `daimon-harness/0` service that you operate, instead of
 Anthropic, OpenAI or Gemini. See [model providers](providers.md) for how it
 compares and how a model is chosen.
 
-Each caller gets a separate persistent session. Memory stays with the agent's
-record: Daimon's database or Anthropic.
+Each caller gets a separate persistent session. Memory stays in Daimon's
+database.
 
 ## Start the harness with Compose
 

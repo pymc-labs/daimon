@@ -6,6 +6,8 @@ import uuid
 
 import pytest
 from anthropic import AsyncAnthropic
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_store import selfhosted_store
 from daimon.core.memory_view import (
@@ -13,6 +15,7 @@ from daimon.core.memory_view import (
     MemoryRequest,
     get_channel_memory_store,
     get_own_personal_memory_store,
+    get_shared_memory_store,
     parse_memory_args,
     personal_memory_reply,
     resolve_channel_agent,
@@ -283,3 +286,18 @@ async def test_forget_mine_clears_a_daimon_records_own_store_and_no_one_elses(
     assert "no personal memory" in await reply(MemoryRequest("mine_list"))
     other = ChannelAgent("daimon", tenant.id, agent_id, them.id, daimon_memory=True)
     assert "/theirs.md" in await reply(MemoryRequest("mine_list"), other), "theirs is kept"
+
+
+async def test_memory_of_an_anthropic_kept_agent_with_no_anthropic_key_says_so(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """An OpenAI or Gemini agent keeps its memory on Anthropic: keyless, it says so plainly."""
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="dm_agent_1")
+    agent = ChannelAgent("daimon", tenant.id, agent_id, uuid.uuid4())
+    keyless = AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
+    with pytest.raises(DaimonError, match="needs an Anthropic key"):
+        await get_shared_memory_store(db_session_factory, keyless, agent)
+    with pytest.raises(DaimonError, match="needs an Anthropic key"):
+        await get_own_personal_memory_store(db_session_factory, keyless, agent)

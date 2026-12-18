@@ -418,15 +418,15 @@ async def test_memory_in_a_held_channel_is_never_carried_to_the_1_1_chat(
         assert "agreed here" not in sent and "internal" not in sent
 
 
-@pytest.mark.parametrize("daimon_record", [False, True])
+@pytest.mark.parametrize("selfhosted_record", [False, True])
 async def test_memory_in_a_self_hosted_channel_shows_the_agents_one_memory(
     db_session_factory: async_sessionmaker[AsyncSession],
     teams_api_fake: TeamsApiFake,
     monkeypatch: pytest.MonkeyPatch,
-    daimon_record: bool,
+    selfhosted_record: bool,
 ) -> None:
     """One memory per agent: a Claude record shows its Anthropic memory even where replies
-    run self-hosted, and an agent whose record is Daimon's shows Daimon's own store."""
+    run self-hosted, and an agent that lives on self-hosted shows Daimon's own store."""
     anthropic = await _anthropic(db_session_factory, {"/claude.md": "other"})
     agent = await find_agent_by_daimon_tag(
         anthropic, tenant_id=TENANT, name="daimon", records=db_session_factory
@@ -441,8 +441,8 @@ async def test_memory_in_a_self_hosted_channel_shows_the_agents_one_memory(
             agent_id=derive_agent_uuid(tenant_id=TENANT, ma_agent_id=str(agent.id)),
             files={"/kept.md": "self-hosted"},
         )
-    monkeypatch.setattr(memory_view, "keeps_daimon_memory", lambda _agent_id: daimon_record)
+    monkeypatch.setattr(memory_view, "keeps_daimon_memory", lambda _agent_id: selfhosted_record)
     card = await _chat_card(db_session_factory, teams_api_fake, anthropic)
 
-    shown, hidden = ("/kept.md", "/claude.md") if daimon_record else ("/claude.md", "/kept.md")
+    shown, hidden = ("/kept.md", "/claude.md") if selfhosted_record else ("/claude.md", "/kept.md")
     assert shown in card and hidden not in card, "the record decides the one memory shown"

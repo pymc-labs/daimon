@@ -176,7 +176,7 @@ async def test_a_claude_records_self_hosted_turn_opens_its_anthropic_memory(
     """One memory per agent: the record decides the store, never the reply's model."""
     place = await _open(monkeypatch, mode="off", thread=ROOM, selfhosted=True)
     assert not place.daimon_memory, "a Claude record keeps its Anthropic memory"
-    with pytest.raises(ToolError, match="no Anthropic key"):
+    with pytest.raises(ToolError, match="needs an Anthropic key"):
         await _open(monkeypatch, mode="off", thread=ROOM, selfhosted=True, keyed=False)
 
 

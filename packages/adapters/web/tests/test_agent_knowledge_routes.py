@@ -86,7 +86,7 @@ async def test_the_record_decides_which_memory_is_shown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """One memory per agent: a Claude record shows its Anthropic memory only, and an agent
-    whose record is Daimon's lists and reads Daimon's own store the same way."""
+    that lives on self-hosted lists and reads Daimon's own store the same way."""
     agents, owner, _other = await agent_people(db_session)
     await make_admin(db_session_factory, owner)
     agent_id = derive_agent_uuid(tenant_id=owner.tenant_id, ma_agent_id="ag_w")

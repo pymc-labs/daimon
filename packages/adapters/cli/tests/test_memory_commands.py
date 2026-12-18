@@ -185,10 +185,10 @@ async def test_personal_report_scans_memory_kept_by_self_hosted_turns(
     assert "77" not in out, "examples are redacted"
 
 
-async def test_list_and_show_read_a_daimon_records_own_memory(
+async def test_list_and_show_read_a_selfhosted_records_own_memory(
     db_session, db_session_factory, monkeypatch
 ) -> None:
-    """An agent whose record is Daimon's is read from Daimon's store, never Anthropic's."""
+    """An agent that lives on self-hosted is read from Daimon's store, never Anthropic's."""
     from daimon.adapters.cli.commands import memory as memory_module
     from daimon.core.memory_store import selfhosted_store
     from daimon.core.stores.selfhosted_memory import SHARED_SCOPE

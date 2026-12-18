@@ -144,9 +144,9 @@ async def test_approvals_watches_and_jobs_are_the_answering_agents_own(
 
 @pytest.mark.parametrize("answering", KINDS)
 def test_memory_follows_the_answering_agents_own_record(answering: str) -> None:
-    """One memory per agent: a Daimon record keeps Daimon's store, a Claude record its
-    Anthropic one, whichever model answers."""
-    assert keeps_daimon_memory(answering) == (answering != "agent_4"), answering
+    """One memory per agent: a self-hosted record keeps Daimon's store; a Claude, OpenAI or
+    Gemini record its Anthropic one, whichever model answers."""
+    assert keeps_daimon_memory(answering) == answering.startswith("sh_agent_"), answering
 
 
 def _scope(tenant_id: UUID, account_id: UUID) -> Scope:

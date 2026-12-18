@@ -334,7 +334,7 @@ async def test_memory_in_a_self_hosted_channel_shows_the_agents_one_memory(
     db_session, db_session_factory, monkeypatch
 ) -> None:
     """One memory per agent: a Claude record shows its Anthropic memory even where replies
-    run self-hosted, and an agent whose record is Daimon's shows Daimon's own store."""
+    run self-hosted, and an agent that lives on self-hosted shows Daimon's own store."""
     runtime = await _setup(db_session, db_session_factory, seed={"/claude.md": "other"})
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(GUILD_ID))
     agent = await find_agent_by_daimon_tag(
@@ -362,4 +362,4 @@ async def test_memory_in_a_self_hosted_channel_shows_the_agents_one_memory(
     assert "/claude.md" in text and "/kept.md" not in text, "a Claude record's is Anthropic's"
     monkeypatch.setattr(memory_module, "keeps_daimon_memory", lambda _agent_id: True)
     text = await shown()
-    assert "/kept.md" in text and "/claude.md" not in text, "a Daimon record's is Daimon's"
+    assert "/kept.md" in text and "/claude.md" not in text, "a self-hosted record's is Daimon's"

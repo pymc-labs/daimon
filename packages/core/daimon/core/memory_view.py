@@ -18,7 +18,7 @@ Command grammar, the same on Discord, Slack and Teams (`parse_memory_args`):
   content hashes), so a stale or guessed code deletes nothing, and a memory
   written or changed meanwhile is kept and reported.
 
-An agent whose record is Daimon's own shows Daimon's own stores; any other agent its
+An agent that lives on self-hosted shows Daimon's own stores; any other agent its
 Anthropic ones, whatever model its replies run on (`memory_store.keeps_daimon_memory`).
 """
 
@@ -31,11 +31,13 @@ from typing import Literal
 
 from anthropic import AsyncAnthropic
 from daimon.core.agent_pins import agent_pin_names
+from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.channel_audience import settled_audience
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_store import (
+    ANTHROPIC_MEMORY_UNAVAILABLE,
     AnthropicMemoryStore,
     MemoryRecord,
     MemoryStore,
@@ -71,7 +73,7 @@ class ChannelAgent:
     # The place is held (`daimon.core.turn_hold`): its memory is the channel's
     # own and personal memory is not used there.
     hold: TurnHold | None = None
-    # Its record is Daimon's: its memory is Daimon's own store (`keeps_daimon_memory`).
+    # It lives on self-hosted: its memory is Daimon's own store (`keeps_daimon_memory`).
     daimon_memory: bool = False
 
 
@@ -200,6 +202,8 @@ async def get_shared_memory_store(
             if agent.hold is None
             else channel_scope(agent.hold.platform, agent.hold.channel_id),
         )
+    if not anthropic_configured(anthropic):
+        raise DaimonError(ANTHROPIC_MEMORY_UNAVAILABLE)
     async with sessionmaker() as session:
         if agent.hold is not None:
             store_id = await get_channel_memory_store_id(
@@ -276,6 +280,8 @@ async def get_own_personal_memory_store(
             agent_id=agent.agent_id,
             scope=personal_scope(agent.account_id),
         )
+    if not anthropic_configured(anthropic):
+        raise DaimonError(ANTHROPIC_MEMORY_UNAVAILABLE)
     async with sessionmaker() as session:
         store_id = await get_personal_memory_store_id(
             session, tenant_id=agent.tenant_id, agent_id=agent.agent_id, account_id=agent.account_id
