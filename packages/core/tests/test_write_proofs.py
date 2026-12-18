@@ -10,19 +10,15 @@ from datetime import datetime
 from uuid import UUID, uuid4
 
 import pytest
-from daimon.core import agent_lifecycle
 from daimon.core._models import Tenant, WriteProof
 from daimon.core.door_approval import Decision, decide, run_id
-from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.purge import purge_account, purge_principal
 from daimon.core.stores import host_call_cards
 from daimon.core.stores import write_proofs as proofs
-from daimon.core.stores.access_policy import AccessPolicyUnreadable, lock_access_policy
-from daimon.core.stores.agent_rekey import open_agent_work
+from daimon.core.stores.access_policy import lock_access_policy
 from daimon.core.stores.mux_state import fixed_clock
 from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_platform_principal
-from daimon.testing.ma_models import ma_agent
 from sqlalchemy import event as sql_event
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import DBAPIError
@@ -1058,49 +1054,6 @@ async def make_neighbor(case: Case) -> Case:
     )
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-async def test_archived_agent_retires_unused_proofs_and_keeps_claimed_history(
-    case: Case,
-    monkeypatch: pytest.MonkeyPatch,
-    fallback: bool,
-) -> None:
-    source_agent = "ag_source"
-    source_id = derive_agent_uuid(tenant_id=case.tenant, ma_agent_id=source_agent)
-    case = replace(case, subject=replace(case.subject, agent_id=source_id))
-    pending = await case.issue_row("pending")
-    await case.answered("claimed", created=1)
-    claimed = await case.claimed()
-    approved = await case.answered("approved", created=4)
-    other = case.another_run()
-    other = replace(other, subject=replace(other.subject, agent_id=uuid4()))
-    other_row = await other.issue_row()
-
-    if fallback:
-
-        async def unreadable(_session: AsyncSession, *, tenant_id: UUID):
-            raise AccessPolicyUnreadable(tenant_id=tenant_id)
-
-        monkeypatch.setattr(agent_lifecycle, "load_access_policy", unreadable)
-
-    async with case.factory.begin() as session:
-        assert await open_agent_work(session, tenant_id=case.tenant, agent_id=source_agent) == 3
-    await agent_lifecycle.forget_archived_agent(
-        case.factory,
-        tenant_id=case.tenant,
-        name="source",
-        agent=ma_agent(id=source_agent, name="source", tenant_id=case.tenant),
-    )
-    states = await case.rows()
-    assert states[pending.id].status == states[approved.id].status == "retired"
-    assert states[claimed.id] == claimed
-    assert (await other.rows())[other_row.id] == other_row
-    async with case.factory.begin() as session:
-        assert await open_agent_work(session, tenant_id=case.tenant, agent_id=source_agent) == 1
-    await case.commit(settlement(claimed, proofs.Success("created 42")), seconds=7)
-    async with case.factory.begin() as session:
-        assert await open_agent_work(session, tenant_id=case.tenant, agent_id=source_agent) == 0
-
-
 async def test_done_survives_provider_failure(case: Case) -> None:
     await case.answered()
     claimed = await case.claimed()
@@ -1169,24 +1122,13 @@ async def test_real_sweep_rechecks_claim_after_settlement(
 
 
 @pytest.mark.parametrize("route", ["account", "principal"])
-@pytest.mark.parametrize("maintenance", ["sweep", "archive"])
+@pytest.mark.parametrize("maintenance", ["sweep", "unused"])
 async def test_purge_wins_against_maintenance_discovered_before_deletion(
     case: Case,
     db_committing_engine: AsyncEngine,
     route: str,
     maintenance: str,
 ) -> None:
-    agent_id = "ag_source"
-    case = replace(
-        case,
-        subject=replace(
-            case.subject,
-            agent_id=derive_agent_uuid(
-                tenant_id=case.tenant,
-                ma_agent_id=agent_id,
-            ),
-        ),
-    )
     if maintenance == "sweep":
         await case.answered()
         row = await case.claimed()
@@ -1203,15 +1145,7 @@ async def test_purge_wins_against_maintenance_discovered_before_deletion(
         )
 
     async def maintain() -> None:
-        if maintenance == "sweep":
-            await proofs.sweep(case.factory, clock=fixed_clock(at(33)))
-        else:
-            await agent_lifecycle.forget_archived_agent(
-                case.factory,
-                tenant_id=case.tenant,
-                name="source",
-                agent=ma_agent(id=agent_id, name="source", tenant_id=case.tenant),
-            )
+        await proofs.sweep(case.factory, clock=fixed_clock(at(33)))
 
     def waiting_for_purge(statement: str) -> bool:
         if route == "account":

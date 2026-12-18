@@ -5264,6 +5264,17 @@ async def test_pending_expires_without_waiter(
                 "other": principal.tenant_id,
             },
         )
+        from daimon.core._models import SelfHostedAgentRecord
+
+        session.add(
+            SelfHostedAgentRecord(
+                id="dm_agent_live", tenant_id=principal.tenant_id, name="live", spec={}, revision=1
+            )
+        )
+        await session.execute(
+            text("UPDATE write_proofs SET agent_id=:id WHERE decision_id='peer'"),
+            {"id": derive_agent_uuid(tenant_id=principal.tenant_id, ma_agent_id="dm_agent_live")},
+        )
 
     transport_calls: list[httpx.Request] = []
 
@@ -5284,9 +5295,17 @@ async def test_pending_expires_without_waiter(
     stop_handlers: dict[signal.Signals, Callable[[], None]] = {}
     monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", stop_handlers.__setitem__)
 
+    monkeypatch.setenv("DAIMON_SCHEDULER__TICK_INTERVAL_S", "0.01")
+    monkeypatch.setattr(scheduler, "_TICK_LOG_INTERVAL_S", 0.0)
+    passes = 0
+    target = 2 if failure == "candidate-refused" else 1
+
     def stop_after_housekeeping(_logger, _method, event):
+        nonlocal passes
         if not once and event.get("event") == "scheduler.housekeeping_completed":
-            stop_handlers[signal.SIGTERM]()
+            passes += 1
+            if passes == target:
+                stop_handlers[signal.SIGTERM]()
         return event
 
     event.listen(engine.sync_engine, "checkout", checkout)
@@ -5303,6 +5322,7 @@ async def test_pending_expires_without_waiter(
                 )
     finally:
         event.remove(engine.sync_engine, "checkout", checkout)
+    assert passes == (0 if once else target)
     assert refused is failure.endswith("-refused")
     assert transport_calls == []
     async with sm() as session:
@@ -5319,7 +5339,7 @@ async def test_pending_expires_without_waiter(
         ("abandoned", "unconfirmed", now, now, {"reason": "abandoned"}),
         ("expired", "expired", now, None, None),
         ("first-busy", "pending", None, None, None)
-        if failure in {"first-busy", "candidate-refused"}
+        if failure == "first-busy" or (once and failure == "candidate-refused")
         else ("first-busy", "expired", now, None, None),
         ("live", "claimed", None, None, None),
         ("peer", "retired", now, None, None),

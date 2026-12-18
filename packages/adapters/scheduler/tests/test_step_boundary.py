@@ -41,10 +41,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import SessionTransaction
 
-# Awaited calls that need no decorator, with the reason each is safe. Empty: every
-# step goes through `scheduler_step`. Attribute calls (`await obj.method()`) are
-# keyed by their source text.
-ALLOWED_UNGUARDED: dict[str, str] = {}
+ALLOWED_UNGUARDED = {"_sweep_write_proofs": "Handles discovery and candidate failures locally"}
 
 
 def _call_name(call: ast.Call) -> str:
@@ -303,7 +300,6 @@ async def test_github_app_session_steps_log_a_database_error_instead_of_raising(
     "error",
     [
         RuntimeError("bug"),
-        ProgrammingError("SELECT ...", None, Exception("bug")),
         PermissionError("bug"),
     ],
 )
@@ -314,6 +310,16 @@ async def test_scheduler_step_does_not_hide_other_errors(error: Exception) -> No
 
     with pytest.raises(type(error), match="bug"):
         await broken()
+
+
+async def test_proof_sweep_propagates_sql_bugs(db_session_factory):
+    with patch.object(
+        scheduler_main,
+        "database_clock",
+        AsyncMock(side_effect=ProgrammingError("SELECT", None, Exception("bug"))),
+    ):
+        with pytest.raises(ProgrammingError, match="bug"):
+            await scheduler_main._sweep_write_proofs(db_session_factory, MagicMock())
 
 
 @pytest.mark.parametrize("step", ["tokens", "mapped", "mcp", "close"])

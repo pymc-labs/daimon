@@ -558,9 +558,8 @@ async def _sweep_pending_carry_overs(sm: async_sessionmaker[AsyncSession]) -> No
         log.exception("scheduler.pending_carry_over_sweep.failed")
 
 
-@scheduler_step
-async def _sweep_write_proofs(sm: async_sessionmaker[AsyncSession]) -> bool:
-    skipped = await write_proofs.sweep(sm, clock=database_clock)
+async def _sweep_write_proofs(sm: async_sessionmaker[AsyncSession], client: AsyncAnthropic) -> bool:
+    skipped = await write_proofs.sweep(sm, clock=database_clock, client=client)
     if skipped:
         log.warning("scheduler.write_proof_sweep_incomplete", skipped=skipped)
     return skipped == 0
@@ -1762,7 +1761,7 @@ async def run(
             await _sweep_secret_shares(sm)
             await _sweep_slack_event_dedup(sm)
             await _sweep_retired_turn_card_intents(sm)
-            approval_recovery_complete = await _sweep_write_proofs(sm)
+            approval_recovery_complete = await _sweep_write_proofs(sm, client)
             await _sweep_pending_carry_overs(sm)
             await _sweep_hub_oauth_kv(sm)
             await _sweep_mcp_tokens(sm)
@@ -1814,7 +1813,7 @@ async def run(
             await _sweep_secret_shares(sm)
             await _sweep_slack_event_dedup(sm)
             await _sweep_retired_turn_card_intents(sm)
-            await _sweep_write_proofs(sm)
+            await _sweep_write_proofs(sm, client)
             await _sweep_pending_carry_overs(sm)
             await _sweep_hub_oauth_kv(sm)
             await _sweep_mcp_tokens(sm)
