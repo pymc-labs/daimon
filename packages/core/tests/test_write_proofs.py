@@ -33,7 +33,7 @@ from .factories.write_proofs import proof_evidence
 
 NOW = datetime(2026, 1, 15, tzinfo=UTC)
 ARGS = {"person": {"name": "Ada", "n": 1}}
-LIVE = proofs.Live(NOW + timedelta(minutes=3))
+LIVE = proofs.Live(NOW + timedelta(minutes=3), NOW + timedelta(minutes=3))
 
 
 def at(seconds: int) -> datetime:
@@ -174,7 +174,7 @@ class Case:
 
 
 @pytest.fixture
-async def case(db_committing_engine: AsyncEngine) -> Case:
+async def case(db_committing_engine: AsyncEngine, db_clean: None) -> Case:
     factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
     async with factory.begin() as session:
         principal = await make_platform_principal(
@@ -658,6 +658,20 @@ async def test_mixed_twins_keep_individual_states(case: Case, deny_first: bool) 
     assert (await case.rows())[later.id].status == "denied"
 
 
+async def test_denied_twin_never_borrows_receipt(case: Case) -> None:
+    await case.answered("allowed")
+    denied = await case.answered("denied", answer=proofs.Answer.DENY)
+    claimed = await case.claimed()
+    done = await case.commit(settlement(claimed, proofs.Success("created 42")), seconds=4)
+    assert done.row is not None and done.row.receipt is not None
+    assert done.row.receipt.text == "created 42"
+    repeated = replace(
+        press(denied, proofs.Answer.DENY), compare=only(proofs.Unavailable.UNKNOWN, {})
+    )
+    assert await case.commit(repeated, seconds=5) == proofs.Result(proofs.Outcome.UNCHANGED, denied)
+    assert denied.receipt is None
+
+
 async def test_denial_blocks_fresh_identical_card(case: Case) -> None:
     unused = await case.issue_row("sibling")
     await case.answered(answer=proofs.Answer.DENY)
@@ -941,6 +955,23 @@ async def test_retention_ages_latest_finish_and_requires_closed_run(case: Case) 
         await case.commit(proofs.PruneClosedRun(case.run), seconds=month + 25)
     ).outcome is proofs.Outcome.PRUNED
     assert await case.rows() == {}
+
+
+@pytest.mark.parametrize("expires", ["arrival", "proof"])
+async def test_locked_lease_expires_before_mutation(case: Case, expires: str) -> None:
+    row = await case.answered()
+    expired = replace(LIVE, lease_expires_at=at(10))
+    execution = expired if expires == "arrival" else LIVE
+    candidate = expired if expires == "proof" else LIVE
+    arrival = replace(case.claim(), compare=only(execution, {row.id: candidate}))
+    result = await case.commit(arrival, seconds=10)
+    if expires == "arrival":
+        assert result.outcome is proofs.Outcome.REFUSED
+        assert (await case.rows())[row.id] == row
+    else:
+        assert result.outcome is proofs.Outcome.UNCHANGED
+        state = (await case.rows())[row.id]
+        assert state.status == "retired" and state.claimed_at is None
 
 
 async def test_invalid_or_unknown_proof_check_cannot_consume(case: Case) -> None:
@@ -1263,7 +1294,7 @@ async def test_archived_agent_retires_unused_proofs_and_keeps_claimed_history(
         assert await open_agent_work(session, tenant_id=case.tenant, agent_id=source_agent) == 0
 
 
-async def test_foreign_or_repeated_settlement_cannot_change_done(case: Case) -> None:
+async def test_done_survives_provider_failure(case: Case) -> None:
     await case.answered()
     claimed = await case.claimed()
     original = settlement(claimed, proofs.Success("created 42"))

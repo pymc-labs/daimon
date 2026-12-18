@@ -61,6 +61,7 @@ class Subject:
 @dataclass(frozen=True)
 class Live:
     origin_expires_at: datetime
+    lease_expires_at: datetime
 
 
 class Unavailable(StrEnum):
@@ -352,7 +353,9 @@ class _Facts:
 def _authority_at(authority: Authority, evidence: ProofEvidence, now: datetime) -> Authority:
     if now >= evidence.execution.recovery_deadline:
         return Unavailable.INVALIDATED
-    if isinstance(authority, Live) and now >= authority.origin_expires_at:
+    if isinstance(authority, Live) and now >= min(
+        authority.origin_expires_at, authority.lease_expires_at
+    ):
         return Unavailable.INVALIDATED
     return authority
 
