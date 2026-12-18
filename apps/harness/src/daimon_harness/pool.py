@@ -113,6 +113,7 @@ REQUEST_HEADERS: Final = ("accept", "content-type", "x-daimon-mcp-authorization"
 RESPONSE_HEADERS: Final = ("content-type", "cache-control", "retry-after", "x-accel-buffering")
 REGISTRY_NAME: Final = "providers.json"
 GENERATIONS_KEPT: Final = 1000
+MODEL_REQUESTS: Final = 16  # one conversation's open model requests: its loop and its workers
 BUSY_GRACE_S: Final = 900.0  # past a turn's deadline, for its stop, cleanup and upload
 
 State = Literal["idle", "busy", "broken"]
@@ -264,6 +265,7 @@ class Conversation:
     client: httpx.AsyncClient | None = None
     last_seen: float = 0.0
     in_flight: int = 0
+    model_requests: int = 0  # open through the pass-through
     named: Named | None = None  # loaded on first use
 
 
@@ -790,6 +792,10 @@ class Pool:
                 data.get("cost_usd"),
             )
 
+        if conversation.model_requests >= MODEL_REQUESTS:
+            logger.warning("pool.model_refused key=%s provider=%s too_many", key, target.id)
+            raise HTTPException(status_code=429, detail="too_many_requests")
+        conversation.model_requests += 1
         stack = AsyncExitStack()
         try:
             reply = await stack.enter_async_context(
@@ -804,7 +810,10 @@ class Pool:
                     headers={n: v for n in LOOP_HEADERS if (v := request.headers.get(n))},
                 )
             )
-        except HarnessError:
+        except BaseException as exc:
+            conversation.model_requests -= 1
+            if not isinstance(exc, HarnessError):
+                raise
             audit(502)
             raise HTTPException(status_code=502, detail="upstream_unavailable") from None
         self.name(conversation, generations=[reply.generation_id])
@@ -814,6 +823,7 @@ class Pool:
             nonlocal closed
             if not closed:
                 closed = True
+                conversation.model_requests -= 1
                 await stack.aclose()
                 audit(reply.status)
 
@@ -1062,6 +1072,9 @@ def main() -> None:
         capabilities("pi", registry),
     )
     # No read timeout: the container's relay holds each request to its turn's deadline.
-    upstream = httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10.0))
+    # No connection limit: each conversation has its own (`MODEL_REQUESTS`) and none waits.
+    upstream = httpx.AsyncClient(
+        timeout=httpx.Timeout(None, connect=10.0), limits=httpx.Limits(max_connections=None)
+    )
     pool = Pool(runtime, config, secret, catalog, passed, time.time, upstream, headers)
     asyncio.run(serve(pool, completions, auth, version, listen))

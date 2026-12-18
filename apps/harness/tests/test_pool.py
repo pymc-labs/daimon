@@ -30,6 +30,7 @@ from daimon_harness.model_adapter import ModelAdapter
 from daimon_harness.pi_adapter import PiModelAdapter
 from daimon_harness.pool import (
     BUSY_GRACE_S,
+    MODEL_REQUESTS,
     Pool,
     PoolConfig,
     _every,
@@ -694,6 +695,26 @@ async def test_a_turns_routing_fallbacks_are_named_with_its_model(
     for body in ({"model": "local/tiny", "routing": "cheap"}, {"model": "absent/x"}, "[]"):
         setup.pool.name_turn(KEY, json.dumps(body).encode())
     assert setup.pool.named(setup.pool.conversation(KEY)).models == {"local/tiny", "local/spare"}
+
+
+async def test_a_conversation_holds_a_bounded_number_of_model_requests(setup: Setup) -> None:
+    await name_model(setup, "local/tiny")
+    route = f"/p/{KEY}/local/upstream.test/v1/chat/completions"
+    own = {"Authorization": f"Bearer {setup.token(KEY, 'pool')}"}
+    conversation = setup.pool.conversations[KEY]
+    conversation.model_requests = MODEL_REQUESTS
+    reply = await setup.conversations.post(route, json={"model": "tiny"}, headers=own)
+    assert (reply.status_code, reply.json()) == (429, {"detail": "too_many_requests"})
+    conversation.model_requests = MODEL_REQUESTS - 1
+    reply = await setup.conversations.post(route, json={"model": "tiny"}, headers=own)
+    assert reply.status_code == 200 and conversation.model_requests == MODEL_REQUESTS - 1
+
+    def unreachable(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("unreachable")
+
+    setup.upstream.answer = unreachable
+    reply = await setup.conversations.post(route, json={"model": "tiny"}, headers=own)
+    assert reply.status_code == 502 and conversation.model_requests == MODEL_REQUESTS - 1
 
 
 async def test_a_whole_turn_reaches_the_model_only_through_the_pass_through(
