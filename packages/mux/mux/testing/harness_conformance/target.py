@@ -6,7 +6,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 from uuid import uuid4
 
 import httpx
@@ -21,7 +21,7 @@ from mux.drivers.selfhosted.wire import (
     TurnRequest,
 )
 
-from ..fake_model_server import RecordedRequest, Step
+from ..fake_model_server import RecordedRequest, Reply, Step
 from .client import HarnessClient
 
 
@@ -136,6 +136,7 @@ class CaseContext:
         self.name = name
         self.conversation = f"conf-{name}-{uuid4().hex[:8]}"
         self._turns = 0
+        self._arguments: dict[str, dict[str, Any]] = {}  # each scripted call's, by its id
 
     @property
     def session_id(self) -> str:
@@ -195,7 +196,27 @@ class CaseContext:
         return self.target.tool_name(name)
 
     def script(self, *steps: Step) -> None:
+        for step in steps:
+            if isinstance(step, Reply):
+                self._arguments |= {c.call_id: c.arguments for c in step.tool_calls if c.call_id}
         self.target.model.script(steps, conversation=self.conversation)
+
+    def call_id(self, events: list[Event], scripted: str) -> str:
+        """The harness's id of the call the model made as ``scripted``. A loop runs each call
+        under an id of its own, never the model's, so the call is found by its input."""
+        ids = [
+            str(e.data["call_id"])
+            for e in events
+            if e.type == "tool_use" and e.data["input"] == self._arguments[scripted]
+        ]
+        check(len(ids) == 1, f"expected one tool_use for {scripted}, got {len(ids)}")
+        return ids[0]
+
+    def tool_result(self, events: list[Event], scripted: str) -> Event:
+        call_id = self.call_id(events, scripted)
+        matches = [e for e in events if e.type == "tool_result" and e.data["call_id"] == call_id]
+        check(len(matches) == 1, f"expected one tool_result for {scripted}, got {len(matches)}")
+        return matches[0]
 
     def model_requests(self) -> list[RecordedRequest]:
         return self.target.model.requests_for(self.conversation)
@@ -232,20 +253,6 @@ class CaseContext:
 def check(condition: bool, message: str) -> None:
     if not condition:
         raise AssertionError(message)
-
-
-def is_call(event_call_id: object, scripted: str) -> bool:
-    """Whether an event's call id is the scripted model call's. A loop may extend the model's id:
-    on the Responses API pi joins a call id and its item id as ``<call id>|<item id>``."""
-    return event_call_id == scripted or str(event_call_id).partition("|")[0] == scripted
-
-
-def tool_result(run_events: list[Event], call_id: str) -> Event:
-    matches = [
-        e for e in run_events if e.type == "tool_result" and is_call(e.data["call_id"], call_id)
-    ]
-    check(len(matches) == 1, f"expected one tool_result for {call_id}, got {len(matches)}")
-    return matches[0]
 
 
 def text_of(value: object) -> str:

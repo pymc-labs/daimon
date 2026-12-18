@@ -310,11 +310,18 @@ async def mcp_turn_probe(
                     )
                     recorded = await collect(driver, session, after="0")
                     assert recorded[-1].payload["outcome"] == "completed"
+                    # The harness runs each call under an id of its own, never the model's.
+                    forbidden = {
+                        event.payload["call_id"]
+                        for event in recorded
+                        if event.type == "agent.tool_use"
+                        and event.payload["tool_name"] == "sample/forbidden"
+                    }
                     denied = [
                         event
                         for event in recorded
                         if event.type == "agent.tool_result"
-                        and event.payload["call_id"] == "denied-call"
+                        and event.payload["call_id"] in forbidden
                     ]
                     assert len(denied) == 1 and denied[0].payload["is_error"]
                     assert "denied" in str(denied[0].payload["content"]).lower()
@@ -363,10 +370,12 @@ async def mcp_turn_probe(
         journal.close()
         return
     assert executed == ["mcp-result"]
-    assert named == [{"call_id": "mcp-call", "thread_id": None}], "the request names its call"
     tool_use = next(data for kind, data in events if kind == "tool_use")
+    own = tool_use["call_id"]
+    assert own != "mcp-call", "the harness runs the call under its own id, not the model's"
+    assert named == [{"call_id": own, "thread_id": None}], "the request names its call"
     assert tool_use == {
-        "call_id": "mcp-call",
+        "call_id": own,
         "name": "sample/echo",
         "input": {"text": "mcp-result"},
         "executor": "mcp",

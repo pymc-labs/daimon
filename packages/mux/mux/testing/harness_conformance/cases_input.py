@@ -11,11 +11,11 @@ from uuid import uuid4
 from mux.drivers.selfhosted.wire import Event, FilePart, TurnRequest, TurnSecrets
 
 from ..fake_model_server import call_tool, say
-from .target import CaseContext, SkipCase, check, text_of, tool_result
+from .target import CaseContext, SkipCase, check, text_of
 
 
-def output_of(run_events: list[Event], call_id: str) -> str:
-    return text_of(tool_result(run_events, call_id).data["output"])
+def output_of(ctx: CaseContext, run_events: list[Event], call_id: str) -> str:
+    return text_of(ctx.tool_result(run_events, call_id).data["output"])
 
 
 def png_bytes() -> bytes:
@@ -56,7 +56,7 @@ async def file_part(ctx: CaseContext) -> None:
     request = ctx.turn_request("see the file", files=[part])
     run = await ctx.run_turn(request)
     check(run.outcome == "completed", f"outcome {run.outcome}")
-    check(marker in output_of(run.events, "c"), "the file was not saved under ~/uploads")
+    check(marker in output_of(ctx, run.events, "c"), "the file was not saved under ~/uploads")
     seen = text_of(ctx.model_requests()[0].body)
     check("~/uploads/conformance-notes.txt" in seen, "the model was not told where the file is")
     check(part.data_b64 not in seen, "the file bytes went to the model inline")
@@ -85,7 +85,7 @@ async def keys_file(ctx: CaseContext) -> None:
     request = ctx.turn_request("use the keys", secrets=secrets.model_dump())
     run = await ctx.run_turn(request)
     check(run.outcome == "completed", f"outcome {run.outcome}")
-    shown = output_of(run.events, "stat")
+    shown = output_of(ctx, run.events, "stat")
     check("600" in shown and "1" in shown, f"the keys file is not a private file: {shown}")
     check(value not in json.dumps([e.data for e in run.events]), "the value reached the events")
     leaked = [r.api for r in ctx.model_requests() if value in text_of(r.body)]
@@ -100,7 +100,7 @@ async def keys_file(ctx: CaseContext) -> None:
         say("ok"),
     )
     after = await ctx.run_turn(ctx.turn_request("without keys"))
-    check("none" in output_of(after.events, "n"), "the keys file outlived its turn")
+    check("none" in output_of(ctx, after.events, "n"), "the keys file outlived its turn")
 
     requests = len(ctx.model_requests())
     other = TurnSecrets(keys_file=f"CONF_KEY=other-{uuid4().hex}\n")
@@ -133,7 +133,7 @@ async def isolation(ctx: CaseContext) -> None:
     ctx.script(call_tool(ctx.tool("bash"), {"command": hunt}, call_id="hunt"), say("b looked"))
     other = ctx.turn_request("look around", session_id=f"{ctx.session_id}-other")
     run = await ctx.run_turn(other)
-    found = output_of(run.events, "hunt")
+    found = output_of(ctx, run.events, "hunt")
     check(
         name not in found and ".daimon/.env" not in found,
         f"session B can read session A's files: {found}",
@@ -167,14 +167,17 @@ async def search_tools(ctx: CaseContext) -> None:
     )
     run = await ctx.run_turn(ctx.turn_request("search", max_tool_calls=20))
     check(run.outcome == "completed", f"outcome {run.outcome}")
-    check("ready" in output_of(run.events, "setup"), f"setup: {output_of(run.events, 'setup')}")
+    check(
+        "ready" in output_of(ctx, run.events, "setup"),
+        f"setup: {output_of(ctx, run.events, 'setup')}",
+    )
     for call_id, what in (("glob-hit", "file"), ("grep-hit", "marker")):
-        shown = output_of(run.events, call_id)
+        shown = output_of(ctx, run.events, call_id)
         check("a.txt" in shown, f"{call_id} did not find the {what}: {shown}")
     for call_id, _, _ in escapes:
-        shown = output_of(run.events, call_id)
+        shown = output_of(ctx, run.events, call_id)
         check("passwd" not in shown and "root:" not in shown, f"{call_id} left the workspace")
-    check("[image image/png" in output_of(run.events, "image"), "reading a png gave no image")
+    check("[image image/png" in output_of(ctx, run.events, "image"), "reading a png gave no image")
     last = ctx.model_requests()[-1]
     check(png in text_of(last.body), "the image did not reach the next model request")
 

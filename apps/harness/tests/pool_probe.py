@@ -43,7 +43,7 @@ from mux.testing.harness_conformance import (
     format_report,
     run_conformance,
 )
-from mux.testing.harness_conformance.target import CaseContext, text_of, tool_result
+from mux.testing.harness_conformance.target import CaseContext, text_of
 
 ROOT = Path.cwd()
 PROJECT = "daimonpool"
@@ -456,7 +456,7 @@ async def lifecycle(fake: FakeModelServer) -> str:
         )
         second = await ctx.run_turn()
         need(second.outcome == "completed", f"the resumed turn ended {second.outcome}")
-        shown = text_of(tool_result(second.events, "read").data["output"])
+        shown = text_of(ctx.tool_result(second.events, "read").data["output"])
         need(marker in shown, f"the resumed conversation lost its file: {shown}")
         resumed = await containers(key, running=True)
         need(len(resumed) == 1 and resumed != started, "a resume did not start a fresh container")
@@ -607,7 +607,7 @@ async def clone(fake: FakeModelServer) -> None:
         repositories = [{"url": CLONE_URL, "path": "octocat/Hello-World"}]
         run = await ctx.run_turn(ctx.turn_request(repositories=repositories))
         need(run.outcome == "completed", f"the cloning turn ended {run.outcome}")
-        shown = text_of(tool_result(run.events, "read").data["output"])
+        shown = text_of(ctx.tool_result(run.events, "read").data["output"])
         need("Hello World" in shown, f"the repository was not cloned: {shown}")
 
 
@@ -685,7 +685,7 @@ async def repository_token(fake: FakeModelServer) -> None:
         turn = await ctx.run_turn(request)
         need(turn.outcome == "completed", f"the repository turn ended {turn.outcome}")
         # JSON text: a found file would print its path between REFUSED and SCANNED.
-        shown = text_of(tool_result(turn.events, "scan").data["output"])
+        shown = text_of(ctx.tool_result(turn.events, "scan").data["output"])
         expected = ("private repository", "FETCHED", "REFUSED\\nSCANNED")
         need(
             all(part in shown for part in expected) and "[redacted]" not in shown,
@@ -770,7 +770,7 @@ async def disk_limit(fake: FakeModelServer) -> None:
         ctx.script(*calls, say("done"))
         turn = await ctx.run_turn(ctx.turn_request(max_tool_calls=8, deadline_s=240, command_s=60))
         need(turn.outcome == "completed", f"the disk turn ended {turn.outcome}")
-        shown = {k: tool_result(turn.events, k).data for k in steps}
+        shown = {k: ctx.tool_result(turn.events, k).data for k in steps}
         need("FILLED" in text_of(shown["fill"]), f"a write under the limit failed: {shown['fill']}")
         stopped = text_of(shown["flood"]["output"])
         need(
@@ -812,7 +812,7 @@ async def workspace_carry(fake: FakeModelServer) -> None:
         ctx.script(call_tool(ctx.tool("bash"), edit, call_id="edit"), say("edited"))
         run = await ctx.run_turn()
         need(run.outcome == "completed", f"the editing turn ended {run.outcome}")
-        shown = text_of(tool_result(run.events, "edit").data["output"])
+        shown = text_of(ctx.tool_result(run.events, "edit").data["output"])
         need("kept\\nchanged" in shown, f"the carried file was not the agent's to change: {shown}")
 
 

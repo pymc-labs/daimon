@@ -37,7 +37,7 @@ from .cases_run import (
 from .cases_service import complete, complete_restart, models, models_stale
 from .client import parse_sse
 from .mcp_server import SERVER_NAME, TinyMCPServer
-from .target import CaseContext, SkipCase, check, is_call, text_of, tool_result
+from .target import CaseContext, SkipCase, check, text_of
 
 WRITE_CALL = {"path": "conformance.txt", "content": "written"}
 
@@ -257,7 +257,8 @@ async def _ask_for_approval(ctx: CaseContext, call_id: str) -> tuple[str, str, l
     await ctx.start(request)
     events = await ctx.client.wait_event(ctx.session_id, request.turn_id, "requires_action")
     [action] = [e for e in events if e.type == "requires_action"]
-    check(is_call(action.data["call_id"], call_id), f"approval names call {action.data['call_id']}")
+    named = ctx.call_id(events, call_id)
+    check(action.data["call_id"] == named, f"approval names call {action.data['call_id']}")
     check(action.data["name"] == "write", f"approval names tool {action.data['name']}")
     check(not any(e.type == "tool_result" for e in events), "tool ran before the decision")
     return request.turn_id, str(action.data["action_id"]), events
@@ -268,7 +269,7 @@ async def approval_allow(ctx: CaseContext) -> None:
     answer = await ctx.client.act(turn_id, ActionRequest(action_id=action_id, decision="allow"))
     check(answer.status_code == 200, f"allow answered {answer.status_code}")
     events = await ctx.client.wait_ended(ctx.session_id, turn_id)
-    result = tool_result(events, "allow-call")
+    result = ctx.tool_result(events, "allow-call")
     check(result.data["is_error"] is False, f"allowed tool failed: {result.data['output']}")
     check(len(ctx.model_requests()) == 2, "model should continue after the tool result")
 
@@ -278,7 +279,9 @@ async def approval_deny(ctx: CaseContext) -> None:
     answer = await ctx.client.act(turn_id, ActionRequest(action_id=action_id, decision="deny"))
     check(answer.status_code == 200, f"deny answered {answer.status_code}")
     events = await ctx.client.wait_ended(ctx.session_id, turn_id)
-    check(tool_result(events, "deny-call").data["is_error"] is True, "denied tool did not error")
+    check(
+        ctx.tool_result(events, "deny-call").data["is_error"] is True, "denied tool did not error"
+    )
     check(len(ctx.model_requests()) == 2, "model should see the refusal and continue")
     follow_up = text_of(ctx.model_requests()[1].history)
     check("deny-call" in follow_up, "the refusal did not reach the model")
@@ -290,7 +293,7 @@ async def approval_client_result(ctx: CaseContext) -> None:
     action = ActionRequest(action_id=action_id, decision="result", result=supplied)
     check((await ctx.client.act(turn_id, action)).status_code == 200, "result decision refused")
     events = await ctx.client.wait_ended(ctx.session_id, turn_id)
-    result = tool_result(events, "result-call")
+    result = ctx.tool_result(events, "result-call")
     check(result.data["is_error"] is False, "client result marked as error")
     check(result.data["output"] == supplied, f"tool_result output {result.data['output']}")
     check("supplied_by" in text_of(ctx.model_requests()[1].history), "model never saw the result")
@@ -399,9 +402,9 @@ async def split_arguments(ctx: CaseContext) -> None:
     ctx.script(write, say("saved"))
     run = await ctx.run_turn()
     check(run.outcome == "completed", f"outcome {run.outcome}")
-    [use] = [e for e in run.of("tool_use") if is_call(e.data["call_id"], "split")]
+    [use] = run.of("tool_use")
     check(use.data["input"] == WRITE_CALL, f"the tool got {use.data['input']}")
-    check(tool_result(run.events, "split").data.get("is_error") is not True, "the write failed")
+    check(ctx.tool_result(run.events, "split").data.get("is_error") is not True, "the write failed")
 
 
 async def skills_delivery(ctx: CaseContext) -> None:
@@ -429,16 +432,14 @@ async def mcp_delivery(ctx: CaseContext) -> None:
             f"{tool} not offered: {ctx.model_requests()[0].tool_names}",
         )
         check([c.get("name") for c in mcp.calls] == ["echo"], f"MCP server saw {mcp.calls}")
-        result = tool_result(run.events, "mcp-call")
+        result = ctx.tool_result(run.events, "mcp-call")
         check(result.data["is_error"] is False, f"MCP tool failed: {result.data['output']}")
         check("hello-mcp" in text_of(result.data["output"]), "MCP output missing")
-        use = [
-            e for e in run.events if e.type == "tool_use" and is_call(e.data["call_id"], "mcp-call")
-        ]
-        check(bool(use) and use[0].data["executor"] == "mcp", "tool_use should carry executor=mcp")
-        meta = mcp.calls[0].get("_meta") or {}
+        [use] = run.of("tool_use")
+        check(use.data["executor"] == "mcp", "tool_use should carry executor=mcp")
+        meta: dict[str, object] = mcp.calls[0].get("_meta") or {}
         sent = CallRef.model_validate(meta.get(CALL_META) or {"call_id": "missing"})
-        named = CallRef(call_id=use[0].data["call_id"], thread_id=use[0].thread_id)
+        named = CallRef(call_id=str(use.data["call_id"]), thread_id=use.thread_id)
         check(sent == named, f"tools/call _meta names {sent}, its tool_use {named}")
 
         ctx.script(say("again"))
@@ -504,7 +505,7 @@ async def restart_without_rerun(ctx: CaseContext) -> None:
         say("ok"),
     )
     follow = await ctx.run_turn(ctx.turn_request("what ran"))
-    seen = text_of(tool_result(follow.events, "cat-call").data["output"])
+    seen = text_of(ctx.tool_result(follow.events, "cat-call").data["output"])
     check(
         seen.count(marker) == 1, f"tool side effect ran {seen.count(marker)} times, expected once"
     )

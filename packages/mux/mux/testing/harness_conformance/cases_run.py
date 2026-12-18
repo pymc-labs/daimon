@@ -20,7 +20,7 @@ from mux.drivers.selfhosted.wire import (
 
 from ..fake_model_server import Step, Usage, call_tool, say
 from .cases_input import output_of
-from .target import CaseContext, SkipCase, check, text_of, tool_result
+from .target import CaseContext, SkipCase, check, text_of
 
 
 def steer_of(text: str) -> SteerRequest:
@@ -156,9 +156,10 @@ async def command_limit(ctx: CaseContext) -> None:
     check(run.outcome == "completed", f"ended {ended_data(run.events)}")
     check(took < 20, f"the turn took {took:.0f} s: the command ran past its limit")
     check(
-        tool_result(run.events, "long").data["is_error"] is True, "the stopped call is not an error"
+        ctx.tool_result(run.events, "long").data["is_error"] is True,
+        "the stopped call is not an error",
     )
-    left = output_of(run.events, "look")
+    left = output_of(ctx, run.events, "look")
     check("looked" in left and "cmdline" not in left, f"a process outlived its call: {left}")
 
 
@@ -212,7 +213,7 @@ async def workers(ctx: CaseContext) -> None:
         requests = ctx.model_requests()[start:]
         check(len(requests) == 4, f"expected four model requests, got {len(requests)}")
         check(delegate in requests[0].tool_names, "delegate was not offered with workers")
-        answers = output_of(run.events, "fan-out")
+        answers = output_of(ctx, run.events, "fan-out")
         check(first in answers and second in answers, f"delegate result lacks answers: {answers}")
         threads = {e.thread_id for e in run.events if e.thread_id}
         check(len(threads) == 2, f"worker events carry thread ids {threads}")

@@ -307,3 +307,27 @@ async def test_a_call_about_a_turn_names_its_session_as_the_driver_does() -> Non
     await client.steer("unknown", steer, session_id="own")
     assert [url.params.get("session_id") for url in seen] == ["other", "other", "other", "own"]
     assert seen[0].params["after_seq"] == "3"
+
+
+def test_a_scripted_call_is_found_under_the_id_the_harness_gave_it() -> None:
+    from mux.drivers.selfhosted.wire import Event
+    from mux.testing.fake_model_server import call_tool
+    from mux.testing.harness_conformance.client import HarnessClient
+    from mux.testing.harness_conformance.target import CaseContext
+
+    target = target_with(lambda _: httpx.Response(200))
+    ctx = CaseContext(target, HarnessClient("http://h", "t"), "x")
+    ctx.script(call_tool("bash", {"command": "a"}, call_id="a"), call_tool("bash", call_id="b"))
+    calls = [("h1", {"command": "a"}), ("h2", {})]
+    events = [
+        Event.model_validate({**EVENT, "type": kind, "data": data})
+        for call_id, arguments in calls
+        for kind, data in (
+            (
+                "tool_use",
+                {"call_id": call_id, "name": "bash", "input": arguments, "executor": "agent"},
+            ),
+            ("tool_result", {"call_id": call_id, "output": call_id, "is_error": False}),
+        )
+    ]
+    assert [ctx.tool_result(events, call).data["output"] for call in "ab"] == ["h1", "h2"]
