@@ -295,9 +295,7 @@ OPERATIONS = st.lists(
 )
 
 
-@settings(
-    max_examples=100, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
-)
+@settings(suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(trace=OPERATIONS)
 @example(
     trace=[
