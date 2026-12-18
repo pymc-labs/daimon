@@ -198,10 +198,10 @@ These variables of the `harness` service tune it; set one in
   skills 56 MiB, unpacked; more is refused or left out. A skill is read only
   inside its workspace. Server skills are kept there too. Office skills are
   Daimon's open copies; skill settings apply.
-- **Agent edits.** Editing an agent applies to an open thread at its next
-  message, on the same harness session. A reply already running finishes on its
-  old configuration, and a message sent meanwhile is told to wait. A different
-  environment, account scope or archived agent needs a new session.
+- **Agent edits.** Edits reach an open thread's next message in the same harness
+  session; a running reply finishes unchanged, a message sent meanwhile waits. A
+  new environment, account scope or archived agent needs a new session, which
+  keeps up to 20 MiB of working files within one account scope.
 - **Files.** Files a person attaches, and the files of a conversation that moves
   here, are saved in `~/uploads`: up to 20 files, 10 MB each and 50 MB per
   message; a larger one stays a link. The agent's saved keys arrive as

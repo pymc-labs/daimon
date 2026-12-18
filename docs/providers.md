@@ -28,7 +28,7 @@ in one conversation.
 | Spend limit for one reply | Yes | Daimon stops the reply | Daimon stops the reply | Daimon stops the reply |
 | Routines | Yes | With sandbox tools turned on | Yes | Yes |
 | Agent keys and the hub | Yes | Refused: its sandbox can't run unwatched | Yes | Yes |
-| Workspace export and import | Yes | Not supported | Not supported | Not supported |
+| Workspace export and import | Yes | Not supported | Not supported | When a session is replaced, up to 20 MiB |
 | Skills | Full | Custom and agent skills, up to 28 MiB each | Custom and channel skills, up to 28 MiB each; small text skills share 2 MiB | Custom and channel skills, up to 28 MiB each and 56 MiB per reply |
 
 A provider that cannot meet a channel's requirements refuses the reply.
@@ -40,7 +40,6 @@ pypdf) instead.
 
 ### What is not supported yet
 
-- **Self-hosted:** workspace export and import.
 - **OpenAI and Gemini:** watch reports. OpenAI's hosted shell cannot be left
   out, so its routines need
   [sandbox tools](unattended.md#opt-a-routine-into-sandbox-tools) and its timers
