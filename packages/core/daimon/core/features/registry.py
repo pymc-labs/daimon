@@ -403,8 +403,8 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "The skills Daimon adds for the chat app, such as its formatting; Dynamic loads them "
-            f"when needed. They need the read tool. {_KEPT} Claude agents only."
+            "Daimon's skills for the chat app, such as its formatting; Dynamic loads them when "
+            f"needed. They need the read tool. {_KEPT} Claude agents only."
         ),
         backend_tiers=_MANAGED_AGENTS_ONLY,
         platforms=EVERY_PLATFORM,
@@ -422,8 +422,8 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "The skills listed on the agent. Off leaves them out of new conversations; Dynamic "
-            "loads them when needed. On Claude, skills need the read tool. "
+            "The agent's own skills. Off leaves them out of new conversations; Dynamic loads "
+            "them when needed. On Claude they need the read tool. "
             f"{_KEPT} Always on for Gemini and OpenAI agents."
         ),
         backend_fixed=_FIXED_ON,
@@ -442,8 +442,8 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "The skills added to a channel; Dynamic loads them when needed. On Claude, they "
-            f"need the read tool. {_KEPT}"
+            "A channel's own skills; Dynamic loads them when needed. On Claude they need the "
+            f"read tool. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
@@ -1438,7 +1438,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _capability(
         "microsoft_365",
         "Microsoft 365",
-        "People connect a Microsoft account the agent uses to search, read, write and send. "
+        "The agent searches, reads, writes and sends with a person's Microsoft account. "
         "Off removes its tools; Dynamic loads its skill when needed.",
         requires=("microsoft_accounts",),
         page="teams.md#microsoft-account-optional",
