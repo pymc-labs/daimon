@@ -40,7 +40,8 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
 from daimon.adapters.mcp.hosted_artifacts import ChartUrl, HostedChartDelivery
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
-from daimon.adapters.mcp.tools import _provider_chat, agent_chat
+from daimon.adapters.mcp.tools import _provider_chat, agent_chat, hub
+from daimon.adapters.mcp.tools._session_access import hub_session_access
 from daimon.adapters.mcp.tools.agent_chat import (
     AskResult,
     _archive_my_session_impl,
@@ -62,6 +63,7 @@ from daimon.adapters.mcp.tools.sessions import SessionEventOut
 from daimon.core import agent_chat_turns as chats
 from daimon.core import bundle_handle
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.authz import Subject
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
@@ -4347,3 +4349,52 @@ async def test_a_chat_handle_serves_every_tool_on_the_agents_provider(
     assert archived["archived"] == "true", "the conversation is archived"
     with pytest.raises(ToolError, match="This conversation is archived."):
         await _continue_turn_impl(runtime, auth, handle, "again")
+
+
+@pytest.mark.parametrize(
+    ("admin", "channel", "sealed", "seen"),
+    [
+        pytest.param(True, "C1", False, True, id="admin-reads-a-channel-thread"),
+        pytest.param(False, "C1", False, False, id="member-does-not"),
+        pytest.param(True, "C1", True, False, id="sealed-channel-hidden"),
+        pytest.param(True, "dm:x", False, False, id="dm-fails-closed"),
+    ],
+)
+async def test_a_hub_read_opens_another_members_provider_thread_as_a_claude_session(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    admin: bool,
+    channel: str,
+    sealed: bool,
+    seen: bool,
+) -> None:
+    runtime, auth, _ = await _chat_world(db_session_factory, monkeypatch)
+    if sealed:
+        async with db_session_factory.begin() as db:
+            await set_access_policy(
+                db, tenant_id=auth.tenant_id, policy=TenantAccessPolicy(sealed_channel_ids=("C1",))
+            )
+    at = dt.datetime(2026, 12, 18, tzinfo=dt.UTC)
+    thread = mux_state.AgentThread(
+        session_id="s9",
+        platform="slack",
+        channel_id=channel,
+        thread_id="T1",
+        account_id=str(uuid.uuid4()),
+        created_at=at,
+        last_appended_at=at,
+    )
+    # The bindings query itself is a core store read; here only who may read what.
+    monkeypatch.setattr(mux_state, "agent_threads", AsyncMock(return_value=[thread]))
+    subject = Subject(is_admin=admin, platform_user_id="ann")
+    with hub_session_access(subject, "read"):
+        listed = [s.id for s in await _list_sessions_impl(runtime, auth)]
+        if seen:
+            info = await _get_session_impl(runtime, auth, "thread_s9")
+            assert info.id == "thread_s9", "the thread reads under its own handle"
+        else:
+            with pytest.raises(ToolError):
+                await _get_session_impl(runtime, auth, "thread_s9")
+    assert ("thread_s9" in listed) == seen, f"listed {listed}"
+    with hub_session_access(subject, "continue"), pytest.raises(ToolError, match="not continued"):
+        await hub._verify_account_owns_session(runtime, auth, "thread_s9")  # pyright: ignore[reportPrivateUsage]
