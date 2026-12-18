@@ -8,8 +8,9 @@ passes the limit.
 Usage is priced at the tariff without cache writes: the meter reports none, so such a
 turn counts as writing nothing to the cache (`pricing.unreported_cache_writes`, an
 estimate that never exceeds what the counts prove). Container time is not counted; the
-cap bounds tokens and, where a profile bills it per request (self-hosted), each
-request's infrastructure cost, as `selfhosted_usage.billable_price` bills them.
+cap bounds tokens. A self-hosted request counts as `selfhosted_usage.billable_price`
+bills it, its infrastructure cost included; elsewhere a request the tariff cannot price
+(a cache write with no listed rate) stays unpriced.
 
 Past a tariff's priced input limit with no sourced long-context rate, the usage is
 counted at the base rate: a lower bound, so the cap still fires.
@@ -91,7 +92,7 @@ def _cents(
             **({"completeness": "measured"} if each.completeness == "partial" else {}),
         }
     )
-    billable = billable_price(counted, price)
+    billable = billable_price(counted, price) if provider == "selfhosted" else price
     if billable is None:
         return None
     cost = provider_cost_of(counted, billable, infrastructure_usd=infrastructure_usd)

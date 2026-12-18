@@ -358,6 +358,24 @@ async def test_the_reply_limit_counts_each_requests_infrastructure():
     assert not await tokens_only.exceeded(read), "0.81 cents of tokens alone does not"
 
 
+async def test_the_reply_limit_counts_an_unlisted_cache_write_as_its_bill_does():
+    """A cache write the tariff lists no rate for counts as input, as it is billed."""
+    from daimon.core.turn.host_spend_cap import SpendGuard
+
+    async def notify() -> None: ...
+
+    # Each request bills 0.0027 USD, its 50 written tokens at the input rate: 4 reach 1.08 cents.
+    usage = [observation(id=f"request-{n}", input_cache_write_tokens=50) for n in range(4)]
+
+    async def read():
+        return usage
+
+    guard = SpendGuard(
+        limit_cents=1, price=TARIFF.price(NOW.date()), notify=notify, provider="selfhosted"
+    )
+    assert await guard.exceeded(read), "priced, not left unpriced"
+
+
 async def test_usage_read_in_a_later_turn_bills_whom_its_own_turn_billed(sessions):
     """In a shared thread B's turn reads A's leftover request: it bills A, A's channel and
     agent. An admission saved before it named them bills the caller, as before."""
