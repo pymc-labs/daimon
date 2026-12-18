@@ -11,7 +11,7 @@ from daimon.core import skill_library, skill_library_files
 from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.authz import Subject, Surface
-from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
+from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, tenant_scoped_display_title
 from daimon.core.mux_backend import resource_scope
 from daimon.core.skills.attachments import delete_skill_unless_attached
 from daimon.core.skills.ingest import SkillBundle, bundle_from_files
@@ -19,8 +19,8 @@ from daimon.core.skills.selfhosted import catalog_of
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.archives import make_tarball
 from daimon.testing.factories import make_account, make_tenant
-from mux.contracts.ids import ModelRef, Revision, SkillRef
-from mux.contracts.resources import Agent, AgentPatch, AgentSpec
+from mux.contracts.ids import ModelRef, SkillRef
+from mux.contracts.resources import Agent, AgentSpec
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 Factory = async_sessionmaker[AsyncSession]
@@ -74,7 +74,9 @@ async def world(factory: Factory) -> World:
 
 async def test_a_catalog_skill_is_saved_restored_and_forked(db_session_factory: Factory) -> None:
     w = await world(db_session_factory)
-    edited = {"SKILL.md": "---\nname: notes\ndescription: Take notes.\n---\nDated."}
+    edited: dict[str, str | None] = {
+        "SKILL.md": "---\nname: notes\ndescription: Take notes.\n---\nDated."
+    }
 
     saved = await skill_library_files.save_library_files(
         w.deps, actor=w.actor, skill_id=SKILL, files=edited, expected_version="1"
@@ -126,12 +128,24 @@ async def test_a_catalog_skill_is_deleted_unless_a_self_hosted_agent_pins_it(
     assert (await w.records.retrieve(w.scope, agent.ref)).spec.skills == ()
 
 
-async def test_a_catalog_skill_nobody_pins_is_deleted(db_session_factory: Factory) -> None:
+async def test_a_catalog_skill_nobody_pins_is_deleted_with_an_agents_own(
+    db_session_factory: Factory,
+) -> None:
     w = await world(db_session_factory)
-    assert (
-        await skill_library.delete_library_skill(w.deps, actor=w.actor, skill_id=SKILL) == "notes"
+    await catalog_of(db_session_factory, w.tenant).put_skill(
+        w.scope,
+        skill_id="sh_skill_own",
+        version="1",
+        agent_name="helper",
+        display_title=tenant_scoped_display_title(
+            tenant_id=w.tenant, name="notes", agent_name="helper"
+        ),
+        bundle=notes(),
     )
+    for skill_id in (SKILL, "sh_skill_own"):
+        await skill_library.delete_library_skill(w.deps, actor=w.actor, skill_id=skill_id)
     assert await w.stored() == []
+    assert await catalog_of(db_session_factory, w.tenant).list_skills(w.scope) == ()
 
 
 async def test_a_github_import_stores_into_the_catalog_with_no_key(

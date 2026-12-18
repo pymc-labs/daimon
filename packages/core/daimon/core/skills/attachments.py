@@ -40,7 +40,7 @@ from daimon.core.stores.channel_skills import (
     remove_skill_from_every_channel,
 )
 from daimon.core.stores.domain import ChannelSkillRow
-from daimon.core.stores.neutral_catalog import delete_library_rows
+from daimon.core.stores.neutral_catalog import delete_skill_rows
 from daimon.core.stores.user_skills import delete_user_skills_for_skill_id
 from mux.contracts.ids import Scope
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -169,7 +169,7 @@ async def delete_skill_unless_attached(
     if not reads_catalog(client, skill_id):
         await delete_skill_and_versions(client, skill_id, scope=scope)
     if tenant is not None:
-        await delete_library_rows(session, tenant_id=tenant, skill_id=skill_id)
+        await delete_skill_rows(session, tenant_id=tenant, skill_id=skill_id)
     await delete_user_skills_for_skill_id(session, anthropic_id=skill_id)
     return GuardedDelete(deleted=True, attachments=attachments)
 

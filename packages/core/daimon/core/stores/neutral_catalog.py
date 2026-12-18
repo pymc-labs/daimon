@@ -542,15 +542,13 @@ async def list_tenant_skills(
     return tuple(unique.values())
 
 
-async def delete_library_rows(session: AsyncSession, *, tenant_id: uuid.UUID, skill_id: str) -> int:
-    """Delete every version of one library skill of the team (`LIBRARY_AGENT_NAME` rows)."""
+async def delete_skill_rows(session: AsyncSession, *, tenant_id: uuid.UUID, skill_id: str) -> int:
+    """Delete every stored version of one skill of the team's catalog, whoever stored it."""
     result = await session.execute(
         delete(NeutralSkillVersion).where(
             NeutralSkillVersion.tenant_id == tenant_id,
-            NeutralSkillVersion.account_id == library_owner(tenant_id),
             NeutralSkillVersion.provider == "selfhosted",
             NeutralSkillVersion.account_scope_id == str(tenant_id),
-            NeutralSkillVersion.agent_name == LIBRARY_AGENT_NAME,
             NeutralSkillVersion.skill_id == skill_id,
         )
     )

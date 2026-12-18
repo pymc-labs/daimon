@@ -10,8 +10,10 @@ catalog and are pinned on the record (`skill_sync.selfhosted`); every way to syn
 `sync_agent_skills`.
 
 The library lists and reads them with or without an Anthropic key (`skill_listing.library_rows`):
-the web app, the CLI, the MCP tools and the agent's GitHub panel read one listing. Change this
-record with the behaviour.
+the web app, the CLI, the MCP tools and the agent's GitHub panel read one listing. A catalog skill,
+or any skill with no key, is also saved, restored, forked, deleted and imported from GitHub in the
+catalog (`run_skill_sync` takes the sessions for it), and its versions are listed and counted from
+the catalog rows. Change this record with the behaviour.
 
 Sizes count decoded bytes everywhere (28 MiB a skill, 56 MiB a reply): a skill is refused when it
 is added, and a reply that still holds too many leaves the last ones out with a notice.
@@ -32,7 +34,12 @@ from daimon.core.agent_editing import AgentActor, AgentEditDeps
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER, without_anthropic
 from daimon.core.authz import Subject, Surface
 from daimon.core.mux_backend import resource_scope
-from daimon.core.skill_library_files import create_custom_skill
+from daimon.core.skill_library_files import (
+    create_custom_skill,
+    read_library_files,
+    restore_library_version,
+    save_library_files,
+)
 from daimon.core.skill_sync.orchestrator import sync_agent_skills
 from daimon.core.skills.add import add_agent_skill
 from daimon.core.skills.ingest import SkillBundle, bundle_from_files
@@ -308,3 +315,56 @@ async def test_library_and_github_skills_load_and_are_listed_with_no_anthropic_k
     assert synced.synced == 1
     assert sorted(bundle.preview.name for bundle in loaded.values()) == ["deploy", "notes"]
     assert sorted(skill.name for skill in listed) == ["helper/deploy", "notes"]
+
+
+def test_every_library_import_names_the_catalog_sessions() -> None:
+    """With no Anthropic key an import stores into the catalog, which needs the sessions."""
+    for path in PACKAGES.glob("*/**/*.py"):
+        relative = path.relative_to(PACKAGES)
+        if "tests" in relative.parts or relative.parts[0] == "alembic":
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if (
+                isinstance(node, ast.Call)
+                and getattr(node.func, "id", getattr(node.func, "attr", None)) == "run_skill_sync"
+                and relative.name != "pipeline.py"
+            ):
+                assert "sessions" in {kw.arg for kw in node.keywords}, relative.as_posix()
+
+
+async def test_library_skill_versions_are_saved_restored_and_counted_with_no_anthropic_key(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    """The library keeps every version, restores an old one as the next, and lists them newest first."""
+    async with db_session_factory() as db, db.begin():
+        tenant = await make_tenant(db)
+        account = await make_account(db, tenant=tenant)
+    keyless = AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
+    deps = AgentEditDeps(client=keyless, session_factory=db_session_factory, public_url=None)
+    actor = AgentActor(
+        tenant_id=tenant.id,
+        account_id=account.id,
+        subject=Subject(is_admin=True, platform_user_id=str(account.id)),
+        surface=Surface.WEB,
+    )
+    with without_anthropic():
+        created = await create_custom_skill(
+            deps, actor=actor, files={"SKILL.md": skill_md("notes")}
+        )
+        changed = skill_md("notes").replace(b"Do notes.", b"Do notes, dated.").decode()
+        saved = await save_library_files(
+            deps,
+            actor=actor,
+            skill_id=created.id,
+            files={"SKILL.md": changed},
+            expected_version="1",
+        )
+        restored = await restore_library_version(
+            deps, actor=actor, skill_id=created.id, version="1"
+        )
+        versions = await skill_library.skill_versions(deps, actor=actor, skill_id=created.id)
+        latest = await read_library_files(deps, actor=actor, skill_id=created.id)
+
+    assert (created.version, saved.version, restored.version) == ("1", "2", "3")
+    assert [v.version for v in versions] == ["3", "2", "1"]
+    assert latest.files[0].content == skill_md("notes").decode()

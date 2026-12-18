@@ -47,6 +47,7 @@ LOOP = Profile(
         "vaults": "unsupported",
         "memory_stores": "unsupported",
         "workspace_export_import": "unsupported",
+        # The provider Skills port stays refused; Daimon versions its catalog skills itself.
         "skills_versions": "unsupported",
     },
 )
