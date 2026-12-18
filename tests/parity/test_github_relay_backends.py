@@ -132,7 +132,6 @@ async def test_a_self_hosted_turns_router_is_its_own_and_ends_with_the_turn(
                 secret=_SECRET,
                 deadline_s=300,
                 now=now,
-                bind_session=True,
             )
         finally:
             current_execution_origin_id.reset(reset)
