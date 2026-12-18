@@ -53,7 +53,7 @@ _REMOVED_HINTS: Final[Mapping[str, str]] = dict.fromkeys(
         "DAIMON_SELFHOSTED__HARNESS_AUTH_BINDINGS",
         "DAIMON_BILLING__SELFHOSTED",
     ),
-    "Run `daimon selfhosted init` for each tenant; prices come from the harness now.",
+    "Run `daimon selfhosted init` for each team; prices come from the harness now.",
 )
 
 REMOVED_SERVER_FIELDS: Final[frozenset[str]] = frozenset(
