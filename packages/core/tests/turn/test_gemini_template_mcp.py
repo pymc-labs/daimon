@@ -1587,7 +1587,9 @@ async def _bound(request, admission, *, reuse=True):
     slot = Slot(thread=thread, account_id=request.scope.account_id)
     async with request.deps.sessionmaker() as db:
         prior = await mux_state.get_binding(db, slot)
-    admission = replace(admission, recorded_identity=_recorded(prior))
+    admission = replace(
+        admission, recorded_identity=_recorded(prior, admission.backend_revision, False)
+    )
     await bind_session_impl(
         request.deps,
         admission,
