@@ -30,6 +30,23 @@ class WorkerBudgetReached(Exception):
     """The provider stopped before its next model request exceeded the job budget."""
 
 
+class WorkerEnded(Exception):
+    """The worker's turn ended without finishing the job: `state` is the job's outcome."""
+
+    def __init__(self, state: LongJobState, summary: str) -> None:
+        super().__init__(summary)
+        self.state: LongJobState = state
+        self.summary = summary
+
+
+def job_deadline(job: LongJob, ceilings: LongJobsSettings) -> datetime | None:
+    """The job's deadline, never past the deployment's ceiling from its launch."""
+    if job.deadline_at is None:
+        return None
+    launch = job.deadline_at - timedelta(minutes=job.deadline_minutes)
+    return min(job.deadline_at, launch + timedelta(minutes=ceilings.max_deadline_minutes))
+
+
 class WorkerPort(Protocol):
     async def create_or_find(self, job: LongJob) -> str: ...
     async def has_started(self, job: LongJob) -> bool: ...
@@ -129,10 +146,7 @@ class LongJobExecutor:
             log.exception("long_job.executor_failed", job_id=str(job.id))
 
     def deadline(self, job: LongJob) -> datetime | None:
-        if job.deadline_at is None:
-            return None
-        launch = job.deadline_at - timedelta(minutes=job.deadline_minutes)
-        return min(job.deadline_at, launch + timedelta(minutes=self.ceilings.max_deadline_minutes))
+        return job_deadline(job, self.ceilings)
 
     async def execute(self, job: LongJob) -> None:
         current = job
@@ -266,6 +280,9 @@ class LongJobExecutor:
                 await asyncio.wait({drive}, timeout=self.heartbeat_s)
         except WorkerBudgetReached:
             outcome = "over_budget"
+        except WorkerEnded as exc:
+            outcome = exc.state
+            manifest = LongJobManifest(exit_code=None, summary=exc.summary[:4000])
         except WorkerVanished as exc:
             outcome = "lost"
             manifest = LongJobManifest(

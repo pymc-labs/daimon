@@ -171,7 +171,7 @@ def harness_on(settings: Settings | None) -> bool:
     return settings is None or deployment_on(settings, "selfhosted_harness", "*")
 
 
-async def _harness(
+async def harness_transport(
     sessions: async_sessionmaker[AsyncSession],
     setup: SelfHostedSetupRow,
     http: httpx.AsyncClient,
@@ -262,7 +262,7 @@ async def refresh_catalog(
     Raises `CatalogRefreshFailed`, having written nothing, when the harness cannot be
     reached safely, fails, or serves a list it could not refresh itself.
     """
-    transport = await _harness(sessions, setup, http, environ)
+    transport = await harness_transport(sessions, setup, http, environ)
     rows = catalog_rows(
         await read_models(transport),
         tenant_id=setup.tenant_id,
@@ -561,7 +561,7 @@ async def load_side_calls(
         log.info("selfhosted.side_calls_unavailable", tenant_id=str(tenant_id), reason="model")
         return None
     try:
-        transport = await _harness(sessions, offer.setup, http, environ)
+        transport = await harness_transport(sessions, offer.setup, http, environ)
     except CatalogRefreshFailed as failed:
         log.warning(
             "selfhosted.side_calls_unavailable", tenant_id=str(tenant_id), reason=failed.reason

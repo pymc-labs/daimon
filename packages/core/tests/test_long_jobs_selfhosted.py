@@ -1,0 +1,203 @@
+"""A self-hosted long job: one capped harness turn whose end is the job's state."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import uuid
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
+
+import pytest
+from daimon.core import long_jobs_selfhosted as mod
+from daimon.core.config import DatabaseSettings, Settings
+from daimon.core.long_job_models import LongJob, LongJobManifest
+from daimon.core.long_jobs import WorkerBudgetReached, WorkerEnded, WorkerVanished
+from mux.errors import UnsupportedCapability
+
+NOW = datetime(2026, 12, 18, 12, tzinfo=UTC)
+SETTINGS = Settings(database=DatabaseSettings(url="postgresql+asyncpg://unused/db"), _env_file=None)
+
+
+def make_job(**changes: Any) -> LongJob:
+    return LongJob(
+        id=uuid.uuid4(),
+        tenant_id=uuid.uuid4(),
+        owner_account_id=uuid.uuid4(),
+        owner_external_user_id="user",
+        agent_id="sh_agent_1",
+        agent_name="a",
+        agent_version=3,
+        environment_id="sh_env_1",
+        environment_updated_at=NOW,
+        platform="discord",
+        parent_channel_id="channel",
+        thread_id="thread",
+        parent_session_id="sh_session_parent",
+        tool_use_id="call",
+        source_metadata={mod.MODEL_KEY: "model-x"},
+        command="sleep 600",
+        title="fit",
+        deadline_minutes=60,
+        max_usd=Decimal("5"),
+        state="running",
+        version=1,
+        created_at=NOW,
+        deadline_at=NOW + timedelta(minutes=60),
+    ).model_copy(update=changes)
+
+
+def test_the_prompt_runs_the_command_once_as_data_and_leaves_the_manifest(tmp_path) -> None:
+    job = make_job(command='echo "it\'s $((1+1))" > ~/outputs/out.txt; echo done; exit 3')
+    line = mod.worker_prompt(job).split("exactly:\n")[1].split("\nIt may run")[0]
+    env = {**os.environ, "HOME": str(tmp_path)}
+    subprocess.run(["bash", "-c", line], env=env, check=True, capture_output=True, timeout=30)
+    outputs = tmp_path / "outputs"
+    assert (outputs / "out.txt").read_text() == "it's 2\n"
+    manifest = LongJobManifest.model_validate_json(
+        (outputs / f"long-job-{job.id}.json").read_text()
+    )
+    assert manifest.exit_code == 3 and manifest.summary == "done\n"
+    assert manifest.output_files == [f"long-job-{job.id}.log", "out.txt"]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "reason", "state"),
+    [
+        ("errored", "provider_error", "failed"),
+        ("interrupted", "deadline", "timed_out"),
+        ("interrupted", "cancelled", "cancelled"),
+        ("interrupted", "restart", "lost"),
+        ("terminated", None, "lost"),
+    ],
+)
+def test_each_end_of_the_turn_is_the_jobs_final_state(outcome, reason, state) -> None:
+    payload = mod.TurnEndedPayload(root_turn_id="t", outcome=outcome, native_reason=reason)
+    with pytest.raises(WorkerEnded) as ended:
+        mod._ended(payload)  # pyright: ignore[reportPrivateUsage]
+    assert ended.value.state == state
+    with pytest.raises(WorkerBudgetReached):
+        mod._ended(payload.model_copy(update={"outcome": "interrupted", "native_reason": "budget"}))  # pyright: ignore[reportPrivateUsage]
+    assert mod._ended(payload.model_copy(update={"outcome": "completed"})) is None  # pyright: ignore[reportPrivateUsage]
+
+
+@asynccontextmanager
+async def _nothing():
+    yield None
+
+
+def _port(worker: Any) -> mod.SelfHostedLongJobPort:
+    port = mod.SelfHostedLongJobPort(AsyncMock(), SETTINGS, http=AsyncMock(), poll_s=0)
+    port._worker = AsyncMock(return_value=worker)  # pyright: ignore[reportPrivateUsage]
+    return port
+
+
+async def test_a_harness_without_the_command_limit_fails_the_job_before_sending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    refused = UnsupportedCapability(("command_limit",), "selfhosted.loop")
+    events = SimpleNamespace(send=AsyncMock(side_effect=refused), replay=AsyncMock())
+    worker = SimpleNamespace(
+        driver=SimpleNamespace(events=events),
+        scope="scope",
+        session="session",
+        binding=SimpleNamespace(id="b"),
+        tariff="tariff",
+    )
+    monkeypatch.setattr(mod, "admit_selfhosted_usage", AsyncMock())
+    with pytest.raises(WorkerEnded) as ended:
+        await _port(worker).drive(make_job(), resume=False, send_guard=_nothing)
+    assert (ended.value.state, ended.value.summary) == ("failed", mod.NO_COMMAND_LIMIT)
+    events.replay.assert_not_awaited()
+
+
+async def test_each_request_is_billed_once_to_the_jobs_owner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = make_job()
+    end = SimpleNamespace(
+        type="session.turn_ended",
+        payload={"root_turn_id": "t", "outcome": "interrupted", "native_reason": "deadline"},
+    )
+    events = SimpleNamespace(
+        send=AsyncMock(),
+        replay=AsyncMock(side_effect=[((), False), ((end,), True)]),
+        observations=lambda _ref: (SimpleNamespace(id="request-1", revision=1),),
+    )
+    worker = SimpleNamespace(
+        driver=SimpleNamespace(events=events),
+        scope="scope",
+        session="session",
+        binding=SimpleNamespace(id="binding"),
+        tariff="tariff",
+        infrastructure_usd=Decimal("0"),
+    )
+    admit, record = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(mod, "admit_selfhosted_usage", admit)
+    monkeypatch.setattr(mod, "record_selfhosted_usage", record)
+    with pytest.raises(WorkerEnded) as ended:
+        await _port(worker).drive(job, resume=False, send_guard=_nothing)
+    assert ended.value.state == "timed_out"
+    assert admit.await_args.kwargs["tenant_id"] == job.tenant_id
+    record.assert_awaited_once()
+    billed = record.await_args.kwargs
+    assert (billed["tenant_id"], billed["platform_user_id"]) == (job.tenant_id, "user")
+    assert billed["admission_key"] == admit.await_args.kwargs["admission_key"]
+
+
+class _Driver:
+    def __init__(self, transport: object, **kwargs: Any) -> None:
+        self.kwargs = kwargs
+        self.sessions = SimpleNamespace(
+            create=AsyncMock(return_value=SimpleNamespace(ref="ref", binding="binding"))
+        )
+
+
+@pytest.mark.parametrize("change", [None, "environment", "agent"])
+async def test_the_turn_is_capped_and_fenced_to_the_jobs_tenant(
+    monkeypatch: pytest.MonkeyPatch, change: str | None
+) -> None:
+    job = make_job()
+    setup = SimpleNamespace(
+        agent_id="sh_agent_other" if change == "agent" else job.agent_id,
+        environment_id=job.environment_id,
+        infrastructure_usd=Decimal("0"),
+    )
+    monkeypatch.setattr(
+        mod, "load_turn_setup", AsyncMock(return_value=SimpleNamespace(setup=setup, model="m"))
+    )
+    approved = NOW - timedelta(days=1) if change == "environment" else NOW
+    monkeypatch.setattr(mod, "approved_environment", AsyncMock(return_value=approved))
+    monkeypatch.setattr(mod, "harness_transport", AsyncMock(return_value="transport"))
+    monkeypatch.setattr(mod, "SelfhostedTariff", SimpleNamespace(offered=lambda *_: "tariff"))
+    monkeypatch.setattr(mod, "SelfHostedDriver", _Driver)
+    sm: Any = lambda: _nothing()  # noqa: E731
+    port = mod.SelfHostedLongJobPort(sm, SETTINGS, http=AsyncMock(), clock=lambda: NOW)
+    if change is not None:
+        with pytest.raises(WorkerVanished):
+            await port._worker(job, pinned=True)  # pyright: ignore[reportPrivateUsage]
+        return
+    worker = await port._worker(job, pinned=True)  # pyright: ignore[reportPrivateUsage]
+    driver: Any = worker.driver
+    options = driver.kwargs["turn"]
+    assert options.max_cost_usd <= job.max_usd and options.command_s == 3600
+    assert driver.kwargs["deadline_s"] == 3600 and options.keys_file is None
+    assert not options.read_only and options.workers is None and not options.web_search
+    allowed = driver.kwargs["authorization"]
+    assert allowed(port.scope(job), "agent", job.agent_id)
+    assert not allowed(port.scope(job), "agent", "sh_agent_other")
+    assert not allowed(port.scope(make_job()), "session", None)
+    spec = driver.sessions.create.await_args.args[1]
+    assert spec.agent_revision.local == job.agent_version
+
+
+async def test_jobs_go_to_their_own_agents_worker() -> None:
+    managed, selfhosted = AsyncMock(), AsyncMock()
+    port = mod.RoutedLongJobPort(managed, selfhosted)
+    await port.settle(make_job())
+    await port.settle(make_job(agent_id="agent_ma"))
+    assert selfhosted.settle.await_count == managed.settle.await_count == 1
