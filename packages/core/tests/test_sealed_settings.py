@@ -52,6 +52,7 @@ EXEMPT = {
     Action.SET_ROUTINE_SANDBOX_TOOLS: "workspace level, no channel",
     Action.SET_CONTEXT_PROVIDER: "workspace level, no channel",
     Action.HAND_OFF: "a hand-over is not a settings change",
+    Action.ASK_AGENT: "asking an agent is not a settings change",
     Action.READ_CHANNEL: "content side",
     Action.READ_SESSION: "content side",
     Action.CONTINUE_SESSION: "content side",

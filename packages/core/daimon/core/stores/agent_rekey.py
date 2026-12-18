@@ -29,8 +29,6 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
         ("agent_github_grant_removals", "agent_id"),
         ("agent_github_grants", "agent_id"),
         ("agent_google_binding", "agent_id"),
-        ("agent_helpers", "agent_id"),
-        ("agent_helpers", "helper_agent_id"),
         ("agent_mcp_credentials", "agent_id"),
         ("agent_memory_store", "agent_id"),
         ("agent_notices", "agent_id"),
@@ -102,6 +100,8 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
 )
 
 KEPT: Final[dict[tuple[str, str], str]] = {
+    ("agent_helpers", "agent_id"): "nothing reads the old helper lists",
+    ("agent_helpers", "helper_agent_id"): "nothing reads the old helper lists",
     ("agent_backend_revision", "agent_id"): "the new record states its own provider",
     ("agent_versions", "agent_id"): "the old record's provider versions",
     ("agent_toolset_versions", "agent_id"): "the old record's versions; the new one counts its own",

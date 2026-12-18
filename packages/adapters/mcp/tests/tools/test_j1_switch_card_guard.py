@@ -410,7 +410,7 @@ async def test_after_yes_make_the_copy_the_switch_applies_in_that_turn(fresh_cha
     assert "spend_control" not in session_create  # a GPT agent's own turn (#1394)
 
 
-async def _new_copy(chat: Chat, *, here: bool = True):
+async def _new_copy(chat: Chat, *, here: bool = True, as_helper: bool = False):
     return await _fork_agent_impl(
         chat.runtime,
         chat.auth,
@@ -419,6 +419,7 @@ async def _new_copy(chat: Chat, *, here: bool = True):
         expected_ma_agent_id="agent_daimon",
         new_copy_if_taken=True,
         origin_context_id=str(chat.origin.id) if here else None,
+        as_helper=as_helper,
     )
 
 
@@ -533,28 +534,41 @@ async def test_switching_an_older_copy_never_moves_this_thread(fresh_chat, made)
 
 
 async def test_switching_helper_copies_never_moves_this_thread(fresh_chat):
-    """Copies made here and put on the responder's helper list work alongside it: their
-    switches leave this thread with the responder. Before, "make two helpers, one on
-    Gemini, one on GPT" handed the thread to whichever helper switched last, so the
-    person's next message reached a helper on another provider."""
-    from daimon.core.stores.agent_helpers import set_helpers
-
+    """Copies made with `as_helper` work alongside the responder: their switches leave
+    this thread with it. Before, "make two helpers, one on Gemini, one on GPT" handed the
+    thread to whichever helper switched last, so the person's next message reached a
+    helper on another provider."""
     chat = fresh_chat
-    first = await _new_copy(chat)
-    second = await _new_copy(chat)
-    async with chat.runtime.session_factory.begin() as session:
-        await set_helpers(
-            session,
-            tenant_id=chat.auth.tenant_id,
-            agent_id="agent_daimon",
-            helper_ids=(first.id, second.id),
-        )
+    first = await _new_copy(chat, as_helper=True)
+    second = await _new_copy(chat, as_helper=True)
+    assert "daimon_forked_in" not in chat.ma.agents[first.id]["metadata"], "no thread stamp"
     for helper in (first, second):
         changed = await _switch(chat, helper.name)
         assert changed.status == "changed", changed
         assert "This conversation moves" not in changed.summary, changed.summary
         assert await _handed_to(chat) is None, "the thread stays with the responder"
         assert await _provider_of(chat, helper.name) == "openai"
+
+
+async def test_a_copy_on_the_old_helper_list_never_moves_this_thread(fresh_chat):
+    """A copy made here and put on the responder's old helper list works alongside it,
+    while that table exists: its switch leaves this thread with the responder."""
+    from sqlalchemy import text
+
+    chat = fresh_chat
+    copy = await _new_copy(chat)
+    async with chat.runtime.session_factory.begin() as session:
+        await session.execute(
+            text(
+                "INSERT INTO agent_helpers (tenant_id, agent_id, helper_agent_id) "
+                "VALUES (:t, 'agent_daimon', :h)"
+            ),
+            {"t": chat.auth.tenant_id, "h": copy.id},
+        )
+    changed = await _switch(chat, copy.name)
+    assert changed.status == "changed", changed
+    assert "This conversation moves" not in changed.summary, changed.summary
+    assert await _handed_to(chat) is None, "the thread stays with the responder"
 
 
 async def _answers_next(chat: Chat) -> str | None:
@@ -610,137 +624,8 @@ async def _admitted(chat: Chat) -> str:
     return admission.agent.id
 
 
-async def _snapshot_names(chat: Chat, name: str) -> None:
-    """The thread's own session records the agent it ran, as a real session does."""
-    from daimon.core.session_snapshot import SessionSnapshot
-    from sqlalchemy import text
-
-    snapshot = SessionSnapshot(
-        ma_agent_id="agent_daimon",
-        model_id="claude-sonnet-5",
-        system_sha256=None,
-        skills_sha256="skills",
-        environment_id="env_1",
-        repo_url=None,
-        repo_branch=None,
-        memory_store_id=None,
-        vault_id=None,
-        tools_sha256="tools",
-        mcp_servers_sha256="mcp",
-        env_sha256=None,
-        agent_version=1,
-        agent_name=name,
-    )
-    async with chat.runtime.session_factory.begin() as session:
-        await session.execute(
-            text(
-                "UPDATE thread_sessions SET effective_config = CAST(:config AS jsonb) "
-                "WHERE ma_session_id = 'sess_daimon'"
-            ),
-            {"config": snapshot.model_dump_json()},
-        )
-
-
-async def _hand_to(chat: Chat, agent, *, deleted: bool = False) -> None:
-    from daimon.core.stores.thread_agent_bindings import create_binding
-    from sqlalchemy import text
-
-    async with chat.runtime.session_factory.begin() as session:
-        await create_binding(
-            session,
-            tenant_id=chat.auth.tenant_id,
-            platform="discord",
-            parent_channel_id="fresh-channel",
-            thread_id="thread",
-            responder_ma_agent_id=agent.id,
-            responder_name=agent.name,
-            creator_account_id=chat.auth.account_id,
-            kind="handoff",
-        )
-        if deleted:
-            await session.execute(
-                text("UPDATE thread_agent_bindings SET deleted = true WHERE thread_id = 'thread'")
-            )
-
-
 async def _make_helpers(chat: Chat, count: int):
-    from daimon.core.stores.agent_helpers import set_helpers
-
-    copies = [await _new_copy(chat) for _ in range(count)]
-    async with chat.runtime.session_factory.begin() as session:
-        await set_helpers(
-            session,
-            tenant_id=chat.auth.tenant_id,
-            agent_id="agent_daimon",
-            helper_ids=tuple(copy.id for copy in copies),
-        )
-    return copies
-
-
-async def test_a_thread_already_handed_to_a_helper_is_answered_by_its_agent_again(fresh_chat):
-    """A thread left handed to a helper (by a helper's switch before the fix) recovers on
-    its next message: the agent that made the helper is admitted, in the same thread."""
-    chat = fresh_chat
-    await _snapshot_names(chat, "Daimon")
-    (helper,) = await _make_helpers(chat, 1)
-    await _hand_to(chat, helper)  # the state the earlier switch left behind
-    assert await _answers_next(chat) == "Daimon", "the thread's own agent answers again"
-    assert await _admitted(chat) == "agent_daimon"
-
-
-async def test_a_thread_handed_to_an_ordinary_copy_stays_with_it(fresh_chat):
-    """Recovery is only for helpers: a copy handed this thread that is nobody's helper
-    keeps it."""
-    chat = fresh_chat
-    await _snapshot_names(chat, "Daimon")
-    copy = await _new_copy(chat)
-    await _hand_to(chat, copy)
-    assert await _answers_next(chat) == copy.id
-
-
-async def test_a_deliberate_hand_off_kept_when_the_copy_later_becomes_a_helper(fresh_chat):
-    """A hand-off made before the agent took the copy on as a helper was deliberate."""
-    from sqlalchemy import text
-
-    chat = fresh_chat
-    await _snapshot_names(chat, "Daimon")
-    copy = await _new_copy(chat)
-    await _hand_to(chat, copy)
-    async with chat.runtime.session_factory.begin() as session:
-        await session.execute(
-            text(
-                "UPDATE thread_agent_bindings SET updated_at = now() - interval '1 hour' "
-                "WHERE thread_id = 'thread'"
-            )
-        )
-    from daimon.core.stores.agent_helpers import set_helpers
-
-    async with chat.runtime.session_factory.begin() as session:
-        await set_helpers(
-            session, tenant_id=chat.auth.tenant_id, agent_id="agent_daimon", helper_ids=(copy.id,)
-        )
-    assert await _answers_next(chat) == copy.id
-
-
-async def test_recovery_never_revives_a_deleted_conversation(fresh_chat):
-    from daimon.core.errors import UserFacingError
-
-    chat = fresh_chat
-    await _snapshot_names(chat, "Daimon")
-    (helper,) = await _make_helpers(chat, 1)
-    await _hand_to(chat, helper, deleted=True)
-    with pytest.raises(UserFacingError, match="deleted"):
-        await _answers_next(chat)
-
-
-async def test_recovery_needs_the_places_own_agent_to_have_answered_here(fresh_chat):
-    """If the thread's own sessions ran another agent, falling back to this place's agent
-    would pick the wrong one: the hand-off stands."""
-    chat = fresh_chat
-    await _snapshot_names(chat, "someone-else")
-    (helper,) = await _make_helpers(chat, 1)
-    await _hand_to(chat, helper)
-    assert await _answers_next(chat) == helper.id
+    return [await _new_copy(chat, as_helper=True) for _ in range(count)]
 
 
 async def test_replay_two_helpers_on_two_providers_then_the_next_ask(fresh_chat):
