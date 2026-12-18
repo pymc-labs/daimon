@@ -66,12 +66,13 @@ async def probe(home: Path) -> None:
             binary, directory, pi_argv(directory, "probe", "model", None), PI_UID
         )
         try:
+            # "Groups:" ends in a tab and a space even when the list is empty.
             ids = [
-                line.split("\t")[1:]
+                line.split()[1:]
                 for line in Path(f"/proc/{pi.process.pid}/status").read_text().splitlines()
                 if line.startswith(("Uid:", "Gid:", "Groups:"))
             ]
-            assert ids == [[str(PI_UID)] * 4, [str(PI_UID)] * 4, [""]], ids
+            assert ids == [[str(PI_UID)] * 4, [str(PI_UID)] * 4, []], ids
             await pi.command({"type": "prompt", "message": "hello"})
             async with asyncio.timeout(60):
                 async for event in pi.events():
