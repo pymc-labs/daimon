@@ -125,7 +125,8 @@ async def steer_restart(ctx: CaseContext) -> None:
 
 
 async def deadline(ctx: CaseContext) -> None:
-    """A turn past its deadline ends as interrupted, and the unfinished request is reported."""
+    """A turn past its deadline ends as interrupted, and the unfinished request is reported:
+    ``usage_unavailable``, then at most its estimate, never a measured usage."""
     ctx.script(say("never delivered", delay_s=60))
     request = ctx.turn_request(deadline_s=2)
     await ctx.start(request)
@@ -136,7 +137,15 @@ async def deadline(ctx: CaseContext) -> None:
     lost = [e for e in events if e.type == "error" and e.data.get("kind") == "usage_unavailable"]
     check(len(lost) == 1, f"expected one usage_unavailable error, got {len(lost)}")
     check(lost[0].data.get("request_id") == start.data["request_id"], "error names another request")
-    check(not [e for e in events if e.type == "usage"], "an unfinished request has a usage event")
+    usage = [e for e in events if e.type == "usage"]
+    check(
+        len(usage) <= 1
+        and all(
+            e.data.get("estimated") is True and e.data["request_id"] == start.data["request_id"]
+            for e in usage
+        ),
+        f"an unfinished request has a measured or second usage: {[e.data for e in usage]}",
+    )
 
 
 async def command_limit(ctx: CaseContext) -> None:
