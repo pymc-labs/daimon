@@ -82,6 +82,23 @@ def _make_settings(*, public_url: str | None = None) -> MagicMock:
     return settings
 
 
+def _door_identity() -> McpIdentitySettings:
+    return McpIdentitySettings.model_validate(
+        {
+            "servers": [
+                {
+                    "name": "orchard-ledger",
+                    "url": "https://orchard.example/mcp",
+                    "issuer": "daimon",
+                    "audience": "orchard-ledger",
+                    "workspaces": ["discord:1"],
+                    "door": {"tools": []},
+                }
+            ]
+        }
+    )
+
+
 def _runtime(
     client: AsyncAnthropic,
     *,
@@ -1913,20 +1930,7 @@ async def test_create_agent_merges_daimon_mcp_when_public_url_set(
     runtime = _runtime(client, public_url=public_url, session_factory=db_session_factory)
     runtime.settings.mcp_identity = McpIdentitySettings()
     if with_door:
-        runtime.settings.mcp_identity = McpIdentitySettings.model_validate(
-            {
-                "servers": [
-                    {
-                        "name": "orchard-ledger",
-                        "url": "https://orchard.example/mcp",
-                        "issuer": "daimon",
-                        "audience": "orchard-ledger",
-                        "workspaces": ["discord:1"],
-                        "door": {"tools": []},
-                    }
-                ]
-            }
-        )
+        runtime.settings.mcp_identity = _door_identity()
     await _create_agent_impl(
         runtime,
         auth,
@@ -4459,20 +4463,7 @@ async def test_attach_mcp_server_rejects_reserved_name(
     auth = auth_identity(account_id, tenant_id)
     runtime = _runtime(client, session_factory=db_session_factory)
     if door:
-        runtime.settings.mcp_identity = McpIdentitySettings.model_validate(
-            {
-                "servers": [
-                    {
-                        "name": "orchard-ledger",
-                        "url": "https://orchard.example/mcp",
-                        "issuer": "daimon",
-                        "audience": "orchard-ledger",
-                        "workspaces": ["discord:1"],
-                        "door": {"tools": []},
-                    }
-                ]
-            }
-        )
+        runtime.settings.mcp_identity = _door_identity()
     with pytest.raises(
         ToolError,
         match="This connection isn’t ready yet" if door else "reserved built-in daimon server",
@@ -6683,20 +6674,7 @@ async def test_a_refused_update_moves_to_no_other_provider(
     client = build_fake_anthropic(router.dispatch)
     runtime = _runtime(client, session_factory=db_session_factory)
     if door:
-        runtime.settings.mcp_identity = McpIdentitySettings.model_validate(
-            {
-                "servers": [
-                    {
-                        "name": "orchard-ledger",
-                        "url": "https://orchard.example/mcp",
-                        "issuer": "daimon",
-                        "audience": "orchard-ledger",
-                        "workspaces": ["discord:1"],
-                        "door": {"tools": []},
-                    }
-                ]
-            }
-        )
+        runtime.settings.mcp_identity = _door_identity()
     with pytest.raises(ToolError, match="This connection isn’t ready yet" if door else "reserved"):
         await _update_agent_impl(
             runtime,

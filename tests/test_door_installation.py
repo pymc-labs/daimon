@@ -108,9 +108,7 @@ asyncio.run(check())
         f"anthropic=={locked['anthropic']}",
         env=env,
     )
-    registration = """
-from daimon.core.config import McpIdentitySettings, Settings
-
+    receiver_settings = """
 base = {
     "database": {"url": "postgresql+asyncpg://u:p@localhost/db"},
     "mcp": {"public_url": "https://app.example/mcp"},
@@ -119,6 +117,11 @@ door = {
     "name": "orchard-ledger", "url": "https://orchard.example/mcp", "issuer": "daimon",
     "audience": "orchard-ledger", "workspaces": ["discord:1"], "door": {"tools": []},
 }
+"""
+    registration = receiver_settings
+    registration += """
+from daimon.core.config import McpIdentitySettings, Settings
+
 ordinary = {
     "name": "billing", "url": "https://billing.example/mcp", "issuer": "daimon",
     "audience": "billing",
@@ -161,21 +164,15 @@ assert McpIdentitySettings.model_validate_json(
         ),
         env=env,
     )
-    mounted = """
+    mounted = receiver_settings
+    mounted += """
 import asyncio
 import httpx
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.config import Settings
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 
-settings = Settings.model_validate({
-    "database": {"url": "postgresql+asyncpg://u:p@localhost/db"},
-    "mcp": {"public_url": "https://app.example/mcp"},
-    "mcp_identity": {"servers": [{
-        "name": "orchard-ledger", "url": "https://orchard.example/mcp", "issuer": "daimon",
-        "audience": "orchard-ledger", "workspaces": ["discord:1"], "door": {"tools": []}
-    }]},
-})
+settings = Settings.model_validate(base | {"mcp_identity": {"servers": [door]}})
 app = create_mcp_app(settings=settings, auth=StaticTokenVerifier(tokens={}))
 
 async def check():

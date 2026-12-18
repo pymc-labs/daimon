@@ -9,6 +9,7 @@ import httpx
 import jwt
 import pytest
 from anthropic import AsyncAnthropic
+from anthropic.types.beta import BetaManagedAgentsMCPServerURLDefinition
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from daimon.adapters.mcp import identity_relay
 from daimon.adapters.mcp.identity_relay import (
@@ -332,29 +333,17 @@ async def test_non_http_scope_passes_to_the_inner_app() -> None:
     assert seen == ["websocket"]
 
 
+def _alias(url: str) -> BetaManagedAgentsMCPServerURLDefinition:
+    return ma_agent(
+        name="synthetic", mcp_servers=[{"type": "url", "name": "accounts", "url": url}]
+    ).mcp_servers[0]
+
+
 async def test_stored_alias_direct_address_has_no_receiver_authority(
     sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
-    relay_alias = ma_agent(
-        name="synthetic",
-        mcp_servers=[
-            {
-                "type": "url",
-                "name": "accounts",
-                "url": "https://app.example/mcp-identity/orchard-ledger",
-            }
-        ],
-    ).mcp_servers[0]
-    direct_alias = ma_agent(
-        name="synthetic",
-        mcp_servers=[
-            {
-                "type": "url",
-                "name": "accounts",
-                "url": "https://orchard.example/mcp",
-            }
-        ],
-    ).mcp_servers[0]
+    relay_alias = _alias("https://app.example/mcp-identity/orchard-ledger")
+    direct_alias = _alias("https://orchard.example/mcp")
     signing_key = Ed25519PrivateKey.from_private_bytes(b"\x01" * 32)
     receiver = Door(
         "orchard-ledger",

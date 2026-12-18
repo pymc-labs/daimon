@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -24,6 +24,7 @@ from daimon.adapters.web.nodes import NodeConfigError
 from daimon.adapters.web.nodes.data_server import DataServerNode
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import agent_changes
+from daimon.core.agent_editing import AgentActor
 from daimon.core.agent_view import AgentConfigDoc, McpServer, ModelChoice
 from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.github_credentials import build_multifernet
@@ -374,12 +375,41 @@ async def test_connect_creates_the_server_agent_and_attaches_the_relay(
     ), "the exchange names the chat account and its workspace"
 
 
+@pytest.fixture
+def connection_order(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    order: list[str] = []
+    handle = _Server.handler
+    apply_change = agent_changes.apply_change
+
+    def record_request(server: _Server, request: httpx.Request) -> httpx.Response:
+        order.append(f"{request.method} {request.url.path}")
+        return handle(server, request)
+
+    async def record_edit(
+        deps: agent_changes.AgentChangeDeps,
+        *,
+        actor: AgentActor,
+        ma_agent_id: str,
+        change: Callable[[AgentConfigDoc], AgentConfigDoc],
+        note: str,
+    ) -> BetaManagedAgentsAgent:
+        order.append("editor")
+        return await apply_change(
+            deps, actor=actor, ma_agent_id=ma_agent_id, change=change, note=note
+        )
+
+    monkeypatch.setattr(_Server, "handler", record_request)
+    monkeypatch.setattr(agent_changes, "apply_change", record_edit)
+    return order
+
+
 @pytest.mark.parametrize("takeover", [False, True])
 @pytest.mark.parametrize("unrelated_reservation", [False, True])
 @pytest.mark.parametrize("link_status", [200, 409])
 async def test_connect_at_the_ordinary_limit_keeps_link_before_editor_refusal(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    connection_order: list[str],
     takeover: bool,
     unrelated_reservation: bool,
     link_status: int,
@@ -405,8 +435,18 @@ async def test_connect_at_the_ordinary_limit_keeps_link_before_editor_refusal(
         b"organization's per-agent connection limit (20). Nothing was changed on "
         b"'helper'. Attach fewer, or use detach_mcp_server before adding more.\"}"
     )
+    expected_order = [
+        "POST /oauth/token",
+        f"GET /api/agents/external/{external}",
+        *(["GET /api/agents/sa-1"] if takeover else []),
+        "POST /api/agents",
+    ]
     if link_status == 200:
-        assert any(method == "POST" for method, _, _ in server.calls)
+        expected_order.append("editor")
+        assert server.manages
+    elif takeover:
+        expected_order.append("GET /api/agents/sa-1")
+    assert connection_order == expected_order
     assert agents.agent.model_dump(mode="json") == original
 
 
@@ -415,6 +455,7 @@ async def test_connect_at_the_ordinary_limit_keeps_link_before_editor_refusal(
 async def test_reserved_collision_is_planned_before_linking(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    connection_order: list[str],
     takeover: bool,
     full: bool,
 ) -> None:
@@ -436,9 +477,25 @@ async def test_reserved_collision_is_planned_before_linking(
     if full:
         assert response.status_code == 422, response.text
         assert server.calls == [] and server.subject_tokens == []
+        assert connection_order == []
         assert agents.agent.model_dump(mode="json") == original
     else:
         assert response.status_code == 200, response.text
+        before_status = [
+            "POST /oauth/token",
+            f"GET /api/agents/external/{external}",
+            *(["GET /api/agents/sa-1"] if takeover else []),
+            "POST /api/agents",
+            "editor",
+            f"GET /api/agents/external/{external}",
+        ]
+        assert connection_order[: len(before_status)] == before_status
+        assert sorted(connection_order[len(before_status) :]) == [
+            "GET /api/agents/sa-1",
+            "GET /api/me",
+        ]
+        assert response.json()["agent"]["managed_by"] == "p-1"
+        assert response.json()["open_url"] == f"{_BASE}/agents?agent=sa-1"
         assert [s.name for s in agents.agent.mcp_servers][-1] == "data-3"
 
 
@@ -446,6 +503,7 @@ async def test_reserved_collision_is_planned_before_linking(
 async def test_exhausted_reserved_names_refuse_before_remote_calls(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
+    connection_order: list[str],
     takeover: bool,
 ) -> None:
     agents, owner, _ = await _setup(db_session)
@@ -466,6 +524,7 @@ async def test_exhausted_reserved_names_refuse_before_remote_calls(
     assert response.status_code == 422, response.text
     assert response.json()["detail"] == "This connection isn’t ready yet. Nothing was changed."
     assert server.calls == [] and server.subject_tokens == []
+    assert connection_order == []
     assert agents.agent.model_dump(mode="json") == original
 
 

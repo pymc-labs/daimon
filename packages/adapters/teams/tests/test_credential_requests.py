@@ -95,6 +95,21 @@ async def account_id(
         return (await make_account(session, tenant=tenant)).id
 
 
+def _door_identity() -> McpIdentitySettings:
+    return McpIdentitySettings(
+        servers=[
+            DoorServer(
+                name="orchard-ledger",
+                url="https://orchard.example/mcp",
+                issuer="daimon",
+                audience="orchard-ledger",
+                workspaces=["discord:1"],
+                door={"tools": []},
+            )
+        ]
+    )
+
+
 def _runtime(
     db: async_sessionmaker[AsyncSession],
     *,
@@ -451,18 +466,7 @@ async def test_mcp_form_issued_before_a_name_was_reserved_saves_nothing(
 ) -> None:
     row = await _request(db_session_factory, account_id, kind="mcp", target="orchard-ledger")
     runtime = _admin_runtime(db_session_factory, mcp=True)
-    runtime.settings.mcp_identity = McpIdentitySettings(
-        servers=[
-            DoorServer(
-                name="orchard-ledger",
-                url="https://orchard.example/mcp",
-                issuer="daimon",
-                audience="orchard-ledger",
-                workspaces=["discord:1"],
-                door={"tools": []},
-            )
-        ]
-    )
+    runtime.settings.mcp_identity = _door_identity()
     probe, store = AsyncMock(), AsyncMock()
     runtime = dataclasses.replace(runtime, mcp_token_probe=probe)
     with patch.object(module, "connect_mcp_server_with_token", store):
@@ -511,18 +515,7 @@ async def test_an_oauth_click_hands_the_requester_a_private_sign_in_link(
     fake = TeamsApiFake()
     runtime = _runtime(db_session_factory, mcp=True)
     if reserved:
-        runtime.settings.mcp_identity = McpIdentitySettings(
-            servers=[
-                DoorServer(
-                    name="orchard-ledger",
-                    url="https://orchard.example/mcp",
-                    issuer="daimon",
-                    audience="orchard-ledger",
-                    workspaces=["discord:1"],
-                    door={"tools": []},
-                )
-            ]
-        )
+        runtime.settings.mcp_identity = _door_identity()
     async with _running(fake, runtime) as (service, _):
         link = await post_activity(service, _open(row.token))
         again = await post_activity(service, _open(row.token)) if not reserved else None

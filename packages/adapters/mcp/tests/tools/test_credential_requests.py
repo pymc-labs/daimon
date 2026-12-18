@@ -682,31 +682,13 @@ async def test_reserved_connection_request_refuses_after_access_and_before_a_for
     auth = _auth_identity(tenant_id=tenant.id, is_admin=True)
     await make_account(db_session, tenant=tenant, id=auth.account_id)
     await db_session.commit()
-    async with committing_sessionmaker.begin() as session:
-        origin = await create_origin(
-            session,
-            tenant_id=tenant.id,
-            account_id=auth.account_id,
-            platform="discord",
-            parent_channel_id="1111",
-            thread_id="222",
-            responder_ma_agent_id="ag_daimon",
-            responder_name="Daimon",
-            configuration_target_ma_agent_id=None,
-            configuration_target_name=None,
-            role=auth.role,
-            sender_foreign=False,
-            shared_channel=False,
-            expires_at=datetime.now(UTC) + timedelta(minutes=10),
-            now=datetime.now(UTC),
-            chat_session_id="test-session",
-        )
+    origin_id = await _seed_origin(committing_sessionmaker, tenant_id=tenant.id, auth=auth)
     request = _request_mcp_token_impl if kind == "token" else _request_mcp_oauth_impl
     with pytest.raises(ToolError) as raised:
         await request(
             runtime,
             auth,
-            origin_context_id=str(origin.id),
+            origin_context_id=str(origin_id),
             expected_ma_agent_id="ag_mcp",
             agent_name="daimon",
             server_name="orchard-ledger",
@@ -2475,7 +2457,8 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
             now=datetime.now(UTC),
             chat_session_id="test-session",
         )
-    _patch_successful_post(monkeypatch, message_id="9301")
+    posted: dict[str, Any] = {}
+    _patch_successful_post(monkeypatch, message_id="9301", posted=posted)
     common: dict[str, Any] = {
         "origin_context_id": str(origin.id),
         "expected_ma_agent_id": "ag_acme",
@@ -2503,16 +2486,10 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
         await request()
         assert await _row_count(db_session) == 1
     else:
-        responses = []
-        names = ("linear",)
-        for name in names:
-            with pytest.raises(
-                ToolError, match="rule runs it only in certain channels|admin"
-            ) as error:
-                await request(name)
-            responses.append(str(error.value))
+        with pytest.raises(ToolError, match="rule runs it only in certain channels|admin") as error:
+            await request()
         if tool in ("mcp_token", "mcp_oauth") and origin_channel == _CLIENTB_CHANNEL:
-            assert responses[0] == (
+            assert str(error.value) == (
                 "Only an admin can add or change connections on 'acme-project'. Nothing changed "
                 "and no card was posted. Tell the person in one line that an admin can say: "
                 "connect linear to acme-project. Do not retry under another name."
@@ -2552,7 +2529,7 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
                 with pytest.raises(ToolError) as door_error:
                     await request(name)
                 assert str(door_error.value) == str(owned_error.value)
-        assert len(set(responses)) == 1, "unauthorized names must be indistinguishable"
+        assert posted == {}, "a refused request posts no card"
         assert await _row_count(db_session) == 0, "a refused request posts no card"
 
 
