@@ -27,6 +27,7 @@ in one conversation.
 | Reasoning effort | Yes | Low, medium, high | None | Low, medium, high, if the model lists it |
 | Spend limit for one reply | Yes | Daimon stops the reply | Daimon stops the reply | Daimon stops the reply |
 | Routines | Yes | With sandbox tools turned on | Yes | Yes |
+| Agent keys and the hub | Yes | Refused: its sandbox can't run unwatched | Yes | Yes |
 | Workspace export and import | Yes | Not supported | Not supported | Not supported |
 | Skills | Full | Custom and agent skills, up to 28 MiB each | Custom and channel skills, up to 28 MiB each; small text skills share 2 MiB | Custom and channel skills, up to 28 MiB each and 56 MiB per reply |
 

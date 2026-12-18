@@ -281,7 +281,8 @@ creation and driver.
   before each fire. An owner-DM routine instead runs as a live DM turn. See
   [routines](routines.md).
 - **MCP agent-chat tools** drive a session directly. They re-run the balance
-  and allowance gates.
+  and allowance gates. Other providers run `admit()` unattended instead
+  (`core/agent_chat_turns.py`).
 - **`daimon run`** is a single-turn subprocess entry that calls the driver
   directly, billing-exempt.
 - **Wakes** run a turn in an existing thread with nobody mentioning the bot:
