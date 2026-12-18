@@ -398,12 +398,11 @@ async def _purge_account_transaction(
     if new_principals:
         discovered.update(new_principals)
         raise _PrincipalMembershipChanged
-    # Capture every distinct tenant before the session closes — each
-    # tenant's agents must be enumerated for upstream session deletion.
-    tenant_ids = {principal.tenant_id for principal in discovered.values()}
-    if tenant_ids:
+    # Account-owned records can outlast the last principal in a tenant.
+    subject = replace(subject, tenant_ids={p.tenant_id for p in discovered.values()})
+    if subject.tenant_ids:
         await privacy_deletes_store.ensure_work(
-            session, account_id=account_id, tenant_ids=tenant_ids
+            session, account_id=account_id, tenant_ids=subject.tenant_ids
         )
 
     report = PurgeReport()
@@ -429,9 +428,8 @@ async def _purge_account_transaction(
     mux_erased = await mux_erasure_store.erase(
         session, account_id=account_id, principal_ids=principal_ids
     )
-    # What the principal passes left: account-keyed rows, and rows keyed by any of the
-    # account's platform users (a vote cast before the account existed). All of them
-    # reference accounts.id, so they go before the account row.
+    # What the principal passes left: account-keyed rows in every discovered tenant,
+    # plus rows keyed by the platform users this pass erased.
     counts = {e.key: await e.account(session, subject) for e in ERASABLE if e.account}
     # An admin's account id stays in the DM settings they set; the settings are the workspace's.
     await dm_access_store.clear_setter(session, setter=str(account_id))

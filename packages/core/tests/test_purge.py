@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
@@ -1300,16 +1300,24 @@ async def test_purge_principal_discord_skips_slack_user_tokens(
     assert report.db.slack_user_tokens == 0, "discord principals must not touch slack_user_tokens"
 
 
+@pytest.mark.parametrize("concurrent", [None, "cli", "platform"])
 async def test_purge_account_deletes_slack_turn_contexts(
     db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
+    db_committing_engine: AsyncEngine,
+    concurrent: Literal["cli", "platform"] | None,
 ) -> None:
     """purge_account deletes slack_turn_contexts rows keyed by (tenant_id, account_id)."""
-    from datetime import UTC, datetime
-
     tenant = await make_tenant(db_session, platform="slack", workspace_id="T_TURNCTX_01")
     account = await make_account(db_session, tenant=tenant)
-    await make_cli_principal(db_session, os_user="cli-turnctx", tenant=tenant, account=account)
+    principal = (
+        await make_platform_principal(
+            db_session, platform="slack", external_id="U1", tenant=tenant, account=account
+        )
+        if concurrent == "platform"
+        else await make_cli_principal(
+            db_session, os_user="cli-turnctx", tenant=tenant, account=account
+        )
+    )
 
     # Another account's turn context in the same tenant must survive.
     other_account = await make_account(db_session, tenant=tenant)
@@ -1332,9 +1340,39 @@ async def test_purge_account_deletes_slack_turn_contexts(
     )
     await db_session.commit()
 
-    report = await purge_account(sm=db_session_factory, account_id=account.id)
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    reaching_fence = asyncio.Event()
 
-    assert report.db.slack_turn_contexts == 1, "must delete the target account's turn-context row"
+    def locking(_conn, _cursor, statement, parameters, _context, _executemany) -> None:
+        if statement.startswith("SELECT pg_advisory_xact_lock(") and parameters == (
+            f"mux-erasure:{account.id}",
+        ):
+            reaching_fence.set()
+
+    event.listen(db_committing_engine.sync_engine, "before_cursor_execute", locking)
+    try:
+        async with asyncio.TaskGroup() as tasks, db_session.begin():
+            if concurrent is not None:
+                await mux_erasure_store.fence_writers(db_session, str(account.id))
+            purge = tasks.create_task(purge_account(sm=sm, account_id=account.id))
+            if concurrent is not None:
+                async with asyncio.timeout(4):
+                    await reaching_fence.wait()
+                    deleted = await purge_principal(
+                        sm=sm, principal_id=principal.id, kind=concurrent
+                    )
+                assert deleted.db.cli_principals + deleted.db.platform_principals == 1, (
+                    "the competing purge deleted the only identity in the workspace"
+                )
+    finally:
+        event.remove(db_committing_engine.sync_engine, "before_cursor_execute", locking)
+
+    remaining = await slack_turn_contexts_store.count_turn_contexts_for_account(
+        db_session, tenant_id=tenant.id, account_id=account.id
+    )
+    assert (purge.result().db.slack_turn_contexts, remaining) == (1, 0), (
+        "the target account's turn context was deleted"
+    )
 
     surviving = await slack_turn_contexts_store.get_slack_turn_channels(
         db_session,

@@ -72,20 +72,17 @@ Principal = CliPrincipalRow | PlatformPrincipalRow
 
 @dataclass(frozen=True)
 class Subject:
-    """An account and its principals, as erasure sees them, read before anything goes: a
-    late entry still knows the principals that earlier entries removed."""
+    """Account-owned data uses discovered tenants. User keys come from principals
+    still linked when the purge starts deleting rows."""
 
     account_id: uuid.UUID
-    cli: tuple[CliPrincipalRow, ...] = ()
-    platform: tuple[PlatformPrincipalRow, ...] = ()
+    cli: tuple[CliPrincipalRow, ...]
+    platform: tuple[PlatformPrincipalRow, ...]
+    tenant_ids: set[uuid.UUID]
 
     @property
     def principals(self) -> tuple[Principal, ...]:
         return (*self.cli, *self.platform)
-
-    @property
-    def tenant_ids(self) -> set[uuid.UUID]:
-        return {p.tenant_id for p in self.principals}
 
     @property
     def user_keys(self) -> list[tuple[uuid.UUID, str]]:
@@ -94,12 +91,12 @@ class Subject:
 
 
 async def subject_of(session: AsyncSession, account_id: uuid.UUID) -> Subject:
-    """The account's subject as stored now. Purge and the preview read it once, first."""
-    return Subject(
-        account_id,
-        tuple(await identity.list_cli_principals_for_account(session, account_id=account_id)),
-        tuple(await identity.list_platform_principals_for_account(session, account_id=account_id)),
+    """Read the account's current principals and the tenants they belong to."""
+    cli = tuple(await identity.list_cli_principals_for_account(session, account_id=account_id))
+    platform = tuple(
+        await identity.list_platform_principals_for_account(session, account_id=account_id)
     )
+    return Subject(account_id, cli, platform, {p.tenant_id for p in (*cli, *platform)})
 
 
 Count = Callable[[AsyncSession, Subject], Awaitable[int]]

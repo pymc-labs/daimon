@@ -218,6 +218,11 @@ async def test_account_purge_rediscovers_a_newly_linked_web_identity(
         assert linked.account_id == person.account_id, (
             "the new identity joined the original account"
         )
+        async with sm() as session:
+            newly_linked = await find_platform_principal(
+                session, tenant_id=tenant.id, platform="discord", external_id=identity.chat_user_id
+            )
+        assert newly_linked is not None, "the new principal exists before the purge resumes"
         await purge_principal(sm=sm, principal_id=person.principal_id, kind="platform")
     finally:
         release.set()
@@ -231,6 +236,9 @@ async def test_account_purge_rediscovers_a_newly_linked_web_identity(
     )
     with pytest.raises(ScopeViolation, match="erased"):
         await store.begin_operation(scope, **args)
+    new_scope = scope.model_copy(update={"principal_id": str(newly_linked.id)})
+    with pytest.raises(ScopeViolation, match="erased"):
+        await store.begin_operation(new_scope, **args)
     async with sm() as session:
         assert (
             await find_platform_principal(
