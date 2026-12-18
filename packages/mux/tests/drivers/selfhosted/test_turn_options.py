@@ -8,6 +8,7 @@ import logging
 import traceback
 from datetime import UTC, datetime
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any, cast
 
 import httpx
@@ -116,6 +117,7 @@ async def send(
     servers: tuple[MCPConnection, ...] | None = None,
     message: UserMessage = MESSAGE,
     abilities: ModelAbilities | None = None,
+    skills: bool = False,
 ) -> dict[str, Any] | None:
     """Send one message and return the turn request the harness got (None: none was sent)."""
     fake = Fake(capabilities)
@@ -161,6 +163,7 @@ async def send(
             model="model-x",
             turn=turn,
             abilities=None if abilities is None else _fixed(abilities),
+            tools_resolver=_with_a_skill if skills else None,
         )
         session = await driver.sessions.create(
             SCOPE,
@@ -174,6 +177,48 @@ async def send(
         )
         await driver.events.send(SCOPE, session.ref, [message], key="send")
     return fake.request
+
+
+async def _with_a_skill(scope: Scope, spec: AgentSpec) -> Any:
+    skill = wire.InlineSkill(name="notes", files={"SKILL.md": "Read me."})
+    return SimpleNamespace(mcp_servers=[], skills=[skill])
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+@pytest.mark.parametrize("skills", [False, True])
+@pytest.mark.parametrize(
+    ("capabilities", "tools"),
+    [
+        (ALL, None),
+        (ALL, (ToolSpec(name="glob", kind="builtin"), ToolSpec(name="grep", kind="builtin"))),
+        (tuple(c for c in ALL if c != "search_tools"), None),
+    ],
+)
+async def test_a_turn_without_built_ins_runs_none_but_read_for_skills(
+    capabilities: tuple[str, ...],
+    tools: tuple[ToolSpec, ...] | None,
+    skills: bool,
+    allowed: bool,
+) -> None:
+    """Search follows `read` unless named, so it is denied by name, and only where the
+    harness lists it: an earlier harness rejects a `glob` or `grep` key."""
+    body = await send(
+        capabilities, TurnOptions(builtins=lambda: allowed), tools=tools, skills=skills
+    )
+    plain = await send(capabilities, TurnOptions(), tools=tools, skills=skills)
+    assert body is not None and plain is not None
+    policy = body["tool_policy"]
+    searches = "search_tools" in capabilities
+    assert searches or not {"glob", "grep"} & policy.keys()
+    if allowed:
+        assert policy == plain["tool_policy"]
+        return
+    off = {"bash", "write", "edit", *(("glob", "grep") if searches else ())}
+    assert {name: policy[name] for name in off} == dict.fromkeys(off, "deny")
+    if skills:
+        assert policy.get("read") == plain["tool_policy"].get("read"), "skills keep `read`"
+    else:
+        assert policy["read"] == "deny"
 
 
 async def test_defaults_add_nothing_to_the_request_bytes() -> None:

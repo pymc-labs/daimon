@@ -5,9 +5,10 @@ OpenAI or Gemini runs it the same way, for the setup's agent and an agent's own 
 alike: the scheduler's fire (`admit_provider_routine`), a DM routine or timer
 (`direct_messages`) and a workflow step (`ProviderLaneTurn`). Each turn gets an unattended
 origin, the routine sandbox opt-in (`with_routine_sandbox`, `capability_policy`) and the
-owner gate. Its shell is not always on (`shell_always_on`): the host denies built-ins on
-each request nobody waits on unless the opt-in allows them, and pauses every server tool
-(`ConfiguredTransport`; `test_production_shell_admits_before_http_records_and_revokes`).
+owner gate. Its shell is not always on (`shell_always_on`): a request nobody waits on runs
+no built-in but `read` for skills unless the opt-in allows them (`TurnOptions.builtins`,
+`test_a_turn_without_built_ins_runs_none_but_read_for_skills`), and every server tool
+pauses for the host (`ConfiguredTransport`). A job wake takes the `wake` policy.
 """
 
 from __future__ import annotations

@@ -459,11 +459,8 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                     effective_host_policy = dict(host_policy)
                     if unattended_execution.get():
                         # Automatic execution must not bypass the unattended decider:
-                        # every server tool waits for it, and built-ins run only where
-                        # `ENTRY_POINT_POLICY` allows them (`read` stays for skills, as
-                        # `SKILL_READER`). Preserve any stronger deny.
-                        from daimon.core.turn.template_mcp import host_builtins_allowed
-                        from daimon.core.turn.unattended_capabilities import SKILL_READER
+                        # every server tool waits for it (built-ins: `_builtins_allowed`).
+                        # Preserve any stronger deny.
                         from mux.drivers.selfhosted.wire import BUILTIN_TOOLS
 
                         servers = body.get("mcp_servers")
@@ -474,10 +471,6 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                         for name in names:
                             if name not in BUILTIN_TOOLS:
                                 effective_host_policy.setdefault(name, "ask")
-                        if not host_builtins_allowed():
-                            kept: set[str] = {SKILL_READER} if body.get("skills") else set()
-                            for name in {"bash", "read", "write", "edit"} - kept:
-                                effective_host_policy[name] = "deny"
                     body["tool_policy"] = merge_tool_policy(original_policy, effective_host_policy)
                 from daimon.core.turn.persistence import current_persistence
 

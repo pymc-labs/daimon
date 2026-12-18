@@ -205,12 +205,20 @@ def driver(
             effort=revision.effort,
             web_search=runtime.web_search,
             read_only=runtime.read_only,
+            builtins=_builtins_allowed,
             keys_file=runtime.keys_file,
             workers=runtime.workers,
             repositories=runtime.repositories,
         ),
         abilities=runtime.abilities,
     )
+
+
+def _builtins_allowed() -> bool:
+    """Built-ins run unless nobody waits on the turn and its policy leaves them off."""
+    from daimon.core.turn.template_mcp import host_builtins_allowed, unattended_turn
+
+    return not unattended_turn() or host_builtins_allowed()
 
 
 def _backend(request: TurnBackendRequest) -> TurnBackend:

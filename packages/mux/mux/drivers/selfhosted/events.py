@@ -587,6 +587,11 @@ class SelfHostedEvents:
             policy.update({name: "ask" for name, level in policy.items() if level == "auto"})
             policy.update(dict.fromkeys(_builtins(search_tools=search, workers=workers), "deny"))
             policy.update({s.name + "/*": "ask" for s in servers if s.name + "/*" not in policy})
+        elif turn.builtins is not None and not turn.builtins():
+            # As on Managed Agents, only `read` stays, and only where skills need it.
+            kept = {"read"} if skills else set[str]()
+            off = _builtins(search_tools=search, workers=workers) - kept
+            policy.update(dict.fromkeys(off, "deny"))
         tokens = {r.url: r.token for r in turn.repositories if r.token is not None}
         cost = turn.max_cost_usd
         try:

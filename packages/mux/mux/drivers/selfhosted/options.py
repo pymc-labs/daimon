@@ -37,6 +37,8 @@ class TurnOptions:
     routing: str | None = None
     web_search: bool = False
     read_only: bool = False
+    #: Asked as each request is built: whether this turn may run built-ins (None: yes).
+    builtins: Callable[[], bool] | None = None
     keys_file: str | None = field(default=None, repr=False)
     repositories: tuple[RepositoryCheckout, ...] = ()
     workers: wire.Workers | None = None

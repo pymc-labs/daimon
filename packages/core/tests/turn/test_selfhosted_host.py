@@ -2660,7 +2660,7 @@ async def test_a_routine_runs_unattended_with_builtins_only_on_its_opt_in(
     request, wire, _, _ = composed
     async with request.deps.sessionmaker() as db, db.begin():
         await make_account(db, tenant=await get_tenant(db, TENANT), id=ACCOUNT)
-    origins = []
+    origins, policies = [], []
     admitted = replace(
         request.admission,
         backend_revision_origin=origin,
@@ -2675,6 +2675,7 @@ async def test_a_routine_runs_unattended_with_builtins_only_on_its_opt_in(
         if call.method == "POST" and call.url.path == "/v0/turns":
             flags = current_execution_flags.get()
             origins.append((current_execution_origin_id.get(), flags and flags.host_builtins))
+            policies.append(json.loads(call.content)["tool_policy"])
         return None
 
     wire.intercept = scripted
@@ -2700,3 +2701,86 @@ async def test_a_routine_runs_unattended_with_builtins_only_on_its_opt_in(
     ((origin_id, builtins),) = origins
     assert origin_id is not None, "the fire runs under an unattended origin"
     assert builtins is opted_in, "built-ins follow the routine's opt-in"
+    off = {
+        "bash",
+        "write",
+        "edit",
+        *(("glob", "grep") if "search_tools" in wire.capabilities else ()),
+    }
+    assert all(policies[0].get(name) == "deny" for name in off) is not opted_in, policies[0]
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+async def test_a_job_wake_runs_with_the_wake_policy_without_builtins(composed):
+    """The job-finished wake takes Managed Agents' `wake` policy, not the job worker's."""
+    from daimon.core.stores.domain import TaskContinuationRow
+    from daimon.core.stores.tenants import get_tenant
+    from daimon.core.turn.admission import AdmitRequest
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.core.turn_hold import RequesterOrg
+    from daimon.core.turn_origin import current_execution_flags
+    from daimon.testing.factories import make_account
+
+    request, wire, _, _ = composed
+    async with request.deps.sessionmaker() as db, db.begin():
+        await make_account(db, tenant=await get_tenant(db, TENANT), id=ACCOUNT)
+    fields = dict.fromkeys(AdmitRequest.__dataclass_fields__)
+    fields |= dict(tenant_id=TENANT, platform="slack", external_user_id="caller")
+    fields |= dict(channel_id=BASE.channel.channel_id, thread_id="thread", role_ids=())
+    fields |= dict(is_dm=False, category_unresolved=False, requester_org=RequesterOrg.HOST)
+    admitted = AdmitRequest(**fields | dict(origin="job_finished", attended=False))
+    prepared = await prepare_selfhosted(
+        replace(request, admission=replace(request.admission, request=admitted))
+    )
+    now = datetime.now(UTC)
+    row = TaskContinuationRow(
+        id=uuid.uuid4(),
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        parent_channel_id=BASE.channel.channel_id,
+        requester_account_id=ACCOUNT,
+        requester_external_user_id="caller",
+        target_ma_agent_id=prepared.admission.agent.id,
+        target_name="test",
+        requested_work="Read the completed job",
+        reason="job_finished",
+        status="claimed",
+        skip_reason=None,
+        idempotency_key=uuid.uuid4(),
+        created_at=now,
+        claimed_at=now,
+        delivered_at=None,
+    )
+    flags = []
+
+    def scripted(call):
+        if call.method == "POST" and call.url.path == "/v0/turns":
+            flags.append(current_execution_flags.get())
+        return None
+
+    async def reseed():
+        return "job"
+
+    wire.intercept = scripted
+    outcome = await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="caller",
+        user_message="job",
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        render_interval_s=0.01,
+        operation_key="job-wake",
+        attended=False,
+        job_row=row,
+    )
+    await drain_outcomes()
+    assert outcome.state.error is None, outcome.state.error
+    ((flag,),) = [flags]
+    assert flag is not None and flag.host_builtins is False

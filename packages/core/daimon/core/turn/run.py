@@ -2240,7 +2240,7 @@ async def run_prepared_turn_impl(
                         stack.enter_context(unattended_sends(gate))
                     else:
                         native_entry: UnattendedEntryPoint = (
-                            "long_job"
+                            "wake"
                             if job_row is not None
                             else "watch"
                             if watch_row is not None
@@ -2252,10 +2252,10 @@ async def run_prepared_turn_impl(
                         )
                         host_builtins[0] = native_policy.allow_builtins
                         owner_gate = native_owner_gate(deps, admission, tenant_id)
-                        # Selfhosted pauses every tool at the host boundary when
-                        # unattended and denies built-ins `host_builtins` leaves off
-                        # (`ConfiguredTransport`). Keep the composed read/write and
-                        # sandbox decider for those inspected actions.
+                        # Selfhosted pauses every server tool at the host boundary when
+                        # unattended (`ConfiguredTransport`) and denies built-ins
+                        # `host_builtins` leaves off (`_builtins_allowed`). Keep the composed
+                        # read/write and sandbox decider for those inspected actions.
                         if not selfhosted:
                             posture = PolicyApproval(decide=refuse_ungated_confirmation)
                             native_profile = revision.profile if revision is not None else "unknown"
