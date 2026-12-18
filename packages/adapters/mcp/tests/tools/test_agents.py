@@ -1851,8 +1851,27 @@ async def test_create_agent_impl_stamps_daimon_account_when_called(
     )
 
 
+@pytest.mark.parametrize(
+    ("supplied_servers", "expected_names", "expected_urls"),
+    [
+        ([], ["daimon-mcp"], ["https://daimon.example/mcp"]),
+        (
+            [{"name": "alias", "type": "url", "url": "https://daimon.example/mcp"}],
+            ["alias"],
+            ["https://daimon.example/mcp"],
+        ),
+        (
+            [{"name": "daimon-mcp", "type": "url", "url": "https://old.example/mcp"}],
+            ["daimon-mcp"],
+            ["https://daimon.example/mcp"],
+        ),
+    ],
+)
 async def test_create_agent_merges_daimon_mcp_when_public_url_set(
     db_session_factory: async_sessionmaker[AsyncSession],
+    supplied_servers: list[dict[str, str]],
+    expected_names: list[str],
+    expected_urls: list[str],
 ) -> None:
     """#139: create_agent via reconcile_agent merges daimon-mcp server + mcp_toolset
     into the create payload when public_url is set."""
@@ -1876,7 +1895,17 @@ async def test_create_agent_merges_daimon_mcp_when_public_url_set(
     )
     client = build_fake_anthropic(router.dispatch)
 
-    spec = AgentSpec(name="demo", model="claude-opus-4-5")
+    spec = AgentSpec.model_validate(
+        {
+            "name": "demo",
+            "model": "claude-opus-4-5",
+            "mcp_servers": supplied_servers,
+            "tools": [
+                {"type": "mcp_toolset", "mcp_server_name": server["name"]}
+                for server in supplied_servers
+            ],
+        }
+    )
     auth = auth_identity(account_id, tenant_id)
     await _create_agent_impl(
         _runtime(client, public_url=public_url, session_factory=db_session_factory),
@@ -1886,16 +1915,14 @@ async def test_create_agent_merges_daimon_mcp_when_public_url_set(
 
     assert len(created) == 1, "should call MA create exactly once"
     mcp_server_names = [s.get("name") for s in created[0].get("mcp_servers", [])]
-    assert "daimon-mcp" in mcp_server_names, (
-        "#139: create payload must include daimon-mcp server entry when public_url set"
-    )
+    assert mcp_server_names == expected_names, "creation keeps the effective server names"
     mcp_server_urls = [s.get("url") for s in created[0].get("mcp_servers", [])]
-    assert public_url in mcp_server_urls, "#139: daimon-mcp server url must match the public_url"
+    assert mcp_server_urls == expected_urls, "creation keeps the effective server URLs"
     tool_types_names = [
         (t.get("type"), t.get("mcp_server_name")) for t in created[0].get("tools", [])
     ]
     assert ("mcp_toolset", "daimon-mcp") in tool_types_names, (
-        "#139: create payload must include mcp_toolset referencing daimon-mcp"
+        "the built-in MCP toolset remains available"
     )
     tool_types = [t.get("type") for t in created[0].get("tools", [])]
     assert "agent_toolset_20260401" in tool_types, (

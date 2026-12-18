@@ -1055,3 +1055,17 @@ def test_the_docs_list_every_continuation_reason_in_one_place() -> None:
         )
     upgrade = _table_rows("unattended.md", "### Upgrade a signed server")
     assert [cell for row in upgrade for cell in row if _named(cell)] == [], "no reason named"
+
+
+def test_ordinary_identity_token_keeps_its_exact_bytes() -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+    claims = IdentityClaims(
+        iss="iss-1", aud="billing", agent="agent-1", sub="discord:u-1", ws="discord:g-1"
+    )
+    token = sign_identity(claims, key=key, now=NOW, jti="fixed-jti")
+    assert (
+        token
+        == "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJpc3MtMSIsImF1ZCI6ImJpbGxpbmciLCJpYXQiOjE3OTA4NTYwMDAsImV4cCI6MTc5MDg1NjEyMCwiYWdlbnQiOiJhZ2VudC0xIiwic3ViIjoiZGlzY29yZDp1LTEiLCJ3cyI6ImRpc2NvcmQ6Zy0xIiwianRpIjoiZml4ZWQtanRpIn0.8PtJGo_FNhIqNhKVJdjhtWckoRcqvzefmgHdccvbd-2oo9F3NwU1JMquRsU_fReMymUa2EbIhMbXvRdDe4zEBQ"
+    ), "ordinary identity bytes stay unchanged"

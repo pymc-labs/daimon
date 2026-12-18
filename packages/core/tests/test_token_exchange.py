@@ -85,3 +85,22 @@ async def test_a_refused_exchange_raises_with_only_the_error_code(
         with pytest.raises(TokenExchangeError, match=match) as caught:
             await exchange_subject_token(http, _CLIENT, subject_token="st", timeout=1.0)
     assert "secret detail" not in str(caught.value), "descriptions are never echoed"
+
+
+def test_ordinary_subject_token_keeps_its_exact_bytes() -> None:
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
+    token = sign_subject_token(
+        key=key,
+        issuer="iss-1",
+        audience="billing",
+        subject="discord:u-1",
+        workspace="discord:g-1",
+        now=_NOW,
+        jti="fixed-jti",
+    )
+    assert (
+        token
+        == "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJpc3MtMSIsImF1ZCI6ImJpbGxpbmciLCJpYXQiOjE3Nzc1OTM2MDAsImV4cCI6MTc3NzU5MzcyMCwianRpIjoiZml4ZWQtanRpIiwic3ViIjoiZGlzY29yZDp1LTEiLCJ3cyI6ImRpc2NvcmQ6Zy0xIn0.GyF9j-xRpqeqD77-2bosuhAR3Pz3HabRxoFXIFhrVrxddrPI555UeXAkFzm9z7EU9u9Mng4NQ5a_7yP5IdVFDA"
+    ), "ordinary exchange bytes stay unchanged"

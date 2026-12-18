@@ -1082,6 +1082,7 @@ async def test_direct_poll_check_keeps_watch_and_refusal_precedence(bridge, monk
     assert matched.origin.watch.id == watch.id
     forbidden = {**allowed, "params": {"name": "lead_fixture_submit", "arguments": {}}}
     assert await check(forbidden) == Refused("watch_poll_tool_refused")
+    assert await check(None, unreadable=True) == Refused("bad_body")
     async with fx.runtime.session_factory.begin() as db:
         await db.execute(
             text("UPDATE watches SET owner_external_id = 'someone-else' WHERE id=:id"),

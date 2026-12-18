@@ -1429,3 +1429,29 @@ def test_unscoped_names_holds_only_the_servers_that_opted_out_of_channel_scoping
 def test_a_key_must_name_a_bearer_server() -> None:
     with pytest.raises(ValidationError, match="only servers whose auth is bearer"):
         McpIdentitySettings(servers=[_bearer_server()], bearers={"other": SecretStr("key")})
+
+
+@pytest.mark.parametrize(
+    ("parent", "nested"),
+    [
+        ('{"servers":[{"door":null}],"servers":[]}', None),
+        ('{"SERVERS":[{"door":null}],"servers":[]}', None),
+        ('{"servers":[{"door":null,"door":0}]}', "[]"),
+        ('{"servers":[{"door":NaN}]}', "[]"),
+        ('{"servers":[{"door":0}],"x":1,"X":1}', "[]"),
+        ('{"servers":[{"door":0}],"x":1e400}', "[]"),
+        (r'{"servers":[{"door":0}],"x":"\ud800"}', "[]"),
+    ],
+)
+def test_overridden_identity_sources_keep_the_effective_empty_list(
+    monkeypatch: pytest.MonkeyPatch, parent: str, nested: str | None
+) -> None:
+    monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://u:p@h:5432/d")
+    monkeypatch.setenv("DAIMON_MCP_IDENTITY", parent)
+    if nested is None:
+        monkeypatch.delenv("DAIMON_MCP_IDENTITY__SERVERS", raising=False)
+    else:
+        monkeypatch.setenv("DAIMON_MCP_IDENTITY__SERVERS", nested)
+    identity = load_settings(_env_file=None).mcp_identity
+    assert identity.servers == [], "the effective ordinary list stays empty"
+    assert identity.model_dump()["servers"] == [], "the empty list keeps its public rendering"

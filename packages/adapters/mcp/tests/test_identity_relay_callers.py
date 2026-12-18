@@ -45,6 +45,7 @@ from daimon.core.caller import (
     FollowUp,
     FollowUpReason,
     LateDriver,
+    LateRoutine,
     LateStep,
     LegacyAttribution,
     LegacyOnly,
@@ -54,6 +55,7 @@ from daimon.core.caller import (
     Unknown,
     WatchReport,
     WatchReportReason,
+    WorkflowStep,
     plain_claims,
     requester,
     turn_of,
@@ -643,6 +645,9 @@ async def test_workflow_steps_keep_their_request_bytes(
     case = cast(str, request.node.nodeid)  # pyright: ignore[reportUnknownMemberType]
     sent = await _send(world.sm, journey, configured, clock=lambda: now, wire_case=case)
     assert sent == _recorded_sent(case), f"{place}, {server}: request bytes changed"
+    direct = await _direct(world.sm, journey, ALL, clock=lambda: now)
+    assert isinstance(direct.origin, WorkflowStep)
+    assert isinstance(direct.requester, LateStep)
 
 
 def _recorded_sent(case: str) -> _Sent:
@@ -729,6 +734,8 @@ async def test_legacy_requester_stamp_rereads_the_routine(
         wire_case="routine:late requester stamp",
     )
     assert sent == _recorded_sent("routine:late requester stamp"), "late stamp bytes changed"
+    direct = await _direct(factory, built, ALL, clock=lambda: now)
+    assert isinstance(direct.requester, LateRoutine)
     async with factory() as db:
         destinations = (
             (await db.execute(sql_text("SELECT destination_id FROM routines"))).scalars().all()
@@ -1208,6 +1215,15 @@ def test_continuation_reasons_have_one_variant_each() -> None:
     watch = set(get_args(WatchReportReason))
     assert follow.isdisjoint(watch)
     assert follow | watch == set(get_args(ContinuationReason))
+    assert watch == {"watch_fired", "watch_report"}
+    assert follow == {
+        "task_handoff",
+        "private_input_applied",
+        "timer",
+        "github_access_ready",
+        "job_finished",
+        "confirmed_call",
+    }
 
 
 async def _direct_source(factory: Sessions, journey: _Journey) -> AuthenticatedSource:
@@ -1288,7 +1304,7 @@ async def test_each_running_reason_constructs_its_own_variant(
     await _facts(db_session_factory, person, {"chan-1": TEAM, "thr-1": NARROW})
     token = await _continuation(db_session_factory, person, reason=reason)
     who = await _direct(db_session_factory, _Journey(person, token))
-    expected = WatchReport if reason in get_args(WatchReportReason) else FollowUp
+    expected = WatchReport if reason in ("watch_fired", "watch_report") else FollowUp
     assert type(who.origin) is expected
     assert who.origin.reason == reason
 
