@@ -1384,9 +1384,10 @@ async def test_the_selfhosted_model_list_decides_the_offer_and_the_turn(owned):
             tenant, ("anthropic",), saved.revision, actor, selfhosted_models=()
         )
     kept = await service.tenant_policy(tenant)
-    assert (kept.enabled_backends, kept.revision) == (("anthropic", "selfhosted"), saved.revision), (
-        "a refused model list keeps the provider list saved with it"
-    )
+    assert (kept.enabled_backends, kept.revision) == (
+        ("anthropic", "selfhosted"),
+        saved.revision,
+    ), "a refused model list keeps the provider list saved with it"
     both = await service.set_tenant_allowlist(
         tenant, ("anthropic", "selfhosted"), saved.revision, actor, selfhosted_models=("gateway/b",)
     )

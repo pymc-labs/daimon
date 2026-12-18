@@ -155,7 +155,9 @@ async def test_a_refused_model_list_keeps_the_provider_list_given_with_it(policy
     await command(policy_cli, "snapshot")
     for models in ("", "Bad Id"):
         with pytest.raises(DaimonError, match="model list"):
-            await command(policy_cli, "apply", backends="anthropic,openai", selfhosted_models=models)
+            await command(
+                policy_cli, "apply", backends="anthropic,openai", selfhosted_models=models
+            )
     async with rt.sessionmaker() as db:
         kept = await access_policy.load_backend_policy(db, tenant_id=tenant.id)
     assert (kept.explicit, kept.selfhosted_models) == (False, None)

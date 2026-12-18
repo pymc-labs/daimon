@@ -13,10 +13,10 @@ from daimon.core import pricing
 from daimon.core.channel_backend import AgentBackendRefused
 from daimon.core.constants import ALLOWED_MODEL_IDS, MODEL_DISPLAY_NAMES
 from daimon.core.models_catalog import (
+    OPTION_VALUE_LIMIT,
     catalog_model,
     claude_model_choices,
     editor_models,
-    OPTION_VALUE_LIMIT,
     list_model_choices,
     option_value,
     other_provider_value,
