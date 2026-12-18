@@ -55,6 +55,7 @@ TOKEN_RATES = (
     "input_cache_write",
     "input_cache_write_1h",
 )
+EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")  # lowest first
 MILLION = Decimal(1_000_000)
 MULTIPLIER_STEP = Decimal("0.0001")
 
@@ -251,10 +252,32 @@ def parse_models(provider: Provider, payload: JsonValue, now: datetime) -> list[
     return list(entries.values())
 
 
+def quiet_effort(item: Item) -> str | None:
+    """The effort a call that asks for none sends, by the list's `reasoning`: "none" where
+    thinking is on by default, the lowest effort where it cannot be turned off."""
+    reasoning = as_item(item.get("reasoning"))
+    if reasoning.get("mandatory") is not True:
+        return "none" if reasoning.get("default_enabled") is True else None
+    supported = string_list(reasoning.get("supported_efforts")) or []
+    return next((effort for effort in EFFORTS if effort in supported), None)
+
+
+def quiet_efforts(provider: Provider, payload: JsonValue) -> dict[str, str]:
+    rows = payload if isinstance(payload, list) else as_item(payload).get("data")
+    found: dict[str, str] = {}
+    for row in rows if isinstance(rows, list) else []:
+        item = as_item(row)
+        upstream, effort = item.get("id"), quiet_effort(item)
+        if isinstance(upstream, str) and effort is not None:
+            found[f"{provider.id}/{upstream}"] = effort
+    return found
+
+
 class CachedProvider(BaseModel):
     base_url: str
     fetched_at: AwareDatetime
     models: list[ModelEntry]
+    quiet: dict[str, str] = {}  # model id -> what `quiet_effort` found
 
 
 class CacheFile(BaseModel):
@@ -302,13 +325,19 @@ class Catalog:
 
         return [p for p in self.discovering() if is_due(p)]
 
-    async def fetch(self, provider: Provider) -> list[ModelEntry]:
+    async def fetch(self, provider: Provider) -> CachedProvider:
         response = await self.client.get(
             provider.base_url.rstrip("/") + "/models",
             headers=auth_headers(provider, self.environ),
         )
         response.raise_for_status()
-        return parse_models(provider, response.json(), self.clock())
+        now, payload = self.clock(), response.json()
+        return CachedProvider(
+            base_url=provider.base_url,
+            fetched_at=now,
+            models=parse_models(provider, payload, now),
+            quiet=quiet_efforts(provider, payload),
+        )
 
     async def refresh(self, providers: list[Provider]) -> None:
         """Read each provider; one that fails keeps its previous list and is retried soon."""
@@ -322,11 +351,13 @@ class Catalog:
                 )
                 self.attempts[provider.id] = (now, False)
                 continue
-            self.snapshots[provider.id] = CachedProvider(
-                base_url=provider.base_url, fetched_at=now, models=result
-            )
+            self.snapshots[provider.id] = result
             self.attempts[provider.id] = (now, True)
         await asyncio.to_thread(self.save)
+
+    def quiet_effort(self, model: str) -> str | None:
+        """See `quiet_effort`; None for a model the list said nothing about."""
+        return next((s.quiet[model] for s in self.snapshots.values() if model in s.quiet), None)
 
     def save(self) -> None:
         data = CacheFile(providers=self.snapshots).model_dump_json()

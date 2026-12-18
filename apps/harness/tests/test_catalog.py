@@ -9,7 +9,13 @@ from pathlib import Path
 
 import httpx
 import pytest
-from daimon_harness.catalog import Catalog, ModelsUnavailableError, gateway_price, parse_models
+from daimon_harness.catalog import (
+    Catalog,
+    ModelsUnavailableError,
+    gateway_price,
+    parse_models,
+    quiet_efforts,
+)
 from daimon_harness.providers import ModelFields, Provider, ProviderRegistry, load_registry
 from mux.drivers.selfhosted.wire import ModelEntry
 from pydantic import JsonValue
@@ -49,6 +55,21 @@ def test_thinking_and_hour_long_cache_writes_raise_their_ceilings() -> None:
     pricing |= {"internal_reasoning": "0.000003", "input_cache_write": "0.0000012"}
     price = gateway_price(provider, pricing | {"input_cache_write_1h": "0.000002"}, NOW)
     assert price is not None and (price.output, price.cache_write) == ("3", "2")
+
+
+def test_the_list_says_what_a_call_asking_for_no_thinking_sends() -> None:
+    provider = load_registry({"OPENROUTER_API_KEY": "k"}, NOW).providers["openrouter"]
+    mandatory = {"mandatory": True, "supported_efforts": ["max", "high", "low"]}
+    rows: list[JsonValue] = [
+        {"id": "a/default-on", "reasoning": {"mandatory": False, "default_enabled": True}},
+        {"id": "a/mandatory", "reasoning": mandatory},
+        {"id": "a/off", "reasoning": {"mandatory": False, "default_enabled": False}},
+        {"id": "a/silent"},
+    ]
+    assert quiet_efforts(provider, {"data": rows}) == {
+        "openrouter/a/default-on": "none",
+        "openrouter/a/mandatory": "low",
+    }
 
 
 def test_gateway_entry_carries_prices_per_million_and_a_search_ceiling() -> None:

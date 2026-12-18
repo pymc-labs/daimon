@@ -14,7 +14,7 @@ from pathlib import Path
 import httpx
 import pytest
 from daimon_harness import relay as relay_module
-from daimon_harness.completions import CompleteRefused, Completions, read_answer
+from daimon_harness.completions import CompleteRefused, Completions, read_answer, request_body
 from daimon_harness.providers import ApiStyle, Provider, ProviderRegistry
 from daimon_harness.relay import provider_auth
 from daimon_harness.service import create_app
@@ -124,6 +124,32 @@ async def test_no_effort_sends_no_reasoning_field(tmp_path: Path) -> None:
     sent = recorded.body
     assert not {"reasoning_effort", "reasoning", "thinking", "provider"} & sent.keys()
     await completions.close()
+
+
+@pytest.mark.parametrize(
+    ("style", "quiet", "expected"),
+    [
+        ("chat_completions", "none", {"reasoning_effort": "none", "max_tokens": 2000}),
+        ("chat_completions", "low", {"reasoning_effort": "low", "max_tokens": 3024}),
+        ("responses", "none", {"reasoning": {"effort": "none"}, "max_output_tokens": 2000}),
+        ("messages", "none", {"max_tokens": 2000}),
+        ("messages", "low", {"thinking": {"type": "enabled", "budget_tokens": 1024}}),
+    ],
+)
+def test_no_effort_turns_thinking_off_or_down_as_the_model_allows(
+    style: ApiStyle, quiet: str, expected: dict[str, object]
+) -> None:
+    body = request_body(provider(style), "m", request(), quiet)
+    assert body.items() >= expected.items()
+    # A model that must think gets its least thinking on top of the answer's tokens.
+    limit = body.get("max_tokens", body.get("max_output_tokens"))
+    assert limit == (2000 if quiet == "none" else 3024)
+    assert (
+        request_body(provider(style), "m", request(effort="high"), quiet).get(
+            "reasoning_effort", "high"
+        )
+        == "high"
+    ), "an asked effort wins"
 
 
 async def test_same_id_and_body_returns_the_stored_answer_and_a_new_body_is_refused(

@@ -136,21 +136,28 @@ def read_stream(style: str, stream: bytes) -> tuple[str, bool]:
             return answer, any(delta.get("stop_reason") == "refusal" for delta in deltas)
 
 
-def request_body(provider: Provider, upstream: str, request: CompleteRequest) -> dict[str, object]:
-    """The provider's streaming request for `request`, with effort in its API style."""
-    effort = None if request.effort == "none" else request.effort
+def request_body(
+    provider: Provider, upstream: str, request: CompleteRequest, quiet: str | None = None
+) -> dict[str, object]:
+    """The provider's streaming request for `request`, with effort in its API style. A call
+    that asks for none sends `quiet` (`catalog.quiet_effort`), and where thinking cannot be
+    turned off its least thinking comes on top of `max_tokens`, so an answer still fits."""
+    asked = None if request.effort == "none" else request.effort
+    quiet = None if asked else quiet
+    effort = asked or quiet
+    limit = request.max_tokens + (MIN_THINKING_BUDGET if quiet not in (None, "none") else 0)
     body: dict[str, object] = {"model": upstream, "stream": True}
     match provider.api:
         case "chat_completions":
             messages = [{"role": "user", "content": request.prompt}]
             if request.system:
                 messages.insert(0, {"role": "system", "content": request.system})
-            body |= {"messages": messages, "max_tokens": request.max_tokens}
+            body |= {"messages": messages, "max_tokens": limit}
             body["stream_options"] = {"include_usage": True}
             if effort:
                 body["reasoning_effort"] = effort
         case "responses":
-            body |= {"input": request.prompt, "max_output_tokens": request.max_tokens}
+            body |= {"input": request.prompt, "max_output_tokens": limit}
             body["store"] = False
             if request.system:
                 body["instructions"] = request.system
@@ -159,12 +166,14 @@ def request_body(provider: Provider, upstream: str, request: CompleteRequest) ->
         case "messages":
             body |= {
                 "messages": [{"role": "user", "content": request.prompt}],
-                "max_tokens": request.max_tokens,
+                "max_tokens": limit,
             }
             if request.system:
                 body["system"] = request.system
-            if effort:
-                budget = min(THINKING_BUDGET[effort], request.max_tokens * 3 // 4)
+            if effort and effort != "none":
+                budget = (
+                    MIN_THINKING_BUDGET if quiet else min(THINKING_BUDGET[effort], limit * 3 // 4)
+                )
                 if budget < MIN_THINKING_BUDGET:
                     raise CompleteRefused(422, "max_tokens_too_small_for_effort")
                 body["thinking"] = {"type": "enabled", "budget_tokens": budget}
@@ -182,8 +191,10 @@ class Completions:
         auth: Mapping[str, Mapping[str, str]],
         capabilities: frozenset[str],
         clock: Callable[[], float] = time.time,
+        quiet_effort: Callable[[str], str | None] = lambda _model: None,
     ) -> None:
         self.registry = registry
+        self.quiet_effort = quiet_effort
         self.client = client
         self.auth = auth
         self.capabilities = capabilities
@@ -293,7 +304,9 @@ class Completions:
             resolved = self.registry.resolve(request.model)
         except UnknownModelError:
             raise CompleteRefused(422, "unknown_model") from None
-        body = json.dumps(request_body(resolved.provider, resolved.upstream_id, request)).encode()
+        quiet = self.quiet_effort(resolved.qualified_id)
+        answer_body = request_body(resolved.provider, resolved.upstream_id, request, quiet)
+        body = json.dumps(answer_body).encode()
         # Written before any model I/O, and not awaited between the check above and here.
         self.prune()
         meter = {"model": request.model, "sent": input_estimate(body)}

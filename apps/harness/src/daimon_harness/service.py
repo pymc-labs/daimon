@@ -1466,6 +1466,7 @@ def create_app(
         complete_client or httpx.AsyncClient(timeout=COMPLETE_TIMEOUT),
         supervisor.provider_keys,
         offered,
+        quiet_effort=catalog.quiet_effort,
     )
     if not test_mode:
         prepare_service(root)
