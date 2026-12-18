@@ -9,17 +9,11 @@ from uuid import UUID, uuid4
 
 import pytest
 from daimon.core._models import WriteProof
-from daimon.core.defaults.owned import owned_scope
 from daimon.core.door_approval import Decision, run_id
-from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import write_proofs as proofs
 from daimon.core.stores.domain import ProofEvidence, WriteProofRow
 from daimon.core.stores.mux_state import Clock, fixed_clock
-from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.factories import make_platform_principal
-from mux.contracts.ids import ModelRef
-from mux.contracts.resources import AgentSpec
-from mux.profiles.selfhosted import LOOP
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -174,13 +168,9 @@ async def case(db_committing_engine: AsyncEngine, db_clean: None) -> Case:
         principal = await make_platform_principal(
             session, platform="discord", external_id="requester"
         )
-    tenant = principal.tenant_id
-    spec = AgentSpec(name="example", model=ModelRef(provider=LOOP.provider, id="example-model"))
-    agent = await SelfHostedAgents(factory).create(owned_scope(tenant, None), spec, key="seed")
-    agent_id = derive_agent_uuid(tenant_id=tenant, ma_agent_id=agent.ref.id)
     evidence = ProofEvidence.model_validate(proof_evidence(principal.id))
     subject = proofs.Subject(
-        principal.account_id, principal.external_id, agent_id, "sample", "change", evidence
+        principal.account_id, principal.external_id, uuid4(), "sample", "change", evidence
     )
     return Case(
         factory,

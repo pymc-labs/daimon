@@ -5264,18 +5264,6 @@ async def test_pending_expires_without_waiter(
                 "other": principal.tenant_id,
             },
         )
-        agent_id = "dm_agent_live"
-        await session.execute(
-            text("""
-                INSERT INTO selfhosted_agents (id, tenant_id, name, spec, revision)
-                VALUES (:id, :tenant, 'live', '{}', 1)
-            """),
-            {"id": agent_id, "tenant": principal.tenant_id},
-        )
-        await session.execute(
-            text("UPDATE write_proofs SET agent_id=:id WHERE decision_id='peer'"),
-            {"id": derive_agent_uuid(tenant_id=principal.tenant_id, ma_agent_id=agent_id)},
-        )
 
     transport_calls: list[httpx.Request] = []
 

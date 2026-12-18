@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from asyncio import timeout
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -11,19 +10,10 @@ from typing import assert_never
 from uuid import UUID
 
 import structlog
-from anthropic import AnthropicError, AsyncAnthropic
-from daimon.core._models import (
-    NeutralAgentRevision,
-    SelfHostedAgentRecord,
-    SelfHostedResourceOperation,
-    WriteProof,
-)
-from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
+from daimon.core._models import WriteProof
 from daimon.core.db_transient import database_failure_passes
-from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.door_approval import Decision, decision_id, proof_id, run_id
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
-from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.stores.access_policy import (
     PolicyBusyError,
@@ -46,7 +36,7 @@ from daimon.core.stores.identity import lock_platform_principal
 from daimon.core.stores.mux_erasure import fence_writers
 from daimon.core.stores.mux_state import Clock, database_clock
 from daimon_door import strict_json
-from mux.errors import ProviderError, ScopeViolation
+from mux.errors import ScopeViolation
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import ColumnElement, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -121,7 +111,6 @@ class Issue(_LiveEvent):
 class Claim(_LiveEvent):
     subject: Subject
     arguments: object
-    client: AsyncAnthropic | None = None
 
 
 @dataclass(frozen=True)
@@ -208,8 +197,6 @@ class Settlement(_ForProof):
 @dataclass(frozen=True)
 class _Sweep(_ForProof):
     """Reconsider a candidate found without locks."""
-
-    client: AsyncAnthropic | None = None
 
 
 type Event = (
@@ -421,72 +408,6 @@ async def _compare(
     return LockedAuthority(compared.execution, dict(compared.proofs) | invalidated)
 
 
-class _UnknownAgent(Exception):
-    """The provider lookup could not establish whether an agent exists."""
-
-
-async def _live_agent(
-    session: AsyncSession, tenant: UUID, subject: Subject, client: AsyncAnthropic | None
-) -> bool:
-    """Resolve the approval's agent, holding a share lock on a live owned record."""
-
-    def matches(native_id: str) -> bool:
-        return derive_agent_uuid(tenant_id=tenant, ma_agent_id=native_id) == subject.agent_id
-
-    owned_ids = await session.scalars(
-        select(SelfHostedAgentRecord.id).where(SelfHostedAgentRecord.tenant_id == tenant)
-    )
-    for owned_id in owned_ids:
-        if matches(owned_id):
-            return (
-                await session.scalar(
-                    select(SelfHostedAgentRecord.id)
-                    .where(
-                        SelfHostedAgentRecord.tenant_id == tenant,
-                        SelfHostedAgentRecord.id == owned_id,
-                        SelfHostedAgentRecord.archived_at.is_(None),
-                    )
-                    .with_for_update(read=True)
-                )
-                is not None
-            )
-    deleted_ids = select(SelfHostedResourceOperation.result["ref"]["id"].as_string()).where(
-        SelfHostedResourceOperation.tenant_id == tenant,
-        SelfHostedResourceOperation.kind == "agent",
-        SelfHostedResourceOperation.action == "delete",
-    )
-    if any(matches(deleted_id) for deleted_id in await session.scalars(deleted_ids)):
-        return False
-    catalog_key = (
-        NeutralAgentRevision.provider,
-        NeutralAgentRevision.account_scope_id,
-        NeutralAgentRevision.catalog_id,
-    )
-    latest_agents = (
-        select(NeutralAgentRevision.agent)
-        .where(
-            NeutralAgentRevision.tenant_id == tenant,
-            NeutralAgentRevision.account_id == subject.account_id,
-        )
-        .distinct(*catalog_key)
-        .order_by(*catalog_key, NeutralAgentRevision.local_revision.desc())
-    )
-    for catalog_agent in await session.scalars(latest_agents):
-        if matches(catalog_agent["ref"]["id"]):
-            return bool(
-                catalog_agent["lifecycle"] == "active" and catalog_agent.get("archived_at") is None
-            )
-    try:
-        require_anthropic(client)
-        async with timeout(2):
-            agent = await find_agent_by_derived_uuid(
-                client, tenant_id=tenant, agent_id=subject.agent_id
-            )
-        return agent is not None and agent.archived_at is None
-    except (AnthropicDisabled, AnthropicError, ProviderError, ScopeViolation, OSError) as exc:
-        raise _UnknownAgent from exc
-
-
 async def apply(
     session: AsyncSession, *, tenant: UUID, run: UUID, event: Event, clock: Clock = database_clock
 ) -> Result:
@@ -545,21 +466,6 @@ async def apply(
         if isinstance(event, _ForProof)
         else None
     )
-    if isinstance(event, Claim) and any(
-        candidate.status == "approved" and _subject(candidate) == event.subject
-        for candidate in rows
-    ):
-        try:
-            if not await _live_agent(session, tenant, event.subject, event.client):
-                return Result(Outcome.REFUSED)
-        except _UnknownAgent:
-            return Result(Outcome.PROOF_UNVERIFIED)
-    if isinstance(event, _Sweep) and row is not None and row.status in _UNUSED:
-        now = await clock(session)
-        if _timely(now, row) and not await _live_agent(
-            session, tenant, _subject(row), event.client
-        ):
-            return Result(Outcome.RETIRED, await _finish(session, row, "retired", now))
     now = await clock(session)
     return await _transition(session, event, _Facts(tenant, run, now, rows, row, authority))
 
@@ -1060,13 +966,8 @@ async def _sweep_one(session: AsyncSession, facts: _Facts, row: WriteProofRow) -
     return await _expire(session, facts, row)
 
 
-async def sweep(
-    factory: async_sessionmaker[AsyncSession],
-    *,
-    clock: Clock = database_clock,
-    client: AsyncAnthropic | None = None,
-) -> int:
-    """Retire or expire unused approvals and settle abandoned claims. Return skips."""
+async def sweep(factory: async_sessionmaker[AsyncSession], *, clock: Clock = database_clock) -> int:
+    """Expire unused approvals and settle abandoned claims. Return skips."""
     from daimon.core.turn.errors import SessionBusyError
 
     skipped = 0
@@ -1081,7 +982,7 @@ async def sweep(
                         select(WriteProof.tenant_id, WriteProof.run_id, WriteProof.id)
                         .where(
                             or_(
-                                WriteProof.status.in_(_UNUSED),
+                                WriteProof.status.in_(_UNUSED) & (WriteProof.expires_at <= now),
                                 (WriteProof.status == "claimed")
                                 & (WriteProof.claimed_at <= now - _ABANDON_AFTER),
                             )
@@ -1104,10 +1005,10 @@ async def sweep(
             return skipped
         for tenant, run, proof in candidates:
             try:
-                await _sweep_candidate(factory, tenant, run, proof, clock, client)
+                await _sweep_candidate(factory, tenant, run, proof, clock)
             except Exception as error:
                 if not isinstance(
-                    error, (PolicyBusyError, SessionBusyError, _UnknownAgent)
+                    error, (PolicyBusyError, SessionBusyError)
                 ) and not database_failure_passes(error, during_database_io=True):
                     raise
                 skipped += 1
@@ -1121,20 +1022,13 @@ async def sweep(
 
 
 async def _sweep_candidate(
-    factory: async_sessionmaker[AsyncSession],
-    tenant: UUID,
-    run: UUID,
-    proof: UUID,
-    clock: Clock,
-    client: AsyncAnthropic | None,
+    factory: async_sessionmaker[AsyncSession], tenant: UUID, run: UUID, proof: UUID, clock: Clock
 ) -> None:
     async def attempt() -> None:
         while True:
             try:
                 async with factory.begin() as session:
-                    await apply(
-                        session, tenant=tenant, run=run, event=_Sweep(proof, client), clock=clock
-                    )
+                    await apply(session, tenant=tenant, run=run, event=_Sweep(proof), clock=clock)
                 return
             except Rediscover:
                 continue

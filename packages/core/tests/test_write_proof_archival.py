@@ -1,58 +1,157 @@
-"""Removing an agent blocks claims and retires unused approvals during recovery."""
+"""Removing an agent leaves execution authority and approval deadlines in force."""
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from dataclasses import replace
+from typing import Literal
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
+import httpx
 import pytest
+from daimon.core.agent_lifecycle import forget_archived_agent
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mux_compat import archive_agent
 from daimon.core.stores import write_proofs as proofs
+from daimon.core.stores.domain import ProofReceipt, WriteProofRow
 from daimon.core.stores.mux_state import fixed_clock
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.ma_models import ma_agent
-from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec
+from mux.profiles.selfhosted import LOOP
+from mux.testing.drivers.anthropic.ma import build_fake_anthropic, make_archive_agent_handler
 
-from .write_proof_support import Case, at
+from .write_proof_support import LIVE, Case, at, only, settlement
 from .write_proof_support import case as case
 
 
-@pytest.mark.parametrize("delete", [False, True], ids=["archive", "delete"])
-async def test_removed_owned_agent_blocks_claims_and_retires_unused_approvals(
-    case: Case, delete: bool
-) -> None:
-    store = SelfHostedAgents(case.factory)
+@pytest.fixture
+async def removed_agent(
+    case: Case, request: pytest.FixtureRequest
+) -> AsyncIterator[tuple[Case, WriteProofRow, WriteProofRow, WriteProofRow]]:
     scope = owned_scope(case.tenant, None)
-    agent = await store.find_by_derived_uuid(scope, case.subject.agent_id)
-    assert agent is not None, "the approval fixture needs a live owned agent"
+    store = SelfHostedAgents(case.factory)
+    removal: str = request.param
+    owned_agent = None
+    if removal != "managed-archive":
+        spec = AgentSpec(name="example", model=ModelRef(provider=LOOP.provider, id="example-model"))
+        owned_agent = await store.create(scope, spec, key="seed")
+    native_id = "agent_example" if owned_agent is None else owned_agent.ref.id
+    agent_id = derive_agent_uuid(tenant_id=case.tenant, ma_agent_id=native_id)
+    case = replace(case, subject=replace(case.subject, agent_id=agent_id))
     previous_tool = replace(case, subject=replace(case.subject, tool="other"))
     await previous_tool.answered()
     claimed = await previous_tool.claimed()
-    pending = await case.issue_row("pending", created=4)
+    pending = await case.issue_row("pending", created=4, seconds=21)
     approved = await case.answered("approved", created=5)
-    remove_agent = store.delete if delete else store.archive
-    await remove_agent(scope, agent.ref, key="remove")
-    result = await case.commit(case.claim(), seconds=8)
-    assert result == proofs.Result(proofs.Outcome.REFUSED), "removal must block a later claim"
-    assert (await case.rows())[approved.id] == approved, "the refused claim must leave the approval"
-    assert await proofs.sweep(case.factory, clock=fixed_clock(at(9))) == 0, "recovery must finish"
-    rows = await case.rows()
-    assert rows[claimed.id] == claimed, "recovery must preserve the earlier claim"
-    for unused_approval in (pending, approved):
-        retired = unused_approval.model_copy(update={"status": "retired", "finished_at": at(9)})
-        assert rows[unused_approval.id] == retired, "recovery must retire the unused approval"
 
+    if owned_agent is None:
+        agent = ma_agent(id=native_id, name="example", tenant_id=case.tenant)
+        handler = make_archive_agent_handler(name=agent.name)
 
-async def test_managed_replacement_cannot_inherit_approval(case: Case) -> None:
-    removed_agent_id = derive_agent_uuid(tenant_id=case.tenant, ma_agent_id="agent_old")
-    case = replace(case, subject=replace(case.subject, agent_id=removed_agent_id))
-    approval = await case.answered()
-    router = MARouter()
-    router.add_agent_list(ma_agent(id="agent_new", tenant_id=case.tenant))
-    async with build_fake_anthropic(router.dispatch) as client:
-        result = await case.commit(replace(case.claim(), client=client), seconds=3)
-        assert result.outcome == proofs.Outcome.REFUSED, "the original agent is absent"
-        assert await proofs.sweep(case.factory, clock=fixed_clock(at(4)), client=client) == 0, (
-            "recovery must finish"
+        def archive_request(request: httpx.Request) -> httpx.Response:
+            assert (request.method, request.url.path) == (
+                "POST",
+                "/v1/agents/agent_example/archive",
+            )
+            return handler(request)
+
+        async with build_fake_anthropic(archive_request) as client:
+            await archive_agent(client, native_id, scope=scope, records=case.factory)
+        await forget_archived_agent(
+            case.factory, tenant_id=case.tenant, name=agent.name, agent=agent
         )
-    assert (await case.rows())[approval.id].status == "retired", "recovery must retire the approval"
+    else:
+        remove = store.delete if removal == "owned-delete" else store.archive
+        await remove(scope, owned_agent.ref, key="remove")
+
+    send = AsyncMock(side_effect=AssertionError("approval recovery or claim called a provider"))
+    with patch.object(httpx.AsyncClient, "send", send):
+        yield case, pending, approved, claimed
+    send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "removed_agent", ["owned-archive", "owned-delete", "managed-archive"], indirect=True
+)
+async def test_removed_agent_approval_can_be_claimed_once_for_exact_content(
+    removed_agent: tuple[Case, WriteProofRow, WriteProofRow, WriteProofRow],
+) -> None:
+    case, pending, approved, previous_claim = removed_agent
+    original = {row.id: row for row in (pending, approved, previous_claim)}
+    assert await proofs.sweep(case.factory, clock=fixed_clock(at(8))) == 0
+    assert await case.rows() == original
+
+    replacement = replace(case, subject=replace(case.subject, agent_id=uuid4()))
+    other_run = case.another_run()
+    assert await replacement.commit(replacement.claim(), seconds=9) == proofs.Result(
+        proofs.Outcome.UNCHANGED
+    )
+    assert await other_run.commit(other_run.claim(), seconds=9) == proofs.Result(
+        proofs.Outcome.UNCHANGED
+    )
+    assert await case.commit(
+        case.claim({"person": {"name": "item-b", "n": 1}}), seconds=9
+    ) == proofs.Result(proofs.Outcome.UNCHANGED)
+    assert await case.rows() == original
+
+    claimed = await case.claimed(seconds=10)
+    assert claimed == approved.model_copy(update={"status": "claimed", "claimed_at": at(10)})
+    assert await case.commit(case.claim(), seconds=11) == proofs.Result(proofs.Outcome.WAIT)
+    settled = await case.commit(settlement(claimed, proofs.Success("saved")), seconds=12)
+    assert settled == proofs.Result(
+        proofs.Outcome.SETTLED,
+        claimed.model_copy(
+            update={"status": "done", "finished_at": at(12), "receipt": ProofReceipt(text="saved")}
+        ),
+    )
+    assert await case.commit(case.claim(), seconds=13) == proofs.Result(proofs.Outcome.UNCHANGED)
+    assert (await case.rows())[previous_claim.id] == previous_claim
+
+
+@pytest.mark.parametrize("removed_agent", ["managed-archive"], indirect=True)
+@pytest.mark.parametrize(
+    ("condition", "outcome", "status"),
+    [
+        ("invalidated", proofs.Outcome.REFUSED, "retired"),
+        ("unknown", proofs.Outcome.PROOF_UNVERIFIED, None),
+        ("stop", proofs.Outcome.UNCHANGED, "retired"),
+        ("expiry", proofs.Outcome.UNCHANGED, "expired"),
+    ],
+)
+async def test_removed_agent_approval_still_requires_authority_before_expiry(
+    removed_agent: tuple[Case, WriteProofRow, WriteProofRow, WriteProofRow],
+    condition: Literal["invalidated", "unknown", "stop", "expiry"],
+    outcome: proofs.Outcome,
+    status: str | None,
+) -> None:
+    case, pending, approved, claimed = removed_agent
+    assert await proofs.sweep(case.factory, clock=fixed_clock(at(8))) == 0
+    assert await case.rows() == {row.id: row for row in (pending, approved, claimed)}
+
+    seconds = 25 if condition == "expiry" else 9
+    claim = case.claim()
+    if condition == "stop":
+        assert await case.commit(
+            proofs.Stop(case.subject.evidence.execution), seconds=seconds
+        ) == proofs.Result(proofs.Outcome.RETIRED)
+    elif condition == "invalidated":
+        invalidated = proofs.Unavailable.INVALIDATED
+        claim = replace(
+            claim, compare=only(invalidated, dict.fromkeys((pending.id, approved.id), invalidated))
+        )
+    elif condition == "unknown":
+        claim = replace(claim, compare=only(LIVE, {}))
+    assert await case.commit(claim, seconds=seconds) == proofs.Result(outcome)
+    rows = await case.rows()
+    assert rows[claimed.id] == claimed
+    for original in (pending, approved):
+        expected = (
+            original
+            if status is None
+            else original.model_copy(update={"status": status, "finished_at": at(seconds)})
+        )
+        assert rows[original.id] == expected

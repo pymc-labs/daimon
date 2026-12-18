@@ -324,7 +324,7 @@ async def test_proof_sweep_propagates_programming_errors(
         ),
         pytest.raises(ProgrammingError, match="bug"),
     ):
-        await _sweep_write_proofs(db_session_factory, MagicMock())
+        await _sweep_write_proofs(db_session_factory)
 
 
 @pytest.mark.parametrize("step", ["tokens", "mapped", "mcp", "close"])
