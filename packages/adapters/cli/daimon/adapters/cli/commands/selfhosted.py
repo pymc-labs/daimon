@@ -407,7 +407,15 @@ def selfhosted_init_command(
                 raise typer.BadParameter("The harness offers no usable model.")
             _member(default_model, rows, "--default-model")
             _member(side_call_model, rows, "--side-call-model")
-            chosen = default_model or (next(iter(rows)) if len(rows) == 1 else None)
+            # A rerun keeps what an earlier run saved for each flag left out.
+            saved = existing.default_model if existing is not None else None
+            kept_side = existing.side_call_model if existing is not None else None
+            side_model = side_call_model or (kept_side if kept_side in rows else None)
+            chosen = (
+                default_model
+                or (saved if saved in rows else None)
+                or (next(iter(rows)) if len(rows) == 1 else None)
+            )
             if chosen is None:
                 raise typer.BadParameter(
                     f"The harness offers {len(rows)} models; pass one as <provider>/<model>.",
@@ -438,7 +446,7 @@ def selfhosted_init_command(
                     "harness_origin": harness_origin(harness.harness_url),
                     "auth_ref": auth_ref,
                     "default_model": chosen,
-                    "side_call_model": side_call_model,
+                    "side_call_model": side_model,
                     "infrastructure_usd": kept.infrastructure_usd
                     if infrastructure is None
                     else infrastructure,

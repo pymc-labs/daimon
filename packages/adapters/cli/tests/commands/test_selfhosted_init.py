@@ -202,6 +202,17 @@ def test_init_with_no_team_says_to_add_the_bot_first(cli_db, harness):
     assert harness.calls == []
 
 
+def test_a_rerun_without_model_flags_keeps_the_saved_models(cli_db, harness):
+    (tenant,) = _seed_tenants(cli_db, 1)
+    runner = CliRunner()
+    first = runner.invoke(app, _args("--default-model", ASTRA, "--side-call-model", FLASH))
+    assert first.exit_code == 0, first.output
+    again = runner.invoke(app, _args())
+    assert again.exit_code == 0, again.output
+    setup, _ = _stored(cli_db, tenant)
+    assert setup is not None and (setup.default_model, setup.side_call_model) == (ASTRA, FLASH)
+
+
 def test_init_refuses_a_default_model_the_harness_does_not_offer(cli_db, harness):
     (tenant,) = _seed_tenants(cli_db, 1)
     result = CliRunner().invoke(app, _args("--default-model", "openrouter/none/missing"))
