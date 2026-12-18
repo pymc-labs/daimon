@@ -70,6 +70,10 @@ _LINES: Final[dict[str, tuple[str, RefusalAction | None]]] = {
     "no_previous_revision": ("There's no earlier setting to go back to.", None),
     "preview_unavailable": ("The preview couldn't be built. Try again.", "fresh_preview"),
     "revision_busy": ("Another change is in progress. Retry in a moment.", None),
+    "model_list_invalid": (
+        "That model list isn't valid. Use model ids, with * for any part.",
+        None,
+    ),
 }
 
 #: Reasons that name the provider, or depend on who asks, or on a detail.
