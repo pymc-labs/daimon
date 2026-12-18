@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict, dataclass, replace
@@ -19,6 +20,7 @@ from daimon_harness.relay import (
     ModelRelay,
     Usage,
     forward,
+    input_estimate,
     meter,
     provider_auth,
     with_extras,
@@ -928,3 +930,13 @@ def test_a_request_without_a_bound_marker_from_the_person_keeps_its_bytes(
 async def test_only_a_chat_request_carries_a_clip(style: ApiStyle) -> None:
     sent: dict[str, JsonValue] = {"model": "m", "input": [{"role": "user", "content": MARKER}]}
     assert await sent_upstream(style, sent, {"videos": {MARKER: CLIP}}) == sent  # pyright: ignore[reportArgumentType]
+
+
+def test_an_attached_clip_is_estimated_by_its_length_not_as_an_image() -> None:
+    """Ten seconds of a 1 Mbit/s clip at about 300 tokens a second, beside the text."""
+    clip = Video("video/mp4", base64.b64encode(b"\x01" * 1_250_000).decode(), 1_250_000)
+    body = json.dumps({"messages": [{"role": "user", "content": f"see {MARKER}"}]}).encode()
+    sent = with_videos(body, {MARKER: clip})
+    assert input_estimate(sent) - input_estimate(body) in range(3000, 3030), (
+        "3000 and the parts around it"
+    )

@@ -484,6 +484,12 @@ lookups: dict[str, asyncio.Task[None]] = {}
 BYTES_PER_TOKEN = 4
 IMAGE_TOKENS = 1600
 BASE64_RUN = re.compile(rb"[A-Za-z0-9+/]{1024,}={0,2}")
+# A clip (`with_videos`) counts by its length, read from its size: video models take about 300
+# tokens a second (Gemini's documented rate at default resolution), and a shared clip runs at
+# about 1 Mbit/s, 125,000 bytes a second.
+VIDEO_TOKENS_PER_SECOND = 300
+VIDEO_BYTES_PER_SECOND = 125_000
+VIDEO_URL = re.compile(rb"data:video/[\w.+-]+;base64,([A-Za-z0-9+/]*={0,2})")
 # The fields of a stream event that carry what the model generated.
 GENERATED = frozenset(
     {
@@ -525,8 +531,10 @@ def tokens(size: int) -> int:
 
 def input_estimate(body: bytes) -> int:
     """The tokens a request body sends, estimated from its size."""
-    rest, images = BASE64_RUN.subn(b"", body)
-    return tokens(len(rest)) + images * IMAGE_TOKENS
+    clips = sum(len(m.group(1)) * 3 // 4 for m in VIDEO_URL.finditer(body))
+    rest, images = BASE64_RUN.subn(b"", VIDEO_URL.sub(b"", body))
+    watched = -(-VIDEO_TOKENS_PER_SECOND * clips // VIDEO_BYTES_PER_SECOND)
+    return tokens(len(rest)) + images * IMAGE_TOKENS + watched
 
 
 def generated(value: object, name: str = "") -> int:
