@@ -37,6 +37,7 @@ from uuid import uuid4
 import httpx
 from aiohttp import web
 from mux.drivers.selfhosted.wire import EventType
+from openai import APIStatusError
 from pydantic import JsonValue
 
 from .errors import HarnessError
@@ -703,6 +704,24 @@ def unseen_ending(
         ("error", error),
         ("usage", usage_record(request_id, str(started.get("model")), estimate)),
     ]
+
+
+def failed_ending(
+    started: Mapping[str, JsonValue], exc: BaseException, message: str
+) -> list[tuple[Literal["error", "usage"], dict[str, JsonValue]]]:
+    """How a request that raised is closed, as `forward` closes one: a zero `usage` when the
+    provider refused it (an error status) or never received it (no connection), else as
+    `unseen_ending` (a timeout, a cancel, a failure mid-answer)."""
+    cause: BaseException | None = exc
+    while cause is not None:
+        if isinstance(
+            cause,
+            APIStatusError | httpx.HTTPStatusError | httpx.ConnectError | httpx.ConnectTimeout,
+        ):
+            request_id, model = str(started.get("request_id")), str(started.get("model"))
+            return [("usage", usage_record(request_id, model, REFUSED))]
+        cause = cause.__cause__
+    return unseen_ending(started, message)
 
 
 async def report_late(

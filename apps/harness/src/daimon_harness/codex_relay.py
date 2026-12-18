@@ -22,7 +22,7 @@ from pydantic import JsonValue
 
 from .errors import HarnessError
 from .providers import upstream_model
-from .relay import input_estimate, unseen_ending, usage_data
+from .relay import failed_ending, input_estimate, usage_data
 from .runtime import TurnContext
 
 
@@ -358,7 +358,7 @@ class ResponsesRelay:
                 await downstream.write_eof()
         except (Exception, asyncio.CancelledError) as exc:
             if not reported:
-                first, *rest = unseen_ending(started, "Model request ended without usage")
+                first, *rest = failed_ending(started, exc, "Model request ended without usage")
                 await self.observation(*first, *rest)
             self.failure = (
                 exc

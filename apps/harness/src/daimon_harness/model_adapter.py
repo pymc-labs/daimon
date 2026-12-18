@@ -37,7 +37,7 @@ from .identity import AsyncIdentity, CapturedIdentity
 from .isolation import validate_credential_sources
 from .outputs import outputs_note
 from .providers import upstream_model
-from .relay import input_estimate, unseen_ending
+from .relay import failed_ending, input_estimate, unseen_ending
 from .runtime import TurnContext
 from .tools import HarnessTool, harness_tools
 
@@ -183,7 +183,7 @@ class MeteredResponsesModel(OpenAIResponsesModel):
                 prompt=prompt,
             )
         except (Exception, asyncio.CancelledError) as exc:
-            for kind, data in unseen_ending(started, "Model request ended without usage"):
+            for kind, data in failed_ending(started, exc, "Model request ended without usage"):
                 await self.context.emit(kind, data)
             if isinstance(exc, asyncio.CancelledError):
                 raise

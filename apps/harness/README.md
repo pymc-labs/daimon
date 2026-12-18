@@ -165,9 +165,9 @@ Its generated request ID is reused by exactly one measured usage or
 which only a late usage (below) may follow.
 The driver can hold unmatched starts as unknown usage if the process crashes.
 Successful model responses must include usage; one event is recorded immediately
-per response. Missing usage fails the turn with `usage_missing`. A request that
-never connected is a zero usage. A failed or cancelled request with no
-measurement emits `usage_unavailable` with its request identifier, its generation
+per response. Missing usage fails the turn with `usage_missing`. A request the provider
+refused (an error status) or never received is a zero usage, on every loop. A
+timed-out, cut or cancelled request with no measurement emits `usage_unavailable` with its request identifier, its generation
 and an estimate from the bytes sent and received. When its provider has a usage
 lookup (OpenRouter's `/generation`), the relay asks it for up to 45 seconds and
 records the measured usage under the same request ID, after `turn_ended` if the

@@ -185,9 +185,19 @@ async def test_live_azure_responses(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert [data["message_id"] for data in deltas] == [data["message_id"] for data in messages]
 
 
-@pytest.mark.parametrize("failure", ["http", "missing_usage", "cancelled"])
-async def test_sdk_unmeasured_request_ends_as_an_estimate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+@pytest.mark.parametrize(
+    ("failure", "estimated"),
+    [
+        ("refused", False),
+        ("unsent", False),
+        ("timeout", True),
+        ("cut", True),
+        ("missing_usage", True),
+        ("cancelled", True),
+    ],
+)
+async def test_sdk_request_refused_or_never_sent_bills_nothing_else_its_estimate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, estimated: bool
 ) -> None:
     import asyncio
 
@@ -202,9 +212,15 @@ async def test_sdk_unmeasured_request_ends_as_an_estimate(
         started.set()
         if failure == "cancelled":
             await asyncio.Event().wait()
-        if failure == "http":
+        if failure in {"unsent", "timeout", "cut"}:
+            raise {
+                "unsent": httpx.ConnectError,
+                "timeout": httpx.ReadTimeout,
+                "cut": httpx.RemoteProtocolError,
+            }[failure]("upstream", request=request)
+        if failure == "refused":
             return httpx.Response(
-                500,
+                429,
                 headers={"x-request-id": "failed-request"},
                 json={"error": {"message": "private-error", "type": "server_error"}},
             )
@@ -257,13 +273,20 @@ async def test_sdk_unmeasured_request_ends_as_an_estimate(
         with pytest.raises(HarnessError):
             await task
     assert calls == 1
-    usages = [data for kind, data in events if kind == "usage"]
-    assert [data.get("estimated") for data in usages] == [True], "it ends as an estimate"
-    error = next(data for kind, data in events if kind == "error")
-    assert error["kind"] == "usage_unavailable"
     start = next(data for kind, data in events if kind == "model_request_started")
-    assert start["request_id"] == error["request_id"]
-    assert error["request_id"]
+    usages = [data for kind, data in events if kind == "usage"]
+    assert [data["request_id"] for data in usages] == [start["request_id"]], "billed once"
+    errors = [data for kind, data in events if kind == "error"]
+    if estimated:
+        assert usages[0]["estimated"] is True, "a request sent and never reported is estimated"
+        assert usages[0]["input_tokens"] == start["estimated_input_tokens"]
+        assert [(e["kind"], e["request_id"]) for e in errors] == [
+            ("usage_unavailable", start["request_id"])
+        ], "it is closed as unreported first"
+    else:
+        assert usages[0]["cost_usd"] == "0", "a refused or unsent request bills nothing"
+        assert usages[0]["input_tokens"] == 0 and "estimated" not in usages[0], usages[0]
+        assert not errors, "a refused request is no unreported request"
     assert "private-error" not in str(events)
 
 

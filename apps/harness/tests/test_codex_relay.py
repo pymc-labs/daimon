@@ -90,12 +90,40 @@ async def test_unregistered_native_call_refused_but_measured(tmp_path):
     assert "exec_command" not in response.text
 
 
-async def test_http_failure_is_one_unknown_observation(tmp_path):
-    relay, events, response = await exercise(tmp_path, lambda _: httpx.Response(401))
-    assert response.status_code == 502
-    assert [kind for kind, _ in events] == ["model_request_started", "error", "usage"]
-    assert events[1][1]["kind"] == "usage_unavailable" and events[-1][1]["estimated"] is True
-    assert relay.failure is not None
+@pytest.mark.parametrize(
+    ("failure", "estimated"),
+    [("refused", False), ("unsent", False), ("timeout", True), ("cut", True)],
+)
+async def test_request_refused_or_never_sent_bills_nothing_else_its_estimate(
+    tmp_path, failure, estimated
+):
+    def respond(request):
+        if failure == "refused":
+            return httpx.Response(429, json={"error": {"message": "slow down"}})
+        if failure == "cut":
+            delta = {"type": "response.output_text.delta", "output_index": 0, "delta": "par"}
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=b"data: " + json.dumps(delta).encode() + b"\n\n",
+            )
+        error = httpx.ConnectError if failure == "unsent" else httpx.ReadTimeout
+        raise error("upstream", request=request)
+
+    relay, events, response = await exercise(tmp_path, respond)
+    assert relay.failure is not None and response.status_code in {200, 502}
+    start = events[0][1]
+    usages = [data for kind, data in events if kind == "usage"]
+    errors = [data for kind, data in events if kind == "error"]
+    assert [data["request_id"] for data in usages] == [start["request_id"]], "billed once"
+    if estimated:
+        assert usages[0]["estimated"] is True, "a request sent and never reported is estimated"
+        assert usages[0]["input_tokens"] == start["estimated_input_tokens"]
+        assert [data["kind"] for data in errors] == ["usage_unavailable"]
+    else:
+        assert usages[0]["cost_usd"] == "0", "a refused or unsent request bills nothing"
+        assert usages[0]["input_tokens"] == 0 and "estimated" not in usages[0], usages[0]
+        assert not errors, "a refused request is no unreported request"
 
 
 async def test_durability_failure_prevents_model_io(tmp_path):
