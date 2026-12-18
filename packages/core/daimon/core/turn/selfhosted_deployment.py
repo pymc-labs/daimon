@@ -624,50 +624,26 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         return history_floors[key]
 
     async def reconcile_receipts(session_id: str, raw: JsonValue) -> None:
-        from daimon.core.stores.selfhosted_usage import advance_replay_cursor
+        from daimon.core.selfhosted_usage import replay_usage
         from mux.drivers.selfhosted import wire
-        from mux.drivers.selfhosted.normalize import usage
 
         binding_id = await replay_binding(session_id)
         if binding_id is None:
             return
         after = await receipt_cursor(session_id)
-        native = ResourceRef(
-            id=session_id,
-            kind="session",
-            provider="selfhosted",
-            account_scope_id=scope.tenant_id,
-            tenant_id=scope.tenant_id,
-            account_id=turn_scope.account_id,
-        )
-        receipts: dict[str, UsageObservation] = {}
         events = wire.EventsResponse.model_validate(raw).events
-        for event in events:
-            if event.session_id != session_id:
-                raise ScopeViolation(session_id, "foreign usage replay")
-            if event.seq <= after:
-                continue
-            if event.type == "turn_ended":
-                ended_turns.add(event.turn_id)
-            if event.type in ("usage", "model_request_started") or (
-                event.type == "error"
-                and event.data.get("kind") in ("usage_missing", "usage_unavailable")
-            ):
-                value = usage(event, native)
-                prior = receipts.get(value.id)
-                if prior is None or prior.revision < value.revision:
-                    receipts[value.id] = value
-        # Include earlier turns: a deadline can end the host reader before the
-        # harness durably reports usage. The original admission survives restart.
-        for value in receipts.values():
-            await record(value, binding_id)
-        cursor = max((event.seq for event in events), default=after)
-        if cursor > after:
-            async with request.deps.sessionmaker() as db, db.begin():
-                await advance_replay_cursor(
-                    db, tenant_id=request.tenant_id, binding_id=binding_id, seq=cursor
-                )
-            receipt_cursors[session_id] = cursor
+        receipt_cursors[session_id] = await replay_usage(
+            request.deps.sessionmaker,
+            tenant_id=request.tenant_id,
+            binding_id=binding_id,
+            native=session_ref(session_id),
+            events=events,
+            after=after,
+            record=lambda value: record(value, binding_id),
+        )
+        ended_turns.update(
+            event.turn_id for event in events if event.seq > after and event.type == "turn_ended"
+        )
 
     def transport(configured: ConfigRevision, authorized: Scope) -> ConfiguredTransport:
         check(configured, authorized)

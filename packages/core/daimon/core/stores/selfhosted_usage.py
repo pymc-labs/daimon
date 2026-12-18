@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -26,9 +27,10 @@ from mux.errors import ScopeViolation
 from mux.state.operations import OperationRecord
 from mux.state.usage_ledger import AppliedUsage, OutboxRow
 from pydantic import JsonValue
-from sqlalchemy import select, text, update
+from sqlalchemy import and_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 
 def context_key(kind: str, binding_id: str, identity: str) -> str:
@@ -345,3 +347,69 @@ async def advance_replay_cursor(
         )
         .values(record=record.model_copy(update={"result": {"seq": seq}}).model_dump(mode="json"))
     )
+
+
+@dataclass(frozen=True)
+class AwaitedUsage:
+    """A self-hosted binding's newest request whose usage is still unknown."""
+
+    tenant_id: uuid.UUID
+    row: OutboxRow
+    platform_user_id: str | None
+    channel_id: str | None
+
+
+async def awaited_usage(
+    session: AsyncSession, *, seen_since: datetime, limit: int
+) -> list[AwaitedUsage]:
+    """One per self-hosted binding with a request seen since `seen_since` whose newest
+    revision is still unknown and unbilled: its newest such request, newest first."""
+    newer = aliased(AccountingOutbox)
+    superseded = (
+        select(newer.revision)
+        .where(
+            newer.binding_id == AccountingOutbox.binding_id,
+            newer.observation_id == AccountingOutbox.observation_id,
+            newer.revision > AccountingOutbox.revision,
+        )
+        .exists()
+    )
+    seen = UsageObservation.observed_at
+    newest = (
+        select(
+            AccountingOutbox.tenant_id,
+            AccountingOutbox.row,
+            AccountingOutbox.platform_user_id,
+            AccountingOutbox.channel_id,
+            seen.label("seen_at"),
+        )
+        .join(
+            UsageObservation,
+            and_(
+                UsageObservation.tenant_id == AccountingOutbox.tenant_id,
+                UsageObservation.binding_id == AccountingOutbox.binding_id,
+                UsageObservation.observation_id == AccountingOutbox.observation_id,
+                UsageObservation.revision == AccountingOutbox.revision,
+            ),
+        )
+        .where(
+            UsageObservation.provider == "selfhosted",
+            seen >= seen_since,
+            AccountingOutbox.applied_at.is_(None),
+            AccountingOutbox.row["observation"]["completeness"].astext == "unknown",
+            ~superseded,
+        )
+        .distinct(AccountingOutbox.binding_id)
+        .order_by(AccountingOutbox.binding_id, seen.desc())
+        .subquery()
+    )
+    rows = await session.execute(select(newest).order_by(newest.c.seen_at.desc()).limit(limit))
+    return [
+        AwaitedUsage(
+            tenant_id=found.tenant_id,
+            row=OutboxRow.model_validate(found.row),
+            platform_user_id=found.platform_user_id,
+            channel_id=found.channel_id,
+        )
+        for found in rows
+    ]

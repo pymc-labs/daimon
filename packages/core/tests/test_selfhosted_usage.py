@@ -878,3 +878,144 @@ async def test_bad_row_is_flagged_without_hiding_other_pending_rows(sessions):
     assert len(page.rows) == 2 and page.invalid_rows == 1
     assert {row.reason for row in page.rows} == {"invalid_observation", "usage_unknown"}
     assert next(row for row in page.rows if row.reason == "invalid_observation").session_id is None
+
+
+def _harness_event(seq, type_, data):
+    return {
+        "seq": seq,
+        "session_id": "session",
+        "turn_id": "turn-a",
+        "at": NOW.isoformat(),
+        "type": type_,
+        "data": data,
+    }
+
+
+HARNESS_EVENTS = [
+    _harness_event(1, "model_request_started", {"request_id": "r1", "model": "underlying-model"}),
+    _harness_event(2, "turn_ended", {"outcome": "interrupted"}),
+    # Reported some seconds after the turn ended, once nobody reads the session.
+    _harness_event(
+        3,
+        "usage",
+        {
+            "request_id": "r1",
+            "model": "underlying-model",
+            "input_tokens": 1000,
+            "cached_input_tokens": 200,
+            "output_tokens": 100,
+            "reasoning_tokens": 60,
+        },
+    ),
+]
+
+
+async def _replay(sessions, events, *, after, person):
+    from daimon.core.selfhosted_usage import replay_usage
+    from mux.drivers.selfhosted import wire
+
+    async def record_one(value):
+        return await record(
+            sessions, value, admission_key="selfhosted:turn:turn-a", platform_user_id=person
+        )
+
+    return await replay_usage(
+        sessions,
+        tenant_id=TENANT,
+        binding_id="selfhosted-binding",
+        native=observation().session,
+        events=[wire.Event.model_validate(event) for event in events],
+        after=after,
+        record=record_one,
+    )
+
+
+CUT = _harness_event(
+    1,
+    "error",
+    {"kind": "usage_unavailable", "message": "cut", "retryable": False, "request_id": "r1"},
+)
+
+
+@pytest.mark.parametrize("first", [HARNESS_EVENTS[0], CUT], ids=["started", "cut"])
+async def test_the_scheduler_bills_usage_the_harness_reported_after_its_turn(
+    sessions, monkeypatch, first
+):
+    """A reply's reader stopped after the request started, or after the harness said a cut
+    stream's usage was unavailable; nobody writes there again. The scheduler reads the
+    session past its cursor and bills the reply's person once, and a turn reading the same
+    events later neither bills again nor moves the cursor back."""
+    events = [first, *HARNESS_EVENTS[1:]]
+    from types import SimpleNamespace
+
+    from daimon.core import selfhosted_models
+    from daimon.core.selfhosted_usage import ChargedTo
+    from daimon.core.stores import selfhosted_catalog
+    from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+
+    await admit_selfhosted_usage(
+        sessionmaker=sessions,
+        tenant_id=TENANT,
+        binding_id="selfhosted-binding",
+        session_ref=observation().session,
+        admission_key="selfhosted:turn:turn-a",
+        tariff=TARIFF,
+        charged_to=ChargedTo(platform_user_id="person-a", channel_id="channel", agent_id="agent"),
+    )
+    assert await _replay(sessions, events[:1], after=0, person="person-a") == 1
+    reads = []
+
+    class Harness:
+        async def request(self, method, path, *, session_id, after_seq, **_):
+            reads.append((method, path, after_seq))
+            return {"events": [e for e in events if e["seq"] > after_seq], "complete": True}
+
+    async def transport(*_):
+        return Harness()
+
+    async def setup(*_, **__):
+        return SimpleNamespace(infrastructure_usd=Decimal(0))
+
+    monkeypatch.setattr(selfhosted_models, "harness_transport", transport)
+    monkeypatch.setattr(selfhosted_catalog, "get_setup", setup)
+    rereads = SelfhostedRereads()
+    run = rereads.run
+    assert await run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(seconds=30)) == 0
+    assert reads == [], "the reply's own reads come first"
+    assert await run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(minutes=2)) == 1
+    assert reads == [("GET", "/v0/sessions/session/events?after_seq=1", 1)]
+    assert await balance(sessions) == Decimal("-0.004050")
+    assert await pending(sessions) == []
+    async with sessions() as db:
+        rows = await usage_events.list_for_tenant(db, tenant_id=TENANT)
+        cursor = await contexts.replay_cursor(db, tenant_id=TENANT, binding_id="selfhosted-binding")
+    assert [row.platform_user_id for row in rows] == ["person-a"] and cursor == 3
+    # A turn that read from the old cursor records nothing twice, and the cursor stays.
+    assert await _replay(sessions, events[:2], after=0, person="person-b") == 2
+    async with sessions() as db:
+        cursor = await contexts.replay_cursor(db, tenant_id=TENANT, binding_id="selfhosted-binding")
+    assert cursor == 3 and await balance(sessions) == Decimal("-0.004050")
+    assert await run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(hours=1)) == 0
+
+
+async def test_the_scheduler_gives_up_on_unreported_usage_after_a_day(sessions, monkeypatch):
+    from daimon.core.turn import selfhosted_late_usage
+    from structlog.testing import capture_logs
+
+    assert await _replay(sessions, HARNESS_EVENTS[:1], after=0, person="person-a") == 1
+    tried = []
+
+    async def reread(*args, **_):
+        tried.append(args)
+        return True
+
+    monkeypatch.setattr(selfhosted_late_usage, "reread", reread)
+    rereads = selfhosted_late_usage.SelfhostedRereads()
+    with capture_logs() as logs:
+        for hours in (25, 26):
+            now = NOW + timedelta(hours=hours)
+            assert await rereads.run(sessions, markup=Decimal(1), now=now) == 0
+    assert tried == [], "never read once given up"
+    gave_up = [log for log in logs if log["event"] == "selfhosted_late_usage.gave_up"]
+    assert len(gave_up) == 1, "logged once"
+    assert len(await pending(sessions)) == 1, "left pending, never dropped"

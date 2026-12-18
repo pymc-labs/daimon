@@ -414,10 +414,11 @@ async def _build_fire(
 async def _drain_pending_usage(
     sm: async_sessionmaker[AsyncSession], *, markup: Decimal, openai_project: str | None
 ) -> None:
-    """Re-read late OpenAI usage, then settle pending usage of profiles with no
-    infrastructure charge; failures retry on the next scheduler tick (an applied row
-    is never applied twice)."""
+    """Re-read late OpenAI and self-hosted usage, then settle pending usage of profiles
+    with no infrastructure charge; failures retry on the next scheduler tick (an applied
+    row is never applied twice)."""
     from daimon.core.turn.openai_late_usage import DURABLE_REREADS
+    from daimon.core.turn.selfhosted_late_usage import SELFHOSTED_REREADS
     from daimon.core.usage_outbox_drain import drain_pending_usage
 
     try:
@@ -426,6 +427,10 @@ async def _drain_pending_usage(
         )
     except Exception:
         log.exception("scheduler.late_usage_reread.failed")
+    try:
+        await SELFHOSTED_REREADS.run(sm, markup=markup, now=datetime.now(UTC))
+    except Exception:
+        log.exception("scheduler.selfhosted_usage_reread.failed")
     try:
         await drain_pending_usage(sm, markup=markup)
     except Exception:

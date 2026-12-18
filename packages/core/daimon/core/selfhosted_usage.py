@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -16,12 +17,14 @@ from daimon.core.stores.domain import PriceSource
 from mux.contracts.ids import ModelRef, ResourceRef
 from mux.contracts.usage import UsageObservation
 from mux.drivers.selfhosted import ModelAbilities
+from mux.errors import ScopeViolation
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.core.selfhosted_models import OfferedModel
     from daimon.core.stores.domain import SelfHostedSetupRow
+    from mux.drivers.selfhosted import wire
 
 log = structlog.get_logger(__name__)
 
@@ -505,3 +508,46 @@ async def record_selfhosted_usage(
             infrastructure_usd=infrastructure_usd,
         )
     return settled
+
+
+async def replay_usage(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    binding_id: str,
+    native: ResourceRef,
+    events: Sequence[wire.Event],
+    after: int,
+    record: Callable[[UsageObservation], Awaitable[object]],
+) -> int:
+    """Record the newest usage of each request in `events` past `after`, then advance the
+    binding's replay cursor to the last event; the cursor reached.
+
+    Earlier turns' usage is included: a reader can stop before the harness reports it.
+    Two readers of one session record each revision once, and the cursor never moves back.
+    """
+    from mux.drivers.selfhosted.normalize import usage
+
+    receipts: dict[str, UsageObservation] = {}
+    for event in events:
+        if event.session_id != native.id:
+            raise ScopeViolation(native.id, "foreign usage replay")
+        if event.seq <= after:
+            continue
+        if event.type in ("usage", "model_request_started") or (
+            event.type == "error"
+            and event.data.get("kind") in ("usage_missing", "usage_unavailable")
+        ):
+            value = usage(event, native)
+            prior = receipts.get(value.id)
+            if prior is None or prior.revision < value.revision:
+                receipts[value.id] = value
+    for value in receipts.values():
+        await record(value)
+    cursor = max((event.seq for event in events), default=after)
+    if cursor > after:
+        async with sessionmaker() as db, db.begin():
+            await contexts.advance_replay_cursor(
+                db, tenant_id=tenant_id, binding_id=binding_id, seq=cursor
+            )
+    return cursor
