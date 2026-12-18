@@ -113,7 +113,7 @@ class FakeModelServer:
             return
         headers = {k.decode().lower(): v.decode() for k, v in scope["headers"]}
         conversation = self._conversation(headers, body)
-        step = self.book.next_step(conversation)
+        step = self.book.next_step(conversation, json.dumps(body, sort_keys=True))
         stream = bool(body.get("stream"))
         self.book.requests.append(
             RecordedRequest(

@@ -48,11 +48,15 @@ class ToolCall(BaseModel):
 
 
 class Reply(BaseModel):
-    """A successful model response: optional text, then optional tool calls."""
+    """A successful model response: optional text, then optional tool calls.
+
+    With ``when`` set it answers the first request whose body contains that text, in
+    whatever order requests come, such as parallel workers each sent its own task."""
 
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["reply"] = "reply"
+    when: str | None = None
     text: str = ""
     tool_calls: list[ToolCall] = Field(default_factory=list[ToolCall])
     usage: Usage = Field(default_factory=Usage)
@@ -65,6 +69,7 @@ class Fail(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["fail"] = "fail"
+    when: str | None = None
     status: int = Field(default=500, ge=400, le=599)
     message: str = "scripted failure"
     error_type: str | None = None
@@ -75,8 +80,10 @@ class Fail(BaseModel):
 Step = Annotated[Reply | Fail, Field(discriminator="kind")]
 
 
-def say(text: str, *, usage: Usage | None = None, delay_s: float = 0) -> Reply:
-    return Reply(text=text, usage=usage or Usage(), delay_s=delay_s)
+def say(
+    text: str, *, usage: Usage | None = None, delay_s: float = 0, when: str | None = None
+) -> Reply:
+    return Reply(text=text, usage=usage or Usage(), delay_s=delay_s, when=when)
 
 
 def call_tool(
@@ -205,9 +212,14 @@ class ScriptBook:
     def has(self, conversation: str) -> bool:
         return conversation in self._queues
 
-    def next_step(self, conversation: str) -> Step | None:
-        queue = self._queues.get(conversation)
-        return queue.popleft() if queue else None
+    def next_step(self, conversation: str, text: str = "") -> Step | None:
+        """The first step whose ``when`` is in ``text``, else the first without one."""
+        queue = self._queues.get(conversation, deque[Step]())
+        chosen = next((step for step in queue if step.when and step.when in text), None)
+        chosen = chosen or next((step for step in queue if not step.when), None)
+        if chosen is not None:
+            queue.remove(chosen)
+        return chosen
 
     def remaining(self, conversation: str = DEFAULT_CONVERSATION) -> int:
         return len(self._queues.get(conversation, ()))

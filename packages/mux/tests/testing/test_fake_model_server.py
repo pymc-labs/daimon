@@ -256,6 +256,17 @@ async def test_conversations_select_script_by_header_or_model(
     assert [r.conversation for r in server.requests] == ["model-a", "named", "default"]
 
 
+async def test_a_step_with_when_answers_the_request_that_names_it(
+    server: FakeModelServer, http: httpx.AsyncClient
+) -> None:
+    server.script([say("for b", when="task b"), say("plain"), say("for a", when="task a")])
+    texts = []
+    for prompt in ("task a", "no task", "task b"):
+        response = await http.post("/v1/responses", json={"model": "m", "input": prompt})
+        texts.append(response.json()["output"][0]["content"][0]["text"])
+    assert texts == ["for a", "plain", "for b"]
+
+
 async def test_exhausted_script_fails_loudly_and_is_recorded(
     server: FakeModelServer, http: httpx.AsyncClient
 ) -> None:

@@ -18,7 +18,7 @@ from mux.drivers.selfhosted.wire import (
     TurnRequest,
 )
 
-from ..fake_model_server import Usage, call_tool, say
+from ..fake_model_server import Step, Usage, call_tool, say
 from .cases_input import output_of
 from .target import CaseContext, SkipCase, check, text_of, tool_result
 
@@ -37,11 +37,13 @@ def ended_data(events: list[Event]) -> dict[str, JsonValue]:
 
 
 async def start_slow_turn(
-    ctx: CaseContext, seconds: int, *, open_events: bool = False
+    ctx: CaseContext, seconds: int, *more: Step, open_events: bool = False
 ) -> TurnRequest:
-    """A turn whose first step is a bash call that runs for ``seconds``; steering lands in it."""
+    """A turn whose first step is a bash call that runs for ``seconds``, then ``more``, then a
+    reply; steering lands in the first call."""
     ctx.script(
         call_tool(ctx.tool("bash"), {"command": f"sleep {seconds}"}, call_id="slow"),
+        *more,
         say("finished"),
     )
     request = ctx.turn_request("work", open_events=open_events)
@@ -52,21 +54,23 @@ async def start_slow_turn(
 
 
 async def steer(ctx: CaseContext) -> None:
-    """Input sent to a running turn reaches the model on its next request, once."""
+    """Input sent to a running turn reaches the model on its next request, once: that request
+    carries it once, and the one after it only as the history it already is."""
     listed = "open_events" in (await ctx.client.health()).capabilities
     marker = f"STEER-MARKER-{uuid4().hex}"
-    request = await start_slow_turn(ctx, 2, open_events=listed)
+    then = call_tool(ctx.tool("bash"), {"command": "true"}, call_id="then")
+    request = await start_slow_turn(ctx, 2, then, open_events=listed)
     note = steer_of(marker)
     first = await ctx.client.steer(request.turn_id, note)
     check(steer_state(first) in {"queued", "delivered"}, f"unexpected state {first.text}")
     events = await ctx.client.wait_ended(ctx.session_id, request.turn_id)
     check(ended_data(events)["outcome"] == "completed", f"ended {ended_data(events)}")
     requests = ctx.model_requests()
-    check(len(requests) == 2, f"expected two model requests, got {len(requests)}")
-    check(marker not in text_of(requests[0].body), "the input reached the first request")
-    check(marker in text_of(requests[1].body), "the input did not reach the next request")
+    check(len(requests) == 3, f"expected three model requests, got {len(requests)}")
+    seen = [text_of(sent.body).count(marker) for sent in requests]
+    check(seen == [0, 1, 1], f"the input appeared {seen} times in the three requests")
     check(steer_state(await ctx.client.steer(request.turn_id, note)) == "delivered", "state")
-    check(len(ctx.model_requests()) == 2, "a repeated input reached the model")
+    check(len(ctx.model_requests()) == 3, "a repeated input reached the model")
     if listed:
         starts = [e for e in events if e.type == "model_request_started"]
         taken = [e for e in events if e.type == "user_input"]
@@ -78,7 +82,9 @@ async def steer(ctx: CaseContext) -> None:
     check(clash.status_code == 409, f"same id, other body answered {clash.status_code}")
     late = await ctx.client.steer(request.turn_id, steer_of("too late"))
     check(late.status_code == 409, f"a new input after the end answered {late.status_code}")
-    missing = await ctx.client.steer(f"no-such-{uuid4().hex[:6]}", steer_of("nobody"))
+    missing = await ctx.client.steer(
+        f"no-such-{uuid4().hex[:6]}", steer_of("nobody"), session_id=ctx.session_id
+    )
     check(missing.status_code == 404, f"an unknown turn answered {missing.status_code}")
 
 
@@ -186,7 +192,8 @@ async def budget(ctx: CaseContext) -> None:
 
 
 async def workers(ctx: CaseContext) -> None:
-    """``delegate`` runs each task as a worker thread and returns the answers to the main one."""
+    """``delegate`` runs each task as a worker thread, two at once, and returns the answers to
+    the main one. Each worker's answer is scripted by its task, as they may ask in any order."""
     opened = "open_events" in (await ctx.client.health()).capabilities
     first, second = f"ANSWER-ONE-{uuid4().hex[:8]}", f"ANSWER-TWO-{uuid4().hex[:8]}"
     tasks = ["look into the first thing", "look into the second thing"]
@@ -194,11 +201,11 @@ async def workers(ctx: CaseContext) -> None:
     for open_events in (True, False) if opened else (False,):
         ctx.script(
             call_tool(delegate, {"tasks": tasks}, call_id="fan-out"),
-            say(first),
-            say(second),
+            say(first, when=tasks[0]),
+            say(second, when=tasks[1]),
             say("both are in"),
         )
-        request = ctx.turn_request("split it", workers={"max_parallel": 1}, open_events=open_events)
+        request = ctx.turn_request("split it", workers={"max_parallel": 2}, open_events=open_events)
         start = len(ctx.model_requests())
         run = await ctx.run_turn(request)
         check(run.outcome == "completed", f"outcome {run.outcome}")
@@ -208,17 +215,16 @@ async def workers(ctx: CaseContext) -> None:
         answers = output_of(run.events, "fan-out")
         check(first in answers and second in answers, f"delegate result lacks answers: {answers}")
         threads = {e.thread_id for e in run.events if e.thread_id}
-        check(threads == {"w1", "w2"}, f"worker events carry thread ids {threads}")
-        usages = run.of("usage")
-        by_thread = sorted(e.thread_id or "" for e in usages)
-        check(by_thread == ["", "", "w1", "w2"], f"usage by thread {by_thread}")
+        check(len(threads) == 2, f"worker events carry thread ids {threads}")
+        by_thread = sorted(e.thread_id or "" for e in run.of("usage"))
+        check(by_thread == ["", "", *sorted(threads)], f"usage by thread {by_thread}")
         opens = [e for e in run.events if e.type in OPEN_EVENT_TYPES]
         if not open_events:
             check(not opens, f"open events without asking: {[e.type for e in opens]}")
             continue
         started = {str(e.data["thread_id"]): e for e in run.of("thread_started")}
         ended = {str(e.data["thread_id"]): e for e in run.of("thread_ended")}
-        check(set(started) == set(ended) == {"w1", "w2"}, f"threads {sorted(started)}")
+        check(set(started) == set(ended) == threads, f"threads {sorted(started)}")
         check(all(e.data["title"] for e in started.values()), "a worker thread has no title")
         check(all(e.data["outcome"] == "completed" for e in ended.values()), "a worker failed")
 
