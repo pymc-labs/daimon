@@ -762,7 +762,7 @@ class Harness:
                     "ok": True,
                     "protocol": "daimon-harness/0",
                     "version": "test",
-                    "capabilities": ["file_parts", "steer"],
+                    "capabilities": ["file_parts", "steer", "video"],
                 },
             )
         if path.endswith("/events"):

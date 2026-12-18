@@ -413,8 +413,17 @@ class SelfHostedEvents:
             return ModelAbilities()
         return await self._abilities(session, turn_id)
 
-    def _parts(self, message: UserMessage, can: ModelAbilities) -> list[wire.Part]:
-        """The wire parts; one a model cannot read becomes a line of text saying so."""
+    def _parts(
+        self, message: UserMessage, can: ModelAbilities, capabilities: frozenset[str]
+    ) -> list[wire.Part]:
+        """The wire parts; one a model cannot read becomes a line of text saying so.
+
+        A video goes once, as a watch part named as the person's file, which the harness both
+        saves and shows the model: the same clip's plain file part is dropped. A harness that
+        does not list `video` gets the line of text and the plain file part instead.
+        """
+        watch = "video" in can.input and "video" in capabilities
+        watched = {p.data_base64 for p in message.content if watch and isinstance(p, VideoPart)}
         parts: list[wire.Part] = []
         for part in message.content:
             if isinstance(part, TextPart):
@@ -425,11 +434,11 @@ class SelfHostedEvents:
                     if "image" in can.input
                     else _unread("An image", "images")
                 )
-            elif isinstance(part, VideoPart) and "video" not in can.input:
+            elif isinstance(part, VideoPart) and not watch:
                 parts.append(_unread("A video", "videos"))
             elif isinstance(part, VideoPart):
                 subtype = re.sub(r"[^A-Za-z0-9]", "", part.media_type.partition("/")[2])[:16]
-                name = f"video-{len(parts)}.{subtype or 'bin'}"
+                name = part.filename or f"video-{len(parts)}.{subtype or 'bin'}"
                 parts.append(self._file(part.media_type, name, part.data_base64, watch=True))
             elif (
                 isinstance(part, NativePart)
@@ -441,6 +450,8 @@ class SelfHostedEvents:
                 }
                 if not all(isinstance(value, str) for value in fields.values()):
                     raise self._c.unsupported("input_part")
+                if fields["data_base64"] in watched:
+                    continue
                 parts.append(self._file(*cast(tuple[str, str, str], tuple(fields.values()))))
             else:
                 raise self._c.unsupported("input_part")
@@ -495,10 +506,12 @@ class SelfHostedEvents:
             raise ProviderError("conflict", retryable=False, native_code="turn_not_running")
         if expected_turn is not None and expected_turn != turn_id:
             raise ProviderError("conflict", retryable=False, native_code="expected_turn_mismatch")
+        capabilities = await self.capabilities(session)
         body = wire.SteerRequest(
-            input_id=input_id, input=self._parts(message, await self._can(session, turn_id))
+            input_id=input_id,
+            input=self._parts(message, await self._can(session, turn_id), capabilities),
         )
-        if missing := wire.required_capabilities(body) - await self.capabilities(session):
+        if missing := wire.required_capabilities(body) - capabilities:
             raise refusal(body.input, missing)
         receipt = SendReceipt(
             operation_id=key, status="outcome_unknown", input_ids=(input_id,), turn_id=turn_id
@@ -555,7 +568,8 @@ class SelfHostedEvents:
         # The host sends the admitted model; the record's own is only its default.
         model = self._model or agent.spec.model.id
         can = await self._can(session, turn_id)
-        parts = self._parts(message, can)
+        capabilities = await self.capabilities(session)
+        parts = self._parts(message, can, capabilities)
         if self._tools_resolver is not None:
             tools = await self._tools_resolver(scope, agent.spec)
             servers, skills = list(tools.mcp_servers), list(tools.skills)
@@ -612,7 +626,6 @@ class SelfHostedEvents:
             total_bytes += size
         if total_bytes > wire.TURN_SKILLS_MAX_BYTES:
             raise self._c.unsupported("turn_skills_size_limit")
-        capabilities = await self.capabilities(session)
         if effort is not None and not (can.effort and "effort" in capabilities):
             log.info("selfhosted.effort_dropped", extra={"model": model, "effort": effort})
             effort = None

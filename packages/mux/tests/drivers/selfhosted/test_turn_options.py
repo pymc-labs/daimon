@@ -53,6 +53,7 @@ ALL = (
     "cost_limit",
     "command_limit",
     "search_tools",
+    "video",
     "workers",
 )
 MESSAGE = UserMessage(content=(TextPart(text="hello"),))
@@ -350,6 +351,40 @@ async def test_video_is_sent_as_a_file_to_watch_with_a_made_up_name() -> None:
         "watch": True,
     }
     assert "watch" not in body["input"][1], "a file to save keeps the bytes an older harness reads"
+
+
+CLIP = VideoPart(media_type="video/mp4", data_base64=VIDEO.data_base64, filename="clip.mp4")
+SAVED = NativePart(
+    namespace=FILE_NAMESPACE,
+    version=1,
+    payload={"media_type": "video/mp4", "filename": "clip.mp4", "data_base64": CLIP.data_base64},
+)
+
+
+async def test_a_watched_clip_travels_once_under_the_persons_file_name() -> None:
+    """The harness saves a watch part as the file, so the plain part with its bytes is dropped."""
+    body = await send(ALL, message=UserMessage(content=(CLIP, SAVED, PDF)))
+    assert body is not None
+    assert [(p["filename"], p.get("watch", False)) for p in body["input"]] == [
+        ("clip.mp4", True),
+        ("report.pdf", False),
+    ]
+
+
+async def test_a_harness_without_video_gets_the_line_and_the_saved_file() -> None:
+    """An older harness never fails a reply over a clip: it gets the line and saves the file."""
+    listed = tuple(name for name in ALL if name != "video")
+    body = await send(listed, message=UserMessage(content=(CLIP, SAVED)))
+    assert body is not None
+    assert body["input"] == [
+        {"type": "text", "text": "A video was attached here. This model can't read videos."},
+        {
+            "type": "file",
+            "media_type": "video/mp4",
+            "filename": "clip.mp4",
+            "data_b64": CLIP.data_base64,
+        },
+    ]
 
 
 async def test_read_only_runs_no_built_in_and_asks_the_host_for_every_server_tool() -> None:

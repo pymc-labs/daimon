@@ -76,6 +76,7 @@ async def test_gemini_gets_the_clip_as_a_video_block_and_a_note() -> None:
             "media_type": "video/mp4",
             "data": base64.standard_b64encode(MP4).decode(),
         },
+        "filename": "clip.mp4",
     }
     assert result.note() == "[attachment] `clip.mp4` also attached as video you can watch directly."
 
@@ -136,6 +137,7 @@ def test_a_host_video_block_becomes_a_neutral_video_part() -> None:
                     {
                         "type": "video",
                         "source": {"type": "base64", "media_type": "video/mp4", "data": data},
+                        "filename": "my_clip.mp4",
                     },  # type: ignore[list-item]
                     {"type": "text", "text": "watch"},
                 ],
@@ -143,7 +145,9 @@ def test_a_host_video_block_becomes_a_neutral_video_part() -> None:
         ]
     )
     assert isinstance(message, UserMessage)
-    assert message.content[0] == VideoPart(media_type="video/mp4", data_base64=data)
+    assert message.content[0] == VideoPart(
+        media_type="video/mp4", data_base64=data, filename="my_clip.mp4"
+    ), "the clip keeps the person's file name"
 
 
 async def test_a_turn_keeps_its_images_and_adds_clips_only_where_they_are_watched() -> None:

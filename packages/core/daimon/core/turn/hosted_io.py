@@ -135,14 +135,14 @@ def _inputs(
                     source = part.get("source")
                     if not isinstance(source, dict) or source.get("type") != "base64":
                         raise UnsupportedCapability(("host_input_image",), profile)
-                    media = ImagePart if part.get("type") == "image" else VideoPart
+                    fields = {
+                        "media_type": source.get("media_type"),
+                        "data_base64": source.get("data"),
+                    }
                     parts.append(
-                        media.model_validate(
-                            {
-                                "media_type": source.get("media_type"),
-                                "data_base64": source.get("data"),
-                            }
-                        )
+                        ImagePart.model_validate(fields)
+                        if part.get("type") == "image"
+                        else VideoPart.model_validate({**fields, "filename": part.get("filename")})
                     )
                 elif part.get("type") == "file":
                     source = part.get("source")

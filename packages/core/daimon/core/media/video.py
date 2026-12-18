@@ -18,7 +18,7 @@ from typing import Literal, TypedDict
 
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
-from daimon.core.media.files import FileBlockParam
+from daimon.core.media.files import FileBlockParam, safe_filename
 from mux.contracts.profile import SUPPORTED
 from mux.profiles import get_profile
 
@@ -54,6 +54,7 @@ class VideoBlockParam(TypedDict):
 
     type: Literal["video"]
     source: VideoSourceParam
+    filename: str  # the shared file's safe name (`safe_filename`)
 
 
 #: A host `user.message` media block: an image any backend takes, a video, or a file for a
@@ -94,13 +95,14 @@ def sniff_video_media_type(data: bytes) -> VideoMediaType | None:
     return None
 
 
-def build_video_block(data: bytes, media_type: VideoMediaType) -> VideoBlockParam:
-    """A base64 video content block for a `user.message` event."""
+def build_video_block(data: bytes, media_type: VideoMediaType, name: str) -> VideoBlockParam:
+    """A base64 video content block for a `user.message` event, named as the shared file."""
     return VideoBlockParam(
         type="video",
         source=VideoSourceParam(
             type="base64", media_type=media_type, data=base64.standard_b64encode(data).decode()
         ),
+        filename=safe_filename(name),
     )
 
 
@@ -158,7 +160,7 @@ async def native_video_blocks(
         media_type = sniff_video_media_type(data)
         if media_type is None:
             continue
-        blocks.append(build_video_block(data, media_type))
+        blocks.append(build_video_block(data, media_type, video.name))
         names.append(video.name)
         budget -= len(data)
     return NativeVideos(tuple(blocks), tuple(names))

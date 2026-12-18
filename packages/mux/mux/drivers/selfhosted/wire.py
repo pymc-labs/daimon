@@ -179,8 +179,8 @@ class FilePart(WireModel):
     media_type: str
     filename: str = Field(pattern=r"^[A-Za-z0-9_ -][A-Za-z0-9._ -]{0,127}$")
     data_b64: str = Field(max_length=base64_length(FILE_PART_MAX_BYTES))
-    # A video for the model to watch with this message only; the person's own file arrives as a
-    # part of its own. Left out while unset, so request bytes stay as an older harness reads them.
+    # A video, saved like any file and also shown to the model with this message (`video`
+    # capability); it travels once. Left out while unset, so other parts keep their bytes.
     watch: bool = Field(default=False, exclude_if=lambda v: not v)
 
     def decoded(self) -> bytes:
@@ -507,6 +507,7 @@ CAPABILITIES = (
     "repositories",
     "search_tools",
     "steer",
+    "video",
     "web_search",
     "workers",
 )
@@ -857,6 +858,8 @@ def required_capabilities(request: TurnRequest | SteerRequest | CompleteRequest)
         isinstance(part, FilePart) for part in request.input
     ):
         needed.add("file_parts")
+        if any(isinstance(part, FilePart) and part.watch for part in request.input):
+            needed.add("video")
     if not isinstance(request, SteerRequest) and "/" in request.model:
         needed.add("providers")
     return frozenset(needed)

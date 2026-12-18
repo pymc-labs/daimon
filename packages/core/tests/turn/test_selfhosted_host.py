@@ -2421,8 +2421,9 @@ async def test_files_and_the_keys_file_reach_the_harness_and_nothing_else(compos
 @pytest.mark.parametrize("composed", ["memory"], indirect=True)
 @pytest.mark.parametrize("watches", [True, False], ids=["video-model", "text-model"])
 async def test_a_shared_video_is_watched_only_by_a_model_that_lists_video(composed, watches):
-    """The admitted model's inputs decide: a video model gets the clip to watch with its
-    message and the note; any other keeps the saved file only, with no bytes read for it."""
+    """The admitted model's inputs decide: a video model gets the clip once, to watch with its
+    message and to save, and the note; any other keeps the saved file only, with no bytes read
+    for it."""
     from types import SimpleNamespace
 
     from daimon.core.media.files import WorkspaceFile, kept
@@ -2430,7 +2431,7 @@ async def test_a_shared_video_is_watched_only_by_a_model_that_lists_video(compos
     from daimon.core.turn.outcomes import drain_outcomes
 
     request, wire, _, _ = composed
-    wire.capabilities += ["file_parts"]
+    wire.capabilities += ["file_parts", "video"]
     inputs = frozenset({"text", "video"} if watches else {"text"})
     request = replace(request, selfhosted=SimpleNamespace(model=SimpleNamespace(input=inputs)))
     clip = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16
@@ -2470,8 +2471,8 @@ async def test_a_shared_video_is_watched_only_by_a_model_that_lists_video(compos
     text = " ".join(part["text"] for part in body["input"] if part["type"] == "text")
     saved = {"type": "file", "media_type": "video/mp4", "filename": "clip.mp4"}
     if watches:
-        assert [part.get("watch", False) for part in files] == [True, False], files
-        assert files[1].items() >= saved.items(), "the person's file is saved as before"
+        assert [part.items() >= saved.items() for part in files] == [True], "it travels once"
+        assert files[0]["watch"] is True, "the harness saves it and shows it to the model"
         assert "`clip.mp4` also attached as video you can watch directly" in text
     else:
         assert [part.items() >= saved.items() for part in files] == [True], files
