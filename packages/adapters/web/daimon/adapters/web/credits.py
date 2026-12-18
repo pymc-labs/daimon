@@ -63,6 +63,11 @@ _REDEEM_WORDS = {
 _NO_AGENT = credit_report.NO_AGENT
 
 
+def _mark() -> bool:
+    """An estimate mark, sent only when set."""
+    return Field(default=False, exclude_if=lambda value: value is False)
+
+
 def _omit_none(value: object) -> bool:
     return value is None
 
@@ -84,6 +89,8 @@ class SpendRow(BaseModel):
     kind: str | None = Field(default=None, exclude_if=_omit_none)
     turns: int
     usd: float
+    estimated: bool = _mark()
+    """Whether `usd` holds an estimate: a request priced before its usage was read."""
 
 
 class Turn(BaseModel):
@@ -93,6 +100,7 @@ class Turn(BaseModel):
     title: str
     platform: str
     usd: float
+    estimated: bool = _mark()
 
 
 class Mine(BaseModel):
@@ -100,6 +108,7 @@ class Mine(BaseModel):
     turns: list[Turn]
     spent_usd: float
     turn_count: int
+    spent_estimated: bool = _mark()
 
 
 class LedgerEntry(BaseModel):
@@ -114,6 +123,7 @@ class LedgerEntry(BaseModel):
 class DailySpend(BaseModel):
     day: str
     usd: float
+    estimated: bool = _mark()
 
 
 class Overview(BaseModel):
@@ -128,6 +138,9 @@ class Overview(BaseModel):
     topup: Literal["checkout", "manual"] | None
     funding: Literal["prepaid", "operator_funded"]
     """Who pays for turns: the workspace's own credit, or the operator."""
+    spent_estimated: bool = _mark()
+    month_estimated: bool = _mark()
+    """Whether the 30 days' spend, and this month's spend and projection, hold an estimate."""
 
 
 class Subject(BaseModel):
@@ -266,6 +279,7 @@ def credits_router(runtime: WebRuntime) -> APIRouter:
             kind=entry.kind,
             turns=entry.turns,
             usd=entry.usd,
+            estimated=entry.estimated,
         )
 
     async def agent_labels(
@@ -310,11 +324,13 @@ def credits_router(runtime: WebRuntime) -> APIRouter:
                     title=t.title,
                     platform=t.platform,
                     usd=t.usd,
+                    estimated=t.estimated,
                 )
                 for t in report.turns
             ],
             spent_usd=report.spent_usd,
             turn_count=report.turn_count,
+            spent_estimated=report.spent_estimated,
         )
 
     @router.get("/overview")
@@ -331,7 +347,7 @@ def credits_router(runtime: WebRuntime) -> APIRouter:
             turns=report.turns,
             spent_month_usd=report.spent_month_usd,
             projected_month_usd=report.projected_month_usd,
-            daily=[DailySpend(day=d.day, usd=d.usd) for d in report.daily],
+            daily=[DailySpend(day=d.day, usd=d.usd, estimated=d.estimated) for d in report.daily],
             ledger=[
                 LedgerEntry(
                     id=e.id, at=e.at, kind=e.kind, amount_usd=e.amount_usd, by=e.by, note=e.note
@@ -340,6 +356,8 @@ def credits_router(runtime: WebRuntime) -> APIRouter:
             ],
             topup=topup_mode(),
             funding=report.funding,
+            spent_estimated=report.spent_estimated,
+            month_estimated=report.month_estimated,
         )
 
     @router.get("/spend")

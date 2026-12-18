@@ -53,6 +53,8 @@ class SpendEntry:
     usd: float
     avatar: str | None = None
     kind: str | None = None
+    estimated: bool = False
+    """Whether `usd` holds an estimate."""
 
 
 @dataclass(frozen=True)
@@ -63,6 +65,7 @@ class TurnEntry:
     title: str
     platform: str
     usd: float
+    estimated: bool = False
 
 
 @dataclass(frozen=True)
@@ -71,6 +74,7 @@ class MineReport:
     turns: list[TurnEntry]
     spent_usd: float
     turn_count: int
+    spent_estimated: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,6 +91,7 @@ class LedgerEntry:
 class DailyEntry:
     day: str
     usd: float
+    estimated: bool = False
 
 
 @dataclass(frozen=True)
@@ -100,6 +105,9 @@ class OverviewReport:
     daily: list[DailyEntry]
     ledger: list[LedgerEntry]
     funding: Literal["prepaid", "operator_funded"]
+    spent_estimated: bool = False
+    month_estimated: bool = False
+    """Whether `spent_usd`, and this month's spend and projection, hold an estimate."""
 
 
 def merged(rows: Sequence[SpendEntry]) -> list[SpendEntry]:
@@ -117,6 +125,7 @@ def merged(rows: Sequence[SpendEntry]) -> list[SpendEntry]:
                 usd=seen.usd + row.usd,
                 avatar=row.avatar,
                 kind=row.kind,
+                estimated=seen.estimated or row.estimated,
             )
         )
     return sorted(out.values(), key=lambda r: (-r.usd, r.name))
@@ -133,6 +142,7 @@ def agent_entries(
                 avatar=labels[s.agent_id].avatar if s.agent_id else "",
                 turns=s.turns,
                 usd=usd_of(s.usd),
+                estimated=s.estimated,
             )
             for s in spend
         ]
@@ -152,7 +162,14 @@ def channel_entry(
         row_id = f"{spend.platform}:{spend.channel_id}"
         name = names.get((spend.platform, spend.channel_id or ""), UNNAMED_CHANNEL)
         kind = spend.platform
-    return SpendEntry(id=row_id, name=name, kind=kind, turns=spend.turns, usd=usd_of(spend.usd))
+    return SpendEntry(
+        id=row_id,
+        name=name,
+        kind=kind,
+        turns=spend.turns,
+        usd=usd_of(spend.usd),
+        estimated=spend.estimated,
+    )
 
 
 def person_entries(
@@ -163,7 +180,11 @@ def person_entries(
         if person.user_id is None:
             rows.append(
                 SpendEntry(
-                    id=NO_PERSON, name="No person", turns=person.turns, usd=usd_of(person.usd)
+                    id=NO_PERSON,
+                    name="No person",
+                    turns=person.turns,
+                    usd=usd_of(person.usd),
+                    estimated=person.estimated,
                 )
             )
             continue
@@ -175,6 +196,7 @@ def person_entries(
                 kind="Visitor" if label and label.visitor else None,
                 turns=person.turns,
                 usd=usd_of(person.usd),
+                estimated=person.estimated,
             )
         )
     return merged(rows)
@@ -234,11 +256,13 @@ async def my_credits(
                 title=c.title or "Conversation",
                 platform=c.platform,
                 usd=usd_of(c.usd),
+                estimated=c.estimated,
             )
             for c in charges
         ],
         spent_usd=usd_of(sum((s.usd for s in spend), Decimal(0))),
         turn_count=sum(r.turns for r in by_agent),
+        spent_estimated=any(s.estimated for s in spend),
     )
 
 
@@ -280,9 +304,14 @@ async def overview_report(
         turns=recent.turns,
         spent_month_usd=usd_of(recent.month_usd),
         projected_month_usd=usd_of(credit_views.projected_month(recent.month_usd, now=now)),
-        daily=[DailyEntry(day=d.day.isoformat(), usd=usd_of(d.usd)) for d in recent.daily],
+        daily=[
+            DailyEntry(day=d.day.isoformat(), usd=usd_of(d.usd), estimated=d.estimated)
+            for d in recent.daily
+        ],
         ledger=ledger,
         funding=tenant.funding_mode if tenant else "prepaid",
+        spent_estimated=recent.spent_estimated,
+        month_estimated=recent.month_estimated,
     )
 
 

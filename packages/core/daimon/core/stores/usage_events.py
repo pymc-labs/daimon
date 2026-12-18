@@ -43,6 +43,7 @@ from sqlalchemy import (
     String,
     case,
     delete,
+    exists,
     func,
     literal,
     or_,
@@ -399,8 +400,10 @@ async def _costs_by_keys(
     session: AsyncSession,
     keys: Sequence[ColumnElement[Any] | InstrumentedAttribute[Any]],
     *where: ColumnElement[bool],
+    estimated: set[tuple[Any, ...]] | None = None,
 ) -> dict[tuple[Any, ...], float]:
-    """Spend of the matching rows by the `keys` columns (one empty-tuple total without any).
+    """Spend of the matching rows by the `keys` columns (one empty-tuple total without any);
+    the keys whose spend holds an estimate go into `estimated`, when given.
 
     Priced per (model, long-prompt tier, tariff day) bucket: cost is linear in each
     token count within a bucket, so summing tokens in SQL and pricing each bucket once
@@ -427,6 +430,7 @@ async def _costs_by_keys(
             func.sum(UsageEvent.cache_read_input_tokens).label("cr_tok"),
             func.sum(UsageEvent.paid_web_searches).label("paid_ws"),
             func.sum(UsageEvent.settled_usd).label("settled_usd"),
+            func.bool_or(UsageEvent.estimated).label("any_estimated"),
         )
         .where(*where)
         .group_by(*groups)
@@ -452,6 +456,8 @@ async def _costs_by_keys(
             )
         )
         costs[name] = costs.get(name, 0.0) + cost
+        if estimated is not None and row.any_estimated:
+            estimated.add(name)
     return costs
 
 
@@ -459,9 +465,13 @@ async def _costs_by(
     session: AsyncSession,
     key: InstrumentedAttribute[str | None] | None,
     *where: ColumnElement[bool],
+    estimated: set[str | None] | None = None,
 ) -> dict[str | None, float]:
     """Spend of the matching rows by `key` (all under None without one); see `_costs_by_keys`."""
-    costs = await _costs_by_keys(session, [] if key is None else [key], *where)
+    marked: set[tuple[Any, ...]] = set()
+    costs = await _costs_by_keys(session, [] if key is None else [key], *where, estimated=marked)
+    if estimated is not None:
+        estimated.update(name[0] if name else None for name in marked)
     return {(name[0] if name else None): cost for name, cost in costs.items()}
 
 
@@ -543,6 +553,18 @@ async def cost_for_tenant_since(
     per-person reads alone leave them out. Reprices in Python at read time.
     """
     return await _cost_since(session, UsageEvent.tenant_id == tenant_id, *_window(since, until))
+
+
+async def estimated_in_tenant_since(
+    session: AsyncSession, *, tenant_id: uuid.UUID, since: datetime
+) -> bool:
+    """Whether the tenant's spend since `since` holds an estimate."""
+    stmt = select(
+        exists().where(
+            UsageEvent.tenant_id == tenant_id, UsageEvent.estimated, *_window(since, None)
+        )
+    )
+    return bool((await session.execute(stmt)).scalar())
 
 
 async def turn_count_for_tenant_since(
@@ -714,14 +736,17 @@ async def costs_by_agent_for_user_since(
     platform_user_id: str,
     since: datetime,
     until: datetime | None = None,
+    estimated: set[str | None] | None = None,
 ) -> dict[str | None, float]:
-    """One person's spend since `since`, by agent (provider cost, before markup)."""
+    """One person's spend since `since`, by agent (provider cost, before markup); agents
+    whose spend holds an estimate go into `estimated`."""
     return await _costs_by(
         session,
         UsageEvent.agent_id,
         UsageEvent.tenant_id == tenant_id,
         UsageEvent.platform_user_id == platform_user_id,
         *_window(since, until),
+        estimated=estimated,
     )
 
 
@@ -731,14 +756,20 @@ async def costs_by_agent_in_tenant_since(
     tenant_id: uuid.UUID,
     since: datetime,
     until: datetime | None = None,
+    estimated: set[str | None] | None = None,
 ) -> dict[str | None, float]:
     """A tenant's spend since `since`, by agent (provider cost, before markup).
 
     `None` keys spend no agent was recorded for. Counts rows with no person
-    recorded, so the agents add up to `cost_for_tenant_since`.
+    recorded, so the agents add up to `cost_for_tenant_since`. Agents whose spend holds
+    an estimate go into `estimated`.
     """
     return await _costs_by(
-        session, UsageEvent.agent_id, UsageEvent.tenant_id == tenant_id, *_window(since, until)
+        session,
+        UsageEvent.agent_id,
+        UsageEvent.tenant_id == tenant_id,
+        *_window(since, until),
+        estimated=estimated,
     )
 
 
@@ -791,14 +822,17 @@ async def costs_by_user_with_unrecorded_in_tenant_since(
     tenant_id: uuid.UUID,
     since: datetime,
     until: datetime | None = None,
+    estimated: set[str | None] | None = None,
 ) -> dict[str | None, float]:
     """A tenant's spend by user since `since` (before `until`); `None` keys spend no
-    person was recorded for, so the users add up to `cost_for_tenant_since`."""
+    person was recorded for, so the users add up to `cost_for_tenant_since`. Users whose
+    spend holds an estimate go into `estimated`."""
     return await _costs_by(
         session,
         UsageEvent.platform_user_id,
         UsageEvent.tenant_id == tenant_id,
         *_window(since, until),
+        estimated=estimated,
     )
 
 
@@ -846,16 +880,19 @@ async def costs_by_channel_in_tenant_since(
     tenant_id: uuid.UUID,
     since: datetime,
     until: datetime | None = None,
+    estimated: set[tuple[Any, ...]] | None = None,
 ) -> dict[tuple[str | None, str], float]:
     """A tenant's spend by `(channel_id, origin)`, rows with no channel under `None`.
 
     Counts every row, as `cost_for_tenant_since` does, so the channels add up to it.
+    Keys whose spend holds an estimate go into `estimated`.
     """
     costs = await _costs_by_keys(
         session,
         [UsageEvent.channel_id, _origin(tenant_id, since).label("origin")],
         UsageEvent.tenant_id == tenant_id,
         *_window(since, until),
+        estimated=estimated,
     )
     return {(channel, origin): cost for (channel, origin), cost in costs.items()}
 
@@ -964,10 +1001,16 @@ async def costs_by_day_in_tenant_since(
     tenant_id: uuid.UUID,
     since: datetime,
     until: datetime | None = None,
+    estimated: set[tuple[Any, ...]] | None = None,
 ) -> dict[date, float]:
-    """A tenant's spend per UTC day (provider cost, before markup); days without use are absent."""
+    """A tenant's spend per UTC day (provider cost, before markup); days without use are
+    absent. Days whose spend holds an estimate go into `estimated` as `(day,)`."""
     day = func.date(func.timezone("UTC", UsageEvent.occurred_at), type_=Date).label("day")
     costs = await _costs_by_keys(
-        session, [day], UsageEvent.tenant_id == tenant_id, *_window(since, until)
+        session,
+        [day],
+        UsageEvent.tenant_id == tenant_id,
+        *_window(since, until),
+        estimated=estimated,
     )
     return {key[0]: cost for key, cost in costs.items()}
