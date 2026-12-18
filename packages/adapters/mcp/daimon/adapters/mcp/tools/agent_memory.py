@@ -12,6 +12,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools.setup_target import require_turn_origin
+from daimon.core.agent_chat_turns import conversation_of_scope
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.host_memory import (
@@ -25,6 +26,7 @@ from daimon.core.host_memory import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.provider_routine import routine_of_scope, workflow_of_scope
 from daimon.core.routines import mounts_personal_memory
+from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.routines import get_routine
 from daimon.core.workflows.place import bound_step
 from fastmcp import Context, FastMCP
@@ -48,7 +50,16 @@ async def open_host_memory(
     ):
         raise ToolError("Memory is not available for this agent.")
     origin = await require_turn_origin(runtime, auth, origin_context_id)
-    if not origin.attended and not auth.host_builtins:
+    chat = None
+    if (conversation_id := conversation_of_scope(origin.thread_id)) is not None:
+        async with runtime.session_factory() as session:
+            chat = await conversations.get(
+                session, tenant_id=auth.tenant_id, conversation_id=conversation_id
+            )
+        if chat is None or chat.account_id != auth.account_id:
+            raise ToolError("Memory is not available for this agent.")
+    # An agent chat reads memory as its Claude session mounts it: read-only, built-ins off.
+    if not origin.attended and not auth.host_builtins and chat is None:
         # Memory is a built-in on Claude too: off unattended unless policy allows it.
         raise ToolError("Memory is off when nobody is in the conversation.")
     feature_place = FeaturePlace.of(
@@ -66,8 +77,10 @@ async def open_host_memory(
         keys=("memory_shared", "memory_personal", "memory_channel", "dm_memory_read_only"),
     )
     is_dm = origin.thread_id.startswith("dm:")
-    read_only = origin.memory_read_only is not False or (
-        is_dm and features.on("dm_memory_read_only")
+    read_only = (
+        origin.memory_read_only is not False
+        or (is_dm and features.on("dm_memory_read_only"))
+        or chat is not None
     )
     if is_dm and origin.platform == "discord":
         # The audience mode adds to the switch above: `on` makes a DM turn read-only.
@@ -81,6 +94,9 @@ async def open_host_memory(
                 )
                 or read_only
             )
+    if personal and chat is not None and not chat.personal_memory:
+        # Mounted only for a conversation opened with it (the hub's), as on Claude.
+        raise ToolError("This conversation was started without personal memory.")
     routine_posts = False
     if personal and (routine_id := routine_of_scope(origin.thread_id)) is not None:
         # As a Claude fire mounts it (`headless_runner`): only for a result nobody else sees.

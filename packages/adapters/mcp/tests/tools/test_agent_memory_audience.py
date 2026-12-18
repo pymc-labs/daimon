@@ -17,6 +17,7 @@ from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import agent_memory as tools
 from daimon.core import host_memory
+from daimon.core.agent_chat_turns import agent_chat_scope
 from daimon.core.host_memory import HostMemoryPlace, choose_store
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.provider_routine import routine_scope_thread
@@ -31,7 +32,7 @@ ROOM = "room-thread"
 
 
 def _origin(
-    tenant: uuid.UUID, account: uuid.UUID, thread: str, *, read_only: bool
+    tenant: uuid.UUID, account: uuid.UUID, thread: str, *, read_only: bool, attended: bool = True
 ) -> TurnOriginRow:
     return TurnOriginRow(
         id=uuid.uuid4(),
@@ -40,7 +41,7 @@ def _origin(
         chat_session_id="signed-session",
         memory_read_only=read_only,
         human_invocation=True,
-        attended=True,
+        attended=attended,
         platform="discord",
         parent_channel_id="channel",
         thread_id=thread,
@@ -71,6 +72,7 @@ async def _open(
     switch: bool = False,
     personal: bool = False,
     selfhosted: bool = False,
+    chat_personal: bool | None = None,
 ) -> HostMemoryPlace:
     tenant, account = uuid.uuid4(), uuid.uuid4()
     auth: AuthIdentity = auth_identity(
@@ -100,8 +102,16 @@ async def _open(
     monkeypatch.setattr(
         tools,
         "require_turn_origin",
-        AsyncMock(return_value=_origin(tenant, account, thread, read_only=read_only)),
+        AsyncMock(
+            return_value=_origin(
+                tenant, account, thread, read_only=read_only, attended=chat_personal is None
+            )
+        ),
     )
+    if chat_personal is not None:
+        # An agent chat turn: unattended, its conversation opened with or without it.
+        chat = SimpleNamespace(account_id=account, personal_memory=chat_personal)
+        monkeypatch.setattr(tools.conversations, "get", AsyncMock(return_value=chat))
     monkeypatch.setattr(tools, "resolve_features", AsyncMock(return_value=SimpleNamespace(on=on)))
     memory = await tools.open_host_memory(
         runtime, auth, origin_context_id="origin", personal=personal
@@ -198,3 +208,32 @@ async def test_a_provider_routine_fire_reads_personal_memory_only_where_claude_m
         return
     with pytest.raises(ToolError, match="no personal memory"):
         await _open(monkeypatch, mode="off", thread=thread, personal=True)
+
+
+@pytest.mark.parametrize("opened_with", [True, False], ids=["hub", "agent-key"])
+async def test_an_agent_chat_reads_personal_memory_only_when_opened_with_it(
+    monkeypatch: pytest.MonkeyPatch, opened_with: bool
+) -> None:
+    """As its Claude session mounts it: the caller's own store, read-only, only on request."""
+    thread = agent_chat_scope(uuid.uuid4())
+    if opened_with:
+        place = await _open(
+            monkeypatch,
+            mode="off",
+            thread=thread,
+            personal=True,
+            selfhosted=True,
+            chat_personal=True,
+        )
+        assert place.read_only, "an agent chat turn has no built-ins to write with"
+        assert place.account_id is not None, "the caller's own personal memory"
+        return
+    with pytest.raises(ToolError, match="without personal memory"):
+        await _open(
+            monkeypatch,
+            mode="off",
+            thread=thread,
+            personal=True,
+            selfhosted=True,
+            chat_personal=False,
+        )

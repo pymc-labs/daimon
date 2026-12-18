@@ -88,6 +88,16 @@ def agent_chat_scope(conversation_id: uuid.UUID) -> str:
     return f"{_SCOPE}{conversation_id}"
 
 
+def conversation_of_scope(thread_id: str) -> uuid.UUID | None:
+    """The conversation whose turns bind `thread_id`; None for any other thread."""
+    if not thread_id.startswith(_SCOPE):
+        return None
+    try:
+        return uuid.UUID(thread_id.removeprefix(_SCOPE))
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True)
 class ChatCaller:
     """Whom a conversation's turns are admitted for: the caller's own account on its
