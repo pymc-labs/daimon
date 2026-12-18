@@ -767,7 +767,7 @@ class IdentitySigner:
                 "aud": server.audience,
                 "ws": workspace,
                 "iat": issued,
-                "exp": issued + 120,
+                "exp": issued + int(TOKEN_TTL.total_seconds()),
                 "jti": jti,
             }
             text = None if document is None else document_text(document)

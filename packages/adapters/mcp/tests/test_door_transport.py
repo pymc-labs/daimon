@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import httpx
@@ -11,11 +12,12 @@ import jwt
 import pytest
 from daimon.adapters.mcp.door_transport import buffer_door_reply
 from daimon.core.config import DoorServer
-from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
+from daimon.core.mcp_identity import IdentitySigner, ReservedAudience, generate_signing_key
 from daimon.core.mcp_rpc import MAX_RESPONSE_BYTES
 from daimon_door import (
     Document,
     Door,
+    GateOff,
     History,
     LiveCaller,
     MemorySpentIds,
@@ -240,6 +242,38 @@ async def test_unacceptable_requests_never_reach_the_receiver(method, path, body
     assert (response.status_code, response.content) == (status, b"")
 
 
+@pytest.mark.parametrize(
+    ("body", "document", "status"),
+    [(CALL, None, 403), (LIST, DOCUMENT, 400)],
+    ids=["call-without-document", "list-with-document"],
+)
+async def test_receiver_transport_requires_a_document_exactly_for_tool_calls(
+    body: bytes, document: Document | None, status: int
+) -> None:
+    async with _mounted_sender(
+        httpx.MockTransport(lambda _: pytest.fail("the receiver was contacted")),
+        document=document,
+    ) as (client, _):
+        response = await client.post(PATH, content=body)
+    assert (response.status_code, response.content) == (status, b"")
+
+
+@pytest.mark.parametrize(
+    "document",
+    [
+        replace(DOCUMENT, operation=GateOff("rule", _sha256("rewrite"))),
+        replace(DOCUMENT, server="other"),
+    ],
+    ids=["non-read-operation", "different-server"],
+)
+def test_receiver_signer_requires_a_read_for_its_registered_server(document: Document) -> None:
+    signer = IdentitySigner(
+        generate_signing_key(), door_names=frozenset({"records"}), doors=(REGISTRATION,)
+    )
+    with pytest.raises(ReservedAudience, match="receiver registration differs"):
+        signer.door_token(REGISTRATION, "discord:19", NOW, document)
+
+
 async def test_receiver_disconnect_discards_an_incomplete_answer() -> None:
     class InterruptedAnswer(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -396,7 +430,7 @@ async def test_registered_signer_and_mounted_receiver_agree_on_exact_claims():
             key.public_key(),
             algorithms=["EdDSA"],
             audience="records",
-            options={"verify_exp": False},
+            options={"verify_exp": False, "verify_iat": False},
         )
         issued = int(NOW.timestamp())
         ids.append(claims["jti"])
