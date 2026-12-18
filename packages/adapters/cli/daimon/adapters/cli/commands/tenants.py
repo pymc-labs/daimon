@@ -6,6 +6,7 @@ import uuid
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from types import EllipsisType
 from typing import Annotated, Literal
 
 import httpx
@@ -239,9 +240,11 @@ async def tenants_backend_policy(
         elif operation == "revert":
             proposed = saved.enabled_backends if saved.explicit else None
         # `--selfhosted-models all` offers every model; a revert restores the snapshot's list.
-        change_models = operation == "revert" or selfhosted_models is not None
-        listed: tuple[str, ...] | None = saved.selfhosted_models
-        if operation == "apply" and selfhosted_models is not None:
+        # Both lists are saved in one write, so a refusal keeps both as they were.
+        listed: tuple[str, ...] | None | EllipsisType = ...
+        if operation == "revert" and saved.selfhosted_models != before.selfhosted_models:
+            listed = saved.selfhosted_models
+        elif operation == "apply" and selfhosted_models is not None:
             text = selfhosted_models.strip()
             listed = None if text == "all" else tuple(text.split(","))
         if not dry_run:
@@ -252,25 +255,11 @@ async def tenants_backend_policy(
         result = before
         if change_backends:
             result = await service.set_tenant_allowlist(
-                tenant_id, proposed, revision, verified, dry_run=dry_run
+                tenant_id, proposed, revision, verified, selfhosted_models=listed, dry_run=dry_run
             )
-        if change_models and not (operation == "revert" and listed == result.selfhosted_models):
-            models = await service.set_selfhosted_models(
-                tenant_id,
-                listed,
-                result.revision if change_backends else revision,
-                verified,
-                dry_run=dry_run,
-            )
-            result = (
-                models.model_copy(
-                    update={
-                        "enabled_backends": result.enabled_backends,
-                        "explicit": result.explicit,
-                    }
-                )
-                if dry_run
-                else models
+        elif listed is not ...:
+            result = await service.set_selfhosted_models(
+                tenant_id, listed, revision, verified, dry_run=dry_run
             )
     except ValidationError as exc:
         raise typer.BadParameter("invalid backend allowlist") from exc

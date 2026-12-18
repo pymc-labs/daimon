@@ -680,6 +680,10 @@ async def test_an_admin_chooses_the_selfhosted_models_the_workspace_offers(
         await _seed_selfhosted(db_session_factory, admin.ws.tenant_id, "gw/a", "gw/b", "loc/c")
         shown = (await admin.client.get(url)).json()["providers"]["selfhosted"]
         empty = await admin.client.patch(url, json={"selfhosted_models": []})
+        both = await admin.client.patch(
+            url, json={"providers": ["anthropic", "gemini"], "selfhosted_models": []}
+        )
+        kept = (await admin.client.get(url)).json()["providers"]
         bad = await admin.client.patch(url, json={"selfhosted_models": ["Bad Id"]})
         chosen = await admin.client.patch(url, json={"selfhosted_models": ["gw/a", "loc/c"]})
         all_ = await admin.client.patch(url, json={"selfhosted_models": "all"})
@@ -690,7 +694,8 @@ async def test_an_admin_chooses_the_selfhosted_models_the_workspace_offers(
         ("loc/c", "loc"),
     ]
     assert shown["allowed"] is None, "no list offers every model"
-    assert (empty.status_code, bad.status_code) == (422, 422)
+    assert (empty.status_code, bad.status_code, both.status_code) == (422, 422, 422)
+    assert kept["followed"] is True, "a refused model list keeps the provider list given with it"
     assert chosen.json()["providers"]["selfhosted"]["allowed"] == ["gw/a", "loc/c"]
     assert all_.json()["providers"]["selfhosted"]["allowed"] is None
     assert [t for t in await admin.trail(db_session_factory) if t[1] == "Self-hosted models"] == [

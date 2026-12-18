@@ -27,6 +27,7 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
+from types import EllipsisType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, cast, get_args
 
 import structlog
@@ -2005,10 +2006,17 @@ class AgentBackendService:
         expected_revision: str,
         actor: BackendActor,
         *,
+        selfhosted_models: tuple[str, ...] | None | EllipsisType = ...,
         dry_run: bool = False,
     ) -> TenantBackendPolicy:
-        """Save the admin's provider list; None goes back to the deployment default."""
+        """Save the admin's provider list; None goes back to the deployment default.
+
+        A `selfhosted_models` list (None: every model) is saved in the same write, so a
+        refusal of either keeps both as they were."""
+        from daimon.core.selfhosted_models import allowlist_patterns
+
         self._check_actor(tenant_id, actor)
+        models = ... if selfhosted_models is ... else allowlist_patterns(selfhosted_models)
         async with policy_store.policy_write_transaction(
             self._sessions, tenant_id=tenant_id
         ) as session:
@@ -2026,21 +2034,29 @@ class AgentBackendService:
                     "backends_explicit": backends is not None,
                 }
             )
+            changed: dict[str, object] = {"enabled_backends": updated.enabled_backends}
+            if models is not ...:
+                changed["selfhosted_models"] = models
             if dry_run:
-                return current.model_copy(update={"enabled_backends": updated.enabled_backends})
+                return current.model_copy(update=changed)
             await policy_store.set_access_policy(session, tenant_id=tenant_id, policy=updated)
-            await security_audit.append_event(
-                session,
-                tenant_id=tenant_id,
-                account_id=actor.account_id,
-                agent_id=None,
-                platform=None,
-                platform_user_id=None,
-                tool_name="agent_backend",
-                operation="allowlist",
-                outcome="allowed",
-                reason="completed",
-            )
+            if models is not ...:
+                await policy_store.set_selfhosted_models(
+                    session, tenant_id=tenant_id, patterns=models
+                )
+            for reason in ("completed", *(() if models is ... else ("selfhosted_models",))):
+                await security_audit.append_event(
+                    session,
+                    tenant_id=tenant_id,
+                    account_id=actor.account_id,
+                    agent_id=None,
+                    platform=None,
+                    platform_user_id=None,
+                    tool_name="agent_backend",
+                    operation="allowlist",
+                    outcome="allowed",
+                    reason=reason,
+                )
             return await self._policy(session, tenant_id)
 
     async def set_selfhosted_models(
@@ -2052,7 +2068,8 @@ class AgentBackendService:
         *,
         dry_run: bool = False,
     ) -> TenantBackendPolicy:
-        """Save the admin's self-hosted model list; None (or nothing listed) offers every model."""
+        """Save the admin's self-hosted model list; None offers every model, and an empty
+        list is refused."""
         from daimon.core.selfhosted_models import allowlist_patterns
 
         self._check_actor(tenant_id, actor)

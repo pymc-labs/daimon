@@ -150,6 +150,18 @@ async def test_selfhosted_model_list_applies_reverts_and_refuses_a_bad_list(poli
         await command(policy_cli, "snapshot", selfhosted_models="all")
 
 
+async def test_a_refused_model_list_keeps_the_provider_list_given_with_it(policy_cli):
+    rt, tenant, *_ = policy_cli
+    await command(policy_cli, "snapshot")
+    for models in ("", "Bad Id"):
+        with pytest.raises(DaimonError, match="model list"):
+            await command(policy_cli, "apply", backends="anthropic,openai", selfhosted_models=models)
+    async with rt.sessionmaker() as db:
+        kept = await access_policy.load_backend_policy(db, tenant_id=tenant.id)
+    assert (kept.explicit, kept.selfhosted_models) == (False, None)
+    assert await audit(policy_cli) == []
+
+
 async def test_dry_run_validates_same_cas_without_policy_audit_or_snapshot_writes(policy_cli):
     _, _, _, _, _, path = policy_cli
     await command(policy_cli, "snapshot", dry_run=True)

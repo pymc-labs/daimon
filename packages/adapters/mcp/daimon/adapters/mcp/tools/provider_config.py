@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 import structlog
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
@@ -16,6 +18,8 @@ from daimon.core.agent_configuration import (
     ConfigurationReference,
     configuration_refusal,
     provider_preview_digest,
+    selfhosted_models_arg,
+    selfhosted_models_line,
 )
 from daimon.core.channel_backend import (
     NO_CAPTURE,
@@ -42,7 +46,7 @@ class ChannelPinInfo(BaseModel):
 class ProviderAllowlistInfo(BaseModel):
     status: str
     providers: tuple[Provider, ...]
-    selfhosted_models: tuple[str, ...] | None = None
+    selfhosted_models: tuple[str, ...] | Literal["all"] | None = None
     expected_revision: str
     preview_digest: str
     summary: str
@@ -75,7 +79,7 @@ async def _request_provider_allowlist_impl(
     auth: AuthIdentity,
     *,
     providers: tuple[Provider, ...],
-    selfhosted_models: tuple[str, ...] | None = None,
+    selfhosted_models: tuple[str, ...] | Literal["all"] | None = None,
     expected_revision: str | None = None,
     preview_digest: str | None = None,
     origin_context_id: str | None = None,
@@ -89,20 +93,20 @@ async def _request_provider_allowlist_impl(
     )
     try:
         policy = await service.tenant_policy(auth.tenant_id)
+        models_arg = selfhosted_models_arg(selfhosted_models)
         # The existing service validates actor, policy and values without saving.
         await service.set_tenant_allowlist(
-            auth.tenant_id, providers, policy.revision, _actor(auth), dry_run=True
+            auth.tenant_id,
+            providers,
+            policy.revision,
+            _actor(auth),
+            selfhosted_models=models_arg,
+            dry_run=True,
         )
-        if selfhosted_models is not None:
-            await service.set_selfhosted_models(
-                auth.tenant_id, selfhosted_models, policy.revision, _actor(auth), dry_run=True
-            )
         digest = provider_preview_digest(policy, providers, selfhosted_models)
         status = "preview"
         models = (
-            ""
-            if selfhosted_models is None
-            else f"Self-hosted models will be: {', '.join(selfhosted_models) or 'every model'}. "
+            "" if selfhosted_models is None else selfhosted_models_line(selfhosted_models) + ". "
         )
         summary = (
             "Allowed providers will be: "
@@ -129,15 +133,16 @@ async def _request_provider_allowlist_impl(
             )
             if reference.expected_revision != policy.revision or reference.preview_digest != digest:
                 raise ToolError("This preview changed. Preview and confirm again. Nothing changed.")
-            saved = await service.set_tenant_allowlist(
-                auth.tenant_id, providers, policy.revision, _actor(auth)
+            await service.set_tenant_allowlist(
+                auth.tenant_id,
+                providers,
+                policy.revision,
+                _actor(auth),
+                selfhosted_models=models_arg,
             )
-            if selfhosted_models is not None:
-                await service.set_selfhosted_models(
-                    auth.tenant_id, selfhosted_models, saved.revision, _actor(auth)
-                )
             status = "changed"
-            summary = "Allowed providers saved: " + (", ".join(providers) or "none") + "."
+            saved = ", ".join(providers) or "none"
+            summary = f"Allowed providers saved: {saved}. {models}".rstrip()
         return ProviderAllowlistInfo(
             status=status,
             providers=providers,
@@ -304,7 +309,7 @@ def register_provider_config_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def request_provider_allowlist(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         providers: tuple[Provider, ...],
-        selfhosted_models: tuple[str, ...] | None = None,
+        selfhosted_models: tuple[str, ...] | Literal["all"] | None = None,
         expected_revision: str | None = None,
         preview_digest: str | None = None,
         origin_context_id: str | None = None,
@@ -312,8 +317,8 @@ def register_provider_config_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """Preview and confirm the server's allowed model providers. Admin-only.
 
         providers is the complete replacement list, not an addition. selfhosted_models
-        lists the self-hosted model ids the server offers (* matches any part); an empty
-        list offers every model, and leaving it out keeps the saved list. A server no
+        lists the self-hosted model ids the server offers (* matches any part); "all"
+        offers every model, and leaving it out keeps the saved list. A server no
         admin configured uses Anthropic and this install's keyed providers; saving a list
         narrows or widens that, and decides which companies get this server's conversations.
         Preview first, explain the server-wide scope and full list, then call with

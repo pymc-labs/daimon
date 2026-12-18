@@ -74,6 +74,7 @@ _LINES: Final[dict[str, tuple[str, RefusalAction | None]]] = {
         "That model list isn't valid. Use model ids, with * for any part.",
         None,
     ),
+    "model_list_empty": ("Choose at least one model, or offer every model.", None),
 }
 
 #: Reasons that name the provider, or depend on who asks, or on a detail.

@@ -17,7 +17,7 @@ def test_the_digest_follows_the_model_list() -> None:
     kept = provider_preview_digest(POLICY, ("anthropic",))
     assert provider_preview_digest(POLICY, ("anthropic",), None) == kept, "no list: unchanged"
     listed = provider_preview_digest(POLICY, ("anthropic",), ("gw/*",))
-    every = provider_preview_digest(POLICY, ("anthropic",), ())
+    every = provider_preview_digest(POLICY, ("anthropic",), "all")
     assert (
         len({kept, listed, every, provider_preview_digest(POLICY, ("anthropic",), ("gw/a",))}) == 4
     )
@@ -29,11 +29,11 @@ def test_only_a_provider_change_names_self_hosted_models() -> None:
         {
             "operation": "provider_allowlist",
             "providers": ["anthropic"],
-            "selfhosted_models": [],
+            "selfhosted_models": "all",
             **base,
         }
     )
-    assert ok.selfhosted_models == ()
+    assert ok.selfhosted_models == "all"
     with pytest.raises(ValidationError):
         ConfigurationReference.model_validate(
             {

@@ -36,6 +36,8 @@ from daimon.core.agent_configuration import (
     ConfigurationReference,
     configuration_refusal,
     provider_preview_digest,
+    selfhosted_models_arg,
+    selfhosted_models_line,
 )
 from daimon.core.features.registry import DEFAULT, FEATURES
 from daimon.core.finer_drops import MODEL_SETTING_DROPS
@@ -1157,7 +1159,12 @@ def backend_switch_callbacks(
                 ):
                     raise StalePreview(STALE_SETTING_TEXT)
                 await service.set_tenant_allowlist(
-                    tenant_id, reference.providers, policy.revision, actor, dry_run=True
+                    tenant_id,
+                    reference.providers,
+                    policy.revision,
+                    actor,
+                    selfhosted_models=selfhosted_models_arg(reference.selfhosted_models),
+                    dry_run=True,
                 )
                 action = "Change allowed providers"
                 details = (
@@ -1166,14 +1173,7 @@ def backend_switch_callbacks(
                     "server's conversations and the connector data they use.",
                 )
                 if reference.selfhosted_models is not None:
-                    await service.set_selfhosted_models(
-                        tenant_id, reference.selfhosted_models, policy.revision, actor, dry_run=True
-                    )
-                    details = (
-                        *details,
-                        "Self-hosted models: "
-                        + (", ".join(reference.selfhosted_models) or "every model"),
-                    )
+                    details = (*details, selfhosted_models_line(reference.selfhosted_models))
         except AgentBackendRefused as exc:
             if exc.reason in ("stale_preview", "stale_revision"):
                 raise StalePreview(STALE_SETTING_TEXT) from exc

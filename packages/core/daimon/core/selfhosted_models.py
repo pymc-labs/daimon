@@ -357,11 +357,15 @@ def allows(patterns: tuple[str, ...] | None, model_id: str) -> bool:
 
 def allowlist_patterns(patterns: Iterable[str] | None) -> tuple[str, ...] | None:
     """An admin's model list as stored: trimmed, each a model id with `*` for any part, no
-    repeats; None (or nothing listed) offers every model. Anything else is refused."""
-    listed = tuple(dict.fromkeys(p.strip() for p in patterns or () if p.strip()))
+    repeats; None offers every model. An empty list, or anything else, is refused."""
+    if patterns is None:
+        return None
+    listed = tuple(dict.fromkeys(p.strip() for p in patterns if p.strip()))
+    if not listed:
+        raise AgentBackendRefused("model_list_empty")
     if not all(valid_model_id(p.replace("*", "x")) for p in listed) or len(listed) > _MAX_PATTERNS:
         raise AgentBackendRefused("model_list_invalid")
-    return listed or None
+    return listed
 
 
 def offered(row: SelfHostedModelRow, patterns: tuple[str, ...] | None, now: datetime) -> bool:

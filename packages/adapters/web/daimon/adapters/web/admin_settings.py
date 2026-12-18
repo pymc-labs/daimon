@@ -140,30 +140,46 @@ def settings_router(runtime: WebRuntime) -> APIRouter:
             )
         except WebAdminError as error:
             raise refused(error) from error
-        if body.providers is not None:
-            await set_providers(caller, subject, body.providers)
-        if body.selfhosted_models is not None:
-            await set_selfhosted_models(caller, subject, body.selfhosted_models)
+        if body.providers is not None or body.selfhosted_models is not None:
+            await set_offer(caller, subject, body.providers, body.selfhosted_models)
         return await settings_json(caller)
 
-    async def set_providers(
-        caller: WebCaller, subject: Subject, wanted: list[Provider] | Literal["default"]
+    async def set_offer(
+        caller: WebCaller,
+        subject: Subject,
+        providers: list[Provider] | Literal["default"] | None,
+        models: list[str] | Literal["all"] | None,
     ) -> None:
-        """The provider list, through the service that audits it as a security event.
+        """The provider and self-hosted model lists, in one write through the service that
+        audits them as security events, so a refusal keeps both as they were.
 
-        The service runs its own transaction, so the web audit row follows it.
+        The service runs its own transaction, so the web audit rows follow it.
         """
         tenant_id, account_id = caller.person.tenant_id, caller.person.account_id
         service = backends()
         if not service.enabled:
             raise HTTPException(status_code=422, detail=configuration_refusal("feature_disabled"))
         current = await service.tenant_policy(tenant_id)
-        listed = None if wanted == "default" else tuple(dict.fromkeys(wanted))
-        if listed == (current.enabled_backends if current.explicit else None):
+        listed = tuple(dict.fromkeys(providers)) if isinstance(providers, list) else None
+        change_providers = providers is not None and listed != (
+            current.enabled_backends if current.explicit else None
+        )
+        patterns = tuple(models) if isinstance(models, list) else None
+        change_models = models is not None and patterns != current.selfhosted_models
+        if not (change_providers or change_models):
             return
         actor = BackendActor(tenant_id=tenant_id, account_id=account_id, subject=subject)
         try:
-            await service.set_tenant_allowlist(tenant_id, listed, current.revision, actor)
+            if change_providers:
+                await service.set_tenant_allowlist(
+                    tenant_id,
+                    listed,
+                    current.revision,
+                    actor,
+                    selfhosted_models=patterns if change_models else ...,
+                )
+            else:
+                await service.set_selfhosted_models(tenant_id, patterns, current.revision, actor)
         except PolicyBusyError as exc:
             raise HTTPException(status_code=409, detail=_BUSY) from exc
         except AgentBackendRefused as exc:
@@ -172,52 +188,27 @@ def settings_router(runtime: WebRuntime) -> APIRouter:
             raise HTTPException(
                 status_code=422, detail="Anthropic stays on. Nothing changed."
             ) from exc
-        detail = (
-            "Use the default providers"
-            if listed is None
-            else ", ".join(_PROVIDER_LABEL[p] for p in listed)
-        )
-        async with runtime.sessionmaker.begin() as db:
-            await audit(
-                db,
-                tenant_id=tenant_id,
-                actor_account_id=account_id,
-                action="Changed setting",
-                target="Providers",
-                detail=detail,
-                at=runtime.now(),
+        changes: list[tuple[str, str]] = []
+        if change_providers:
+            named = (
+                "Use the default providers"
+                if listed is None
+                else ", ".join(_PROVIDER_LABEL[p] for p in listed)
             )
-
-    async def set_selfhosted_models(
-        caller: WebCaller, subject: Subject, wanted: list[str] | Literal["all"]
-    ) -> None:
-        """The self-hosted model list, through the service that audits it like the provider list."""
-        tenant_id, account_id = caller.person.tenant_id, caller.person.account_id
-        service = backends()
-        if not service.enabled:
-            raise HTTPException(status_code=422, detail=configuration_refusal("feature_disabled"))
-        if not wanted:
-            raise HTTPException(status_code=422, detail="Choose at least one model.")
-        current = await service.tenant_policy(tenant_id)
-        listed = None if wanted == "all" else tuple(wanted)
-        if listed == current.selfhosted_models:
-            return
-        actor = BackendActor(tenant_id=tenant_id, account_id=account_id, subject=subject)
-        try:
-            await service.set_selfhosted_models(tenant_id, listed, current.revision, actor)
-        except PolicyBusyError as exc:
-            raise HTTPException(status_code=409, detail=_BUSY) from exc
-        except AgentBackendRefused as exc:
-            raise HTTPException(status_code=422, detail=configuration_refusal(exc.reason)) from exc
+            changes.append(("Providers", named))
+        if change_models:
+            count = "All models" if patterns is None else f"{len(patterns)} models"
+            changes.append(("Self-hosted models", count))
         async with runtime.sessionmaker.begin() as db:
-            await audit(
-                db,
-                tenant_id=tenant_id,
-                actor_account_id=account_id,
-                action="Changed setting",
-                target="Self-hosted models",
-                detail="All models" if listed is None else f"{len(listed)} models",
-                at=runtime.now(),
-            )
+            for target, detail in changes:
+                await audit(
+                    db,
+                    tenant_id=tenant_id,
+                    actor_account_id=account_id,
+                    action="Changed setting",
+                    target=target,
+                    detail=detail,
+                    at=runtime.now(),
+                )
 
     return router
