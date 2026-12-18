@@ -16,6 +16,7 @@ import contextlib
 import inspect
 import itertools
 import textwrap
+import uuid
 from collections.abc import Callable
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -49,7 +50,6 @@ _ids = itertools.count()
 
 #: Paths that never edit a late GPT debit into a footer, and why.
 DELIBERATE_GAPS = {
-    "web chat": "renders no per-turn cost",
     "scheduler durable re-reads": "settle in another process, which holds no footer to edit",
     "MCP edit and tidy tools": "edit in the MCP server's process; a later turn in the thread"
     " stops the late edit, but an edit from another thread's turn is not seen",
@@ -237,6 +237,36 @@ async def test_late_gpt_usage_is_edited_into_the_footer_on_every_platform(platfo
     await LATE_TURN_COSTS.wait()
     late = writes()[len(ended) :]
     assert any("$0.015" in write for write in late), f"{platform} never edited it in: {late}"
+
+
+async def test_a_web_reply_takes_the_late_gpt_debit(db_session) -> None:
+    """Web chat prices a reply from its requests' usage whenever it is read, so usage
+    reported after the reply ended shows, whichever process recorded it."""
+    from daimon.core.stores import usage_events, web_chat
+    from daimon.core.stores.domain import WebMessageBlocks, WebMessageRow
+    from daimon.testing.factories import make_tenant
+
+    tenant = await make_tenant(db_session)
+    reply = WebMessageRow(
+        id=uuid.uuid4(), tenant_id=tenant.id, thread_id=uuid.uuid4(), role="assistant",
+        content="ok", blocks=WebMessageBlocks(), turn_id=None, status="done", cost_usd=None,
+        duration_ms=1, feedback=None, seq=1, created_at=datetime.now(UTC),
+        usage_refs=[{"session_id": "web", "event_id": "usage"}],
+    )  # fmt: skip
+    [ended] = await web_chat.priced(db_session, [reply], markup=Decimal(1))
+    assert ended.cost_usd is None
+    late = _observation("openai", "gpt-6-luna", revision=2, final=True, session="web")
+    late = late.model_copy(update={"input_cache_write_tokens": 0})
+    await usage_events.project_revision(
+        db_session,
+        tenant_id=tenant.id,
+        platform_user_id=None,
+        observation=late,
+        initial=True,
+        channel_id=None,
+    )
+    [read] = await web_chat.priced(db_session, [reply], markup=Decimal(1))
+    assert f"${read.cost_usd:.3f}" == "$0.015" and not read.cost_estimated
 
 
 @pytest.mark.parametrize("platform", _PLATFORMS)

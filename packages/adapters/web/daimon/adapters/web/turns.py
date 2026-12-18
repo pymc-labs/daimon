@@ -270,8 +270,10 @@ class WebTurns:
                     status=status,
                     cost_usd=cost_usd,
                     duration_ms=ms,
+                    usage_refs=lifecycle.usage_refs,
                 )
                 if row is not None:
+                    [row] = await chat_store.priced(session, [row], markup=self.deps.markup)
                     await chat_store.update_thread(
                         session, thread_id=thread.id, updated_at=datetime.now(UTC)
                     )
@@ -626,6 +628,7 @@ class WebTurns:
             )
         if (observation := current_outcome.get()) is not None:
             lifecycle.cost_usd = observation.billed_cost(deps.markup)
+            lifecycle.usage_refs = observation.usage_refs()
         if self._cancels.get(thread.id, cancel).is_set():
             await lifecycle.finish("stopped")
         elif outcome.state.error is not None:

@@ -6834,6 +6834,10 @@ class WebMessage(Base):
     turn_id: Mapped[uuid.UUID | None]
     status: Mapped[str] = mapped_column(server_default="done")
     cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 6))
+    # The reply's requests, which price `cost_usd` again when read (`web_chat.priced`).
+    usage_refs: Mapped[list[dict[str, str]]] = mapped_column(
+        JSONB, server_default=text("'[]'::jsonb")
+    )
     duration_ms: Mapped[int | None]
     feedback: Mapped[str | None]
     seq: Mapped[int] = mapped_column(BigInteger, Identity())

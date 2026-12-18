@@ -32,6 +32,8 @@ export type Msg = {
   /** Pages this reply published. */
   artifacts?: { id: string; title: string; url: string; version: number; access: "workspace" | "people" | "public" }[]
   cost_usd?: number
+  /** Whether `cost_usd` holds a request billed at an estimate. */
+  cost_estimated?: boolean
   ms?: number
   feedback?: "up" | "down" | null
   stopped?: boolean

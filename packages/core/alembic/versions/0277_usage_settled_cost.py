@@ -6,7 +6,8 @@ count it as is; NULL rows are priced from the tables as before. `usage_events.es
 marks a row billed at an estimate until its exact report arrives, and `usage_events.capped`
 one billed at its bound because its gateway reported more. A cost stored from that usage
 keeps its mark beside it: `long_job.cost_estimated`, and `estimates` on workflow runs and
-attempts, the requests in their cost still billed at an estimate. Columns with no backfill;
+attempts, the requests in their cost still billed at an estimate. `web_messages.usage_refs`
+names a web reply's requests, which price its cost again when read. Columns with no backfill;
 the previous release ignores them. Downgrading drops them, so spend reads count self-hosted
 requests as zero again.
 
@@ -16,6 +17,7 @@ schema: expand
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.dialects import postgresql
 
 revision: str = "0277_usage_settled_cost"
 down_revision: str | None = "0276_backend_no_environment"
@@ -42,10 +44,20 @@ def upgrade() -> None:
         op.add_column(
             table, sa.Column("estimates", sa.Integer(), nullable=False, server_default="0")
         )
+    op.add_column(
+        "web_messages",
+        sa.Column(
+            "usage_refs",
+            postgresql.JSONB(),
+            nullable=False,
+            server_default=sa.text("'[]'::jsonb"),
+        ),
+    )
 
 
 def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
+    op.drop_column("web_messages", "usage_refs")
     for table in ("workflow_runs", "workflow_attempts"):
         op.drop_column(table, "estimates")
     op.drop_column("long_job", "cost_estimated")

@@ -48,6 +48,7 @@ from sqlalchemy import (
     literal,
     or_,
     select,
+    tuple_,
     update,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -723,6 +724,31 @@ async def count_all(session: AsyncSession) -> int:
     code should prefer the tenant-scoped helpers above.
     """
     return int((await session.execute(select(func.count()).select_from(UsageEvent))).scalar_one())
+
+
+async def cost_by_request(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    requests: Collection[tuple[str, str]],
+    estimated: set[tuple[str, str]] | None = None,
+) -> dict[tuple[str, str], float]:
+    """The spend of each (session, event) request in `requests` that has a usage row, priced
+    as every spend view prices it; `estimated` gets those holding an estimate."""
+    if not requests:
+        return {}
+    keys = [UsageEvent.managed_session_id, UsageEvent.event_id]
+    marked: set[tuple[Any, ...]] = set()
+    costs = await _costs_by_keys(
+        session,
+        keys,
+        UsageEvent.tenant_id == tenant_id,
+        tuple_(*keys).in_(list(requests)),
+        estimated=marked,
+    )
+    if estimated is not None:
+        estimated.update((str(s), str(e)) for s, e in marked)
+    return {(str(s), str(e)): cost for (s, e), cost in costs.items()}
 
 
 async def cost_for_session(

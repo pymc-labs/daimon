@@ -500,6 +500,38 @@ async def test_a_turns_stored_cost_is_marked_until_its_report_is_read(sessions):
     assert await cost() == (Decimal("0.001"), 0, 0, False)
 
 
+async def test_a_web_replys_cost_is_marked_until_its_report_is_read(sessions):
+    """A web reply's cost is priced from its requests when read: an estimate marks it, and
+    the report, read by whichever process, makes it exact and unmarked."""
+    from daimon.core._models import UsageEvent
+    from daimon.core.stores import web_chat
+    from daimon.core.stores.domain import WebMessageBlocks, WebMessageRow
+    from sqlalchemy import select
+
+    await admit(sessions, tariff=REPORTED, key="estimate")
+    assert await record(sessions, observation(revision=2, estimated=True), admission_key="estimate")
+    async with sessions.begin() as db:
+        event_id = await db.scalar(select(UsageEvent.event_id))
+    # Stored as the reply ended, before the estimate was read.
+    reply = WebMessageRow(
+        id=uuid.uuid4(), tenant_id=TENANT, thread_id=uuid.uuid4(), role="assistant",
+        content="ok", blocks=WebMessageBlocks(), turn_id=None, status="done", cost_usd=None,
+        duration_ms=1, feedback=None, seq=1, created_at=NOW,
+        usage_refs=[{"session_id": "session", "event_id": event_id}],
+    )  # fmt: skip
+
+    async def cost() -> tuple[Decimal | None, bool]:
+        async with sessions.begin() as db:
+            [row] = await web_chat.priced(db, [reply], markup=Decimal(2))
+        return row.cost_usd, row.cost_estimated
+
+    usd, marked = await cost()
+    assert usd and usd > 0 and marked
+    exact = observation(revision=3, reported_cost_usd=Decimal("0.001"))
+    assert await record(sessions, exact, admission_key="estimate")
+    assert await cost() == (Decimal("0.002"), False)
+
+
 async def test_a_workflow_runs_stored_cost_is_marked_until_its_report_is_read(sessions):
     """A workflow run's and attempt's costs follow their lane's requests: an estimate marks
     them, and the report, read by whichever process, makes them exact and unmarked."""

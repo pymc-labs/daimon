@@ -2220,6 +2220,9 @@ class WebMessageRow(BaseModel):
     feedback: Literal["up", "down"] | None
     seq: int
     created_at: datetime
+    usage_refs: list[dict[str, str]] = []
+    #: Whether `cost_usd` holds a request billed at an estimate; set by `web_chat.priced`.
+    cost_estimated: bool = False
 
 
 MonitoredPlatform = Literal["discord", "slack", "teams", "web", "mcp"]
