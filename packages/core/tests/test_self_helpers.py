@@ -236,7 +236,12 @@ async def _ask_self(sm: async_sessionmaker[AsyncSession], origin: TurnOriginRow,
 def _desk(sm: async_sessionmaker[AsyncSession], origin: TurnOriginRow, runner: Any) -> _Desk:
     return _Desk(
         deps=deps_for(sm=sm),
-        request=cast(AdmitRequest, None),
+        request=cast(
+            AdmitRequest,
+            SimpleNamespace(
+                tenant_id=uuid.uuid4(), platform="slack", channel_id="C1", external_user_id="U1"
+            ),
+        ),
         origin=origin,
         asker_name="lead",
         deadline=datetime.now(UTC) + timedelta(minutes=5),
