@@ -1,6 +1,7 @@
 """Catch changes to what a person approves and what the receiver reads."""
 
 import itertools
+import re
 import uuid
 from dataclasses import replace
 from decimal import Decimal
@@ -9,6 +10,7 @@ from typing import cast
 import pytest
 from daimon.core.door_approval import Decision, decide, decision_id, proof_id, run_id
 from daimon.core.door_arguments import prepare_arguments
+from daimon.core.observability import _SECRET_NAME_EXACT, _SECRET_NAME_STEMS, _SECRET_NAME_SUFFIXES
 from daimon_door import ToolKind, strict_json
 from hypothesis import given
 from hypothesis import strategies as st
@@ -74,18 +76,11 @@ def test_number_spelling_preserves_fractional_scale(
         b'{"x":0.10000000000000001}',
         b'{"x":0e-100000000}',
         b'{"x":{"access_token":"example"}}',
-        pytest.param({"access_token": "example"}, id="access-token-key"),
-        pytest.param({"sessions_access_token": "example"}, id="session-token-key"),
         pytest.param({"x": [{"sessions_access_token": "example"}]}, id="nested-session-token-key"),
         pytest.param({"cache_access_token": "example"}, id="cache-access-token-key"),
         pytest.param({"x": "A\u034fB"}, id="invisible-joiner-value"),
         pytest.param({"pass\u034fword": "example"}, id="invisible-joiner-key"),
         pytest.param({"x": "A\ufe0f"}, id="invisible-variation-selector"),
-        pytest.param({"x": "a\x00b"}, id="nul-value"),
-        pytest.param({"x": "a\x08b"}, id="backspace-value"),
-        pytest.param({"x": "a\x1bb"}, id="escape-value"),
-        pytest.param({"x\t": "example"}, id="tab-key"),
-        pytest.param({"x\r": "example"}, id="carriage-return-key"),
         {"x": "\u0085"},
         {"\u202e": "x"},
         {"x[0]": "forged path"},
@@ -106,24 +101,113 @@ def test_refuses_unrepresentable_values(raw: object) -> None:
         prepare_arguments("sample", "change", raw)
 
 
+def _secret_word_spellings(word: str) -> set[str]:
+    title = word.capitalize()
+    return {
+        word,
+        word.upper(),
+        f"service_{word}_value",
+        f"service{title}Value",
+        f"Service{title}Value",
+        f"service-{word}-value",
+        f"service.{word}.value",
+        f"service {word} value",
+        f"SERVICE_{word.upper()}_VALUE",
+        f"service_{word}",
+        f"{word}_value",
+        f"service{title}",
+        f"{title}Value",
+        f"HTTP{title}",
+        f"service2{title}",
+        f"café{title}",
+    }
+
+
+# Only complete alphanumeric vocabulary entries supply words. The logging
+# patterns also describe joined spellings and a plural suffix.
+_SECRET_WORDS = {name for name in _SECRET_NAME_EXACT if name.isalnum() and len(name) > 1} | set(
+    re.findall(r"[a-z]+", (_SECRET_NAME_STEMS + "|" + _SECRET_NAME_SUFFIXES).replace("[_-]?", ""))
+)
+
+
+@pytest.mark.parametrize(
+    "key",
+    sorted(
+        _SECRET_NAME_EXACT
+        | {
+            key
+            for word in _SECRET_WORDS
+            for form in {word, word.removesuffix("s") + "s"}
+            for key in _secret_word_spellings(form)
+        }
+    ),
+)
+@pytest.mark.parametrize("nested", [False, True], ids=["root", "nested"])
+def test_secret_argument_names_are_refused(key: str, nested: bool) -> None:
+    args = {key: "example"}
+    with pytest.raises(ValueError, match="unsafe argument key"):
+        prepare_arguments("sample", "change", {"outer": [args]} if nested else args)
+
+
+@pytest.mark.parametrize(
+    ("key", "reason"),
+    [
+        ("top_k", "k is a secret name only on its own"),
+        ("k_folds", "k is a secret name only on its own"),
+        ("ks", "the plural of exact-only k is not a secret word"),
+        ("author_name", "author and name are ordinary words"),
+        ("authorName", "author and name are ordinary words"),
+        ("max_tokens", "max tokens is explicitly allowed count metadata"),
+        ("maxTokens", "max tokens is explicitly allowed count metadata"),
+        ("max-tokens", "max tokens is explicitly allowed count metadata"),
+        ("cache_read_input_tokens", "cache read input tokens is explicitly allowed count metadata"),
+        ("cacheReadInputTokens", "cache read input tokens is explicitly allowed count metadata"),
+        ("tokenizer", "tokenizer is one ordinary word"),
+        ("keyboard", "keyboard is one ordinary word"),
+        ("monkey", "monkey is one ordinary word"),
+        ("secretary", "secretary is one ordinary word"),
+        ("passwordless_login", "passwordless and login are ordinary words"),
+    ],
+    ids=lambda value: value if " " not in value else "",
+)
+def test_ordinary_argument_names_preserve_values(key: str, reason: str) -> None:
+    original = {key: "example"}
+    try:
+        args = prepare_arguments("sample", "change", original)
+    except ValueError as error:
+        pytest.fail(f"{key}: {reason} ({error})")
+    assert strict_json(args.ordered) == original, reason
+
+
+@pytest.mark.parametrize("code", [*range(0x20), 0x7F], ids=lambda code: f"U+{code:04X}")
+def test_argument_control_characters(code: int) -> None:
+    char = chr(code)
+    with pytest.raises(ValueError, match="unsafe argument text"):
+        prepare_arguments("sample", "change", {f"a{char}b": "example"})
+    if char in "\n\t\r":
+        # CR is stored as LF after newline normalization, like CRLF.
+        args = prepare_arguments("sample", "change", {"text": f"a{char}b"})
+        assert strict_json(args.ordered) == {"text": "a\tb" if char == "\t" else "a\nb"}
+    else:
+        with pytest.raises(ValueError, match="unsafe argument text"):
+            prepare_arguments("sample", "change", {"text": f"a{char}b"})
+
+
 def test_native_values_and_unicode() -> None:
     args = prepare_arguments(
         "sample",
         "change",
-        {"max_tokens": 2, "text": "e\u0301\r\n\t\u2028\u2029", "author_name": "Ada"},
+        {"max_tokens": 2, "text": "e\u0301\r\n\t\u2028\u2029", "author_name": "example"},
     )
     assert (
-        args.ordered == '{"max_tokens":2,"text":"e\u0301\\n\\t\\u2028\\u2029","author_name":"Ada"}'
+        args.ordered
+        == '{"max_tokens":2,"text":"e\u0301\\n\\t\\u2028\\u2029","author_name":"example"}'
     )
     assert strict_json(args.ordered) == {
         "max_tokens": 2,
         "text": "e\u0301\n\t\u2028\u2029",
-        "author_name": "Ada",
+        "author_name": "example",
     }
-    assert (
-        prepare_arguments("sample", "change", {"cache_read_input_tokens": 2}).ordered
-        == '{"cache_read_input_tokens":2}'
-    ), "named cache counts are ordinary metadata"
     assert prepare_arguments("sample", "change").ordered == "{}"
     for first, second in (
         (9007199254740992, 9007199254740993),

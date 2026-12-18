@@ -54,6 +54,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Literal, cast
 from urllib.parse import unquote, urlsplit, urlunsplit
 
+import regex
 import sentry_sdk
 import structlog
 from daimon.core.release import current_release
@@ -121,10 +122,18 @@ _SECRET_NAME_ALLOW = re.compile(
     # `exempt_sessions`, `token_present`, `key_count`.
     r"|session_id$|^sessions_[a-z_]+$|^[a-z_]+_sessions$|_present$|_count$"
 )
-_APPROVAL_SECRET_WORDS = re.compile(
-    rf"(?<![^\W_])(?:{_SECRET_NAME_STEMS}|{_SECRET_NAME_SUFFIXES}|"
-    + "|".join(re.escape(name) for name in sorted(_SECRET_NAME_EXACT))
-    + r")s?(?![^\W_])"
+_APPROVAL_SECRET_WORDS = frozenset(
+    word
+    for name in _SECRET_NAME_EXACT.union(
+        _SECRET_NAME_STEMS.replace("[_-]?", "").split("|"),
+        _SECRET_NAME_SUFFIXES.replace("s?", "").split("|"),
+    )
+    if len(name) > 1 and name.isalnum()
+    for word in ((name,) if name.endswith("s") else (name, f"{name}s"))
+)
+_APPROVAL_WORD_BOUNDARY = regex.compile(
+    r"[^\p{L}\p{N}]+|(?<=[\p{Lowercase}\p{Nd}\p{Numeric_Type=Digit}])(?=\p{Uppercase})"
+    r"|(?<=\p{Uppercase})(?=\p{Uppercase}\p{Lowercase})"
 )
 _APPROVAL_TOKEN_COUNTS = re.compile(
     rf"(?:{_TOKEN_COUNT_PREFIXES}|cache|cache_creation_input|cache_read|cache_read_input|"
@@ -227,11 +236,13 @@ def is_secret_name(name: str, *, oauth: bool = False) -> bool:
 
 
 def is_approval_secret_name(name: str) -> bool:
-    """Match secret words inside approval keys, with underscores as word separators."""
-    lowered = name.strip().lower()
+    """Match exact names and complete words in approval keys."""
+    if name.strip().lower() in _SECRET_NAME_EXACT:
+        return True
+    words = [word.lower() for word in _APPROVAL_WORD_BOUNDARY.split(name) if word]
     return (
-        _APPROVAL_TOKEN_COUNTS.fullmatch(lowered) is None
-        and _APPROVAL_SECRET_WORDS.search(lowered) is not None
+        not _APPROVAL_SECRET_WORDS.isdisjoint(words)
+        and _APPROVAL_TOKEN_COUNTS.fullmatch("_".join(words)) is None
     )
 
 
