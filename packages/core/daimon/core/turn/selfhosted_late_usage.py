@@ -178,8 +178,8 @@ async def reread(
     async def record(value: UsageObservation) -> bool:
         if value.completeness != "unknown":
             measured.add(value.id)
-        # The person and channel of the waiting request stand in for an admission saved
-        # before it named whom it bills.
+        # The person and channel of the waiting request, and the setup's agent (the one a
+        # channel's turn runs), stand in for an admission saved before it named whom it bills.
         return await record_selfhosted_usage(
             sessionmaker=sessionmaker,
             binding_id=binding_id,
@@ -190,6 +190,7 @@ async def reread(
             admission_key=None if value.turn_id is None else "selfhosted:turn:" + value.turn_id,
             markup=markup,
             channel_id=waiting.channel_id,
+            agent_id=setup.agent_id,
         )
 
     await replay_usage(

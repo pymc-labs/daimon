@@ -955,14 +955,16 @@ CUT = _harness_event(
 )
 
 
+@pytest.mark.parametrize("charged", [True, False], ids=["charged", "older-admission"])
 @pytest.mark.parametrize("first", [HARNESS_EVENTS[0], CUT], ids=["started", "cut"])
 async def test_the_scheduler_bills_usage_the_harness_reported_after_its_turn(
-    sessions, monkeypatch, first
+    sessions, monkeypatch, first, charged
 ):
     """A reply's reader stopped after the request started, or after the harness said a cut
     stream's usage was unavailable; nobody writes there again. The scheduler reads the
     session past its cursor and bills the reply's person once, and a turn reading the same
-    events later neither bills again nor moves the cursor back."""
+    events later neither bills again nor moves the cursor back. An admission saved before
+    it named whom it bills bills the setup's agent."""
     events = [first, *HARNESS_EVENTS[1:]]
     from types import SimpleNamespace
 
@@ -978,7 +980,9 @@ async def test_the_scheduler_bills_usage_the_harness_reported_after_its_turn(
         session_ref=observation().session,
         admission_key="selfhosted:turn:turn-a",
         tariff=TARIFF,
-        charged_to=ChargedTo(platform_user_id="person-a", channel_id="channel", agent_id="agent"),
+        charged_to=ChargedTo(platform_user_id="person-a", channel_id="channel", agent_id="agent")
+        if charged
+        else None,
     )
     assert await _replay(sessions, events[:1], after=0, person="person-a") == 1
     reads = []
@@ -992,7 +996,9 @@ async def test_the_scheduler_bills_usage_the_harness_reported_after_its_turn(
         return Harness()
 
     async def setup(*_, **__):
-        return SimpleNamespace(infrastructure_usd=Decimal(0), deadline_s=300.0)
+        return SimpleNamespace(
+            infrastructure_usd=Decimal(0), deadline_s=300.0, agent_id="setup-agent"
+        )
 
     monkeypatch.setattr(selfhosted_models, "harness_transport", transport)
     monkeypatch.setattr(selfhosted_catalog, "get_setup", setup)
@@ -1008,6 +1014,7 @@ async def test_the_scheduler_bills_usage_the_harness_reported_after_its_turn(
         rows = await usage_events.list_for_tenant(db, tenant_id=TENANT)
         cursor = await contexts.replay_cursor(db, tenant_id=TENANT, binding_id="selfhosted-binding")
     assert [row.platform_user_id for row in rows] == ["person-a"] and cursor == 3
+    assert [row.agent_id for row in rows] == ["agent" if charged else "setup-agent"]
     # A turn that read from the old cursor records nothing twice, and the cursor stays.
     assert await _replay(sessions, events[:2], after=0, person="person-b") == 2
     async with sessions() as db:
