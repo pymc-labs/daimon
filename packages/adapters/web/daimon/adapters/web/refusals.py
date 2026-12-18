@@ -10,7 +10,12 @@ from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.stores.domain import WebRefusalCard
 from daimon.core.turn.admission import AdmissionDenied, MissingTurnConfigError
 from daimon.core.turn.errors import SessionBusyError
-from daimon.core.turn.notices import RefusalNouns, admission_refusal_lines, provider_name
+from daimon.core.turn.notices import (
+    RefusalNouns,
+    admission_refusal_lines,
+    lost_files_copy,
+    provider_name,
+)
 
 # Every way spending is stopped reads the same to the person: ask an admin for credit.
 _OUT_OF_CREDIT = frozenset(
@@ -120,7 +125,9 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
             return _refusal(f"{named} can't run this chat here.", _NO_ANSWER, ask, way_back)
 
 
-def failed() -> WebRefusalCard:
+def failed(error: BaseException | None = None) -> WebRefusalCard:
+    if (lost := lost_files_copy(error)) is not None:
+        return _refusal(lost[0], _NO_ANSWER, lost[1])
     return _refusal("Something went wrong.", "No answer was given.", "Try again in a moment.")
 
 

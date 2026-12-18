@@ -479,6 +479,32 @@ def test_a_refused_submit_to_a_sealed_conversation_shows_the_same_words() -> Non
     assert notice is not None and notice.next_step == "Start a new conversation to carry on."
 
 
+@pytest.mark.parametrize("failed_root", [True, False])
+def test_a_selfhosted_reply_that_lost_its_working_files_says_the_next_message_starts_fresh(
+    failed_root: bool,
+) -> None:
+    """A parked reply whose volume is gone ends as an errored root (a checkpoint survived) or
+    as a refused decision (none did). Both name the files and what the next message does."""
+    from daimon.core.errors import TurnError
+    from daimon.core.turn.hosted_io import root_failed
+    from daimon.core.turn.termination import termination_reason
+    from mux.errors import ProviderError
+
+    cause = (
+        root_failed("sandbox_lost")
+        if failed_root
+        else ProviderError("upstream", retryable=False, native_code="sandbox_lost")
+    )
+    assert cause.native_code == "sandbox_lost"
+    error = TurnError(kind="upstream", message=str(cause), cause=cause)
+    notice = render_termination_notice(termination_reason(error), state=TurnState(error=error))
+    assert notice is not None
+    assert (notice.title, notice.next_step) == (
+        "This reply couldn't continue: its working files are gone.",
+        "Your next message starts a fresh reply.",
+    )
+
+
 def test_a_failed_preparation_names_an_unnamed_agent_in_lower_case():
     """The agent sits mid-sentence: "couldn't get this agent ready", never "This agent"."""
     for cause in ("preparation_busy", "preparation_failed"):

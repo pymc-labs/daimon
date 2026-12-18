@@ -1716,6 +1716,65 @@ async def test_agent_mcp_credential_requires_scoped_resolver_before_any_harness_
         assert calls == []
 
 
+@pytest.mark.parametrize("ending", ["before_click", "on_click", "never"])
+async def test_a_decision_after_the_volume_is_lost_says_so_and_the_next_message_runs(ending):
+    """A checkpoint that survives has the harness end the parked turn as lost, before the
+    decision or on it; none leaves the harness knowing nothing of the turn. Each reads as
+    lost working files, and the conversation takes a new turn."""
+    fake = Harness("approval")
+
+    def lose():
+        error = {"kind": "sandbox_lost", "message": "restarted"}
+        fake.emit("error", {**error, "retryable": False})
+        fake.emit("turn_ended", {"outcome": "interrupted", "reason": "restart", "error": error})
+
+    def handle(request):
+        if request.url.path.endswith("/actions"):
+            if ending == "on_click":
+                lose()
+            return httpx.Response(404, json={"detail": "No active turn"})
+        return fake.handle(request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        driver, session = await setup(client, fake)
+        turn = await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        if ending == "before_click":
+            lose()
+        approve = UserToolConfirmation(action_id="approval", decision="allow")
+        with pytest.raises(ProviderError) as lost:
+            await driver.events.send(
+                SCOPE, session.ref, [approve], key="approve", expected_turn=turn.turn_id
+            )
+        assert (lost.value.native_code, lost.value.retryable) == ("sandbox_lost", False)
+        events, _ = await driver.events.replay(SCOPE, session.ref)
+        end = next(e for e in events if e.type == "session.turn_ended")
+        assert (end.turn_id, end.payload["outcome"], end.payload["native_reason"]) == (
+            turn.turn_id,
+            "errored",
+            "sandbox_lost",
+        )
+        assert (await driver.events.reconcile(SCOPE, session.ref)).active_root_turn is None
+        fake.mode = "complete"
+        again = await driver.events.send(SCOPE, session.ref, [MESSAGE], key="next")
+        assert again.status == "queued" and again.turn_id != turn.turn_id
+
+
+async def test_a_decision_the_harness_holds_no_request_for_says_the_files_are_gone():
+    fake = Harness("approval")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+        driver, session = await setup(client, fake)
+        turn = await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        with pytest.raises(ProviderError) as lost:
+            await driver.events.send(
+                SCOPE,
+                session.ref,
+                [UserToolConfirmation(action_id="other", decision="allow")],
+                key="approve",
+                expected_turn=turn.turn_id,
+            )
+        assert lost.value.native_code == "sandbox_lost"
+
+
 @pytest.mark.parametrize("retry_key", ["approve", "another-operation"])
 async def test_approval_reposts_identical_decision_after_one_connect_error(retry_key):
     fake, actions = Harness("approval"), []

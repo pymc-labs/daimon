@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import pytest
-from daimon.adapters.web.refusals import refusal_for
+from daimon.adapters.web.refusals import failed, refusal_for
+from daimon.core.errors import TurnError
 from daimon.core.turn.errors import AdmissionDenialReason, AdmissionDenied
 from daimon.core.turn.notices import RefusalNouns, admission_refusal_lines
+from mux.errors import ProviderError
 
 
 def test_a_lost_conversation_card_says_to_start_a_new_thread() -> None:
@@ -29,3 +31,13 @@ def test_a_spent_daily_budget_card_says_what_chat_says(
     title, help = admission_refusal_lines(reason, RefusalNouns.for_caller("web"), provider=provider)
     assert (card.title, card.help) == (title, help), "the web words are the shared notice's words"
     assert "midnight UTC" in card.help, "the card says when it resets"
+
+
+def test_a_reply_that_lost_its_working_files_card_says_the_next_message_starts_fresh() -> None:
+    cause = ProviderError("upstream", retryable=False, native_code="sandbox_lost")
+    card = failed(TurnError(kind="upstream", message="lost", cause=cause))
+    assert (card.title, card.help) == (
+        "This reply couldn't continue: its working files are gone.",
+        "Your next message starts a fresh reply.",
+    )
+    assert failed().title == "Something went wrong."

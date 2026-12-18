@@ -362,7 +362,7 @@ class WebTurns:
         except Exception as exc:
             log.error("web.turn.failed", thread_id=str(thread.id), exc_info=exc)
             capture_exception_with_scope(exc)
-            await self._end(lifecycle, "done", failed())
+            await self._end(lifecycle, "done", failed(exc))
         finally:
             self._cancels.pop(thread.id, None)
             self.lifecycles.pop(thread.id, None)
@@ -636,7 +636,7 @@ class WebTurns:
                 exc_info=outcome.state.error,
             )
             finish_with_error(outcome.state.error)
-            await lifecycle.finish("done", card=failed())
+            await lifecycle.finish("done", card=failed(outcome.state.error))
         else:
             used_tools = any(isinstance(b, ToolUseBlock) for b in outcome.state.content)
             if used_tools and outcome.outputs is not None:

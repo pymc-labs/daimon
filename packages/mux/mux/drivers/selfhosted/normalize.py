@@ -206,11 +206,13 @@ def normalize(event: wire.Event, session: ResourceRef) -> mux.Event:
                 mux.UserMessagePayload(input_id=data.input_id, content=(), mode="steer"),
             )
         case wire.TurnEndedData():
+            # A turn cut off by a lost volume cannot continue: it failed, it was not stopped.
+            lost = data.error is not None and data.error.kind == wire.SANDBOX_LOST
             type_, payload = (
                 "session.turn_ended",
                 mux.TurnEndedPayload(
                     root_turn_id=event.turn_id,
-                    outcome=data.outcome,
+                    outcome="errored" if lost else data.outcome,
                     native_reason=data.error.kind if data.error else data.reason,
                 ),
             )

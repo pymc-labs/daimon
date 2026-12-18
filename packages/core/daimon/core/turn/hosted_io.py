@@ -58,7 +58,7 @@ from mux.contracts.receipts import CancelReceipt, OperationStatus, SendReceipt, 
 from mux.contracts.usage import UsageObservation
 from mux.drivers.openai import SCHEMA_DATE, OpenAIUsage
 from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedUsage
-from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED
+from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED, SANDBOX_LOST
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
 from pydantic import BaseModel, JsonValue, TypeAdapter
 
@@ -90,8 +90,10 @@ class HostedPersistence(Protocol):
 
 
 def root_failed(native_reason: str | None) -> ProviderError:
-    """The error for an errored root; a sealed self-hosted conversation keeps its reason."""
-    code = CLEANUP_EXHAUSTED if native_reason == CLEANUP_EXHAUSTED else "host_root_failed"
+    """The error for an errored root; a sealed self-hosted conversation, or one whose working
+    files were lost, keeps its reason."""
+    kept = native_reason in (CLEANUP_EXHAUSTED, SANDBOX_LOST)
+    code = native_reason if kept and native_reason else "host_root_failed"
     return ProviderError("upstream", retryable=False, native_code=code)
 
 

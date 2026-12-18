@@ -48,6 +48,10 @@ from mux.state.operations import request_digest
 
 log = logging.getLogger(__name__)
 
+#: The harness's reply to a decision for a turn it does not run (a parked turn that lost its
+#: volume).
+NO_ACTIVE_TURN = "No active turn"
+
 SkillResolver = Callable[[Scope, SkillRef], Awaitable[wire.Skill]]
 
 
@@ -196,6 +200,8 @@ class SelfHostedEvents:
         self._history: dict[ResourceRef, dict[int, wire.Event]] = {}
         # The seq a fresh read started after: earlier turns had ended and were persisted.
         self._floor: dict[ResourceRef, int] = {}
+        # Turns a harness that lost its volume no longer knows and never ended.
+        self._lost: dict[ResourceRef, set[str]] = {}
         # Each request's newest observation, and the turns that have one.
         self._observed: dict[ResourceRef, dict[str, UsageObservation]] = {}
         self._metered: dict[ResourceRef, set[str]] = {}
@@ -266,6 +272,37 @@ class SelfHostedEvents:
         self._normalized.setdefault(ref, {})[raw.seq] = normalized
         return normalized
 
+    @staticmethod
+    def _lost_files() -> ProviderError:
+        """A decision that cannot continue its turn because the working files are gone."""
+        return ProviderError("upstream", retryable=False, native_code=wire.SANDBOX_LOST)
+
+    def _ended_lost(self, session: ResourceRef, turn_id: str) -> bool | None:
+        """Whether the harness ended the turn as lost with its volume; None if it never ended it."""
+        for raw in self._history.get(session, {}).values():
+            if raw.type == "turn_ended" and raw.turn_id == turn_id:
+                error = raw.data.get("error")
+                return isinstance(error, dict) and error.get("kind") == wire.SANDBOX_LOST
+        return None
+
+    def _lost_end(self, ref: ResourceRef, turn_id: str, sequence: int) -> Event:
+        """The end a lost turn never got from its harness. It shares the last event's sequence,
+        so a reader that follows sequences skips it, and a projection reads the turn as over."""
+        raw = wire.Event(
+            seq=sequence,
+            session_id=ref.id,
+            turn_id=turn_id,
+            at=datetime.now(UTC),
+            type="turn_ended",
+            data={
+                "outcome": "interrupted",
+                "error": {"kind": wire.SANDBOX_LOST, "message": "The working files are gone"},
+            },
+        )
+        return normalize(raw, ref).model_copy(
+            update={"id": f"selfhosted:{ref.id}:{turn_id}:{wire.SANDBOX_LOST}"}
+        )
+
     async def cursor(self, session: ResourceRef) -> int:
         persisted = await self.high_water(session) if self.high_water is not None else 0
         value = max(
@@ -322,6 +359,9 @@ class SelfHostedEvents:
             elif self._history[ref][event.seq] != event:
                 raise ContinuityLost(ref.id, ("harness changed a committed event",))
         result = list(self._normalized.get(ref, {}).values())
+        over = {event.turn_id for event in result if event.type == "session.turn_ended"}
+        for turn_id in sorted(self._lost.get(ref, set()) - over):
+            result.append(self._lost_end(ref, turn_id, result[-1].sequence))
         pending = {
             receipt.turn_id
             for (session, _), (_, receipt) in self._sends.items()
@@ -788,7 +828,8 @@ class SelfHostedEvents:
                 None,
             )
             if requested is None:
-                raise ProviderError("conflict", retryable=False, native_code="action_not_pending")
+                # The harness holds no request for this decision: its journal went with the volume.
+                raise self._lost_files()
             turn_id = requested.turn_id
             call = wire_id(str(requested.data.get("call_id"))), thread_of(requested)
             if isinstance(event, UserToolConfirmation):
@@ -815,6 +856,9 @@ class SelfHostedEvents:
             )
             snapshot = self.projection(session, values, False)
             pending = any(action.id == event.action_id for action in snapshot.required_actions)
+            lost = turn_id in self._lost.get(session, ()) or self._ended_lost(session, turn_id)
+            if lost and not settled and not pending:
+                raise self._lost_files()
             if settled:
                 receipt = SendReceipt(
                     operation_id=key, status="processed", input_ids=(key,), turn_id=turn_id
@@ -843,6 +887,11 @@ class SelfHostedEvents:
                         mcp_authorization=mcp_authorization,
                     )
                 except ProviderError as error:
+                    if error.native_code == "404" and error.native_error_code == NO_ACTIVE_TURN:
+                        await self.replay(scope, session)
+                        if self._ended_lost(session, turn_id) is not False:
+                            self._lost.setdefault(session, set()).add(turn_id)
+                            raise self._lost_files() from error
                     if not error.retryable:
                         raise
                     try:

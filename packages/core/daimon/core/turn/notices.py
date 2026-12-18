@@ -18,7 +18,7 @@ from daimon.core.turn.state import ToolUseBlock, TurnState
 from daimon.core.turn.status_lines import format_duration
 from daimon.core.turn.termination import TerminationReason
 from mux.contracts.config import DEFAULT_BACKEND
-from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED
+from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED, SANDBOX_LOST
 from mux.errors import ProviderError
 from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
 from mux.profiles.selfhosted import LOOP
@@ -29,6 +29,7 @@ __all__ = [
     "admission_refusal_text",
     "fit_notice",
     "is_stuck_session",
+    "lost_files_copy",
     "render_termination_notice",
     "short_ref",
 ]
@@ -600,6 +601,8 @@ def render_termination_notice(
             "This conversation's tools stopped responding.",
             "Start a new conversation to carry on.",
         )
+    elif (lost := lost_files_copy(failure)) is not None:
+        copy = _Copy(*lost)
     elif is_stuck_session(reason, error or (state.error if state is not None else None)):
         copy = _Copy(
             "This conversation is stuck on an earlier request.",
@@ -646,6 +649,22 @@ def render_termination_notice(
         finished_tools=finished,
         request_id=request_id,
     )
+
+
+def lost_files_copy(error: BaseException | None) -> tuple[str, str] | None:
+    """Plain words for a self-hosted reply whose working files are gone, else None.
+
+    A reply waiting on an approval loses them when its volume does; the next message starts
+    a fresh reply in the same conversation."""
+    if any(
+        isinstance(cause, ProviderError) and cause.native_code == SANDBOX_LOST
+        for cause in _error_chain(error)
+    ):
+        return (
+            "This reply couldn't continue: its working files are gone.",
+            "Your next message starts a fresh reply.",
+        )
+    return None
 
 
 def provider_quota_copy(error: BaseException | None) -> tuple[str, str] | None:

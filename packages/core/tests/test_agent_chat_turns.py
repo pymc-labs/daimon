@@ -434,3 +434,15 @@ async def test_an_agents_threads_are_the_sessions_its_revisions_bind(
         ("session-T1", "C1", "T1", "running")
     ], "only the thread bound to the agent's revision, as its journal last stood"
     assert other == [], "another agent's threads are not its own"
+
+
+def test_a_conversation_whose_reply_lost_its_working_files_says_so() -> None:
+    from daimon.core.errors import TurnError
+    from mux.errors import ProviderError
+
+    cause = ProviderError("upstream", retryable=False, native_code="sandbox_lost")
+    error = TurnError(kind="upstream", message="provider ended the turn", cause=cause)
+    assert chats._described(error) == (  # pyright: ignore[reportPrivateUsage]
+        "This reply couldn't continue: its working files are gone. "
+        "Your next message starts a fresh reply."
+    )

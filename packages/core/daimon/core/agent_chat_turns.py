@@ -52,6 +52,7 @@ from daimon.core.turn.ceiling import turn_deadline
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.lifecycle import TurnLifecycle
+from daimon.core.turn.notices import lost_files_copy
 from daimon.core.turn.posture import ExemptReason
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import run_prepared_turn
@@ -324,6 +325,8 @@ def _exempt(value: str | None) -> ExemptReason | None:
 
 
 def _described(error: BaseException) -> str:
+    if (lost := lost_files_copy(error)) is not None:
+        return " ".join(lost)
     message = getattr(error, "message", None)
     return message if isinstance(message, str) and message else str(error) or type(error).__name__
 

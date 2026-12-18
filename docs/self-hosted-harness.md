@@ -212,20 +212,20 @@ These variables of the `harness` service tune it; set one in
 The pool adds these limits:
 
 - **Root on the host.** Whoever takes over the manager, which starts containers,
-  is root on the host. Rootless Docker narrows this.
+  is root on the host. Rootless Docker narrows it.
 - **Public internet.** A container can send its own data to any public address
   on ports 80 and 443, or in names resolved by the host's DNS. Tools that ignore
   proxy variables, SSH git remotes and raw sockets have no network. A container
-  holds 64 connections at most; one idle for five minutes closes. Unknown names
-  are refused.
+  holds 64 connections at most; an idle one closes after five minutes. Unknown
+  names are refused.
 - **Shared host.** Containers share the kernel.
 - **Restarts.** Stopping the manager removes every container and ends running
-  replies with the reason `restart`; waiting approvals survive. After a crash it
-  keeps containers on its own image. A second manager in the project refuses to
-  start.
+  replies as `restart`; waiting approvals survive. After a crash it
+  keeps containers on its own image. A second manager refuses to start.
 - **Backups.** Conversation volumes, `harness_data` and `harness_checkpoints`
-  are Docker volumes outside the Postgres backup. Checkpoints restore a
-  conversation only when its volume is gone.
+  sit outside the Postgres backup. Checkpoints restore a conversation only
+  when its volume is gone. A waiting approval then ends its reply: the next
+  message starts afresh.
 
 ## Upgrade the harness
 

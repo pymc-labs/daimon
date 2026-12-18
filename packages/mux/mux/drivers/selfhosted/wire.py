@@ -50,6 +50,7 @@ __all__ = [
     "OUTPUT_FILES_MAX",
     "OUTPUT_FILE_MAX_BYTES",
     "PROTOCOL",
+    "SANDBOX_LOST",
     "SKILL_MAX_BYTES",
     "TURN_SKILLS_MAX_BYTES",
     "WORKSPACE_MAX_BYTES",
@@ -126,6 +127,9 @@ PROTOCOL = "daimon-harness/0"
 # Error kind for a conversation sealed because its tools could not be stopped.
 # It is never retryable; the person starts a new conversation.
 CLEANUP_EXHAUSTED = "cleanup_exhausted"
+# Error kind for a turn the harness ended because the conversation's working files are gone
+# (its volume was lost): the turn cannot continue, and the next message starts fresh.
+SANDBOX_LOST = "sandbox_lost"
 
 
 class WireModel(BaseModel):

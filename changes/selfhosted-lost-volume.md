@@ -1,0 +1,1 @@
+- **A self-hosted reply waiting for an approval says when its working files are gone.** If the conversation's volume is lost while an approval waits, the card is closed and the chat, the web page and agent chat say the reply couldn't continue because its working files are gone. The next message starts a fresh reply in the same conversation.
