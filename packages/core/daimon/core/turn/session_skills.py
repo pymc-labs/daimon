@@ -57,6 +57,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
+    from daimon.core.session_snapshot import MaSkill
     from daimon.core.turn.prepare import ProviderPreparationRequest
 
 log = structlog.get_logger(__name__)
@@ -688,6 +689,12 @@ async def measure_carried_skills(
     return pins, sizes
 
 
+def attached_channel_skills(request: ProviderPreparationRequest) -> tuple[MaSkill, ...]:
+    """The turn's channel skills a template's conversation carries: none where they are Off."""
+    admission = request.admission
+    return admission.identity.extra_skills(admission.channel_skills, admission.platform_skill_ids)
+
+
 async def channel_session_skills(
     request: ProviderPreparationRequest, profile: Profile, scope: Scope
 ) -> tuple[tuple[SkillRef, ...], tuple[str, ...], dict[str, str]]:
@@ -696,7 +703,7 @@ async def channel_session_skills(
     It has no capture, so they are measured here; one over the profile's limits,
     or unreadable, is a named `skill:` loss.
     """
-    deps, skills = request.deps, request.admission.channel_skills
+    deps, skills = request.deps, attached_channel_skills(request)
     if not attaches_session_skills(profile):
         return (), (), {}
     # The built-ins (a Teams turn's docx, pptx, xlsx) go as their open copies.

@@ -44,7 +44,12 @@ from daimon.core.turn.replace_binding import (
     recorded_facts,
     replace_binding,
 )
-from daimon.core.turn.session_skills import SessionSkillFiles, tell_left_out, turn_session_skills
+from daimon.core.turn.session_skills import (
+    SessionSkillFiles,
+    attached_channel_skills,
+    tell_left_out,
+    turn_session_skills,
+)
 from daimon.core.turn.unattended_capabilities import routine_builtins_withheld
 from daimon.core.usage_recording import record_provider_usage
 from mux.contracts.config import ConfigRevision
@@ -198,7 +203,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         or request.deps.state_store is not journal.state_store
     ):
         raise UnsupportedCapability(("gemini_pinned_deployment",), PROFILE)
-    if admission.channel_skills and (
+    if attached_channel_skills(request) and (
         deployment.max_output_tokens is not None
         if installs_skills
         else target is None or "skills" not in target.declared_drops
