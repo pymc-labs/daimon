@@ -1,7 +1,9 @@
-"""An isolated agent's agent chat turn on a provider other than Claude.
+"""A turn of an agent chat conversation started with a report bundle, on a provider
+other than Claude.
 
-`sessions.create_isolated_session` builds the Claude one from the agent's own definition
-and the report bundle alone. Here the same turn's target is the agent's own definition
+On Claude such a conversation is a session `sessions.create_isolated_session` builds from
+the agent's own definition and the bundle alone; a conversation started without one is
+an ordinary session. Here the same turn's target is the agent's own definition
 with no MCP server (connectors, and Daimon's own, so no memory or helpers), and the turn
 carries no keys file, no repository checkout, no MCP credential and no skill of the
 platform, the place or a feature. Each place that adds one asks `isolated_chat`.
@@ -22,10 +24,15 @@ LEFT_OUT = ("mcp", "memory", "skills")
 
 
 def isolated_chat(admission: Admission) -> bool:
-    """Whether the turn is an agent chat turn of an agent marked isolated, read from the
-    agent record the turn runs on."""
+    """Whether the turn belongs to an agent chat conversation started with a bundle, of an
+    agent marked isolated on the record the turn runs on."""
     request = admission.request
-    return request is not None and request.origin == "agent_chat" and is_isolated(admission.agent)
+    return (
+        request is not None
+        and request.origin == "agent_chat"
+        and request.isolated_chat
+        and is_isolated(admission.agent)
+    )
 
 
 def isolated_target(target: AgentSpec) -> AgentSpec:

@@ -3,8 +3,9 @@
 One scripted conversation runs on a Claude fake and on a self-hosted fake: a start returns
 the same keys and charges a caller with no person on neither, and a follow-up is refused in
 the same words when the conversation is archived, its channel was sealed since it started,
-or its agent changed, its isolation mark included. A bundle for an agent that is not
-isolated is refused in the same words on both. Source checks stay only for what a run here cannot show: the pin and
+or its agent changed, its isolation mark included. One isolation rule holds on both: a
+bundle needs an isolated agent, refused in the same words otherwise, and only a
+conversation started with one runs isolated. Source checks stay only for what a run here cannot show: the pin and
 balance gate each tool passes before it picks a backend.
 """
 

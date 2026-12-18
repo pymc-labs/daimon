@@ -1209,16 +1209,18 @@ DOCS_TOOLSET = {
     [{"backend": "gemini", "tools": [DOCS_TOOLSET], "mcp_servers": [DOCS_SERVER]}],
     indirect=True,
 )
-@pytest.mark.parametrize("isolated", [False, True], ids=["plain", "isolated"])
-async def test_an_isolated_agents_chat_turn_runs_its_own_definition_with_no_mcp(
-    switched_request, isolated
+@pytest.mark.parametrize("kind", ["plain", "isolated agent", "bundle"])
+async def test_a_bundle_conversations_turn_runs_its_own_definition_with_no_mcp(
+    switched_request, kind
 ):
     """As `create_isolated_session`: no connector, no Daimon MCP (so no memory) and no
-    skill of the platform, the place or a feature, declared so no provider adds one."""
+    skill of the platform, the place or a feature, declared so no provider adds one. An
+    isolated agent's conversation started without a bundle runs as a plain one."""
     from .test_selfhosted_host import agent_chat_request
 
     request, *_ = switched_request
-    asked, metadata = agent_chat_request(isolated)
+    asked, metadata = agent_chat_request(kind)
+    isolated = kind == "bundle"
     agent = request.admission.agent
     marked = agent.model_copy(update={"metadata": {**(agent.metadata or {}), **metadata}})
     request = replace(request, admission=replace(request.admission, request=asked, agent=marked))

@@ -456,6 +456,8 @@ class AdmitRequest:
     billing_exempt: ExemptReason | None = None
     # The account a caller with no person runs under (`admit(personless_account_id=...)`).
     personless_account_id: uuid.UUID | None = None
+    #: An agent chat conversation started with a report bundle (`isolated_chat`).
+    isolated_chat: bool = False
 
 
 @dataclass

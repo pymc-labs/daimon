@@ -123,14 +123,14 @@ Tightening access replaces an idle writable session. An active session refuses
 the restricted turn instead. The replacement skips the old session's checkpoint
 and uncommitted workspace files, and history supplies the new turn's context.
 
-An isolated agent's agent-chat conversation runs its own definition alone: no
-vault, keys, connector or MCP server, memory, repository, helper agent or
-platform, feature or channel skill. On Claude this holds for a session started
-from an uploaded bundle; on another provider, for every conversation. A bundle
-needs an isolated agent on every provider. On another provider Daimon keeps it
-and the first message carries it as a file in the agent's uploads folder, up to
-10 MiB. Setting or removing the mark ends the agent's open conversations: a
-follow-up is refused as an agent change.
+An agent-chat conversation started from an uploaded bundle runs the agent's own
+definition alone, for its whole life: no vault, keys, connector or MCP server,
+memory, repository, helper agent or platform, feature or channel skill. A bundle
+needs an isolated agent; one started without a bundle is an ordinary
+conversation. On a provider other than Claude, Daimon keeps the bundle and the
+first message carries it as a file in the agent's uploads folder, up to 10 MiB.
+Setting or removing the mark ends the agent's open conversations: a follow-up is
+refused as an agent change.
 
 People manage their own store in chat:
 

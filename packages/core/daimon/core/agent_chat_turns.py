@@ -170,8 +170,10 @@ async def admit_agent_chat(
     agent_name: str,
     channel_id: str,
     now: datetime,
+    isolated: bool,
 ) -> Admission:
-    """Admit a turn of `agent_name` for the caller, unattended, with built-ins off.
+    """Admit a turn of `agent_name` for the caller, unattended, with built-ins off, in a
+    conversation that runs `isolated` or not.
 
     Refused (`backend_unsupported`) on Claude, whose conversations are sessions of their
     own, and on a provider whose shell is always on (`SHELL_UNATTENDED`)."""
@@ -196,6 +198,8 @@ async def admit_agent_chat(
     if not is_provider_turn(admission) or revision is None:
         raise AdmissionDenied(reason="backend_unsupported")
     require_explicit_execution(revision.profile, sandbox=False)
+    if isolated and admission.request is not None:
+        return replace(admission, request=replace(admission.request, isolated_chat=True))
     return admission
 
 
@@ -366,7 +370,12 @@ class AgentChats:
         conversation_id = uuid.uuid4()
         channel_id = caller.channel_id or f"{CHANNEL_SCOPE_PREFIX}{conversation_id}"
         admission = await admit_agent_chat(
-            self._deps, caller, agent_name=agent_name, channel_id=channel_id, now=self._clock()
+            self._deps,
+            caller,
+            agent_name=agent_name,
+            channel_id=channel_id,
+            now=self._clock(),
+            isolated=bundle_id is not None,
         )
         async with self._deps.sessionmaker.begin() as db:
             row = await conversations.create(
@@ -428,6 +437,7 @@ class AgentChats:
             agent_name=row.agent_name,
             channel_id=row.channel_id,
             now=self._clock(),
+            isolated=row.isolated,
         )
 
     async def _send(

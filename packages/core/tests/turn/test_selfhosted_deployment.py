@@ -174,12 +174,13 @@ def test_with_tool_safety_off_no_agent_rule_asks_so_the_harness_asks_what_claude
     }
 
 
-@pytest.mark.parametrize("isolated", [False, True], ids=["plain", "isolated"])
-async def test_an_isolated_agents_chat_turn_gets_no_other_skill_helper_or_mcp_credential(
-    monkeypatch, isolated
+@pytest.mark.parametrize("kind", ["plain", "isolated agent", "bundle"])
+async def test_a_bundle_conversations_turn_gets_no_other_skill_helper_or_mcp_credential(
+    monkeypatch, kind
 ):
     """Its target is already isolated (`prepare_source`); the runtime adds no platform,
-    feature or place skill, no helper workers and no MCP credential."""
+    feature or place skill, no helper workers and no MCP credential. An isolated agent's
+    conversation started without a bundle gets them all, as a plain one does."""
     from dataclasses import replace
     from datetime import UTC, date, datetime, timedelta
     from decimal import Decimal
@@ -276,7 +277,8 @@ async def test_an_isolated_agents_chat_turn_gets_no_other_skill_helper_or_mcp_cr
         else:
             monkeypatch.setattr(target, name, value)
     monkeypatch.setenv(SETUP.auth_ref, "offline")
-    asked, metadata = agent_chat_request(isolated)
+    asked, metadata = agent_chat_request(kind)
+    isolated = kind == "bundle"
     agent = admission().agent
     admitted = replace(
         admission(),

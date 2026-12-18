@@ -369,7 +369,7 @@ async def _with_checkout(
 ) -> SelfHostedHostRuntime:
     """The reply's runtime with the agent's working repo checked out, as a Claude session
     mounts it (`open_turn_checkout`); the reply's end revokes its token. A watch report
-    gets none, nor an isolated agent's agent chat turn, and a failed mint leaves the reply
+    gets none, nor an isolated agent chat turn, and a failed mint leaves the reply
     without one."""
     config, fernet = request.deps.agent_github_app, request.deps.fernet
     if (

@@ -7,6 +7,5 @@
   admins can also read members' channel threads with such an agent.
   A report bundle needs an isolated agent there too. Daimon keeps it until it
   expires, and it arrives as a file in the agent's uploads folder, up to
-  10 MiB. An isolated agent's conversation there gets no keys, connectors,
-  memory, repositories, helpers or other skills, like a bundle session on
-  Claude.
+  10 MiB. A conversation started with one gets no keys, connectors, memory,
+  repositories, helpers or other skills, as on Claude.

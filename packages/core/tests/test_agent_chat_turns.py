@@ -180,8 +180,13 @@ async def test_a_replys_charts_stay_with_the_conversation_until_the_next_reply(w
 
 
 async def test_a_report_bundle_rides_with_the_turns_until_one_ends(world) -> None:
+    from .turn.test_selfhosted_host import agent_chat_request
+
     harness = Harness()
     harness.release.set()
+    world.current["admission"] = replace(
+        world.current["admission"], request=agent_chat_request("plain")[0]
+    )
     fail = {"next": True}
 
     async def drive(deps: TurnDeps, request: DriveRequest) -> TurnState:
@@ -217,9 +222,15 @@ async def test_a_report_bundle_rides_with_the_turns_until_one_ends(world) -> Non
         tenant_id, row.id, account_id=world.account.id, message="more", wait=True
     )
     assert harness.requests[-1].files == (), "later turns carry none"
+    assert row.isolated, "a conversation started with a bundle stays marked"
+    assert all(r.admission.request.isolated_chat for r in harness.requests), "each turn isolated"
     row = await agent_chats.start(world.caller, bundle_id=gone.id, **args)
     assert (row.status, row.error) == ("failed", chats.BUNDLE_EXPIRED), "an expired one is refused"
     assert len(harness.requests) == 2, "and nothing was sent"
+    row = await agent_chats.start(world.caller, **args)
+    assert not row.isolated and not harness.requests[-1].admission.request.isolated_chat, (
+        "one started without a bundle runs as any other"
+    )
 
 
 async def test_a_message_sent_meanwhile_is_steered_or_runs_next(world) -> None:

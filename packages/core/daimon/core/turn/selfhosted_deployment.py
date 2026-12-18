@@ -172,7 +172,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
 
     model = revision.model
     settings = load_settings()
-    # An isolated agent's agent chat turn runs its isolated target (`prepare_source`), with
+    # An isolated agent chat turn runs its isolated target (`prepare_source`), with
     # no skill but its own and no MCP credential.
     isolated = isolated_chat(request.admission)
     if isolated and not agent_origin:
@@ -296,7 +296,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         public_url, signing_secret = request.deps.mcp.public_url, request.deps.mcp.jwt_secret
         if public_url is None or signing_secret is None:
             raise AdmissionDenied(reason="backend_unsupported")
-        # An isolated agent's agent chat turn keeps its own skills only.
+        # An isolated agent chat turn keeps its own skills only.
         platform_authored = (
             ()
             if isolated

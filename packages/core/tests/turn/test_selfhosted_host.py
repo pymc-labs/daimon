@@ -2599,8 +2599,10 @@ async def test_the_working_repo_is_checked_out_with_a_token_for_this_reply_only(
     assert len(opened) == 1, "a watch report's read-only turn mints nothing"
 
 
-def agent_chat_request(isolated: bool):
-    """An agent chat turn's admission (`admit_agent_chat`), its agent marked isolated or not."""
+def agent_chat_request(kind: str):
+    """An agent chat turn's admission (`admit_agent_chat`) and its agent's metadata: a
+    "plain" agent, an "isolated agent" in a conversation started without a bundle, or a
+    "bundle" conversation of an isolated agent."""
     from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
     from daimon.core.turn.admission import AdmitRequest
     from daimon.core.turn_hold import RequesterOrg
@@ -2626,15 +2628,17 @@ def agent_chat_request(isolated: bool):
         spend_person=None,
         surface=None,
         principal_platform=None,
-    ), {MA_METADATA_KEY_ISOLATED: "true"} if isolated else {}
+        isolated_chat=kind == "bundle",
+    ), {} if kind == "plain" else {MA_METADATA_KEY_ISOLATED: "true"}
 
 
 @pytest.mark.parametrize("composed", ["memory"], indirect=True)
-@pytest.mark.parametrize("bundle", [True, False], ids=["bundle", "no-bundle"])
-async def test_an_isolated_agents_chat_turn_reaches_the_harness_with_its_message_only(
+@pytest.mark.parametrize("bundle", [True, False], ids=["first turn", "after delivery"])
+async def test_a_bundle_conversations_turn_reaches_the_harness_with_its_message_only(
     composed, monkeypatch, bundle
 ):
-    """No keys file, no repository or its token, no file but this conversation's bundle.
+    """No keys file, no repository or its token, no file but this conversation's bundle,
+    which only its first turn carries; a later turn stays as isolated.
     MCP servers, skills, helpers and the MCP credential: `test_selfhosted_deployment.py`."""
     from daimon.core.config import GithubAppSettings
     from daimon.core.media.files import WorkspaceFile, kept
@@ -2646,7 +2650,7 @@ async def test_an_isolated_agents_chat_turn_reaches_the_harness_with_its_message
 
     request, wire, _, _ = composed
     wire.capabilities += ["file_parts", "keys_file", "repositories"]
-    asked, isolated = agent_chat_request(isolated=True)
+    asked, isolated = agent_chat_request("bundle")
     agent = request.admission.agent
     request = replace(
         request,
@@ -2669,7 +2673,7 @@ async def test_an_isolated_agents_chat_turn_reaches_the_harness_with_its_message
                              content=KEYS_SECRET, created_at=now, updated_at=now)]  # fmt: skip
 
     async def checkout(*_args, **_kwargs):
-        raise AssertionError("an isolated agent's chat turn checks out no repository")
+        raise AssertionError("a bundle conversation's turn checks out no repository")
 
     monkeypatch.setattr(provider_env, "list_agent_files", listed)
     monkeypatch.setattr(selfhosted_host, "open_turn_checkout", checkout)

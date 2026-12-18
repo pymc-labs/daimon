@@ -39,6 +39,7 @@ class AgentChatConversationRow(BaseModel):
     billing_exempt: str | None
     seal_ids: str
     bundle_id: uuid.UUID | None
+    isolated: bool
     agent_revision: str
     title: str | None
     session_id: str | None
@@ -100,7 +101,7 @@ async def create(
     now: datetime,
 ) -> AgentChatConversationRow:
     """A conversation with no turn yet (`begin_turn` starts one), whose turns carry the
-    report bundle `bundle_id` until one ends without error."""
+    report bundle `bundle_id` until one ends without error and, given one, run isolated."""
     row = AgentChatConversation(
         id=conversation_id,
         tenant_id=tenant_id,
@@ -115,6 +116,7 @@ async def create(
         billing_exempt=billing_exempt,
         seal_ids=seal_ids,
         bundle_id=bundle_id,
+        isolated=bundle_id is not None,
         agent_revision=agent_revision,
         title=title,
         status="idle",
