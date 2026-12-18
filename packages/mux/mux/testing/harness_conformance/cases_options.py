@@ -62,6 +62,7 @@ async def capabilities(ctx: CaseContext) -> None:
         "workers": ctx.turn_request(workers={"max_parallel": 1}),
         "open_events": ctx.turn_request(open_events=True),
         "cost_limit": ctx.turn_request(max_cost_usd="1"),
+        "command_limit": ctx.turn_request(command_s=30),
         "search_tools": ctx.turn_request(tool_policy={"glob": "auto"}),
         "providers": ctx.turn_request(model=unknown_model),
     }
@@ -103,7 +104,10 @@ async def capabilities(ctx: CaseContext) -> None:
     plain = ctx.turn_request()
     sent = plain.model_dump(mode="json")
     check(not NEW_TURN_FIELDS & sent.keys(), "a default turn carries a field a harness may lack")
-    check("max_cost_usd" not in as_dict(sent["limits"]), "a default turn carries a cost limit")
+    check(
+        as_dict(sent["limits"]).keys() == {"max_tool_calls", "deadline_s"},
+        "a default turn carries a cost or command limit",
+    )
     ctx.script(say("old shape"))
     check((await ctx.run_turn(plain)).outcome == "completed", "an old-shape turn did not complete")
 

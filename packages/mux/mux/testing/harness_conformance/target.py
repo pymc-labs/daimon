@@ -156,6 +156,7 @@ class CaseContext:
         max_tool_calls: int = 5,
         deadline_s: float = 60,
         max_cost_usd: str | None = None,
+        command_s: float | None = None,
         model: str | None = None,
         session_id: str | None = None,
         files: Sequence[FilePart] = (),
@@ -165,7 +166,10 @@ class CaseContext:
         self._turns += 1
         tag = f"{self.conversation}-{self._turns}"
         limits = Limits(
-            max_tool_calls=max_tool_calls, deadline_s=deadline_s, max_cost_usd=max_cost_usd
+            max_tool_calls=max_tool_calls,
+            deadline_s=deadline_s,
+            max_cost_usd=max_cost_usd,
+            command_s=command_s,
         )
         return TurnRequest.model_validate(
             {

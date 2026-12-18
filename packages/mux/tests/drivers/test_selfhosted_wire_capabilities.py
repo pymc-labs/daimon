@@ -38,7 +38,7 @@ FULL = {
     **BASE,
     "model": "fake/m",
     "input": [*BASE["input"], FILE],
-    "limits": {**BASE["limits"], "max_cost_usd": "1.50"},
+    "limits": {**BASE["limits"], "max_cost_usd": "1.50", "command_s": 3600},
     "tool_policy": {"bash": "auto", "glob": "auto", "grep": "deny", "delegate": "ask"},
     "effort": "high",
     "repositories": [{"url": "https://git.example.com/o/n.git", "path": "o/n", "ref": "main"}],
@@ -70,7 +70,7 @@ def event(kind: str, data: dict[str, object], **extra: object) -> Event:
 def test_request_bytes_at_defaults_are_those_of_a_harness_without_the_additions() -> None:
     dumped = TurnRequest.model_validate(BASE).model_dump(mode="json")
     assert set(dumped) == {*BASE, "idempotency_key"} - set(), "no new key at its default"
-    assert dumped["limits"] == BASE["limits"], "no cost limit key"
+    assert dumped["limits"] == BASE["limits"], "no cost or command limit key"
 
 
 def test_full_request_round_trips_and_needs_every_request_capability() -> None:
@@ -80,6 +80,7 @@ def test_full_request_round_trips_and_needs_every_request_capability() -> None:
         "providers",
         "file_parts",
         "cost_limit",
+        "command_limit",
         "search_tools",
         "workers",
         "effort",
@@ -104,6 +105,7 @@ def test_full_request_round_trips_and_needs_every_request_capability() -> None:
         ({"open_events": True}, {"open_events"}),
         ({"secrets": {"keys_file": "A=1"}}, {"keys_file"}),
         ({"limits": {**BASE["limits"], "max_cost_usd": "0"}}, {"cost_limit"}),
+        ({"limits": {**BASE["limits"], "command_s": 0.5}}, {"command_limit"}),
     ],
 )
 def test_capabilities_a_request_needs(change: dict[str, object], needed: set[str]) -> None:
@@ -134,6 +136,8 @@ def test_steer_and_complete_requests_name_their_capabilities() -> None:
         {"secrets": {"repository_tokens": {"https://git.example.com/o/n": "t"}}},
         {"limits": {**BASE["limits"], "max_cost_usd": "-1"}},
         {"limits": {**BASE["limits"], "max_cost_usd": "NaN"}},
+        {"limits": {**BASE["limits"], "command_s": 0}},
+        {"limits": {**BASE["limits"], "command_s": "inf"}},
         {"workers": {"max_parallel": 9}},
         {"routing": "Not Valid"},
         {"effort": "max"},

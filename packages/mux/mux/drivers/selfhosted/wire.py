@@ -282,6 +282,8 @@ class Limits(WireModel):
     deadline_s: float = Field(gt=0, allow_inf_nan=False)
     # Left out while unset, so request bytes stay as an older harness reads them.
     max_cost_usd: DecimalString | None = Field(default=None, exclude_if=not_set)
+    # The longest one command may run; unset is 300 seconds. Never past the deadline.
+    command_s: float | None = Field(default=None, gt=0, allow_inf_nan=False, exclude_if=not_set)
 
 
 # Names a host tool may not take: the harness's own tools.
@@ -468,6 +470,7 @@ class CancelResponse(ResponseModel):
 # What a harness can list in `HealthResponse.capabilities`. A harness lists one only
 # once it works for the loop it runs; a reader ignores names it does not know.
 CAPABILITIES = (
+    "command_limit",
     "complete",
     "cost_limit",
     "effort",
@@ -787,6 +790,8 @@ def required_capabilities(request: TurnRequest | SteerRequest | CompleteRequest)
                 needed.add("open_events")
             if request.limits.max_cost_usd is not None:
                 needed.add("cost_limit")
+            if request.limits.command_s is not None:
+                needed.add("command_limit")
             if {"glob", "grep"} & request.tool_policy.keys():
                 needed.add("search_tools")
     if not isinstance(request, CompleteRequest) and any(

@@ -51,6 +51,7 @@ ALL = (
     "web_search",
     "routing",
     "cost_limit",
+    "command_limit",
     "search_tools",
     "workers",
 )
@@ -72,6 +73,7 @@ FULL = TurnOptions(
     repositories=(RepositoryCheckout(URL, "owner/name", "main", TOKEN),),
     workers=wire.Workers(max_parallel=2),
     max_cost_usd=Decimal("1.50"),
+    command_s=3600,
 )
 
 
@@ -189,7 +191,7 @@ async def test_defaults_add_nothing_to_the_request_bytes() -> None:
         "routing",
         "workers",
     }
-    assert "max_cost_usd" not in plain["limits"]
+    assert plain["limits"].keys() == {"max_tool_calls", "deadline_s"}
 
 
 async def test_every_option_reaches_the_request() -> None:
@@ -205,6 +207,7 @@ async def test_every_option_reaches_the_request() -> None:
     assert body["web_search"] is True
     assert body["workers"] == {"max_parallel": 2}
     assert body["limits"]["max_cost_usd"] == "1.50"
+    assert body["limits"]["command_s"] == 3600
     assert body["repositories"] == [{"url": URL, "path": "owner/name", "ref": "main"}]
     assert body["secrets"] == {"keys_file": KEYS, "repository_tokens": {URL: TOKEN}}
     assert body["input"][1] == {
@@ -229,6 +232,7 @@ async def test_every_option_reaches_the_request() -> None:
         ("web_search", TurnOptions(web_search=True), None, MESSAGE, "web_search"),
         ("routing", TurnOptions(routing="cheap"), None, MESSAGE, "routing"),
         ("cost_limit", TurnOptions(max_cost_usd=Decimal(1)), None, MESSAGE, "cost_limit"),
+        ("command_limit", TurnOptions(command_s=3600), None, MESSAGE, "command_limit"),
         ("workers", TurnOptions(workers=wire.Workers(max_parallel=2)), None, MESSAGE, "multiagent"),
         ("file_parts", None, None, UserMessage(content=(PDF,)), "file_parts"),
         ("file_parts", None, None, UserMessage(content=(VIDEO,)), "video_input"),

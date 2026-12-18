@@ -604,6 +604,7 @@ class SelfHostedEvents:
                     max_tool_calls=self._max_tool_calls,
                     deadline_s=self._deadline_s,
                     max_cost_usd=None if cost is None else format(cost, "f"),
+                    command_s=turn.command_s,
                 ),
                 host_tools=[
                     wire.HostTool(

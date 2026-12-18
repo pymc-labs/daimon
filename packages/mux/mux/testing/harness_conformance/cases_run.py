@@ -20,7 +20,7 @@ from mux.drivers.selfhosted.wire import (
 
 from ..fake_model_server import Usage, call_tool, say
 from .cases_input import output_of
-from .target import CaseContext, SkipCase, check, text_of
+from .target import CaseContext, SkipCase, check, text_of, tool_result
 
 
 def steer_of(text: str) -> SteerRequest:
@@ -131,6 +131,29 @@ async def deadline(ctx: CaseContext) -> None:
     check(len(lost) == 1, f"expected one usage_unavailable error, got {len(lost)}")
     check(lost[0].data.get("request_id") == start.data["request_id"], "error names another request")
     check(not [e for e in events if e.type == "usage"], "an unfinished request has a usage event")
+
+
+async def command_limit(ctx: CaseContext) -> None:
+    """A command stops at the turn's command limit and leaves no process behind."""
+    n = uuid4().int % 10**9
+    sleep = f"sleep 30.{n}"  # a duration no other process runs
+    look = f"grep -ls '[3]0.{n}' /proc/[0-9]*/cmdline; echo looked"  # never matches itself
+    bash = ctx.tool("bash")
+    ctx.script(
+        call_tool(bash, {"command": f"{sleep} & {sleep}"}, call_id="long"),
+        call_tool(bash, {"command": look}, call_id="look"),
+        say("done"),
+    )
+    started = asyncio.get_running_loop().time()
+    run = await ctx.run_turn(ctx.turn_request(command_s=1))
+    took = asyncio.get_running_loop().time() - started
+    check(run.outcome == "completed", f"ended {ended_data(run.events)}")
+    check(took < 20, f"the turn took {took:.0f} s: the command ran past its limit")
+    check(
+        tool_result(run.events, "long").data["is_error"] is True, "the stopped call is not an error"
+    )
+    left = output_of(run.events, "look")
+    check("looked" in left and "cmdline" not in left, f"a process outlived its call: {left}")
 
 
 async def budget(ctx: CaseContext) -> None:

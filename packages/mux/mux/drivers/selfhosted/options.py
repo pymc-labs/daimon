@@ -41,6 +41,7 @@ class TurnOptions:
     repositories: tuple[RepositoryCheckout, ...] = ()
     workers: wire.Workers | None = None
     max_cost_usd: Decimal | None = None
+    command_s: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

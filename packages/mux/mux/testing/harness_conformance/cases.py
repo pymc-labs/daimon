@@ -23,7 +23,15 @@ from ..fake_model_server import Usage, call_tool, say
 from ..fake_model_server.runner import serve_app
 from .cases_input import file_part, isolation, keys_file, search_tools
 from .cases_options import capabilities, effort, qualified_model, routing, usage_cost, web_search
-from .cases_run import budget, deadline, steer, steer_restart, steer_undelivered, workers
+from .cases_run import (
+    budget,
+    command_limit,
+    deadline,
+    steer,
+    steer_restart,
+    steer_undelivered,
+    workers,
+)
 from .cases_service import complete, complete_restart, models, models_stale
 from .client import parse_sse
 from .mcp_server import SERVER_NAME, TinyMCPServer
@@ -494,6 +502,7 @@ CASES: tuple[Case, ...] = (
     Case("steer_restart", steer_restart, needs=("steer",)),
     Case("deadline", deadline),
     Case("budget", budget, needs=("providers", "cost_limit")),
+    Case("command_limit", command_limit, needs=("command_limit",)),
     Case("workers", workers, needs=("workers",)),
     Case("models", models, needs=("providers",)),
     Case("models_stale", models_stale, needs=("providers",)),
