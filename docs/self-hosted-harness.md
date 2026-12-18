@@ -70,7 +70,7 @@ first message is answered. It ends with one line for each thing left to do.
 | `--agent <name>` | Repeatable. Moves that agent to the self-hosted backend on the default model, with the same offer check and audit entry as an admin's change. |
 | `--infrastructure-usd` | Your audited cost per model request, added to each request's bill. Default 0. |
 | `--reply-limit-usd` | The most one reply may spend, in whole cents. Default 0.50. |
-| `--name` | The agent's name. Default `default`. The environment takes the name in `defaults/config.yaml` (`default` when unset), the one turns look up. |
+| `--name` | Default `default`. The environment takes the name `defaults/config.yaml` sets. |
 | `--system-file` | Read the system prompt from a file. |
 | `--auth-ref` | A variable name, never its value. Default `DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY`. |
 | `--allow-insecure-http` | Permit HTTP on internal names and private addresses. |
@@ -78,9 +78,8 @@ first message is answered. It ends with one line for each thing left to do.
 
 ## Choose the models a workspace offers
 
-A tenant offers every model its harness lists until an admin chooses some. An
-admin asks Daimon in chat to set the self-hosted models and confirms the card. An
-operator can set them for a Discord server from the CLI.
+A team offers every model its harness lists until an admin chooses some, in
+chat (confirming the card) or, for a Discord server, from the CLI.
 
 <!-- knowledge: web -->
 In the web app, an admin picks them under Providers in the workspace settings,
@@ -92,8 +91,8 @@ daimon tenants backend-policy apply discord <guild-id> --actor-user <admin-user-
 ```
 
 `*` matches any part of an id, and `--selfhosted-models all` offers every model
-again. A list must name at least one model. A model off the list is never shown or picked, and a turn on it is
-refused, even for a pick saved earlier. `daimon tenants access-policy set --clear`
+again; a list names at least one. A model off the list is never shown or
+picked, and a turn on it is refused, even for a pick saved earlier. `daimon tenants access-policy set --clear`
 keeps a list unless you add `--drop-selfhosted-models`.
 
 ## What a turn reads
