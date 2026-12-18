@@ -294,8 +294,10 @@ async def test_memory_text_is_refused_by_the_stores_channel_not_the_agents_home(
 
     monkeypatch.setattr(ak, "load_access_policy", load)
     monkeypatch.setattr(ak, "get_channel_memory_store_id", store_id)
-    deps = type("D", (), {"session_factory": staticmethod(_sessions), "client": None})()
-    target = type("T", (), {"agent_id": uuid.uuid4()})()
+    # A Claude record keeps its memory on Anthropic; any client stand-in counts as keyed.
+    deps = type("D", (), {"session_factory": staticmethod(_sessions), "client": object()})()
+    record = type("A", (), {"id": "agent_claude"})()
+    target = type("T", (), {"agent_id": uuid.uuid4(), "agent": record})()
     tenant = uuid.uuid4()
 
     def actor(subject: Subject) -> AgentActor:
