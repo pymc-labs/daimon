@@ -9,11 +9,16 @@ the record first and then revokes every token, through `revoke_session_tokens`.
 The record lapses with the turn credential, inside the tokens' own hour, so it
 never needs a rotation (a longer credential gets a fresh router); the scheduler's
 stale sweep still revokes a token whose grant is removed mid-turn.
+
+A self-hosted reply also gets the agent's working repo checked out
+(`open_turn_checkout`): the repository a Managed Agents session mounts, with
+the same App token, minted for that reply and revoked by `close_turn_router`.
 """
 
 from __future__ import annotations
 
 import uuid
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Final
 
@@ -112,6 +117,72 @@ async def open_turn_router(
     return bearer
 
 
+@dataclass(frozen=True, slots=True)
+class Checkout:
+    """A repository to clone for one turn: `path` is the session mount path."""
+
+    url: str
+    path: str
+    token: str = field(repr=False)
+
+
+async def open_turn_checkout(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    client: httpx.AsyncClient,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    account_id: uuid.UUID,
+    turn_id: uuid.UUID,
+    config: GithubAppSettings,
+    fernet: MultiFernet,
+) -> tuple[Checkout, ...]:
+    """The working repo a Managed Agents session mounts, with a token for this turn only.
+
+    Only the working repo's installation is minted. Close with
+    `close_turn_router(turn_jti=turn_id)`, which revokes every token minted here.
+    """
+    grant_view = await effective_app_grant_view(
+        sessionmaker, tenant_id=tenant_id, agent_id=agent_id, fernet=fernet
+    )
+    working = {repo.installation_id for grant, repo, _ in grant_view[0] if grant.is_working_repo}
+    if not working:
+        return ()
+    session_id = turn_session_id(turn_id)
+    provisional = f"pending:{session_id}"
+    access = None
+    try:
+        access = await prepare_app_access(
+            sessionmaker,
+            client,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            account_id=account_id,
+            provisional_session_id=provisional,
+            config=config,
+            fernet=fernet,
+            cache=REQUESTER_CACHE,
+            installation_ids=frozenset(working),
+            grant_view=grant_view,
+        )
+        await finish_app_delivery(
+            sessionmaker,
+            client,
+            access=access,
+            provisional_session_id=provisional,
+            session_id=session_id,
+        )
+    except BaseException:
+        if access is not None:
+            await revoke_app_access(sessionmaker, client, access)
+        raise
+    return tuple(
+        Checkout(resource["url"], path, resource["authorization_token"])
+        for resource in access.resources
+        if resource["type"] == "github_repository" and (path := resource.get("mount_path"))
+    )
+
+
 async def close_turn_router(
     sessionmaker: async_sessionmaker[AsyncSession],
     client: httpx.AsyncClient,
@@ -127,8 +198,10 @@ async def close_turn_router(
 
 __all__ = [
     "TURN_ROUTER_TTL",
+    "Checkout",
     "TURN_SESSION_PREFIX",
     "close_turn_router",
+    "open_turn_checkout",
     "open_turn_router",
     "turn_session_id",
 ]

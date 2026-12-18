@@ -7,9 +7,11 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
+from posixpath import normpath
 from typing import cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
+import httpx
 import structlog
 from daimon.core.env_file import MAX_ENV_FILE_BYTES
 from daimon.core.ma_identity import derive_agent_uuid
@@ -66,6 +68,7 @@ from mux.contracts.usage import UsageObservation
 from mux.drivers.selfhosted import (
     Abilities,
     Authorization,
+    RepositoryCheckout,
     SelfHostedDriver,
     ToolsResolver,
     Transport,
@@ -112,6 +115,8 @@ class SelfHostedHostRuntime(TurnRuntime):
     read_only: bool = False
     #: The reply's workers: set when its agent runs copies of itself (`copies_as_workers`).
     workers: Workers | None = None
+    #: The agent's working repo for this reply, with a token minted for it (`_with_checkout`).
+    repositories: tuple[RepositoryCheckout, ...] = ()
 
 
 def runtime_for(
@@ -198,6 +203,7 @@ def driver(
             read_only=runtime.read_only,
             keys_file=runtime.keys_file,
             workers=runtime.workers,
+            repositories=runtime.repositories,
         ),
         abilities=runtime.abilities,
     )
@@ -302,6 +308,64 @@ async def _keys_file(request: ProviderPreparationRequest) -> str | None:
         log.warning("selfhosted.keys_file_too_large", sha256=env.sha256, size=len(env.body))
         return None
     return env.body.decode("utf-8")
+
+
+async def _with_checkout(
+    request: ProviderPreparationRequest, runtime: SelfHostedHostRuntime
+) -> SelfHostedHostRuntime:
+    """The reply's runtime with the agent's working repo checked out, as a Claude session
+    mounts it (`open_turn_checkout`); the reply's end revokes its token. A watch report
+    gets none, and a failed mint leaves the reply without one."""
+    from daimon.core.github_app_session import GitHubTokenMintUnavailable
+    from daimon.core.github_turn_router import close_turn_router, open_turn_checkout
+    from daimon.core.ma_identity import derive_agent_uuid
+
+    config, fernet = request.deps.agent_github_app, request.deps.fernet
+    if runtime.read_only or fernet is None or config is None or config.private_key is None:
+        return runtime
+    sessionmaker, turn_id = request.deps.sessionmaker, uuid4()
+    try:
+        async with httpx.AsyncClient() as client:
+            checkouts = await open_turn_checkout(
+                sessionmaker,
+                client,
+                tenant_id=request.tenant_id,
+                agent_id=derive_agent_uuid(
+                    tenant_id=request.tenant_id, ma_agent_id=request.admission.agent.id
+                ),
+                account_id=request.admission.account_id,
+                turn_id=turn_id,
+                config=config,
+                fernet=fernet,
+            )
+    except (GitHubTokenMintUnavailable, ValueError, httpx.HTTPError) as error:
+        log.warning("selfhosted.checkout_unavailable", error_type=type(error).__name__)
+        return runtime
+    if not checkouts:
+        return runtime
+    inner = runtime.finalize
+
+    async def finalize() -> None:
+        try:
+            if inner is not None:
+                await inner()
+        finally:
+            try:
+                async with httpx.AsyncClient() as client:
+                    await close_turn_router(sessionmaker, client, turn_jti=turn_id, fernet=fernet)
+            except (httpx.HTTPError, OSError) as error:
+                # GitHub ends the token within the hour on its own.
+                log.warning("selfhosted.checkout_revoke_failed", error_type=type(error).__name__)
+
+    return replace(
+        runtime,
+        finalize=finalize,
+        repositories=tuple(
+            # The harness takes a path under the agent's home: `workspace/<owner>/<repo>`.
+            RepositoryCheckout(url=item.url, path=normpath(item.path).lstrip("/"), token=item.token)
+            for item in checkouts
+        ),
+    )
 
 
 UPDATE_LEASE_TTL = timedelta(seconds=30)
@@ -636,6 +700,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
                 binding, continuity = replacement.binding, replacement.continuity
             else:
                 binding = advanced
+    runtime = await _with_checkout(request, runtime)
     backend = driver(runtime, revision, scope, binding, store=store)
     ref = session_ref(binding)
 

@@ -2347,6 +2347,95 @@ async def test_a_turn_without_files_or_keys_sends_neither(composed):
     assert [part["type"] for part in body["input"]] == ["text"]
 
 
+CHECKOUT_TOKEN = "ghs_checkout-token-for-this-reply"
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+async def test_the_working_repo_is_checked_out_with_a_token_for_this_reply_only(
+    composed, monkeypatch
+):
+    """The reply carries its checkout's token as a secret, and its end revokes that token.
+    A watch report's read-only turn gets none. The mint itself: `tests/parity/
+    test_selfhosted_checkouts.py`."""
+    import structlog
+    from daimon.core import github_turn_router
+    from daimon.core.config import GithubAppSettings
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.testing.crypto import make_fernet
+    from pydantic import SecretStr
+
+    request, wire, store, _ = composed
+    wire.capabilities += ["repositories"]
+    request = replace(
+        request,
+        deps=replace(
+            request.deps,
+            fernet=make_fernet(),
+            agent_github_app=GithubAppSettings(app_id="1", private_key=SecretStr("unused")),
+        ),
+    )
+    opened, closed = [], []
+
+    async def checkout(_sessions, _client, **kwargs):
+        opened.append(kwargs)
+        url = "https://github.com/acme/app"
+        return (github_turn_router.Checkout(url, "/workspace/acme/app", CHECKOUT_TOKEN),)
+
+    async def close(_sessions, _client, *, turn_jti, fernet):
+        closed.append(turn_jti)
+
+    monkeypatch.setattr(github_turn_router, "open_turn_checkout", checkout)
+    monkeypatch.setattr(github_turn_router, "close_turn_router", close)
+    prepared = await prepare_selfhosted(request)
+    [minted] = opened
+    assert (minted["tenant_id"], minted["account_id"]) == (TENANT, ACCOUNT)
+    assert minted["agent_id"] == derive_agent_uuid(
+        tenant_id=TENANT, ma_agent_id=request.admission.agent.id
+    )
+    assert CHECKOUT_TOKEN not in repr(prepared) + repr(prepared.runtime)
+
+    async def reseed():
+        return "question"
+
+    with structlog.testing.capture_logs() as logs:
+        outcome = await run_prepared_turn(
+            request.deps,
+            prepared,
+            tenant_id=TENANT,
+            platform="slack",
+            thread_id="thread",
+            external_user_id="caller",
+            user_message="fix the failing test",
+            lifecycle=RecordingLifecycle(),
+            cancel=asyncio.Event(),
+            reseed_user_message=reseed,
+            recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+            render_interval_s=0.01,
+            operation_key="checkout",
+        )
+        await drain_outcomes()
+    assert outcome.state.error is None, outcome.state.error
+    [body] = wire.turns.values()
+    assert body["repositories"] == [
+        {"url": "https://github.com/acme/app", "path": "workspace/acme/app"}
+    ]
+    tokens = body["secrets"]["repository_tokens"]
+    assert tokens == {"https://github.com/acme/app": CHECKOUT_TOKEN}
+    assert closed == [minted["turn_id"]], "the reply's end revokes its checkout token"
+    kept_text = (
+        repr(logs)
+        + repr(outcome.state)
+        + "".join(
+            event.model_dump_json() for event in await store.read_events(prepared.session_ref.id)
+        )
+    )
+    assert CHECKOUT_TOKEN not in kept_text, "a token never reaches a log, event or transcript"
+    watch = replace(prepared.runtime, read_only=True, repositories=())
+    assert await selfhosted_host._with_checkout(request, watch) is watch
+    assert len(opened) == 1, "a watch report's read-only turn mints nothing"
+
+
 @pytest.mark.parametrize("composed", ["memory"], indirect=True)
 async def test_a_watch_report_runs_read_only_and_the_host_refuses_each_write(composed, monkeypatch):
     """A report's turn reaches the harness read-only and without its keys; every server
