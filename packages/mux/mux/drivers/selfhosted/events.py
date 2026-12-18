@@ -109,7 +109,7 @@ def agent_tool_policy(
     carry no harness permission. `glob` and `grep` get a default only for a harness
     that lists `search_tools`: any other harness has no such tool to deny. The host
     turns workers on, so a turn with workers runs `delegate` unasked unless the agent
-    lists it."""
+    lists it; a turn without workers has no `delegate`, whatever the agent lists."""
     denied = _builtins(search_tools=search_tools, workers=False)
     policy: dict[str, Literal["auto", "ask", "deny"]] = {}
     if spec.tools is not None:
@@ -156,6 +156,8 @@ def agent_tool_policy(
             policy[qualified] = permission
     if workers:
         policy.setdefault("delegate", "auto")
+    else:
+        policy.pop("delegate", None)
     return policy
 
 

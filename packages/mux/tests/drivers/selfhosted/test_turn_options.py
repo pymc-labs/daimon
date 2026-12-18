@@ -390,6 +390,10 @@ async def test_the_tool_policy_covers_glob_grep_and_delegate() -> None:
     body = await send(ALL, FULL, tools=listed)
     assert body is not None
     assert body["tool_policy"]["delegate"] == "ask", "the agent's own permission wins"
+    no_workers = tuple(c for c in ALL if c != "workers")
+    body = await send(no_workers, tools=listed)
+    assert body is not None, "an agent listing delegate runs on a turn without workers"
+    assert "delegate" not in body["tool_policy"]
     body = await send(("open_events",), tools=tools)
     assert body is not None
     assert body["tool_policy"].keys() == {"bash", "read", "write", "edit"}, (
