@@ -1,0 +1,230 @@
+"""Agent chat on another provider: one turn at a time, steered or queued messages, a stop
+from any process, a silent runner claimed, and the turn's cost before markup."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+import pytest_asyncio
+from daimon.core import agent_chat_turns as chats
+from daimon.core.agent_chat_turns import AgentChats, ChatCaller, ConversationRefused, DriveRequest
+from daimon.core.scope import ResolvedConfig
+from daimon.core.stores import agent_chat_conversations as conversations
+from daimon.core.turn import steering
+from daimon.core.turn.admission import Admission
+from daimon.core.turn.deps import TurnDeps
+from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.state import TurnState
+from daimon.core.turn.unattended import SHELL_UNATTENDED
+from daimon.testing.factories import make_account
+from daimon.testing.ma_models import ma_agent, ma_environment
+from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
+from mux.contracts.ids import ChannelRef
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+NOW = datetime(2026, 12, 18, 12, tzinfo=UTC)
+
+
+def revision(backend: str, profile: str, model: str = "gpt-6-luna") -> ConfigRevision:
+    channel = ChannelRef(tenant_id="t", platform="discord", channel_id="c")
+    config = BackendConfig.model_validate({"backend": backend, "profile": profile, "model": model})
+    return ConfigRevision.create(channel, 1, resolve_default(config))
+
+
+class Harness:
+    """A scripted provider: each turn waits for `release`, steered texts are taken while
+    `take` says so, and every request is kept."""
+
+    def __init__(self) -> None:
+        self.requests: list[DriveRequest] = []
+        self.release = asyncio.Event()
+        self.started = asyncio.Event()
+        self.take = True
+        self.steered: list[str] = []
+
+    async def __call__(self, deps: TurnDeps, request: DriveRequest) -> TurnState:
+        self.requests.append(request)
+        await request.on_session("session-1")
+        reply = steering.bind(request.caller.external_user_id, "session-1")
+
+        async def steer(text: str, key: str) -> str:
+            if not self.take:
+                return "queued"
+            self.steered.append(text)
+            return "processed"
+
+        async def end() -> None:
+            return None
+
+        assert reply is not None, "the runner begins a reply for each turn"
+        reply.open("session-1", steer, end)
+        self.started.set()
+        cancelled = asyncio.create_task(request.cancel.wait())
+        released = asyncio.create_task(self.release.wait())
+        await asyncio.wait({cancelled, released}, return_when=asyncio.FIRST_COMPLETED)
+        cancelled.cancel()
+        released.cancel()
+        await steering.settle(reply)
+        self.started.clear()
+        return TurnState()
+
+
+@pytest.fixture(autouse=True)
+def no_gap(monkeypatch):
+    monkeypatch.setattr(steering, "_ASK_GAP_S", 0)
+
+
+@pytest_asyncio.fixture
+async def world(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], monkeypatch
+):
+    account = await make_account(db_session)
+    await db_session.commit()
+    current = {
+        "admission": Admission(
+            account_id=account.id,
+            agent=ma_agent(tenant_id=account.tenant_id),
+            environment=ma_environment(),
+            config=ResolvedConfig(agent_name="helper", environment_name="default"),
+            backend_revision=revision("selfhosted", "selfhosted.loop"),
+            backend_revision_origin="agent",
+        )
+    }
+
+    async def admit(deps: Any, **_: Any) -> Admission:
+        return current["admission"]
+
+    debits: list[Any] = []
+
+    class Costs:
+        def turn_debit(self, totals: Any, *, markup: Decimal, show: Any) -> float:
+            debits.append(show)
+            return 3.0
+
+    monkeypatch.setattr(chats, "admit", admit)
+    monkeypatch.setattr(chats, "LATE_TURN_COSTS", Costs())
+    deps = cast(
+        TurnDeps,
+        SimpleNamespace(sessionmaker=db_session_factory, markup=Decimal(2), state_store=None),
+    )
+    caller = ChatCaller(tenant_id=account.tenant_id, platform="discord", external_user_id="ann")
+    return SimpleNamespace(
+        account=account, current=current, deps=deps, caller=caller, debits=debits
+    )
+
+
+async def test_a_conversation_runs_its_turns_on_one_session_and_keeps_their_cost(world) -> None:
+    harness = Harness()
+    harness.release.set()
+    agent_chats = AgentChats(world.deps, drive=harness)
+    row = await agent_chats.start(world.caller, agent_name="helper", message="hi", wait=True)
+    assert (row.status, row.session_id, row.cost_usd) == ("idle", "session-1", Decimal("1.5")), (
+        "the turn ends idle on its session, its debit shown before markup"
+    )
+    assert await world.debits[0](8.0), "a cost settled after the turn is written while it is last"
+    row = await agent_chats.continue_(
+        row.tenant_id, row.id, account_id=world.account.id, message="more", wait=True
+    )
+    assert [r.reuse_existing for r in harness.requests] == [False, True], "one session"
+    assert row.cost_usd == Decimal("1.5") and not await world.debits[0](8.0), (
+        "a late cost never overwrites a later turn's"
+    )
+    world.current["admission"] = replace(
+        world.current["admission"], backend_revision=revision("selfhosted", "selfhosted.loop", "m2")
+    )
+    with pytest.raises(ConversationRefused) as refused:
+        await agent_chats.continue_(row.tenant_id, row.id, account_id=world.account.id, message="x")
+    assert refused.value.reason == "agent_changed", "a changed agent is never continued"
+    with pytest.raises(ConversationRefused) as stranger:
+        await agent_chats.continue_(row.tenant_id, row.id, account_id=row.tenant_id, message="x")
+    assert stranger.value.reason == "not_found", "only its own account continues it"
+
+
+async def test_a_message_sent_meanwhile_is_steered_or_runs_next(world) -> None:
+    harness = Harness()
+    agent_chats = AgentChats(world.deps, drive=harness)
+    row = await agent_chats.start(world.caller, agent_name="helper", message="first")
+    await harness.started.wait()
+    key = {"account_id": world.account.id}
+    await agent_chats.continue_(row.tenant_id, row.id, **key, message="steered")
+    harness.take = False
+    queued = await agent_chats.continue_(row.tenant_id, row.id, **key, message="later")
+    assert harness.steered == ["steered"], "the running turn took the first"
+    assert queued.status == "running" and queued.next_message is None, "held by the reply"
+    harness.release.set()
+    await agent_chats.wait()
+    messages = [request.message for request in harness.requests]
+    assert messages == ["first", "later"], "the one it never took runs next"
+    done = await agent_chats.get(row.tenant_id, row.id)
+    assert done is not None and done.status == "idle", "then the conversation rests"
+
+
+async def test_a_stop_reaches_the_turn_from_another_process(world) -> None:
+    harness = Harness()
+    running = AgentChats(world.deps, drive=harness, heartbeat_s=0.01)
+    row = await running.start(world.caller, agent_name="helper", message="long")
+    await harness.started.wait()
+    elsewhere = AgentChats(world.deps, drive=harness)
+    assert await elsewhere.cancel(row.tenant_id, row.id), "a running turn is asked to stop"
+    await asyncio.wait_for(running.wait(), 5)
+    done = await running.get(row.tenant_id, row.id)
+    assert done is not None and (done.status, done.error) == ("idle", None), "stopped, not failed"
+    assert not await elsewhere.cancel(row.tenant_id, row.id), "nothing runs any more"
+
+
+@pytest.mark.parametrize(
+    ("backend", "profile", "status"),
+    [("selfhosted", "selfhosted.loop", "idle"), ("gemini", "gemini.inline_reuse", "failed")],
+)
+async def test_a_silent_runner_is_claimed_by_the_next_reader(
+    world, db_session_factory, backend, profile, status
+) -> None:
+    world.current["admission"] = replace(
+        world.current["admission"], backend_revision=revision(backend, profile, "gemini-3.8-flash")
+    )
+    stopped = Harness()
+    gone = AgentChats(world.deps, drive=stopped)
+    row = await gone.start(world.caller, agent_name="helper", message="hi")
+    await stopped.started.wait()
+    stale = datetime.now(UTC) - timedelta(minutes=5)
+    async with db_session_factory.begin() as db:
+        await conversations.heartbeat(
+            db, tenant_id=row.tenant_id, conversation_id=row.id, turn_id=row.turn_id, now=stale
+        )
+    harness = Harness()
+    harness.release.set()
+    reader = AgentChats(world.deps, drive=harness)
+    news = await reader.news(row.tenant_id, row.id)
+    await reader.wait()
+    done = await reader.get(row.tenant_id, row.id)
+    assert news is not None and done is not None and done.status == status, "claimed once"
+    if status == "idle":
+        (request,) = harness.requests
+        assert (request.operation_key, request.reuse_existing) == (row.turn_id, True), (
+            "a self-hosted turn is re-attached under its own key"
+        )
+    else:
+        assert done.error == chats.RESTARTED and not harness.requests, "any other is not resent"
+    stopped.release.set()
+    await gone.wait()
+
+
+async def test_openai_is_refused_as_its_shell_cannot_run_unwatched(world, monkeypatch) -> None:
+    openai = replace(
+        world.current["admission"],
+        backend_revision=revision("openai", "openai.persistent_workspace"),
+    )
+
+    async def admit(deps: Any, **_: Any) -> Admission:
+        return openai
+
+    monkeypatch.setattr(chats, "admit", admit)
+    with pytest.raises(AdmissionDenied) as refused:
+        await AgentChats(world.deps).start(world.caller, agent_name="helper", message="hi")
+    assert refused.value.detail == SHELL_UNATTENDED, "OpenAI stays refused unattended"
