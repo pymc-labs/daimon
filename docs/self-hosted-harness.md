@@ -136,14 +136,12 @@ upgrades and restarts.
 
 A container reaches the model only through the manager. The manager checks
 the token, allows the provider's one model route, adds the key and logs one
-line per request, never its body. A container may ask only for the models its
-conversation's turns named, and look up the cost of its own requests only. A container reaches the internet only through
-the manager's proxy, which allows public addresses on ports 80 and 443.
+line per request, never its body. A container may ask only for its turns'
+models, and look up only its own costs. A container reaches the internet only
+through the manager's proxy, which allows public addresses on ports 80 and 443.
 
-The manager starts as root, then drops to an unprivileged user that keeps only
-the Docker socket's group. It refuses to start if that group is root (group 0),
-since it would stay in group root after the drop. Give the socket its own
-group, as a standard Linux install does.
+The manager starts as root, then drops to an unprivileged user in the Docker
+socket's group only. It refuses a socket of group 0, which it would keep.
 
 These variables of the `harness` service tune it; set one in
 `docker-compose.override.yml`.
@@ -178,8 +176,7 @@ These variables of the `harness` service tune it; set one in
   reports later; elsewhere it stays unknown. [Billing](billing.md#what-is-metered)
   has the rest.
 - **Commands.** A command runs for 300 seconds at most, unless its turn sets
-  another limit on a harness that lists `command_limit`, and never past the
-  turn's deadline. Its CPU limit never stops it sooner. When the call ends,
+  another limit, and never past the turn's deadline. Its CPU limit never stops it sooner. When the call ends,
   every process it started is killed, background ones included.
 - **Connectors.** The agent's own connectors run through Daimon's relay, with
   the person's sign-in, and `github` with App tokens for that reply. The harness
@@ -206,22 +203,20 @@ These variables of the `harness` service tune it; set one in
 
 The pool adds these limits:
 
-- **Root on the host.** The manager can start containers, so anyone who takes it
-  over is root on the host. Rootless Docker narrows this.
+- **Root on the host.** Whoever takes over the manager, which starts containers,
+  is root on the host. Rootless Docker narrows this.
 - **Public internet.** A container can send its own data to any public address
-  on ports 80 and 443. It can also put data in names, which the manager looks
-  up with the host's DNS. Tools that ignore proxy variables, SSH git remotes and
-  raw sockets have no network. A container holds at most 64 connections at
-  once, and one quiet both ways for five minutes is closed. A name that does
-  not resolve is refused like a private one.
+  on ports 80 and 443, or in names resolved by the host's DNS. Tools that ignore
+  proxy variables, SSH git remotes and raw sockets have no network. A container
+  holds 64 connections at most; one idle for five minutes closes. Unknown names
+  are refused.
 - **Shared host.** Containers share the kernel and the disk. Docker volumes have
   no quota, so keep Docker's data directory on its own filesystem. A tool cannot
   write a file over 256 MiB.
 - **Restarts.** Stopping the manager removes every container and ends running
-  replies with the reason `restart`. Conversations resume on the next message.
-  Approvals that wait survive a restart. After a crash, the manager keeps the
-  containers still running on its own image. A second manager in the same
-  Compose project refuses to start.
+  replies with the reason `restart`; waiting approvals survive. After a crash it
+  keeps containers on its own image. A second manager in the project refuses to
+  start.
 - **Backups.** Conversation volumes, `harness_data` and `harness_checkpoints`
   are Docker volumes outside the Postgres backup. Checkpoints restore a
   conversation only when its volume is gone.
@@ -231,8 +226,7 @@ The pool adds these limits:
 Nothing changes until you enable the profile. After that, `docker compose
 --profile harness up -d --build`, or a new image tag, restarts the manager.
 Running replies are interrupted and conversations resume on the new image.
-A later `up -d` without `--profile harness` leaves the manager running, as with
-the other profiles.
+A later `up -d` without `--profile harness` leaves the manager running.
 
 An install set up before models came from the harness has three steps:
 
