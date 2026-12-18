@@ -64,7 +64,9 @@ NO_LOADER: Mapping[str, str] = {
     "openai": _TEMPLATE,
     "selfhosted": (
         "its conversation is a provider binding with no recorded loadable skills, and its "
-        "chat credential's tool list leaves the loader out (it is found by tool search only)"
+        "chat credential's tool list leaves the loader out (it is found by tool search only); "
+        "it builds skills each turn from the place's value, so Off leaves the channel's out "
+        "(`test_selfhosted_host`, `retained_skills_off`)"
     ),
 }
 """Backends where some or all Dynamic features run as On, and why (`registry.loads_skills_on`)."""

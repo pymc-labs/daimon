@@ -642,6 +642,7 @@ async def test_turn_finalizer_runs_when_the_turn_raises(composed, monkeypatch, f
         (False, False, "long_history"),
         (False, False, "receipt_restart"),
         (False, False, "retained_skills"),
+        (False, False, "retained_skills_off"),
     ],
 )
 async def test_production_shell_admits_before_http_records_and_revokes(
@@ -698,7 +699,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         )
         await mux_state.put_config_revision(db, REVISION)
     attachment_scope = SCOPE
-    if scenario == "retained_skills":
+    if scenario.startswith("retained_skills"):
         from daimon.core.skills.ingest import bundle_from_files
         from daimon.core.stores.channel_skills import add_channel_skill
         from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
@@ -744,19 +745,38 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 owner_agent_name="test",
                 actor_account_id=uploader.id,
             )
+            if scenario == "retained_skills_off":
+                from daimon.core.stores.domain import FeatureTarget
+                from daimon.core.stores.feature_values import set_feature_value
+
+                await set_feature_value(
+                    db,
+                    tenant_id=TENANT,
+                    target=FeatureTarget("workspace"),
+                    key="channel_skills",
+                    value="off",
+                    set_by=None,
+                    surface="cli",
+                )
     agent = await SelfHostedAgents(request.deps.sessionmaker).create(
         attachment_scope,
         AgentSpec(
             name="test",
             model=ModelRef(provider="selfhosted", id="gpt-6-luna"),
             skills=(SkillRef(id="retained", version="v1"),)
-            if scenario == "retained_skills"
+            if scenario.startswith("retained_skills")
             else None,
             tools=(
                 ToolSpec(
                     name="write",
                     kind="builtin",
                     permission="auto" if scenario == "builtin_auto_unattended" else "ask",
+                ),
+                # Skills need the read tool (`channel_skills` depends on `tool.read`).
+                *(
+                    (ToolSpec(name="read", kind="builtin", permission="ask"),)
+                    if scenario.startswith("retained_skills")
+                    else ()
                 ),
                 ToolSpec(
                     name="reports",
@@ -1114,9 +1134,11 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 assert "content" in neutral["result"]
             assert token.encode() not in call.content
             assert body["model"] == "gpt-6-luna"
-            if scenario == "retained_skills":
+            if scenario.startswith("retained_skills"):
                 skills = {skill["name"]: skill for skill in body["skills"]}
-                assert set(skills) == {"retained", "channel-upload"}
+                off = scenario == "retained_skills_off"
+                want = {"retained"} if off else {"retained", "channel-upload"}
+                assert set(skills) == want, "channel skills Off leaves the channel's out"
                 for skill in skills.values():
                     assert skill["files"]["asset.bin"] == "v1"
             assert {
@@ -1126,7 +1148,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             } == {
                 **({"reports/delete_report": "deny"} if scenario == "host_deny" else {}),
                 "bash": "deny",
-                "read": "deny",
+                "read": "ask" if scenario.startswith("retained_skills") else "deny",
                 "edit": "deny",
                 "write": "ask",
                 "reports/*": "deny",
