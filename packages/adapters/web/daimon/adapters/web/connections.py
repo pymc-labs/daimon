@@ -1,0 +1,827 @@
+"""`/api/integrations/connections` and `/api/agents/{id}/shares`: connections, their shares and
+requests, and who may use an agent from their coding tool.
+
+Every rule lives in `daimon.core.connections`; a route works out who asks, calls it and maps
+the outcome: done to the answer, waiting for an admin to 202, a refusal to a status with the
+core's own words. No answer holds a key: a saved key is only ever reported as saved.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from functools import cache
+from typing import Annotated, Literal
+
+from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.adapters.web.admin_common import listed_agents, names_by_account
+from daimon.adapters.web.agent_access import actor_of, agents_client, change_deps, edit_refusal
+from daimon.adapters.web.caller import WebCaller, requires
+from daimon.adapters.web.faces import avatars_of
+from daimon.adapters.web.runtime import WebRuntime
+from daimon.core import agent_editing
+from daimon.core.agent_editing import AgentEditError
+from daimon.core.connections import agents, calls, inbox, keys, requests, views
+from daimon.core.connections import deps as connection_deps
+from daimon.core.connections.calls import CallDeps
+from daimon.core.connections.model import (
+    ADMIN_ONLY,
+    NOT_YOURS,
+    Actor,
+    Audience,
+    Changes,
+    Decided,
+    Done,
+    Outcome,
+    Person,
+    Refused,
+    SignIn,
+    SkillsMode,
+    ToolKind,
+    Waiting,
+    shown_address,
+    shown_host,
+)
+from daimon.core.connections.requests import ConnectionStatus
+from daimon.core.connections.review import INSTRUCTIONS
+from daimon.core.connections.upstream import Refused as Unreached
+from daimon.core.connections.words import UNSYNCED
+from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.panel_audit import record_panel_write
+from daimon.core.stores import connection_requests as queue
+from daimon.core.stores import connections as store
+from daimon.core.stores import tenants as tenants_store
+from daimon.core.stores.connections import ShareRow
+from daimon.core.stores.platform_names import account_names
+from daimon.core.stores.spaces import space_ids
+from fastapi import APIRouter, Depends, HTTPException, Response
+from pydantic import BaseModel
+
+User = Annotated[WebCaller, Depends(requires("connections.use"))]
+
+
+async def _manager(
+    _member: User, caller: Annotated[WebCaller, Depends(requires("integrations.manage"))]
+) -> WebCaller:
+    return caller
+
+
+#: An admin of a workspace where Connections is on: the feature gates admins too.
+Manager = Annotated[WebCaller, Depends(_manager)]
+
+_CALLS_SHOWN = 50
+_PEOPLE_SHOWN = 50
+_SOMEONE = "Someone"
+_DELETED_SPACE = "Deleted Space"
+#: Set on an answer whose change could not update every agent.
+NOTICE = "X-Daimon-Notice"
+
+
+class Ref(BaseModel):
+    id: str
+    name: str
+
+
+class Share(BaseModel):
+    id: str
+    audience: Audience
+    person: Ref | None
+    space: Ref | None
+    state: Literal["pending", "approved"]
+
+
+class Tool(BaseModel):
+    """One wording of a tool, or the server's instructions (`instructions`), which have no kind."""
+
+    name: str
+    description: str
+    suggested: ToolKind | None
+    kind: ToolKind | None
+    state: Literal["waiting", "approved", "off"]
+    instructions: bool
+
+
+class Skill(BaseModel):
+    uri: str
+    name: str
+    state: Literal["waiting", "approved"]
+
+
+class Knowledge(BaseModel):
+    uri: str
+    name: str
+
+
+class Held(BaseModel):
+    id: str
+    name: str
+    avatar: str | None
+
+
+class Row(BaseModel):
+    id: str
+    name: str
+    host: str
+    sign_in: SignIn
+    changes: Changes
+    paused: bool
+    status: ConnectionStatus
+    shares: list[Share]
+    added_by: Ref | None
+    mine: bool
+
+
+class Listing(BaseModel):
+    connections: list[Row]
+    pending: int
+    signed_servers: list[str]
+    door: bool
+    hub_address: str | None
+
+
+class Can(BaseModel):
+    edit: bool
+    resume: bool
+    review: bool
+
+
+class Connection(Row):
+    url: str | None
+    signed_server: str | None
+    skills: SkillsMode
+    created_at: datetime
+    requested_changes: Changes | None
+    has_key: bool
+    signed_in: bool
+    tools: list[Tool]
+    skill_list: list[Skill]
+    knowledge: list[Knowledge]
+    agents: list[Held]
+    can: Can
+    note: str | None
+
+
+class Mentioned(BaseModel):
+    id: str
+    name: str
+    host: str
+
+
+class Request(BaseModel):
+    id: str
+    kind: Literal["share", "changes", "tools", "skills"]
+    connection: Mentioned | None
+    agent: Ref | None
+    requested_by: Ref | None
+    created_at: datetime
+    detail: str
+    first_share: bool
+
+
+class Call(BaseModel):
+    id: str
+    at: datetime
+    person: Ref
+    tool: str
+    outcome: Literal["ran", "refused"]
+    reason: str | None
+
+
+class Options(BaseModel):
+    people: list[Ref]
+    spaces: list[Ref]
+
+
+class AgentShares(BaseModel):
+    shares: list[Share]
+    refusal: str | None
+
+
+class NewBody(BaseModel):
+    name: str
+    url: str | None = None
+    sign_in: SignIn
+    signed_server: str | None = None
+
+
+class PatchBody(BaseModel):
+    changes: Changes | None = None
+    skills: SkillsMode | None = None
+
+
+class KeyBody(BaseModel):
+    key: str
+
+
+class ShareBody(BaseModel):
+    audience: Audience
+    person_id: uuid.UUID | None = None
+    space_id: uuid.UUID | None = None
+
+
+class DecisionBody(BaseModel):
+    approve: bool
+    skills: SkillsMode | None = None
+
+
+class ToolBody(BaseModel):
+    kind: ToolKind | None = None
+    state: Literal["approved", "off"]
+
+
+class SkillBody(BaseModel):
+    state: Literal["approved"]
+
+
+class GiveBody(BaseModel):
+    agent_id: str
+
+
+class Link(BaseModel):
+    link: str
+
+
+def _status(text: str) -> int:
+    """A refusal's status: gone is 404, one that names who may act 403, the rest a request to
+    change what was sent."""
+    if text == agents.GONE:
+        return 404
+    return 403 if text in (NOT_YOURS, ADMIN_ONLY) else 422
+
+
+def _refusal(text: str) -> HTTPException:
+    return HTTPException(status_code=_status(text), detail=text)
+
+
+def _agent_name(agent: BetaManagedAgentsAgent) -> str:
+    return str(agent.metadata.get(MA_METADATA_KEY_NAME) or agent.name)
+
+
+class _Names:
+    """Who and what a share or a row names, read once per request."""
+
+    def __init__(self, people: dict[uuid.UUID, str], spaces: dict[uuid.UUID, str]) -> None:
+        self.people, self.spaces = people, spaces
+
+    def person(self, account_id: uuid.UUID | None) -> Ref | None:
+        if account_id is None:
+            return None
+        return Ref(id=str(account_id), name=self.people.get(account_id, _SOMEONE))
+
+    def share(self, row: ShareRow) -> Share:
+        person = self.person(row.person_id) if row.audience == "person" else None
+        space = (
+            Ref(id=str(row.space_id), name=self.spaces.get(row.space_id, _DELETED_SPACE))
+            if row.audience == "space" and row.space_id is not None
+            else None
+        )
+        return Share(
+            id=str(row.id), audience=row.audience, person=person, space=space, state=row.state
+        )
+
+    def row(self, entry: views.Entry) -> Row:
+        conn = entry.connection
+        return Row(
+            id=str(conn.id),
+            name=conn.name,
+            host=shown_host(conn),
+            sign_in=conn.sign_in,
+            changes=conn.changes,
+            paused=conn.paused,
+            status=entry.status,
+            shares=[self.share(s) for s in entry.shares],
+            added_by=self.person(conn.added_by),
+            mine=entry.mine,
+        )
+
+
+def connections_router(runtime: WebRuntime) -> APIRouter:
+    """The routes. Giving a connection to an agent and the rules of a share need the agents
+    client, so the deps are built on first use and a route that needs them answers 503
+    where this process reads none."""
+    router = APIRouter()
+
+    @cache
+    def deps() -> CallDeps:
+        return connection_deps.build(
+            sessions=runtime.sessionmaker,
+            client=agents_client(runtime),
+            fernet=runtime.fernet,
+            settings=runtime.settings,
+        )
+
+    base = "/api/integrations/connections"
+
+    async def asker(caller: WebCaller) -> Actor:
+        """Who asks, read fresh for this request: an admin holds `integrations.manage`."""
+        async with runtime.sessionmaker() as db:
+            tenant = await tenants_store.get_tenant(db, caller.person.tenant_id)
+            principal = await caller.principal(db)
+        person = Person(
+            tenant_id=caller.person.tenant_id,
+            account_id=caller.person.account_id,
+            platform=principal.platform,
+            platform_user_id=principal.external_id,
+            workspace_id=tenant.external_id if tenant is not None else None,
+        )
+        return Actor(person, admin="integrations.manage" in caller.capabilities)
+
+    async def names(tenant_id: uuid.UUID, *accounts: uuid.UUID | None) -> _Names:
+        """The names of the people the answer mentions: those who joined the web app by the
+        name they gave, the rest by the name chat knows them by."""
+        async with runtime.sessionmaker() as db:
+            people = await names_by_account(db, tenant_id)
+            people.update(
+                await account_names(
+                    db,
+                    tenant_id=tenant_id,
+                    account_ids={a for a in accounts if a is not None and a not in people},
+                )
+            )
+            named = (await space_ids(db, tenant_id=tenant_id)).named
+        return _Names(people, {id_: label for label, id_ in named.items()})
+
+    async def settle(
+        actor: Actor, action: str, outcome: Outcome | Decided, response: Response | None = None
+    ) -> Done | Waiting | Decided:
+        """Record the write, then answer a refusal as its status. `action` is a fixed code.
+        A change that left agents out of date, or that carries a warning, says so on
+        `response`, the one this route returns."""
+        result = (
+            "refused"
+            if isinstance(outcome, Refused)
+            else "waiting"
+            if isinstance(outcome, Waiting)
+            else "done"
+        )
+        await record_panel_write(
+            runtime.sessionmaker,
+            tenant_id=actor.person.tenant_id,
+            platform=actor.person.platform,
+            platform_user_id=actor.person.platform_user_id,
+            op="connection_change",
+            outcome="denied" if result == "refused" else "allowed",
+            reason=f"{action}:{result}",
+        )
+        if isinstance(outcome, Refused):
+            raise _refusal(outcome.text)
+        if response is not None and isinstance(outcome, Done | Decided) and outcome.unsynced:
+            response.headers[NOTICE] = UNSYNCED
+        elif response is not None and isinstance(outcome, Done) and outcome.notice:
+            response.headers[NOTICE] = outcome.notice
+        return outcome
+
+    async def connection_doc(actor: Actor, connection_id: uuid.UUID) -> Connection:
+        found = await views.detail(deps(), actor, connection_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail=agents.GONE)
+        tenant_id = actor.person.tenant_id
+        conn = found.entry.connection
+        known = await names(tenant_id, conn.added_by, *(s.person_id for s in found.entry.shares))
+        listed = {a.id: a for a in await listed_agents(runtime, tenant_id)}
+        held = [listed[a] for a in found.agents if a in listed]
+        faces = await avatars_of(runtime, tenant_id, held)
+        return Connection(
+            **known.row(found.entry).model_dump(),
+            url=shown_address(actor, conn),
+            signed_server=conn.signed_server,
+            skills=conn.skills,
+            created_at=conn.created_at,
+            requested_changes=found.requested_changes,
+            has_key=conn.key_ciphertext is not None,
+            signed_in=found.signed_in,
+            tools=[
+                Tool(
+                    name=t.name,
+                    description=str(t.snapshot.get("description") or ""),
+                    suggested=t.suggested,
+                    kind=t.kind,
+                    state=t.state,
+                    instructions=t.name == INSTRUCTIONS,
+                )
+                for t in found.tools
+            ],
+            skill_list=[Skill(uri=s.uri, name=s.name, state=s.state) for s in found.skills],
+            knowledge=[Knowledge(uri=address, name=name) for name, address in found.knowledge],
+            agents=[Held(id=a.id, name=_agent_name(a), avatar=faces.get(a.id)) for a in held],
+            can=Can(edit=found.can_edit, resume=found.can_resume, review=found.can_review),
+            note=found.note,
+        )
+
+    async def share_doc(actor: Actor, share_id: uuid.UUID | None) -> Share:
+        async with runtime.sessionmaker() as db:
+            row = (
+                await store.get_share(db, tenant_id=actor.person.tenant_id, share_id=share_id)
+                if share_id is not None
+                else None
+            )
+        if row is None:
+            raise HTTPException(status_code=404, detail="This share is gone. Nothing changed.")
+        return (await names(actor.person.tenant_id, row.person_id)).share(row)
+
+    async def editable(caller: WebCaller, agent_id: str) -> BetaManagedAgentsAgent:
+        """The agent, if this person may change it: the core does not ask."""
+        try:
+            return await agent_editing.load_editable_agent(
+                change_deps(runtime).edit, actor=actor_of(caller), ma_agent_id=agent_id
+            )
+        except AgentEditError as exc:
+            raise edit_refusal(exc) from exc
+
+    async def _shared(actor: Actor, done: Done | Waiting | Decided, response: Response) -> Share:
+        """The share a change made or asked for; 202 when an admin has yet to decide."""
+        if isinstance(done, Waiting):
+            response.status_code = 202
+            return await share_doc(actor, done.request.share_id)
+        assert isinstance(done, Done), "a share is done or waiting"
+        return (
+            (await names(actor.person.tenant_id, done.share.person_id)).share(done.share)
+            if done.share
+            else await share_doc(actor, None)
+        )
+
+    @router.get(base)
+    async def listing(caller: User) -> Listing:  # pyright: ignore[reportUnusedFunction]
+        actor = await asker(caller)
+        entries = await views.listing(runtime.sessionmaker, actor, now=runtime.now())
+        known = await names(
+            actor.person.tenant_id,
+            *(e.connection.added_by for e in entries),
+            *(s.person_id for e in entries for s in e.shares),
+        )
+        pending = 0
+        if actor.admin:
+            async with runtime.sessionmaker() as db:
+                pending = await queue.count_pending(db, tenant_id=actor.person.tenant_id)
+        call_deps = deps()
+        return Listing(
+            connections=[known.row(e) for e in entries],
+            pending=pending,
+            signed_servers=list(views.signed_servers(call_deps, actor)),
+            door=views.door_offered(call_deps),
+            hub_address=call_deps.hub_address,
+        )
+
+    @router.post(base, status_code=201)
+    async def add(body: NewBody, caller: User) -> Connection:  # pyright: ignore[reportUnusedFunction]
+        actor = await asker(caller)
+        done = await settle(
+            actor,
+            "add",
+            await requests.add(
+                deps().changes,
+                actor,
+                name=body.name,
+                url=body.url,
+                sign_in=body.sign_in,
+                signed_server=body.signed_server,
+            ),
+        )
+        assert isinstance(done, Done) and done.connection is not None, "an add makes a connection"
+        return await connection_doc(actor, done.connection.id)
+
+    @router.get(f"{base}/requests")
+    async def open_requests(caller: Manager) -> list[Request]:  # pyright: ignore[reportUnusedFunction]
+        tenant_id = caller.person.tenant_id
+        asked = await inbox.open_requests(runtime.sessionmaker, tenant_id)
+        known = await names(
+            tenant_id,
+            *(a.request.requested_by for a in asked),
+            *(a.share.person_id for a in asked if a.share),
+        )
+        agents_by_share = {
+            derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=a.id): a
+            for a in await listed_agents(runtime, tenant_id)
+        }
+        out: list[Request] = []
+        for entry in asked:
+            row, conn, share = entry.request, entry.connection, entry.share
+            person = known.people.get(share.person_id) if share and share.person_id else None
+            agent = agents_by_share.get(share.agent_id) if share and share.agent_id else None
+            out.append(
+                Request(
+                    id=str(row.id),
+                    kind=row.kind,
+                    connection=None
+                    if conn is None
+                    else Mentioned(id=str(conn.id), name=conn.name, host=shown_host(conn)),
+                    agent=None
+                    if conn is not None
+                    else Ref(
+                        id=agent.id if agent else str(share.agent_id if share else ""),
+                        name=_agent_name(agent) if agent else entry.name,
+                    ),
+                    requested_by=known.person(row.requested_by),
+                    created_at=row.created_at,
+                    detail=inbox.detail(entry, who=person),
+                    first_share=entry.first_share,
+                )
+            )
+        return out
+
+    @router.post(f"{base}/requests/{{request_id}}/decision", status_code=204)
+    async def decide(  # pyright: ignore[reportUnusedFunction]
+        request_id: uuid.UUID,
+        body: DecisionBody,
+        caller: Manager,
+    ) -> Response:
+        actor = await asker(caller)
+        answer = Response(status_code=204)
+        await settle(
+            actor,
+            "decide",
+            await requests.decide(
+                deps().changes, actor, request_id, approve=body.approve, skills=body.skills
+            ),
+            answer,
+        )
+        return answer
+
+    @router.get(f"{base}/calls")
+    async def recent_calls(  # pyright: ignore[reportUnusedFunction]
+        caller: Manager,
+        connection: uuid.UUID | None = None,
+        person: uuid.UUID | None = None,
+    ) -> list[Call]:
+        tenant_id = caller.person.tenant_id
+        conn = None
+        if connection is not None:
+            async with runtime.sessionmaker() as db:
+                conn = await store.get_connection(db, tenant_id=tenant_id, connection_id=connection)
+            if conn is None:
+                return []
+        found = await calls.recent(
+            runtime.sessionmaker,
+            tenant_id,
+            connection=conn,
+            account_id=person,
+            limit=_CALLS_SHOWN,
+        )
+        known = await names(tenant_id, *(c.account_id for c in found))
+        return [
+            Call(
+                id=str(c.id),
+                at=c.at,
+                person=known.person(c.account_id) or Ref(id="", name=_SOMEONE),
+                tool=c.tool,
+                outcome="ran" if c.ran else "refused",
+                reason=c.why,
+            )
+            for c in found
+        ]
+
+    @router.get(f"{base}/audience")
+    async def audience(caller: User, q: str = "") -> Options:  # pyright: ignore[reportUnusedFunction]
+        found = await views.audience_options(
+            runtime.sessionmaker,
+            await asker(caller),
+            query=q,
+            limit=_PEOPLE_SHOWN,
+            now=runtime.now(),
+        )
+        return Options(
+            people=[Ref(id=str(id_), name=name) for id_, name in found.people],
+            spaces=[Ref(id=str(id_), name=name) for id_, name in found.spaces],
+        )
+
+    @router.get(f"{base}/{{connection_id}}")
+    async def one(connection_id: uuid.UUID, caller: User) -> Connection:  # pyright: ignore[reportUnusedFunction]
+        return await connection_doc(await asker(caller), connection_id)
+
+    @router.patch(f"{base}/{{connection_id}}")
+    async def change(  # pyright: ignore[reportUnusedFunction]
+        connection_id: uuid.UUID, body: PatchBody, caller: User, response: Response
+    ) -> Connection:
+        actor = await asker(caller)
+        if body.skills is not None:
+            await settle(
+                actor,
+                "skills",
+                await requests.set_skills_mode(deps().changes, actor, connection_id, body.skills),
+                response,
+            )
+        if body.changes is not None:
+            done = await settle(
+                actor,
+                "changes",
+                await requests.set_changes(deps().changes, actor, connection_id, body.changes),
+                response,
+            )
+            if isinstance(done, Waiting):
+                response.status_code = 202
+        return await connection_doc(actor, connection_id)
+
+    @router.delete(f"{base}/{{connection_id}}", status_code=204)
+    async def remove(connection_id: uuid.UUID, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
+        actor = await asker(caller)
+        answer = Response(status_code=204)
+        await settle(
+            actor, "remove", await requests.remove(deps().changes, actor, connection_id), answer
+        )
+        return answer
+
+    @router.put(f"{base}/{{connection_id}}/key", status_code=204)
+    async def save_key(connection_id: uuid.UUID, body: KeyBody, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
+        actor = await asker(caller)
+        answer = Response(status_code=204)
+        await settle(
+            actor, "key", await keys.set_key(deps().changes, actor, connection_id, body.key), answer
+        )
+        return answer
+
+    @router.post(f"{base}/{{connection_id}}/pause")
+    async def pause(  # pyright: ignore[reportUnusedFunction]
+        connection_id: uuid.UUID, caller: User, response: Response
+    ) -> Connection:
+        actor = await asker(caller)
+        await settle(
+            actor, "pause", await requests.pause(deps().changes, actor, connection_id), response
+        )
+        return await connection_doc(actor, connection_id)
+
+    @router.post(f"{base}/{{connection_id}}/resume")
+    async def resume(  # pyright: ignore[reportUnusedFunction]
+        connection_id: uuid.UUID, caller: User, response: Response
+    ) -> Connection:
+        actor = await asker(caller)
+        await settle(
+            actor, "resume", await requests.resume(deps().changes, actor, connection_id), response
+        )
+        return await connection_doc(actor, connection_id)
+
+    @router.post(f"{base}/{{connection_id}}/shares")
+    async def share(  # pyright: ignore[reportUnusedFunction]
+        connection_id: uuid.UUID, body: ShareBody, caller: User, response: Response
+    ) -> Share:
+        actor = await asker(caller)
+        done = await settle(
+            actor,
+            "share",
+            await requests.share(
+                deps().changes,
+                actor,
+                connection_id,
+                audience=body.audience,
+                person_id=body.person_id,
+                space_id=body.space_id,
+            ),
+            response,
+        )
+        return await _shared(actor, done, response)
+
+    @router.delete(f"{base}/{{connection_id}}/shares/{{share_id}}", status_code=204)
+    async def unshare(connection_id: uuid.UUID, share_id: uuid.UUID, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
+        actor = await asker(caller)
+        answer = Response(status_code=204)
+        await settle(
+            actor, "unshare", await requests.unshare(deps().changes, actor, share_id), answer
+        )
+        return answer
+
+    @router.post(f"{base}/{{connection_id}}/sign-in")
+    async def start_sign_in(connection_id: uuid.UUID, caller: User) -> Link:  # pyright: ignore[reportUnusedFunction]
+        actor = await asker(caller)
+        link = await calls.start_sign_in(deps(), actor, connection_id)
+        await settle(
+            actor, "sign_in", Refused(link.text) if isinstance(link, Unreached) else Done()
+        )
+        assert isinstance(link, str), "a refusal was raised"
+        return Link(link=link)
+
+    @router.delete(f"{base}/{{connection_id}}/sign-in", status_code=204)
+    async def end_sign_in(connection_id: uuid.UUID, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
+        actor = await asker(caller)
+        await calls.end_sign_in(deps(), actor.person, connection_id)
+        await settle(actor, "sign_out", Done())
+        return Response(status_code=204)
+
+    @router.put(f"{base}/{{connection_id}}/tools/{{name:path}}")
+    async def review_tool(  # pyright: ignore[reportUnusedFunction]
+        connection_id: uuid.UUID,
+        name: str,
+        body: ToolBody,
+        caller: Manager,
+        response: Response,
+    ) -> Tool:
+        actor = await asker(caller)
+        choice = "off" if body.state == "off" else body.kind
+        await settle(
+            actor,
+            "tool",
+            await requests.review_tool(deps().changes, actor, connection_id, name, choice)
+            if choice is not None
+            else Refused("Choose whether this tool reads or changes."),
+            response,
+        )
+        async with runtime.sessionmaker() as db:
+            rows = await store.list_tools(
+                db, tenant_id=actor.person.tenant_id, connection_id=connection_id
+            )
+        row = next((t for t in rows if t.name == name), None)
+        if row is None:
+            raise HTTPException(status_code=404, detail=agents.GONE)
+        return Tool(
+            name=row.name,
+            description=str(row.snapshot.get("description") or ""),
+            suggested=row.suggested,
+            kind=row.kind,
+            state=row.state,
+            instructions=row.name == INSTRUCTIONS,
+        )
+
+    @router.put(f"{base}/{{connection_id}}/skills/{{uri:path}}")
+    async def approve_skill(  # pyright: ignore[reportUnusedFunction]
+        connection_id: uuid.UUID,
+        uri: str,
+        body: SkillBody,
+        caller: Manager,
+        response: Response,
+    ) -> Skill:
+        actor = await asker(caller)
+        await settle(
+            actor,
+            "skill",
+            await requests.approve_skill(deps().changes, actor, connection_id, uri),
+            response,
+        )
+        async with runtime.sessionmaker() as db:
+            rows = await store.list_skills(
+                db, tenant_id=actor.person.tenant_id, connection_id=connection_id
+            )
+        row = next((s for s in rows if s.uri == uri), None)
+        if row is None:
+            raise HTTPException(status_code=404, detail=agents.GONE)
+        return Skill(uri=row.uri, name=row.name, state=row.state)
+
+    @router.post(f"{base}/{{connection_id}}/agents", status_code=201)
+    async def give(  # pyright: ignore[reportUnusedFunction]
+        connection_id: uuid.UUID, body: GiveBody, caller: User, response: Response
+    ) -> Held:
+        actor = await asker(caller)
+        agent = await editable(caller, body.agent_id)
+        await settle(
+            actor,
+            "give",
+            await agents.give(deps().changes, actor, connection_id, agent.id),
+            response,
+        )
+        faces = await avatars_of(runtime, actor.person.tenant_id, [agent])
+        return Held(id=agent.id, name=_agent_name(agent), avatar=faces.get(agent.id))
+
+    @router.delete(f"{base}/{{connection_id}}/agents/{{agent_id}}", status_code=204)
+    async def take(connection_id: uuid.UUID, agent_id: str, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
+        actor = await asker(caller)
+        agent = await editable(caller, agent_id)
+        answer = Response(status_code=204)
+        await settle(
+            actor,
+            "take",
+            await agents.take(deps().changes, actor, connection_id, agent.id),
+            answer,
+        )
+        return answer
+
+    @router.get("/api/agents/{agent_id}/shares")
+    async def agent_shares(agent_id: str, caller: User) -> AgentShares:  # pyright: ignore[reportUnusedFunction]
+        agent = await editable(caller, agent_id)
+        tenant_id = caller.person.tenant_id
+        found = await views.agent_shares(runtime.sessionmaker, tenant_id, agent)
+        known = await names(tenant_id)
+        return AgentShares(shares=[known.share(s) for s in found.shares], refusal=found.refusal)
+
+    @router.post("/api/agents/{agent_id}/shares")
+    async def share_agent(  # pyright: ignore[reportUnusedFunction]
+        agent_id: str, body: ShareBody, caller: User, response: Response
+    ) -> Share:
+        actor = await asker(caller)
+        agent = await editable(caller, agent_id)
+        done = await settle(
+            actor,
+            "share_agent",
+            await requests.share_agent(
+                deps().changes,
+                actor,
+                agent,
+                audience=body.audience,
+                person_id=body.person_id,
+                space_id=body.space_id,
+            ),
+            response,
+        )
+        return await _shared(actor, done, response)
+
+    @router.delete("/api/agents/{agent_id}/shares/{share_id}", status_code=204)
+    async def unshare_agent(agent_id: str, share_id: uuid.UUID, caller: User) -> Response:  # pyright: ignore[reportUnusedFunction]
+        actor = await asker(caller)
+        agent = await editable(caller, agent_id)
+        answer = Response(status_code=204)
+        await settle(
+            actor,
+            "unshare_agent",
+            await requests.unshare_agent(deps().changes, actor, agent, share_id),
+            answer,
+        )
+        return answer
+
+    return router

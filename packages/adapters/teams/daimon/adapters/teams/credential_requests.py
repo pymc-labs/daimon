@@ -149,6 +149,7 @@ SUBMIT = "credential_submit"
 Dispatch = Callable[[uuid.UUID, str, str | None], Awaitable[None]]
 Refusal = Literal["invalid", "wrong_org", "wrong_requester", "expired", "used"]
 
+# Not here on purpose: watch keys and connections' key and sign-in forms are Discord only.
 _FORM_KINDS = ("env", "env_file", "mcp", "repo", "skill_repo")
 _REPO_KINDS = ("repo", "skill_repo")
 #: Slack's cap: a GitHub token is short.

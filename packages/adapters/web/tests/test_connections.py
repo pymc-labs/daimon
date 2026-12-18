@@ -1,0 +1,252 @@
+"""`/api/integrations/connections` as the web app calls it: the feature gates every route, the core
+decides, a refusal keeps its words, and no answer carries a saved key."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
+
+import httpx
+import pytest
+from daimon.core.config import Settings
+from daimon.core.connections import agents, calls
+from daimon.core.connections.upstream import Refused as Unreached
+from daimon.core.connections.words import UNSYNCED
+from daimon.core.stores import connections, security_audit
+from daimon.core.stores.platform_names import KnownName, upsert_user_names
+from daimon.core.stores.tenants import get_tenant
+from daimon.testing.factories import make_platform_principal
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from .agent_support import OWN, agent_client, agent_people, make_admin, sign_in_token
+
+BASE = "/api/integrations/connections"
+URL = "https://docs.example.com/mcp"
+KEY = "s3cret-key-value"
+_DB = {"url": "postgresql+asyncpg://u:p@h/db"}
+
+
+def _settings(*, on: bool = True) -> Settings:
+    features = {"connections": "on"} if on else {}
+    return Settings(_env_file=None, database=_DB, features=features)  # pyright: ignore[reportCallIssue, reportArgumentType]
+
+
+@pytest.fixture(autouse=True)
+def _no_server(monkeypatch: pytest.MonkeyPatch) -> None:  # pyright: ignore[reportUnusedFunction]
+    """A connection's server is never dialed: it answers nothing."""
+
+    async def unreached(*_args: Any, **_kwargs: Any) -> Unreached:
+        return Unreached("The server did not answer.")
+
+    for name in ("list_tools", "list_skills", "list_knowledge"):
+        monkeypatch.setattr(calls, name, unreached)
+
+
+@asynccontextmanager
+async def _two_clients(
+    db_session: AsyncSession,
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    on: bool = True,
+) -> AsyncIterator[tuple[httpx.AsyncClient, httpx.AsyncClient, Any]]:
+    """An admin (who owns the agent) and a member who does not, as clients of one workspace."""
+    agents, admin, member = await agent_people(db_session)
+    await make_admin(factory, admin)
+    tokens = [await sign_in_token(factory, p) for p in (admin, member)]
+    async with (
+        agent_client(agents, admin.tenant_id, factory, tokens[0], settings=_settings(on=on)) as a,
+        agent_client(agents, admin.tenant_id, factory, tokens[1], settings=_settings(on=on)) as m,
+    ):
+        yield a, m, admin
+
+
+async def _add(client: httpx.AsyncClient, **fields: object) -> dict[str, Any]:
+    body = {"name": "Docs", "url": URL, "sign_in": "none", **fields}
+    made = await client.post(BASE, json=body, headers=OWN)
+    assert made.status_code == 201, made.text
+    return made.json()
+
+
+async def test_the_feature_gates_every_route_and_the_capability(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory, on=False) as (_, off, _admin):
+        refused = await off.get(BASE)
+        caps_off = (await off.get("/api/me")).json()["capabilities"]
+    async with _two_clients(db_session, db_session_factory) as (_, on, _admin):
+        caps_on = (await on.get("/api/me")).json()["capabilities"]
+        allowed = await on.get(BASE)
+    assert refused.status_code == 403, "with the feature off a route is refused"
+    assert "connections.use" not in caps_off, "a member lacks the capability with it off"
+    assert "connections.use" in caps_on, "a member holds it with the feature on"
+    assert allowed.status_code == 200, allowed.text
+
+
+async def test_the_feature_gates_an_admin_too(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory, on=False) as (admin, _, _admin):
+        refused = await admin.get(f"{BASE}/requests")
+    assert refused.status_code == 403, "managing integrations does not open Connections"
+
+
+async def test_a_members_share_waits_for_an_admin_and_an_admins_applies(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, _):
+        conn = await _add(member)
+        asked = await member.post(
+            f"{BASE}/{conn['id']}/shares", json={"audience": "everyone"}, headers=OWN
+        )
+        waiting = (await admin.get(f"{BASE}/requests")).json()
+        approved = await admin.post(
+            f"{BASE}/{conn['id']}/shares", json={"audience": "everyone"}, headers=OWN
+        )
+        listed = (await admin.get(BASE)).json()
+    assert asked.status_code == 202 and asked.json()["state"] == "pending", asked.text
+    assert [(r["kind"], r["connection"]["name"], r["detail"]) for r in waiting] == [
+        ("share", "Docs", "Everyone")
+    ], "the admin sees the request"
+    assert approved.status_code == 200 and approved.json()["state"] == "approved", approved.text
+    assert listed["pending"] == 0, "the admin's own share settled the request"
+
+
+async def test_a_member_cannot_read_a_connection_they_neither_added_nor_reach(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, _):
+        conn = await _add(admin)
+        read = await member.get(f"{BASE}/{conn['id']}")
+        listed = (await member.get(BASE)).json()
+    assert read.status_code == 404, read.text
+    assert listed["connections"] == [], "a member lists only what they reach"
+
+
+async def test_giving_a_connection_is_refused_for_an_agent_the_caller_may_not_edit(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (_, member, _admin):
+        conn = await _add(member)
+        refused = await member.post(
+            f"{BASE}/{conn['id']}/agents", json={"agent_id": "ag_w"}, headers=OWN
+        )
+        shared = await member.post(
+            "/api/agents/ag_w/shares", json={"audience": "everyone"}, headers=OWN
+        )
+    assert refused.status_code == 403, refused.text
+    assert shared.status_code == 403, "an agent's shares ask the same question"
+
+
+async def test_a_saved_key_appears_in_no_answer(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, _):
+        conn = await _add(member, sign_in="key")
+        saved = await member.put(f"{BASE}/{conn['id']}/key", json={"key": KEY}, headers=OWN)
+        answers = [
+            await client.get(path)
+            for client in (member, admin)
+            for path in (BASE, f"{BASE}/{conn['id']}", f"{BASE}/calls")
+        ]
+    assert saved.status_code == 204 and KEY not in saved.text
+    assert all(KEY not in a.text for a in answers), "no read returns the key"
+    assert answers[1].json()["has_key"] is True, "the answer says a key is saved"
+
+
+async def test_a_write_is_recorded(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (_, member, admin):
+        conn = await _add(member)
+        await member.post(f"{BASE}/{conn['id']}/shares", json={"audience": "everyone"}, headers=OWN)
+        async with db_session_factory() as db:
+            events = await security_audit.list_recent(db, tenant_id=admin.tenant_id)
+    rows = [(e.tool_name, e.outcome, e.reason) for e in reversed(events)]
+    assert rows == [
+        ("panel:connection_change", "allowed", "add:done"),
+        ("panel:connection_change", "allowed", "share:waiting"),
+    ], rows
+
+
+async def test_a_person_who_does_not_manage_a_connection_reads_its_host_not_its_address(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, member, _):
+        conn = await _add(admin)
+        await admin.post(f"{BASE}/{conn['id']}/shares", json={"audience": "everyone"}, headers=OWN)
+        listed = await member.get(BASE)
+        detail = await member.get(f"{BASE}/{conn['id']}")
+        managed = await admin.get(f"{BASE}/{conn['id']}")
+    assert listed.json()["connections"][0]["host"] == "docs.example.com", listed.text
+    assert detail.json()["host"] == "docs.example.com" and detail.json()["url"] is None
+    assert URL not in listed.text + detail.text, "the address is not theirs to read"
+    assert managed.json()["url"] == URL, "who manages a connection reads it"
+    assert detail.json()["note"] == "The server did not answer.", "why a panel may be out of date"
+
+
+async def test_a_change_that_left_agents_out_of_date_says_so(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def unsynced(*_args: Any, **_kwargs: Any) -> tuple[str, ...]:
+        return ("ag_w",)
+
+    monkeypatch.setattr(agents, "sync", unsynced)
+    async with _two_clients(db_session, db_session_factory) as (_, member, _admin):
+        conn = await _add(member, sign_in="key")
+        paused = await member.post(f"{BASE}/{conn['id']}/pause", headers=OWN)
+        saved = await member.put(f"{BASE}/{conn['id']}/key", json={"key": KEY}, headers=OWN)
+    assert paused.headers["X-Daimon-Notice"] == UNSYNCED, "a route that answers a body"
+    assert saved.headers["X-Daimon-Notice"] == UNSYNCED, "a route that answers 204"
+
+
+async def test_removing_a_connection_says_when_copies_of_its_key_are_left(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def left(*_args: Any, **_kwargs: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(agents, "detach", left)
+    async with _two_clients(db_session, db_session_factory) as (_, member, admin):
+        conn = await _add(member)
+        async with db_session_factory.begin() as db:
+            await connections.give_agent(
+                db,
+                tenant_id=admin.tenant_id,
+                connection_id=uuid.UUID(conn["id"]),
+                agent_id="ag_w",
+                given_by=None,
+            )
+        removed = await member.delete(f"{BASE}/{conn['id']}", headers=OWN)
+    assert removed.status_code == 204, removed.text
+    assert removed.headers["X-Daimon-Notice"] == agents.KEY_COPIES_LEFT
+
+
+async def test_a_share_may_name_a_person_met_in_chat_and_shows_the_name_chat_knows(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, _member, owner):
+        async with db_session_factory.begin() as session:
+            met = await make_platform_principal(
+                session, platform="discord", external_id="u-77", tenant=await get_tenant(session, owner.tenant_id)
+            )  # fmt: skip
+            await upsert_user_names(
+                session, tenant_id=owner.tenant_id, platform="discord",
+                names={"u-77": KnownName("Chat Only")},
+            )  # fmt: skip
+        conn = await _add(admin)
+        options = (await admin.get(f"{BASE}/audience?q=chat")).json()
+        shared = await admin.post(
+            f"{BASE}/{conn['id']}/shares",
+            json={"audience": "person", "person_id": str(met.account_id)},
+            headers=OWN,
+        )
+        listed = (await admin.get(BASE)).json()
+    assert [p["name"] for p in options["people"]] == ["Chat Only"], options
+    assert shared.json()["person"]["name"] == "Chat Only", shared.text
+    assert (listed["door"], listed["signed_servers"]) == (False, []), "nothing is set up here"

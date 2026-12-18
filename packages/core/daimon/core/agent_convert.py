@@ -44,6 +44,7 @@ from daimon.core.skills.ingest import SkillIngestError, bundle_from_files, retai
 from daimon.core.specs import merge_default_agent_toolset
 from daimon.core.stores import thread_models
 from daimon.core.stores.agent_rekey import open_agent_work, rekey_agent
+from daimon.core.stores.connections import agent_holds_connection
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.turn.session_skills import latest_version
@@ -116,6 +117,7 @@ async def convert_agent_to_daimon(
             raise UserFacingError(f"No agent named {name}.")
         _refuse_a_reader(name, source.metadata)
         await _refuse_open_work(sessionmaker, tenant_id=tenant_id, name=name, agent_id=source.id)
+        await _refuse_connections(sessionmaker, tenant_id=tenant_id, name=name, agent_id=source.id)
         scope = resource_scope(tenant_id=str(tenant_id))
         projected = source_agent_record(source, scope)
         if projected is None:
@@ -542,6 +544,23 @@ async def _refuse_open_work(
     async with sessionmaker() as session:
         if await open_agent_work(session, tenant_id=tenant_id, agent_id=agent_id):
             raise UserFacingError(f"{name} is still working. Try again when it's done.")
+
+
+async def _refuse_connections(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    name: str,
+    agent_id: str,
+) -> None:
+    # The copy carries the agent's servers, and Daimon's own harness applies none of a
+    # connection's tool review.
+    async with sessionmaker() as session:
+        if await agent_holds_connection(session, tenant_id=tenant_id, agent_id=agent_id):
+            raise UserFacingError(
+                f"{name} holds connections, and an agent that runs on Daimon can't use them yet."
+                f" Take them from {name} first."
+            )
 
 
 async def _move_rows(

@@ -71,6 +71,7 @@ import structlog
 from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.card import notice_card
 from daimon.adapters.discord.checks import is_platform_admin
+from daimon.adapters.discord.connection_forms import ConnectionKeyModal, start_sign_in_from_click
 from daimon.adapters.discord.credential_modals import (
     EnvCredentialModal,
     EnvFileModal,
@@ -321,6 +322,13 @@ class CredentialRequestButton(
                 await interaction.response.send_modal(
                     WatchCredentialModal(runtime=bot.runtime, request_row=request_row)
                 )
+            elif request_row.kind == "connection_key":
+                await interaction.response.send_modal(
+                    ConnectionKeyModal(runtime=bot.runtime, request_row=request_row)
+                )
+            elif request_row.kind == "connection_sign_in":
+                # No modal: the press answers the presser alone with their sign-in link.
+                await start_sign_in_from_click(interaction, runtime=bot.runtime, row=request_row)
             else:
                 await interaction.response.send_modal(
                     McpCredentialModal(runtime=bot.runtime, request_row=request_row)

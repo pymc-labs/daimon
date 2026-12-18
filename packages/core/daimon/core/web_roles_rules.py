@@ -40,6 +40,7 @@ Capability = Literal[
     "audit.view",
     "workspace.manage",
     "evals.use",
+    "connections.use",
 ]
 
 _ALL: tuple[Capability, ...] = (

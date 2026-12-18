@@ -58,6 +58,7 @@ ChangeKind = Literal[
     "repo",
     "environment",
     "watch_key",
+    "connection_key",
 ]
 ChangeAvailability = Literal["saved", "ready_now", "next_message", "preparation_failed"]
 TransferKind = Literal["full", "transcript", "history"]
@@ -319,6 +320,12 @@ def _render_watch_key_saved(service: str | None) -> str:
     )
 
 
+def _render_connection_key_saved(name: str | None) -> str:
+    if name is None:
+        raise ValueError("kind='connection_key' requires detail (the connection's name)")
+    return f"The shared key for {name} is saved."
+
+
 def render_change_confirmation(change: ConfigurationChange) -> str:
     """Render the person-facing confirmation for one configuration change."""
     kind = change.kind
@@ -350,6 +357,8 @@ def render_change_confirmation(change: ConfigurationChange) -> str:
         return _render_environment_changed(change.target_name, change.detail)
     if kind == "watch_key":
         return _render_watch_key_saved(change.detail)
+    if kind == "connection_key":
+        return _render_connection_key_saved(change.detail)
     raise ValueError(f"unknown ChangeKind: {kind!r}")
 
 

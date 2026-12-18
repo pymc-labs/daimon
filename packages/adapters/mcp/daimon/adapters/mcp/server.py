@@ -91,6 +91,8 @@ from daimon.adapters.mcp.tools.channel_rules import register_channel_rule_tools
 from daimon.adapters.mcp.tools.channel_skills import register_channel_skill_tools
 from daimon.adapters.mcp.tools.channels import register_channel_tools
 from daimon.adapters.mcp.tools.cli_token import register_cli_token_tool
+from daimon.adapters.mcp.tools.connection_forms import register_connection_form_tools
+from daimon.adapters.mcp.tools.connections import register_connection_chat_tools
 from daimon.adapters.mcp.tools.credential_requests import register_credential_request_tools
 from daimon.adapters.mcp.tools.credit_reports import register_credit_report_tools
 from daimon.adapters.mcp.tools.github_app import register_github_app_tools
@@ -151,6 +153,7 @@ from daimon.core.agent_editing import AgentEditDeps
 from daimon.core.artifacts.s3 import build_artifact_store
 from daimon.core.billing import BillingConfig, load_billing_config
 from daimon.core.config import Settings, load_settings
+from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.constants import MA_MAX_RETRIES
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import parse_deployment_default
@@ -595,6 +598,14 @@ def create_mcp_app(
         microsoft=microsoft,
         identity_key=node_identity_key(effective_settings),
         eval_world=eval_world,
+        connections=build_connection_deps(
+            sessions=effective_sessionmaker,
+            client=effective_anthropic,
+            fernet=fernet,
+            settings=effective_settings,
+        )
+        if fernet is not None
+        else None,
     )
     from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
 
@@ -611,6 +622,8 @@ def create_mcp_app(
     vault.register_vault_tools(mcp, runtime)
     register_credential_request_tools(mcp, runtime)
     register_secret_share_tools(mcp, runtime)
+    register_connection_chat_tools(mcp, runtime)
+    register_connection_form_tools(mcp, runtime)
     register_setup_target_tools(mcp, runtime)
     register_task_continuity_tools(mcp, runtime)  # hand off a task / start fresh
     register_helper_tools(mcp, runtime)  # ask helper agents inside this turn

@@ -42,6 +42,7 @@ from daimon.core.authz import (
     build_subject,
 )
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.connections import sign_in as connection_sign_in
 from daimon.core.continuity.messages import ConfigurationChange
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.errors import DaimonError
@@ -75,6 +76,7 @@ _ErrorKind = Literal[
     "declined",
     "agent_gone",
     "client_misconfigured",
+    "connection_gone",
 ]
 _ERROR_COPY: dict[_ErrorKind, tuple[str, str, int]] = {
     "expired": (
@@ -115,6 +117,12 @@ _ERROR_COPY: dict[_ErrorKind, tuple[str, str, int]] = {
         "connected. Ask the operator to check it; signing in again will not help until it "
         "is fixed.",
         502,
+    ),
+    "connection_gone": (
+        "Nothing was signed in",
+        "This connection was removed or changed while you were signing in, so nothing was "
+        "saved. Ask for a new sign-in link.",
+        200,
     ),
     "agent_gone": (
         "Signed in, but the agent is gone",
@@ -166,6 +174,15 @@ def _success_page(
         f"message.</p>{back}"
     )
     return render_page(title=f"Connected {server_name}", context="Connection", body_html=body)
+
+
+def _signed_in_page(*, name: str) -> HTMLResponse:
+    body = (
+        f'<div class="gh-status-icon">{icon("circle-check")}</div>'
+        f"<h1>Signed in to {html.escape(name, quote=False)}</h1>"
+        "<p>You can close this page and use it again.</p>"
+    )
+    return render_page(title=f"Signed in to {name}", context="Connection", body_html=body)
 
 
 def build_oauth_mcp_routes(
@@ -231,7 +248,11 @@ def build_oauth_mcp_routes(
             )
         if flow is None:
             return _error_page("expired")
+        # A connection's flow has no agent: no pin to check and no card to settle.
         request_row = await _load_request(flow)
+        of_connection = connection_sign_in.is_connection_flow(request_row, flow)
+        if of_connection:
+            request_row = None
         configured = flow_uses_configured_client(settings.mcp_oauth.clients, flow)
         authorize_error = request.query_params.get("error", "")
         if authorize_error or not code:
@@ -249,13 +270,24 @@ def build_oauth_mcp_routes(
             return _error_page("declined")
         # A flow started before a pin (or a rename) must not finish after it:
         # re-check the agent as it is now before any grant, stamp or attach.
-        if await _pinned_refusal(flow, request_row):
+        if not of_connection and await _pinned_refusal(flow, request_row):
             log.info("mcp_oauth.refused_pinned", mcp_server_url=flow.mcp_server_url)
             if request_row is not None:
                 await _settle(request_row, outcome="declined", state="refused")
             return _error_page("pinned")
         try:
             async with http_client_factory() as http:
+                if of_connection:
+                    connection = await connection_sign_in.complete(
+                        http,
+                        flow=flow,
+                        code=code,
+                        fernet=fernet,
+                        now=moment,
+                        session_factory=runtime.session_factory,
+                        configured_client=configured,
+                    )
+                    return _signed_in_page(name=connection.name)
                 completion = await complete_mcp_oauth_flow(
                     http,
                     runtime.client,
@@ -270,6 +302,8 @@ def build_oauth_mcp_routes(
                     may_write=lambda: _may_write(flow, request_row),
                     configured_client=configured,
                 )
+        except connection_sign_in.ConnectionSignInRefusedError:
+            return _error_page("connection_gone")
         except McpOAuthWriteRefusedError:
             # A pin landed during the code exchange: nothing was stored.
             log.info("mcp_oauth.refused_pinned_after_exchange", mcp_server_url=flow.mcp_server_url)

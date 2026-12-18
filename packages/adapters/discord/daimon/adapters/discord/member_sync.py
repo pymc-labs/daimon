@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 
 import structlog
 from daimon.adapters.discord.checks import is_member_guild_admin
+from daimon.core.connections import requests as connection_requests
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.member_reloads import MemberState, ReloadChanges, overlay
 from daimon.core.stores import workspace_members as members_store
@@ -92,6 +93,12 @@ class MemberSync:
                 await members_store.apply_changes(
                     session, tenant_id=tenant_id, changes=late, now=self._clock()
                 )
+                await connection_requests.forget_left(
+                    session,
+                    tenant_id=tenant_id,
+                    platform="discord",
+                    user_ids=[user for user, state in late.items() if state is None],
+                )
 
     async def _replace(self, guild: discord.Guild, tenant_id: uuid.UUID) -> bool:
         """Whether the server is installed, and so its list written."""
@@ -108,6 +115,9 @@ class MemberSync:
                 members=members,
                 workspace_name=guild.name,
                 now=self._clock(),
+            )
+            await connection_requests.forget_absent(
+                session, tenant_id=tenant_id, platform="discord", present=members.keys()
             )
         log.info("discord.members.reloaded", guild_id=str(guild.id), members=len(members))
         return True
@@ -148,12 +158,16 @@ class MemberSync:
             )
 
     async def left(self, guild_id: int, user_id: int) -> None:
-        """A member left, was kicked or banned."""
+        """A member left, was kicked or banned: the connection shares made to them and their
+        open connection requests go too."""
         tenant_id = tenant_of(guild_id)
         self._changes.note(tenant_id, str(user_id), None)
         async with self._sessionmaker.begin() as session:
             await members_store.delete_member(
                 session, tenant_id=tenant_id, platform_user_id=str(user_id)
+            )
+            await connection_requests.forget_left(
+                session, tenant_id=tenant_id, platform="discord", user_ids=[str(user_id)]
             )
 
     async def admins_changed(self, guild: discord.Guild, members: Iterable[discord.Member]) -> None:

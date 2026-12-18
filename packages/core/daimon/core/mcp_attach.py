@@ -24,12 +24,18 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, Final, cast
+from typing import Any, Final, TypedDict, cast
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from anthropic.types.beta.agent_create_params import Tool
 from anthropic.types.beta.beta_managed_agents_agent import Tool as MATool
+from anthropic.types.beta.beta_managed_agents_mcp_tool_config_params import (
+    BetaManagedAgentsMCPToolConfigParams,
+)
+from anthropic.types.beta.beta_managed_agents_mcp_toolset_default_config_params import (
+    BetaManagedAgentsMCPToolsetDefaultConfigParams,
+)
 from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
     BetaManagedAgentsURLMCPServerParams,
 )
@@ -56,6 +62,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 DEFAULT_MCP_TOOLSET_CONFIG: Final[dict[str, Any]] = {
     "permission_policy": {"type": "always_allow"},
 }
+
+
+class McpToolsetConfig(TypedDict):
+    """A server's toolset settings: what every tool gets unless `configs` names it."""
+
+    default_config: BetaManagedAgentsMCPToolsetDefaultConfigParams
+    configs: list[BetaManagedAgentsMCPToolConfigParams]
 
 
 class McpServerReplaceRefusedError(DaimonError):
@@ -219,7 +232,11 @@ def _ma_tool_to_param(tool: MATool) -> Tool:
 
 
 def build_attached_spec(
-    agent: BetaManagedAgentsAgent, *, server_name: str, url: str
+    agent: BetaManagedAgentsAgent,
+    *,
+    server_name: str,
+    url: str,
+    config: McpToolsetConfig | None = None,
 ) -> tuple[list[BetaManagedAgentsURLMCPServerParams], list[Tool]]:
     """Return ``(mcp_servers, tools)`` with ``server_name`` attached at ``url``.
 
@@ -231,6 +248,9 @@ def build_attached_spec(
     Takes the agent it should compute against as an argument rather than
     reading one, so a version-retry can recompute from the freshly-retrieved
     agent instead of a stale read.
+
+    With ``config`` the server's toolset is set to it, replacing one the agent already has;
+    without it an existing toolset is kept and a new one allows every tool.
     """
     servers: list[BetaManagedAgentsURLMCPServerParams] = [
         {"name": s.name, "type": "url", "url": s.url}
@@ -240,6 +260,15 @@ def build_attached_spec(
     servers.append({"name": server_name, "type": "url", "url": url})
 
     tools: list[Tool] = [_ma_tool_to_param(t) for t in agent.tools]
+    if config is not None:
+        toolset = cast(Tool, {"type": "mcp_toolset", "mcp_server_name": server_name, **config})
+        tools = [
+            toolset
+            if t.get("type") == "mcp_toolset" and t.get("mcp_server_name") == server_name
+            else t
+            for t in tools
+        ]
+        return servers, tools if toolset in tools else [*tools, toolset]
     if not any(
         t.get("type") == "mcp_toolset" and t.get("mcp_server_name") == server_name for t in tools
     ):
@@ -267,8 +296,12 @@ async def attach_mcp_server_to_agent(
     before_update: Callable[[], Awaitable[None]] | None = None,
     scope: Scope | None = None,
     records: async_sessionmaker[AsyncSession] | None = None,
+    config: McpToolsetConfig | None = None,
 ) -> BetaManagedAgentsAgent:
     """Attach ``server_name`` at ``url`` to ``agent_id``, preserving the rest.
+
+    ``config`` sets the server's toolset (`build_attached_spec`); None leaves today's
+    behaviour.
 
     ``before_update`` is the caller's access decision, awaited after each
     fresh retrieve and immediately before the update (retries included). It
@@ -306,7 +339,7 @@ async def attach_mcp_server_to_agent(
             )
         ):
             raise McpServerReplaceRefusedError(server_name=server_name)
-        servers, tools = build_attached_spec(fresh, server_name=server_name, url=url)
+        servers, tools = build_attached_spec(fresh, server_name=server_name, url=url, config=config)
         if before_update is not None:
             await before_update()
         return await update_agent(

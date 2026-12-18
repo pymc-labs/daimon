@@ -1,0 +1,60 @@
+{
+  "description": [
+    "Admin only: set one tool of a connection to read, change or off, or approve one",
+    "skill that waits."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "connection": {
+        "description": "The connection's handle from list_connections, or its name.",
+        "type": "string"
+      },
+      "kind": {
+        "anyOf": [
+          {
+            "enum": [
+              "read",
+              "change",
+              "off"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "read, change or off. Goes with tool."
+      },
+      "skill": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "A skill to approve."
+      },
+      "tool": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "One of the connection's tools, or its Server instructions."
+      }
+    },
+    "required": [
+      "connection"
+    ],
+    "type": "object"
+  }
+}

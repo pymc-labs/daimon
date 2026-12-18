@@ -34,6 +34,7 @@ from daimon.core.agent_pins import agent_pin_names
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.authz import Action, AgentReach, Subject, Surface, authorize, build_agent_ref
 from daimon.core.channel_rules import ChannelRuleRefused, set_agent_rule
+from daimon.core.connections import agents as connection_agents
 from daimon.core.constants import AGENT_MCP_CAP, AGENT_SKILL_CAP
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME, get_reserved_mcp_rejection
@@ -61,6 +62,7 @@ from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.mcp_attach import replaced_server_url
+from daimon.core.mcp_server_url import same_mcp_url
 from daimon.core.model_presets import ModelSelection, model_choice_id
 from daimon.core.models_catalog import is_priced_claude_model, priced_claude_ids
 from daimon.core.mux_backend import resource_scope
@@ -413,6 +415,28 @@ def _invalidate(deps: AgentEditDeps, tenant_id: uuid.UUID, ma_agent_id: str) -> 
         deps.resolver_cache.agents.pop((tenant_id, ma_agent_id), None)
 
 
+def _changed_servers(agent: BetaManagedAgentsAgent, patch: AgentPatch) -> set[str]:
+    """The names of the servers whose entry or toolset ``patch`` drops or changes on ``agent``;
+    what it leaves as it is does not count."""
+    servers = {s.name: s.url for s in agent.mcp_servers or []}
+    toolsets = {
+        t.mcp_server_name: ma_tool_to_param(t) for t in agent.tools if t.type == "mcp_toolset"
+    }
+    replace = patch.merge == "replace"
+    changed: set[str] = set()
+    if patch.mcp_servers is not None:
+        given = {str(e.get("name")): str(e.get("url")) for e in patch.mcp_servers}
+        changed |= {n for n, url in given.items() if not same_mcp_url(servers.get(n, ""), url)}
+        changed |= servers.keys() - given.keys() if replace else set()
+    if patch.tools is not None:
+        given_sets = {
+            str(e.get("mcp_server_name")): e for e in patch.tools if e.get("type") == "mcp_toolset"
+        }
+        changed |= {n for n, e in given_sets.items() if toolsets.get(n) != e}
+        changed |= toolsets.keys() - given_sets.keys() if replace else set()
+    return changed
+
+
 async def write_agent_patch(
     deps: AgentEditDeps,
     *,
@@ -430,6 +454,12 @@ async def write_agent_patch(
     stale merge. With ``expected_version``, a fresh agent at any other version is
     refused as stale rather than overwritten.
     """
+    # A server the agent holds as a connection changes only by taking the connection: else the
+    # server goes and its record stays, and the next update attaches it again.
+    if refusal := await connection_agents.held_refusal(
+        deps.session_factory, actor.tenant_id, agent.id, _changed_servers(agent, patch)
+    ):
+        raise AgentEditError(refusal, kind="forbidden")
     denied = denied_builtins(deps.denied_tools)
     scalar_patch: dict[str, Any] = {
         key: value

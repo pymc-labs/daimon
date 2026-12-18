@@ -1,0 +1,111 @@
+import { screen, within } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
+import { describe, expect, it, vi } from "vitest"
+
+import { TooltipProvider } from "@/components/ui/tooltip"
+import { api } from "@/lib/api"
+import type { Capability } from "@/lib/types"
+import { renderAt } from "@/test/render"
+import { Integrations } from "./Integrations"
+import type { Connection, Connections, ConnectionRow } from "./types"
+
+vi.mock("@/lib/api", async (orig) => ({ ...(await orig<typeof import("@/lib/api")>()), api: { get: vi.fn(), post: vi.fn() } }))
+
+const row = (id: string, name: string): ConnectionRow => ({
+  id, name, host: `${id}.example.com`, sign_in: "none", changes: "reads", paused: false, status: "ready",
+  shares: [], added_by: { id: "p1", name: "Ada" }, mine: true,
+})
+const list: Connections = { connections: [row("docs", "Docs search"), { ...row("wiki", "Team wiki"), mine: false }], pending: 1, signed_servers: [], door: false, hub_address: "https://daimon.example.com/discord/mcp" }
+const request = { id: "r1", kind: "share", connection: { id: "docs", name: "Docs search", host: "docs.example.com" }, agent: null, requested_by: null, created_at: new Date().toISOString(), detail: "Everyone", first_share: false }
+
+const open: Connection = {
+  ...row("docs", "Docs search"), url: "https://docs.example.com/mcp", signed_server: null, skills: "review", created_at: new Date().toISOString(), requested_changes: null, has_key: false,
+  signed_in: true, tools: [], skill_list: [], knowledge: [], agents: [], can: { edit: false, resume: false, review: true }, note: null,
+}
+
+const people = { people: [{ id: "p1", name: "Ada" }, { id: "p2", name: "Bo" }], spaces: [] }
+
+function show(capabilities: Capability[], requests: unknown[] = [request], data: Connections = list, at = "/integrations/mcp", one: Connection = open) {
+  Element.prototype.scrollIntoView = () => {}
+  vi.mocked(api.get).mockImplementation(async (path: string) =>
+    (path === "/api/me" ? { capabilities, workspace: { name: "Acme" } }
+      : path.endsWith("/requests") ? requests : path.includes("/calls") ? [] : path.includes("/audience") ? people : path === "/api/agents" ? []
+        : path.endsWith("/connections/docs") ? one
+          : path.endsWith("/connections") ? data : { servers: [] }) as never)
+  renderAt(at, "/integrations/*", <TooltipProvider><Integrations /></TooltipProvider>)
+}
+
+describe("Connections", () => {
+  it("shows admins the requests and members only their connections", async () => {
+    show(["integrations.view", "integrations.manage", "connections.use"])
+    expect(await screen.findByText("Docs search")).toBeInTheDocument()
+    expect(await screen.findByText("Requests (1)")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Add connection" })).toBeInTheDocument()
+  })
+
+  it("names the agent on a request to share one", async () => {
+    show(["integrations.view", "integrations.manage", "connections.use"], [{ ...request, connection: null, agent: { id: "ag1", name: "Research agent" } }])
+    expect(await screen.findByText("Research agent")).toBeInTheDocument()
+  })
+
+  it("lists connections for a member without the other tabs", async () => {
+    show(["connections.use"])
+    expect(await screen.findByText("Docs search")).toBeInTheDocument()
+    expect(screen.queryByText(/Requests/)).not.toBeInTheDocument()
+    expect(screen.queryByText("GitHub")).not.toBeInTheDocument()
+  })
+
+  it("says Not shared only on a connection the reader manages", async () => {
+    show(["connections.use"])
+    expect(await screen.findByText("Team wiki")).toBeInTheDocument()
+    expect(screen.getAllByText("Not shared")).toHaveLength(1)
+  })
+
+  it("shows the address to add to a coding tool, and how to add it to Claude Code, only where there is one", async () => {
+    show(["connections.use"])
+    await userEvent.click(await screen.findByRole("button", { name: "Use from a coding tool" }))
+    expect(await screen.findByText("https://daimon.example.com/discord/mcp")).toBeInTheDocument()
+    expect(screen.getByText('claude mcp add --transport http daimon "https://daimon.example.com/discord/mcp"')).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Copy coding tool address" })).toBeInTheDocument()
+  })
+
+  it("offers no coding tool address where the hub is not set up", async () => {
+    show(["connections.use"], [], { ...list, hub_address: null })
+    expect(await screen.findByText("Docs search")).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Use from a coding tool" })).not.toBeInTheDocument()
+  })
+
+  it("approves a request from the open connection", async () => {
+    vi.mocked(api.post).mockResolvedValue(undefined as never)
+    show(["integrations.view", "integrations.manage", "connections.use"], [request], list, "/integrations/mcp?connection=docs")
+    const panel = await screen.findByRole("dialog")
+    await userEvent.click(await within(panel).findByRole("button", { name: "Approve" }))
+    expect(api.post).toHaveBeenCalledWith("/api/integrations/connections/requests/r1/decision", { approve: true })
+  })
+
+  it("approves a first share in one press, and takes the other skills choice from the menu", async () => {
+    vi.mocked(api.post).mockResolvedValue(undefined as never)
+    show(["integrations.view", "integrations.manage", "connections.use"], [{ ...request, first_share: true }], list, "/integrations/mcp?connection=docs")
+    const panel = await screen.findByRole("dialog")
+    await userEvent.click(await within(panel).findByRole("button", { name: "Approve" }))
+    expect(api.post).toHaveBeenCalledWith("/api/integrations/connections/requests/r1/decision", { approve: true, skills: "review" })
+    await userEvent.click(within(panel).getByRole("button", { name: "Skills" }))
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Flow freely" }))
+    expect(api.post).toHaveBeenLastCalledWith("/api/integrations/connections/requests/r1/decision", { approve: true, skills: "free" })
+  })
+
+  it("does not offer a share to the person who added the connection", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
+    show(["connections.use"], [], list, "/integrations/mcp?connection=docs", { ...open, can: { edit: true, resume: true, review: false } })
+    const panel = await screen.findByRole("dialog")
+    await userEvent.click(await within(panel).findByRole("button", { name: "Share" }))
+    expect(await screen.findByText("Bo")).toBeInTheDocument()
+    expect(screen.queryByRole("option", { name: /Ada/ })).not.toBeInTheDocument()
+  })
+
+  it("keeps the tab as Tool servers with the feature off", async () => {
+    show(["integrations.view"])
+    expect(await screen.findByRole("link", { name: "Tool servers" })).toBeInTheDocument()
+    expect(screen.queryByText("Add connection")).not.toBeInTheDocument()
+  })
+})

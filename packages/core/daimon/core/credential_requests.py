@@ -52,7 +52,15 @@ CUSTOM_ID_TEMPLATE: Final[str] = r"ztc:(?P<token>[A-Za-z0-9_-]{16,64})"
 CUSTOM_ID_PATTERN: Final[re.Pattern[str]] = re.compile(CUSTOM_ID_TEMPLATE)
 
 CredentialRequestKind = Literal[
-    "env", "env_file", "mcp", "mcp_oauth", "repo", "skill_repo", "watch_credential"
+    "env",
+    "env_file",
+    "mcp",
+    "mcp_oauth",
+    "repo",
+    "skill_repo",
+    "watch_credential",
+    "connection_key",
+    "connection_sign_in",
 ]
 
 # How a request actually ended, recorded on the row once it is spent.
@@ -116,6 +124,8 @@ _KIND_LABEL_PREFIX: Final[dict[CredentialRequestKind, str]] = {
     "repo": "Set working repo: ",
     "skill_repo": "Import skills from: ",
     "watch_credential": "Your watch key for: ",
+    "connection_key": "Shared key for: ",
+    "connection_sign_in": "Sign in to: ",
 }
 
 

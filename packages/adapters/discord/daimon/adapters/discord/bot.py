@@ -19,7 +19,7 @@ import anthropic as _anthropic
 import sentry_sdk
 import structlog
 import structlog.contextvars
-from daimon.adapters.discord import workflow_asks, workflow_cards
+from daimon.adapters.discord import connection_cards, workflow_asks, workflow_cards
 from daimon.adapters.discord.agent_setup.stale_picture import StalePictureChangeButton
 from daimon.adapters.discord.attachments import prepare_attachments, video_attachments
 from daimon.adapters.discord.audience_rest import reader_from_settings
@@ -1417,14 +1417,7 @@ class DaimonBot(commands.Bot):
                         client=self,
                         default_agent_name=self.runtime.deployment_default.agent_name,
                     ),
-                    run_cards=chat_cards.follower(
-                        self.runtime.sessionmaker,
-                        self.runtime.settings,
-                        platform="discord",
-                        links=web_at(self.runtime, self._channel_by_id),
-                        send=card_sender(self.runtime.sessionmaker, self.open_member_dm),
-                        edit=lambda _, place, card: card_editor(self._channel_by_id, place, card),
-                    ),
+                    run_cards=self._card_rounds(),
                     should_stop=lambda: self.draining or self.is_closed(),
                 )
             )
@@ -1524,6 +1517,8 @@ class DaimonBot(commands.Bot):
         from daimon.adapters.discord.workflow_cards import WorkflowCardControl
 
         self.add_dynamic_items(WorkflowCardControl)
+        if self.runtime.connections is not None:
+            self.add_dynamic_items(connection_cards.ConnectionCardControl)
 
         # Same rationale as CredentialRequestButton above: the wizard's
         # first screen is posted by the MCP process, and every tap on it
@@ -4375,6 +4370,25 @@ class DaimonBot(commands.Bot):
             return False
         allowed = channel.permissions_for(member)
         return allowed.view_channel and allowed.read_message_history
+
+    def _card_rounds(self) -> Callable[[], Awaitable[int]]:
+        """One round of the workflow cards and, where connections are set up, of the
+        connection requests."""
+        links = web_at(self.runtime, self._channel_by_id)
+        send = card_sender(self.runtime.sessionmaker, self.open_member_dm)
+        workflows = chat_cards.follower(
+            self.runtime.sessionmaker,
+            self.runtime.settings,
+            platform="discord",
+            links=links,
+            send=send,
+            edit=lambda _, place, card: card_editor(self._channel_by_id, place, card),
+        )
+        if self.runtime.connections is None:
+            return workflows
+        return connection_cards.follower(
+            self.runtime, send=send, links=links, workflow_round=workflows
+        )
 
     async def open_member_dm(self, guild_id: int, user_id: int) -> discord.abc.Messageable:
         """A DM with a human member of `guild_id` (routine delivery fallback).

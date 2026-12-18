@@ -56,8 +56,10 @@ from daimon.core.config import (
     Settings,
     SlackSettings,
 )
+from daimon.core.connections.deps import build as build_connection_deps
 from daimon.core.db import build_engine, build_session_factory
 from daimon.core.defaults.loader import DeploymentDefault
+from daimon.core.github_credentials import build_multifernet
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from fastmcp.tools.tool import Tool
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -118,10 +120,17 @@ HUB_NOTE = (
     "A second surface, separate from the tools above: one app per platform, mounted at "
     "`/discord/mcp` and `/slack/mcp` behind that platform's OAuth login, and present "
     "only when the matching `DAIMON_HUB__*` client credentials are set. These tools "
-    "carry no visibility tags, so a logged-in caller sees all of them; each takes a "
-    "`daimon_id` from `list_daimons`, because one person reaches several workspaces "
-    "here."
+    "carry no visibility tags, so a logged-in caller sees all of them; the tools that "
+    "talk to a daimon each take a `daimon_id` from `list_daimons`, because one person "
+    "reaches several workspaces here."
 )
+CONNECTIONS_NOTE = (
+    "The person's connections, on the Discord mount only and only for someone with a "
+    "workspace that turned connections on. They take no `daimon_id`: they cover every "
+    "connection the person reaches. `find_tools`, `use_tool` and each connection's own tools "
+    "are listed beside these at run time and are not part of this page."
+)
+CONNECTIONS_MODULE = "daimon.adapters.mcp.hub.connections"
 
 # Sentence-final periods that are not sentence ends.
 ABBREVIATIONS = ("e.g.", "i.e.", "etc.", "vs.", "cf.")
@@ -215,6 +224,12 @@ async def _collect_surfaces() -> tuple[Sequence[Tool], Sequence[Tool]]:
         ),
         auth=StaticTokenVerifier(tokens={}),
         billing_config=None,
+        connections=build_connection_deps(
+            sessions=sessionmaker,
+            client=AsyncAnthropic(api_key="placeholder"),
+            fernet=build_multifernet(tuple(k.get_secret_value() for k in settings.crypto.keys)),
+            settings=settings,
+        ),
     )
     return await app.state.mcp.local_provider.list_tools(), await hub.local_provider.list_tools()
 
@@ -393,11 +408,13 @@ def render_catalogue() -> str:
         lines.extend(web_only(section) if name.startswith("web_") else section)
 
     for group in _group_tools(hub_tools):
+        own = group.module_name == CONNECTIONS_MODULE
+        name = "connections" if own else group.module_name.removeprefix(TOOLS_PACKAGE)
         lines.extend(
             _render_group(
                 group,
-                heading=f"Hub login mounts: `{group.module_name.removeprefix(TOOLS_PACKAGE)}`",
-                note=HUB_NOTE,
+                heading=f"Hub login mounts: `{name}`",
+                note=CONNECTIONS_NOTE if own else HUB_NOTE,
             )
         )
     return "\n".join(lines).rstrip("\n") + "\n"

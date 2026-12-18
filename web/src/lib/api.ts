@@ -1,3 +1,5 @@
+import { toast } from "sonner"
+
 export type Problem = { loc: (string | number)[]; msg: string }
 
 export class ApiError extends Error {
@@ -55,6 +57,9 @@ async function send(method: string, path: string, body: unknown, retry: boolean)
     body: body === undefined ? undefined : JSON.stringify(body),
   }, retry)
   if (!res.ok) throw await errorOf(res)
+  // A change's warning is shown; every request passes here.
+  const notice = res.headers.get("X-Daimon-Notice")
+  if (notice) toast.warning(notice)
   return res
 }
 

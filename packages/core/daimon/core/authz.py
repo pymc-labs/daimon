@@ -474,6 +474,9 @@ class Request:
     own_dm_read: OwnDmRead | None = None
     # POST, DIRECT_MESSAGE: the calling turn read a limited room through own-DM reach.
     reach_latched: bool = False
+    # RUN_AGENT on the hub: an admin approved sharing the agent with this person, read fresh
+    # by the caller (`daimon.core.connections.access.agents_shared`). No other surface reads it.
+    shared: bool = False
 
 
 #: What a client requester may never do, whatever its place or surface.
@@ -738,7 +741,7 @@ def _channel_bound(agent: AgentRef) -> bool:
 def _decide(policy: TenantAccessPolicy, req: Request) -> Decision:
     if req.subject.client or req.hold is not None:
         # No administrator authority applies to a client or a held request.
-        req = replace(req, subject=replace(req.subject, is_admin=False))
+        req = replace(req, subject=replace(req.subject, is_admin=False), shared=False)
         refused = _held_refusal(req)
         if refused is not None:
             return refused
@@ -794,8 +797,10 @@ def _decide(policy: TenantAccessPolicy, req: Request) -> Decision:
             if agent.permissions.runs_in:
                 return ALLOW
         if (
-            subject.is_admin
-            and admin_only_surface
+            (
+                (subject.is_admin and admin_only_surface)
+                or (req.shared and req.surface is Surface.HUB)
+            )
             and subject.platform_user_id is not None
             and not subject.via_agent_key
             # a channel's own agent answers only in its home, admins included.
@@ -1215,6 +1220,7 @@ def authorize(
     audience: ChannelAudience | None = None,
     own_dm_read: OwnDmRead | None = None,
     reach_latched: bool = False,
+    shared: bool = False,
 ) -> Decision:
     """Decide one action against the tenant access policy. Pure; see the module docstring."""
     agent = agent if agent is not None else AgentRef.none()
@@ -1248,6 +1254,7 @@ def authorize(
             audience=audience,
             own_dm_read=own_dm_read,
             reach_latched=reach_latched,
+            shared=shared,
         ),
     )
     # The channel, not a thread under it: its own rule is the thread's to keep.

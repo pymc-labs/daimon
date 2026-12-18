@@ -38,8 +38,10 @@ from daimon.core.config import (
     SlackSettings,
     TurnSettings,
 )
+from daimon.core.connections.deps import build as build_deps
 from daimon.core.features.tool_gate import WEB_APP_TOOLS
 from daimon.core.scope import DeploymentDefault
+from daimon.testing.crypto import make_fernet
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from mux.testing.drivers.anthropic.ma import build_stub_anthropic
 from pydantic import HttpUrl, PostgresDsn, SecretStr
@@ -194,16 +196,20 @@ async def test_rendered_hub_tool_schema_matches_snapshot(
     instructions that tell it to call list_daimons first. The instructions are
     part of the snapshot because they are prompt text the model reads, and
     nothing else pins them."""
+    client, settings = build_stub_anthropic(), _fully_configured_settings()
     mcp = build_hub_app(
         platform="discord",
         runtime=McpRuntime(
             session_factory=schema_sessionmaker,
-            client=build_stub_anthropic(),
-            settings=_fully_configured_settings(),
+            client=client,
+            settings=settings,
             deployment_default=DeploymentDefault(environment_name=None),
         ),
         auth=StaticTokenVerifier(tokens={}),
         billing_config=None,
+        connections=build_deps(
+            sessions=schema_sessionmaker, client=client, fernet=make_fernet(), settings=settings
+        ),
     )
     tools = await mcp.local_provider.list_tools()
 

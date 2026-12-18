@@ -26,6 +26,7 @@ from daimon.core.errors import UserFacingError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.skills.add import SkillAddResult
+from daimon.core.stores import connections
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
@@ -114,6 +115,51 @@ async def test_convert_is_admin_only(
             name="analyst",
             subject=Subject(is_admin=False),
         )
+
+
+async def test_an_agent_that_holds_a_connection_is_not_converted(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant = await make_tenant(db_session)
+    connection = await connections.create_connection(
+        db_session,
+        tenant_id=tenant.id,
+        key="docs",
+        name="Docs",
+        url="https://docs.example.com/mcp",
+        sign_in="none",
+        signed_server=None,
+        added_by=None,
+    )
+    await connections.give_agent(
+        db_session,
+        tenant_id=tenant.id,
+        connection_id=connection.id,
+        agent_id="agent_ma1",
+        given_by=None,
+    )
+    await db_session.commit()
+    source = ma_agent(id="agent_ma1", name="analyst", tenant_id=tenant.id)
+    writes: list[str] = []
+
+    async def create(*_args: object, **_kwargs: object) -> object:
+        writes.append("create")
+        return source
+
+    monkeypatch.setattr(agent_convert, "create_agent", create)
+    router = MARouter()
+    router.add_agent_list(source)
+    with pytest.raises(UserFacingError, match="holds connections"):
+        await convert_agent_to_daimon(
+            build_fake_anthropic(router.dispatch),
+            db_session_factory,
+            tenant_id=tenant.id,
+            name="analyst",
+            subject=Subject(is_admin=True),
+        )
+    assert writes == [], "nothing is created"
 
 
 _READER_STAMPS = {MA_METADATA_KEY_READER_OF: "hash", MA_METADATA_KEY_READER_SOURCE: "analyst"}

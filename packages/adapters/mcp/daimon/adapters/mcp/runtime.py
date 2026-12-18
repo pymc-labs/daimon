@@ -20,6 +20,7 @@ from daimon.adapters.mcp.tools.teams._client import TeamsBotClient
 from daimon.core.artifacts import ArtifactStore
 from daimon.core.compute_provider import ComputeProvider
 from daimon.core.config import DiscordSettings, Settings
+from daimon.core.connections.calls import CallDeps
 from daimon.core.discord_membership import DiscordRestMembershipResolver
 from daimon.core.ma_resolver import ResolverCache, new_resolver_cache
 from daimon.core.membership import MembershipResolver
@@ -89,6 +90,9 @@ class McpRuntime:
     node_held: NodeHolds = field(default_factory=_no_holds)
     # Answers eval callers' tool calls (`middleware/eval_world.py`); None answers none.
     eval_world: FakeWorld | None = None
+    # Connections, made once so the hub and the chat tools share one listing cache; None
+    # where no encryption key is set.
+    connections: CallDeps | None = None
 
     def __post_init__(self) -> None:
         if self.membership_resolver is None and isinstance(self.settings.discord, DiscordSettings):

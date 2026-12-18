@@ -1,0 +1,225 @@
+"""Who reaches a connection and which agents are shared with whom, on a real database."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import timedelta
+from typing import Any, cast
+
+import pytest
+from daimon.core._models import FeatureValue, Space
+from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.connections.access import agents_shared, reachable, shareable_agent
+from daimon.core.connections.decide import decide_read
+from daimon.core.connections.model import Person
+from daimon.core.spaces import from_yaml_spaces
+from daimon.core.stores import audience_facts
+from daimon.core.stores import connections as store
+from daimon.core.stores import discord_raw_facts as raw_facts
+from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.connections import Audience, ConnectionRow, ShareRow
+from daimon.core.stores.spaces import named_space_id, put_named_spaces, workspace_space_id
+from daimon.testing import ma_agent
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ..stores.test_discord_raw_facts import FACTS
+from .support import NOW
+
+Sessions = async_sessionmaker[AsyncSession]
+TEAM_MEMBER = "730000000000000001"  # holds the team role in FACTS
+OTHER_ROLE = "710000000000000002"
+
+
+class Workspace:
+    """A workspace with an adder, a member of the `north` Space, an outsider and one connection."""
+
+    tenant_id: uuid.UUID
+    adder: Person
+    member: Person
+    outsider: Person
+    connection: ConnectionRow
+
+    async def share(
+        self, sessions: Sessions, audience: Audience, *, to: Person | None = None,
+        space: str | None = None, state: str = "approved", agent: uuid.UUID | None = None,
+    ) -> ShareRow:  # fmt: skip
+        async with sessions.begin() as s:
+            return await store.add_share(
+                s,
+                tenant_id=self.tenant_id,
+                connection_id=None if agent else self.connection.id,
+                agent_id=agent,
+                audience=audience,
+                person_id=to.account_id if to else None,
+                space_id=named_space_id(self.tenant_id, space) if space else None,
+                state="approved" if state == "approved" else "pending",
+                requested_by=self.adder.account_id,
+            )
+
+
+async def _person(
+    s: AsyncSession, tenant_id: uuid.UUID, tenant: Any, discord: str | None
+) -> Person:
+    account = await make_account(s, tenant=tenant)
+    if discord is not None:
+        await make_platform_principal(
+            s, platform="discord", external_id=discord, tenant=tenant, account=account
+        )
+    return Person(tenant_id, account.id, "discord", discord or "none", None)
+
+
+@pytest.fixture
+async def workspace(committing_sessionmaker: Sessions) -> Workspace:
+    world = Workspace()
+    async with committing_sessionmaker.begin() as s:
+        tenant = await make_tenant(s)
+        world.tenant_id = tenant.id
+        world.adder = await _person(s, tenant.id, tenant, None)
+        world.member = await _person(s, tenant.id, tenant, TEAM_MEMBER)
+        world.outsider = await _person(s, tenant.id, tenant, None)
+        s.add(Space(id=workspace_space_id(tenant.id), tenant_id=tenant.id, kind="workspace",
+                    label="workspace"))  # fmt: skip
+        generation = await audience_facts.publish_facts(
+            s, tenant_id=tenant.id, rooms={}, now=NOW, fresh_until=NOW + timedelta(minutes=3)
+        )
+        await raw_facts.replace_raw_facts(
+            s, tenant_id=tenant.id, facts=FACTS, generation=generation, now=NOW
+        )
+        world.connection = await store.create_connection(
+            s, tenant_id=tenant.id, key="docs", name="Docs", url="https://docs.example.com/mcp",
+            sign_in="none", signed_server=None, added_by=world.adder.account_id,
+        )  # fmt: skip
+    return world
+
+
+async def _spaces(sessions: Sessions, world: Workspace, *, on: bool) -> None:
+    """`north` (the team role) and `south` (another role) named; the switch On or left unset."""
+    named = from_yaml_spaces(
+        {"north": {"member_roles": [FACTS.guild_id and "710000000000000001"]},
+         "south": {"member_roles": [OTHER_ROLE]}}
+    )  # fmt: skip
+    async with sessions.begin() as s:
+        await set_access_policy(
+            s, tenant_id=world.tenant_id, policy=TenantAccessPolicy.model_validate(named)
+        )
+        await put_named_spaces(
+            s,
+            tenant_id=world.tenant_id,
+            rooms={n: () for n in cast("dict[str, Any]", named["spaces"])},
+        )
+        if on:
+            s.add(FeatureValue(tenant_id=world.tenant_id, tier="workspace", key="spaces",
+                               value="on", surface="cli"))  # fmt: skip
+
+
+async def _reached(sessions: Sessions, world: Workspace, person: Person) -> list[tuple[str, bool]]:
+    return [(r.connection.key, r.tester) for r in await reachable(sessions, person, now=NOW)]
+
+
+async def test_the_adder_tests_it_alone_until_a_share_is_approved(
+    committing_sessionmaker: Sessions, workspace: Workspace
+) -> None:
+    w, s = workspace, committing_sessionmaker
+
+    assert await _reached(s, w, w.adder) == [("docs", True)]
+    assert await _reached(s, w, w.member) == await _reached(s, w, w.outsider) == []
+
+    pending = await w.share(s, "person", to=w.member, state="pending")
+    assert await _reached(s, w, w.member) == [], "a share nobody approved reaches nobody"
+    assert await _reached(s, w, w.adder) == [("docs", True)]
+
+    async with s.begin() as session:
+        await store.approve_share(
+            session, tenant_id=w.tenant_id, share_id=pending.id, by=w.adder.account_id, now=NOW
+        )
+    assert await _reached(s, w, w.member) == [("docs", False)]
+    assert await _reached(s, w, w.adder) == [("docs", False)], "shared, so no longer a test"
+    assert await _reached(s, w, w.outsider) == [], "a share to one person is not for others"
+
+    await w.share(s, "everyone")
+    assert await _reached(s, w, w.outsider) == [("docs", False)]
+
+
+async def test_a_paused_connection_stays_in_reach_and_the_gate_refuses_it(
+    committing_sessionmaker: Sessions, workspace: Workspace
+) -> None:
+    w, s = workspace, committing_sessionmaker
+    await w.share(s, "person", to=w.member)
+    async with s.begin() as session:
+        await store.set_paused(
+            session, tenant_id=w.tenant_id, connection_id=w.connection.id, paused=True
+        )
+
+    assert await _reached(s, w, w.outsider) == []
+    for person in (w.adder, w.member):
+        (found,) = await reachable(s, person, now=NOW)
+        assert decide_read(found).code == "paused", "told it is paused, and refused"
+
+
+async def test_a_workspace_that_names_no_space_opens_its_one_space_to_everyone(
+    committing_sessionmaker: Sessions, workspace: Workspace
+) -> None:
+    w, s = workspace, committing_sessionmaker
+    async with s.begin() as session:
+        await store.add_share(
+            session, tenant_id=w.tenant_id, connection_id=w.connection.id, audience="space",
+            space_id=workspace_space_id(w.tenant_id), state="approved", requested_by=None,
+        )  # fmt: skip
+        session.add(FeatureValue(tenant_id=w.tenant_id, tier="workspace", key="spaces",
+                                 value="on", surface="cli"))  # fmt: skip
+
+    assert await _reached(s, w, w.outsider) == [("docs", False)]
+
+
+@pytest.mark.parametrize(
+    ("spaces", "space", "member_reaches"),
+    [
+        ("on", "north", True),
+        ("on", "south", False),  # a Space of another role
+        ("off", "north", False),  # nothing says who belongs, so no one
+        ("on", "gone", False),  # a Space that no longer exists
+    ],
+)
+async def test_a_space_share_reaches_only_its_members_and_only_where_spaces_can_say_so(
+    committing_sessionmaker: Sessions, workspace: Workspace, spaces: str, space: str,
+    member_reaches: bool,
+) -> None:  # fmt: skip
+    w, s = workspace, committing_sessionmaker
+    await _spaces(s, w, on=spaces == "on")
+    await w.share(s, "space", space=space)
+
+    assert bool(await _reached(s, w, w.member)) is member_reaches
+    assert await _reached(s, w, w.outsider) == [], "someone outside every Space never"
+
+
+async def test_an_agent_share_reaches_the_same_people_by_the_same_rule(
+    committing_sessionmaker: Sessions, workspace: Workspace
+) -> None:
+    w, s = workspace, committing_sessionmaker
+    shared, pending, to_all = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    await w.share(s, "person", to=w.member, agent=shared)
+    await w.share(s, "person", to=w.member, agent=pending, state="pending")
+    await w.share(s, "everyone", agent=to_all)
+
+    assert await agents_shared(s, w.member, now=NOW) == {shared, to_all}
+    assert await agents_shared(s, w.outsider, now=NOW) == {to_all}
+
+
+def test_an_agent_that_belongs_to_a_channel_or_to_roles_cannot_be_shared() -> None:
+    free, home, roled, runs_in = (ma_agent(name=n) for n in ("free", "home", "roled", "limited"))
+    policy = TenantAccessPolicy.model_validate(
+        {
+            "channel_rules": {"C_HOME": {"readers": "own", "writers": "own"}},
+            "agent_rules": {
+                "home": {"runs_in": ["C_HOME"]},
+                "limited": {"runs_in": ["C_A", "C_B"]},
+                "roled": {"invoker_role_ids": ["710000000000000001"]},
+            },
+        }
+    )
+
+    assert shareable_agent(policy, free) is None
+    assert shareable_agent(policy, runs_in) is None, "kept to channels, so shared for the hub only"
+    assert "belongs to one channel" in (shareable_agent(policy, home) or "")
+    assert "limited to certain roles" in (shareable_agent(policy, roled) or "")

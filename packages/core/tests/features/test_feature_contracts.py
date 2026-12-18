@@ -118,6 +118,7 @@ _NARROWED: dict[str, str] = {
     "watch_approval": "an operator's choice for the team or one agent; a channel or thread cannot loosen it",
     "compute_approval": "an operator's choice for the team or one agent; a channel or thread cannot loosen it",
     "secret_sharing": "a workspace or agent choice: a share has no channel or thread",
+    "connections": "a workspace choice: a connection belongs to the team, not to an agent, channel or thread",
     "bot_access_wait": "a workspace choice, read by background work with no agent or thread",
     "long_jobs_max_usd": "checked when a job starts, from its workspace and agent",
     "long_jobs_max_deadline": "checked when a job starts, from its workspace and agent",
@@ -667,6 +668,7 @@ _CONFIG_SWITCHES: dict[str, str] = {
     "SignedIdentityServer.requester_meta": _SHAPE,
     "SignedIdentityServer.agent_chat_requester": _SHAPE,
     "SignedIdentityServer.channel_scoped": _OPS,  # how a server scopes its answers, a per-server trust setting
+    "SignedIdentityServer.direct_calls": _OPS,  # whether connections may call this server for a person, a per-server trust setting
     "SelfHostedSettings.admission_enabled": _OPS,
     "SelfHostedSettings.single_tenant": _OPS,
     "NotebookSettings.allow_editable": _OPS,

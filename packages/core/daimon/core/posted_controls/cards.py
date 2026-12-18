@@ -86,6 +86,8 @@ CardKind = Literal[
     "repo",
     "skill_repo",
     "watch_credential",
+    "connection_key",
+    "connection_sign_in",
     "switch",
     "call",
     #: A workflow's draft, run or panel card: answered in place, its buttons live in any state.
@@ -107,6 +109,9 @@ RefusalReason = Literal[
     "token_rejected",
     #: The person cancelled at the OAuth provider; nothing was connected.
     "sign_in_declined",
+    #: A connection's key or sign-in was refused when the form came back; the reason is
+    #: told to the person who pressed, never put on the card.
+    "connection_refused",
 ]
 
 #: `requested` footer, with the two placeholders each renderer fills from
@@ -141,6 +146,8 @@ _BUTTON_LABEL: Final[dict[CardKind, str]] = {
     "repo": "🔐 Use my GitHub token",
     "skill_repo": "🔐 Use my GitHub token",
     "watch_credential": "🔐 Enter it privately",
+    "connection_key": "🔐 Enter it privately",
+    "connection_sign_in": "🔗 Get my sign-in link",
 }
 
 # Leading emoji → state, for a reader (parity driver, QA script) holding only
@@ -288,6 +295,16 @@ def _requested_content(
                 "It is never shown in chat.",
             ),
         )
+    if kind == "connection_key":
+        return (
+            f"🔑 The shared key for {target}",
+            ("Everyone who uses it through Daimon uses this key. It is never shown in chat.",),
+        )
+    if kind == "connection_sign_in":
+        return (
+            f"🔌 Sign in to {target}",
+            ("You get a private sign-in link. Only you can use it.",),
+        )
     if kind == "mcp_oauth":
         if mcp_server_url is None:
             raise ValueError("kind='mcp_oauth' requires mcp_server_url")
@@ -342,6 +359,10 @@ def _expired_fact(
         phrase = f"connect {agent_name} to {target}"
     elif kind == "watch_credential":
         phrase = f"set up your watch key for {target}"
+    elif kind == "connection_key":
+        phrase = f"set the shared key for {target}"
+    elif kind == "connection_sign_in":
+        phrase = f"sign you in to {target}"
     elif kind == "repo":
         phrase = f"give {agent_name} access to {repo_display}"
     else:
@@ -421,6 +442,11 @@ def _refusal_content(
             f"🛡️ Nothing was connected for {agent_name}.",
             f"Sign-in was cancelled. Ask {responder_name} to connect {target} again "
             "whenever you want to.",
+        )
+    if refusal == "connection_refused":
+        return (
+            f"🛡️ Nothing was changed for {target}.",
+            f"Ask {responder_name} to try again.",
         )
     if refusal == "token_rejected":
         return (

@@ -1,0 +1,36 @@
+{
+  "description": [
+    "Admin only: the latest uses of connections, newest first, with whether each ran",
+    "and why not."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "connection": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only this connection."
+      },
+      "person": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "Only this person's Discord id."
+      }
+    },
+    "type": "object"
+  }
+}
