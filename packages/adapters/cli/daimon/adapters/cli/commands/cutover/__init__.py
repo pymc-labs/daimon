@@ -25,6 +25,8 @@ from daimon.core.stores import prompt_backups
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+_BACKUP_WARNING = "No command can restore these backups."
+
 cutover_app = typer.Typer(
     help="Reword saved text and copy account links.",
     hidden=True,
@@ -33,7 +35,7 @@ cutover_app = typer.Typer(
 reword_app = typer.Typer(
     help=(
         "Find old tool names in saved text and apply renames. "
-        "Each run keeps a backup of every place it changed until you drop it."
+        f"Each run keeps a backup of every place it changed until you drop it. {_BACKUP_WARNING}"
     ),
     no_args_is_help=True,
 )
@@ -169,6 +171,7 @@ async def run_install(
             out(f"{place}: would be reworded")
         out(f"Would reword {len(left)} places of run {run_id}; nothing was written.")
         return 0
+    out(_BACKUP_WARNING)
     counts = _say_steps(out, await reword.install(sessions, tenant_id, run_id, operator=operator))
     out(
         f"Run {run_id}: {counts['written']} written, {counts['skipped']} skipped. "
@@ -196,19 +199,22 @@ def scan_command(tenant: TenantOption, names: NamesOption) -> None:
     _cli(lambda sessions, out, _op: run_scan(sessions, out, tenant_id=tenant, table=table))
 
 
-@reword_app.command("install")
+@reword_app.command(
+    "install",
+    help=(
+        "Reword every routine prompt that names a renamed tool, keeping a backup of each. "
+        f"{_BACKUP_WARNING}\n\n"
+        "Without --run it starts a new run from the names file; with --run it finishes the places "
+        "that run skipped, with the names it was planned with. A routine's approvals move with its "
+        "prompt when the change is only renamed tools."
+    ),
+)
 def install_command(
     tenant: TenantOption,
     names: NewRunNamesOption = None,
     run: RunOption = None,
     dry_run: DryRunOption = False,
 ) -> None:
-    """Reword every routine prompt that names a renamed tool, keeping a backup of each.
-
-    Without --run it starts a new run from the names file; with --run it finishes the places
-    that run skipped, with the names it was planned with. A routine's approvals move with its
-    prompt when the change is only renamed tools.
-    """
     if run is not None and names is not None:
         raise typer.BadParameter(
             "a run carries on with the names it was planned with: leave it out with --run.",

@@ -4,6 +4,7 @@ after a stop, and dropped. Synthetic workspace."""
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from daimon.adapters.cli.commands.cutover.reword import (
     routine_place,
     watch_places,
 )
+from daimon.adapters.cli.main import app
 from daimon.core.mcp_identity import routine_revision
 from daimon.core.stores import prompt_backups, routine_approvals, routines
 from daimon.core.stores.domain import RoutineRow
@@ -35,6 +37,10 @@ from typer.testing import CliRunner
 
 WORKSPACE = "900000000000000001"
 OWNER = "730000000000000001"
+ADMIN = "730000000000000002"
+OWNER_ACCOUNT_ID = uuid.UUID(int=1)
+ADMIN_ACCOUNT_ID = uuid.UUID(int=2)
+BACKUP_WARNING = "No command can restore these backups."
 TOOL = "acme_post"
 NAMES: dict[str, object] = {
     "servers": {"old-tools": "the new tool server, each tool by the name in renames"},
@@ -220,6 +226,22 @@ def test_a_names_file_holds_the_whole_table(tmp_path: Path) -> None:
     assert bad.exit_code == 2 and "key 5: not a key" in bad.output
 
 
+def test_reword_help_lists_the_commands_and_warns_about_backups() -> None:
+    runner = CliRunner(env={"COLUMNS": "100", "NO_COLOR": "1", "TERM": "dumb"})
+    help_output = runner.invoke(app, ["cutover", "reword", "--help"])
+    assert help_output.exit_code == 0, help_output.output
+    description, _, panels = help_output.output.partition("╭─ Options ")
+    commands_panel = panels.partition("╭─ Commands ")[2].partition("╰")[0]
+    assert set(re.findall(r"(?m)^│ (\S+)\s", commands_panel)) == {"scan", "install", "drop"}, (
+        help_output.output
+    )
+    assert BACKUP_WARNING in " ".join(description.split()), help_output.output
+
+    install_help = runner.invoke(app, ["cutover", "reword", "install", "--help"])
+    assert install_help.exit_code == 0, install_help.output
+    assert BACKUP_WARNING in " ".join(install_help.output.split()), install_help.output
+
+
 class Lines(list[str]):
     def __call__(self, line: str) -> None:
         self.append(line)
@@ -229,19 +251,22 @@ async def _workspace(sessions: async_sessionmaker[AsyncSession]) -> dict[str, Ro
     """A workspace with routines to reword and one only a person can fix."""
     async with sessions.begin() as db:
         tenant = await make_tenant(db, workspace_id=WORKSPACE)
-        owner = await make_account(db, tenant=tenant)
-        admin = await make_account(db, tenant=tenant)
+        owner = await make_account(db, tenant=tenant, id=OWNER_ACCOUNT_ID)
+        admin = await make_account(db, tenant=tenant, id=ADMIN_ACCOUNT_ID)
         await make_platform_principal(
             db, platform="discord", external_id=OWNER, tenant=tenant, account=owner
         )
+        await make_platform_principal(
+            db, platform="discord", external_id=ADMIN, tenant=tenant, account=admin
+        )
         made = {
             name: await make_routine(
-                db, tenant=tenant, created_by_user_id=OWNER, trigger_message=text
+                db, tenant=tenant, created_by_user_id=creator, trigger_message=text
             )
-            for name, text in (
-                ("approved", "Each Monday read the sheet with acme_read."),
-                ("edited", "Post stats_hits numbers."),
-                ("person", "Count with old-tools/query."),
+            for name, creator, text in (
+                ("approved", OWNER, "Each Monday read the sheet with acme_read."),
+                ("edited", ADMIN, "Post stats_hits numbers."),
+                ("person", OWNER, "Count with old-tools/query."),
             )
         }
         approved = made["approved"]
@@ -329,9 +354,13 @@ async def test_a_run_rewords_routines_moves_their_approvals_and_drops_backups(
         routine_place(approved.id): "written",
         routine_place(edited.id): "written",
     }
-    assert {c.owner_account_id for c in changes} != {None}, "the owner's text names the owner"
+    assert {c.place: c.owner_account_id for c in changes} == {
+        routine_place(approved.id): OWNER_ACCOUNT_ID,
+        routine_place(edited.id): ADMIN_ACCOUNT_ID,
+    }, "each backup records the owner of its own routine"
     assert all(c.undo_facts["names"] == NAMES for c in changes), "the run keeps its table"
     assert f"{routine_place(approved.id)}: written; 1 routine approvals moved" in out
+    assert BACKUP_WARNING in out, "installation warns that no command can restore the backups"
     now = await _routine(sessions, approved)
     assert now.trigger_message == "Each Monday read the sheet with acme_fetch."
     assert now.created_by_user_id == OWNER, "the owner stays"
@@ -343,8 +372,10 @@ async def test_a_run_rewords_routines_moves_their_approvals_and_drops_backups(
 
     out = Lines()
     assert await _install(sessions, out, tenant_id, run) == 0
-    assert out == [f"Run {run}: 0 written, 0 skipped. Run install again with --run to finish a "
-                   "skipped place."], "a finished run writes nothing again"  # fmt: skip
+    assert out == [
+        BACKUP_WARNING,
+        f"Run {run}: 0 written, 0 skipped. Run install again with --run to finish a skipped place.",
+    ], "a finished run writes nothing again"
 
     out = Lines()
     assert await run_drop(sessions, out, tenant_id=tenant_id, run_id=run) == 0

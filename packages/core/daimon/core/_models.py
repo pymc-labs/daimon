@@ -720,9 +720,10 @@ class RoutineToolApproval(Base):
 
 class PromptRewriteBackup(Base):
     """One place the rewording step changes (a routine's prompt, an agent's instructions, a
-    memory note): its text before and after, what undoing it needs and how far it got. One
-    run's rows share `run_id`, in `position` order. `owner_account_id` is the person whose
-    text it is, when it is one person's; the row goes with their account."""
+    memory note): its original and revised text, the details needed to resume the run, and
+    the status of the change. One run's rows share `run_id`, in `position` order.
+    `owner_account_id` is the person whose text it is, when it is one person's; the row goes
+    with their account."""
 
     __tablename__ = "prompt_rewrite_backups"
     __table_args__ = (

@@ -47,6 +47,18 @@ async def test_a_run_is_recorded_once_in_order_and_keeps_each_changes_progress(
     assert await store.load_run(db_session, tenant_id=other.id, run_id=run) == [], "per workspace"
     assert await store.latest_run(db_session, tenant_id=other.id) is None
 
+    assert await store.mark(
+        db_session, tenant_id=t, run_id=run, place="routine r1", status="planned"
+    ), "the recorded place was marked planned"
+    loaded = await store.load_run(db_session, tenant_id=t, run_id=run)
+    assert loaded[0].status == "planned", "the journal retained the planned status"
+    assert await store.mark(
+        db_session, tenant_id=t, run_id=run, place="routine r1", status="undone"
+    ), "the recorded place was marked undone"
+    await db_session.commit()
+    loaded = await store.load_run(db_session, tenant_id=t, run_id=run)
+    assert loaded[0].status == "undone", "the journal retained the undone status"
+
 
 async def test_the_latest_run_is_found_and_a_dropped_run_is_gone(db_session: AsyncSession) -> None:
     tenant = await make_tenant(db_session)
