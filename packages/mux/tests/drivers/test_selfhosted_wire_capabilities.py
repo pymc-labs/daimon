@@ -177,7 +177,8 @@ def test_usage_and_turn_ended_additions_round_trip_and_old_data_still_reads() ->
         "upstream_provider": "Acme",
         "generation_id": "gen-1",
     }
-    assert event("usage", new).typed_data().model_dump() == {**old, **new}
+    # A harness marks an estimated request; one that says nothing reported its usage.
+    assert event("usage", new).typed_data().model_dump() == {**old, **new, "estimated": False}
     with pytest.raises(ValidationError):
         event("usage", {**old, "cost_usd": "free"})
     ended = event("turn_ended", {"outcome": "interrupted", "reason": "budget"})
