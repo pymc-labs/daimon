@@ -26,9 +26,10 @@ import shutil
 import signal
 import socket
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Set
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal, cast
 from urllib.parse import urlsplit
@@ -102,6 +103,7 @@ REQUEST_HEADERS: Final = ("accept", "content-type", "x-daimon-mcp-authorization"
 RESPONSE_HEADERS: Final = ("content-type", "cache-control", "retry-after", "x-accel-buffering")
 REGISTRY_NAME: Final = "providers.json"
 GENERATIONS_KEPT: Final = 1000
+BUSY_GRACE_S: Final = 900.0  # past a turn's deadline, for its stop, cleanup and upload
 
 State = Literal["idle", "busy", "broken"]
 
@@ -257,12 +259,13 @@ class Conversation:
 
 @dataclass
 class Named:
-    """What a conversation's own requests named: the models its turns asked for (qualified ids)
-    and the latest generations its model requests produced. Kept on disk, so a restarted
-    manager still knows them."""
+    """What a conversation's own requests named: the models its turns asked for (qualified ids),
+    the latest generations its model requests produced, and when its turns' deadlines have all
+    passed. Kept on disk, so a restarted manager still knows them."""
 
     models: set[str] = field(default_factory=set[str])
     generations: list[str] = field(default_factory=list[str])
+    busy_until: float = 0.0
 
 
 class _Relayed(StreamingResponse):
@@ -334,46 +337,69 @@ class Pool:
         if conversation.named is None:
             try:
                 path = self.config.run_root / "named" / conversation.key
-                kept: dict[str, list[str]] = json.loads(path.read_text())
+                kept: dict[str, Any] = json.loads(path.read_text())
             except FileNotFoundError:
                 kept = {}
-            conversation.named = Named(set(kept.get("models", [])), kept.get("generations", []))
+            conversation.named = Named(
+                set(kept.get("models", [])), kept.get("generations", []), kept.get("busy_until", 0)
+            )
         return conversation.named
 
     def name(
-        self, conversation: Conversation, models: set[str], generations: list[str | None]
+        self,
+        conversation: Conversation,
+        models: Set[str] = frozenset(),
+        generations: list[str | None] | None = None,
+        busy_until: float = 0.0,
     ) -> None:
         """Add to what the conversation's requests named, and keep it in its manager-only file."""
         named = self.named(conversation)
-        new = [g for g in dict.fromkeys(generations) if g and g not in named.generations]
-        if models <= named.models and not new:
+        new = [g for g in dict.fromkeys(generations or []) if g and g not in named.generations]
+        if models <= named.models and not new and busy_until <= named.busy_until:
             return
         named.models |= models
         named.generations = (named.generations + new)[-GENERATIONS_KEPT:]
+        named.busy_until = max(named.busy_until, busy_until)
         path = self.config.run_root / "named" / conversation.key
-        kept = {"models": sorted(named.models), "generations": named.generations}
+        kept = {
+            "models": sorted(named.models),
+            "generations": named.generations,
+            "busy_until": named.busy_until,
+        }
         path.with_suffix(".tmp").write_text(json.dumps(kept))
         path.with_suffix(".tmp").replace(path)
 
     def name_turn(self, key: str, body: bytes) -> None:
-        """Record the model a turn names, with its routing fragment's fallback `models`."""
+        """Record the model a turn names, with its routing fragment's fallback `models`, and
+        how long it may keep the container busy: queued after the turns before it, its deadline
+        and `BUSY_GRACE_S` for the end of the turn."""
+        conversation = self.conversation(key)
         turn = parse(body) or {}
-        model, routing = turn.get("model"), turn.get("routing")
+        model, routing, limits = turn.get("model"), turn.get("routing"), turn.get("limits")
+        deadline = (
+            cast(Mapping[str, object], limits).get("deadline_s")
+            if isinstance(limits, dict)
+            else None
+        )
+        busy_until = 0.0
+        if isinstance(deadline, int | Decimal):
+            start = max(self.named(conversation).busy_until, self.clock())
+            busy_until = start + float(deadline) + BUSY_GRACE_S
         try:
             resolved = self.registry.resolve(model) if isinstance(model, str) else None
         except UnknownModelError:
             resolved = None  # the container refuses the turn
-        if resolved is None:
-            return
-        fragment: Mapping[str, JsonValue] = {}
-        if isinstance(routing, str):
-            fragment = resolved.provider.routing.get(routing, {})
-        fallbacks = fragment.get("models")
-        listed: list[JsonValue] = fallbacks if isinstance(fallbacks, list) else []
-        models = {resolved.qualified_id} | {
-            f"{resolved.provider.id}/{m}" for m in listed if isinstance(m, str)
-        }
-        self.name(self.conversation(key), models, [])
+        models: set[str] = set()
+        if resolved is not None:
+            fragment: Mapping[str, JsonValue] = {}
+            if isinstance(routing, str):
+                fragment = resolved.provider.routing.get(routing, {})
+            fallbacks = fragment.get("models")
+            listed: list[JsonValue] = fallbacks if isinstance(fallbacks, list) else []
+            models = {resolved.qualified_id} | {
+                f"{resolved.provider.id}/{m}" for m in listed if isinstance(m, str)
+            }
+        self.name(conversation, models, busy_until=busy_until)
 
     def connect(self, conversation: Conversation, nonce: str) -> None:
         socket_path = self.directories(conversation.key)[0] / SOCKET_NAME
@@ -468,8 +494,14 @@ class Pool:
             return "broken"  # not the harness's answer
         return "idle" if busy is False else "busy"
 
+    def overdue(self, conversation: Conversation) -> bool:
+        """Every turn's deadline has passed, so a container still busy (or too slow to say) is
+        stuck."""
+        return self.clock() > self.named(conversation).busy_until
+
     async def evict(self) -> None:
-        """Remove the least recently used container that is idle, else refuse with `pool_full`.
+        """Remove the least recently used container that is idle or overdue, else refuse with
+        `pool_full`.
         The caller holds the capacity lock."""
         candidates = [c for c in self.running() if not c.in_flight]
         for victim in sorted(candidates, key=lambda c: c.last_seen):
@@ -478,7 +510,7 @@ class Pool:
             async with victim.lock:  # free, so taken without yielding
                 if victim.nonce is None or victim.in_flight:
                     continue
-                if await self.state(victim) != "busy":
+                if await self.state(victim) != "busy" or self.overdue(victim):
                     await self.drop(victim)
                     return
         raise HTTPException(
@@ -502,7 +534,8 @@ class Pool:
                 await self.drop(conversation)
 
     async def reap(self) -> None:
-        """Remove containers idle for `idle_s`, and any that stopped answering or need replacing."""
+        """Remove containers idle, or overdue, for `idle_s`, and any that stopped answering or
+        need replacing."""
         for conversation in self.running():
             if conversation.lock.locked():
                 continue
@@ -511,7 +544,8 @@ class Pool:
                     continue
                 state = await self.state(conversation)
                 quiet = self.clock() - conversation.last_seen > self.config.idle_s
-                if state == "broken" or (state == "idle" and quiet and not conversation.in_flight):
+                done = state == "idle" or self.overdue(conversation)
+                if state == "broken" or (done and quiet and not conversation.in_flight):
                     await self.drop(conversation)
 
     async def adopt(self) -> None:
@@ -727,7 +761,7 @@ class Pool:
         except HarnessError:
             audit(502)
             raise HTTPException(status_code=502, detail="upstream_unavailable") from None
-        self.name(conversation, set(), [reply.generation_id])
+        self.name(conversation, generations=[reply.generation_id])
         closed = False
 
         async def close() -> None:
@@ -744,7 +778,7 @@ class Pool:
                     async for chunk in reply.chunks():
                         yield chunk
             finally:
-                self.name(conversation, set(), [reply.meter.generation_id])
+                self.name(conversation, generations=[reply.meter.generation_id])
 
         headers = {"content-type": reply.content_type}
         if reply.generation_id:  # the container's own meter looks a cut request up by it

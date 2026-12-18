@@ -29,6 +29,7 @@ from daimon_harness.completions import Completions
 from daimon_harness.model_adapter import ModelAdapter
 from daimon_harness.pi_adapter import PiModelAdapter
 from daimon_harness.pool import (
+    BUSY_GRACE_S,
     Pool,
     PoolConfig,
     _every,
@@ -810,9 +811,8 @@ async def test_an_idle_container_is_removed_and_the_conversation_resumes(setup: 
 
 
 async def test_a_busy_container_is_kept_and_a_crashed_one_removed(setup: Setup) -> None:
-    accepted = await setup.client.post(
-        "/v0/turns?session_id=session-1", json=turn("wait"), headers=JSON
-    )
+    long = {**turn("wait"), "limits": {"max_tool_calls": 3, "deadline_s": 20_000}}
+    accepted = await setup.client.post("/v0/turns?session_id=session-1", json=long, headers=JSON)
     assert accepted.status_code == 202
     await until_state(setup, KEY, "busy")
     setup.clock.now += 10_000
@@ -822,6 +822,26 @@ async def test_a_busy_container_is_kept_and_a_crashed_one_removed(setup: Setup) 
     await setup.runtime.crash(KEY)
     await setup.pool.reap()
     assert KEY not in setup.runtime.containers and setup.pool.running() == []
+
+
+async def test_a_container_busy_past_every_deadline_is_reaped_and_evicted(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
+    async with running(root, max_running=1) as setup:
+        for step in ("reap", "evict"):
+            waiting = turn("wait", turn_id=f"turn-{step}", key=step)
+            reply = await setup.client.post(
+                "/v0/turns?session_id=session-1", json=waiting, headers=JSON
+            )
+            assert reply.status_code == 202
+            await until_state(setup, KEY, "busy")
+            setup.clock.now += 30 + BUSY_GRACE_S + 1  # the turn's deadline is 30 seconds
+            if step == "reap":
+                await setup.pool.reap()
+            else:
+                assert (await setup.client.get(events(2))).status_code == 200
+            assert KEY not in setup.runtime.containers, f"{step}: stuck, so removed"
 
 
 @pytest.mark.parametrize("body", [b"[]", b"not json", b"{}", b'"busy"'])
@@ -893,6 +913,8 @@ async def test_eviction_passes_over_a_conversation_locked_while_it_probes(
         setup.clock.now += 1
         await setup.client.get(events(2))
         pool, later = setup.pool, setup.pool.conversations[key(2)]
+        for n in (1, 2):  # within their turns' deadlines
+            pool.name(pool.conversations[key(n)], busy_until=setup.clock.now + 60)
 
         async def probe(conversation: Any) -> str:
             await later.lock.acquire()  # a request for key 2 arrives while key 1 is probed
