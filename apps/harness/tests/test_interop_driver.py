@@ -231,7 +231,7 @@ async def test_narrowed_agent_omits_and_refuses_write(harness, monkeypatch):
     try:
         await driver.events.send(SCOPE, session.ref, [message("tool")], key="send")
         events = await collect(driver, session, after="0")
-        assert exposed == ["read", "glob", "grep"]
+        assert exposed == ["read"]
         denied = next(event for event in events if event.type == "agent.tool_result")
         assert denied.payload["is_error"]
         assert "denied" in str(denied.payload["content"]).lower()
