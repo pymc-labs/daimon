@@ -21,6 +21,7 @@ from daimon.core.host_memory import (
     replace_once,
 )
 from daimon.core.memory_store import selfhosted_store
+from daimon.core.stores import selfhosted_memory
 from daimon.core.stores.agent_memory_stores import (
     get_channel_memory_store_id,
     get_memory_store_id,
@@ -222,6 +223,32 @@ async def test_host_memory_when_claude_record_and_no_anthropic_key_then_says_so(
     memory = HostMemory(keyless, db_session_factory, _place(tenant.id), "shared")
     with pytest.raises(HostMemoryError, match="no Anthropic key"):
         await memory.view("/")
+
+
+@pytest.mark.parametrize("path", ["/a\x00.md"])
+def test_check_path_when_nul_then_refused(path: str) -> None:
+    with pytest.raises(HostMemoryError):
+        check_path(path)
+
+
+async def test_host_memory_when_daimon_store_full_or_nul_then_refused(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    memory = HostMemory(None, db_session_factory, _place(tenant.id, daimon_memory=True), "shared")
+    with pytest.raises(HostMemoryError, match="NUL"):
+        await memory.create("/a.md", "a\x00b")
+    monkeypatch.setattr(selfhosted_memory, "MAX_STORE_MEMORIES", 1)
+    monkeypatch.setattr(selfhosted_memory, "MAX_STORE_BYTES", 10)
+    await memory.create("/a.md", "12345")
+    with pytest.raises(HostMemoryError, match="at most 1 files"):
+        await memory.create("/b.md", "x")
+    with pytest.raises(HostMemoryError, match="at most 10 bytes"):
+        await memory.str_replace("/a.md", "5", "567890!")
+    assert await memory.str_replace("/a.md", "5", "0") == "Updated /a.md.", "a write within caps"
 
 
 async def test_host_memory_when_personal_then_unreachable_from_other_people_and_channels(

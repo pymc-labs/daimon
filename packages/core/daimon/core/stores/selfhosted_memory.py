@@ -3,12 +3,14 @@
 A store is one per live (tenant, agent, scope); `scope` is `shared`,
 `personal:<account id>` or `channel:<platform>:<channel id>`. Writes and deletes
 compare the content hash the caller listed, so a memory changed meanwhile is kept.
+An agent's writes stay within `MAX_STORE_MEMORIES` and `MAX_STORE_BYTES` (`check_room`).
 """
 
 from __future__ import annotations
 
 import hashlib
 import uuid
+from typing import Final
 
 from daimon.core._models import SelfHostedMemory, SelfHostedMemoryStore
 from sqlalchemy import ColumnElement, delete, func, select, update
@@ -24,6 +26,12 @@ def content_sha256(content: str) -> str:
 
 
 SHARED_SCOPE = "shared"
+MAX_STORE_MEMORIES: Final = 1000
+MAX_STORE_BYTES: Final = 10_000_000
+
+
+class MemoryStoreFull(ValueError):
+    """A write that would take a store past its caps; the message is safe to show."""
 
 
 def personal_scope(account_id: uuid.UUID) -> str:
@@ -74,6 +82,44 @@ def _in_store(
     tenant_id: uuid.UUID, store_id: uuid.UUID
 ) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
     return (SelfHostedMemory.tenant_id == tenant_id, SelfHostedMemory.store_id == store_id)
+
+
+async def check_room(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    store_id: uuid.UUID,
+    content: str,
+    replacing: uuid.UUID | None = None,
+) -> None:
+    """Refuse a write of `content` (in place of memory `replacing`) past the store's caps.
+
+    Locks the store's row until commit, so concurrent writers are counted one at a time.
+    """
+    await session.execute(
+        select(SelfHostedMemoryStore.id)
+        .where(SelfHostedMemoryStore.id == store_id)
+        .with_for_update()
+    )
+    others = [*_in_store(tenant_id, store_id)]
+    if replacing is not None:
+        others.append(SelfHostedMemory.id != replacing)
+    count, size = (
+        await session.execute(
+            select(
+                func.count(),
+                func.coalesce(func.sum(func.octet_length(SelfHostedMemory.content)), 0),
+            ).where(*others)
+        )
+    ).one()
+    if count >= MAX_STORE_MEMORIES:
+        raise MemoryStoreFull(
+            f"This memory holds at most {MAX_STORE_MEMORIES} files; delete some first."
+        )
+    if size + len(content.encode()) > MAX_STORE_BYTES:
+        raise MemoryStoreFull(
+            f"This memory holds at most {MAX_STORE_BYTES} bytes; delete or shorten some first."
+        )
 
 
 async def list_memories(

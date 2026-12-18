@@ -141,7 +141,10 @@ class AnthropicMemoryStore:
 
 
 class SelfHostedMemoryStore:
-    """A Daimon-owned memory store (`stores.selfhosted_memory`); never calls Anthropic."""
+    """A Daimon-owned memory store (`stores.selfhosted_memory`); never calls Anthropic.
+
+    A write is refused past the store's caps.
+    """
 
     def __init__(
         self,
@@ -153,6 +156,15 @@ class SelfHostedMemoryStore:
         self._tenant_id = tenant_id
         self._store_id = store_id
         self.id = str(store_id)
+
+    async def _room(self, session: AsyncSession, content: str, replacing: str | None) -> None:
+        await selfhosted_memory.check_room(
+            session,
+            tenant_id=self._tenant_id,
+            store_id=self._store_id,
+            content=content,
+            replacing=None if replacing is None else uuid.UUID(replacing),
+        )
 
     async def records(self) -> list[MemoryRecord]:
         async with self._session_factory() as session:
@@ -172,6 +184,7 @@ class SelfHostedMemoryStore:
 
     async def create(self, path: str, content: str) -> bool:
         async with self._session_factory() as session, session.begin():
+            await self._room(session, content, None)
             return await selfhosted_memory.create_memory(
                 session,
                 tenant_id=self._tenant_id,
@@ -182,6 +195,7 @@ class SelfHostedMemoryStore:
 
     async def update(self, record: MemoryRecord, content: str) -> bool:
         async with self._session_factory() as session, session.begin():
+            await self._room(session, content, record.id)
             return await selfhosted_memory.update_memory(
                 session,
                 tenant_id=self._tenant_id,

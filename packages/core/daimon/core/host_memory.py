@@ -34,7 +34,12 @@ from daimon.core.memory_store import (
     selfhosted_store,
 )
 from daimon.core.mux_backend import resource_scope
-from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, personal_scope
+from daimon.core.stores.selfhosted_memory import (
+    SHARED_SCOPE,
+    MemoryStoreFull,
+    channel_scope,
+    personal_scope,
+)
 from daimon.core.turn_hold import TurnHold
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -131,6 +136,7 @@ def check_path(path: str) -> str:
     segments = path.split("/")[1:]
     if (
         not path.startswith("/")
+        or "\x00" in path
         or len(path.encode()) > _MAX_PATH_BYTES
         or any(segment in ("", ".", "..") for segment in segments[:-1])
         or segments[-1] in (".", "..")
@@ -152,6 +158,8 @@ def replace_once(content: str, old: str, new: str) -> str:
 def check_content(content: str) -> str:
     if len(content.encode()) > MAX_MEMORY_BYTES:
         raise HostMemoryError(f"A memory holds at most {MAX_MEMORY_BYTES} bytes.")
+    if "\x00" in content:
+        raise HostMemoryError("A memory can't hold a NUL character.")
     return content
 
 
@@ -265,10 +273,13 @@ class HostMemory:
         self._writable()
         with self._on_store():
             path, content, store = check_path(path), check_content(content), await self._store()
-            if any(r.path == path for r in await store.records()) or not await store.create(
-                path, content
-            ):
-                raise HostMemoryError(f"A memory already exists at {path}.")
+            try:
+                if any(r.path == path for r in await store.records()) or not await store.create(
+                    path, content
+                ):
+                    raise HostMemoryError(f"A memory already exists at {path}.")
+            except MemoryStoreFull as exc:
+                raise HostMemoryError(str(exc)) from exc
         return f"Saved {path}."
 
     async def str_replace(self, path: str, old: str, new: str) -> str:
@@ -280,8 +291,11 @@ class HostMemory:
             if (current := await store.read(record)) is None:
                 raise HostMemoryError(changed)
             content = check_content(replace_once(current, old, new))
-            if not await store.update(record, content):
-                raise HostMemoryError(changed)
+            try:
+                if not await store.update(record, content):
+                    raise HostMemoryError(changed)
+            except MemoryStoreFull as exc:
+                raise HostMemoryError(str(exc)) from exc
         return f"Updated {path}."
 
     async def delete(self, path: str) -> str:
