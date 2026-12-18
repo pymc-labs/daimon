@@ -608,8 +608,6 @@ class SelfHostedEvents:
         # The host sends the admitted model; the record's own is only its default.
         model = self._model or agent.spec.model.id
         can = await self._can(session, turn_id)
-        capabilities = await self.capabilities(session)
-        parts = self._parts(message, can, capabilities)
         if self._tools_resolver is not None:
             tools = await self._tools_resolver(scope, agent.spec)
             servers, skills = list(tools.mcp_servers), list(tools.skills)
@@ -666,6 +664,9 @@ class SelfHostedEvents:
             total_bytes += size
         if total_bytes > wire.TURN_SKILLS_MAX_BYTES:
             raise self._c.unsupported("turn_skills_size_limit")
+        # The harness is asked only once the turn's own checks pass.
+        capabilities = await self.capabilities(session)
+        parts = self._parts(message, can, capabilities)
         if effort is not None and not (can.effort and "effort" in capabilities):
             log.info("selfhosted.effort_dropped", extra={"model": model, "effort": effort})
             effort = None
