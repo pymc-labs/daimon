@@ -999,6 +999,7 @@ async def test_the_add_and_the_turns_split_agree_on_every_hosted_backend(
     each hosted backend (`hosted_profiles`): its own template, one without Daimon's tools,
     an operator's row pinned to the agent, and the channel's pin or own deployment; with the
     channel's, the agent's own or the platform's skills at Dynamic."""
+    from daimon.core.turn.runtimes import hosted_backend
     from daimon.core.turn.session_skills import session_channel_skills
 
     agent = ma_agent(
@@ -1040,6 +1041,7 @@ async def test_the_add_and_the_turns_split_agree_on_every_hosted_backend(
             tenant: TenantRow = tenant,
             features: FeatureSnapshot = features,
             profile: str = profile,
+            loads: bool | None = None,
         ) -> None:
             add = await channel_skill_leaves(
                 db_session,
@@ -1074,9 +1076,12 @@ async def test_the_add_and_the_turns_split_agree_on_every_hosted_backend(
             )
             turn = bool(session_channel_skills(cast(Any, request)).loadable)
             assert (add is not None) == turn, f"{profile}, {case}: add {add}, turn {turn}"
+            assert loads in (None, turn), f"{profile}, {case}: the loader takes it {turn}"
 
         own = ConfigRevision.create(place, 1, selected)
-        await agree("its own template", own, "agent")
+        # Every skill feature reaches the loader on an own template, where the backend has one.
+        reaches = cast(Any, hosted_backend(profile)).reaches_loader
+        await agree("its own template", own, "agent", loads=reaches)
         _template_without_tools(monkeypatch, tmp_path, tenant.id)
         await agree("a template without Daimon's tools", own, "agent")
         _pinned_to_agent(monkeypatch, tmp_path, tenant.id, agent)
