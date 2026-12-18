@@ -4,6 +4,7 @@ import io
 import re
 import uuid
 import zipfile
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -25,21 +26,31 @@ from daimon.core.defaults.owned import owned_scope
 from daimon.core.errors import UserFacingError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
+from daimon.core.selfhosted_models import catalog_row
 from daimon.core.skills.add import SkillAddResult
+from daimon.core.stores import selfhosted_catalog
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.core.stores.tenants import get_tenant
 from daimon.core.turn import session_skills
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
-from mux.contracts.ids import SkillRef
+from mux.contracts.ids import ModelRef, Provider, SkillRef
+from mux.drivers.selfhosted.wire import ModelEntry
 from mux.errors import ProviderError
 from mux.profiles import PERSISTENT_WORKSPACE
+from mux.profiles.selfhosted import LOOP
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .stores.test_selfhosted_resources import agent_spec
+from .test_selfhosted_models import FLASH
+from .test_selfhosted_models import _entry as entry  # pyright: ignore[reportPrivateUsage]
+from .test_selfhosted_models import (
+    _setup as selfhosted_setup,  # pyright: ignore[reportPrivateUsage]
+)
 
 
 @pytest.fixture(autouse=True)
@@ -235,6 +246,7 @@ async def _to_daimon(
     router: MARouter,
     tenant_id: uuid.UUID,
     account_id: uuid.UUID | None,
+    provider: Provider | None = None,
 ) -> agent_convert.ConvertedAgent:
     return await convert_agent_to_daimon(
         build_fake_anthropic(router.dispatch),
@@ -242,6 +254,7 @@ async def _to_daimon(
         tenant_id=tenant_id,
         name="analyst",
         subject=Subject(is_admin=True),
+        provider=provider,
         account_id=account_id,
     )
 
@@ -318,6 +331,43 @@ async def test_convert_lists_a_skill_it_could_not_download(
         "xlsx (built in)",
         "skill_b (couldn't be downloaded)",
     ), f"the refused one is named in plain words: {converted.dropped_skills}"
+
+
+async def test_convert_to_a_self_hosted_model_carries_skills_as_to_openai(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`--to selfhosted` lands on the team's default self-hosted model, and custom skills
+    are copied and named in the receipt as on a move to OpenAI or Gemini."""
+    setup = await selfhosted_setup(db_session)
+    row = catalog_row(
+        ModelEntry.model_validate(entry(FLASH)),
+        tenant_id=setup.tenant_id,
+        environment_id=setup.environment_id,
+        now=datetime.now(UTC),
+    )
+    await selfhosted_catalog.replace_models(
+        db_session, tenant_id=setup.tenant_id, environment_id=setup.environment_id, rows=[row]
+    )
+    person = await make_account(db_session, tenant=await get_tenant(db_session, setup.tenant_id))
+    await db_session.commit()
+    _downloads(monkeypatch)
+    router = _skill_router(setup.tenant_id)
+
+    converted = await _to_daimon(
+        db_session_factory, router, setup.tenant_id, person.id, provider=LOOP.provider
+    )
+
+    assert converted.agent.id.startswith("sh_agent_"), f"a self-hosted record: {converted}"
+    record = await SelfHostedAgents(db_session_factory).resolve(
+        resource_scope(tenant_id=str(setup.tenant_id)), "analyst"
+    )
+    assert record.spec.model == ModelRef(provider=LOOP.provider, id=FLASH["id"])
+    assert agent_convert.skill_receipt(converted) == (
+        "Skills copied: skill-a-v1, skill-b-v2.",
+        "Skills left off: xlsx (built in).",
+    ), "the receipt names what came along and what did not"
 
 
 async def test_convert_without_a_person_only_lists_the_skills(

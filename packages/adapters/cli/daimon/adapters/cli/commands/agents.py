@@ -72,6 +72,7 @@ from daimon.core.turn.notices import conversations_follow_line
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef
 from mux.profiles import DAIMON_RECORD_PROVIDERS, open_models, selectable_models
+from mux.profiles.selfhosted import LOOP
 from pydantic import BaseModel, TypeAdapter, ValidationError
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -1375,12 +1376,12 @@ async def agents_archive(
 
 @agents_app.command(
     "convert",
-    help="Move an agent between Claude and OpenAI or Gemini.",
+    help="Move an agent between Claude and OpenAI, Gemini or a self-hosted model.",
 )
 def agents_convert_command(
     ctx: typer.Context,
     name: str,
-    to: Annotated[str | None, typer.Option("--to", help="anthropic, openai or gemini.")] = None,
+    to: Annotated[str | None, typer.Option("--to", help="anthropic, openai, gemini or selfhosted.")] = None,
     yes: Annotated[bool, YES_OPTION] = False,
 ) -> None:
     settings = load_settings()
@@ -1406,8 +1407,8 @@ async def agents_convert(
     selector: TenantSelector | None = None,
 ) -> None:
     """Convert an agent between Managed Agents and a Daimon record (`agent_convert`)."""
-    if to not in (None, DEFAULT_BACKEND, *DAIMON_RECORD_PROVIDERS):
-        raise StoreError("--to takes anthropic, openai or gemini.")
+    if to not in (None, DEFAULT_BACKEND, *DAIMON_RECORD_PROVIDERS, LOOP.provider):
+        raise StoreError("--to takes anthropic, openai, gemini or selfhosted.")
     async with rt.sessionmaker() as session, session.begin():
         override = await resolve_tenant_override(session, selector)
         tenant_id = await discover_tenant(session, override=override)

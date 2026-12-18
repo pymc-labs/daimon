@@ -34,6 +34,7 @@ from daimon.adapters.cli.commands import agents as agents_cmd
 from daimon.adapters.cli.commands.agents import (
     agents_archive,
     agents_bind_google,
+    agents_convert,
     agents_create,
     agents_fork,
     agents_get,
@@ -142,6 +143,33 @@ async def test_agents_list_returns_ma_columns(
     out = cast(StringIO, console.file).getvalue()
     assert "agent-alpha" in out, "list output must include first agent name"
     assert "agent-beta" in out, "list output must include second agent name"
+
+
+@pytest.mark.asyncio
+async def test_agents_convert_moves_an_agent_to_a_self_hosted_model(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--to selfhosted` reaches the conversion, and the receipt names the skills."""
+    from daimon.core.agent_convert import ConvertedAgent
+
+    async with db_session_factory() as s, s.begin():
+        await make_tenant(s, platform="cli", workspace_id="local")
+    asked: list[object] = []
+
+    async def convert(*_: object, provider: object, **__: object) -> ConvertedAgent:
+        asked.append(provider)
+        agent = BetaManagedAgentsAgent.model_validate(_agent_json(agent_id="sh_agent_1"))
+        return ConvertedAgent(agent, ("xlsx (built in)",), copied_skills=("skill-a-v1",))
+
+    monkeypatch.setattr(agents_cmd, "convert_agent_to_daimon", convert)
+    console = Console(file=StringIO(), force_terminal=False, highlight=False, width=120)
+    rt = build_cli_runtime(db_session_factory, router=MARouter(), settings=_FakeSettings())
+
+    await agents_convert(rt=rt, console=console, name="analyst", to="selfhosted", yes=True)
+
+    out = cast(StringIO, console.file).getvalue()
+    assert asked == ["selfhosted"], f"the move goes to self-hosted: {asked}"
+    assert "Skills copied: skill-a-v1." in out and "Skills left off: xlsx (built in)." in out
 
 
 @pytest.mark.asyncio
