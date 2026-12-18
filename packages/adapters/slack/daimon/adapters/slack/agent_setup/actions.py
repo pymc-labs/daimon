@@ -836,7 +836,12 @@ async def model_suggestions(runtime: SlackRuntime, payload: dict[str, Any]) -> d
             agent_name=meta.agent_name,
         )
     except (DaimonError, SQLAlchemyError, anthropic.APIError) as exc:
-        log.warning("slack.agent_setup.model_search_failed", team_id=team_id, exc_info=exc)
+        log.warning(
+            "slack.agent_setup.model_search_failed",
+            team_id=team_id,
+            causes=backend_refusal_causes(exc),
+            exc_info=exc,
+        )
         return option_groups(())
     if picker is None:
         return option_groups(())

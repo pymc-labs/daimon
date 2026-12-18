@@ -678,7 +678,11 @@ class SetupPanel:
             if picker is None:
                 return results(())
         except PANEL_ERRORS as exc:
-            log.warning("teams.agent_setup.search_failed", exc_info=exc)
+            log.warning(
+                "teams.agent_setup.search_failed",
+                causes=backend_refusal_causes(exc),
+                exc_info=exc,
+            )
             return results(())
         found = picker.limited(SEARCH_LIMIT, ctx.activity.value.query_text)
         return results((cards.model_title(c), c.value) for c in found)
