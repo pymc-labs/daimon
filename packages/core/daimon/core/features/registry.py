@@ -1445,7 +1445,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         binds="turn",
         doc="Agents may ask other agents.",
         platforms=EVERY_PLATFORM,
-        authority=_ADMIN,
+        authority=_ADMIN_NOT_OWNER,
         page="helpers.md#ask-other-agents",
     ),
     FeatureSpec(
