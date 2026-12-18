@@ -52,6 +52,10 @@ DEFAULT_AGENT_MODEL: str = "claude-sonnet-5-5"
 # re-runnable probe at `packages/core/tests/contracts/test_skill_cap.py` checks
 # the provider accepts that many, because its own limit has moved before.
 AGENT_SKILL_CAP: int = 50
+# Skills one conversation leaves to the loader (Dynamic, `skill_loading`). They take no
+# attached slot, so the provider's limit does not bound them; this does, so the first
+# message's list of them and each loader call stay a bounded read.
+LOADABLE_SKILL_CAP: Final[int] = 200
 AGENT_MCP_CAP: int = 20
 
 # The byte cap on a single key/token value entered through a private form.

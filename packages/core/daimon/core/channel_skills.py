@@ -23,7 +23,7 @@ from __future__ import annotations
 import datetime as dt
 import re
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
 
@@ -40,7 +40,7 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.authz import Action, Decision, Place, Subject, authorize
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.constants import AGENT_SKILL_CAP
+from daimon.core.constants import AGENT_SKILL_CAP, LOADABLE_SKILL_CAP
 from daimon.core.defaults.ma_index import (
     find_agent_by_daimon_tag,
     list_skills_lenient,
@@ -457,6 +457,53 @@ def skill_room(agent: SkillHolder, platform_skills: Sequence[MaSkill] = ()) -> i
     return max(0, AGENT_SKILL_CAP - len(held))
 
 
+SkillLeaves = Callable[[MaSkill, str], bool]
+"""Whether a skill that a skill feature (by key) adds goes to the loader instead of an
+attached slot (`SessionIdentity.leaves`)."""
+
+
+@dataclass(frozen=True)
+class FitSkills:
+    kept: tuple[MaSkill, ...]
+    over: tuple[str, ...]
+    """Ids past `AGENT_SKILL_CAP`."""
+    over_loadable: tuple[str, ...] = ()
+    """Ids past `LOADABLE_SKILL_CAP`."""
+
+
+def fit_skills(
+    held: Iterable[tuple[MaSkill, str]],
+    wanted: Sequence[MaSkill],
+    key: str,
+    leaves: SkillLeaves | None = None,
+) -> FitSkills:
+    """`wanted`, which `key` adds after the `(skill, key)` pairs `held`, that fit, in order:
+    attached ones under `AGENT_SKILL_CAP`, ones `leaves` sends to the loader under
+    `LOADABLE_SKILL_CAP`. Every held skill counts where it goes, built-ins too, since the
+    provider's limit counts the whole `skills` list. Pure."""
+    counted = {skill.skill_id: leaves is not None and leaves(skill, k) for skill, k in held}
+    room = {False: AGENT_SKILL_CAP, True: LOADABLE_SKILL_CAP}
+    for loads in counted.values():
+        room[loads] -= 1
+    kept: list[MaSkill] = []
+    over: dict[bool, list[str]] = {False: [], True: []}
+    for skill in wanted:
+        loads = leaves is not None and leaves(skill, key)
+        if room[loads] > 0:
+            room[loads] -= 1
+            kept.append(skill)
+        else:
+            over[loads].append(skill.skill_id)
+    return FitSkills(tuple(kept), tuple(over[False]), tuple(over[True]))
+
+
+def _log_over_cap(event: str, key: tuple[str, ...], fit: FitSkills, **fields: object) -> None:
+    """The existing trim's warning, once per cap a turn went past."""
+    for dropped, cap in ((fit.over, AGENT_SKILL_CAP), (fit.over_loadable, LOADABLE_SKILL_CAP)):
+        if dropped:
+            _log_once(event, (*key, *dropped), **fields, dropped=list(dropped), cap=cap)
+
+
 def remove_label(shown: int, total: int) -> str:
     """The label of a remove list that can tick only `shown` of a channel's `total` skills."""
     if total <= shown:
@@ -483,9 +530,9 @@ def platform_skill_refs(
 
 
 def feature_skill_refs(features: FeatureSnapshot | None) -> tuple[SkillRef, ...]:
-    """The seeded skills of the capabilities `features` has On at a session's place
-    (`WORKSPACE_SKILLS`), for any agent. Never on the agent, so a place with the capability
-    Off, or not resolved, never sees one. Pure."""
+    """The seeded skills of the capabilities `features` has On or Dynamic at a session's
+    place (`WORKSPACE_SKILLS`), for any agent. Never on the agent, so a place with the
+    capability Off, or not resolved, never sees one. Pure."""
     if features is None:
         return ()
     return tuple(
@@ -568,6 +615,7 @@ async def turn_platform_skills(
     memory: PlatformSkillMemory | None = None,
     cache: ResolverCache | None = None,
     extra: Sequence[SkillRef] = (),
+    leaves: SkillLeaves | None = None,
 ) -> tuple[MaSkill, ...]:
     """The skills `defaults/` adds to a session of `agent` on `platform`, at latest, then
     `extra`, the skills of the capabilities On here (`feature_skill_refs`).
@@ -579,7 +627,7 @@ async def turn_platform_skills(
     per process until what is missing changes. A skill the provider refused
     (`PlatformSkillMemory.refuse`) stays out until its deadline, and one the
     agent already holds is not added twice. Only the room the agent's own
-    skills leave under `AGENT_SKILL_CAP` is filled, the first refs first.
+    skills leave is filled, the first refs first (`fit_skills`, with `leaves`).
     """
     refs = (*platform_skill_refs(agent, platform, platform_skills), *extra)
     if not refs:
@@ -601,8 +649,7 @@ async def turn_platform_skills(
                 tenant_id=str(tenant_id),
                 causes=backend_refusal_causes(error),
             )
-    own = {skill.skill_id for skill in agent.skills}
-    held = set(own)
+    held = {skill.skill_id for skill in agent.skills}
     picked: list[MaSkill] = []
     missing: list[str] = []
     for ref in refs:
@@ -629,20 +676,17 @@ async def turn_platform_skills(
             platform=platform,
             missing=missing,
         )
-    room = max(0, AGENT_SKILL_CAP - len(own))
-    if len(picked) > room:
-        # An agent near the cap would otherwise fail every session on this platform.
-        dropped = tuple(skill.skill_id for skill in picked[room:])
-        _log_once(
-            "channel_skills.platform_skills_over_cap",
-            (str(tenant_id), platform, agent.id, *dropped),
-            tenant_id=str(tenant_id),
-            platform=platform,
-            agent_id=agent.id,
-            dropped=list(dropped),
-            cap=AGENT_SKILL_CAP,
-        )
-    return tuple(picked[:room])
+    fit = fit_skills(((s, "agent_skills") for s in agent.skills), picked, "platform_skills", leaves)
+    # An agent near the cap would otherwise fail every session on this platform.
+    _log_over_cap(
+        "channel_skills.platform_skills_over_cap",
+        (str(tenant_id), platform, agent.id),
+        fit,
+        tenant_id=str(tenant_id),
+        platform=platform,
+        agent_id=agent.id,
+    )
+    return fit.kept
 
 
 def applicable_skills(
@@ -690,13 +734,14 @@ async def turn_channel_skills(
     rows: Sequence[ChannelSkillRow] | None = None,
     cache: ResolverCache | None = None,
     platform_skills: Sequence[MaSkill] = (),
-) -> tuple[BetaManagedAgentsCustomSkill, ...]:
+    leaves: SkillLeaves | None = None,
+) -> tuple[MaSkill, ...]:
     """The extra skills a turn in `channel_id` runs with, after `platform_skills`.
 
     One DB read; the skills list is read only when the channel adds something,
     to keep a clashing mount (which would fail the session) out. With `cache`
     that list is shared across turns for a few seconds. Skills past the cap
-    (`skill_room`) are left out, the most recently added ones (rows come
+    (`fit_skills`, with `leaves`) are left out, the most recently added ones (rows come
     oldest first), with a warning naming them, logged once per channel and
     process until the dropped set changes.
     """
@@ -729,18 +774,19 @@ async def turn_channel_skills(
     wanted = applicable_skills(
         rows, agent=agent, agent_names=agent_names, bodies=bodies, platform_skills=platform_skills
     )
-    room = skill_room(agent, platform_skills)
-    if len(wanted) > room:
-        dropped = tuple(skill.skill_id for skill in wanted[room:])
-        _log_once(
-            "channel_skills.over_cap",
-            (str(tenant_id), platform, channel_id, *dropped),
-            tenant_id=str(tenant_id),
-            channel_id=channel_id,
-            dropped=list(dropped),
-            cap=AGENT_SKILL_CAP,
-        )
-    return wanted[:room]
+    held = (
+        *((s, "agent_skills") for s in agent.skills),
+        *((s, "platform_skills") for s in platform_skills),
+    )
+    fit = fit_skills(held, wanted, "channel_skills", leaves)
+    _log_over_cap(
+        "channel_skills.over_cap",
+        (str(tenant_id), platform, channel_id),
+        fit,
+        tenant_id=str(tenant_id),
+        channel_id=channel_id,
+    )
+    return fit.kept
 
 
 __all__ = [
@@ -753,6 +799,7 @@ __all__ = [
     "applicable_skills",
     "choose_channel_skill",
     "feature_skill_refs",
+    "fit_skills",
     "may_set_channel_skills",
     "platform_skill_refs",
     "remove_label",

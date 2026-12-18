@@ -72,13 +72,18 @@ class SessionIdentity:
 
         return system_for_platform(agent_system, platform) if self.on("platform_prompt") else None
 
+    def leaves(self, skill: MaSkill, key: str) -> bool:
+        """Whether `skill`, which the skill feature `key` adds, goes to the loader instead of
+        an attached slot: a custom skill whose feature, or capability, is Dynamic."""
+        loads = self._loads(key) or (self.loads_skills and skill.skill_id in self.dynamic_skills)
+        return loads and skill.type == "custom" and self.on(key)
+
     def _mode(self, skill: MaSkill, platform_skill_ids: Collection[str]) -> str:
         """ "on", "dynamic" (left to the loader) or "off" for one platform or channel skill."""
         key = "platform_skills" if skill.skill_id in platform_skill_ids else "channel_skills"
         if not self.on(key):
             return "off"
-        loads = self._loads(key) or (self.loads_skills and skill.skill_id in self.dynamic_skills)
-        return DYNAMIC if loads and skill.type == "custom" else "on"
+        return DYNAMIC if self.leaves(skill, key) else "on"
 
     def extra_skills(
         self, channel_skills: Sequence[MaSkill], platform_skill_ids: Collection[str]

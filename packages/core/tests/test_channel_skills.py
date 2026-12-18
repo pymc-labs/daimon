@@ -11,7 +11,11 @@ from pathlib import Path
 import httpx
 import pytest
 from anthropic import AsyncAnthropic
-from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsAnthropicSkill
+from anthropic.types.beta import (
+    BetaManagedAgentsAgent,
+    BetaManagedAgentsAnthropicSkill,
+    BetaManagedAgentsCustomSkill,
+)
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import build_subject
 from daimon.core.channel_skills import (
@@ -20,18 +24,21 @@ from daimon.core.channel_skills import (
     PlatformSkillMemory,
     applicable_skills,
     choose_channel_skill,
+    fit_skills,
     may_set_channel_skills,
     platform_skill_refs,
     skill_room,
     turn_channel_skills,
     turn_platform_skills,
 )
-from daimon.core.constants import AGENT_SKILL_CAP
+from daimon.core.constants import AGENT_SKILL_CAP, LOADABLE_SKILL_CAP
 from daimon.core.defaults.loader import load_platform_skills
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
     tenant_scoped_display_title,
 )
+from daimon.core.features.registry import DYNAMIC
+from daimon.core.features.session_identity import SessionIdentity
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.session_snapshot import MaSkill
 from daimon.core.specs import SkillRef
@@ -215,6 +222,28 @@ def test_a_turn_adds_only_skills_the_agent_lacks_and_may_run() -> None:
     picked = applicable_skills(rows, agent=agent, agent_names=("shared",), bodies=None)
 
     assert [(s.skill_id, s.version) for s in picked] == [("skill_lib", "v1"), ("skill_own", "v1")]
+
+
+def test_skills_left_to_the_loader_take_no_attached_slot() -> None:
+    """Dynamic channel skills fill their own room under `LOADABLE_SKILL_CAP`; without the
+    loader they attach as On, under `AGENT_SKILL_CAP` as before."""
+
+    def custom(prefix: str, count: int) -> list[BetaManagedAgentsCustomSkill]:
+        return [
+            BetaManagedAgentsCustomSkill(type="custom", skill_id=f"{prefix}{i}", version="1")
+            for i in range(count)
+        ]
+
+    held = [(s, "agent_skills") for s in custom("own", AGENT_SKILL_CAP - 1)]
+    wanted = custom("channel", LOADABLE_SKILL_CAP + 10)
+    identity = SessionIdentity({"channel_skills": DYNAMIC}, loads_skills=True)
+    fit = fit_skills(held, wanted, "channel_skills", identity.leaves)
+    assert fit.kept == tuple(wanted[:LOADABLE_SKILL_CAP]) and not fit.over
+    assert fit.over_loadable == tuple(s.skill_id for s in wanted[LOADABLE_SKILL_CAP:])
+    unserved = SessionIdentity({"channel_skills": DYNAMIC}).leaves
+    as_on = fit_skills(held, wanted, "channel_skills", unserved)
+    assert as_on == fit_skills(held, wanted, "channel_skills"), "as On"
+    assert as_on.kept == tuple(wanted[:1]), "one attached slot left"
 
 
 async def test_a_turn_reads_the_channels_rows_and_drops_a_clash_with_the_agent(

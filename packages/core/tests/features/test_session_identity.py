@@ -7,6 +7,8 @@ from dataclasses import replace
 from itertools import product
 
 from anthropic.types.beta import BetaManagedAgentsAnthropicSkill, BetaManagedAgentsCustomSkill
+from daimon.core.channel_skills import fit_skills
+from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.features.registry import DYNAMIC, FEATURES, SKILL_FEATURES
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.session_identity import (
@@ -134,6 +136,8 @@ def test_with_nothing_dynamic_a_session_is_built_as_before() -> None:
     agent = ma_agent(id="a", skills=[{"type": "custom", "skill_id": "skill_own", "version": "1"}])
     extra = (_PLATFORM, _CHANNEL)
     ids = frozenset({"skill_platform"})
+    held = [(s, "agent_skills") for s in agent.skills]
+    many = [_CHANNEL.model_copy(update={"skill_id": f"skill_{i}"}) for i in range(AGENT_SKILL_CAP)]
     for values in product(("on", "off"), repeat=3):
         before = SessionIdentity.of(_snapshot(**dict(zip(SKILL_FEATURES, values, strict=True))))
         after = replace(before, loads_skills=True)
@@ -144,5 +148,8 @@ def test_with_nothing_dynamic_a_session_is_built_as_before() -> None:
         ), values
         assert after.agent_skills == ("all" if before.on("agent_skills") else "none"), values
         assert after.loadable_skills(agent.skills, extra, ids) == (), values
+        for key in ("platform_skills", "channel_skills"):
+            fit = fit_skills(held, many, key, after.leaves)
+            assert fit == fit_skills(held, many, key), f"same trim: {values}"
     dumped = SessionSnapshot.model_fields.get("loadable_skills")
     assert dumped is not None and dumped.default == (), "absent from every older snapshot"
