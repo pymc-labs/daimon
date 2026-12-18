@@ -51,7 +51,7 @@ from daimon.core._models import (
 )
 from daimon.core.stores import agent_backends, mux_erasure, read_persisted_columns, thread_models
 from daimon.core.stores.domain import AgentBackendRevision
-from mux.contracts.config import ConfigRevision
+from mux.contracts.config import ConfigRevision, ResolvedBackend
 from mux.contracts.events import Event
 from mux.contracts.ids import ChannelRef, ResourceRef, Scope
 from mux.contracts.receipts import OperationStatus
@@ -1442,6 +1442,69 @@ async def effective_revision(
         .limit(1)
     )
     return ConfigRevision.model_validate(body) if body is not None else None
+
+
+async def put_step_revision(
+    session: AsyncSession, lane: ConfigRevision, selection: ResolvedBackend
+) -> ConfigRevision:
+    """A workflow step's own model on its lane's revision `lane`: a revision of its own,
+    found again by content. It keeps an agent's or a conversation's association, so
+    preparation recovers the same agent revision; a channel pin's is stored as `step`,
+    which never reads as the channel's pin. Allocate under the policy write fence."""
+    channel = lane.channel
+    row = (
+        await session.execute(
+            select(ChannelConfigRevision.origin, ChannelConfigRevision.agent_backend_ref).where(
+                *_channel_where(channel), ChannelConfigRevision.local == lane.local
+            )
+        )
+    ).one_or_none()
+    origin, reference = (
+        tuple(row)
+        if row is not None and row[0] in ("agent", "thread")
+        else (
+            "step",
+            None,
+        )
+    )
+    digest = selection.content_digest()
+    for _ in range(3):
+        body = await session.scalar(
+            select(ChannelConfigRevision.revision)
+            .where(
+                *_channel_where(channel),
+                ChannelConfigRevision.origin == origin,
+                ChannelConfigRevision.digest == digest,
+                ChannelConfigRevision.agent_backend_ref == reference
+                if reference is not None
+                else ChannelConfigRevision.agent_backend_ref.is_(None),
+            )
+            .order_by(ChannelConfigRevision.local.desc())
+            .limit(1)
+        )
+        if body is not None:
+            return ConfigRevision.model_validate(body)
+        revision = ConfigRevision.create(
+            channel, await next_config_local(session, channel), selection
+        )
+        inserted = await session.scalar(
+            insert(ChannelConfigRevision)
+            .values(
+                tenant_id=_tenant(channel.tenant_id),
+                platform=channel.platform,
+                channel_id=channel.channel_id,
+                local=revision.local,
+                digest=revision.digest,
+                revision=_json(revision),
+                origin=origin,
+                agent_backend_ref=reference,
+            )
+            .on_conflict_do_nothing()
+            .returning(ChannelConfigRevision.local)
+        )
+        if inserted is not None:
+            return revision
+    raise ConfigRevisionConflict(channel.channel_id, lane.local)
 
 
 async def config_origin(session: AsyncSession, channel: ChannelRef, local: int) -> str | None:

@@ -155,7 +155,7 @@ class FakeHarness:
         return httpx.AsyncClient(transport=httpx.MockTransport(self))
 
 
-async def _setup(
+async def selfhosted_setup(
     session: AsyncSession, *, origin: str = "https://harness.example", enabled: bool = True
 ) -> SelfHostedSetupRow:
     tenant = await make_tenant(session)
@@ -202,7 +202,7 @@ async def test_refresh_stores_the_list_for_its_own_tenant_only(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     """A refresh writes its tenant's rows; another tenant's row of the same id never offers here."""
-    mine, theirs = await _setup(db_session), await _setup(db_session)
+    mine, theirs = await selfhosted_setup(db_session), await selfhosted_setup(db_session)
     other_row = catalog_row(
         ModelEntry.model_validate(_entry(ASTRA, input="0.01")),
         tenant_id=theirs.tenant_id,
@@ -255,7 +255,7 @@ async def test_a_failed_refresh_keeps_the_previous_catalog(
     origin: str,
 ) -> None:
     """Nothing is written when the harness fails or cannot be trusted; old rows stay."""
-    setup = await _setup(db_session, origin=origin)
+    setup = await selfhosted_setup(db_session, origin=origin)
     async with FakeHarness([ASTRA]).client() as http:
         trusted = setup.model_copy(update={"harness_origin": "https://harness.example"})
         await refresh_catalog(db_session_factory, trusted, http=http, environ=ENVIRON, now=NOW)
@@ -274,7 +274,7 @@ async def test_rows_past_their_ttl_leave_the_offer_and_due_setups_refresh(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     """A catalog is refreshed after REFRESH_AFTER and stops offering after CATALOG_TTL."""
-    setup = await _setup(db_session)
+    setup = await selfhosted_setup(db_session)
     due = await selfhosted_catalog.list_setups_due(db_session, fetched_before=NOW)
     assert setup.tenant_id in {s.tenant_id for s in due}, "a setup with no catalog is due"
     async with FakeHarness([FLASH]).client() as http:
@@ -293,7 +293,7 @@ async def test_the_sweep_goes_on_past_a_failing_tenant(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     """One tenant's missing token does not stop another tenant's refresh."""
-    broken, working = await _setup(db_session), await _setup(db_session)
+    broken, working = await selfhosted_setup(db_session), await selfhosted_setup(db_session)
     await selfhosted_catalog.upsert_setup(
         db_session, broken.model_copy(update={"auth_ref": "DAIMON_SELFHOSTED__HARNESS_TOKEN_UNSET"})
     )
@@ -312,7 +312,7 @@ async def test_a_setup_naming_another_tenants_environment_is_refused(
 ) -> None:
     from mux.errors import ScopeViolation
 
-    mine, theirs = await _setup(db_session), await _setup(db_session)
+    mine, theirs = await selfhosted_setup(db_session), await selfhosted_setup(db_session)
     with pytest.raises(ScopeViolation):
         await selfhosted_catalog.upsert_setup(
             db_session, mine.model_copy(update={"environment_id": theirs.environment_id})
@@ -323,7 +323,10 @@ async def test_the_offer_follows_the_allowlist_and_the_provider_list(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     """Allowlist order then name; the setup default while offered; nothing when not enabled."""
-    setup, disabled = await _setup(db_session), await _setup(db_session, enabled=False)
+    setup, disabled = (
+        await selfhosted_setup(db_session),
+        await selfhosted_setup(db_session, enabled=False),
+    )
     for each in (setup, disabled):
         async with FakeHarness([ASTRA, FLASH, LOCAL]).client() as http:
             await refresh_catalog(db_session_factory, each, http=http, environ=ENVIRON, now=NOW)
@@ -357,7 +360,7 @@ async def test_a_turn_refuses_a_stale_or_missing_price(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
     """A fresh row runs; a stale one has no price; a missing or disallowed one is gone."""
-    setup = await _setup(db_session)
+    setup = await selfhosted_setup(db_session)
     async with FakeHarness([ASTRA, FLASH]).client() as http:
         await refresh_catalog(db_session_factory, setup, http=http, environ=ENVIRON, now=NOW)
     tenant = setup.tenant_id
@@ -397,7 +400,7 @@ async def test_a_reader_without_settings_obeys_the_harness_switch(
     from daimon.core.features.deployment import env_features
     from daimon.core.thread_models import thread_efforts
 
-    setup = await _setup(db_session)
+    setup = await selfhosted_setup(db_session)
     row = catalog_row(
         ModelEntry.model_validate(_entry(ASTRA)),
         tenant_id=setup.tenant_id,
@@ -434,7 +437,7 @@ async def test_a_keyless_tenant_with_a_setup_defaults_to_its_selfhosted_model(
 
     for env in DEFAULT_KEY_ENV.values():
         monkeypatch.delenv(env, raising=False)
-    setup = await _setup(db_session)
+    setup = await selfhosted_setup(db_session)
     # The admin never chose: the tenant follows the deployment default.
     await db_session.execute(
         delete(TenantAccessPolicyRecord).where(
@@ -464,8 +467,8 @@ async def test_side_calls_use_the_tenants_own_setup_harness_and_price(
 ) -> None:
     """The side-call model, else the default, at the tenant's own frozen price and harness."""
     mine, theirs = (
-        await _setup(db_session),
-        await _setup(db_session),
+        await selfhosted_setup(db_session),
+        await selfhosted_setup(db_session),
     )
     bare = await make_tenant(db_session)
     await db_session.commit()

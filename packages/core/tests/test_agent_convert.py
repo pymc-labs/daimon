@@ -62,11 +62,8 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .stores.test_selfhosted_resources import agent_spec
-from .test_selfhosted_models import FLASH
+from .test_selfhosted_models import FLASH, selfhosted_setup
 from .test_selfhosted_models import _entry as entry  # pyright: ignore[reportPrivateUsage]
-from .test_selfhosted_models import (
-    _setup as selfhosted_setup,  # pyright: ignore[reportPrivateUsage]
-)
 
 
 @pytest.fixture(autouse=True)

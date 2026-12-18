@@ -148,6 +148,7 @@ async def admit_provider_routine(
     origin_place: RoutineOrigin | None = None,
     refusal: str = SHELL_NEEDS_SANDBOX,
     step: Callable[[Admission], Admission] | None = None,
+    model: str | None = None,
 ) -> Admission:
     """Admit the fire as its owner, for the routine's agent, on the place's provider:
     a thread destination's kept one, else its channel's or agent's.
@@ -156,8 +157,9 @@ async def admit_provider_routine(
     takes its routine through Managed Agents on the next fire, never through here.
     `sandbox` is read by `with_routine_sandbox`; `hold` and `origin_place` place it
     as `headless_runner` places a Claude fire (`at_fire_place`). `step` applies a workflow
-    step's skills. Each of these changes the prepared target, so the native
-    counterpart admission pinned is read again for the fire as it runs (`counterpart_pin`).
+    step's skills and `model` its own model (`step_revision`). Each of these changes the
+    prepared target, so the native counterpart admission pinned is read again for the fire
+    as it runs (`counterpart_pin`).
     """
     admission = await admit(
         deps,
@@ -176,6 +178,7 @@ async def admit_provider_routine(
         own_agent_name=row.agent_name,
         # A thread destination keeps its own provider, as `place_provider` routes it.
         routine_thread_id=routine_thread_id(row, platform=platform),
+        step_model=model,
     )
     if not is_provider_turn(admission):
         raise AdmissionDenied(reason="backend_unsupported")

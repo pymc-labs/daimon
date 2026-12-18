@@ -315,3 +315,56 @@ async def test_keyed_name_only_config_resolves_the_record_holding_the_name(
 
     assert denied.value.cause == "agent_backend", f"the record path refuses: {denied.value!r}"
     await drain_outcomes()
+
+
+async def test_a_step_runs_its_own_model_on_a_selfhosted_channel_pin(
+    db_session, db_session_factory, monkeypatch
+):
+    """The harness record a self-hosted pin runs takes a workflow step's offered model."""
+    from daimon.core._models import Tenant
+    from daimon.core.selfhosted_models import refresh_catalog
+
+    from ..test_selfhosted_models import ASTRA, ENVIRON, FLASH, FakeHarness, selfhosted_setup
+
+    monkeypatch.delenv("DAIMON_ANTHROPIC__API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    setup = await selfhosted_setup(db_session)
+    async with FakeHarness([ASTRA, FLASH]).client() as http:
+        await refresh_catalog(
+            db_session_factory, setup, http=http, environ=ENVIRON, now=datetime.now(UTC)
+        )
+    tenant = await db_session.get(Tenant, setup.tenant_id)
+    account = await make_account(db_session, tenant=tenant)
+    await make_tenant_config(
+        db_session, tenant=tenant, agent_name="daimon", environment_name="default"
+    )
+    await set_funding_mode(db_session, tenant_id=setup.tenant_id, funding_mode="operator_funded")
+    authorized = scope(str(setup.tenant_id), str(account.id))
+    await SelfHostedAgents(db_session_factory).create(authorized, agent_spec(), key="agent")
+    lane = ConfigRevision.create(
+        channel_ref(setup.tenant_id, "discord", "channel"),
+        1,
+        resolve_default(
+            BackendConfig(backend=LOOP.provider, profile=LOOP.profile_id, model=FLASH["id"])
+        ),
+    )
+    await mux_state.put_config_revision(db_session, lane)
+    await db_session.commit()
+    deps = replace(
+        deps_for_pinned_mux(ForbiddenAnthropic(), db_session_factory), channel_backends=True
+    )
+    result = await admit(
+        deps,
+        origin="routine",
+        tenant_id=setup.tenant_id,
+        requester_org=RequesterOrg.HOST,
+        platform="discord",
+        external_user_id="caller",
+        channel_id="channel",
+        now=datetime.now(UTC),
+        step_model=ASTRA["id"],
+    )
+    assert result.backend_revision is not None and result.backend_revision_origin == "channel"
+    assert result.backend_revision.model == ASTRA["id"], "the step's model, not the pin's"
+    assert result.backend_revision.local != lane.local, "a revision of its own"
+    await drain_outcomes()

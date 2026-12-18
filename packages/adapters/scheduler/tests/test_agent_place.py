@@ -513,15 +513,25 @@ async def test_a_provider_step_is_billed_to_home_as_on_managed_agents(
     assert ran["admission"].budget_channel_id == "C0HOME", "billed to home"
 
 
-async def test_a_provider_step_with_its_own_model_is_refused_by_name(
+async def test_a_provider_step_runs_its_own_model_and_fails_only_where_it_is_not_offered(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Its model would be a second revision of its place's at the same number: refused."""
-    model = min(priced_claude_ids())  # one publish takes, as its home is on Anthropic
+    """The step's model is admitted with it (`step_revision`); a model its place's provider
+    doesn't offer is refused there, in plain words, before any turn."""
+    model = min(priced_claude_ids())  # one the run starts with, as its home is on Anthropic
     world = await _world(db_session, {"a": STEP["a"] | {"model": model}, "f": STEP["f"]})
-    reply, _, ran, _ = await _provider_step(db_session, monkeypatch, "openai", world=world)
-    assert isinstance(reply, engine.Failed) and reply.reason == "step_model", reply
-    assert "OpenAI" in reply.message and not ran, reply
+    reply, admitted, ran, _ = await _provider_step(db_session, monkeypatch, "openai", world=world)
+    assert admitted["model"] == model, "admission runs the step's own model"
+    assert not isinstance(reply, engine.Failed) and ran, reply
+
+    unoffered = AdmissionDenied(
+        reason="backend_unsupported", cause="model_unavailable", provider="openai"
+    )
+    reply, _, ran, _ = await _provider_step(
+        db_session, monkeypatch, "openai", world=world, refused=unoffered
+    )
+    assert isinstance(reply, engine.Failed) and reply.error_class == "gate", reply
+    assert "isn't offered here" in reply.message and not ran, reply
 
 
 async def test_a_provider_steps_first_turn_lists_its_lane_and_stages_none_of_what_it_held(

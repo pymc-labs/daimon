@@ -62,7 +62,6 @@ from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.admission import Admission, AdmissionDenied
 from daimon.core.turn.deps import TurnDeps
-from daimon.core.turn.notices import provider_name
 from daimon.core.turn.state import TurnState
 from daimon.core.usage_recording import record_turn_usage
 from daimon.core.workflows import engine
@@ -103,11 +102,6 @@ _NO_TURN: Final = "The step's agent can't start a turn on its model provider her
 #: reattached, so its attempt fails `retryable` and the next one starts afresh.
 NO_REATTACH: Final = (
     "This step can't pick up where it was after Daimon restarted, so it starts again."
-)
-#: A step's own `model:` would be a second revision of its place's at the same number.
-MODEL_HELD: Final = (
-    "This step's agent runs on {}, where a step can't pick its own model yet."
-    " Remove the step's model, or change the agent's."
 )
 
 
@@ -158,13 +152,10 @@ class ProviderLaneTurn:
                     if run.mode == "test" and node.builtins not in (None, "none")
                     else STEP_SHELL_NEEDS_GRANT,
                     step=functools.partial(_with_step, step=step),
+                    model=node.model,
                 )
             except AdmissionDenied as error:
                 return classify_step_error(error, site="workflow.lane_turn.admit")
-            revision = admission.backend_revision
-            if node.model and revision is not None and node.model != revision.model:
-                text = MODEL_HELD.format(provider_name(revision.backend))
-                return engine.Failed("gate", text, "step_model")
             ran = admission.agent
             if checks_ran_agent(admitted) and (
                 refused := ran_agent_refusal(

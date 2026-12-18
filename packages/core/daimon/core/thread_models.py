@@ -22,19 +22,20 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Final, TypedDict
+from typing import TYPE_CHECKING, Final, TypedDict
 
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsModelConfig
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.agent_model_names import model_name
 from daimon.core.authz import Action, authorize, build_subject, build_turn_place
 from daimon.core.channel_backend import ThreadBackend
+from daimon.core.config import Settings
 from daimon.core.constants import MODEL_DISPLAY_NAMES
 from daimon.core.errors import UserFacingError
 from daimon.core.membership import MembershipResolver
 from daimon.core.membership_subject import resolve_subject
 from daimon.core.models_catalog import is_priced_claude_model
-from daimon.core.stores import agent_backends
+from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.domain import AgentBackendRevision
 from daimon.core.stores.thread_models import (
@@ -44,10 +45,14 @@ from daimon.core.stores.thread_models import (
     get_thread_effort,
     set_thread_model,
 )
-from mux.contracts.config import DEFAULT_BACKEND
+from mux.contracts.config import DEFAULT_BACKEND, ConfigRevision, ResolvedBackend
 from mux.contracts.ids import ModelRef, Provider
 from mux.profiles import fixed_default_model, open_models
+from mux.state.store import ConfigRevisionConflict
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+if TYPE_CHECKING:
+    from daimon.core.selfhosted_models import ModelOffer
 
 # What someone can pick, by the word they would use. "default" is the agent's own.
 THREAD_MODEL_CHOICES: Final[Mapping[str, str]] = {
@@ -490,6 +495,45 @@ def _with_effort(
     return ThreadBackend(
         conversation_id, revision.model_copy(update={"effort": effort, "digest": digest})
     )
+
+
+def step_selection(offer: ModelOffer, revision: ConfigRevision, model: str) -> ResolvedBackend:
+    """`revision` on a workflow step's own `model`, which its provider must offer here
+    (`AdmissionDenied`, `model_unavailable`, when not). Its effort stays where `model` takes it."""
+    from daimon.core.selfhosted_models import pickable_efforts, pickable_models
+    from daimon.core.turn.errors import AdmissionDenied
+
+    if model not in pickable_models(offer, revision.backend):
+        raise AdmissionDenied(
+            reason="backend_unsupported", cause="model_unavailable", provider=revision.backend
+        )
+    takes = pickable_efforts(offer, revision.backend, model)
+    fields = revision.model_dump(include=set(ResolvedBackend.model_fields))
+    effort = revision.effort if revision.effort in takes else None
+    return ResolvedBackend.model_validate({**fields, "model": model, "effort": effort})
+
+
+async def step_revision(
+    session: AsyncSession, revision: ConfigRevision, model: str, *, settings: Settings | None
+) -> ConfigRevision:
+    """The revision a workflow step runs: its lane's on the step's own `model`
+    (`step_selection`), stored as one of its own (`mux_state.put_step_revision`). A Claude
+    lane's is unchanged: there the step's model is its session's override."""
+    if revision.backend == DEFAULT_BACKEND or model == revision.model:
+        return revision
+    from daimon.core.selfhosted_models import load_model_offer
+    from daimon.core.turn.errors import AdmissionDenied
+
+    tenant_id = uuid.UUID(revision.channel.tenant_id)
+    offer = await load_model_offer(session, tenant_id, settings=settings, now=datetime.now(UTC))
+    try:
+        return await mux_state.put_step_revision(
+            session, revision, step_selection(offer, revision, model)
+        )
+    except ConfigRevisionConflict as error:
+        raise AdmissionDenied(
+            reason="backend_unsupported", cause="preparation_busy", provider=revision.backend
+        ) from error
 
 
 async def apply_thread_model(

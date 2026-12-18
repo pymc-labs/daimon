@@ -159,7 +159,11 @@ from daimon.core.spend_gate import (
     spend_gate_in_new_session,
 )
 from daimon.core.stores import agent_owners, mux_state
-from daimon.core.stores.access_policy import PolicyBusyError, load_access_policy
+from daimon.core.stores.access_policy import (
+    PolicyBusyError,
+    load_access_policy,
+    lock_policy_writes_shared,
+)
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.audience_facts import FACTS_WAIT_S, wait_for_usable_facts
 from daimon.core.stores.channel_skills import list_channel_skills
@@ -174,7 +178,12 @@ from daimon.core.stores.scoped_config_read import resolve as resolve_config
 from daimon.core.stores.scoped_config_write import clear_agent_references
 from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.stores.thread_sessions import get_thread_session_at
-from daimon.core.thread_models import apply_thread_model, conversation_key, thread_backend
+from daimon.core.thread_models import (
+    apply_thread_model,
+    conversation_key,
+    step_revision,
+    thread_backend,
+)
 from daimon.core.thread_release import (
     apply_thread_release,
     release_due,
@@ -833,6 +842,7 @@ async def admit(
     billing_exempt: ExemptReason | None = None,
     personless_account_id: uuid.UUID | None = None,
     routine_thread_id: str | None = None,
+    step_model: str | None = None,
     dm_no_source: bool = False,
     cold_dm: bool = False,
     category_id: str | None = None,
@@ -868,8 +878,9 @@ async def admit(
     `own_agent_name` a turn as a named agent rather than the channel's (a routine's
     fire, an agent chat), `billing_exempt` a turn no person pays for (no spend gate),
     `personless_account_id` the account a caller with no person behind it runs under, as
-    the principal `external_user_id` names without reading or recording one, and
-    `routine_thread_id` the thread it posts to, whose kept provider it runs on.
+    the principal `external_user_id` names without reading or recording one,
+    `routine_thread_id` the thread it posts to, whose kept provider it runs on, and
+    `step_model` a workflow step's own model, which replaces its place's (`step_revision`).
     """
     observation = current_outcome.get() or TurnObservation(
         deps.sessionmaker, tenant_id, platform, channel_id, thread_id
@@ -896,6 +907,7 @@ async def admit(
                 billing_exempt=billing_exempt,
                 personless_account_id=personless_account_id,
                 routine_thread_id=routine_thread_id,
+                step_model=step_model,
                 dm_no_source=dm_no_source,
                 cold_dm=cold_dm,
                 category_id=category_id,
@@ -1043,6 +1055,7 @@ async def admit_impl(
     billing_exempt: ExemptReason | None = None,
     personless_account_id: uuid.UUID | None = None,
     routine_thread_id: str | None = None,
+    step_model: str | None = None,
     dm_no_source: bool = False,
     cold_dm: bool = False,
     category_id: str | None = None,
@@ -1087,6 +1100,7 @@ async def admit_impl(
         billing_exempt=billing_exempt,
         personless_account_id=personless_account_id,
         routine_thread_id=routine_thread_id,
+        step_model=step_model,
         dm_no_source=dm_no_source,
         cold_dm=cold_dm,
         category_id=category_id,
@@ -1133,6 +1147,7 @@ async def _admit_gates(
     billing_exempt: ExemptReason | None = None,
     personless_account_id: uuid.UUID | None = None,
     routine_thread_id: str | None = None,
+    step_model: str | None = None,
     dm_no_source: bool = False,
     cold_dm: bool = False,
     category_id: str | None = None,
@@ -2117,8 +2132,39 @@ async def _admit_gates(
                 if preference is not None and preference.backend is not None:
                     backend_footer_profile = resolve_default(BackendConfig()).profile
 
+    async def take_step_model() -> None:
+        """A workflow step's own model replaces its place's, whichever tier chose that
+        (a pin, a conversation's pick or the agent), so pricing and the session run it."""
+        nonlocal backend_revision, backend
+        lane, model = backend_revision, step_model
+        if model is None or lane is None:
+            return
+
+        async def stepped() -> ConfigRevision:
+            # Allocated under the policy fence, as `resolve_turn_backend` allocates its own.
+            async with deps.sessionmaker() as step_session:
+                await lock_policy_writes_shared(step_session, tenant_id=tenant_id)
+                revision = await step_revision(step_session, lane, model, settings=deps.settings)
+                await step_session.commit()
+                return revision
+
+        backend_revision = await retry_fences(stepped, busy_error=PolicyBusyError)
+        try:
+            backend = check_backend(
+                backend_revision,
+                enabled_backends=policy.enabled_backends if selection_enabled else None,
+            )
+        except BackendUnsupported as err:
+            _log_backend_unsupported("step_model", err)
+            raise AdmissionDenied(
+                reason="backend_unsupported",
+                cause="model_unavailable",
+                provider=backend_revision.backend,
+            ) from err
+
     if not deps.agent_backends:
         await resolve_preference()
+        await take_step_model()
         _name_backend(backend_revision)
 
     budget_channel_id = agent_permissions(policy, grant.agent.names).budget_channel or (
@@ -2231,6 +2277,7 @@ async def _admit_gates(
 
     if deps.agent_backends:
         await resolve_preference()
+        await take_step_model()
         _name_backend(backend_revision)
     _refuse_managed_fallback(daimon_record=daimon_record, revision=backend_revision)
     platform_skills = backend_platform_skills(

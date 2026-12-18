@@ -718,6 +718,7 @@ type BackendRefusalStage = Literal[
     "source_agent_lookup",
     "agent_preference",
     "reauthorize_policy",
+    "step_model",
 ]
 
 
