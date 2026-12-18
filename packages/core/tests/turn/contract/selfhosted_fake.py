@@ -217,7 +217,7 @@ async def run(monkeypatch: pytest.MonkeyPatch, script: Script) -> Result:
             agents=cast(Agents, _Resources(agent)),
             environments=cast(Environments, _Resources(environment)),
             authorization=lambda scope, kind, id_: scope == SCOPE,
-            deployment="gpt-6-luna",
+            model="gpt-6-luna",
         )
         created = await backend.sessions.create(
             SCOPE,
