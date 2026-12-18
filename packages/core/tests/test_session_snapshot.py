@@ -760,6 +760,25 @@ def test_a_snapshot_without_a_personal_store_keeps_its_recorded_fingerprint() ->
     assert fingerprint_identity(with_personal) != fingerprint_identity(snapshot)
 
 
+def test_a_snapshot_recorded_before_dynamic_skills_keeps_its_fingerprint() -> None:
+    """A row with nothing to load stores no `loadable_skills` and reads back with the same
+    identity fingerprint; a loadable set is part of that identity."""
+    snapshot = _desired_snapshot(
+        _agent(),
+        hidden_mcp_server_names=frozenset(),
+        env_sha256=None,
+        memory_store_id=None,
+        vault_id=None,
+    )
+    stored = json.loads(snapshot.model_dump_json())
+    assert "loadable_skills" not in stored, "an older row has no such field"
+    parsed = SessionSnapshot.model_validate_json(json.dumps(stored))
+    assert parsed == snapshot, "it round-trips"
+    assert fingerprint_identity(parsed) == fingerprint_identity(snapshot), "same fingerprint"
+    loads = snapshot.model_copy(update={"loadable_skills": (("skill_a", "1"),)})
+    assert fingerprint_identity(loads) != fingerprint_identity(snapshot), "a loadable set counts"
+
+
 def test_a_snapshot_recorded_with_the_external_flag_still_parses() -> None:
     """Earlier builds recorded `is_external` for someone from another organisation:
     such a row reads as anyone's, so their session is kept and upgraded in place."""

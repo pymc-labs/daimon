@@ -658,6 +658,7 @@ async def channels_skills_add(
                 rt.settings.defaults_root, features=rt.settings.configured_features
             ),
             surface="cli",
+            settings=rt.settings,
             records=rt.sessionmaker,
         )
         if isinstance(added, str):

@@ -386,6 +386,7 @@ async def project_session_resources(
     memory_read_only: bool,
     fernet: MultiFernet | None = None,
     channel_skills: Sequence[MaSkill] = (),
+    skill_identity: SessionIdentity | None = None,
     tool_safety: ToolSafetyPolicy,
     asks_before_publishing: bool = False,
     legacy_memory_servers: tuple[str, ...] = (),
@@ -405,6 +406,7 @@ async def project_session_resources(
 
     `caller_resources_on_credential`: the target host signs seals, Slack turn context
     and private DM onto its per-turn credential, so they add no native obligation.
+    `skill_identity` leaves out the agent's own skills it turns off or leaves to the loader.
 
     The result describes source intent, never preservation or execution authority.
     Every target mapping remains unproven until the existing preparation seam proves it.
@@ -484,6 +486,7 @@ async def project_session_resources(
         if mcp_settings is not None and mcp_settings.public_url is not None
         else None
     )
+    turn_skills = session_skills(agent, channel_skills, identity=skill_identity)
     tools = session_tools(
         agent,
         hidden,
@@ -491,7 +494,7 @@ async def project_session_resources(
         public_url=public_url,
         asks_before_publishing=asks_before_publishing,
         legacy_memory_servers=legacy_memory_servers,
-        has_skills=bool(session_skills(agent, channel_skills)),
+        has_skills=bool(turn_skills),
     )
     await record_enabled_daimon_tools(
         session_factory,
@@ -507,7 +510,7 @@ async def project_session_resources(
     payload.update(
         tools=[tool.model_dump(mode="json", exclude_none=True) for tool in tools],
         mcp_servers=[server.model_dump(mode="json") for server in servers],
-        skills=[skill.model_dump(mode="json") for skill in session_skills(agent, channel_skills)],
+        skills=[skill.model_dump(mode="json") for skill in turn_skills],
     )
     requirements: list[ResourceBinding] = []
     generations: list[tuple[str, dt.datetime]] = []
@@ -587,7 +590,6 @@ async def project_session_resources(
             return spec
         return spec.model_copy(update={"extensions": (*(spec.extensions or ()), *unclassified)})
 
-    turn_skills = session_skills(agent, channel_skills)
     effective = project(payload, turn_skills)
     # The consent pin's view: Daimon's own gating (tool safety, asking before
     # publishing) changes with a release or a place, never with the agent.
@@ -1318,9 +1320,7 @@ async def create_session(
             confirmed_tools=confirmed_tools,
             daimon_rule_tools=daimon_rule_tools,
             toolset=toolset,
-            has_skills=bool(
-                session_skills(agent, channel_skills, agent_skills=identity.agent_skills)
-            ),
+            has_skills=bool(session_skills(agent, channel_skills, identity=identity)),
         )
         if session_factory is not None and tenant_id is not None and agent_uuid is not None:
             await record_enabled_daimon_tools(
@@ -1347,7 +1347,7 @@ async def create_session(
             or gated
             or healed
             or channel_skills
-            or (agent.skills and not identity.agent_skills)
+            or (agent.skills and identity.own_skills(agent.skills) is not None)
             or model_override is not None
             or system_override is not None
         ):
@@ -1388,13 +1388,11 @@ async def create_session(
                 )
             if system_override is not None:
                 overrides["system"] = system_override
-            if channel_skills or not identity.agent_skills:
+            if channel_skills or identity.own_skills(agent.skills) is not None:
                 # A full replacement too: the agent's own at the versions it pins.
                 overrides["skills"] = [
                     cast(BetaManagedAgentsSkillParams, skill.model_dump(mode="json"))
-                    for skill in session_skills(
-                        agent, channel_skills, agent_skills=identity.agent_skills
-                    )
+                    for skill in session_skills(agent, channel_skills, identity=identity)
                 ]
                 _log.info("session.channel_skills_applied", agent_id=agent.id)
             agent_argument = overrides
@@ -1547,9 +1545,7 @@ async def create_session(
                         env_file_id=None,
                         repo_token_issued_at=None,
                         vault_id=vault_id,
-                        sent_skills=session_skills(
-                            agent, channel_skills, agent_skills=identity.agent_skills
-                        ),
+                        sent_skills=session_skills(agent, channel_skills, identity=identity),
                         github_mode="app",
                         mcp_hold=hold_key(hold) if account_id is not None else None,
                         memory_scope=memory_scope(memory_hold),

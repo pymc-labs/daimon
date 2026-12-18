@@ -389,13 +389,16 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             )
             for skill in platform_authored
         )
-        async with request.deps.sessionmaker() as session:
-            channel_rows = await list_channel_skills(
-                session,
-                tenant_id=request.tenant_id,
-                platform=request.platform,
-                channel_id=revision.channel.channel_id,
-            )
+        channel_rows = []
+        # Skills are built each turn here, so the place's value applies; Dynamic runs as On.
+        if preparation.admission.identity.on("channel_skills"):
+            async with request.deps.sessionmaker() as session:
+                channel_rows = await list_channel_skills(
+                    session,
+                    tenant_id=request.tenant_id,
+                    platform=request.platform,
+                    channel_id=revision.channel.channel_id,
+                )
         names = tuple(
             dict.fromkeys(
                 name for name in (agent.spec.name, preparation.admission.config.agent_name) if name

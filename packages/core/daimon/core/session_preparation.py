@@ -45,6 +45,7 @@ from anthropic._models import construct_type_unchecked
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.core.authz import build_agent_ref
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.channel_skills import fit_attached
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.confirmation import confirmed_tools_for_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_BUDGET_CHANNEL
@@ -96,6 +97,7 @@ from daimon.core.session_update_ops import (
     SessionBusy,
     apply_update_ops,
 )
+from daimon.core.skill_loading import session_identity
 from daimon.core.skills.unresolved import SkillUnavailable
 from daimon.core.stores.access_policy import load_access_policy, lock_access_policy
 from daimon.core.stores.domain import ThreadSessionRow, TransferKind
@@ -834,6 +836,12 @@ async def _prepare_session_for_turn_locked(
             dict.fromkeys((*prior_pending, *(url for url in refused if url not in prior_sent)))
         )
         continuity = _with_unavailable_notice(continuity, pending)
+        if fresh.skill_notice is not None:
+            # Kept for the session's first send, so a turn that never sent still tells it.
+            prefix = "\n\n".join(
+                text for text in (continuity.user_prefix, fresh.skill_notice) if text
+            )
+            continuity = replace(continuity, user_prefix=prefix)
         snapshot = fresh.snapshot.model_copy(
             update={
                 "unavailable_notice_pending": (),
@@ -1005,11 +1013,12 @@ async def _prepare_session_for_turn_locked(
             fresh_start = True
         # A live session keeps the identity features it was created with; a new one
         # (`/new`, a hand-over) is built with this place's current values.
-        built_with = (
-            SessionIdentity.frozen(recorded.identity_features)
-            if recorded is not None and not fresh_start and not handed_over
-            else admission.identity
-        )
+        keeps = not fresh_start and not handed_over
+        values = recorded.identity_features if recorded is not None and keeps else None
+        built_with = session_identity(admission, deps.mcp, values)
+        # Only the desired snapshot is trimmed: a session created from `admission` trims
+        # its own and tells its agent what was left out (`create_ma_session`).
+        attached = fit_attached(built_with, admission).kept
         desired = await desired_snapshot_for(
             deps.sessionmaker,
             agent=admission.agent,
@@ -1036,8 +1045,9 @@ async def _prepare_session_for_turn_locked(
             confirmed_tools=await confirmed_tools_for_tenant(deps, tenant_id, admission.agent.id),
             daimon_rule_tools=admission.daimon_rule_tools,
             toolset=admission.toolset,
-            channel_skills=built_with.extra_skills(
-                admission.channel_skills, admission.platform_skill_ids
+            channel_skills=built_with.extra_skills(attached, admission.platform_skill_ids),
+            loadable_skills=built_with.loadable_skills(
+                admission.agent.skills, attached, admission.platform_skill_ids
             ),
             system_override=built_with.system(admission.agent.system, platform),
             identity=built_with,

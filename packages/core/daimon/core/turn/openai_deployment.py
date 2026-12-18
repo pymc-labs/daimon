@@ -772,4 +772,5 @@ BACKEND = replace(
     prepare_runtime=prepare_tenant_environment,
     shares_agent_threads=True,
     completions=_side_call_completions,
+    reaches_loader=True,
 )

@@ -776,4 +776,5 @@ BACKEND = HostedBackend(
     reader=old_gemini_session,
     tariffs=partial(pricing.provider_prices, PROFILE),
     completions=_side_call_completions,
+    reaches_loader=True,
 )

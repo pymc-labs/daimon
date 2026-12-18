@@ -145,6 +145,7 @@ async def _add(
                     features=runtime.settings.configured_features,
                 ),
                 surface="chat",
+                settings=runtime.settings,
                 records=runtime.session_factory,
             )
         except SkillsListTruncatedError as exc:

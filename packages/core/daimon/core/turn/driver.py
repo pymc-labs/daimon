@@ -148,11 +148,13 @@ class SendClaim:
     """A framing the first send consumes, claimed once by whichever turn sends it first.
 
     `take` returns False when another turn already claimed it; the send then goes
-    without it: its text drops `user_prefix` and its system blocks are left out.
+    without it: its text drops `user_prefix` and, with `system_blocks`, its system blocks
+    are left out.
     """
 
     take: Callable[[], Awaitable[bool]]
     user_prefix: str
+    system_blocks: bool = True
 
 
 # Set by the caller around a turn: awaited just before the user's message is handed
@@ -992,7 +994,8 @@ async def run_turn(
                 # Another turn sent the framing first.
                 text = text.replace(claim.user_prefix, "", 1)
                 content[-1] = BetaManagedAgentsTextBlockParam(type="text", text=text)
-                batch = _batch(())
+                if claim.system_blocks:
+                    batch = _batch(())
             mark = SEND_ATTEMPTED.get()
             if mark is not None:
                 mark.append(True)  # from here the message may have been delivered

@@ -1,0 +1,18 @@
+{
+  "description": [
+    "List the skills this conversation loads only when needed, with what each is for.",
+    "",
+    "With `query`, only those whose name or description has one of its words, best",
+    "match first. Load one with load_skill before a task it fits."
+  ],
+  "parameters": {
+    "additionalProperties": false,
+    "properties": {
+      "query": {
+        "default": "",
+        "type": "string"
+      }
+    },
+    "type": "object"
+  }
+}

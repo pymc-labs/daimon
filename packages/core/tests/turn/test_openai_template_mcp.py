@@ -739,6 +739,33 @@ async def test_a_capture_measures_the_sources_skills_through_its_own_record(
     assert all(record == source.source for record in seen), "each measure reads through the record"
 
 
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+async def test_channel_skills_off_leaves_the_channels_skills_out(
+    template, switched_request, monkeypatch
+):
+    """Off at the place: the capture and a channel-origin template carry none of them."""
+    from anthropic.types.beta import BetaManagedAgentsCustomSkill
+    from daimon.core.features.session_identity import SessionIdentity
+    from daimon.core.turn import session_skills
+    from daimon.core.turn.admission import Admission
+    from daimon.core.turn.runtime_manifest import capture_preparation_source
+    from mux.profiles import PROFILES
+
+    request, *_ = template
+    off = SessionIdentity({"channel_skills": "off"})
+    monkeypatch.setattr(Admission, "identity", property(lambda _self: off))
+    team = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_team", version="7")
+    serve_skill(switched_request[5], "skill_team", default_skill_bundles()[0][3], version="7")
+    request = replace(request, admission=replace(request.admission, channel_skills=(team,)))
+    source = await capture_preparation_source(request, capability_preview=True)
+    for represented in source.representations:
+        assert "skill_team" not in {s.id for s in represented.session_skills}, "not carried"
+        assert "skill:skill_team" not in represented.unavailable_capabilities, "nor a loss"
+    profile = PROFILES["openai.persistent_workspace"]
+    got = await session_skills.channel_session_skills(request, profile, request.scope)
+    assert got == ((), (), {}), f"a channel-origin template carries none: {got}"
+
+
 async def shared_caller(request, account):
     """`request` as `account` asks it in its shared thread; returns it and the owner."""
     from daimon.core.shared_threads import shared_owner
@@ -930,3 +957,43 @@ async def test_a_workflow_step_with_its_own_skill_binds_on_its_own_pin(
     serve_skill(switched_request[5], "skill_team", archive.getvalue(), version="7")
     skill = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_team", version="7")
     await step_binds_on_its_own_pin(request, skills=(skill,))
+
+
+#: The source as Daimon's own agents are defined: its Daimon server named and its tools on by
+#: default, as one picked by name could keep the loader out (`loader_reaches`).
+DAIMON_PARAMS = {
+    **PARAMS,
+    "mcp_servers": [{"type": "url", "name": "daimon-mcp", "url": "https://mcp.invalid/mcp"}],
+    "tools": [
+        PARAMS["tools"][0],
+        {
+            **PARAMS["tools"][1],
+            "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+        },
+    ],
+}
+
+
+@pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
+async def test_dynamic_channel_skills_load_through_a_template_conversation(
+    template, switched_request, monkeypatch
+):
+    """OpenAI: the capture, plan, create, binding decision and the loader's read, on its own
+    path (`dynamic_channel_skills_load`)."""
+    from .test_gemini_template_mcp import _bound, dynamic_channel_skills_load
+
+    request, *_ = template
+    await dynamic_channel_skills_load(
+        request, switched_request[5], monkeypatch, lambda a, **k: _bound(request, a, **k)
+    )
+
+
+@pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
+async def test_agent_skills_at_dynamic_and_off_through_a_template_conversation(
+    template, switched_request, monkeypatch
+):
+    """OpenAI: the agent's own skills, on its own path (`dynamic_agent_skills_load`)."""
+    from .test_gemini_template_mcp import _bound, dynamic_agent_skills_load
+
+    request, *_ = template
+    await dynamic_agent_skills_load(request, monkeypatch, lambda a, **k: _bound(request, a, **k))
