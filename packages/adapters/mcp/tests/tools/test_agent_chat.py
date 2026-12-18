@@ -62,7 +62,6 @@ from daimon.adapters.mcp.tools.agent_chat import (
 from daimon.adapters.mcp.tools.sessions import SessionEventOut
 from daimon.core import agent_chat_turns as chats
 from daimon.core import bundle_handle
-from daimon.core._models import UsageEvent
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_chat_turns import OPERATOR, OPERATOR_PLATFORM, conversation_of
 from daimon.core.authz import Subject
@@ -91,9 +90,15 @@ from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import create_owned_agent
 from daimon.core.outside_access import KEEP_GITHUB
-from daimon.core.pricing import MODEL_PRICING, cost_of
+from daimon.core.pricing import MODEL_PRICING, UsageTokens, cost_of
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ResolvedConfig
-from daimon.core.stores import agent_backends, github_access, github_app_installations, mux_state
+from daimon.core.stores import (
+    agent_backends,
+    github_access,
+    github_app_installations,
+    mux_state,
+    usage_events,
+)
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
@@ -4300,6 +4305,27 @@ def _journal_event(sequence: int, kind: str, payload: dict[str, Any]) -> Event:
     )
 
 
+async def _usage_row(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    auth: AuthIdentity,
+    session_id: str,
+    request: str,
+    usd: str,
+) -> None:
+    """A model request's usage row, settled at `usd` before markup."""
+    async with db_session_factory.begin() as db:
+        await usage_events.record(
+            db,
+            tenant_id=auth.tenant_id,
+            platform_user_id=None,
+            managed_session_id=session_id,
+            model="m",
+            model_usage=UsageTokens(1, 1, 0, 0),
+            event_id=request,
+            settled_usd=Decimal(usd),
+        )
+
+
 async def _chat_world(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
@@ -4421,22 +4447,12 @@ async def test_a_chat_handle_serves_every_tool_on_the_agents_provider(
     turn = (started["turn_started_at"], started["turn_event_id"])
     cost = await _get_turn_cost_impl(runtime, auth, handle, *turn)
     assert cost == {"cost_usd": "3.000000", "event_count": 2}, "its cost and two model requests"
-    async with db_session_factory.begin() as db:
-        db.add_all(
-            UsageEvent(
-                tenant_id=auth.tenant_id,
-                managed_session_id="session-1",
-                event_id=request,
-                settled_usd=Decimal(usd),
-                estimated=request == "r2",
-            )
-            for request, usd in (("r1", "1.25"), ("r2", "0.5"))
-        )
+    for request, usd in (("r1", "1.25"), ("r2", "0.5")):
+        await _usage_row(db_session_factory, auth, "session-1", request, usd)
     since = "2026-12-18T12:00:00+00:00"
     assert await _get_turn_cost_impl(runtime, auth, handle, since, "turn_other") == {
         "cost_usd": "1.750000",
         "event_count": 2,
-        "estimated": True,
     }, "an earlier start sums every request first reported since, as Claude's does"
     later = await _get_turn_cost_impl(runtime, auth, handle, "2026-12-18T12:04:00Z", "x")
     assert later["event_count"] == 1, "a request first reported before the start is not its"
@@ -4607,15 +4623,7 @@ async def test_a_hub_read_opens_another_members_provider_thread_as_a_claude_sess
             journal["s9"] = [
                 _journal_event(1, "usage.observed", {"observation_id": "r1", "revision": 1})
             ]
-            async with db_session_factory.begin() as db:
-                db.add(
-                    UsageEvent(
-                        tenant_id=auth.tenant_id,
-                        managed_session_id="s9",
-                        event_id="r1",
-                        settled_usd=Decimal("0.25"),
-                    )
-                )
+            await _usage_row(db_session_factory, auth, "s9", "r1", "0.25")
             cost = await _get_turn_cost_impl(runtime, auth, "thread_s9", at.isoformat(), "")
             assert cost == {"cost_usd": "0.250000", "event_count": 1}, "as a Claude session's"
         else:
