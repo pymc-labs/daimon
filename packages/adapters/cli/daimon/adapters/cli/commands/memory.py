@@ -27,7 +27,7 @@ from daimon.core.memory_store import (
     SelfHostedMemoryStore,
     selfhosted_store,
 )
-from daimon.core.memory_view import get_memory_content, list_memory_paths
+from daimon.core.memory_view import get_memory_content, list_memory_paths, runs_selfhosted
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_memory_store
 from daimon.core.stores import selfhosted_memory
@@ -72,7 +72,11 @@ async def _resolve_store(
     if ma_agent is None:
         raise DaimonError(f"agent {agent!r} not found for {platform}/{workspace}")
     agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(ma_agent.id))
-    if str(ma_agent.id).startswith("sh_agent_"):
+    async with rt.sessionmaker() as session:
+        selfhosted = await runs_selfhosted(
+            session, tenant_id=tenant_id, ma_agent_id=str(ma_agent.id)
+        )
+    if selfhosted:
         return await selfhosted_store(
             rt.sessionmaker, tenant_id=tenant_id, agent_id=agent_uuid, scope=SHARED_SCOPE
         )

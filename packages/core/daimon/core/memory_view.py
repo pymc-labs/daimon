@@ -31,7 +31,7 @@ from typing import Literal
 from anthropic import AsyncAnthropic
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.channel_audience import settled_audience
-from daimon.core.channel_backend import effective_thread_backend
+from daimon.core.channel_backend import current_agent_backend, effective_thread_backend
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
@@ -78,16 +78,21 @@ async def runs_selfhosted(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
-    platform: str,
-    channel_id: str,
-    thread_id: str | None,
-    caller_id: str | None,
     ma_agent_id: str,
+    platform: str | None = None,
+    channel_id: str | None = None,
+    thread_id: str | None = None,
+    caller_id: str | None = None,
 ) -> bool:
-    """Whether the agent's turns here run self-hosted: a self-hosted agent, or a place whose
-    backend is (`effective_thread_backend`)."""
+    """Whether the agent's turns here run self-hosted, so its memory is Daimon's own store: a
+    self-hosted agent, or the backend its turns get here (`effective_thread_backend`), or with
+    no place its own choice of backend."""
     if ma_agent_id.startswith("sh_agent_"):
         return True
+    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id)
+    if platform is None or channel_id is None:
+        own = await current_agent_backend(session, tenant_id, agent_id)
+        return own is not None and own.backend == "selfhosted"
     backend = await effective_thread_backend(
         session,
         tenant_id=tenant_id,
@@ -95,7 +100,7 @@ async def runs_selfhosted(
         channel_id=channel_id,
         thread_id=thread_id,
         caller_id=caller_id,
-        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id),
+        agent_id=agent_id,
     )
     return backend == "selfhosted"
 

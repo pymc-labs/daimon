@@ -186,7 +186,8 @@ async def effective_thread_backend(
     Slot order and legacy-session fallback match admission. Only local facts
     are read, so deciding whether provider access is allowed cannot itself
     send conversation content to a provider. With `agent_id`, a revision kept for
-    another agent is passed over, as admission passes it (`resolve_preference`).
+    another agent is passed over, as admission passes it (`resolve_preference`),
+    and a channel nobody pinned runs that agent's own choice of backend.
     """
     channel = channel_ref(tenant_id, platform, channel_id)
     latest, ever_shared = await current_backend_and_sharing(session, channel)
@@ -201,7 +202,13 @@ async def effective_thread_backend(
     )
     if kept is not None:
         return kept
-    return latest.backend if latest is not None else DEFAULT_BACKEND
+    if latest is not None and (
+        agent_id is None
+        or await mux_state.config_origin(session, channel, latest.local) != "channel_clear"
+    ):
+        return latest.backend
+    own = await agent_backends.current(session, tenant_id, agent_id) if agent_id else None
+    return own.backend if own is not None and own.backend is not None else DEFAULT_BACKEND
 
 
 async def kept_thread_backend(
