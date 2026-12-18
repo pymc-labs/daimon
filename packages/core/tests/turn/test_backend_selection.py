@@ -336,6 +336,23 @@ async def test_a_conversation_that_recorded_no_values_is_admitted_as_started_all
 
 
 @pytest.mark.parametrize("initial_backend", [None], indirect=True)
+async def test_a_thread_that_follows_its_agent_to_openai_starts_with_the_places_skills(
+    selector_host,
+):
+    """A Claude thread whose agent switches to OpenAI moves to a new conversation there: it
+    reads nothing the Claude one recorded, so it carries the platform's skills."""
+    host = selector_host
+    service, agent, actor = preference_for(host)
+    held = await service.set_backend(agent, "anthropic", 0, actor)
+    first = await host.prepare("thread")
+    assert first.admission.backend_revision is not None and first.session_ref is None
+    await service.set_backend(agent, "openai", held.local, actor)
+    moved = await host.admit("thread")
+    assert moved.backend_follow is not None and moved.backend_follow.kind == "moved"
+    assert moved.recorded_identity is None, "a new conversation: the place's values"
+
+
+@pytest.mark.parametrize("initial_backend", [None], indirect=True)
 async def test_preparation_pins_the_default_before_any_turn_or_backend_change(selector_host):
     host = selector_host
     first = await host.prepare("thread")

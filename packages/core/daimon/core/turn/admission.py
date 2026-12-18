@@ -1929,7 +1929,7 @@ async def _admit_gates(
             backend_revision_origin=origin,
             backend_agent_revision=agent_revision,
             backend_thread_id=_thread_of(agent_revision),
-            recorded_identity=_recorded(retained_binding),
+            recorded_identity=_recorded(retained_binding, revision, follow_generation is not None),
         )
         provisional = replace(provisional, features=await features_at(provisional))
         try:
@@ -2274,7 +2274,9 @@ async def _admit_gates(
     result = Admission(
         is_platform_admin=platform_admin,
         effective_is_admin=effective_admin,
-        recorded_identity=_recorded(retained_binding),
+        recorded_identity=_recorded(
+            retained_binding, backend_revision, follow_generation is not None
+        ),
         backend_revision=backend_revision,
         backend_revision_origin=backend_revision_origin,
         backend_counterpart=backend_counterpart,
@@ -2518,8 +2520,21 @@ def _narrow_by_facts(audience: ChannelAudience | None, mode: AudienceMode) -> bo
     return mode == "on" and audience is not None and audience.source == "facts" and audience.narrow
 
 
-def _recorded(binding: ProviderBinding | None) -> SessionIdentity | None:
-    return None if binding is None else recorded_identity(binding.native_refs)
+def _recorded(
+    binding: ProviderBinding | None, revision: ConfigRevision | None, followed: bool
+) -> SessionIdentity | None:
+    """What the conversation the host continues recorded: its binding on the turn's own
+    revision, provider and profile. A conversation made anew (one that follows its agent,
+    another agent's slot, another backend) records nothing yet: it takes the place's values."""
+    if (
+        binding is None
+        or revision is None
+        or followed
+        or binding.config_revision != revision.local
+        or (binding.provider, binding.profile) != (revision.backend, revision.profile)
+    ):
+        return None
+    return recorded_identity(binding.native_refs)
 
 
 def _without_identity_servers(
