@@ -26,6 +26,12 @@ class NotSetUp(Exception):
 
 
 class PersonalRoute(Protocol):
+    @property
+    def ready(self) -> bool:
+        """Whether personal sign-in is set up. While it is not, a door connection is not
+        offered to whoever adds one."""
+        ...
+
     def door_session(
         self, server: SignedIdentityServer, person: Person, *, now: datetime
     ) -> AbstractAsyncContextManager[McpToolSession]:
@@ -40,6 +46,10 @@ class PersonalRoute(Protocol):
 
 
 class NotYetRoute:
+    @property
+    def ready(self) -> bool:
+        return False
+
     def door_session(
         self, server: SignedIdentityServer, person: Person, *, now: datetime
     ) -> AbstractAsyncContextManager[McpToolSession]:

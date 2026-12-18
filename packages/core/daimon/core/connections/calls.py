@@ -71,13 +71,15 @@ _KEY_LIMIT: Final = 31
 class CallDeps:
     """What using a connection needs. `tools` holds listings between calls (one per process);
     `app_root_url` is where sign-in links point, None where none is set up; `changes` is what
-    the rules that change a connection take, for when a listing changes what agents may use.
+    the rules that change a connection take, for when a listing changes what agents may use;
+    `hub_address` is what a person adds to their coding tool, None where the hub is not set up.
     `connections.deps.build` makes one."""
 
     upstream: UpstreamDeps
     tools: ToolsCache
     app_root_url: str | None
     changes: Deps
+    hub_address: str | None = None
 
 
 OPERATION: Final = "connection_call"

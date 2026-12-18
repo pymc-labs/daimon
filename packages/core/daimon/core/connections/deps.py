@@ -21,6 +21,14 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def hub_address(settings: Settings) -> str | None:
+    """The address a person adds to their coding tool to reach their connections: the hub's
+    Discord login mount. None where that mount is not set up."""
+    hub = settings.hub
+    root = str(hub.public_url).rstrip("/") if hub.public_url else settings.mcp.app_root_url
+    return f"{root}/discord/mcp" if hub.discord_configured and root else None
+
+
 def build(
     *,
     sessions: async_sessionmaker[AsyncSession],
@@ -50,7 +58,8 @@ def build(
             public_url=None if mcp.public_url is None else str(mcp.public_url),
             clock=clock,
         ),
+        hub_address=hub_address(settings),
     )
 
 
-__all__ = ["build"]
+__all__ = ["build", "hub_address"]
