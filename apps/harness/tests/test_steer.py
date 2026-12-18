@@ -221,6 +221,34 @@ async def test_steer_files_are_saved_and_no_bytes_or_secrets_reach_the_journal(
     assert not any(marker.decode() in captured.out + captured.err for marker in markers)
 
 
+async def test_a_steered_file_over_the_disk_limit_is_refused_as_a_turns_is(tmp_path, monkeypatch):
+    part: JsonValue = {
+        "type": "file",
+        "media_type": "text/plain",
+        "filename": "notes.txt",
+        "data_b64": base64.b64encode(CONTENT).decode(),
+    }
+
+    async def full(self: TurnContext, limit: int) -> float:
+        return limit
+
+    async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
+        server.script([say("Done")])
+        fake.script([{"expect": "prompt"}, {"expect": "steer"}, REQUEST, *reply("Done"), SETTLED])
+        stream = asyncio.create_task(client.post("/v0/turns", json=pi_turn(open_events=True)))
+        await prompted(fake)
+        monkeypatch.setattr(TurnContext, "disk_usage", full)
+        refused = await client.post(INPUT, json=steer("in-1", "see this", part))
+        plain = await client.post(INPUT, json=steer("in-2"))
+        events = stream_events(await stream)
+        steers = commands(fake, "steer")
+    detail = refused.json()["detail"]
+    assert (refused.status_code, detail["kind"]) == (503, "workspace_setup_failed")
+    assert detail["message"].startswith("Files sent with this message were not saved.")
+    assert plain.status_code == 202 and [c["message"] for c in steers] == ["more"]
+    assert "in-1" not in json.dumps([e.data for e in events]), "nothing of it was queued"
+
+
 async def test_inputs_a_restart_left_queued_are_listed_undelivered(tmp_path):
     request = TurnRequest.model_validate({**turn(), "open_events": True})
     journal = Journal(tmp_path)
