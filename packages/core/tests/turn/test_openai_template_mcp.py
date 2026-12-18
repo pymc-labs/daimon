@@ -989,6 +989,19 @@ async def test_dynamic_channel_skills_load_through_a_template_conversation(
 
 
 @pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
+async def test_platform_skills_through_a_template_conversation(
+    template, switched_request, monkeypatch
+):
+    """OpenAI: the platform's skills, on its own path (`platform_skills_load`)."""
+    from .test_gemini_template_mcp import _bound, platform_skills_load
+
+    request, *_ = template
+    await platform_skills_load(
+        request, switched_request[5], monkeypatch, lambda a, **k: _bound(request, a, **k)
+    )
+
+
+@pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
 async def test_agent_skills_at_dynamic_and_off_through_a_template_conversation(
     template, switched_request, monkeypatch
 ):
@@ -997,3 +1010,70 @@ async def test_agent_skills_at_dynamic_and_off_through_a_template_conversation(
 
     request, *_ = template
     await dynamic_agent_skills_load(request, monkeypatch, lambda a, **k: _bound(request, a, **k))
+
+
+@pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
+async def test_a_pin_reads_what_its_turn_continues(
+    template: Any, switched_request: Any, monkeypatch: Any
+):
+    """A routine fire starts anew where a running conversation recorded its values: its pin,
+    taken in the fire's own scope (`admit_provider_routine`), reads none of them, as the fire."""
+    from daimon.core.skill_loading import recorded_identity
+    from daimon.core.turn import runtime_manifest
+    from daimon.core.turn.admission import counterpart_pin
+    from daimon.core.turn.errors import AdmissionDenied
+
+    from .test_gemini_template_mcp import _bound
+
+    request, *_ = template
+    kept = recorded_identity((await _bound(request, request.admission)).native_refs)
+    read = []
+
+    async def capture(pinning: Any, **_: Any) -> Any:
+        # The source the counterpart is built from carries the skills of what it read.
+        read.append(pinning.admission.recorded_identity)
+        raise RuntimeError("read")
+
+    monkeypatch.setattr(runtime_manifest, "capture_preparation_source", capture)
+    # What admission reads from the thread a routine posts to.
+    admission = replace(request.admission, recorded_identity=kept)
+    for reuse in (False, True):
+        with pytest.raises(AdmissionDenied):
+            await counterpart_pin(
+                request.deps,
+                admission,
+                tenant_id=request.tenant_id,
+                platform=request.platform,
+                external_user_id=request.external_user_id,
+                thread_id=request.thread_id,
+                now=datetime.now(UTC),
+                reuse_existing=reuse,
+            )
+    assert read == [None, kept]
+
+
+@pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
+async def test_only_the_conversation_its_host_continues_is_read(
+    template: Any, switched_request: Any
+):
+    """A turn reads what its slot's binding recorded only when it continues it: reused, on the
+    same revision and profile."""
+    from daimon.core.turn.prepare import with_recorded
+
+    from .test_gemini_template_mcp import _bound
+
+    request, *_ = template
+    await _bound(request, request.admission)
+    assert (await with_recorded(request)).admission.recorded_identity is not None
+    revision = request.admission.backend_revision
+
+    def on(**update: Any) -> Any:
+        moved = revision.model_copy(update=update)
+        return replace(request, admission=replace(request.admission, backend_revision=moved))
+
+    for other in (
+        replace(request, reuse_existing=False),
+        on(local=revision.local + 1),
+        on(profile="x"),
+    ):
+        assert (await with_recorded(other)).admission.recorded_identity is None

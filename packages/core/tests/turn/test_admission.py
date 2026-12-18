@@ -1544,21 +1544,18 @@ async def test_admit_adds_the_default_agents_microsoft_365_skill_on_teams_only(
     [
         (None, True),
         ("anthropic.managed_agents", True),
-        ("openai.persistent_workspace", False),
-        ("gemini.inline_reuse", False),
+        ("openai.persistent_workspace", True),
+        ("gemini.inline_reuse", True),
+        ("selfhosted.loop", False),
     ],
 )
-def test_only_the_managed_agents_backend_gets_a_platforms_skills(
+def test_a_backend_that_reaches_the_loader_gets_a_platforms_skills(
     profile: str | None, kept: bool
 ) -> None:
-    """Another backend has no Anthropic built-ins, so a Teams turn there adds none."""
-    from anthropic.types.beta import BetaManagedAgentsAnthropicSkill
-    from daimon.core.turn.admission import backend_platform_skills
+    """Self-hosted adds its own (`selfhosted_deployment`), so its turn adds none here."""
+    from daimon.core.turn.admission import carries_platform_skills
 
-    office = (BetaManagedAgentsAnthropicSkill(type="anthropic", skill_id="docx", version="latest"),)
-    assert backend_platform_skills(office, profile) == (office if kept else ()), (
-        "only the default backend and Managed Agents run the platform's skills"
-    )
+    assert carries_platform_skills(profile) == kept, profile
 
 
 async def test_admit_refuses_an_invoker_outside_the_allowlist_before_any_ma_call(

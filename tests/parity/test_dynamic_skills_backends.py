@@ -1,12 +1,11 @@
-"""Executable record: which backends load Dynamic skills, for which features, and why each
-other runs them as On.
+"""Executable record: which backends load Dynamic skills, and why each other runs them as On.
 
 A backend loads when its conversation records its loadable skills where the loader reads them
 (`caller_loadable_skills`: a Claude session's `loadable_skills`, a Gemini or OpenAI binding's
-`loader_refs`) and its model can call the loader. Every other backend, or feature, resolves
-Dynamic as On (`registry.loads_skills_on`, `fallback="backend"`), so its own attach path never
-sees Dynamic and no skill is left out. On a loading backend a conversation with no loader
-(`REACH`) attaches the skills as On too.
+`loader_refs`) and its model can call the loader. Every other backend resolves Dynamic as On
+(`registry.loads_skills_on`, `fallback="backend"`), so its own attach path never sees Dynamic
+and no skill is left out. On a loading backend a conversation with no loader (`REACH`)
+attaches the skills as On, and off Claude goes without the platform's and capabilities'.
 """
 
 from __future__ import annotations
@@ -30,8 +29,6 @@ from daimon.core.features.registry import (
     DYNAMIC,
     DYNAMIC_KEYS,
     FEATURES,
-    GUIDE_SKILLS,
-    WORKSPACE_SKILLS,
     loads_skills_on,
 )
 from daimon.core.features.session_identity import SessionIdentity
@@ -48,21 +45,12 @@ _ACCOUNT, _TOOLSET = uuid.uuid4(), SessionToolset()
 _MCP = McpSettings(public_url=HttpUrl("https://daimon.example"), jwt_secret=SecretStr("s"))
 _SERVER = {"type": "url", "name": DAIMON_SERVER_NAME, "url": "https://daimon.example"}
 _CHANNEL = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_x", version="1")
+_PLATFORM = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_p", version="1")
 
-LOADS: Mapping[str, frozenset[str] | None] = {
-    "anthropic": None,
-    "gemini": frozenset({"agent_skills", "channel_skills"}),
-    "openai": frozenset({"agent_skills", "channel_skills"}),
-}
-"""Backends whose conversations record loadable skills and reach the loader, and for which
-features (None: every one)."""
-_TEMPLATE = (
-    "the platform's and capability skills are Claude's only (`backend_platform_skills`): "
-    "delivering them would add skills to every conversation with nothing at Dynamic"
-)
+LOADS: frozenset[str] = frozenset({"anthropic", "gemini", "openai"})
+"""Backends whose conversations record loadable skills and reach the loader, for every skill
+feature: platform, agent and channel skills, and each capability's skill."""
 NO_LOADER: Mapping[str, str] = {
-    "gemini": _TEMPLATE,
-    "openai": _TEMPLATE,
     "selfhosted": (
         "its conversation is a provider binding with no recorded loadable skills, and its "
         "chat credential's tool list leaves the loader out (it is found by tool search only); "
@@ -70,19 +58,21 @@ NO_LOADER: Mapping[str, str] = {
         "(`test_selfhosted_host`, `retained_skills_off`)"
     ),
 }
-"""Backends where some or all Dynamic features run as On, and why (`registry.loads_skills_on`)."""
+"""Backends where Dynamic runs as On, and why (`registry.loads_skills_on`)."""
 REACH: Mapping[str, str] = {
     "a workflow step": "its step decides each call by its own tool list (`step_refusal`)",
     "a shared thread": "its conversation carries no caller's credential (`loader_reaches`)",
     "an agent with Daimon tools picked or ruled": "the loader may be off its list",
     "an operator's deployment pinned to the agent": (
         "it must attach exactly the skills its native agent holds (`SourceCapabilities.skills`, "
-        "`GeminiPlan.skill_ids`, `OpenAIDeployment` exact skills), so none can be left off"
+        "`GeminiPlan.skill_ids`, `OpenAIDeployment` exact skills), so none can be left off "
+        "or added: it goes without the platform's and capabilities' skills"
     ),
     "a channel's pin or own deployment": (
         "it runs the row's fixed agent with no Daimon tools under a caller's credential "
         "(`load_gemini_deployment` refuses source capabilities off an agent's own choice; "
-        "an OpenAI fixed deployment's credential needs them)"
+        "an OpenAI fixed deployment's credential needs them), and carries the channel's skills "
+        "alone, as it always has"
     ),
 }
 """Conversations on a loading backend that cannot call the loader, so attach as On."""
@@ -127,14 +117,13 @@ def _resolved(key: str, backend: str, value: str) -> tuple[str, str | None]:
 def test_every_backend_loads_dynamic_skills_or_is_recorded_with_why() -> None:
     """Every backend, through the resolver: a loading one keeps Dynamic; the rest run it as
     On and say why (`fallback`), so a new backend must be added here, one way or the other."""
-    assert _backends() == set(LOADS) | set(NO_LOADER), "every backend is recorded"
-    assert all(LOADS.get(b) is not None for b in NO_LOADER if b in LOADS), "partly loading"
+    assert _backends() == LOADS | set(NO_LOADER), "every backend is recorded"
+    assert not LOADS & set(NO_LOADER), "one way or the other"
     assert all(why for why in (*NO_LOADER.values(), *REACH.values())), "each with its reason"
     for backend in _backends():
+        loads = backend in LOADS
+        assert loads_skills_on(backend) == loads, backend
         for key in DYNAMIC_KEYS:
-            keys = LOADS.get(backend, frozenset[str]())
-            loads = keys is None or key in keys
-            assert loads_skills_on(backend, key) == loads, (backend, key)
             got = _resolved(key, backend, DYNAMIC)
             on, fallback = _resolved(key, backend, "on")
             assert fallback is None, f"{key} on {backend}: On is no fallback"
@@ -143,13 +132,6 @@ def test_every_backend_loads_dynamic_skills_or_is_recorded_with_why() -> None:
             reason = None if fixed else "backend"
             want = (DYNAMIC, None) if loads else (on, reason)
             assert got == want, f"{key} on {backend}: {got}"
-
-
-def test_guide_and_workspace_skills_at_dynamic_run_as_on_off_claude() -> None:
-    """A capability's guide or seeded skill is Claude's only to load: Dynamic runs as On."""
-    for backend in ("gemini", "openai"):
-        for key in (*WORKSPACE_SKILLS.values(), *GUIDE_SKILLS.values()):
-            assert _resolved(key, backend, DYNAMIC) == ("on", "backend"), (key, backend)
 
 
 def test_each_skill_is_attached_or_loadable_on_every_backend() -> None:
@@ -262,7 +244,9 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
     """`session_channel_skills`, the one split every provider path reads: an agent's own
     template copy leaves Dynamic skills to the loader and its own skills Off out; a row pinned
     to the agent, a channel's own deployment and a workflow step attach Dynamic as On
-    (`REACH`), and a deployment that is not the agent's template keeps its own skills On."""
+    (`REACH`), and a deployment that is not the agent's template keeps its own skills On.
+    The platform's skills ride the template copy alone, and never join a kept conversation
+    made before they reached it."""
     from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.provider_keys import DEFAULT_KEY_ENV
@@ -280,10 +264,19 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
     assert revision.profile == profile, "the backend's own selection"
     own = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_own", version="1")
 
-    def split(origin: str, key: str = "channel_skills", value: str = DYNAMIC) -> tuple[object, ...]:
+    def split(
+        origin: str,
+        key: str = "channel_skills",
+        value: str = DYNAMIC,
+        skill: BetaManagedAgentsCustomSkill = _CHANNEL,
+        recorded: SessionIdentity | None = None,
+        reuse: bool = True,
+        left: tuple[BetaManagedAgentsCustomSkill, ...] = (),
+    ) -> tuple[object, ...]:
+        """Attached, loadable, the agent's own; with `left`, what it is told it left out."""
         admission = SimpleNamespace(
             identity=SessionIdentity.of(_found(key, backend, value)),
-            recorded_identity=None,
+            recorded_identity=recorded,
             shared_owner=None,
             account_id=_ACCOUNT,
             agent=ma_agent(id="a", mcp_servers=[_SERVER], skills=[own.model_dump()]),
@@ -291,9 +284,9 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
             daimon_rule_tools=frozenset[str](),
             backend_revision=revision,
             backend_revision_origin=origin,
-            channel_skills=(_CHANNEL,),
-            skills_left_out=(),
-            platform_skill_ids=frozenset[str](),
+            channel_skills=(skill,),
+            skills_left_out=left,
+            platform_skill_ids=frozenset({_PLATFORM.skill_id}),
         )
 
         def at(environment: str | None) -> tuple[object, ...]:
@@ -303,10 +296,12 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
                 scope=SimpleNamespace(tenant_id=str(tenant), account_id=str(_ACCOUNT)),
                 tenant_id=tenant,
                 openai_environment_id=environment,
-                reuse_existing=True,
+                reuse_existing=reuse,
                 transfer=None,
             )
             found = session_channel_skills(cast(Any, request))
+            if left:
+                return found.left_out
             return found.attached, found.loadable, found.identity.own_skills(admission.agent.skills)
 
         # A capture runs before the tenant's OpenAI environment is known; its turn knows it.
@@ -317,10 +312,28 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
         """The agent's own skills at Dynamic, then Off."""
         return split(origin, "agent_skills", DYNAMIC), split(origin, "agent_skills", "off")
 
+    def platform(origin: str, **kwargs: Any) -> tuple[object, ...]:
+        """A platform skill at On, Dynamic, then Off."""
+        values = ("on", DYNAMIC, "off")
+        return tuple(split(origin, "platform_skills", v, _PLATFORM, **kwargs) for v in values)
+
+    none: tuple[object, ...] = ((), (), None)
+    alone = (none, none, none)
+
     on: tuple[object, ...] = ((_CHANNEL,), (), None)
     out: tuple[object, ...] = ((_CHANNEL,), (), [])
     assert split("agent") == ((), (_CHANNEL,), None), "a template copy loads"
     assert agents("agent") == (((_CHANNEL,), (own,), []), out), "and leaves the agent's"
+    placed = (((_PLATFORM,), (), None), ((), (_PLATFORM,), None), none)
+    assert platform("agent") == placed, "and carries the platform's"
+    old = SessionIdentity(carries_platform=False)
+    assert platform("agent", recorded=old) == alone, "a conversation made before: kept as is"
+    assert platform("agent", recorded=old, reuse=False) == placed, "its successor carries them"
+    assert platform("channel") == alone, "a channel's own deployment: without them"
+    past = (_PLATFORM, _CHANNEL)
+    assert split("agent", left=past) == past, "told what it left out"
+    assert split("channel", left=past) == (_CHANNEL,), "never a skill it goes without anyway"
+    assert split("agent", recorded=old, left=past) == (_CHANNEL,), "nor a kept one made before"
     assert split("channel") == on, "a channel's own deployment: On"
     assert agents("channel") == (on, on), "the agent's own skills run as On there"
     rows = capture_template_rows(str(tenant), openai_project=None)
@@ -328,6 +341,7 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
     (tmp_path / "runtime.json").write_text(json.dumps(bare))
     monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(tmp_path / "runtime.json"))
     assert split("agent") == on, "a template without Daimon's tools: On"
+    assert platform("agent") == alone, "without the platform's"
     assert agents("agent") == (on, on), "the agent's own skills too"
     drop = {"template_capabilities", "root_materialization"}
     source = {
@@ -337,12 +351,14 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
     pinned = [{**{k: v for k, v in r.items() if k not in drop}, **source} for r in rows]
     (tmp_path / "runtime.json").write_text(json.dumps(pinned))
     assert split("agent") == on, "a row pinned to the agent holds exact skills: On"
+    assert platform("agent") == alone, "without the platform's"
     assert agents("agent") == (on, on), "the agent's own skills too"
     monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE")
     step = current_intake_execution.set(WorkflowExecution(uuid.uuid4(), uuid.uuid4()))
     try:
         assert split("agent") == on, "a workflow step: On"
         assert agents("agent") == (on, out), "its template copy still leaves Off out"
+        assert platform("agent")[1] == ((_PLATFORM,), (), None), "the platform's Dynamic: On"
     finally:
         current_intake_execution.reset(step)
 

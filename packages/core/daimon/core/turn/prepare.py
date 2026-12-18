@@ -269,6 +269,32 @@ class ProviderPreparationRequest:
 ProviderPreparation = Callable[[ProviderPreparationRequest], Awaitable[PreparedTurn]]
 
 
+async def with_recorded(request: ProviderPreparationRequest) -> ProviderPreparationRequest:
+    """`request` with what the conversation its host continues recorded
+    (`Admission.recorded_identity`): its slot's binding, on the turn's own revision, provider
+    and profile, in a thread or a DM alike. A new one (no reuse, a hand-over, another
+    backend) records nothing and takes the place's values. An agent's turn and its pin read
+    it in `prepare_source`, once its refusals have passed."""
+    from daimon.core.skill_loading import recorded_identity
+    from mux.contracts.ids import ThreadRef
+    from mux.state.lease import Slot
+
+    admission, revision = request.admission, request.admission.backend_revision
+    recorded = None
+    if revision is not None and request.reuse_existing and request.transfer is None:
+        store = request.deps.state_store or mux_state.PostgresStateStore(request.deps.sessionmaker)
+        account = None if admission.shared_owner is not None else request.scope.account_id
+        thread = ThreadRef(channel=revision.channel, thread_id=request.thread_id)
+        binding = await store.get_binding(Slot(thread=thread, account_id=account))
+        if binding is not None and (
+            binding.config_revision,
+            binding.provider,
+            binding.profile,
+        ) == (revision.local, revision.backend, revision.profile):
+            recorded = recorded_identity(binding.native_refs)
+    return replace(request, admission=replace(admission, recorded_identity=recorded))
+
+
 def _admitted_profile(admission: Admission) -> str:
     return (
         admission.backend_revision.profile
@@ -1279,11 +1305,12 @@ async def bind_session_impl(
         request, runtimes = scope_channel_runtimes(request)
 
         async def _prepare_provider() -> PreparedTurn:
-            selected = request
             if admission.backend_revision_origin == "agent":
                 from daimon.core.turn.runtime_manifest import read_preparation_counterpart
 
                 selected = await read_preparation_counterpart(request)
+            else:
+                selected = await with_recorded(request)
             result = await prepare(selected)
             # Unattended execution must inspect actual provider tools, not the
             # source's Anthropic representation or a retained origin grant.

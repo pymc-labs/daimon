@@ -131,9 +131,9 @@ def test_the_loader_is_looked_for_only_by_the_values_a_session_uses(
 
     on, dynamic = admission("on"), admission(DYNAMIC)
     assert session_identity(on, None) is on.identity and not looked, "nothing Dynamic"
-    assert session_identity(dynamic, None, (("channel_skills", "on"),)).loads_skills is False
+    assert session_identity(dynamic, None, admission("on").identity).loads_skills is False
     assert not looked, "recorded On: not looked for"
-    kept = session_identity(on, None, (("channel_skills", DYNAMIC),))
+    kept = session_identity(on, None, dynamic.identity)
     channel = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_c", version="1")
     assert kept.loadable_skills((), (channel,), frozenset()) == (channel,), "still loadable"
     assert kept == session_identity(dynamic, None), "as it was created: no replacement"
@@ -174,12 +174,16 @@ def test_packed_files_unpack_to_the_same_files() -> None:
 
 def test_a_provider_conversation_records_values_off_their_default_and_reads_none_as_on() -> None:
     """What a Gemini or OpenAI conversation started with is kept until /new: one at all On
-    records nothing and reads back as all On; one with a value Off records it."""
+    records only that it carries the platform's skills and reads back as all On; one with a
+    value Off records it; one made before it carried them reads back as going without."""
+    carries = {skill_loading.CARRIES_REF: "1"}
     on = skill_loading.loader_refs(SessionIdentity({"channel_skills": "on"}), (), downloads=False)
-    assert on == {}, "every value at its default: the refs stay as they were"
-    assert skill_loading.recorded_identity(on) == (), "read as started with every value On"
-    off = SessionIdentity({"channel_skills": "off"})
+    assert on == carries, "every value at its default: only the platform's skills recorded"
+    assert skill_loading.recorded_identity(on) == SessionIdentity(), "read as every value On"
+    off = SessionIdentity({"platform_skills": "off"})
     refs = skill_loading.loader_refs(off, (), downloads=False)
-    assert skill_loading.recorded_identity(refs) == (("channel_skills", "off"),), "kept Off"
-    unread = SessionIdentity({"platform_skills": "off", "platform_prompt": "off"})
+    assert skill_loading.recorded_identity(refs) == off, "kept Off"
+    unread = SessionIdentity({"platform_prompt": "off"}, carries_platform=False)
     assert skill_loading.loader_refs(unread, (), downloads=False) == {}, "only what it reads"
+    before = skill_loading.recorded_identity({})
+    assert before == SessionIdentity(carries_platform=False), "made before: goes without"

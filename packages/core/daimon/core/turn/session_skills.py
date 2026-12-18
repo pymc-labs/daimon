@@ -706,10 +706,11 @@ class ChannelSkills:
 
 
 def session_channel_skills(request: ProviderPreparationRequest) -> ChannelSkills:
-    """The split for `request`'s conversation. A live one keeps the values it recorded
+    """The split for `request`'s conversation. A live one keeps what it recorded
     (`Admission.recorded_identity`); a new one (a fresh start, a hand-over) takes the place's.
     Only an agent's own template copy reaches the loader (`template_reaches_loader`) and
-    carries the agent's skills per conversation; elsewhere they are the provider agent's, On."""
+    carries the agent's and the platform's skills per conversation; elsewhere the agent's
+    are the provider agent's, On, and the platform's and capabilities' stay off."""
     from daimon.core.channel_skills import fit_attached
     from daimon.core.skill_loading import session_identity
     from daimon.core.turn.runtime_manifest import RuntimePlace, template_reaches_loader
@@ -719,14 +720,17 @@ def session_channel_skills(request: ProviderPreparationRequest) -> ChannelSkills
     identity = session_identity(
         admission, request.deps.mcp, admission.recorded_identity if keeps else None
     )
-    if identity.loads_skills or not identity.on("agent_skills"):
-        revision = admission.backend_revision
-        template = revision is not None and template_reaches_loader(
-            revision, RuntimePlace.of(request), request.deps.openai_project
-        )
-        identity = replace(identity, loads_skills=identity.loads_skills and template)
-        if not template:
-            identity = replace(identity, values={**identity.values, "agent_skills": "on"})
+    revision = admission.backend_revision
+    template = revision is not None and template_reaches_loader(
+        revision, RuntimePlace.of(request), request.deps.openai_project
+    )
+    identity = replace(
+        identity,
+        loads_skills=identity.loads_skills and template,
+        carries_platform=identity.carries_platform and template,
+    )
+    if not template:
+        identity = replace(identity, values={**identity.values, "agent_skills": "on"})
     ids = admission.platform_skill_ids
     fit = fit_attached(identity, admission)
     return ChannelSkills(

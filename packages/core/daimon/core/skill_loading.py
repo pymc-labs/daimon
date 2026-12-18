@@ -15,7 +15,7 @@ import json
 import re
 import tarfile
 from collections import OrderedDict
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -24,7 +24,8 @@ from typing import TYPE_CHECKING, Final
 import anthropic
 import jwt
 import structlog
-from daimon.core.features.registry import DYNAMIC, TEMPLATE_SKILL_KEYS
+from daimon.core.features.registry import DYNAMIC, SKILL_FEATURES
+from daimon.core.features.session_identity import SessionIdentity
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import download_skill_version, list_skill_versions
@@ -45,7 +46,6 @@ if TYPE_CHECKING:
     from anthropic.types.beta import BetaManagedAgentsAgent
     from daimon.core.config import McpSettings
     from daimon.core.features.model_input import SessionToolset
-    from daimon.core.features.session_identity import SessionIdentity
     from daimon.core.session_snapshot import MaSkill
     from daimon.core.stores.domain import TurnOriginRow
     from daimon.core.turn.admission import Admission
@@ -124,16 +124,16 @@ def place_reaches_loader(
 
 
 def session_identity(
-    admission: Admission,
-    mcp: McpSettings | None,
-    recorded: Collection[tuple[str, str]] | None = None,
+    admission: Admission, mcp: McpSettings | None, recorded: SessionIdentity | None = None
 ) -> SessionIdentity:
     """What a chat session for `admission` is built with, the loader included: created now,
-    or live with the values it `recorded` (`identity_features`). With nothing Dynamic in
-    those the loader is not looked for: `loader_reaches` reads every tool."""
+    or live with what it `recorded` (`identity_features`, `recorded_identity`). With nothing
+    Dynamic in those the loader is not looked for: `loader_reaches` reads every tool."""
     identity = admission.identity
     if recorded is not None:
-        identity = replace(identity, values=dict(recorded))
+        identity = replace(
+            identity, values=recorded.values, carries_platform=recorded.carries_platform
+        )
     if not identity.dynamic_skills and DYNAMIC not in identity.values.values():
         return identity
     return replace(identity, loads_skills=admission_reaches_loader(admission, mcp))
@@ -154,18 +154,22 @@ def admission_reaches_loader(admission: Admission, mcp: McpSettings | None) -> b
 IDENTITY_REF: Final = "identity_features"
 LOADABLE_REF: Final = "loadable_skills"
 SKILL_FILES_REF: Final = "skill_files"
-"""What a provider conversation with skills to load records in its binding's `native_refs`:
-its identity values, its loadable skills, and "1" where its sandbox can fetch their files."""
+CARRIES_REF: Final = "platform_skills"
+"""What a provider conversation records in its binding's `native_refs`: its identity values,
+its loadable skills, "1" where its sandbox can fetch their files, and "1" where it carries
+the platform's and capabilities' skills (`SessionIdentity.carries_platform`)."""
 
 
 def loader_refs(
     identity: SessionIdentity, loadable: Sequence[MaSkill], *, downloads: bool
 ) -> dict[str, str]:
-    """A provider conversation's `native_refs` for the loader: the values it reads
-    (`TEMPLATE_SKILL_KEYS`) when one is off its default or it has skills to load, so one
-    that records none started with each at its default (`recorded_identity`)."""
-    stored = [pair for pair in identity.stored() if pair[0] in TEMPLATE_SKILL_KEYS]
+    """A provider conversation's `native_refs` for its skills: the skill features' values
+    when one is off its default or it has skills to load, so one that records none started
+    with each at its default (`recorded_identity`)."""
+    stored = [pair for pair in identity.stored() if pair[0] in SKILL_FEATURES]
     refs = {IDENTITY_REF: json.dumps(stored)} if stored or loadable else {}
+    if identity.carries_platform:
+        refs[CARRIES_REF] = "1"
     if not loadable:
         return refs
     return {
@@ -175,11 +179,14 @@ def loader_refs(
     }
 
 
-def recorded_identity(native_refs: Mapping[str, str]) -> tuple[tuple[str, str], ...]:
-    """The identity values a provider conversation recorded (`loader_refs`). One that
-    recorded none, as every one made before them, started with each at its default (On)."""
+def recorded_identity(native_refs: Mapping[str, str]) -> SessionIdentity:
+    """What a provider conversation recorded (`loader_refs`). One that recorded no values, as
+    every one made before them, started with each at its default (On); one without
+    `CARRIES_REF` started without the platform's and capabilities' skills and keeps going
+    without them, so this change never replaces it."""
     raw = native_refs.get(IDENTITY_REF)
-    return () if raw is None else tuple((k, v) for k, v in json.loads(raw))
+    values = {} if raw is None else {k: v for k, v in json.loads(raw)}
+    return SessionIdentity(values, carries_platform=CARRIES_REF in native_refs)
 
 
 def loadable_digest(loadable: Sequence[MaSkill]) -> str:
