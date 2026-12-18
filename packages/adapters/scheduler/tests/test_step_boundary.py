@@ -33,10 +33,11 @@ from daimon.adapters.scheduler.main import (
     _run_one_tick_step,  # pyright: ignore[reportPrivateUsage]  # boundary behaviour test
     _sweep_github_app_tokens,  # pyright: ignore[reportPrivateUsage]  # boundary behaviour test
     _sweep_pending_files,  # pyright: ignore[reportPrivateUsage]  # boundary behaviour test
+    _sweep_write_proofs,  # pyright: ignore[reportPrivateUsage]  # boundary behaviour test
 )
 from daimon.adapters.scheduler.workflows import loops as workflow_loops
 from daimon.core.config import Settings
-from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.exc import PendingRollbackError, ProgrammingError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import SessionTransaction
@@ -312,14 +313,18 @@ async def test_scheduler_step_does_not_hide_other_errors(error: Exception) -> No
         await broken()
 
 
-async def test_proof_sweep_propagates_sql_bugs(db_session_factory):
-    with patch.object(
-        scheduler_main,
-        "database_clock",
-        AsyncMock(side_effect=ProgrammingError("SELECT", None, Exception("bug"))),
+async def test_proof_sweep_propagates_programming_errors(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    with (
+        patch.object(
+            scheduler_main,
+            "database_clock",
+            AsyncMock(side_effect=ProgrammingError("SELECT", None, Exception("bug"))),
+        ),
+        pytest.raises(ProgrammingError, match="bug"),
     ):
-        with pytest.raises(ProgrammingError, match="bug"):
-            await scheduler_main._sweep_write_proofs(db_session_factory, MagicMock())
+        await _sweep_write_proofs(db_session_factory, MagicMock())
 
 
 @pytest.mark.parametrize("step", ["tokens", "mapped", "mcp", "close"])
@@ -413,13 +418,13 @@ async def test_a_failing_step_does_not_stop_the_next_tick() -> None:
     assert ticks == 3
 
 
-async def test_run_one_tick_step_logs_a_database_error_at_commit(
+async def test_run_one_tick_step_contains_a_failed_transaction_at_commit(
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     """`run_one_tick` opens its transaction outside its own catches."""
 
     def commit_fails(self: SessionTransaction, *args: object, **kwargs: object) -> None:
-        raise OperationalError("COMMIT", {}, Exception("connection lost"))
+        raise PendingRollbackError("sample transaction needs a rollback")
 
     with (
         patch.object(SessionTransaction, "commit", commit_fails),

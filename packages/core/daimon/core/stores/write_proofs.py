@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from asyncio import timeout
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -10,13 +11,16 @@ from typing import assert_never
 from uuid import UUID
 
 import structlog
-from asyncio import timeout
-from anthropic import AsyncAnthropic, AnthropicError
-from daimon.core._models import SelfHostedAgentRecord as A, SelfHostedResourceOperation as Op
-from daimon.core._models import NeutralAgentRevision as N, WriteProof
+from anthropic import AnthropicError, AsyncAnthropic
+from daimon.core._models import (
+    NeutralAgentRevision,
+    SelfHostedAgentRecord,
+    SelfHostedResourceOperation,
+    WriteProof,
+)
 from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic
-from mux.errors import ProviderError
 from daimon.core.db_transient import database_failure_passes
+from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.door_approval import Decision, decision_id, proof_id, run_id
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
 from daimon.core.ma_identity import derive_agent_uuid
@@ -42,7 +46,7 @@ from daimon.core.stores.identity import lock_platform_principal
 from daimon.core.stores.mux_erasure import fence_writers
 from daimon.core.stores.mux_state import Clock, database_clock
 from daimon_door import strict_json
-from mux.errors import ScopeViolation
+from mux.errors import ProviderError, ScopeViolation
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import ColumnElement, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -418,46 +422,66 @@ async def _compare(
 
 
 class _UnknownAgent(Exception):
-    pass
+    """The provider lookup could not establish whether an agent exists."""
 
 
 async def _live_agent(
-    session: AsyncSession, tenant: UUID, s: Subject, client: AsyncAnthropic | None
+    session: AsyncSession, tenant: UUID, subject: Subject, client: AsyncAnthropic | None
 ) -> bool:
-    from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
+    """Resolve the approval's agent, holding a share lock on a live owned record."""
 
-    def matches(native: str) -> bool:
-        return derive_agent_uuid(tenant_id=tenant, ma_agent_id=native) == s.agent_id
+    def matches(native_id: str) -> bool:
+        return derive_agent_uuid(tenant_id=tenant, ma_agent_id=native_id) == subject.agent_id
 
-    for native in await session.scalars(select(A.id).where(A.tenant_id == tenant)):
-        if matches(native):
+    owned_ids = await session.scalars(
+        select(SelfHostedAgentRecord.id).where(SelfHostedAgentRecord.tenant_id == tenant)
+    )
+    for owned_id in owned_ids:
+        if matches(owned_id):
             return (
                 await session.scalar(
-                    select(A.id)
-                    .where(A.tenant_id == tenant, A.id == native, A.archived_at.is_(None))
+                    select(SelfHostedAgentRecord.id)
+                    .where(
+                        SelfHostedAgentRecord.tenant_id == tenant,
+                        SelfHostedAgentRecord.id == owned_id,
+                        SelfHostedAgentRecord.archived_at.is_(None),
+                    )
                     .with_for_update(read=True)
                 )
                 is not None
             )
-    deleted = select(Op.result["ref"]["id"].as_string()).where(
-        Op.tenant_id == tenant, Op.kind == "agent", Op.action == "delete"
+    deleted_ids = select(SelfHostedResourceOperation.result["ref"]["id"].as_string()).where(
+        SelfHostedResourceOperation.tenant_id == tenant,
+        SelfHostedResourceOperation.kind == "agent",
+        SelfHostedResourceOperation.action == "delete",
     )
-    if any(matches(key) for key in await session.scalars(deleted)):
+    if any(matches(deleted_id) for deleted_id in await session.scalars(deleted_ids)):
         return False
-    keys = (N.provider, N.account_scope_id, N.catalog_id)
-    latest = (
-        select(N.agent)
-        .where(N.tenant_id == tenant, N.account_id == s.account_id)
-        .distinct(*keys)
-        .order_by(*keys, N.local_revision.desc())
+    catalog_key = (
+        NeutralAgentRevision.provider,
+        NeutralAgentRevision.account_scope_id,
+        NeutralAgentRevision.catalog_id,
     )
-    for data in await session.scalars(latest):
-        if matches(data["ref"]["id"]):
-            return bool(data["lifecycle"] == "active" and data.get("archived_at") is None)
+    latest_agents = (
+        select(NeutralAgentRevision.agent)
+        .where(
+            NeutralAgentRevision.tenant_id == tenant,
+            NeutralAgentRevision.account_id == subject.account_id,
+        )
+        .distinct(*catalog_key)
+        .order_by(*catalog_key, NeutralAgentRevision.local_revision.desc())
+    )
+    for catalog_agent in await session.scalars(latest_agents):
+        if matches(catalog_agent["ref"]["id"]):
+            return bool(
+                catalog_agent["lifecycle"] == "active" and catalog_agent.get("archived_at") is None
+            )
     try:
         require_anthropic(client)
         async with timeout(2):
-            agent = await find_agent_by_derived_uuid(client, tenant_id=tenant, agent_id=s.agent_id)
+            agent = await find_agent_by_derived_uuid(
+                client, tenant_id=tenant, agent_id=subject.agent_id
+            )
         return agent is not None and agent.archived_at is None
     except (AnthropicDisabled, AnthropicError, ProviderError, ScopeViolation, OSError) as exc:
         raise _UnknownAgent from exc
@@ -522,7 +546,8 @@ async def apply(
         else None
     )
     if isinstance(event, Claim) and any(
-        r.status == "approved" and _subject(r) == event.subject for r in rows
+        candidate.status == "approved" and _subject(candidate) == event.subject
+        for candidate in rows
     ):
         try:
             if not await _live_agent(session, tenant, event.subject, event.client):
@@ -1041,7 +1066,7 @@ async def sweep(
     clock: Clock = database_clock,
     client: AsyncAnthropic | None = None,
 ) -> int:
-    """Refresh unused approvals and settle abandoned claims. Return the number skipped."""
+    """Retire or expire unused approvals and settle abandoned claims. Return skips."""
     from daimon.core.turn.errors import SessionBusyError
 
     skipped = 0

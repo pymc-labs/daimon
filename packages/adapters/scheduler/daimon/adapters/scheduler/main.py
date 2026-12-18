@@ -559,6 +559,7 @@ async def _sweep_pending_carry_overs(sm: async_sessionmaker[AsyncSession]) -> No
 
 
 async def _sweep_write_proofs(sm: async_sessionmaker[AsyncSession], client: AsyncAnthropic) -> bool:
+    """Report whether recovery finished so a single-pass run can signal skips."""
     skipped = await write_proofs.sweep(sm, clock=database_clock, client=client)
     if skipped:
         log.warning("scheduler.write_proof_sweep_incomplete", skipped=skipped)

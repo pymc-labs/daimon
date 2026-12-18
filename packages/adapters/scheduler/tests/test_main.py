@@ -5264,16 +5264,17 @@ async def test_pending_expires_without_waiter(
                 "other": principal.tenant_id,
             },
         )
-        from daimon.core._models import SelfHostedAgentRecord
-
-        session.add(
-            SelfHostedAgentRecord(
-                id="dm_agent_live", tenant_id=principal.tenant_id, name="live", spec={}, revision=1
-            )
+        agent_id = "dm_agent_live"
+        await session.execute(
+            text("""
+                INSERT INTO selfhosted_agents (id, tenant_id, name, spec, revision)
+                VALUES (:id, :tenant, 'live', '{}', 1)
+            """),
+            {"id": agent_id, "tenant": principal.tenant_id},
         )
         await session.execute(
             text("UPDATE write_proofs SET agent_id=:id WHERE decision_id='peer'"),
-            {"id": derive_agent_uuid(tenant_id=principal.tenant_id, ma_agent_id="dm_agent_live")},
+            {"id": derive_agent_uuid(tenant_id=principal.tenant_id, ma_agent_id=agent_id)},
         )
 
     transport_calls: list[httpx.Request] = []
@@ -5297,14 +5298,14 @@ async def test_pending_expires_without_waiter(
 
     monkeypatch.setenv("DAIMON_SCHEDULER__TICK_INTERVAL_S", "0.01")
     monkeypatch.setattr(scheduler, "_TICK_LOG_INTERVAL_S", 0.0)
-    passes = 0
-    target = 2 if failure == "candidate-refused" else 1
+    housekeeping_passes = 0
+    expected_passes = 2 if failure == "candidate-refused" else 1
 
     def stop_after_housekeeping(_logger, _method, event):
-        nonlocal passes
+        nonlocal housekeeping_passes
         if not once and event.get("event") == "scheduler.housekeeping_completed":
-            passes += 1
-            if passes == target:
+            housekeeping_passes += 1
+            if housekeeping_passes == expected_passes:
                 stop_handlers[signal.SIGTERM]()
         return event
 
@@ -5322,7 +5323,7 @@ async def test_pending_expires_without_waiter(
                 )
     finally:
         event.remove(engine.sync_engine, "checkout", checkout)
-    assert passes == (0 if once else target)
+    assert housekeeping_passes == (0 if once else expected_passes)
     assert refused is failure.endswith("-refused")
     assert transport_calls == []
     async with sm() as session:
