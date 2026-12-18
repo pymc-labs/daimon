@@ -11,9 +11,10 @@ import asyncio
 import datetime as dt
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, Literal, cast
 from urllib.parse import parse_qs
 
@@ -77,6 +78,7 @@ from daimon.core.turn.approvals import (
 )
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.wire import compare_wire, recorded_transport
 from fastmcp.server.auth.auth import AccessToken, TokenVerifier
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec, MCPConnection, ToolSpec
@@ -96,6 +98,14 @@ _USER = "user-1"
 _MA_AGENT = "agent_x"
 _MESSAGE = "msg-1"
 _KEY = "notes"
+_UPSTREAM_WIRE = [
+    json.loads(line)
+    for line in Path(__file__).with_name("connector_relay_wire.jsonl").read_text().splitlines()
+]
+_CALL_WIRE = [
+    json.loads(line)
+    for line in Path(__file__).with_name("connector_relay_call_wire.jsonl").read_text().splitlines()
+]
 
 
 def _settings(**features: str) -> Settings:
@@ -127,9 +137,12 @@ class Upstream:
     lists: int = 0
     calls: list[str] = field(default_factory=list[str])
     tokens: set[str] = field(default_factory=set[str])
+    raw_requests: list[httpx.Request] = field(default_factory=list[httpx.Request])
+    expected_wire: Iterator[dict[str, object]] | None = None
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.tokens.add(request.headers.get("authorization", ""))
+        self.raw_requests.append(request)
         message = json.loads(request.content)
         method, rid = message["method"], message.get("id")
         if rid is None:
@@ -148,7 +161,11 @@ class Upstream:
             url,
             token,
             resolve=_public,
-            transport=httpx.MockTransport(self.handle),
+            transport=(
+                recorded_transport(self.handle, self.expected_wire)
+                if self.expected_wire is not None
+                else httpx.MockTransport(self.handle)
+            ),
             limits=INTERACTIVE_LIMITS,
         )
 
@@ -457,6 +474,7 @@ async def test_upstream_refuses_private_addresses_and_redirects() -> None:
 
 async def test_tools_list_is_cached_until_the_token_changes(rig: Rig) -> None:
     """A second list reads the cache; a rotated token lists upstream again."""
+    rig.upstream.expected_wire = iter(_UPSTREAM_WIRE)
     relay = rig.relay()
     first = _result(await rig.send("tools/list", relay=relay))
     await rig.send("tools/list", relay=relay)
@@ -468,6 +486,9 @@ async def test_tools_list_is_cached_until_the_token_changes(rig: Rig) -> None:
     assert rig.upstream.tokens == {"Bearer person-token", "Bearer rotated"}, (
         "the connector sees the person's token, never the turn credential"
     )
+    assert len(rig.upstream.raw_requests) == len(_UPSTREAM_WIRE)
+    for sent, recorded in zip(rig.upstream.raw_requests, _UPSTREAM_WIRE, strict=True):
+        compare_wire(sent, recorded)
 
 
 async def test_an_unknown_tool_lists_once_more_then_refuses(rig: Rig) -> None:
@@ -749,10 +770,14 @@ def _harness(rig: Rig, **changes: Any) -> dict[str, Any]:
 
 async def test_a_self_hosted_harness_runs_its_own_asks_without_a_card(rig: Rig) -> None:
     """The harness asked in-process before the call: Daimon runs it, posts no card."""
+    rig.upstream.expected_wire = iter(_CALL_WIRE)
     result = _result(
         await rig.send("tools/call", {"name": "write", "arguments": {}}, claims=_harness(rig))
     )
     assert _text(result) == "done" and rig.upstream.calls == ["write"], f"ran: {result}"
+    assert len(rig.upstream.raw_requests) == len(_CALL_WIRE)
+    for sent, recorded in zip(rig.upstream.raw_requests, _CALL_WIRE, strict=True):
+        compare_wire(sent, recorded)
     assert await _cards(rig) == [] and rig.posted == [], "no card for a harness ask"
     confirmed = _harness(rig, confirmed_call=str(uuid.uuid4()))
     assert (await rig.send("tools/list", claims=confirmed)).status_code == 403, "no pressed call"

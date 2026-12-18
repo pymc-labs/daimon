@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -14,14 +15,20 @@ import anthropic
 import httpx
 import pytest
 from daimon.core.mcp_tool_call import CallFailure, McpCallError
+from daimon.core.mcp_tool_call import mcp_tool_session as real_mcp_tool_session
 from daimon.core.own_tools import RETRY_HINT
 from daimon.core.tool_safety import ResolvedAgentToolRule, ToolCall, ToolSafetyPolicy
 from daimon.core.turn.approvals import RuleLookup
 from daimon.core.workflows import tool_client
 from daimon.core.workflows.action_step import NotClaimed, ToolFailed
 from daimon.core.workflows.tool_client import McpToolClient, failure_text
+from daimon.testing.wire import compare_wire, recorded_transport
 
 URL = "https://mcp.example.com/mcp"
+CALL_WIRE = [
+    json.loads(line)
+    for line in Path(__file__).with_name("workflow_tool_wire.jsonl").read_text().splitlines()
+]
 KINDS = (*get_args(CallFailure), "unavailable")
 ROOT = Path(__file__).resolve().parents[4]
 #: Each sentence of the sign-in hint that says what works, and the test that backs it.
@@ -195,6 +202,40 @@ async def test_a_call_signs_in_with_the_agents_own_credential(
     client = _client(monkeypatch, token="agent-token", seen=seen)
     result = await client.call(WORK, URL, "notion-get-self", {})
     assert (result, seen) == ("ok", ["agent-token", "tools/call"]), seen
+
+
+async def test_an_agents_tool_call_keeps_its_complete_upstream_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The existing agent credential reaches a real MCP session's outgoing requests."""
+    client = _client(monkeypatch, token="agent-token")
+    requests: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        message = json.loads(request.content)
+        if message["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        result: dict[str, Any] = (
+            {"protocolVersion": "2025-06-18", "capabilities": {}}
+            if message["method"] == "initialize"
+            else {"content": [{"type": "text", "text": "ok"}]}
+        )
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+    async def public(_host: str, _port: int) -> str:
+        return "93.184.216.34"
+
+    def session(url: str, token: str | None, **kwargs: Any) -> Any:
+        return real_mcp_tool_session(
+            url, token, resolve=public, transport=recorded_transport(upstream, CALL_WIRE), **kwargs
+        )
+
+    monkeypatch.setattr(tool_client, "mcp_tool_session", session)
+    assert await client.call(WORK, URL, "notion-get-self", {}) == "ok"
+    assert len(requests) == len(CALL_WIRE)
+    for sent, recorded in zip(requests, CALL_WIRE, strict=True):
+        compare_wire(sent, recorded)
 
 
 @pytest.mark.parametrize(

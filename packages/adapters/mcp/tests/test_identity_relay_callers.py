@@ -24,7 +24,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from pathlib import Path
-from typing import cast
+from typing import cast, get_args
 from unittest.mock import patch
 
 import httpx
@@ -33,25 +33,54 @@ import pytest
 import structlog
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from daimon.adapters.mcp import identity_relay as relay_module
-from daimon.adapters.mcp.identity_relay import TurnWait
+from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
+from daimon.adapters.mcp.identity_relay import TurnWait, _relay_reads
+from daimon.core.agent_chat_requester import EarlierTurn, record_driver
 from daimon.core.audience_facts import RoomFacts
+from daimon.core.caller import (
+    AgentChat,
+    AuthenticatedSource,
+    Chat,
+    FallbackTurn,
+    FollowUp,
+    FollowUpReason,
+    LateDriver,
+    LateStep,
+    LegacyAttribution,
+    LegacyOnly,
+    Pending,
+    RoutineFire,
+    SessionTurn,
+    Unknown,
+    WatchReport,
+    WatchReportReason,
+    plain_claims,
+    requester,
+    turn_of,
+    verify,
+)
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.lead_intake_execution import lane_grant
 from daimon.core.mcp_identity import (
+    RELAY_CLAIM,
     IdentityClaims,
     IdentitySigner,
     RelayBinding,
     SigningKey,
     caller_claims,
     generate_signing_key,
+    parse_relay_claim,
+    read_request_body,
     routine_destination_key,
 )
 from daimon.core.stores import lead_intake, watches
 from daimon.core.stores.audience_facts import StoredRoom
-from daimon.core.stores.domain import Role, helper_thread_key
+from daimon.core.stores.domain import ContinuationReason, Role, TurnOriginRow, helper_thread_key
 from daimon.core.stores.routines import get_routine
+from daimon.core.stores.session_settle_state import SessionProvenance
 from daimon.core.stores.turn_origins import bind_origin_session, create_origin
 from daimon.testing.db import statements
+from daimon.testing.wire import compare_wire
 from pydantic import SecretStr
 from sqlalchemy import event
 from sqlalchemy import text as sql_text
@@ -64,13 +93,13 @@ from .test_identity_relay import (
     BEARER_KEY,
     BEARER_SERVER,
     OWNER,
+    SECRET,
     SERVER,
     SLOW,
     WAKE_SERVER,
     _agent_chat,
     _chat_session,
     _dm_fire,
-    _identity,
     _Listing,
     _owner,
     _Person,
@@ -377,28 +406,36 @@ _WIRE = {
         for line in (Path(__file__).with_name("identity_relay_wire.jsonl")).read_text().splitlines()
     )
 }
-
-
-def _compare_wire(request: httpx.Request, response: httpx.Response, case: str) -> None:
-    """Compare the complete exchange to bytes captured from the existing route."""
-    expected = _WIRE[case]
-    assert request.method == expected["method"], case
-    assert str(request.url) == expected["url"], case
-    assert request.headers.raw == [
-        (name.encode("latin1"), value.encode("latin1")) for name, value in expected["headers"]
-    ], f"{case}: ordered request headers changed"
-    assert request.content == expected["body"].encode("latin1"), f"{case}: body changed"
-    assert response.status_code == expected["status"], case
-    assert response.headers.raw == [
-        (name.encode("latin1"), value.encode("latin1"))
-        for name, value in expected["answer_headers"]
-    ], f"{case}: ordered response headers changed"
-    assert response.content == b"".join(
-        chunk.encode("latin1") for chunk in expected["answer_chunks"]
-    ), case
+_METHOD_WIRE = {
+    record["case"]: record
+    for record in (
+        json.loads(line)
+        for line in Path(__file__)
+        .with_name("identity_relay_methods_wire.jsonl")
+        .read_text()
+        .splitlines()
+    )
+}
+_SPECIAL_WIRE = {
+    record["case"]: record
+    for record in (
+        json.loads(line)
+        for line in Path(__file__)
+        .with_name("identity_relay_special_wire.jsonl")
+        .read_text()
+        .splitlines()
+    )
+}
 
 
 _SQL = json.loads(Path(__file__).with_name("identity_relay_sql.json").read_text())
+_WATCH_ROW = json.loads(Path(__file__).with_name("identity_relay_watch_row.json").read_text())
+_WATCH_ROW_GRANTLESS = json.loads(
+    Path(__file__).with_name("identity_relay_watch_row_grantless.json").read_text()
+)
+_WATCH_ROW_ENDED = json.loads(
+    Path(__file__).with_name("identity_relay_watch_row_ended.json").read_text()
+)
 
 
 async def _send(
@@ -434,6 +471,7 @@ async def _send(
             sessions=signed.sessions if signed else None,  # type: ignore[arg-type]
             signer=signed.signer(key) if signed else _PinnedSigner(key),
             beside=beside,
+            expected_wire=[_WIRE[wire_case]],
         ) as client:  # fmt: skip
             response = await client.post(
                 "/mcp-identity/tools",
@@ -451,18 +489,48 @@ async def _send(
     assert seen == [_SQL["statements"][number] for number in _SQL["cases"][wire_case]], (
         f"{wire_case}: database statement order or writes changed"
     )
-    if server.wake_tools and check_watch_count:
+    if server.wake_tools and (check_watch_count or wire_case.startswith("wake:person's turn:")):
         async with factory() as db:
-            watch_ids = (
-                (await db.execute(sql_text("SELECT id FROM watches WHERE source = 'callback'")))
-                .scalars()
+            watch_rows = (
+                (
+                    await db.execute(
+                        sql_text(
+                            "SELECT to_jsonb(watches) - 'created_at' AS row "
+                            "FROM watches WHERE source = 'callback'"
+                        )
+                    )
+                )
+                .mappings()
                 .all()
             )
-        if wake_expected:
-            assert len(watch_ids) == 1, "one wake watch is made"
+        if wake_expected or wire_case.startswith("wake:person's turn:"):
+            expected_row = (
+                _WATCH_ROW_GRANTLESS
+                if "[turn with no grant-" in wire_case
+                else _WATCH_ROW_ENDED
+                if wire_case.startswith("wake:person's turn:")
+                else _WATCH_ROW
+            )
+            async with factory() as db:
+                capabilities = (
+                    (
+                        await db.execute(
+                            sql_text(
+                                "SELECT to_jsonb(watch_capabilities) AS row FROM watch_capabilities"
+                            )
+                        )
+                    )
+                    .mappings()
+                    .all()
+                )
+            observed_row = {
+                "watch": [row["row"] for row in watch_rows],
+                "capabilities": [row["row"] for row in capabilities],
+            }
+            assert observed_row == expected_row, "the wake write's stored values changed"
         else:
-            assert watch_ids == [], "no other caller receives a wake link"
-    _compare_wire(sent, response, wire_case)
+            assert watch_rows == [], "no other caller receives a wake link"
+    compare_wire(sent, _WIRE[wire_case], response=response)
     body = json.loads(sent.content)
     meta = body["params"].pop("_meta", {})
     if server.wake_tools:
@@ -482,107 +550,6 @@ async def _send(
     assert isinstance(jti, str) and len(jti) == 32, "every token has its own id"
     return _Sent(response.status_code, claims, meta)
 
-
-def _thread(channel: str, parent: str) -> dict[str, object]:
-    return {"place_type": "thread", "channel_id": channel, "parent_channel_id": parent}
-
-
-_CHANNEL_1: dict[str, object] = {
-    "place_type": "channel",
-    "channel_id": "chan-1",
-    "parent_channel_id": None,
-}
-_UNOPENED_DM: dict[str, object] = {
-    "place_type": "dm",
-    "channel_id": None,
-    "parent_channel_id": None,
-}
-_PERSON: dict[str, object] = {
-    "sub": "discord:user-1",
-    "channel": "chan-1",
-    "msg": "msg-chan-1",
-    "room": "team",
-}
-
-#: What each caller signs beyond `_base` on every signed server, recorded with every former
-#: claim setting on, and the requester fields a stamping server forwards. A routine's run
-#: also signs its id and revision; only the channel routine has a name.
-_EXPECTED: dict[str, tuple[dict[str, object], dict[str, object], bool]] = {
-    "person's turn": (
-        {**_PERSON, "wake": "turn"},
-        {"requester_platform_user_id": "user-1", "requester_kind": "person",
-         "requester_conversation": _CHANNEL_1},
-        False,
-    ),
-    "turn with no grant": (
-        _PERSON,
-        {"requester_platform_user_id": "user-1", "requester_kind": "person",
-         "requester_conversation": _CHANNEL_1},
-        False,
-    ),
-    "helper's turn": (
-        {"sub": "discord:user-1", "channel": "chan-1", "room": "team"},
-        {"requester_platform_user_id": "user-1", "requester_kind": "person",
-         "requester_conversation": _CHANNEL_1},
-        False,
-    ),
-    "helper's turn in a DM": (
-        {"sub": "discord:user-1", "channel": DM_CHANNEL, "room": "dm"},
-        {"requester_platform_user_id": "user-1", "requester_kind": "person",
-         "requester_conversation": {**_UNOPENED_DM, "channel_id": DM_CHANNEL}},
-        False,
-    ),
-    "timer": (
-        {"channel": TIMER_THREAD, "room": "narrow", "wake": "timer"},
-        {"requester_platform_user_id": "user-1", "requester_kind": "routine",
-         "requester_conversation": _thread(TIMER_THREAD, "chan-1")},
-        False,
-    ),
-    "watch firing in its own thread": (
-        {"channel": TIMER_THREAD, "room": "narrow", "wake": "watch_fired"},
-        {"requester_platform_user_id": "user-1", "requester_kind": "routine",
-         "requester_conversation": _thread(TIMER_THREAD, "chan-1")},
-        False,
-    ),
-    "watch report in its new thread": (
-        {"channel": NEW_THREAD, "room": "narrow", "wake": "watch_report"},
-        {"requester_platform_user_id": "user-1", "requester_kind": "routine",
-         "requester_conversation": _thread(NEW_THREAD, REPORT_PARENT)},
-        False,
-    ),
-    "watch report in its owner's DM": (
-        {"sub": "discord:user-1", "channel": "555", "room": "dm", "wake": "watch_report"},
-        {"requester_platform_user_id": "user-1", "requester_kind": "routine",
-         "requester_conversation": _UNOPENED_DM},
-        False,
-    ),
-    "channel routine": (
-        {"agent_name": "Agent A", "channel": "chan-1", "room": "team",
-         "owner": "discord:user-1", "routine_name": "Digest"},
-        {"requester_platform_user_id": "user-1", "requester_kind": "routine",
-         "requester_conversation": _CHANNEL_1},
-        True,
-    ),
-    "DM routine": (
-        {"sub": f"discord:{OWNER}", "channel": "555", "room": "dm"},
-        {"requester_platform_user_id": OWNER, "requester_kind": "routine",
-         "requester_conversation": _UNOPENED_DM},
-        True,
-    ),
-    "agent chat": ({"agent_name": "Agent A", "sub": "discord:user-1", "chat": "agent"}, {}, False),
-    "agent chat in a channel": ({"agent_name": "Agent A"}, {}, False),
-}  # fmt: skip
-#: What a caller signs once the run or turn it named has ended, unchanged by the removal of
-#: the claim settings: what its turn's own record names (the table's fallback rows), or for
-#: a channel routine with no turn, nobody. A DM routine's or DM report's turn records no
-#: channel, so it names only the owner as `sub`, with no routine or reason.
-_ENDED: dict[str, dict[str, object]] = {
-    "person's turn": _PERSON,
-    "timer": {"sub": "discord:user-1", "channel": TIMER_THREAD, "room": "narrow"},
-    "watch report in its owner's DM": {"sub": "discord:user-1"},
-    "channel routine": {"agent_name": "Agent A"},
-    "DM routine": {"sub": f"discord:{OWNER}"},
-}
 
 _END_UPDATES = {
     "channel routine": "UPDATE lead_intake_executions SET expires_at = :at",
@@ -692,7 +659,7 @@ async def test_execution_expiring_during_lookup_matches_before(
 ) -> None:
     """The relay reads its clock before it looks anything up; a routine's fire is judged at
     the time its row is read. A fire that ends in between signs no routine claim: the call
-    signs what is left (`_ENDED`)."""
+    signs the recorded fallback claims."""
     factory = db_session_factory
     built = await _world(factory, journey)
     read = _FIXED_NOW
@@ -723,7 +690,7 @@ async def test_wake_expiring_during_session_lookup_matches_before(
 ) -> None:
     """The look for the session's turn reads the clock once; every check after it reads it
     again. A person's turn or a wake's lease that ends in between signs no wake: the call
-    signs what is left (`_ENDED`)."""
+    signs the recorded fallback claims."""
     factory = db_session_factory
     built = await _world(factory, journey)
     monkeypatch.setenv("DAIMON_WATCHES__CALLBACK_BASE_URL", "https://hooks.example.com")
@@ -762,6 +729,11 @@ async def test_legacy_requester_stamp_rereads_the_routine(
         wire_case="routine:late requester stamp",
     )
     assert sent == _recorded_sent("routine:late requester stamp"), "late stamp bytes changed"
+    async with factory() as db:
+        destinations = (
+            (await db.execute(sql_text("SELECT destination_id FROM routines"))).scalars().all()
+        )
+    assert destinations == ["chan-2"], "the late write's stored destination changed"
 
 
 def _signing_table() -> dict[str, dict[str, str | None]]:
@@ -816,12 +788,28 @@ def test_the_signing_table_is_what_each_journey_signs() -> None:
     """The docstring's table is read, not copied: each journey's recorded claims, live and
     ended, are its row's, and every row is a journey's or named with the test that sends it."""
     table = _signing_table()
+    live = "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference"
     cases = [
-        (journey, _ROWS[journey], claims | ({"routine": "<id>"} if routine else {}))
-        for journey, (claims, _, routine) in _EXPECTED.items()
-    ] + [(f"{journey}, ended", _ENDED_ROWS[journey], claims) for journey, claims in _ENDED.items()]
+        (journey, row, _WIRE[f"{live}[{journey}-signed, stamping the requester]"]["sent_claims"])
+        for journey, row in _ROWS.items()
+    ] + [
+        (
+            f"{journey}, ended",
+            row,
+            _WIRE[
+                f"wake:{journey}:{ALL.name}:{ALL.auth}:{ALL.requester_meta}:{ALL.wake_tools}:ended"
+                if journey in ("person's turn", "timer", "watch report in its owner's DM")
+                else f"routine:{journey}:{ALL.name}:{ALL.auth}:{ALL.requester_meta}:{ALL.wake_tools}:ended"
+            ]["sent_claims"],
+        )
+        for journey, row in _ENDED_ROWS.items()
+    ]
     for case, row, claims in cases:
-        signed = {name: value for name, value in claims.items() if name not in _BESIDE_THE_TABLE}
+        signed = {
+            name: value
+            for name, value in claims.items()
+            if name not in _BESIDE_THE_TABLE | {"iss", "aud", "iat", "exp", "jti", "agent", "ws"}
+        }
         fixed = {name: value for name, value in table[row].items() if value is not None}
         assert (signed.keys(), {name: signed.get(name) for name in fixed}) == (
             table[row].keys(),
@@ -863,6 +851,141 @@ async def test_signed_identity_is_independent_of_other_server_entries(
         for deployment, others in _BESIDE.items()
     }
     assert sent == dict.fromkeys(_BESIDE, reference), journey
+
+
+@pytest.mark.parametrize("case", ["delayed", "foreign", "old credential"])
+async def test_existing_special_calls_keep_their_complete_exchange(
+    db_session_factory: Sessions,
+    fixed_row_ids: None,
+    case: str,
+) -> None:
+    """An ended turn, foreign sender and the former agent-only binding remain distinct."""
+    person = await _person(db_session_factory)
+    if case == "old credential":
+        token = await _token(db_session_factory, person, RelayBinding("Agent A"))
+    else:
+        token, _ = await _chat_session(
+            db_session_factory, person, "thread-1", grant="g-1", foreign=case == "foreign"
+        )
+        if case == "delayed":
+            async with db_session_factory() as db, db.begin():
+                await db.execute(sql_text("UPDATE turn_origins SET chat_session_id = NULL"))
+    upstream = _WireUpstream()
+    async with _relay(
+        db_session_factory,
+        upstream,
+        _PINNED_KEY,
+        ALL,
+        clock=lambda: _FIXED_NOW,
+        signer=_PinnedSigner(_PINNED_KEY),
+        expected_wire=[_SPECIAL_WIRE[case]],
+    ) as client:
+        response = await _post(client, token, _tool_call())
+    assert len(upstream.requests) == 1
+    compare_wire(upstream.requests[0], _SPECIAL_WIRE[case], response=response)
+
+
+async def test_malformed_outgoing_token_fails_the_record_before_receiver_parsing(
+    db_session_factory: Sessions,
+) -> None:
+    person = await _person(db_session_factory)
+    token = await _token(db_session_factory, person, RelayBinding("Agent A"))
+    upstream = _Listing(_PINNED_KEY)
+
+    class MalformedSigner(IdentitySigner):
+        def token(self, claims: IdentityClaims, *, now: dt.datetime) -> str:
+            return "malformed-outgoing-token"
+
+    async with _relay(
+        db_session_factory,
+        upstream,
+        _PINNED_KEY,
+        ALL,
+        clock=lambda: _FIXED_NOW,
+        signer=MalformedSigner(_PINNED_KEY),
+        expected_wire=[_SPECIAL_WIRE["old credential"]],
+    ) as client:
+        with pytest.raises(AssertionError, match="ordered request headers changed"):
+            await _post(client, token, _tool_call())
+    assert upstream.requests == [], "the receiver did not parse the malformed credential"
+
+
+class _MethodPages(_Upstream):
+    """Two listing pages, a resource and a notification on the existing relay route."""
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(request)
+        message = json.loads(request.content)
+        method = message["method"]
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "tools/list":
+            result: dict[str, object] = {
+                "tools": [{"name": "first"}]
+                if "cursor" not in message.get("params", {})
+                else [{"name": "second"}]
+            }
+            if "cursor" not in message.get("params", {}):
+                result["nextCursor"] = "page-2"
+        elif method == "resources/read":
+            result = {"contents": [{"uri": "memo://one", "text": "one"}]}
+        else:
+            result = {"protocolVersion": "2025-06-18", "capabilities": {}}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+
+_METHOD_BODIES = (
+    (
+        "initialize",
+        b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}',
+    ),
+    ("list first", b'{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'),
+    ("list second", b'{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{"cursor":"page-2"}}'),
+    (
+        "resource",
+        b'{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"memo://one"}}',
+    ),
+    ("notification", b'{"jsonrpc":"2.0","method":"notifications/initialized"}'),
+)
+
+
+@pytest.mark.parametrize("receiver", list(_SERVERS))
+async def test_other_methods_keep_their_complete_exchange(
+    db_session_factory: Sessions,
+    fixed_row_ids: None,
+    receiver: str,
+) -> None:
+    journey = await _persons_turn(db_session_factory)
+    server = _SERVERS[receiver]
+    upstream = _MethodPages()
+    with patch.object(uuid, "uuid4", return_value=uuid.UUID(hex=_PINNED_ID)):
+        async with _relay(
+            db_session_factory,
+            upstream,
+            _PINNED_KEY,
+            server,
+            bearers=_BEARERS,
+            clock=lambda: _FIXED_NOW,
+            signer=_PinnedSigner(_PINNED_KEY),
+            expected_wire=[_METHOD_WIRE[f"{receiver}:{name}"] for name, _ in _METHOD_BODIES],
+        ) as client:
+            responses = [
+                await client.post(
+                    "/mcp-identity/tools",
+                    content=body,
+                    headers={
+                        "Authorization": f"Bearer {journey.token}",
+                        "Accept": "application/json, text/event-stream",
+                        "Content-Type": "application/json",
+                        "MCP-Protocol-Version": "2025-06-18",
+                        "MCP-Session-ID": "caller-session-19",
+                    },
+                )
+                for _, body in _METHOD_BODIES
+            ]
+    assert len(upstream.requests) == len(responses) == len(_METHOD_BODIES)
+    for (name, _), sent, response in zip(_METHOD_BODIES, upstream.requests, responses, strict=True):
+        compare_wire(sent, _METHOD_WIRE[f"{receiver}:{name}"], response=response)
 
 
 class _Writes(_Upstream):
@@ -922,7 +1045,7 @@ _LISTED = {
 
 @pytest.mark.parametrize("turn", list(_LISTED))
 async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
-    committing_sessionmaker: Sessions, turn: str
+    committing_sessionmaker: Sessions, turn: str, fixed_row_ids: None
 ) -> None:
     """The provider lists a new session's tools as soon as the session exists, before its
     row and its turn's grant are written, and keeps that list. It waits for the turn and is
@@ -934,8 +1057,14 @@ async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
     mapping_id = uuid.uuid4()
     grant = "g-new" if turn == "a person's message" else "g-wake"
     token = await _token(factory, person, RelayBinding("Agent A", mapping_id, grant=grant))
-    key = generate_signing_key()
+    key = _PINNED_KEY
     upstream = _Listing(key)
+
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            return _FIXED_NOW
+
     looked = asyncio.Event()
     original = relay_module.session_turn
 
@@ -947,9 +1076,18 @@ async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
 
     with (
         patch.object(relay_module, "session_turn", observed),
+        patch.object(pyjwt.api_jwt, "datetime", Clock),
         structlog.testing.capture_logs() as logs,
     ):
-        async with _relay(factory, upstream, key, turn_wait=SLOW) as client:
+        async with _relay(
+            factory,
+            upstream,
+            key,
+            turn_wait=SLOW,
+            clock=lambda: _FIXED_NOW,
+            signer=_PinnedSigner(key),
+            expected_wire=[_SPECIAL_WIRE[f"pending:{turn}"]],
+        ) as client:
             listing = asyncio.create_task(_post(client, token, _LIST))
             await asyncio.wait_for(looked.wait(), 1)
             if turn == "a person's message":
@@ -958,11 +1096,19 @@ async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
                 await _continuation(factory, person, thread="thr-1", mapping_id=mapping_id)
             response = await listing
     assert response.status_code == 200, "answered once the turn holds the session"
+    assert len(upstream.requests) == 1, "exactly one pending listing reached the receiver"
+    compare_wire(upstream.requests[0], _SPECIAL_WIRE[f"pending:{turn}"], response=response)
     assert upstream.requests[0].content == (
         b'{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}'
     ), "a pending listing reaches the receiver with its original bytes"
     tools = [tool["name"] for tool in response.json()["result"]["tools"]]
-    signed = _identity(upstream.requests[0], key)
+    signed = pyjwt.decode(
+        upstream.requests[0].headers["authorization"].removeprefix("Bearer "),
+        key.public_key(),
+        algorithms=["EdDSA"],
+        audience=SERVER.audience,
+        options={"verify_exp": False},
+    )
     assert (tools, signed.get("msg"), signed.get("wake")) == (
         _LISTED[turn],
         *(("msg-thread-1", "turn") if turn == "a person's message" else (None, "timer")),
@@ -988,11 +1134,325 @@ async def test_a_turn_not_written_yet_is_looked_up_again_only_after_a_pause(
         return factory()
 
     wait = TurnWait(timeout_s=0.2, poll_initial_s=0.02, poll_max_s=0.02)
-    async with _relay(
-        factory, _Upstream(), generate_signing_key(), turn_wait=wait,
-        sessions=sessions,  # type: ignore[arg-type]
-    ) as client:  # fmt: skip
-        response = await _post(client, token, _LIST)
-    assert response.status_code == 503, "the turn never came: a retry"
+    upstream = _Upstream()
+    with structlog.testing.capture_logs() as logs:
+        async with _relay(
+            factory, upstream, generate_signing_key(), turn_wait=wait,
+            sessions=sessions,  # type: ignore[arg-type]
+        ) as client:  # fmt: skip
+            response = await _post(client, token, _LIST)
+    assert (response.status_code, response.headers.get("retry-after")) == (503, "5")
+    assert upstream.requests == [], "the pending list never reaches the receiver"
+    assert [line["reason"] for line in logs if line["event"] == "mcp_identity.relay_refused"] == [
+        "turn_not_bound"
+    ]
+    assert not any(line["event"] == "mcp_identity.turn_awaited" for line in logs)
     gaps = [later - earlier for earlier, later in zip(looked, looked[1:], strict=False)]
     assert len(looked) >= 3 and min(gaps) >= 0.015, f"a pause before each look again: {gaps}"
+
+
+@pytest.mark.parametrize("caller", ["workflow", "driver"])
+async def test_requester_reads_current_state_after_identity_is_signed(
+    db_session: AsyncSession, db_session_factory: Sessions, caller: str
+) -> None:
+    if caller == "workflow":
+        world, run_id, lane = await _workflow_running(db_session, {"at": "home"})
+        factory, person = world.sm, _workflow_person(world)
+        await _facts(factory, person, {"555": TEAM})
+        binding = RelayBinding(
+            "helper", workflow_run_id=run_id, execution=lane_grant(run_id, lane), owner=OWNER
+        )
+        change = "UPDATE workflow_runs SET status = 'succeeded'"
+        server = ALL
+    else:
+        factory = db_session_factory
+        person = await _person(factory)
+        binding = RelayBinding("Agent A", agent_chat="sesn_chat")
+        await _agent_chat(factory, person, signed_in=True)
+        change = "UPDATE usage_reconcile_progress SET agent_chat_signed_in = FALSE"
+        server = ALL.model_copy(update={"agent_chat_requester": True})
+    token = await _token(factory, person, binding)
+    signed = _AfterSigning(factory, change)
+    upstream = _Upstream()
+    bind = factory.kw["bind"]
+    engine = bind.engine if isinstance(bind, AsyncConnection) else bind
+    with statements(engine) as seen:
+        async with _relay(
+            factory, upstream, _PINNED_KEY, server,
+            sessions=signed.sessions,  # type: ignore[arg-type]
+            signer=signed.signer(_PINNED_KEY), clock=lambda: _FIXED_NOW,
+        ) as client:  # fmt: skip
+            response = await _post(client, token, _tool_call())
+    assert response.status_code == 200 and len(upstream.requests) == 1
+    claims = pyjwt.decode(
+        upstream.requests[0].headers["authorization"].removeprefix("Bearer "),
+        _PINNED_KEY.public_key(),
+        algorithms=["EdDSA"],
+        audience=server.audience,
+        options={"verify_exp": False},
+    )
+    if caller == "workflow":
+        assert claims["workflow"] == str(world.workflow_id) and claims["channel"] == "555"
+    else:
+        assert (claims["sub"], claims["chat"]) == ("discord:user-1", "agent")
+    assert json.loads(upstream.requests[0].content)["params"].get("_meta", {}) == {}
+    assert any("UPDATE" in statement for statement in seen), "the state changed after signing"
+    updated = next(index for index, statement in enumerate(seen) if "UPDATE" in statement)
+    assert any("SELECT" in statement for statement in seen[updated + 1 :]), (
+        "requester state was read again"
+    )
+
+
+def test_continuation_reasons_have_one_variant_each() -> None:
+    follow = set(get_args(FollowUpReason))
+    watch = set(get_args(WatchReportReason))
+    assert follow.isdisjoint(watch)
+    assert follow | watch == set(get_args(ContinuationReason))
+
+
+async def _direct_source(factory: Sessions, journey: _Journey) -> AuthenticatedSource:
+    access = await DaimonJWTVerifier(secret=SECRET, sessionmaker=factory).verify_token(
+        journey.token
+    )
+    assert access is not None
+    claims = access.claims
+    person = claims.get("platform_user_id")
+    workspace = claims.get("external_id")
+    return AuthenticatedSource(
+        tenant_id=journey.person.tenant_id,
+        account_id=journey.person.account_id,
+        agent_id=journey.person.agent_id,
+        binding=parse_relay_claim(claims[RELAY_CLAIM]),
+        platform=str(claims.get("platform") or ""),
+        workspace=workspace if isinstance(workspace, str) else None,
+        person=person if isinstance(person, str) else None,
+        foreign_home=False,
+        held_channel=lambda: None,
+    )
+
+
+async def _direct(
+    factory: Sessions,
+    journey: _Journey,
+    server: SignedIdentityServer = ALL,
+    *,
+    clock: Callable[[], dt.datetime] = lambda: _FIXED_NOW,
+):
+    source = await _direct_source(factory, journey)
+    parsed = read_request_body(_tool_call().encode())
+    reads = _relay_reads(source, factory, clock, TurnWait(timeout_s=0.05), server, None, parsed)
+    return await verify(
+        source, reads, server, public_url=None, post=True, listing=False, unreadable=False
+    )
+
+
+_DIRECT_VARIANTS = {
+    "person's turn": Chat,
+    "turn with no grant": FallbackTurn,
+    "helper's turn": FallbackTurn,
+    "helper's turn in a DM": FallbackTurn,
+    "timer": FollowUp,
+    "watch firing in its own thread": WatchReport,
+    "watch report in its new thread": WatchReport,
+    "watch report in its owner's DM": WatchReport,
+    "channel routine": RoutineFire,
+    "DM routine": RoutineFire,
+    "agent chat": AgentChat,
+    "agent chat in a channel": Unknown,
+}
+
+
+@pytest.mark.parametrize("journey", list(_DIRECT_VARIANTS))
+async def test_direct_caller_variant_projects_the_recorded_claims(
+    db_session_factory: Sessions, journey: str, fixed_row_ids: None
+) -> None:
+    built = await _world(db_session_factory, journey)
+    who = await _direct(db_session_factory, built)
+    assert type(who.origin) is _DIRECT_VARIANTS[journey]
+    assert (turn_of(who) is not None) == (
+        journey not in {"channel routine", "agent chat", "agent chat in a channel"}
+    )
+    case = (
+        "packages/adapters/mcp/tests/test_identity_relay_callers.py::"
+        "test_every_signed_server_matches_the_all_claims_reference"
+        f"[{journey}-signed, stamping the requester]"
+    )
+    assert plain_claims(who, ALL).payload(now=_FIXED_NOW) == _recorded_sent(case).claims
+
+
+@pytest.mark.parametrize("reason", get_args(ContinuationReason))
+async def test_each_running_reason_constructs_its_own_variant(
+    db_session_factory: Sessions, reason: ContinuationReason
+) -> None:
+    person = await _person(db_session_factory)
+    await _facts(db_session_factory, person, {"chan-1": TEAM, "thr-1": NARROW})
+    token = await _continuation(db_session_factory, person, reason=reason)
+    who = await _direct(db_session_factory, _Journey(person, token))
+    expected = WatchReport if reason in get_args(WatchReportReason) else FollowUp
+    assert type(who.origin) is expected
+    assert who.origin.reason == reason
+
+
+async def test_direct_caller_keeps_foreign_home_out_of_claims_and_requester(
+    db_session_factory: Sessions,
+) -> None:
+    built = await _world(db_session_factory, "person's turn")
+    source = dataclasses.replace(await _direct_source(db_session_factory, built), foreign_home=True)
+    parsed = read_request_body(_tool_call().encode())
+    reads = _relay_reads(
+        source, db_session_factory, lambda: _FIXED_NOW, TurnWait(), ALL, None, parsed
+    )
+    who = await verify(
+        source, reads, ALL, public_url=None, post=True, listing=False, unreadable=False
+    )
+    assert isinstance(who, LegacyOnly) and isinstance(who.origin, Unknown)
+    assert turn_of(who) is None and who.requester is None
+    assert "sub" not in plain_claims(who, ALL).payload(now=_FIXED_NOW)
+
+
+async def test_direct_caller_keeps_ended_turn_and_late_requester_distinct(
+    db_session_factory: Sessions,
+) -> None:
+    built = await _world(db_session_factory, "person's turn")
+    first = await _direct(db_session_factory, built)
+    assert isinstance(first.origin, Chat) and isinstance(first.requester, TurnOriginRow)
+    entry = ALL.model_copy(update={"wake_tools": frozenset({"send"})})
+    stamp = await requester(first, entry, sessions=db_session_factory, tool="send")
+    assert stamp.wake_origin == first.origin.turn and stamp.kind == "person"
+    late = first.origin.turn.expires_at + dt.timedelta(seconds=1)
+    times = iter([_FIXED_NOW, late])
+    second = await _direct(db_session_factory, built, clock=lambda: next(times, late))
+    assert isinstance(second.origin, FallbackTurn) and isinstance(second.requester, TurnOriginRow)
+    stamp = await requester(second, entry, sessions=db_session_factory, tool="send")
+    assert stamp.wake_origin == second.origin.turn, "callback eligibility keeps the ended turn"
+
+
+@pytest.mark.parametrize("lookup", ["turn", "driver"])
+async def test_direct_listing_reports_which_evidence_is_pending(
+    db_session_factory: Sessions, lookup: str
+) -> None:
+    person = await _person(db_session_factory)
+    binding = (
+        RelayBinding("Agent A", uuid.uuid4(), grant="g-missing")
+        if lookup == "turn"
+        else RelayBinding("Agent A", chat_grant="g-missing")
+    )
+    source = await _direct_source(
+        db_session_factory, _Journey(person, await _token(db_session_factory, person, binding))
+    )
+    parsed = read_request_body(_LIST.encode())
+    reads = _relay_reads(
+        source, db_session_factory, lambda: _FIXED_NOW, TurnWait(), ALL, None, parsed
+    )
+
+    async def exhausted(_lookup: Callable[[], Awaitable[SessionTurn]]) -> tuple[SessionTurn, float]:
+        return SessionTurn(pending=True), 0.01
+
+    reads = dataclasses.replace(reads, wait=exhausted)
+    who = await verify(
+        source, reads, ALL, public_url=None, post=True, listing=True, unreadable=False
+    )
+    assert who == Pending(lookup)
+
+
+async def test_bearer_keeps_the_turn_without_signing_reads(db_session_factory: Sessions) -> None:
+    built = await _world(db_session_factory, "person's turn")
+    source = await _direct_source(db_session_factory, built)
+    parsed = read_request_body(_tool_call().encode())
+    reads = _relay_reads(
+        source, db_session_factory, lambda: _FIXED_NOW, TurnWait(), BEARER_SERVER, None, parsed
+    )
+
+    def forbidden(_turn: TurnOriginRow):
+        raise AssertionError("bearer calls do not read signing placement")
+
+    reads = dataclasses.replace(reads, operation=forbidden)
+    who = await verify(
+        source,
+        reads,
+        BEARER_SERVER,
+        public_url=None,
+        post=True,
+        listing=False,
+        unreadable=False,
+    )
+    assert isinstance(who, LegacyOnly) and isinstance(who.origin, FallbackTurn)
+    assert who.legacy == LegacyAttribution(None, None)
+    assert isinstance(who.requester, TurnOriginRow)
+
+
+async def test_creation_grant_signs_chat_without_becoming_a_direct_requester(
+    db_session_factory: Sessions,
+) -> None:
+    person = await _person(db_session_factory)
+    await record_driver(
+        db_session_factory,
+        managed_session_id="sesn_created",
+        provenance=SessionProvenance(
+            grant="g-created", channel_id=None, account_id=person.account_id
+        ),
+        signed_in_person=True,
+        session_status=None,
+        earlier=EarlierTurn(open=False),
+        new_session=True,
+    )
+    binding = RelayBinding("Agent A", chat_grant="g-created")
+    journey = _Journey(person, await _token(db_session_factory, person, binding))
+    server = ALL.model_copy(update={"agent_chat_requester": True})
+    who = await _direct(db_session_factory, journey, server)
+    assert isinstance(who.origin, AgentChat) and who.requester is None
+    assert (await requester(who, server, sessions=db_session_factory, tool="send")).kind is None
+
+    direct_token = await _agent_chat(db_session_factory, person, signed_in=True)
+    direct = await _direct(db_session_factory, _Journey(person, direct_token), server)
+    assert isinstance(direct.origin, AgentChat) and isinstance(direct.requester, LateDriver)
+    stamp = await requester(direct, server, sessions=db_session_factory, tool="send")
+    assert (stamp.person, stamp.kind, stamp.conversation, stamp.wake_origin) == (
+        "user-1",
+        "agent_chat",
+        None,
+        None,
+    )
+
+
+async def test_workflow_owner_mismatch_has_no_signed_step_or_late_requester(
+    db_session: AsyncSession,
+) -> None:
+    world, run_id, lane = await _workflow_running(db_session, {"at": "home"})
+    person = _workflow_person(world)
+    wrong = RelayBinding(
+        "helper", workflow_run_id=run_id, execution=lane_grant(run_id, lane), owner="other"
+    )
+    journey = _Journey(person, await _token(world.sm, person, wrong))
+    who = await _direct(world.sm, journey)
+    assert isinstance(who.origin, Unknown) and isinstance(who.requester, LateStep)
+    assert (await requester(who, ALL, sessions=world.sm, tool="send")).kind is None
+
+
+async def test_no_evidence_produces_an_empty_requester_stamp(db_session_factory: Sessions) -> None:
+    person = await _person(db_session_factory)
+    journey = _Journey(person, await _token(db_session_factory, person, RelayBinding("Agent A")))
+    who = await _direct(db_session_factory, journey)
+    stamp = await requester(who, ALL, sessions=db_session_factory, tool="send")
+    assert (stamp.person, stamp.conversation, stamp.kind, stamp.wake_origin) == (
+        None,
+        None,
+        None,
+        None,
+    )
+
+
+async def test_paused_routine_keeps_its_place_without_a_revision(
+    db_session_factory: Sessions, fixed_row_ids: None
+) -> None:
+    built = await _world(db_session_factory, "channel routine")
+    await _sql(db_session_factory, "UPDATE routines SET enabled = FALSE")
+    who = await _direct(db_session_factory, built)
+    assert isinstance(who.origin, RoutineFire)
+    claims = plain_claims(who, ALL).payload(now=_FIXED_NOW)
+    assert (claims["routine"], claims["channel"], claims["room"]) == (
+        "00000000-0000-0000-0000-000000000003",
+        "chan-1",
+        "team",
+    )
+    assert "rev" not in claims

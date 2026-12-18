@@ -14,6 +14,7 @@ from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -22,11 +23,13 @@ import jwt as pyjwt
 import pytest
 import structlog
 from anthropic import AsyncAnthropic
+from authlib.jose.rfc7519 import claims as authlib_claims
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.x509.oid import NameOID
 from daimon.adapters.mcp import identity_relay
+from daimon.adapters.mcp.auth import verifier as verifier_module
 from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
 from daimon.adapters.mcp.identity_relay import (
     MAX_BODY_BYTES,
@@ -35,10 +38,11 @@ from daimon.adapters.mcp.identity_relay import (
     TurnWait,
     build_identity_relay_route,
     build_relay_clients,
+    known_servers,
 )
 from daimon.adapters.mcp.tools import _session_gate
 from daimon.core.agent_chat_requester import EarlierTurn, record_driver
-from daimon.core.config import SignedIdentityServer
+from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.ma_identity import derive_agent_uuid
@@ -63,6 +67,8 @@ from daimon.core.turn_hold import TurnHold
 from daimon.testing.eval_world import eval_case, make_eval_principal, make_running_item
 from daimon.testing.factories import make_platform_principal, make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.wire import compare_wire, recorded_transport
+from fastmcp.server.auth.providers import jwt as fastmcp_jwt
 from mux.contracts.ids import Scope
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from pydantic import SecretStr
@@ -82,6 +88,33 @@ SERVER = SignedIdentityServer(
     issuer="daimon-test",
     audience="https://tools.example.com",
 )
+
+
+def test_known_servers_selects_configured_entries_in_order() -> None:
+    identity = McpIdentitySettings(
+        servers=[
+            SERVER,
+            SignedIdentityServer(
+                name="catalog",
+                url="https://catalog.example.com/mcp",
+                auth="bearer",
+                workspaces=frozenset({"discord:example"}),
+                agents=("analyst",),
+            ),
+            SignedIdentityServer(
+                name="reference",
+                url="https://reference.example.com/mcp",
+                issuer="daimon-test",
+                audience="https://reference.example.com",
+            ),
+        ]
+    )
+
+    selected = known_servers(identity)
+    assert list(selected) == ["tools", "catalog", "reference"], "keep configured order"
+    for server in identity.servers:
+        assert selected[server.name] is server, "select the configured entry itself"
+    assert known_servers(McpIdentitySettings()) == {}, "empty settings select no servers"
 
 
 def _public_ca() -> tuple[str, bytes]:
@@ -322,6 +355,7 @@ def _relay(
     beside: tuple[SignedIdentityServer, ...] = (),
     app_out: list[Starlette] | None = None,
     jwt_secret: bytes = SECRET,
+    expected_wire: list[dict[str, object]] | None = None,
 ) -> httpx.AsyncClient:
     """The relay route for `server`, and for the `beside` entries of the same deployment.
     The relay reads through `sessions` (the token check through `factory`) and signs with
@@ -340,7 +374,13 @@ def _relay(
             bearers=bearers,
             anthropic=anthropic,
             clients={
-                name: httpx.AsyncClient(transport=httpx.MockTransport(upstream.handle))
+                name: httpx.AsyncClient(
+                    transport=(
+                        recorded_transport(upstream.handle, expected_wire)
+                        if expected_wire is not None
+                        else httpx.MockTransport(upstream.handle)
+                    )
+                )
                 for name in servers
             },
             clock=clock,
@@ -544,6 +584,32 @@ async def test_stale_idle_and_foreign_sessions_name_no_person(
 
 
 _LIST = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+AGENT_CHAT_WIRE = dict(
+    zip(
+        ("g-person", "g-key"),
+        (
+            json.loads(line)
+            for line in Path(__file__)
+            .with_name("agent_chat_creation_wire.jsonl")
+            .read_text()
+            .splitlines()
+        ),
+        strict=True,
+    )
+)
+AGENT_CHAT_REQUESTER_WIRE = dict(
+    zip(
+        ("g-person", "g-key"),
+        (
+            json.loads(line)
+            for line in Path(__file__)
+            .with_name("agent_chat_creation_requester_wire.jsonl")
+            .read_text()
+            .splitlines()
+        ),
+        strict=True,
+    )
+)
 
 
 class _Listing(_Upstream):
@@ -796,6 +862,15 @@ async def test_sessions_with_no_turn_to_wait_for_are_relayed_at_once(
     assert identity_relay._methods(many) == ",".join(  # pyright: ignore[reportPrivateUsage]
         [*(f"m{n}" + "x" * 46 for n in range(4)), "+5"]
     ), "a long batch is clipped"
+    oversized = b'{"jsonrpc":"2.0","id":18446744073709551616,"method":"tools/list"}'
+    with structlog.testing.capture_logs() as oversized_logs:
+        async with _relay(
+            db_session_factory, _Upstream(), None, BEARER_SERVER, bearers=_BEARERS
+        ) as client:
+            assert (await _post(client, pending, oversized)).status_code == 200
+    assert [
+        line["method"] for line in oversized_logs if line["event"] == "mcp_identity.request_relayed"
+    ] == ["tools/list"], "the oversized integer keeps the logged listing method"
     assert stream.status_code == 200, "a standing stream lists nothing and is not held"
     assert all("sub" not in _identity(r, key) for r in upstream.requests), "and names nobody"
     bearer = _Upstream()
@@ -2097,14 +2172,40 @@ async def test_an_agent_chat_turn_otherwise_signs_nobody(
     assert claims["agent"] == str(person.agent_id), "the agent is still named"
 
 
+@pytest.mark.parametrize("requester_meta", [False, True])
 async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
     committing_sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    requester_meta: bool,
 ) -> None:
     """The provider lists a new agent chat's tools with the credential it was created with,
     before its driver is recorded, and keeps that list: it waits for the record and is
     signed as the person, or as nobody for a key's turn; never recorded, it is refused."""
+    fixed_now = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
+
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            return fixed_now
+
+    monkeypatch.setattr(dt, "datetime", Clock)
+    monkeypatch.setattr(verifier_module, "datetime", Clock)
+    monkeypatch.setattr(pyjwt.api_jwt, "datetime", Clock)
+    fixed_seconds = SimpleNamespace(time=lambda: fixed_now.timestamp())
+    monkeypatch.setattr(authlib_claims, "time", fixed_seconds)
+    monkeypatch.setattr(fastmcp_jwt, "time", fixed_seconds)
     person = await _person(committing_sessionmaker)
-    key = generate_signing_key()
+    key = Ed25519PrivateKey.from_private_bytes(b"\x01" * 32)
+    server = SERVER.model_copy(update={"requester_meta": requester_meta})
+    expected = AGENT_CHAT_REQUESTER_WIRE if requester_meta else AGENT_CHAT_WIRE
+    exchanges: list[tuple[httpx.Request, httpx.Response]] = []
+
+    class PinnedSigner(IdentitySigner):
+        def token(self, claims: Any, *, now: dt.datetime) -> str:
+            with patch.object(
+                uuid, "uuid4", return_value=uuid.UUID(hex="0123456789abcdef0123456789abcdef")
+            ):
+                return super().token(claims, now=now)
 
     async def listed(grant: str, signed_in: bool | None, wait: TurnWait) -> httpx.Response:
         token = await _token(
@@ -2120,8 +2221,16 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
             return found
 
         with patch.object(identity_relay, "find_agent_chat_session", observed):
+            upstream = _Listing(key)
             async with _relay(
-                committing_sessionmaker, _Listing(key), key, turn_wait=wait
+                committing_sessionmaker,
+                upstream,
+                key,
+                server,
+                turn_wait=wait,
+                clock=lambda: fixed_now,
+                signer=PinnedSigner(key),
+                expected_wire=[expected[grant]] if signed_in is not None else [],
             ) as client:
                 listing = asyncio.create_task(_post(client, token, _LIST))
                 await asyncio.wait_for(looked.wait(), 1)
@@ -2137,13 +2246,19 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
                         earlier=EarlierTurn(open=False),
                         new_session=True,
                     )
-                return await listing
+                response = await listing
+                if upstream.requests:
+                    exchanges.append((upstream.requests[0], response))
+                return response
 
     def tools(response: httpx.Response) -> list[str]:
         return [tool["name"] for tool in response.json()["result"]["tools"]]
 
     assert tools(await listed("g-person", True, SLOW)) == ["search", "shared_find"]
     assert tools(await listed("g-key", False, SLOW)) == ["search"], "a key's turn names nobody"
+    assert len(exchanges) == len(expected), "both creation listings reached the receiver"
+    for (request, response), recorded in zip(exchanges, expected.values(), strict=True):
+        compare_wire(request, recorded, response=response)
     refused = await listed("g-never", None, QUICK)
     assert (refused.status_code, refused.headers["retry-after"]) == (503, "5")
     # Another account's credential with the same grant finds no session, and a call never waits.
