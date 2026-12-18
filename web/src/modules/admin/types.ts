@@ -205,7 +205,7 @@ export type OpsOverview = {
   series: { at: string; answered: number; failed: number }[]
   by_area: { area: OpsArea; label: string; events: number }[]
   attention: Issue[]
-  answers_facts: { p50_ms: number | null; p95_ms: number | null; busy: number; recovered: number; cost_per_answer_usd: number | null }
+  answers_facts: { p50_ms: number | null; p95_ms: number | null; busy: number; recovered: number; cost_per_answer_usd: number | null; cost_estimated?: boolean }
   workspace: {
     agents: number; people: number; channels: number; routines_on: number; routines_total: number
     watches_on: number; watches_total: number; watches_failing: number; funding_mode: "prepaid" | "operator_funded"

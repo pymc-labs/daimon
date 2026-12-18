@@ -161,7 +161,7 @@ function AgentNode() {
           {agent.co_owners.length > 0 && <span className="text-faint">+{agent.co_owners.length}</span>}
         </span>
         <span className="text-muted-foreground">Last 30 days</span>
-        <Money usd={agent.spend_usd} />
+        <Money usd={agent.spend_usd} estimated={agent.spend_estimated} />
         <span className="text-muted-foreground">Last used</span>
         <Ago iso={agent.last_used_at} />
       </div>

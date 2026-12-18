@@ -290,7 +290,7 @@ class ChannelUsageRow(BaseModel):
     capped_calls: int
 
 
-def _marked_calls(mark: InstrumentedAttribute[bool]) -> ColumnElement[int]:
+def marked_calls(mark: InstrumentedAttribute[bool]) -> ColumnElement[int]:
     """The turn's requests with `mark`: billed at an estimate until reported
     (`UsageEvent.estimated`), or at their bound (`UsageEvent.capped`)."""
     ref = (
@@ -359,8 +359,8 @@ async def list_turn_usage(
     stmt = (
         select(
             TurnOutcome.__table__,
-            _marked_calls(UsageEvent.estimated).label("estimated_calls"),
-            _marked_calls(UsageEvent.capped).label("capped_calls"),
+            marked_calls(UsageEvent.estimated).label("estimated_calls"),
+            marked_calls(UsageEvent.capped).label("capped_calls"),
         )
         .where(*_filters(tenant_id, since, channel_id, origin, account_id=account_id), *extra)
         .order_by(TurnOutcome.started_at.desc(), TurnOutcome.id)
@@ -402,10 +402,8 @@ async def usage_by_channel(
             case((unknown_cost > 0, None), else_=known_cost).label("cost_usd"),
             known_cost.label("known_cost_usd"),
             func.coalesce(func.sum(TurnOutcome.unpriced_calls), 0).label("unpriced_calls"),
-            func.coalesce(func.sum(_marked_calls(UsageEvent.estimated)), 0).label(
-                "estimated_calls"
-            ),
-            func.coalesce(func.sum(_marked_calls(UsageEvent.capped)), 0).label("capped_calls"),
+            func.coalesce(func.sum(marked_calls(UsageEvent.estimated)), 0).label("estimated_calls"),
+            func.coalesce(func.sum(marked_calls(UsageEvent.capped)), 0).label("capped_calls"),
         )
         .where(*_filters(tenant_id, since, channel_id, origin, until=until))
         .group_by(*keys)

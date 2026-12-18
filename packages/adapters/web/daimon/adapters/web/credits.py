@@ -155,6 +155,8 @@ class Allowance(BaseModel):
     agent: AgentRef | None
     amount_usd: float
     used_usd: float
+    used_estimated: bool = _mark()
+    """Whether `used_usd` holds an estimate: a request priced before its usage was read."""
     members: int | None = Field(default=None, exclude_if=_omit_none)
     window: Literal["month", "total"]
     expires_at: str | None
@@ -395,6 +397,7 @@ def credits_router(runtime: WebRuntime) -> APIRouter:
     ) -> Allowance:
         """One allowance with what its person has used. A group's use is per member."""
         subject, used, members = Subject(kind=row.subject_kind, id=row.subject_id), Decimal(0), None
+        estimated = False
         since = window_start(row, now=now)
         if row.subject_kind == "person":
             label = people.get(row.subject_id)
@@ -446,12 +449,20 @@ def credits_router(runtime: WebRuntime) -> APIRouter:
                 since=since,
                 markup=markup,
             )
+            estimated = estimated or await spend_allowances.used_estimated_since(
+                db,
+                tenant_id=row.tenant_id,
+                platform_user_ids=spender.identities,
+                agent_id=row.agent_id,
+                since=since,
+            )
         return Allowance(
             id=str(row.id),
             subject=subject,
             agent=agents[row.agent_id] if row.agent_id else None,
             amount_usd=float(row.amount_usd),
             used_usd=_usd(used),
+            used_estimated=estimated,
             members=members,
             window=row.window,
             expires_at=row.expires_at.isoformat() if row.expires_at else None,

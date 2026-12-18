@@ -182,6 +182,8 @@ class AmountJson(BaseModel):
     """A day (YYYY-MM-DD), agent id or person id; None when unknown."""
     name: str | None
     usd: float
+    estimated: bool = False
+    """Whether `usd` holds an estimate: a request priced before its usage was read."""
 
 
 class SpendBreakdownJson(BaseModel):
@@ -570,15 +572,30 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
             else SpendBreakdownJson(
                 days=_SPEND_DAYS,
                 by_day=[
-                    AmountJson(key=d.isoformat(), name=None, usd=float(v))
+                    AmountJson(
+                        key=d.isoformat(),
+                        name=None,
+                        usd=float(v),
+                        estimated=d in spend.estimated_days,
+                    )
                     for d, v in spend.by_day.items()
                 ],
                 by_agent=[
-                    AmountJson(key=k, name=by_id.get(k) if k else None, usd=float(v))
+                    AmountJson(
+                        key=k,
+                        name=by_id.get(k) if k else None,
+                        usd=float(v),
+                        estimated=k in spend.estimated_agents,
+                    )
                     for k, v in spend.by_agent.items()
                 ],
                 by_person=[
-                    AmountJson(key=k, name=person_name.get(k) if k else None, usd=float(v))
+                    AmountJson(
+                        key=k,
+                        name=person_name.get(k) if k else None,
+                        usd=float(v),
+                        estimated=k in spend.estimated_people,
+                    )
                     for k, v in spend.by_person.items()
                 ],
             ),

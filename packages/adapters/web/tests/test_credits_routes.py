@@ -395,6 +395,9 @@ async def test_allowances_are_added_listed_and_removed(
         # An allowance counts what is spent once it exists.
         await _spend(db_session_factory, ws.tenant_id, user=str(member.id), n=1)
         listed = (await client.get("/api/credits/allowances")).json()
+        async with db_session_factory.begin() as db:
+            await db.execute(text("update usage_events set estimated = true"))
+        marked = (await client.get("/api/credits/allowances")).json()
         edited = await client.patch(
             f"/api/credits/allowances/{person.json()['id']}", json={"amount_usd": 25}
         )
@@ -403,6 +406,9 @@ async def test_allowances_are_added_listed_and_removed(
         after = (await client.get("/api/credits/allowances")).json()
     assert person.status_code == 200 and group.status_code == 200, (person.text, group.text)
     mia = listed[1]
+    assert "used_estimated" not in mia and marked[1]["used_estimated"] is True, (
+        "an allowance marks the use that holds an estimate"
+    )
     assert mia["subject"] == {"kind": "person", "id": str(member.id), "name": "Mia"}
     assert mia["agent"]["id"] == AGENT_ID and mia["agent"]["name"] == DEFAULT_AGENT_NAME
     assert (mia["amount_usd"], mia["used_usd"], mia["window"]) == (20.0, 5.0, "month")

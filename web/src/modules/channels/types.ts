@@ -54,7 +54,7 @@ export type Channel = {
   tags: ChannelTag[]
   /** Budget and spend are null for a member. */
   budget: ChannelBudget | null
-  spend: { month_usd: number; last_30_days_usd: number } | null
+  spend: { month_usd: number; last_30_days_usd: number; month_estimated?: boolean; last_30_days_estimated?: boolean } | null
   last_active_at: string | null
 }
 
@@ -151,7 +151,7 @@ export type CostFooter = { shown: boolean; editable: boolean }
 export type ThreadOverrideKind = "participation" | "progress_plans" | "thread_rule" | "handoff"
 export type ToolRule = { agent: string; tool: string; tool_label: string; server_name: string; rule: "allow" | "ask" | "deny" | null; scope: "chat" | "chat_and_routines"; revision: number }
 /** `key` is a day (YYYY-MM-DD), an agent id or a person id; null when unknown. */
-export type SpendAmount = { key: string | null; name: string | null; usd: number }
+export type SpendAmount = { key: string | null; name: string | null; usd: number; estimated?: boolean }
 
 /** GET /:id/settings (members and admins). */
 export type ChannelSettings = {

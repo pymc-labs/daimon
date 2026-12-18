@@ -7,8 +7,9 @@
   cost. With no cost reported, the frozen price bills: cache writes with no
   listed rate at the input rate, and a search with no listed rate stays pending.
   A request the gateway never reports bills the harness's estimate at the
-  frozen price, marked as an estimate wherever a cost is shown (the footer,
-  credit reports, `daimon usage turns`) until the exact report replaces it. Usage reported after its reply ended bills
+  frozen price, marked as an estimate wherever a cost is shown (the footer, the
+  billing panel, the credits page, agent and channel lists, allowances, credit
+  reports, `daimon usage turns`) until the exact report replaces it. Usage reported after its reply ended bills
   that reply's person, and the scheduler reads every request, even one run
   after the reply's last read failed, when nobody writes again. A
   reply stops once its bill before markup, infrastructure included, passes the

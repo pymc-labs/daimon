@@ -556,15 +556,21 @@ async def cost_for_tenant_since(
 
 
 async def estimated_in_tenant_since(
-    session: AsyncSession, *, tenant_id: uuid.UUID, since: datetime
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    since: datetime,
+    platform_user_ids: Collection[str] | None = None,
+    agent_id: str | None = None,
 ) -> bool:
-    """Whether the tenant's spend since `since` holds an estimate."""
-    stmt = select(
-        exists().where(
-            UsageEvent.tenant_id == tenant_id, UsageEvent.estimated, *_window(since, None)
-        )
-    )
-    return bool((await session.execute(stmt)).scalar())
+    """Whether the tenant's spend since `since` holds an estimate; with `platform_user_ids`,
+    only those people's, and with `agent_id`, only that agent's."""
+    where = [UsageEvent.tenant_id == tenant_id, UsageEvent.estimated, *_window(since, None)]
+    if platform_user_ids is not None:
+        where.append(UsageEvent.platform_user_id.in_(list(platform_user_ids)))
+    if agent_id is not None:
+        where.append(UsageEvent.agent_id == agent_id)
+    return bool((await session.execute(select(exists().where(*where)))).scalar())
 
 
 async def turn_count_for_tenant_since(
@@ -598,8 +604,10 @@ async def costs_by_user_in_tenant_since(
     tenant_id: uuid.UUID,
     since: datetime,
     until: datetime | None = None,
+    estimated: set[str | None] | None = None,
 ) -> dict[str, float]:
-    """Per-user spend for a tenant since `since` (before `until`, when given).
+    """Per-user spend for a tenant since `since` (before `until`, when given); users whose
+    spend holds an estimate go into `estimated`.
 
     EXCLUDES NULL platform_user_id.
 
@@ -613,6 +621,7 @@ async def costs_by_user_in_tenant_since(
         UsageEvent.tenant_id == tenant_id,
         UsageEvent.platform_user_id.is_not(None),
         *_window(since, until),
+        estimated=estimated,
     )
     return {user_id: cost for user_id, cost in costs.items() if user_id is not None}
 
@@ -904,8 +913,10 @@ async def channel_costs_by_day_agent_user(
     channel_ids: Sequence[str] = (),
     channel_prefix: str | None = None,
     since: datetime,
+    estimated: set[tuple[Any, ...]] | None = None,
 ) -> dict[tuple[date, str | None, str | None], float]:
-    """Spend on the channels (or ids under `channel_prefix`) by (UTC day, agent, person)."""
+    """Spend on the channels (or ids under `channel_prefix`) by (UTC day, agent, person);
+    the keys whose spend holds an estimate go into `estimated`."""
     places: list[ColumnElement[bool]] = []
     if channel_ids:
         places.append(UsageEvent.channel_id.in_(channel_ids))
@@ -920,6 +931,7 @@ async def channel_costs_by_day_agent_user(
         UsageEvent.tenant_id == tenant_id,
         or_(*places),
         *_window(since, None),
+        estimated=estimated,
     )
     return {(d, agent, user): cost for (d, agent, user), cost in costs.items()}
 
@@ -931,6 +943,9 @@ class ChannelCostTotals:
     month_cost: float
     days_cost: float
     last_at: datetime
+    month_estimated: bool = False
+    days_estimated: bool = False
+    """Whether the cost holds an estimate."""
 
 
 async def channel_cost_totals(
@@ -944,15 +959,19 @@ async def channel_cost_totals(
     since = min(month_start, days_start)
     in_month = (UsageEvent.occurred_at >= month_start).label("in_month")
     in_days = (UsageEvent.occurred_at >= days_start).label("in_days")
+    marked: set[tuple[Any, ...]] = set()
     costs = await _costs_by_keys(
         session,
         [UsageEvent.channel_id, in_month, in_days],
         UsageEvent.tenant_id == tenant_id,
         UsageEvent.channel_id.is_not(None),
         *_window(since, None),
+        estimated=marked,
     )
     month: dict[str, float] = {}
     days: dict[str, float] = {}
+    month_marked = {key[0] for key in marked if key[1]}
+    days_marked = {key[0] for key in marked if key[2]}
     for (channel_id, month_flag, days_flag), cost in costs.items():
         month[channel_id] = month.get(channel_id, 0.0) + (cost if month_flag else 0.0)
         days[channel_id] = days.get(channel_id, 0.0) + (cost if days_flag else 0.0)
@@ -966,7 +985,13 @@ async def channel_cost_totals(
         .group_by(UsageEvent.channel_id)
     )
     return {
-        channel_id: ChannelCostTotals(month.get(channel_id, 0.0), days.get(channel_id, 0.0), last)
+        channel_id: ChannelCostTotals(
+            month.get(channel_id, 0.0),
+            days.get(channel_id, 0.0),
+            last,
+            channel_id in month_marked,
+            channel_id in days_marked,
+        )
         for channel_id, last in latest.tuples()
         if channel_id is not None
     }

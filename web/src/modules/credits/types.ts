@@ -10,6 +10,7 @@ export type Allowance = {
   agent: AgentRef | null
   amount_usd: number
   used_usd: number
+  used_estimated?: boolean
   /** Group allowances apply to each member. */
   members?: number
   window: Window
