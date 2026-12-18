@@ -1191,7 +1191,9 @@ async def _with_pending_carry_over(
     return replace(prepared, continuity=merged), waits
 
 
-def _claim_carry_over(deps: TurnDeps, prepared: PreparedTurn, *, tenant_id: uuid.UUID) -> SendClaim:
+def _claim_carry_over(
+    deps: TurnDeps, session_id: str, user_prefix: str, *, tenant_id: uuid.UUID
+) -> SendClaim:
     """Drop the kept framing as the first send claims it, so it is never sent twice.
 
     The send that finds the row already gone (another turn on the session claimed it
@@ -1204,13 +1206,40 @@ def _claim_carry_over(deps: TurnDeps, prepared: PreparedTurn, *, tenant_id: uuid
         if claimed:
             return True
         async with deps.sessionmaker.begin() as db:
-            held = await delete_pending_carry_over(
-                db, tenant_id=tenant_id, session_id=prepared.ma_session_id
-            )
+            held = await delete_pending_carry_over(db, tenant_id=tenant_id, session_id=session_id)
         claimed.append(True)
         return held
 
-    return SendClaim(take=take, user_prefix=prepared.continuity.user_prefix)
+    return SendClaim(take=take, user_prefix=user_prefix)
+
+
+async def _keep_recovery_notice(
+    deps: TurnDeps,
+    *,
+    tenant_id: uuid.UUID,
+    session_id: str,
+    account_id: uuid.UUID | None,
+    notice: str,
+) -> SendClaim | None:
+    """Keep a recovery replacement's skill notice until its send claims it, as for a new session.
+
+    The loss framing is not kept: it is told only by the recovery send. None when the
+    notice could not be kept, so the send goes unclaimed and the turn is not blocked.
+    """
+    try:
+        async with deps.sessionmaker.begin() as db:
+            await record_pending_carry_over(
+                db,
+                tenant_id=tenant_id,
+                session_id=session_id,
+                account_id=account_id,
+                user_prefix=notice,
+                system_blocks=(),
+            )
+    except SQLAlchemyError as error:
+        log.warning("turn.carry_over_keep_failed", error=type(error).__name__)
+        return None
+    return _claim_carry_over(deps, session_id, notice, tenant_id=tenant_id)
 
 
 async def _restore_handoff_summary(
@@ -1447,7 +1476,11 @@ async def run_prepared_turn(
     )
     marking = SEND_ATTEMPTED.set(sent)
     claiming = SEND_CLAIM.set(
-        _claim_carry_over(deps, prepared, tenant_id=tenant_id) if carry_over_pending else None
+        _claim_carry_over(
+            deps, prepared.ma_session_id, prepared.continuity.user_prefix, tenant_id=tenant_id
+        )
+        if carry_over_pending
+        else None
     )
     revision = prepared.admission.backend_revision
     backend = revision.backend if revision is not None else MANAGED_AGENTS.provider
@@ -2671,6 +2704,19 @@ async def run_prepared_turn_impl(
                 user_prefix=loss_user_prefix,
                 system_blocks=loss_system_blocks,
             )
+            # Kept before anything else can fail, so a replacement this turn never
+            # reaches still tells its next turn which skills it can load.
+            notice_claim = (
+                await _keep_recovery_notice(
+                    deps,
+                    tenant_id=tenant_id,
+                    session_id=new_session_id,
+                    account_id=(recovery.admission or prepared.admission).account_id,
+                    notice=recovery.skill_notice,
+                )
+                if not recovery.adopted and recovery.skill_notice is not None
+                else None
+            )
 
             # Bill the REPLACEMENT's own model: it froze the responder agent as
             # it stands now, which need not be what the dead session ran.
@@ -2731,6 +2777,7 @@ async def run_prepared_turn_impl(
             mirror_task = asyncio.create_task(
                 _mirror_cancel(cancel, fresh_cancel), name="turn.cancel_mirror"
             )
+            notice_claiming = SEND_CLAIM.set(notice_claim) if notice_claim is not None else None
             try:
                 async with persisted(
                     recovery.admission or prepared.admission,
@@ -2808,6 +2855,8 @@ async def run_prepared_turn_impl(
                             prefix=recovery_memory,
                         )
             finally:
+                if notice_claiming is not None:
+                    SEND_CLAIM.reset(notice_claiming)
                 if not mirror_task.done():
                     mirror_task.cancel()
                     with contextlib.suppress(BaseException):

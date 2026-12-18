@@ -438,7 +438,8 @@ async def _real_send(
     events.send = spy  # pyright: ignore[reportAttributeAccessIssue]
     claim = run_module._claim_carry_over(  # pyright: ignore[reportPrivateUsage]
         SimpleNamespace(sessionmaker=claim_sessions or sessions),  # pyright: ignore[reportArgumentType]
-        SimpleNamespace(ma_session_id="sess_new", continuity=REPLACED),  # pyright: ignore[reportArgumentType]
+        "sess_new",
+        REPLACED.user_prefix,
         tenant_id=tenant_id,
     )
     marked: list[bool] = []
