@@ -282,7 +282,8 @@ the `/v0/complete` database). Conversation containers get the home volume
 Provider keys are read from the environment at start and stay in the manager;
 each container gets a derived token for the manager's pass-through,
 `POST /p/<key>/<provider>/<route>`, which allows only the provider's one model
-route and logs one `pool.model_request` line per request.
+route and logs one `pool.model_request` line per request, with its usage or,
+when the provider reported none, its estimate.
 
 | Variable | Purpose |
 | --- | --- |

@@ -43,6 +43,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal, cast
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import httpcore
 import httpx
@@ -95,6 +96,7 @@ from .relay import (
     VIDEO_BODY_BYTES,
     fields,
     forward,
+    lookups,
     parse,
     provider_auth,
 )
@@ -787,17 +789,22 @@ class Pool:
             if kind == "usage":
                 usage.append(data)
 
-        def audit(status: int) -> None:
+        request_id = str(uuid4())
+
+        async def audit(status: int) -> None:
+            if (late := lookups.get(request_id)) is not None:
+                await late  # the estimate of a request without usage; no lookup here
             data: Mapping[str, JsonValue] = usage[0] if usage else {}
             logger.info(
                 "pool.model_request key=%s provider=%s model=%r status=%s input_tokens=%s "
-                "cached_input_tokens=%s output_tokens=%s cost_usd=%s",
+                "cached_input_tokens=%s output_tokens=%s cost_usd=%s estimated=%s",
                 key,
                 target.id,
                 model[:128],
                 status,
                 *(data.get(f) for f in ("input_tokens", "cached_input_tokens", "output_tokens")),
                 data.get("cost_usd"),
+                data.get("estimated") is True,
             )
 
         if conversation.model_requests >= MODEL_REQUESTS:
@@ -816,13 +823,14 @@ class Pool:
                     emit,
                     query=request.url.query,
                     headers={n: v for n in LOOP_HEADERS if (v := request.headers.get(n))},
+                    request_id=request_id,
                 )
             )
         except BaseException as exc:
             conversation.model_requests -= 1
             if not isinstance(exc, HarnessError):
                 raise
-            audit(502)
+            await audit(502)
             raise HTTPException(status_code=502, detail="upstream_unavailable") from None
         self.name(conversation, generations=[reply.generation_id])
         closed = False
@@ -833,7 +841,7 @@ class Pool:
                 closed = True
                 conversation.model_requests -= 1
                 await stack.aclose()
-                audit(reply.status)
+                await audit(reply.status)
 
         async def answer() -> AsyncIterator[bytes]:
             try:

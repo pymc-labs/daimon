@@ -628,8 +628,12 @@ async def test_the_pass_through_streams_unchanged_and_logs_one_line_without_secr
     setup.upstream.answer = unreachable
     reply = await setup.conversations.post(route, json=body, headers=own)
     assert (reply.status_code, reply.json()) == (502, {"detail": "upstream_unavailable"})
+    cut = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'  # ends without usage
+    setup.upstream.answer = lambda _: httpx.Response(200, content=cut, headers=sse)
+    assert (await setup.conversations.post(route, json=body, headers=own)).content == cut
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("pool.model_")]
-    assert len(lines) == 3, "one audit line per request"
+    assert len(lines) == 4, "one audit line per request"
+    assert re.search(r"status=200 input_tokens=[1-9].* estimated=True$", lines[3]), "its estimate"
     assert f"key={KEY} provider=local model='tiny' status=200 input_tokens=4" in lines[0]
     assert "output_tokens=2 cost_usd=0" in lines[0]
     assert "status=400 input_tokens=0" in lines[1] and "status=502" in lines[2]
