@@ -47,7 +47,6 @@ FULL = {
         "repository_tokens": {"https://git.example.com/o/n.git": "token"},
     },
     "web_search": True,
-    "routing": "cheap",
     "workers": {"max_parallel": 2},
     "open_events": True,
 }
@@ -87,7 +86,6 @@ def test_full_request_round_trips_and_needs_every_request_capability() -> None:
         "repositories",
         "keys_file",
         "web_search",
-        "routing",
         "open_events",
     }
     assert "token" not in repr(request), "secrets stay out of tracebacks and logs"
@@ -139,7 +137,6 @@ def test_steer_and_complete_requests_name_their_capabilities() -> None:
         {"limits": {**BASE["limits"], "command_s": 0}},
         {"limits": {**BASE["limits"], "command_s": "inf"}},
         {"workers": {"max_parallel": 9}},
-        {"routing": "Not Valid"},
         {"effort": "max"},
         {"input": [{**FILE, "filename": ".hidden"}]},
         {"input": [{**FILE, "filename": "a/b"}]},
@@ -203,8 +200,25 @@ def test_envelope_thread_id_and_open_events() -> None:
     assert event("thread_ended", {"thread_id": "w1", "outcome": "completed"}).type == "thread_ended"
     unknown = event("from_the_future", {"anything": 1})
     assert unknown.type == "from_the_future", "an unknown type reads instead of failing"
-    with pytest.raises(ValidationError):
-        event("thread_ended", {"thread_id": "w1", "outcome": "unknown"})
+
+
+def test_values_a_newer_harness_adds_read_as_a_known_one() -> None:
+    """One new value must not fail its page of events, and so every later read of the
+    session, nor the whole model list."""
+    ended = event("turn_ended", {"outcome": "handed_off"})
+    payload = normalize.normalize(ended, SESSION).payload
+    assert (payload["outcome"], payload["native_reason"]) == ("errored", "handed_off")
+    thread = event("thread_ended", {"thread_id": "w1", "outcome": "paused"})
+    assert thread.typed_data().model_dump()["outcome"] == "errored"
+    tool = {"call_id": "c", "name": "n", "input": {}, "executor": "worker"}
+    assert event("tool_use", tool).typed_data().model_dump()["executor"] == "agent"
+    action = {"action_id": "a", "kind": "form", "call_id": "c", "name": "n", "input": {}}
+    assert event("requires_action", action).typed_data().model_dump()["kind"] == (
+        "tool_confirmation"
+    )
+    gap = event("history_gap", {"from_seq": 1, "to_seq": 2, "reason": "compacted"})
+    assert normalize.normalize(gap, SESSION).type == "session.history_gap"
+    assert CompleteResponse.model_validate({"request_id": "r", "state": "new"}).state == "running"
 
 
 def test_models_and_complete_round_trip() -> None:
@@ -249,10 +263,15 @@ def test_models_and_complete_round_trip() -> None:
                 "output_multiplier": "1",
             },
         }
-        with pytest.raises(ValidationError):
-            ModelsResponse.model_validate(
-                {**raw, "models": [{**raw["models"][0], "price": broken}]}  # type: ignore[dict-item]
-            )
+        read = ModelsResponse.model_validate(
+            {**raw, "models": [{**raw["models"][0], "price": broken}]}  # type: ignore[dict-item]
+        )
+        assert read.models[0].price is None, "an unreadable price offers that model alone no price"
+    unknown = {**raw["models"][0]["price"], "source": "estimated"}  # type: ignore[dict-item]
+    read = ModelsResponse.model_validate(
+        {**raw, "models": [{**raw["models"][0], "price": unknown}]}
+    )
+    assert read.models[0].price is None, "a new price source fails only its own model"
     done = CompleteResponse.model_validate({"request_id": "r", "state": "lost"})
     assert done.usage is None and done.text == ""
     with pytest.raises(ValidationError):

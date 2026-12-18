@@ -19,7 +19,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal, cast, get_args
 
 from pydantic import (
     AfterValidator,
@@ -29,6 +29,9 @@ from pydantic import (
     Field,
     JsonValue,
     SerializerFunctionWrapHandler,
+    ValidationError,
+    ValidatorFunctionWrapHandler,
+    WrapValidator,
     field_validator,
     model_serializer,
     model_validator,
@@ -125,9 +128,24 @@ class WireModel(BaseModel):
 
 
 class ResponseModel(WireModel):
-    """Readers tolerate fields added by newer harness versions."""
+    """Readers tolerate fields added by newer harness versions, and values too where a
+    field reads as `unknown_as(...)`."""
 
     model_config = ConfigDict(extra="ignore")
+
+
+def unknown_as(fallback: object) -> WrapValidator:
+    """A value this reader cannot validate, such as one a newer harness added, reads as
+    `fallback`: a harness image deploys apart from Daimon, and one event that fails to
+    read would fail every later read of its session."""
+
+    def read(value: object, handler: ValidatorFunctionWrapHandler) -> object:
+        try:
+            return handler(value)
+        except ValidationError:
+            return handler(fallback)
+
+    return WrapValidator(read)
 
 
 class TextPart(WireModel):
@@ -381,7 +399,6 @@ class TurnRequest(WireModel):
     )
     secrets: TurnSecrets | None = Field(default=None, repr=False, exclude_if=not_set)
     web_search: bool = Field(default=False, exclude_if=lambda v: not v)
-    routing: str | None = Field(default=None, pattern=r"^[a-z0-9-]{1,64}$", exclude_if=not_set)
     workers: Workers | None = Field(default=None, exclude_if=not_set)
     open_events: bool = Field(default=False, exclude_if=lambda v: not v)
 
@@ -485,7 +502,6 @@ CAPABILITIES = (
     "open_events",
     "providers",
     "repositories",
-    "routing",
     "search_tools",
     "steer",
     "web_search",
@@ -536,7 +552,7 @@ class ToolUseData(ResponseModel):
     call_id: str
     name: str
     input: JsonValue
-    executor: Literal["agent", "mcp", "host"]
+    executor: Annotated[Literal["agent", "mcp", "host"], unknown_as("agent")]
 
 
 class ToolResultData(ResponseModel):
@@ -548,7 +564,9 @@ class ToolResultData(ResponseModel):
 class RequiresActionData(ResponseModel):
     action_id: str
     #: `function_result`: a host tool's call, answered only by a `result` decision.
-    kind: Literal["tool_confirmation", "function_result"] = "tool_confirmation"
+    kind: Annotated[
+        Literal["tool_confirmation", "function_result"], unknown_as("tool_confirmation")
+    ] = "tool_confirmation"
     call_id: str
     name: str
     input: JsonValue
@@ -583,11 +601,27 @@ class TurnError(ResponseModel):
     message: str
 
 
+TurnOutcome = Literal["completed", "interrupted", "errored"]
+
+
 class TurnEndedData(ResponseModel):
-    outcome: Literal["completed", "interrupted", "errored"]
+    outcome: TurnOutcome
     error: TurnError | None = None
     reason: str | None = None  # deadline, budget, cancelled or restart
     undelivered_inputs: list[str] = Field(default_factory=list[str])
+
+    @model_validator(mode="before")
+    @classmethod
+    def read_new_outcome(cls, data: object) -> object:
+        """An outcome a newer harness adds reads as errored, with that outcome as its kind."""
+        if not isinstance(data, dict):
+            return data
+        fields = cast(dict[str, object], data)
+        outcome = fields.get("outcome")
+        if isinstance(outcome, str) and outcome not in get_args(TurnOutcome):
+            error = fields.get("error") or {"kind": outcome, "message": outcome}
+            return {**fields, "outcome": "errored", "error": error}
+        return fields
 
     @model_validator(mode="after")
     def require_error(self) -> TurnEndedData:
@@ -614,7 +648,7 @@ class HistoryGapData(ResponseModel):
 
     from_seq: int = Field(ge=0)
     to_seq: int = Field(ge=0)
-    reason: Literal["sandbox_restored"]
+    reason: str  # sandbox_restored
 
 
 class UserInputData(ResponseModel):
@@ -631,7 +665,7 @@ class ThreadStartedData(ResponseModel):
 
 class ThreadEndedData(ResponseModel):
     thread_id: str
-    outcome: Literal["completed", "interrupted", "errored"]
+    outcome: Annotated[TurnOutcome, unknown_as("errored")]
 
 
 # Event types an older reader cannot validate: sent only to a turn that asked for
@@ -754,7 +788,8 @@ class ModelEntry(ResponseModel):
     max_output_tokens: int | None = None
     input: list[str] = ["text"]  # text, image, file, audio, video; open set
     supports: list[str] = []  # tools, effort, web_search, ...; open set
-    price: ModelPrice | None = None  # None when unknown or dynamic
+    # None when unknown or dynamic, or unreadable: that model alone is not offered.
+    price: Annotated[ModelPrice | None, unknown_as(None)] = None
 
 
 class ModelsResponse(ResponseModel):
@@ -772,12 +807,11 @@ class CompleteRequest(WireModel):
     prompt: str
     max_tokens: int = Field(gt=0, le=32768)
     effort: Literal["none", "low", "medium", "high"] = "none"
-    routing: str | None = Field(default=None, pattern=r"^[a-z0-9-]{1,64}$")
 
 
 class CompleteResponse(ResponseModel):
     request_id: str
-    state: Literal["completed", "running", "lost"]
+    state: Annotated[Literal["completed", "running", "lost"], unknown_as("running")]
     text: str = ""
     refused: bool = False  # content filter or a refusal item
     usage: UsageData | None = None  # exactly one per request id; None when lost
@@ -797,8 +831,6 @@ def required_capabilities(request: TurnRequest | SteerRequest | CompleteRequest)
             needed.add("complete")
             if request.effort != "none":
                 needed.add("effort")
-            if request.routing is not None:
-                needed.add("routing")
         case TurnRequest():
             if request.effort is not None:
                 needed.add("effort")
@@ -808,8 +840,6 @@ def required_capabilities(request: TurnRequest | SteerRequest | CompleteRequest)
                 needed.add("keys_file")
             if request.web_search:
                 needed.add("web_search")
-            if request.routing is not None:
-                needed.add("routing")
             if request.workers is not None or "delegate" in request.tool_policy:
                 needed.add("workers")
             if request.open_events:

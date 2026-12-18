@@ -237,6 +237,7 @@ async def sync_agent(
             principal_id=principal.account_id,
             tenant_id=tenant_id,
             agent_name=agent_name,
+            account_id=principal.account_id,
             repos=repos,
             sessionmaker=rt.sessionmaker,
             fernet=fernet,

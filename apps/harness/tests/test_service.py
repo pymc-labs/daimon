@@ -482,7 +482,7 @@ async def test_qualified_turn_ids_reach_azure_only_on_these_loops(
 
 
 def test_capabilities_are_decided_per_loop_and_registry() -> None:
-    """pi serves every provider and offers effort, routing, search, steering and workers; the
+    """pi serves every provider and offers effort, search, steering and workers; the
     other loops reach Azure only. Every loop's Bash takes a turn's command limit."""
     both = ProviderRegistry({"azure": azure("http://a"), "openrouter": openrouter()}, None)
     only_openrouter = ProviderRegistry({"openrouter": openrouter()}, None)
@@ -491,7 +491,6 @@ def test_capabilities_are_decided_per_loop_and_registry() -> None:
     pi = base | {
         "cost_limit",
         "effort",
-        "routing",
         "steer",
         "web_search",
         "workers",

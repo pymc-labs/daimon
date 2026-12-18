@@ -11,6 +11,7 @@ import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -38,6 +39,7 @@ from daimon.adapters.teams import setup_card as tc
 from daimon.adapters.teams import setup_panel as tp
 from daimon.adapters.teams.card_actions import Actor
 from daimon.core import channel_backend as cb
+from daimon.core import selfhosted_models
 from daimon.core.agent_details import AgentDetails
 from daimon.core.authz import Subject
 from daimon.core.config import Settings, TurnSettings
@@ -52,10 +54,11 @@ from daimon.core.model_switch import (
     pick_or_refusal,
     preview_model_switch,
 )
+from daimon.core.pricing import ProviderPrice
 from daimon.core.scope import DeploymentDefault
-from daimon.core.selfhosted_models import ModelOffer
+from daimon.core.selfhosted_models import ModelOffer, OfferedModel, SelfhostedOffer
 from daimon.core.stores import security_audit
-from daimon.core.stores.domain import Role, TenantBackendPolicy
+from daimon.core.stores.domain import Role, SelfHostedSetupRow, TenantBackendPolicy
 from daimon.testing.db import DatabasePreflight, require_owned_sessionmaker
 from daimon.testing.factories import (
     make_account,
@@ -142,7 +145,7 @@ def seam(monkeypatch):
         configuration_digest="current",
         model="claude-opus-5-5",
     )
-    service = SimpleNamespace(enabled=True, _sessions=factory)
+    service = SimpleNamespace(enabled=True, _sessions=factory, _deployment=settings)
     service.preview = AsyncMock(
         side_effect=lambda actual, target, model=None, settings=None: Preview(
             target_backend=target or DEFAULT_BACKEND
@@ -161,8 +164,13 @@ def seam(monkeypatch):
     )
     service.tenant_policy = AsyncMock(return_value=policy)
     service.model_offer = AsyncMock(return_value=ModelOffer(policy, None))
-    # Nothing here is self-hosted, so a model is stored as given.
-    service.selection_model = AsyncMock(side_effect=lambda tenant, target, model: model)
+    # Core's own selection check, reading the offer this fake serves.
+    monkeypatch.setattr(
+        selfhosted_models,
+        "load_model_offer",
+        AsyncMock(side_effect=lambda *a, **kw: service.model_offer.return_value),
+    )
+    service.selection_model = cb.AgentBackendService.selection_model.__get__(service)
     service.read_selection = cb.AgentBackendService.read_selection.__get__(service)
     service.refused = None
 
@@ -308,6 +316,62 @@ async def test_direct_mcp_tool_registered_once_when_enabled(seam):
     names = [tool.name for tool in await mcp.list_tools()]
     assert names.count("set_agent_backend") == 1
     assert names.count("request_agent_backend_switch") == 1
+
+
+def _selfhosted_offer(policy: TenantBackendPolicy, *models: str, default: str) -> ModelOffer:
+    price = ProviderPrice(
+        provider="selfhosted",
+        model="m",
+        checked_on=datetime(2026, 12, 1, tzinfo=UTC).date(),
+        input=Decimal(1),
+        output=Decimal(2),
+        cache_read=Decimal(0),
+    )
+    offered = tuple(
+        OfferedModel(
+            id=model,
+            name=model,
+            provider="gateway",
+            context_window=None,
+            max_output_tokens=None,
+            input=frozenset({"text"}),
+            supports=frozenset({"tools"}),
+            price=price,
+            request_usd=Decimal(0),
+            price_source="reported",
+            fetched_at=datetime(2026, 12, 1, tzinfo=UTC),
+        )
+        for model in models
+    )
+    setup = SelfHostedSetupRow(
+        tenant_id=TENANT,
+        environment_id="sh_env",
+        agent_id="sh_agent",
+        harness_origin="https://harness.example",
+        auth_ref="TOKEN",
+        default_model=default,
+    )
+    return ModelOffer(policy, SelfhostedOffer(setup, offered))
+
+
+@pytest.mark.parametrize(("named", "stored"), [(None, "gateway/b"), ("gateway/a", "gateway/a")])
+async def test_direct_mcp_stores_the_self_hosted_model_the_offer_gives(
+    seam, monkeypatch, named, stored
+):
+    """No model named stores the team's default; a named one is stored as offered."""
+    policy = seam.service.model_offer.return_value.policy
+    seam.service.model_offer.return_value = _selfhosted_offer(
+        policy, "gateway/a", "gateway/b", default="gateway/b"
+    )
+    revision = SimpleNamespace(backend="selfhosted", model=stored, local=5)
+    change = AsyncMock(return_value=SimpleNamespace(revision=revision))
+    monkeypatch.setattr(mcp_agents, "change_model", change)
+    auth = AuthIdentity(account_id=ACCOUNT, tenant_id=TENANT, role=Role.ADMIN, is_admin=True)
+    result = await mcp_agents._set_agent_backend_impl(
+        seam.runtime, auth, "analyst", backend="selfhosted", model=named, expected_revision=4
+    )
+    assert change.await_args.args[1] == ModelRef(provider="selfhosted", id=stored)
+    assert (result["backend"], result["model"]) == ("selfhosted", stored)
 
 
 @pytest.mark.parametrize("backend", ["anthropic", "openai", "gemini", None])

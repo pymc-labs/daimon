@@ -65,10 +65,6 @@ class FakeProvider:
     price: Literal["reported", "table", "free"] = "reported"
     """The provider's ``price`` setting: whether a request's cost is the fake's ``cost``,
     computed by the host, or always zero."""
-    routing: Mapping[str, Mapping[str, JsonValue]] = field(
-        default_factory=dict[str, Mapping[str, JsonValue]]
-    )
-    """Preset name to the body fragment the harness merges into each request."""
     web_search_tool: Mapping[str, JsonValue] | None = None
     """The tool the harness appends to ``tools`` when a turn asks for web search."""
 
@@ -89,7 +85,7 @@ class HarnessTarget:
     http_transport: httpx.AsyncBaseTransport | None = None
     """Optional transport, for a harness mounted in-process as an ASGI app."""
     providers: tuple[FakeProvider, ...] = ()
-    """Providers that call the fake model; the cases about models, cost, effort, routing,
+    """Providers that call the fake model; the cases about models, cost, effort,
     search and ``/v0/complete`` run once per entry and skip when there are none."""
     multi_session: bool = False
     """True when the harness runs one tool identity per session (``HARNESS_SESSION_MODE=multi``);

@@ -19,10 +19,10 @@ from mux.drivers.selfhosted.wire import (
     MCPServer,
 )
 
-from ..fake_model_server import Usage, call_tool, say
+from ..fake_model_server import Shape, Usage, call_tool, say
 from ..fake_model_server.runner import serve_app
 from .cases_input import file_part, isolation, keys_file, search_tools
-from .cases_options import capabilities, effort, qualified_model, routing, usage_cost, web_search
+from .cases_options import capabilities, effort, qualified_model, usage_cost, web_search
 from .cases_run import (
     budget,
     command_limit,
@@ -359,6 +359,49 @@ async def usage_per_model_request(ctx: CaseContext) -> None:
     check(all(u.data["model"] == ctx.conversation for u in usages), "usage names another model")
 
 
+async def _broken_stream(ctx: CaseContext, shape: Shape) -> None:
+    """A stream that breaks after its content, with no usage, is never billed as measured:
+    its one usage outcome is ``usage_unavailable``, and the turn only completes on a request
+    that did end."""
+    ctx.script(say("half an answer", shape=shape), say("second try"))
+    run = await ctx.run_turn()
+    starts = run.of("model_request_started")
+    outcomes = [
+        e
+        for e in run.events
+        if e.type == "usage" or (e.type == "error" and e.data.get("kind") == "usage_unavailable")
+    ]
+    per_request = sorted(str(e.data.get("request_id")) for e in outcomes)
+    check(
+        per_request == sorted(str(e.data["request_id"]) for e in starts),
+        f"usage outcomes {per_request} for {len(starts)} model requests",
+    )
+    [broken] = [e for e in outcomes if e.data.get("request_id") == starts[0].data["request_id"]]
+    check(broken.type == "error", f"the {shape} stream was billed as measured: {broken.data}")
+    if run.outcome == "completed":
+        text = text_of(run.of("agent_message")[-1].data)
+        check(len(starts) == 2 and "second try" in text, f"completed on the {shape} stream")
+
+
+async def stream_error(ctx: CaseContext) -> None:
+    await _broken_stream(ctx, "error_midway")
+
+
+async def stream_cut(ctx: CaseContext) -> None:
+    await _broken_stream(ctx, "cut_short")
+
+
+async def split_arguments(ctx: CaseContext) -> None:
+    """Tool call arguments streamed in pieces reach the tool whole."""
+    write = call_tool(ctx.tool("write"), WRITE_CALL, call_id="split", shape="split_arguments")
+    ctx.script(write, say("saved"))
+    run = await ctx.run_turn()
+    check(run.outcome == "completed", f"outcome {run.outcome}")
+    [use] = [e for e in run.of("tool_use") if is_call(e.data["call_id"], "split")]
+    check(use.data["input"] == WRITE_CALL, f"the tool got {use.data['input']}")
+    check(tool_result(run.events, "split").data.get("is_error") is not True, "the write failed")
+
+
 async def skills_delivery(ctx: CaseContext) -> None:
     marker = f"SKILL-MARKER-{uuid4().hex}"
     skill = InlineSkill(name="conformance-skill", files={"SKILL.md": f"# Conformance\n{marker}\n"})
@@ -483,6 +526,9 @@ CASES: tuple[Case, ...] = (
     Case("cursor_fence_and_gap", cursor_fence_and_gap),
     Case("post_cursor_fence", post_cursor_fence),
     Case("usage_per_model_request", usage_per_model_request),
+    Case("stream_error", stream_error),
+    Case("stream_cut", stream_cut),
+    Case("split_arguments", split_arguments),
     Case("skills_delivery", skills_delivery),
     Case("mcp_delivery", mcp_delivery),
     Case("no_builtin_tools", no_builtin_tools),
@@ -491,7 +537,6 @@ CASES: tuple[Case, ...] = (
     Case("qualified_model", qualified_model, needs=("providers",)),
     Case("usage_cost", usage_cost, needs=("providers",)),
     Case("effort", effort, needs=("providers", "effort")),
-    Case("routing", routing, needs=("providers", "routing")),
     Case("web_search", web_search, needs=("providers", "web_search")),
     Case("file_part", file_part, needs=("file_parts",)),
     Case("keys_file", keys_file, needs=("keys_file",)),

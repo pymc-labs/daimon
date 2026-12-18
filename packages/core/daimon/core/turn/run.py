@@ -155,6 +155,7 @@ from daimon.core.turn.output import (
 from daimon.core.turn.persistence import BindingSuperseded, LeaseWait, TurnPersistence
 from daimon.core.turn.posture import (
     Billed,
+    BillingExempt,
     BillingPosture,
     PolicyApproval,
     ToolConfirmation,
@@ -237,7 +238,14 @@ class _ProviderActionKwargs(TypedDict, total=False):
 
 
 def prepared_billing(prepared: PreparedTurn, *, tenant_id: uuid.UUID) -> BillingPosture:
-    """Choose the native recorder only for a proved foreign prepared session."""
+    """Choose the native recorder only for a proved foreign prepared session; a turn
+    admitted as no person's (`Admission.billing_exempt`) is proved the same, then exempt."""
+    posture = _proved_billing(prepared, tenant_id=tenant_id)
+    exempt = prepared.admission.billing_exempt
+    return posture if exempt is None else BillingExempt(reason=exempt)
+
+
+def _proved_billing(prepared: PreparedTurn, *, tenant_id: uuid.UUID) -> BillingPosture:
     revision = prepared.admission.backend_revision
     profile = revision.profile if revision is not None else "anthropic.managed_agents"
     ref = prepared.session_ref
@@ -1356,6 +1364,7 @@ async def run_prepared_turn(
     request_text: str | None = None,
     request_ref: str | None = None,
     continues: TaskContinuationRow | None = None,
+    steerable: bool = False,
 ) -> RunOutcome:
     """Drive an admitted turn, including unattended wakes.
 
@@ -1365,6 +1374,8 @@ async def run_prepared_turn(
     `request_ref` is the platform's id for the person's message, kept with it
     when the agent is monitored. `continues` is the queued work this turn carries
     on: its answer is kept with the question that was open when it was queued.
+    `steerable` lets an unattended turn whose caller offers messages to it (an agent
+    chat's) take them, as a person's chat reply does.
     """
     # Imported here: `daimon.core.helpers` runs helper turns through this module.
     from daimon.core.helpers import serve_helpers
@@ -1466,10 +1477,13 @@ async def run_prepared_turn(
     # A person waits on a chat reply: what they send meanwhile may be steered into it.
     reply = (
         steering.bind(external_user_id, prepared.ma_session_id)
-        if origin in _CHAT_RENDERED_ORIGINS
-        and attended is not False
-        and watch_row is None
-        and job_row is None
+        if steerable
+        or (
+            origin in _CHAT_RENDERED_ORIGINS
+            and attended is not False
+            and watch_row is None
+            and job_row is None
+        )
         else None
     )
     # Only this turn may open its reply; a turn it starts sees none.

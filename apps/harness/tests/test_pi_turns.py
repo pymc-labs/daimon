@@ -34,7 +34,7 @@ KEY = "sk-proof-provider-key"
 HEADER: dict[str, JsonValue] = {"type": "session", "version": 3, "id": "s1", "cwd": "/old"}
 REQUEST: JsonValue = {"request": {"body": {"messages": [{"role": "user", "content": "hi"}]}}}
 SETTLED: JsonValue = {"emit": {"type": "agent_settled"}}
-EXTRAS = 'routing = { zdr = { provider = { zdr = true } } }\nweb_search_tool = { type = "proof:search" }\n'
+EXTRAS = 'web_search_tool = { type = "proof:search" }\n'
 
 
 def reply(text: str, stop: str = "stop") -> list[JsonValue]:
@@ -429,14 +429,13 @@ async def test_relay_failure_ends_errored_whatever_pi_says(tmp_path, monkeypatch
 
 
 async def test_pi_capabilities_reach_pi_and_the_request(tmp_path, monkeypatch):
-    """effort is pi's thinking level; routing and web_search reach the upstream body; a denied
+    """effort is pi's thinking level; web_search reaches the upstream body; a denied
     search tool is left out of the bridge (search_tools); a provider id routes (providers)."""
     async with pi_loop(tmp_path, monkeypatch, extras=EXTRAS) as (client, server, fake):
         server.script([say("Ok")])
         fake.script([{"expect": "prompt"}, REQUEST, *reply("Ok"), session("hi", "Ok"), SETTLED])
         body = pi_turn(
             effort="high",
-            routing="zdr",
             web_search=True,
             tool_policy={"glob": "deny", "grep": "ask"},
         )
@@ -447,17 +446,15 @@ async def test_pi_capabilities_reach_pi_and_the_request(tmp_path, monkeypatch):
     argv = [str(arg) for arg in start["argv"]]  # type: ignore[union-attr]
     assert argv[argv.index("--thinking") + 1] == "high", "effort is the thinking level"
     (upstream,) = server.requests
-    assert upstream.body["provider"] == {"zdr": True}, "the routing preset is merged"
     assert {"type": "proof:search"} in upstream.body["tools"], "the search tool is added"
     tools = [tool["name"] for tool in json.loads(str(start["bridge"]))["tools"]]
     assert "grep" in tools and "glob" not in tools, "a denied tool is never offered"
-    assert set(health) >= {"effort", "routing", "web_search", "search_tools", "providers"}
+    assert set(health) >= {"effort", "web_search", "search_tools", "providers"}
 
 
-@pytest.mark.parametrize("field", [{"routing": "nope"}, {"web_search": True}])
-async def test_refused_routing_or_search_answers_422_before_the_turn(tmp_path, monkeypatch, field):
+async def test_a_refused_search_answers_422_before_the_turn(tmp_path, monkeypatch):
     async with pi_loop(tmp_path, monkeypatch) as (client, _, fake):
-        response = await client.post("/v0/turns", json=pi_turn(**field))
+        response = await client.post("/v0/turns", json=pi_turn(web_search=True))
     assert (response.status_code, response.json()["detail"]) == (422, "unsupported_field")
     assert fake.records("start") == [], "pi never started"
 

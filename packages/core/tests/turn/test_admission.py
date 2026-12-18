@@ -178,6 +178,37 @@ async def test_admission_names_a_pinned_channels_backend_before_it_refuses(
     )
 
 
+async def test_a_turn_no_person_pays_for_skips_only_the_spend_gate(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """An over-balance tenant still admits an exempt turn, and its helpers inherit it."""
+    tenant = await make_tenant(db_session)
+    await _tenant_config(db_session, tenant=tenant)
+    await db_session.commit()
+    router = resolved_agent_env_router(
+        ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id),
+        ma_environment(id="env_1", name="default", tenant_id=tenant.id),
+    )
+    deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
+    admission = await admit(
+        deps,
+        origin="agent_chat",
+        attended=False,
+        tenant_id=tenant.id,
+        requester_org=RequesterOrg.HOST,
+        platform=tenant.platform,
+        external_user_id="user-1",
+        channel_id="chan-1",
+        now=_NOW,
+        billing_exempt="mcp-internal-caller",
+    )
+    assert admission.billing_exempt == "mcp-internal-caller", "the exemption is admitted"
+    assert admission.request is not None, "admit keeps what it was called with"
+    assert admission.request.billing_exempt == "mcp-internal-caller", "a helper inherits it"
+
+
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
 async def test_admit_over_balance_tenant_raises_admission_denied_balance_depleted(
     db_session: AsyncSession,

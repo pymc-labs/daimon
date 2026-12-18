@@ -469,6 +469,43 @@ async def test_usage_read_in_a_later_turn_bills_whom_its_own_turn_billed(session
     assert billed == {"a-1": ("person-a", "agent-a"), "old-1": ("person-b", "agent-b")}
 
 
+async def test_usage_of_a_turn_no_person_pays_for_is_neither_recorded_nor_charged(
+    sessions, monkeypatch
+):
+    """An exempt turn (an operator's, an internal caller's) prices its requests for its
+    footer but leaves no usage row and no debit, as an exempt Claude turn does."""
+    from daimon.core.provider_turn_cost import LateTurnCosts
+    from daimon.core.selfhosted_usage import ChargedTo
+    from daimon.core.usage_totals import ProviderUsageTotals
+
+    await admit_selfhosted_usage(
+        sessionmaker=sessions,
+        tenant_id=TENANT,
+        binding_id="selfhosted-binding",
+        session_ref=observation().session,
+        admission_key="exempt",
+        tariff=TARIFF,
+        charged_to=ChargedTo(
+            platform_user_id="operator", channel_id="channel", agent_id="agent", exempt=True
+        ),
+    )
+    costs = LateTurnCosts()
+    monkeypatch.setattr("daimon.core.provider_turn_cost.LATE_TURN_COSTS", costs)
+    usage = observation(id="selfhosted:request:exempt-1")
+    assert not await record(sessions, usage, admission_key="exempt"), "nothing is settled"
+    async with sessions() as session:
+        rows = await usage_events.list_for_tenant(session, tenant_id=TENANT)
+    assert rows == [], "an exempt turn's usage leaves no usage row"
+    assert await balance(sessions) == 0, "an exempt turn is never debited"
+
+    async def show(debit: float, *, estimated: bool = False) -> bool:
+        return True
+
+    totals = ProviderUsageTotals().add_observation(usage)
+    debit = costs.turn_debit(totals, markup=Decimal("1.5"), show=show)
+    assert debit is not None and debit > 0, "the turn's cost is still known to its caller"
+
+
 async def test_a_free_model_settles_infrastructure_only_whatever_it_reports(sessions):
     await admit(sessions, tariff=FREE, key="free")
     usage = observation(

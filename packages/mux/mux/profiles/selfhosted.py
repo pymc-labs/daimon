@@ -2,6 +2,11 @@
 
 HTTP driver tests cover turn lifecycle, approvals, cancellation and durable replay.
 Usage remains unwaivable at admission; missing measurements never become zero.
+
+The harness runs an agent's `[self]` roster as workers of the reply: the host translates
+the roster into the turn's `workers` (`daimon.core.self_helpers`), and it does so only for
+a profile without native `multiagent`. So `multiagent` stays unsupported here while the
+driver sends workers.
 """
 
 from __future__ import annotations

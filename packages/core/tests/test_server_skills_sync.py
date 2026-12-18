@@ -77,6 +77,9 @@ class FakeTarget:
     refuses: set[str] = field(default_factory=set[str])
     published: list[str] = field(default_factory=list[str])
 
+    def serves(self, mirror: ServerSkillRow) -> bool:
+        return True
+
     async def publish(self, mirror: ServerSkillRow, bundle: SkillBundle) -> str:
         if self.failing:
             raise TargetError("down")

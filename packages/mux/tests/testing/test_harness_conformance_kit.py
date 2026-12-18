@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
+from mux.drivers.selfhosted.wire import SteerRequest, TextPart
 from mux.testing.fake_model_server import FakeModelServer
 from mux.testing.harness_conformance import (
     CASES,
@@ -204,6 +205,19 @@ def listing_handler(*capabilities: str) -> Handler:
     return handle
 
 
+async def test_a_listed_capability_whose_probe_errors_fails_the_case() -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v0/healthz":
+            return listing_handler("keys_file")(request)
+        if request.url.path == "/v0/turns" and b"keys_file" in request.content:
+            return httpx.Response(500, json={"detail": "internal"})
+        return httpx.Response(422, json={"detail": "unsupported_capability"})
+
+    (result,) = await run_conformance(target_with(handle), only=["capabilities"])
+    assert result.status == "fail", "a listed field the harness fails on is not served"
+    assert "keys_file is listed" in result.detail
+
+
 async def test_cases_skip_with_the_missing_capability_and_never_call_the_harness() -> None:
     gated = [case for case in CASES if case.needs]
     results = await run_conformance(target_with(listing_handler()), cases=gated)
@@ -213,8 +227,8 @@ async def test_cases_skip_with_the_missing_capability_and_never_call_the_harness
 
 
 async def test_provider_cases_skip_when_the_target_names_no_provider() -> None:
-    everything = ("complete", "cost_limit", "effort", "providers", "routing", "web_search")
-    names = ["qualified_model", "usage_cost", "effort", "routing", "web_search", "budget"]
+    everything = ("complete", "cost_limit", "effort", "providers", "web_search")
+    names = ["qualified_model", "usage_cost", "effort", "web_search", "budget"]
     names += ["complete", "complete_restart", "models_stale"]
     results = await run_conformance(target_with(listing_handler(*everything)), only=names)
     assert [r.status for r in results] == ["skip"] * len(names)
@@ -246,15 +260,6 @@ def test_png_bytes_is_a_valid_image() -> None:
     assert kinds == [b"IHDR", b"IDAT", b"IEND"]
 
 
-def test_contains_matches_a_fragment_inside_a_request_body() -> None:
-    from mux.testing.harness_conformance.cases_options import contains
-
-    body = {"model": "m", "provider": {"order": ["a", "b"], "allow_fallbacks": False}}
-    assert contains(body, {"provider": {"order": ["a", "b"]}})
-    assert not contains(body, {"provider": {"order": ["a"]}})
-    assert not contains(body, {"extra": {}})
-
-
 async def test_run_turn_waits_on_the_session_the_request_names() -> None:
     from mux.testing.harness_conformance.client import HarnessClient
     from mux.testing.harness_conformance.target import CaseContext
@@ -280,3 +285,25 @@ async def test_run_turn_waits_on_the_session_the_request_names() -> None:
     turn = request.turn_id
     run = await context.run_turn(request)
     assert run.types == ["turn_ended"]
+
+
+async def test_a_call_about_a_turn_names_its_session_as_the_driver_does() -> None:
+    from mux.testing.harness_conformance.client import HarnessClient
+    from mux.testing.harness_conformance.target import CaseContext
+
+    seen: list[httpx.URL] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url)
+        return httpx.Response(202, json={})
+
+    target = target_with(handle, session_id="own")
+    client = HarnessClient("http://h", "t", transport=target.http_transport)
+    request = CaseContext(target, client, "x").turn_request(session_id="other")
+    steer = SteerRequest(input_id="i", input=[TextPart(text="x")])
+    await client.submit(request, after_seq=3)
+    await client.steer(request.turn_id, steer)
+    await client.cancel(request.turn_id)
+    await client.steer("unknown", steer, session_id="own")
+    assert [url.params.get("session_id") for url in seen] == ["other", "other", "other", "own"]
+    assert seen[0].params["after_seq"] == "3"

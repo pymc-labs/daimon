@@ -194,6 +194,7 @@ from daimon.core.turn.errors import (
 )
 from daimon.core.turn.invocation import unattended_invocation
 from daimon.core.turn.outcomes import TurnObservation, backend_label, current_outcome
+from daimon.core.turn.posture import ExemptReason
 from daimon.core.turn.slots import register_spend_recheck
 from daimon.core.turn.stage_timing import elapsed_ms, stage_timer
 from daimon.core.turn_hold import RequesterOrg, TurnHold
@@ -451,6 +452,8 @@ class AdmitRequest:
     relay_scoped: bool = False
     # The standing the turn read for its person (`Admission.person`); its helpers take it.
     person: Standing | None = None
+    # The turn is not charged (`Admission.billing_exempt`); nor are its helpers.
+    billing_exempt: ExemptReason | None = None
 
 
 @dataclass
@@ -572,6 +575,9 @@ class Admission:
     features: FeatureSnapshot | None = field(default=None, compare=False, repr=False)
     # A routine fire whose admin opt-in matched this run keeps its built-in tools.
     routine_sandbox_tools: bool = field(default=False, compare=False, repr=False)
+    # No person pays for this turn (`admit(billing_exempt=...)`): no spend gate ran,
+    # and its usage is not charged (`daimon.core.turn.run.prepared_billing`).
+    billing_exempt: ExemptReason | None = None
     # The GitHub answer of the room rule (`daimon.core.outside_access`), decided again by
     # `reauthorize` when the session is built. Only mode `on` applies it.
     github: GithubAccess = KEEP_GITHUB
@@ -819,7 +825,8 @@ async def admit(
     is_dm: bool = False,
     dm_source_channel_id: str | None = None,
     dm_agent_name: str | None = None,
-    routine_agent_name: str | None = None,
+    own_agent_name: str | None = None,
+    billing_exempt: ExemptReason | None = None,
     routine_thread_id: str | None = None,
     dm_no_source: bool = False,
     cold_dm: bool = False,
@@ -853,7 +860,8 @@ async def admit(
     `principal_platform` names the platform `external_user_id` belongs to when it
     is not the one the turn runs on (a web person linked to a platform account).
     `helper` admits a helper's turn as its agent (`admit_helper`), and
-    `routine_agent_name` a routine's fire as the routine's own agent, and
+    `own_agent_name` a turn as a named agent rather than the channel's (a routine's
+    fire, an agent chat), `billing_exempt` a turn no person pays for (no spend gate), and
     `routine_thread_id` the thread it posts to, whose kept provider it runs on.
     """
     observation = current_outcome.get() or TurnObservation(
@@ -877,7 +885,8 @@ async def admit(
                 is_dm=is_dm,
                 dm_source_channel_id=dm_source_channel_id,
                 dm_agent_name=dm_agent_name,
-                routine_agent_name=routine_agent_name,
+                own_agent_name=own_agent_name,
+                billing_exempt=billing_exempt,
                 routine_thread_id=routine_thread_id,
                 dm_no_source=dm_no_source,
                 cold_dm=cold_dm,
@@ -951,6 +960,7 @@ async def admit(
         public_thread=public_thread,
         relay_scoped=result.relay_scoped,
         person=result.person,
+        billing_exempt=billing_exempt,
     )
     return replace(result, observation=observation, request=request)
 
@@ -988,6 +998,7 @@ async def admit_helper(
         surface=request.surface,
         principal_platform=request.principal_platform,
         public_thread=request.public_thread,
+        billing_exempt=request.billing_exempt,
         helper=replace(helper, relay_scoped=request.relay_scoped, person=request.person),
     )
 
@@ -1018,7 +1029,8 @@ async def admit_impl(
     is_dm: bool = False,
     dm_source_channel_id: str | None = None,
     dm_agent_name: str | None = None,
-    routine_agent_name: str | None = None,
+    own_agent_name: str | None = None,
+    billing_exempt: ExemptReason | None = None,
     routine_thread_id: str | None = None,
     dm_no_source: bool = False,
     cold_dm: bool = False,
@@ -1060,7 +1072,8 @@ async def admit_impl(
         is_dm=is_dm,
         dm_source_channel_id=dm_source_channel_id,
         dm_agent_name=dm_agent_name,
-        routine_agent_name=routine_agent_name,
+        own_agent_name=own_agent_name,
+        billing_exempt=billing_exempt,
         routine_thread_id=routine_thread_id,
         dm_no_source=dm_no_source,
         cold_dm=cold_dm,
@@ -1104,7 +1117,8 @@ async def _admit_gates(
     is_dm: bool = False,
     dm_source_channel_id: str | None = None,
     dm_agent_name: str | None = None,
-    routine_agent_name: str | None = None,
+    own_agent_name: str | None = None,
+    billing_exempt: ExemptReason | None = None,
     routine_thread_id: str | None = None,
     dm_no_source: bool = False,
     cold_dm: bool = False,
@@ -1330,12 +1344,12 @@ async def _admit_gates(
             config = config.model_copy(
                 update={"agent_name": dm_agent_name, "responder_ma_agent_id": None}
             )
-        if routine_agent_name is not None:
-            # A routine runs its own agent, not the channel's, in a fresh scope.
+        if own_agent_name is not None:
+            # A routine or an agent chat runs its own agent, not the channel's, in a fresh scope.
             if thread_id is not None:
-                raise ValueError("A routine's agent override requires a fresh scope")
+                raise ValueError("An own-agent override requires a fresh scope")
             config = config.model_copy(
-                update={"agent_name": routine_agent_name, "responder_ma_agent_id": None}
+                update={"agent_name": own_agent_name, "responder_ma_agent_id": None}
             )
         # Feature-disabled turns retain the existing channel read and skip all
         # agent preference, materialization and thread-pinning work.
@@ -2099,13 +2113,17 @@ async def _admit_gates(
         person=spend_person,
     )
     # One gate decides balance, channel budget and allowance, in that order, on
-    # one checked-out connection under READ COMMITTED.
+    # one checked-out connection under READ COMMITTED. A turn no person pays for skips it.
     async with deps.sessionmaker() as billing_session:
-        block = await spend_gate(
-            billing_session,
-            request=spend_request,
-            markup=deps.markup,
-            now=now,
+        block = (
+            None
+            if billing_exempt is not None
+            else await spend_gate(
+                billing_session,
+                request=spend_request,
+                markup=deps.markup,
+                now=now,
+            )
         )
         mark("spend_gate")
         if block == "balance_depleted":
@@ -2145,15 +2163,16 @@ async def _admit_gates(
                 server_admins=deps.server_admins,
             )
         raise AdmissionDenied(reason="channel_budget_exceeded")
-    register_spend_recheck(
-        partial(
-            spend_gate_in_new_session,
-            deps.sessionmaker,
-            request=spend_request,
-            markup=deps.markup,
-            checks=AFTER_QUEUE_CHECKS,
+    if billing_exempt is None:
+        register_spend_recheck(
+            partial(
+                spend_gate_in_new_session,
+                deps.sessionmaker,
+                request=spend_request,
+                markup=deps.markup,
+                checks=AFTER_QUEUE_CHECKS,
+            )
         )
-    )
 
     if daimon_record:
         # Daimon record skills are record references, resolved by the harness's
@@ -2258,6 +2277,7 @@ async def _admit_gates(
         environment=environment,
         config=config.model_copy(update={"responder_ma_agent_id": agent.id}),
         budget_channel_id=budget_channel_id,
+        billing_exempt=billing_exempt,
         channel_skills=channel_skills,
         platform_skill_ids=frozenset(skill.skill_id for skill in platform_skills),
         grant=grant,

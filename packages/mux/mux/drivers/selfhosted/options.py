@@ -34,7 +34,6 @@ class TurnOptions:
     """
 
     effort: Effort | None = None
-    routing: str | None = None
     web_search: bool = False
     read_only: bool = False
     #: Asked as each request is built: whether this turn may run built-ins (None: yes).

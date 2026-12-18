@@ -31,6 +31,19 @@ PI_STYLES = {
     "messages": ("anthropic_messages", "/v1/messages"),
 }
 LOOPS = ["agents_sdk", "codex", *(f"pi:{style}" for style in PI_STYLES)]
+# What every loop must list, and pi besides. A case gated on these alone must pass: a skip
+# fails, so a loop that stops listing one of them turns the suite red. `isolation` may
+# skip anywhere: it needs one tool identity per session, which this target does not run.
+LISTED = {"command_limit", "file_parts", "keys_file", "open_events", "repositories", "search_tools"}
+PI_LISTED = LISTED | {
+    "complete",
+    "cost_limit",
+    "effort",
+    "providers",
+    "steer",
+    "web_search",
+    "workers",
+}
 # How each loop names tools to the model. Codex exposes every harness tool as `harness_<name>`.
 MODEL_NAMES: dict[str, dict[str, Callable[..., str]]] = {
     "agents_sdk": {},
@@ -149,7 +162,6 @@ def pi_providers(style: str) -> tuple[FakeProvider, ...]:
     """Two providers on the style under test: one that reports its cost, one that is free."""
     paid = FakeProvider(
         f"fake-{style}".replace("_", "-"),
-        routing={"fast": {"x_route": {"order": ["fast"]}}},
         web_search_tool={"type": "fake_web_search"},
     )
     return (paid, FakeProvider(f"{paid.id}-free", price="free"))
@@ -166,7 +178,6 @@ def providers_file(path: Path, fake_url: str, style: str) -> None:
             "auth": "x_api_key" if style == "messages" else "bearer",
             "price": provider.price,
             "defaults": {"supports": ["effort"]},
-            "routing": {name: dict(fragment) for name, fragment in provider.routing.items()},
             "web_search_tool": dict(provider.web_search_tool) if provider.web_search_tool else None,
         }
         for provider in pi_providers(style)
@@ -244,9 +255,11 @@ async def target(
 
 
 @pytest.mark.parametrize("case", [case.name for case in CASES])
-async def test_case(case: str, target: HarnessTarget) -> None:
+async def test_case(case: str, loop: str, target: HarnessTarget) -> None:
     [result] = await run_conformance(target, only=[case])
     print(f"{result.status.upper()} {result.name} {result.detail}")
-    if result.status == "skip":
+    needs = {need for listed in CASES if listed.name == case for need in listed.needs}
+    must_list = PI_LISTED if loop.startswith("pi:") else LISTED
+    if result.status == "skip" and (case == "isolation" or not needs <= must_list):
         pytest.skip(result.detail)
     assert result.status == "pass", result.detail

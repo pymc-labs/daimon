@@ -1,0 +1,636 @@
+"""Agent chat with an agent on another provider than Claude: the conversations an agent key,
+the hub or the CLI hold, kept by Daimon (`stores.agent_chat_conversations`).
+
+A Managed Agents conversation lives in its session; any other provider's runs as unattended
+turns of the chat path (admit, `bind_session`, `run_prepared_turn`) in the conversation's
+own scope, one at a time, in a task of the process that started them. That runner keeps the
+row current: status, the turn's cost before markup, a heartbeat, and a stop asked from any
+process. A message sent while a turn runs is offered to it (`daimon.core.turn.steering`); one
+it does not take is queued and runs next. A runner whose process stopped is claimed by the
+next reader: a self-hosted turn is re-attached under its own key, as the harness keeps
+running it; any other provider's fails with `RESTARTED`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import contextvars
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Literal, cast, get_args
+
+import structlog
+from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
+from daimon.core.authz import Surface
+from daimon.core.provider_turn_cost import LATE_TURN_COSTS
+from daimon.core.stores import agent_chat_conversations as conversations
+from daimon.core.stores import mux_state
+from daimon.core.stores.agent_chat_conversations import AgentChatConversationRow
+from daimon.core.stores.domain import Role
+from daimon.core.thread_release import caller_slot, release_now
+from daimon.core.turn import steering
+from daimon.core.turn.admission import Admission, admit
+from daimon.core.turn.ceiling import turn_deadline
+from daimon.core.turn.deps import TurnDeps
+from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.lifecycle import TurnLifecycle
+from daimon.core.turn.posture import ExemptReason
+from daimon.core.turn.prepare import bind_session
+from daimon.core.turn.run import run_prepared_turn
+from daimon.core.turn.state import TurnState
+from daimon.core.turn.unattended import is_provider_turn, require_explicit_execution
+from daimon.core.turn_hold import RequesterOrg
+from mux.contracts.events import Event
+from mux.profiles import get_profile
+
+log = structlog.get_logger(__name__)
+
+HANDLE_PREFIX = "chat_"
+RESTARTED = "The service restarted during this turn. Use continue_turn to go on."
+AGENT_CHANGED = "This agent changed since this conversation started. Start a new one."
+HEARTBEAT_S = 10.0
+STALE_AFTER = timedelta(seconds=60)
+_SCOPE = f"{CHANNEL_SCOPE_PREFIX}agent-chat:"
+_CENTS = Decimal("0.000001")
+
+type Refusal = Literal["not_found", "archived", "agent_changed"]
+
+
+class ConversationRefused(Exception):
+    """The conversation cannot take this message: unknown to the caller, archived, or its
+    agent changed since it started."""
+
+    def __init__(self, reason: Refusal) -> None:
+        super().__init__(reason)
+        self.reason: Refusal = reason
+
+
+def handle_of(conversation_id: uuid.UUID) -> str:
+    return HANDLE_PREFIX + conversation_id.hex
+
+
+def conversation_of(handle: str) -> uuid.UUID | None:
+    """The conversation a `chat_` handle names; None for any other handle."""
+    if not handle.startswith(HANDLE_PREFIX):
+        return None
+    try:
+        return uuid.UUID(hex=handle.removeprefix(HANDLE_PREFIX))
+    except ValueError:
+        return None
+
+
+def agent_chat_scope(conversation_id: uuid.UUID) -> str:
+    """The one thread a conversation's turns bind."""
+    return f"{_SCOPE}{conversation_id}"
+
+
+@dataclass(frozen=True)
+class ChatCaller:
+    """Whom a conversation's turns are admitted for: the caller's own account on its
+    platform, in its key's channel (None: the conversation's own scope), on `surface`
+    (the hub's for a pin-exempt admin). `billing_exempt` when no person pays."""
+
+    tenant_id: uuid.UUID
+    platform: str
+    external_user_id: str
+    channel_id: str | None = None
+    surface: Surface = Surface.AGENT_CHAT
+    billing_exempt: ExemptReason | None = None
+    role: Role | None = None
+    role_ids: tuple[str, ...] = ()
+
+
+async def admit_agent_chat(
+    deps: TurnDeps,
+    caller: ChatCaller,
+    *,
+    agent_name: str,
+    channel_id: str,
+    now: datetime,
+) -> Admission:
+    """Admit a turn of `agent_name` for the caller, unattended, with built-ins off.
+
+    Refused (`backend_unsupported`) on Claude, whose conversations are sessions of their
+    own, and on a provider whose shell is always on (`SHELL_UNATTENDED`)."""
+    admission = await admit(
+        deps,
+        tenant_id=caller.tenant_id,
+        platform=caller.platform,
+        external_user_id=caller.external_user_id,
+        channel_id=channel_id,
+        now=now,
+        role=caller.role,
+        role_ids=caller.role_ids,
+        requester_org=RequesterOrg.HOST,
+        origin="agent_chat",
+        attended=False,
+        surface=caller.surface,
+        own_agent_name=agent_name,
+        billing_exempt=caller.billing_exempt,
+    )
+    revision = admission.backend_revision
+    if not is_provider_turn(admission) or revision is None:
+        raise AdmissionDenied(reason="backend_unsupported")
+    require_explicit_execution(revision.profile, sandbox=False)
+    return admission
+
+
+def agent_revision(admission: Admission) -> str:
+    """What a conversation keeps running on: its profile, agent version and configuration."""
+    revision = admission.backend_revision
+    assert revision is not None, "an agent chat turn runs on a provider revision"
+    agent = admission.agent
+    return f"{revision.profile}|{agent.id}|{agent.version}|{revision.digest}"
+
+
+@dataclass(frozen=True)
+class DriveRequest:
+    """One turn to run: the message, keyed by its turn id, in the conversation's scope."""
+
+    admission: Admission
+    caller: ChatCaller
+    scope: str
+    message: str
+    operation_key: str
+    reuse_existing: bool
+    cancel: asyncio.Event
+    lifecycle: TurnLifecycle
+    on_session: Callable[[str], Awaitable[None]]
+
+
+type Drive = Callable[[TurnDeps, DriveRequest], Awaitable[TurnState]]
+
+
+async def drive_turn(deps: TurnDeps, request: DriveRequest) -> TurnState:
+    """Bind the conversation's session and run the turn on it, unattended and steerable."""
+    admission, caller = request.admission, request.caller
+    deadline = turn_deadline(now=datetime.now(UTC), ceiling_s=admission.turn_ceiling_s)
+    prepared = await bind_session(
+        deps,
+        admission,
+        tenant_id=caller.tenant_id,
+        platform=caller.platform,
+        external_user_id=caller.external_user_id,
+        thread_id=request.scope,
+        session_account_id=admission.account_id,
+        reuse_existing=request.reuse_existing,
+        deadline=deadline,
+    )
+    ref = prepared.session_ref
+    await request.on_session(ref.id if ref is not None else prepared.ma_session_id)
+
+    async def reseed() -> str:
+        return request.message
+
+    outcome = await run_prepared_turn(
+        deps,
+        prepared,
+        tenant_id=caller.tenant_id,
+        platform=caller.platform,
+        thread_id=request.scope,
+        external_user_id=caller.external_user_id,
+        user_message=request.message,
+        lifecycle=request.lifecycle,
+        cancel=request.cancel,
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda _: request.lifecycle,
+        origin="chat",
+        attended=False,
+        deadline=deadline,
+        operation_key=request.operation_key,
+        steerable=True,
+    )
+    return outcome.state
+
+
+class _Quiet(TurnLifecycle):
+    """Nothing renders a conversation's turn: its caller reads the journal."""
+
+    async def on_render(self, state: TurnState) -> None:
+        return None
+
+    async def on_terminal_success(self, state: TurnState) -> None:
+        return None
+
+    async def on_terminal_failure(self, state: TurnState, err: Exception) -> None:
+        return None
+
+
+@dataclass
+class _Runner:
+    turn_id: str
+    cancel: asyncio.Event = field(default_factory=asyncio.Event)
+    reply: steering.Reply | None = None
+    offered: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+
+
+def _caller_of(row: AgentChatConversationRow) -> ChatCaller:
+    return ChatCaller(
+        tenant_id=row.tenant_id,
+        platform=row.platform,
+        external_user_id=row.external_user_id,
+        channel_id=row.channel_id,
+        surface=Surface(row.surface),
+        billing_exempt=_exempt(row.billing_exempt),
+    )
+
+
+def _exempt(value: str | None) -> ExemptReason | None:
+    return cast(ExemptReason, value) if value in get_args(ExemptReason) else None
+
+
+def _described(error: BaseException) -> str:
+    message = getattr(error, "message", None)
+    return message if isinstance(message, str) and message else str(error) or type(error).__name__
+
+
+class AgentChats:
+    """The process's agent chat conversations on providers other than Claude."""
+
+    def __init__(
+        self,
+        deps: TurnDeps,
+        *,
+        drive: Drive = drive_turn,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        heartbeat_s: float = HEARTBEAT_S,
+        stale_after: timedelta = STALE_AFTER,
+    ) -> None:
+        self._deps, self._drive, self._clock = deps, drive, clock
+        self._heartbeat_s, self._stale_after = heartbeat_s, stale_after
+        self._runners: dict[uuid.UUID, _Runner] = {}
+        self._tasks: dict[uuid.UUID, asyncio.Task[None]] = {}
+
+    async def get(
+        self, tenant_id: uuid.UUID, conversation_id: uuid.UUID
+    ) -> AgentChatConversationRow | None:
+        async with self._deps.sessionmaker() as db:
+            return await conversations.get(db, tenant_id=tenant_id, conversation_id=conversation_id)
+
+    async def start(
+        self,
+        caller: ChatCaller,
+        *,
+        agent_name: str,
+        message: str | None,
+        title: str | None = None,
+        personal_memory: bool = False,
+        lifecycle: TurnLifecycle | None = None,
+        wait: bool = False,
+    ) -> AgentChatConversationRow:
+        """Open a conversation with `agent_name` and, given a message, run its first turn
+        (to its end with `wait`). Raises `AdmissionDenied` as `admit` refuses."""
+        conversation_id = uuid.uuid4()
+        channel_id = caller.channel_id or f"{CHANNEL_SCOPE_PREFIX}{conversation_id}"
+        admission = await admit_agent_chat(
+            self._deps, caller, agent_name=agent_name, channel_id=channel_id, now=self._clock()
+        )
+        async with self._deps.sessionmaker.begin() as db:
+            row = await conversations.create(
+                db,
+                conversation_id=conversation_id,
+                tenant_id=caller.tenant_id,
+                account_id=admission.account_id,
+                external_user_id=caller.external_user_id,
+                agent_id=admission.agent.id,
+                agent_name=agent_name,
+                platform=caller.platform,
+                channel_id=channel_id,
+                surface=caller.surface.value,
+                personal_memory=personal_memory,
+                billing_exempt=caller.billing_exempt,
+                agent_revision=agent_revision(admission),
+                title=title,
+                now=self._clock(),
+            )
+        if message is None:
+            return row
+        return await self._send(row, admission, message, lifecycle=lifecycle, wait=wait)
+
+    async def continue_(
+        self,
+        tenant_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        *,
+        account_id: uuid.UUID,
+        message: str,
+        lifecycle: TurnLifecycle | None = None,
+        wait: bool = False,
+    ) -> AgentChatConversationRow:
+        """Send `message` in the account's own conversation, admitted again for the caller
+        that opened it: taken by the running turn, queued behind it, or run as the next."""
+        row = await self.get(tenant_id, conversation_id)
+        if row is None or row.account_id != account_id:
+            raise ConversationRefused("not_found")
+        if row.archived_at is not None:
+            raise ConversationRefused("archived")
+        admission = await self._admit(row)
+        if agent_revision(admission) != row.agent_revision:
+            raise ConversationRefused("agent_changed")
+        return await self._send(row, admission, message, lifecycle=lifecycle, wait=wait)
+
+    async def _admit(self, row: AgentChatConversationRow) -> Admission:
+        return await admit_agent_chat(
+            self._deps,
+            _caller_of(row),
+            agent_name=row.agent_name,
+            channel_id=row.channel_id,
+            now=self._clock(),
+        )
+
+    async def _send(
+        self,
+        row: AgentChatConversationRow,
+        admission: Admission,
+        message: str,
+        *,
+        lifecycle: TurnLifecycle | None,
+        wait: bool,
+    ) -> AgentChatConversationRow:
+        turn_id = f"turn_{uuid.uuid4().hex}"
+        runner = self._runners.get(row.id)
+        person = row.external_user_id
+        if runner is not None and await steering.offer(runner.reply, person, message, turn_id):
+            runner.offered.append((turn_id, message))
+            current = await self.get(row.tenant_id, row.id)
+            assert current is not None, "a conversation is never deleted while it runs"
+            return current
+        key = {"tenant_id": row.tenant_id, "conversation_id": row.id}
+        for _ in range(3):  # a turn may end between the two writes
+            async with self._deps.sessionmaker.begin() as db:
+                began = await conversations.begin_turn(
+                    db, **key, turn_id=turn_id, message=message, now=self._clock()
+                )
+                if began is None:
+                    queued = await conversations.queue_next(
+                        db, **key, turn_id=turn_id, message=message, now=self._clock()
+                    )
+                    if queued is not None:
+                        return queued
+                    current = await conversations.get(db, **key)
+                    if current is None or current.archived_at is not None:
+                        raise ConversationRefused("archived")
+                    continue
+            task = self._spawn(began, admission, lifecycle or _Quiet())
+            if wait:
+                await asyncio.shield(task)
+                current = await self.get(row.tenant_id, row.id)
+                assert current is not None, "a conversation is never deleted while it runs"
+                return current
+            return began
+        raise ConversationRefused("archived")
+
+    def _spawn(
+        self, row: AgentChatConversationRow, admission: Admission, lifecycle: TurnLifecycle
+    ) -> asyncio.Task[None]:
+        assert row.turn_id is not None, "only a running turn is run"
+        runner = _Runner(row.turn_id)
+        self._runners[row.id] = runner
+        # A fresh context: the turn outlives the request that started it.
+        task = asyncio.create_task(
+            self._run(row, admission, lifecycle, runner), context=contextvars.Context()
+        )
+        self._tasks[row.id] = task
+        return task
+
+    async def _run(
+        self,
+        row: AgentChatConversationRow,
+        admission: Admission,
+        lifecycle: TurnLifecycle,
+        runner: _Runner,
+    ) -> None:
+        key = {"tenant_id": row.tenant_id, "conversation_id": row.id}
+        beat = asyncio.create_task(self._beat(row, runner))
+        try:
+            while True:
+                runner.reply, runner.offered = steering.begin(), []
+                error, state = await self._turn(row, admission, lifecycle, runner)
+                if runner.cancel.is_set():
+                    error = None
+                for offered, text in runner.offered:
+                    if not await steering.took(offered):
+                        async with self._deps.sessionmaker.begin() as db:
+                            await conversations.queue_next(
+                                db, **key, turn_id=offered, message=text, now=self._clock()
+                            )
+                cost = None if state is None else self._cost(state, row, runner.turn_id)
+                async with self._deps.sessionmaker.begin() as db:
+                    following = await conversations.finish_turn(
+                        db,
+                        **key,
+                        turn_id=runner.turn_id,
+                        error=error,
+                        cost_usd=cost,
+                        now=self._clock(),
+                    )
+                if following is None or following.status != "running":
+                    return
+                assert following.turn_id is not None, "a running turn has an id"
+                row, runner.turn_id, runner.cancel = following, following.turn_id, asyncio.Event()
+                try:
+                    admission = await self._admit(row)
+                    changed = agent_revision(admission) != row.agent_revision
+                    refusal = AGENT_CHANGED if changed else None
+                except AdmissionDenied as denied:
+                    refusal = denied.detail or denied.reason
+                if refusal is not None:
+                    async with self._deps.sessionmaker.begin() as db:
+                        await conversations.finish_turn(
+                            db,
+                            **key,
+                            turn_id=runner.turn_id,
+                            error=refusal,
+                            cost_usd=None,
+                            now=self._clock(),
+                        )
+                    return
+        finally:
+            beat.cancel()
+            if self._runners.get(row.id) is runner:
+                del self._runners[row.id]
+                self._tasks.pop(row.id, None)
+
+    async def _turn(
+        self,
+        row: AgentChatConversationRow,
+        admission: Admission,
+        lifecycle: TurnLifecycle,
+        runner: _Runner,
+    ) -> tuple[str | None, TurnState | None]:
+        assert row.message is not None, "a running turn has its message"
+
+        async def on_session(session_id: str) -> None:
+            async with self._deps.sessionmaker.begin() as db:
+                await conversations.set_session(
+                    db, tenant_id=row.tenant_id, conversation_id=row.id, session_id=session_id
+                )
+
+        request = DriveRequest(
+            admission=admission,
+            caller=_caller_of(row),
+            scope=agent_chat_scope(row.id),
+            message=row.message,
+            operation_key=runner.turn_id,
+            reuse_existing=row.session_id is not None,
+            cancel=runner.cancel,
+            lifecycle=lifecycle,
+            on_session=on_session,
+        )
+        try:
+            state = await self._drive(self._deps, request)
+        except Exception as error:  # the conversation shows it; the next message goes on
+            log.warning("agent_chat.turn_failed", conversation_id=str(row.id), exc_info=True)
+            return _described(error), None
+        return (None if state.error is None else _described(state.error)), state
+
+    def _cost(
+        self, state: TurnState, row: AgentChatConversationRow, turn_id: str
+    ) -> Decimal | None:
+        """The turn's raw provider cost, before markup, as Claude's is; a cost settled after
+        the turn ended is written then, while no later turn started."""
+        markup = self._deps.markup
+
+        def raw(debit: float) -> Decimal:
+            return (Decimal(str(debit)) / markup).quantize(_CENTS)
+
+        async def show(debit: float, *, estimated: bool = False) -> bool:
+            async with self._deps.sessionmaker.begin() as db:
+                return await conversations.set_cost(
+                    db,
+                    tenant_id=row.tenant_id,
+                    conversation_id=row.id,
+                    turn_id=turn_id,
+                    cost_usd=raw(debit),
+                )
+
+        debit = LATE_TURN_COSTS.turn_debit(state.usage_totals, markup=markup, show=show)
+        return None if debit is None else raw(debit)
+
+    async def _beat(self, row: AgentChatConversationRow, runner: _Runner) -> None:
+        while True:
+            await asyncio.sleep(self._heartbeat_s)
+            try:
+                async with self._deps.sessionmaker.begin() as db:
+                    current = await conversations.heartbeat(
+                        db,
+                        tenant_id=row.tenant_id,
+                        conversation_id=row.id,
+                        turn_id=runner.turn_id,
+                        now=self._clock(),
+                    )
+            except Exception:  # the next beat tries again; a long gap lets another claim it
+                log.warning("agent_chat.heartbeat_failed", conversation_id=str(row.id))
+                continue
+            if current is not None and current.cancel_requested:
+                runner.cancel.set()
+
+    async def news(
+        self, tenant_id: uuid.UUID, conversation_id: uuid.UUID, *, after: int = -1
+    ) -> tuple[AgentChatConversationRow, list[Event]] | None:
+        """The conversation and its events after `after`; a turn whose runner went silent
+        is claimed first (`reattach`)."""
+        row = await self.get(tenant_id, conversation_id)
+        if row is None:
+            return None
+        if await self.reattach(row):
+            row = await self.get(tenant_id, conversation_id) or row
+        return row, await self.events(row, after=after)
+
+    async def events(
+        self, row: AgentChatConversationRow, *, after: int = -1, limit: int = 1000
+    ) -> list[Event]:
+        """The journal of the conversation's session after sequence `after`."""
+        if row.session_id is None:
+            return []
+        async with self._deps.sessionmaker() as db:
+            return await mux_state.read_events(db, row.session_id, after=after, limit=limit)
+
+    async def reattach(self, row: AgentChatConversationRow) -> bool:
+        """Claim a running turn whose runner has not been seen for `stale_after`: re-run a
+        self-hosted one under its own key, which the harness answers with the turn it kept
+        running; fail any other with `RESTARTED`. False when there was none to claim."""
+        now = self._clock()
+        seen = row.runner_seen_at
+        if (
+            row.status != "running"
+            or row.turn_id is None
+            or row.id in self._runners
+            or (seen is not None and seen >= now - self._stale_after)
+        ):
+            return False
+        key = {"tenant_id": row.tenant_id, "conversation_id": row.id}
+        async with self._deps.sessionmaker.begin() as db:
+            claimed = await conversations.heartbeat(
+                db, **key, turn_id=row.turn_id, now=now, stale_before=now - self._stale_after
+            )
+        if claimed is None:
+            return False
+        profile = row.agent_revision.split("|", 1)[0]
+        error: str | None = RESTARTED
+        if get_profile(profile).provider == "selfhosted":
+            try:
+                self._spawn(claimed, await self._admit(claimed), _Quiet())
+                return True
+            except AdmissionDenied as denied:
+                error = denied.detail or denied.reason
+        async with self._deps.sessionmaker.begin() as db:
+            await conversations.finish_turn(
+                db, **key, turn_id=row.turn_id, error=error, cost_usd=None, now=self._clock()
+            )
+        return True
+
+    async def cancel(self, tenant_id: uuid.UUID, conversation_id: uuid.UUID) -> bool:
+        """Stop the running turn, wherever its runner is; False when none runs."""
+        async with self._deps.sessionmaker.begin() as db:
+            row = await conversations.request_cancel(
+                db, tenant_id=tenant_id, conversation_id=conversation_id, now=self._clock()
+            )
+        runner = self._runners.get(conversation_id)
+        if row is not None and runner is not None:
+            runner.cancel.set()
+        return row is not None
+
+    async def archive(
+        self, tenant_id: uuid.UUID, conversation_id: uuid.UUID
+    ) -> AgentChatConversationRow | None:
+        """Archive the conversation, stop its turn and release its session; None when it
+        was archived already."""
+        async with self._deps.sessionmaker.begin() as db:
+            row = await conversations.archive(
+                db, tenant_id=tenant_id, conversation_id=conversation_id, now=self._clock()
+            )
+        if row is None:
+            return None
+        await self.cancel(tenant_id, conversation_id)
+        store = self._deps.state_store
+        if store is not None:
+            slot = caller_slot(
+                tenant_id=tenant_id,
+                platform=row.platform,
+                channel_id=row.channel_id,
+                thread_id=agent_chat_scope(row.id),
+                account_id=row.account_id,
+            )
+            binding = await store.get_binding(slot)
+            if binding is not None:
+                with contextlib.suppress(Exception):  # a kept slot only costs its session
+                    await release_now(
+                        self._deps.sessionmaker,
+                        store,
+                        slot,
+                        generation=binding.generation,
+                        tenant_id=tenant_id,
+                        account_id=row.account_id,
+                        now=self._clock(),
+                    )
+        return row
+
+    async def wait(self) -> None:
+        """Until every turn this process runs has ended (tests, shutdown)."""
+        while self._tasks:
+            await asyncio.gather(*self._tasks.values(), return_exceptions=True)

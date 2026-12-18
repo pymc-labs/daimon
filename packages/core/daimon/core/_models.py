@@ -8430,3 +8430,69 @@ class WorkspaceMoveMap(Base):
     source_version: Mapped[str | None]
     copied_at: Mapped[TsNow]
     updated_at: Mapped[TsNowOnUpdate]
+
+
+class AgentChatConversation(Base):
+    """One conversation an agent key, the hub or the CLI opened with an agent on another
+    provider than Managed Agents (`daimon.core.agent_chat_turns`), and whom its turns are
+    admitted for: the caller on `platform`, in `channel_id`, on `surface`.
+
+    `turn_id` and `message` are the current turn, kept so a runner that stopped with its
+    process can be resumed; `next_turn_id` and `next_message` the follow-up queued behind
+    it. `session_id` is the provider session its turns run in, whose journal holds its
+    events. `cancel_requested` asks the runner, wherever it runs, to stop the turn.
+    `runner_seen_at` is the runner's last sign of life. `cost_usd` is the current
+    turn's raw provider cost, before markup; NULL until known.
+    """
+
+    __tablename__ = "agent_chat_conversation"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('running', 'idle', 'failed')", name="ck_agent_chat_conversation_status"
+        ),
+        Index(
+            "ix_agent_chat_conversation_owner", "tenant_id", "account_id", "agent_id", "created_at"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    tenant_id: Mapped[TenantFK]
+    account_id: Mapped[AccountFK]
+    external_user_id: Mapped[str]
+    agent_id: Mapped[str]
+    agent_name: Mapped[str]
+    platform: Mapped[str]
+    channel_id: Mapped[str]
+    surface: Mapped[str]
+    personal_memory: Mapped[FalseFlag]
+    billing_exempt: Mapped[str | None]
+    agent_revision: Mapped[str]
+    title: Mapped[str | None]
+    session_id: Mapped[str | None]
+    status: Mapped[str] = mapped_column(server_default="idle")
+    turn_id: Mapped[str | None]
+    message: Mapped[str | None]
+    turn_started_at: Mapped[datetime | None]
+    next_turn_id: Mapped[str | None]
+    next_message: Mapped[str | None]
+    cancel_requested: Mapped[FalseFlag]
+    cost_usd: Mapped[Decimal | None] = mapped_column(Numeric)
+    error: Mapped[str | None]
+    runner_seen_at: Mapped[datetime | None]
+    created_at: Mapped[TsNow]
+    updated_at: Mapped[TsNow]
+    archived_at: Mapped[datetime | None]
+
+
+class AgentChatBundle(Base):
+    """A report bundle uploaded for an agent on another provider, held until it expires."""
+
+    __tablename__ = "agent_chat_bundle"
+    __table_args__ = (Index("ix_agent_chat_bundle_expires_at", "expires_at"),)
+
+    id: Mapped[UuidPk]
+    tenant_id: Mapped[TenantFK]
+    agent_id: Mapped[str]
+    sha256: Mapped[str]
+    content: Mapped[bytes]
+    expires_at: Mapped[datetime]

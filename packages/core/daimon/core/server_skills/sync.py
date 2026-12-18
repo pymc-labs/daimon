@@ -83,6 +83,10 @@ class SkillTarget(Protocol):
     @property
     def provider(self) -> str: ...
 
+    def serves(self, mirror: ServerSkillRow) -> bool:
+        """Whether the provider can hold the mirror's skill at all."""
+        ...
+
     async def publish(self, mirror: ServerSkillRow, bundle: SkillBundle) -> str:
         """Publish the bundle as the mirror's next version; the concrete version."""
         ...
@@ -162,6 +166,10 @@ async def _repin(deps: SyncDeps, target: SkillTarget, mirror: ServerSkillRow, re
     return True
 
 
+def _serving(deps: SyncDeps, mirror: ServerSkillRow) -> list[SkillTarget]:
+    return [target for target in deps.targets if target.serves(mirror)]
+
+
 async def _deploy(deps: SyncDeps, mirror: ServerSkillRow, bundle: SkillBundle | None) -> bool:
     """Publish the accepted files where missing, then repin each provider's followers.
 
@@ -173,7 +181,7 @@ async def _deploy(deps: SyncDeps, mirror: ServerSkillRow, bundle: SkillBundle | 
         pinned = await store.pinned_agents(
             session, tenant_id=mirror.tenant_id, skill_id=mirror.skill_id
         )
-    for target in deps.targets:
+    for target in _serving(deps, mirror):
         held = deployments.get(target.provider)
         version = held.version if held is not None and held.digest == mirror.digest else None
         try:
@@ -368,7 +376,7 @@ async def _follow_now(
             pinned = await store.pinned_agents(session, tenant_id=tenant_id, skill_id=skill_id)
         if mirror is None or agent_id in pinned:
             return
-        for target in deps.targets:
+        for target in _serving(deps, mirror):
             held = deployments.get(target.provider)
             if held is None or held.digest != mirror.digest:
                 continue  # the next check deploys it first

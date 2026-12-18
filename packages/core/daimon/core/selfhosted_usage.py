@@ -278,6 +278,8 @@ class ChargedTo(BaseModel):
     platform_user_id: str | None
     channel_id: str | None
     agent_id: str | None
+    #: No person pays for the turn (`Admission.billing_exempt`): its usage is priced, never charged.
+    exempt: bool = False
 
 
 class SelfhostedTariffAdmission(_SelfhostedBillingIdentity):
@@ -379,8 +381,9 @@ async def record_selfhosted_usage(
     Absent/corrupt pricing context leaves a durable pending reason. Accounting
     uses the admitted model and native meters stay untouched. The admitted person,
     channel and agent win over the caller's, as does the admitted
-    infrastructure cost; `infrastructure_usd` prices a snapshot from before
-    the upgrade, or usage without one. None is unknown; an explicit zero means
+    infrastructure cost, and an admitted exemption records nothing;
+    `infrastructure_usd` prices a snapshot from before the upgrade, or usage
+    without one. None is unknown; an explicit zero means
     the operator funds compute separately.
     """
     from daimon.core.provider_turn_cost import LATE_TURN_COSTS
@@ -398,6 +401,7 @@ async def record_selfhosted_usage(
     billing_observation = observation
     price: ProviderPrice | None = None
     reason: str | None = None
+    exempt = False
     async with sessionmaker() as db, db.begin():
         await contexts.check_session(
             db, tenant_id=tenant_id, binding_id=binding_id, native=observation.session
@@ -485,7 +489,7 @@ async def record_selfhosted_usage(
                 if same_session and (charged := frozen.charged_to) is not None:
                     # Usage of an earlier turn, read now, bills whom that turn billed.
                     platform_user_id, channel_id = charged.platform_user_id, charged.channel_id
-                    agent_id = charged.agent_id
+                    agent_id, exempt = charged.agent_id, charged.exempt
                 if not same_session or not _is_admitted(stored_model, frozen):
                     reason = "tariff_context_invalid"
                 elif frozen.admitted_at > observation.observed_at + _CLOCK_SKEW:
@@ -530,7 +534,8 @@ async def record_selfhosted_usage(
             )
         if reason is not None:
             price = None
-        settled = await record_observation_usage(
+        # An exempt turn's usage is neither recorded nor charged, as a Claude one's is not.
+        settled = not exempt and await record_observation_usage(
             db,
             binding_id=binding_id,
             observation=billing_observation,
@@ -556,14 +561,14 @@ async def record_selfhosted_usage(
             native_model=observation.model,
         )
         newest = await get_newest_usage_revision(db, binding_id, observation.id)
-    if newest == observation.revision:  # a stale revision never replaces a newer debit
+    if exempt or newest == observation.revision:  # a stale revision never replaces a newer debit
         LATE_TURN_COSTS.settle(
             billing_observation, price=price, infrastructure_usd=infrastructure_usd, markup=markup
         )
     if (outcome := current_outcome.get()) is not None:
         outcome.note_usage(
             billing_observation,
-            metered=True,
+            metered=not exempt,
             provider_price=price,
             infrastructure_usd=infrastructure_usd,
         )
