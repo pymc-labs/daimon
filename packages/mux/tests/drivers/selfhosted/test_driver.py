@@ -1326,6 +1326,19 @@ def test_retry_after_accepts_http_date_and_invalid_value_uses_backoff():
     assert retry_delay(httpx.Response(503, headers={"Retry-After": "invalid"}), 0) == 0.1
 
 
+def test_a_harness_errors_kind_names_its_refusal():
+    """A steered file the harness refuses (`workspace_setup_failed`) reads as refused."""
+    from mux.drivers.selfhosted.transport import checked
+
+    detail = {"kind": "workspace_setup_failed", "message": "Files sent with this message..."}
+    with pytest.raises(ProviderError) as refused:
+        checked(httpx.Response(503, json={"detail": detail}))
+    assert (refused.value.native_code, refused.value.native_error_code) == (
+        "503",
+        "workspace_setup_failed",
+    )
+
+
 async def test_default_stream_open_before_second_turn_never_replays_first_terminal():
     fake = Harness()
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:

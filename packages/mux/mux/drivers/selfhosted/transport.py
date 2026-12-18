@@ -103,12 +103,15 @@ def checked(response: httpx.Response) -> None:
 
 
 def error_detail(response: httpx.Response) -> str | None:
-    """A short string `detail`: it tells a missing route from a missing resource."""
+    """A short string `detail`, or a harness error's `kind`: it tells a missing route from a
+    missing resource, and a refused input from an unreachable harness."""
     try:
         body = _JSON.validate_python(response.json())
     except ValueError:
         return None
     detail = body.get("detail") if isinstance(body, dict) else None
+    if isinstance(detail, dict):
+        detail = detail.get("kind")
     return detail if isinstance(detail, str) and len(detail) <= 64 else None
 
 
