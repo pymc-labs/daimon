@@ -42,10 +42,13 @@ from daimon.core.defaults.ma_index import (
 )
 from daimon.core.defaults.mcp_merge import merge_default_mcp_server, merge_default_mcp_toolset
 from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_FORKED_FROM,
+    MA_METADATA_KEY_FORKED_IN,
     MA_METADATA_KEY_ISOLATED,
     MA_METADATA_KEY_NAME,
     MA_METADATA_KEY_SETUP_HIDDEN,
     build_metadata,
+    forked_in,
     strip_tenant_prefix,
 )
 from daimon.core.defaults.owned import create_owned_record, owned_scope
@@ -62,12 +65,19 @@ from daimon.core.skills.add import add_agent_skill
 from daimon.core.skills.ingest import bundle_from_upload
 from daimon.core.skills.ownership import AttachedSkillOwnership, partition_copy_skills
 from daimon.core.specs import merge_default_agent_toolset
-from daimon.core.stores import agent_owners, agent_tool_rules
+from daimon.core.stores import (
+    agent_backends,
+    agent_helpers,
+    agent_owners,
+    agent_tool_rules,
+    thread_agent_bindings,
+)
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.domain import UserSkillRow
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.core.stores.user_skills import list_user_skills_for_tenant
 from daimon.core.turn_hold import TurnHold
+from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.resources import Agent
 from mux.errors import ProviderError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -543,6 +553,61 @@ async def _copy_owned_agent(
         default_agent_name=default_agent_name,
     )
     return AgentCopy(created, ())
+
+
+async def awaits_its_switch(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    copy_ma_agent_id: str,
+    metadata: Mapping[str, str] | None,
+    responder_ma_agent_id: str | None,
+    platform: str | None,
+    parent_channel_id: str | None,
+    thread_id: str | None,
+) -> bool:
+    """`copy_ma_agent_id` is a copy fork_agent made of this conversation's responder, in
+    this conversation, still on the responder's provider and not answering here yet (J1).
+
+    Its confirmed switch hands it this conversation and switches it in one step; any
+    other copy (an older one, a channel rule's) is an ordinary agent. So is a helper
+    copy (`fork_agent(as_helper=True)`): it carries no conversation stamp, as it works
+    alongside the responder and its switch must never take this conversation from it.
+    """
+    stamp = metadata or {}
+    if (
+        responder_ma_agent_id is None
+        or copy_ma_agent_id == responder_ma_agent_id
+        or stamp.get(MA_METADATA_KEY_FORKED_FROM) != responder_ma_agent_id
+        or stamp.get(MA_METADATA_KEY_FORKED_IN) != forked_in(platform, parent_channel_id, thread_id)
+    ):
+        return False
+    # A copy on the responder's old helper list works alongside it. Goes with the
+    # `agent_helpers` table.
+    if await agent_helpers.is_listed_helper(
+        session, tenant_id=tenant_id, agent_id=responder_ma_agent_id, helper_id=copy_ma_agent_id
+    ):
+        return False
+    if platform is not None and parent_channel_id is not None and thread_id is not None:
+        handed = await thread_agent_bindings.get_binding(
+            session,
+            tenant_id=tenant_id,
+            platform=platform,
+            parent_channel_id=parent_channel_id,
+            thread_id=thread_id,
+        )
+        if handed is not None and handed.responder_ma_agent_id == copy_ma_agent_id:
+            return False
+    copy, responder = (
+        (revision.backend if revision is not None else None) or DEFAULT_BACKEND
+        for revision in [
+            await agent_backends.current(
+                session, tenant_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent)
+            )
+            for agent in (copy_ma_agent_id, responder_ma_agent_id)
+        ]
+    )
+    return copy == responder
 
 
 async def fork_agent(

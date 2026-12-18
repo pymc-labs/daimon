@@ -32,7 +32,6 @@ _TOOLS = {
     "change_workspace_settings",
     "change_setting",
     "revert_agent",
-    "set_agent_helpers",
     "set_agent_owners",
     "restore_library_skill_version",
     "approve_server_skill_update",

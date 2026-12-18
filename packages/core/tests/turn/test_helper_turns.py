@@ -23,7 +23,8 @@ import pytest
 from daimon.core import helpers
 from daimon.core.config import McpSettings
 from daimon.core.helpers import helper_thread_key
-from daimon.core.stores import agent_helpers, file_uploads, helper_asks
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.stores import agent_owners, file_uploads, helper_asks
 from daimon.core.stores.domain import HelperAskRow, Role, TenantRow, UploadedFile
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.thread_sessions import get_live_thread_session
@@ -49,6 +50,7 @@ from pydantic import HttpUrl
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from daimon.testing.factories import (  # isort: skip
+    make_account,
     make_ledger_entry,
     make_tenant,
     make_tenant_config,
@@ -132,16 +134,18 @@ async def run_asking_turn(
     poll_s: float = 0.02,
     public_url: str | None = None,
     on_helper_stream: Callable[[Scene], Awaitable[None]] | None = None,
+    helper_owned: bool = True,
 ) -> Run:
-    """Run one chat turn of agent `daimon` whose stream calls `on_stream` before it answers."""
+    """Run one chat turn of agent `daimon` whose stream calls `on_stream` before it answers.
+
+    The helper is the person's own agent unless `helper_owned` is False; then it is
+    another member's, routed nowhere."""
     monkeypatch.setattr(helpers, "POLL_S", poll_s)
+    monkeypatch.setattr(helpers, "IDLE_POLL_S", poll_s)
     async with db_session_factory.begin() as db:
         tenant = await make_tenant(db)
         await make_tenant_config(db, tenant=tenant, agent_name="daimon", environment_name="default")
         await make_ledger_entry(db, tenant=tenant, delta_usd=Decimal(10))
-        await agent_helpers.set_helpers(
-            db, tenant_id=tenant.id, agent_id=PARENT_ID, helper_ids=[HELPER_ID]
-        )
 
     parent = ma_agent(id=PARENT_ID, name="daimon", tenant_id=tenant.id)
     helper = ma_agent(id=HELPER_ID, name="helper", tenant_id=tenant.id)
@@ -218,6 +222,15 @@ async def run_asking_turn(
         now=datetime.now(UTC),
     )
     assert admission.agent.id == PARENT_ID, "the thread is answered by the asking agent"
+    async with db_session_factory.begin() as db:
+        owner = admission.account_id if helper_owned else (await make_account(db, tenant=tenant)).id
+        await agent_owners.set_owner(
+            db,
+            tenant_id=tenant.id,
+            agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=HELPER_ID),
+            owner_account_id=owner,
+            source="created",
+        )
     prepared = await bind_session(
         deps,
         admission,
@@ -381,6 +394,27 @@ async def test_helper_refused_at_admission_fails_its_ask_in_plain_words(
     ), "the asker is told why, without internals"
     assert await run.store.get_binding(run.helper_slot) is None, "a refused helper binds nothing"
     assert set(run.scene.sent) == {run.parent_session}, "only the asker's session saw a message"
+
+
+async def test_a_helper_the_person_may_not_use_here_is_refused_at_admission(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    db_clean: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another member's agent, routed nowhere, never runs for this person, even when asked."""
+
+    async def ask(scene: Scene) -> None:
+        await scene.ask()
+        await scene.wait_finished()
+
+    run = await run_asking_turn(db_session_factory, tmp_path, monkeypatch, ask, helper_owned=False)
+
+    assert run.final_ask.status == "failed"
+    assert (
+        run.final_ask.reply == "helper can't run for this person: the person may not use it here."
+    )
+    assert await run.store.get_binding(run.helper_slot) is None, "a refused helper binds nothing"
 
 
 async def _land(scene: Scene, name: str, data: bytes) -> UploadedFile:

@@ -1410,6 +1410,7 @@ async def _fork_agent_impl(
     new_copy_if_taken: bool = False,
     origin_context_id: str | None = None,
     model: str | None = None,
+    as_helper: bool = False,
 ) -> AgentInfo:
     from daimon.adapters.mcp.tools.task_continuity import forked_in_value
     from daimon.core.defaults.metadata import MA_METADATA_KEY_FORKED_FROM, MA_METADATA_KEY_FORKED_IN
@@ -1501,11 +1502,12 @@ async def _fork_agent_impl(
                 # Whoever made the copy owns it.
                 owner=auth.account_id if may_own(auth) else None,
                 # Made from a conversation: switching it from there hands it that
-                # conversation in the same step (J1, `copy_awaiting_its_switch`).
-                extra_metadata={
-                    MA_METADATA_KEY_FORKED_FROM: source.id,
-                    MA_METADATA_KEY_FORKED_IN: forked_in_value(origin),
-                }
+                # conversation in the same step (J1, `awaits_its_switch`). A helper
+                # copy works alongside its source, so it records no conversation.
+                extra_metadata=(
+                    {MA_METADATA_KEY_FORKED_FROM: source.id}
+                    | ({} if as_helper else {MA_METADATA_KEY_FORKED_IN: forked_in_value(origin)})
+                )
                 if origin is not None
                 else None,
                 answering=answering,
@@ -2569,6 +2571,7 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         new_copy_if_taken: bool = False,
         origin_context_id: str | None = None,
         model: str | None = None,
+        as_helper: bool = False,
     ) -> AgentInfo:
         """Make a copy of Daimon or another agent that you can edit under a new name.
         Anyone may copy you (the agent answering them), and owns that copy; copying
@@ -2597,7 +2600,11 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         gpt-3.5-turbo"), pass it as ``model``. A saved copy keeps its source's
         model: an unavailable model is refused as unavailable, and a different
         available one is refused; make the copy and then request a backend switch
-        for it. Pass this active turn's ``origin_context_id``."""
+        for it. Pass this active turn's ``origin_context_id``.
+
+        ``as_helper``: true when the copy is made to help you on another model (for
+        example "ask copies of yourself on GPT and Gemini"). Switching its provider
+        then leaves this conversation with you; ask it with ``ask_helper``."""
         auth = await _auth(ctx)
         info = await _fork_agent_impl(
             runtime,
@@ -2608,6 +2615,7 @@ def register_agent_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             new_copy_if_taken=new_copy_if_taken,
             origin_context_id=origin_context_id,
             model=model,
+            as_helper=as_helper,
         )
         return await _with_web_url(runtime, auth, info)
 

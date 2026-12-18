@@ -27,11 +27,19 @@
     "gpt-3.5-turbo\"), pass it as ``model``. A saved copy keeps its source's",
     "model: an unavailable model is refused as unavailable, and a different",
     "available one is refused; make the copy and then request a backend switch",
-    "for it. Pass this active turn's ``origin_context_id``."
+    "for it. Pass this active turn's ``origin_context_id``.",
+    "",
+    "``as_helper``: true when the copy is made to help you on another model (for",
+    "example \"ask copies of yourself on GPT and Gemini\"). Switching its provider",
+    "then leaves this conversation with you; ask it with ``ask_helper``."
   ],
   "parameters": {
     "additionalProperties": false,
     "properties": {
+      "as_helper": {
+        "default": false,
+        "type": "boolean"
+      },
       "expected_ma_agent_id": {
         "anyOf": [
           {

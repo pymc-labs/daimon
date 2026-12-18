@@ -234,9 +234,6 @@ export function diffConfig(a: AgentConfig, b: AgentConfig): Change[] {
     else if (!!o.default !== !!p.default) add({ key: `place:${id}`, node: "places", label: `${pname(p)} default`, kind: "edit", before: o.default ? "On" : "Off", after: p.default ? "On" : "Off" }, "route")
   }
   for (const [id, p] of pa) if (!pb.has(id)) add({ key: `place:${id}`, node: "places", label: pname(p), kind: "remove" }, "route")
-  const ha = byId(a.helpers ?? [], (h) => h.id), hb = byId(b.helpers ?? [], (h) => h.id)
-  for (const [id, h] of hb) if (!ha.has(id)) add({ key: `helper:${id}`, node: "helpers", label: `${h.name} helper`, kind: "add" }, "route")
-  for (const [id, h] of ha) if (!hb.has(id)) add({ key: `helper:${id}`, node: "helpers", label: `${h.name} helper`, kind: "remove" }, "route")
   return out
 }
 
@@ -389,7 +386,7 @@ const current = (r: Rec) => r.versions.at(-1)!
 /** Strip what this viewer may not read: prompt, credentials, reach detail. */
 function redact(c: AgentConfig, full: boolean): AgentConfig {
   if (full) return c
-  return { ...c, system: null, places: null, helpers: null, mcp_servers: c.mcp_servers.map((s) => ({ ...s, url: "", credential: null })) }
+  return { ...c, system: null, places: null, mcp_servers: c.mcp_servers.map((s) => ({ ...s, url: "", credential: null })) }
 }
 
 /** Agents with the data-server node attached. */
@@ -401,7 +398,7 @@ function view(r: Rec, v: Viewer): Agent {
   return {
     id: r.id, version: cur.version, ...redact(cur.config, full), owner: ref(r.owner), recorded_owner: ref(r.owner), co_owners: r.co_owners.map(ref),
     updated_at: cur.at, updated_by: ref(cur.by), last_used_at: r.last_used_at, spend_usd: r.spend_usd,
-    can_edit: full && v.edit, can_edit_helpers: false, can_view_details: full, nodes: full ? [{ kind: "data_server", label: "Data server", server: attached.has(r.id) ? "data" : null }] : [],
+    can_edit: full && v.edit, can_view_details: full, nodes: full ? [{ kind: "data_server", label: "Data server", server: attached.has(r.id) ? "data" : null }] : [],
   }
 }
 

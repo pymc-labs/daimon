@@ -19,7 +19,7 @@ const github: AgentGithub = {
 }
 
 const config = {
-  name: "Analyst", purpose: "", avatar: "", model: { id: "claude-sonnet-5-5", effort: null }, system: "", skills: [], tools: [], mcp_servers: [], places: [], helpers: [],
+  name: "Analyst", purpose: "", avatar: "", model: { id: "claude-sonnet-5-5", effort: null }, system: "", skills: [], tools: [], mcp_servers: [], places: [],
 }
 const show = (details: boolean, extra: object = {}, select = () => {}, selected = "") => {
   const agent = { ...config, ...extra, id: "ag_w", can_view_details: details, nodes: [], owner: { id: "p_ada", name: "Ada" }, co_owners: [] } as unknown as Agent

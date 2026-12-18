@@ -49,9 +49,6 @@ export type Place = {
   confidential?: boolean
 }
 
-/** An agent this one may ask for help: its id and name. */
-export type Helper = { id: string; name: string }
-
 export type AgentConfig = {
   name: string
   purpose: string
@@ -64,8 +61,6 @@ export type AgentConfig = {
   mcp_servers: McpServer[]
   /** Null when the reader may not see reach details. */
   places: Place[] | null
-  /** Null when the reader may not see details; absent in versions that predate helpers. */
-  helpers?: Helper[] | null
 }
 
 export type PersonRef = { id: string; name: string }
@@ -85,8 +80,6 @@ export type Agent = AgentConfig & {
   last_used_at: string | null
   spend_usd: number
   can_edit: boolean
-  /** An admin changes a seeded agent's helper list in place, though nothing else of it. */
-  can_edit_helpers: boolean
   /** Prompt, credentials and reach detail: owners, co-owners and admins. */
   can_view_details: boolean
   nodes: AgentNode[]
@@ -101,7 +94,7 @@ export type AgentSummary = Pick<Agent, "id" | "name" | "purpose" | "avatar" | "v
 }
 
 export type Change = {
-  /** Stable key: `system`, `model`, `skill:<id>`, `mcp:<key>`, `mcp:<key>/<tool>`, `tool:<name>`, `place:<id>`, `helper:<id>`, `name`, `purpose`. */
+  /** Stable key: `system`, `model`, `skill:<id>`, `mcp:<key>`, `mcp:<key>/<tool>`, `tool:<name>`, `place:<id>`, `name`, `purpose`. */
   key: string
   node: string
   label: string
