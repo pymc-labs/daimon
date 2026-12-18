@@ -9,7 +9,9 @@ from pathlib import Path
 import pytest
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.media.files import WorkspaceFile, kept
+from daimon.core.stores.access_policy import set_selfhosted_models
 from daimon.core.turn import steering
+from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.steering import Attached
 from daimon_harness import relay
 from mux.testing.fake_model_server import Usage, say
@@ -158,3 +160,16 @@ async def test_a_file_goes_in_and_an_output_file_comes_back(e2e: E2E) -> None:
     assert reply.outcome.outputs is not None
     [output] = await reply.outcome.outputs.list_outputs()
     assert await reply.outcome.outputs.read_output(output.id) == b"totals"
+
+
+async def test_a_model_outside_the_allowlist_is_refused_before_any_request(e2e: E2E) -> None:
+    e2e.pi.script(replying("Never"))
+    async with e2e.sessionmaker.begin() as db:
+        await set_selfhosted_models(db, tenant_id=e2e.tenant_id, patterns=("openrouter/other",))
+
+    with pytest.raises(AdmissionDenied) as refused:
+        await e2e.reply("Work")
+
+    assert refused.value.cause == "model_unavailable"
+    assert e2e.gateway.requests == [] and e2e.pi.records("command") == []
+    assert await e2e.ledger() == []
