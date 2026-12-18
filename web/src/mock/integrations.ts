@@ -168,7 +168,7 @@ const recs: Rec[] = [
   },
 ]
 const reqs: Req[] = [
-  { id: "rq_1", kind: "share", connection: "cn_pricing", by: person("p_priya"), created_at: ago(4), detail: "Everyone", share: recs[3]!.shares[0]!.id },
+  { id: "rq_1", kind: "share", connection: "cn_pricing", by: person("p_priya"), created_at: ago(4), detail: "Everyone\nTools it approves: add_note (change), get_note (read), search_notes (read)", share: recs[3]!.shares[0]!.id },
   { id: "rq_2", kind: "changes", connection: "cn_tickets", by: person("p_priya"), created_at: ago(20), detail: "Changes allowed" },
   { id: "rq_3", kind: "tools", connection: "cn_warehouse", by: null, created_at: ago(30), detail: "export_csv (change)" },
   { id: "rq_4", kind: "skills", connection: "cn_warehouse", by: null, created_at: ago(31), detail: "Dashboards" },

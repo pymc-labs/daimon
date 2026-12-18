@@ -36,7 +36,7 @@ export function Connections() {
 
 /** What a person adds to their coding tool to use their connections there. */
 function CodingToolAddress({ address }: { address: string }) {
-  return <span className="flex items-center gap-1">Coding tool<Mono>{address}</Mono><CopyButton text={address} label="Copy coding tool address" className="size-6" /></span>
+  return <span className="flex items-center gap-1"><span className="shrink-0">Coding tool address</span><Mono className="min-w-0 truncate">{address}</Mono><CopyButton text={address} label="Copy coding tool address" className="size-6 shrink-0" /></span>
 }
 
 function List({ d }: { d: Data }) {
