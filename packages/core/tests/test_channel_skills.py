@@ -40,9 +40,11 @@ from daimon.core.channel_skills import (
     turn_channel_skills,
     turn_platform_skills,
 )
+from daimon.core.config import McpSettings, Settings
 from daimon.core.constants import AGENT_SKILL_CAP, LOADABLE_SKILL_CAP
 from daimon.core.defaults.loader import load_platform_skills
 from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_ISOLATED,
     MA_METADATA_KEY_MANAGED,
     tenant_scoped_display_title,
 )
@@ -62,10 +64,12 @@ from daimon.core.stores.domain import ChannelSkillRow, FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.settings_mock import bare_settings
 from mux.contracts.config import BackendConfig
 from mux.contracts.ids import PROVIDERS
 from mux.profiles import backend_selection
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+from pydantic import HttpUrl, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
@@ -78,6 +82,14 @@ _choose_channel_skill = partial(
 
 
 _NOW = datetime(2026, 9, 13, 12, 0, tzinfo=UTC)
+#: A deployment that serves Daimon's tools with a signed credential (`place_reaches_loader`).
+_SERVED = bare_settings().model_copy(
+    update={
+        "mcp": McpSettings(
+            public_url=HttpUrl("https://mcp.example/mcp"), jwt_secret=SecretStr("s" * 32)
+        )
+    }
+)
 _DEFAULTS = Path(__file__).resolve().parents[3] / "defaults"
 
 
@@ -732,7 +744,9 @@ async def test_a_channel_with_dynamic_skills_takes_more_than_fifty_when_the_agen
     )
     rows = [_row(f"skill_{i}", f"s{i}") for i in range(LOADABLE_SKILL_CAP - 1)]
 
-    async def choose(agent: BetaManagedAgentsAgent, count: int) -> ChannelSkillChoice | str:
+    async def choose(
+        agent: BetaManagedAgentsAgent, count: int, settings: Settings = _SERVED
+    ) -> ChannelSkillChoice | str:
         return await _choose_channel_skill(
             db_session,
             client,
@@ -741,6 +755,7 @@ async def test_a_channel_with_dynamic_skills_takes_more_than_fifty_when_the_agen
             agent=agent,
             current=rows[:count],
             platform_skills={},
+            settings=settings,
         )
 
     assert await choose(loads, 60) == "too_many", "On: the same 50 as ever"
@@ -764,9 +779,15 @@ async def test_a_channel_with_dynamic_skills_takes_more_than_fifty_when_the_agen
         agent=loads,
         current=full,
         platform_skills={},
+        settings=_SERVED,
     )
     assert refused == "too_many_loadable", "the 201st"
     assert await choose(ma_agent(name="shared"), 60) == "too_many", "no loader: attached as On"
+    assert await choose(loads, 60, bare_settings()) == "too_many", (
+        "a deployment that does not serve Daimon's tools: attached as On, as its conversations"
+    )
+    isolated = loads.model_copy(update={"metadata": {MA_METADATA_KEY_ISOLATED: "true"}})
+    assert await choose(isolated, 60) == "too_many", "an agent without Daimon's tools: as On"
     for backend in PROVIDERS:
         if backend == "anthropic":
             continue
@@ -796,7 +817,7 @@ async def test_the_add_check_leaves_skills_to_the_loader_when_anything_is_dynami
     async def leaves() -> object:
         return await channel_skill_leaves(
             db_session,
-            None,
+            _SERVED,
             tenant_id=tenant.id,
             platform="slack",
             channel_id="C1",

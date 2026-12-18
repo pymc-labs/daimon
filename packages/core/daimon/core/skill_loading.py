@@ -77,8 +77,7 @@ class LoadableSkill:
 
 def agent_reaches_loader(agent: BetaManagedAgentsAgent) -> bool:
     """The agent's part of `loader_reaches`: it mounts Daimon's tools and does not pick them
-    one by one (`enabled_daimon_tools`). All a channel's skill check can know of a future
-    session, which has no account, place or rule yet."""
+    one by one (`enabled_daimon_tools`)."""
     return (
         any(server.name == DAIMON_SERVER_NAME for server in agent.mcp_servers)
         and enabled_daimon_tools([tool.model_dump(mode="json") for tool in agent.tools]) is None
@@ -99,13 +98,27 @@ def loader_reaches(
     one (`rule_tools`, `daimon_rule_tools_for`), either of which could keep the loader out.
     Each input is the agent's, the place's or the session's own account, so it holds across
     a session's turns; a change to one replaces the session, as any skill change does."""
+    return account_id is not None and place_reaches_loader(
+        agent, mcp, daimon_tools=toolset.daimon_tools, rule_tools=rule_tools
+    )
+
+
+def place_reaches_loader(
+    agent: BetaManagedAgentsAgent,
+    mcp: McpSettings | None,
+    *,
+    daimon_tools: bool,
+    rule_tools: frozenset[str],
+) -> bool:
+    """`loader_reaches` but the account: the deployment serves Daimon's tools with a signed
+    credential, the place gives the agent them (`SessionToolset.daimon_tools`), and no rule
+    or one-by-one pick could keep the loader out."""
     return (
         not rule_tools
         and mcp is not None
         and mcp.public_url is not None
         and mcp.jwt_secret is not None
-        and account_id is not None
-        and toolset.daimon_tools
+        and daimon_tools
         and agent_reaches_loader(agent)
     )
 

@@ -61,6 +61,7 @@ from daimon.core.defaults.metadata import (
     tenant_scoped_display_title,
 )
 from daimon.core.errors import SkillsListTruncatedError, StoreError
+from daimon.core.features.model_input import agent_toolset
 from daimon.core.features.registry import DYNAMIC, WORKSPACE_SKILLS
 from daimon.core.features.session_identity import IDENTITY_RESOLVE_KEYS, SessionIdentity
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
@@ -68,7 +69,7 @@ from daimon.core.ma_resolver import ResolverCache, list_skills_lenient_cached
 from daimon.core.permissions import agent_permissions, ruled_agents
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.session_snapshot import MaSkill, session_skills
-from daimon.core.skill_loading import agent_reaches_loader
+from daimon.core.skill_loading import agent_reaches_loader, place_reaches_loader
 from daimon.core.specs import SkillRef
 from daimon.core.stores import mux_state
 from daimon.core.stores.access_policy import load_access_policy
@@ -554,10 +555,10 @@ async def channel_skill_leaves(
     agent: BetaManagedAgentsAgent | None,
 ) -> SkillLeaves | None:
     """Which skills a conversation in `channel_id` would leave to the loader, None when none:
-    something in its identity is Dynamic there, on the backend the agent runs on, and the
-    agent can reach the loader. Only the agent is known before a conversation exists, so the
-    place's and person's part of `loader_reaches` is assumed to hold; a conversation without
-    it attaches them as On, and `fit_attached` and its notice cover that."""
+    something in its identity is Dynamic there, on the backend the agent runs on, and a
+    conversation there reaches the loader (`place_reaches_loader`). An add cannot know who
+    will talk there, so it assumes a person's own conversation: a shared thread, a routine
+    or a workflow step attaches them as On, and `fit_attached` and its notice cover that."""
     if agent is None or not agent_reaches_loader(agent):
         return None
 
@@ -590,7 +591,24 @@ async def channel_skill_leaves(
         keys=IDENTITY_RESOLVE_KEYS,
     )
     identity = replace(SessionIdentity.of(features), loads_skills=True)
-    return identity.leaves if DYNAMIC in identity.values.values() else None
+    if DYNAMIC not in identity.values.values() or settings is None:
+        return None
+    # Imported here: `daimon.core.turn` imports this module.
+    from daimon.core.turn.approvals import daimon_rule_tools_for
+
+    rule_tools = await daimon_rule_tools_for(
+        cast("async_sessionmaker[AsyncSession]", same),
+        settings.tool_safety,
+        tenant_id=tenant_id,
+        agent_id=agent.id,
+    )
+    reaches = place_reaches_loader(
+        agent,
+        settings.mcp,
+        daimon_tools=agent_toolset(features, agent).daimon_tools,
+        rule_tools=rule_tools,
+    )
+    return identity.leaves if reaches else None
 
 
 def skill_refusal(
