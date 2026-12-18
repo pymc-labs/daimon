@@ -24,7 +24,6 @@ from daimon.core.channel_backend import (
     BackendActor,
     make_backend_service,
 )
-from daimon.core.selfhosted_models import allows
 from daimon.core.stores import web_workspace_settings as workspace_settings
 from daimon.core.stores.access_policy import PolicyBusyError, tenant_default_backends
 from daimon.core.web_admin import WebAdminError
@@ -87,9 +86,10 @@ def settings_router(runtime: WebRuntime) -> APIRouter:
                 "models": [
                     {"id": m.model_id, "label": m.name, "group": m.provider} for m in catalog
                 ],
+                # The admin's own list: ids and `*` patterns, edited as they are.
                 "allowed": None
                 if policy.selfhosted_models is None
-                else [m.model_id for m in catalog if allows(policy.selfhosted_models, m.model_id)],
+                else list(policy.selfhosted_models),
             },
         }
 

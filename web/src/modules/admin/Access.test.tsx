@@ -65,4 +65,12 @@ describe("Providers", () => {
     await userEvent.click(screen.getByRole("switch", { name: "All models" }))
     expect(save).toHaveBeenLastCalledWith({ selfhosted_models: "all" })
   })
+
+  it("keeps a pattern as one entry when a model is removed", async () => {
+    const save = vi.fn()
+    wrap(<Providers providers={{ ...providers, selfhosted: { ...gateway, allowed: ["gw/*", "gw/b"] } }} save={save} />)
+    expect(screen.getByRole("button", { name: "Remove gw/*" }), "a pattern is shown as it is").toBeEnabled()
+    await userEvent.click(screen.getByRole("button", { name: "Remove Model B" }))
+    expect(save).toHaveBeenLastCalledWith({ selfhosted_models: ["gw/*"] })
+  })
 })

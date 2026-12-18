@@ -686,6 +686,7 @@ async def test_an_admin_chooses_the_selfhosted_models_the_workspace_offers(
         kept = (await admin.client.get(url)).json()["providers"]
         bad = await admin.client.patch(url, json={"selfhosted_models": ["Bad Id"]})
         chosen = await admin.client.patch(url, json={"selfhosted_models": ["gw/a", "loc/c"]})
+        pattern = await admin.client.patch(url, json={"selfhosted_models": ["gw/*", "loc/c"]})
         all_ = await admin.client.patch(url, json={"selfhosted_models": "all"})
 
     assert [(m["id"], m["group"]) for m in shown["models"]] == [
@@ -697,8 +698,12 @@ async def test_an_admin_chooses_the_selfhosted_models_the_workspace_offers(
     assert (empty.status_code, bad.status_code, both.status_code) == (422, 422, 422)
     assert kept["followed"] is True, "a refused model list keeps the provider list given with it"
     assert chosen.json()["providers"]["selfhosted"]["allowed"] == ["gw/a", "loc/c"]
+    assert pattern.json()["providers"]["selfhosted"]["allowed"] == ["gw/*", "loc/c"], (
+        "the admin's patterns come back as saved, not as the ids they match today"
+    )
     assert all_.json()["providers"]["selfhosted"]["allowed"] is None
     assert [t for t in await admin.trail(db_session_factory) if t[1] == "Self-hosted models"] == [
+        ("Changed setting", "Self-hosted models", "2 models"),
         ("Changed setting", "Self-hosted models", "2 models"),
         ("Changed setting", "Self-hosted models", "All models"),
     ]

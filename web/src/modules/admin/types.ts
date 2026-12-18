@@ -65,6 +65,7 @@ export type Providers = {
   /** Whether the list follows the deployment default (`default_enabled_backends`). */
   followed: boolean
   /** The harness's current models and the ones offered (null: every model); null when it lists none. */
+  /** `allowed` is the admin's list as saved: model ids and `*` patterns; null offers every model. */
   selfhosted: { models: { id: string; label: string; group: string }[]; allowed: string[] | null } | null
 }
 
