@@ -170,3 +170,14 @@ def test_packed_files_unpack_to_the_same_files() -> None:
         modes = {m.name: m.mode for m in tar.getmembers()}
     assert got == files, "each file at its path"
     assert modes == {"SKILL.md": 0o644, "assets/logo.png": 0o644, "run.sh": 0o755}, "scripts run"
+
+
+def test_a_provider_conversation_records_values_off_their_default_and_reads_none_as_on() -> None:
+    """What a Gemini or OpenAI conversation started with is kept until /new: one at all On
+    records nothing and reads back as all On; one with a value Off records it."""
+    on = skill_loading.loader_refs(SessionIdentity({"channel_skills": "on"}), (), downloads=False)
+    assert on == {}, "every value at its default: the refs stay as they were"
+    assert skill_loading.recorded_identity(on) == (), "read as started with every value On"
+    off = SessionIdentity({"channel_skills": "off"})
+    refs = skill_loading.loader_refs(off, (), downloads=False)
+    assert skill_loading.recorded_identity(refs) == (("channel_skills", "off"),), "kept Off"

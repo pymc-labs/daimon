@@ -1576,11 +1576,18 @@ async def test_a_moved_provider_default_just_applies(template):
 
 
 async def _bound(request, admission, *, reuse=True):
-    """Prepare a turn for `admission` and return its slot's binding."""
+    """Prepare a turn for `admission`, with what its slot's conversation recorded as admission
+    reads it, and return the slot's binding."""
+    from daimon.core.turn.admission import _recorded
     from daimon.core.turn.prepare import bind_session_impl
     from mux.contracts.ids import ThreadRef
     from mux.state.lease import Slot
 
+    thread = ThreadRef(channel=admission.backend_revision.channel, thread_id=request.thread_id)
+    slot = Slot(thread=thread, account_id=request.scope.account_id)
+    async with request.deps.sessionmaker() as db:
+        prior = await mux_state.get_binding(db, slot)
+    admission = replace(admission, recorded_identity=_recorded(prior))
     await bind_session_impl(
         request.deps,
         admission,
@@ -1591,11 +1598,8 @@ async def _bound(request, admission, *, reuse=True):
         session_account_id=request.session_account_id,
         reuse_existing=reuse,
     )
-    thread = ThreadRef(channel=admission.backend_revision.channel, thread_id=request.thread_id)
     async with request.deps.sessionmaker() as db:
-        bound = await mux_state.get_binding(
-            db, Slot(thread=thread, account_id=request.scope.account_id)
-        )
+        bound = await mux_state.get_binding(db, slot)
     assert bound is not None, "the turn bound its conversation"
     return bound
 
@@ -1608,7 +1612,7 @@ async def dynamic_channel_skills_load(request, router, monkeypatch, bound):
     from anthropic.types.beta import BetaManagedAgentsCustomSkill
     from daimon.core import skill_loading
     from daimon.core.features.session_identity import SessionIdentity
-    from daimon.core.skill_loading import CallerSkills, caller_loadable_skills, recorded_identity
+    from daimon.core.skill_loading import CallerSkills, caller_loadable_skills
     from daimon.core.stores.agent_notices import take_agent_notices
     from daimon.core.turn import session_skills
     from daimon.core.turn.admission import Admission
@@ -1661,9 +1665,12 @@ async def dynamic_channel_skills_load(request, router, monkeypatch, bound):
     assert kept.native_refs == plain.native_refs, "Dynamic with nothing to load: as it was"
     assert kept.generation == plain.generation
     values["channel_skills"] = "dynamic"
+    live = await bound(admission)
+    assert live.native_refs == plain.native_refs, "a live conversation keeps On until /new"
+    assert live.generation == plain.generation
     copied.clear()
-    first = await bound(admission)
-    assert first.generation > plain.generation, "a changed set replaces"
+    first = await bound(admission, reuse=False)
+    assert first.generation > plain.generation, "a fresh start takes Dynamic"
     assert "skill_team" not in set().union(*copied), "Dynamic: left off the conversation"
     assert json.loads(first.native_refs["loadable_skills"]) == [["skill_team", "7"]]
     notices = await told()
@@ -1691,10 +1698,9 @@ async def dynamic_channel_skills_load(request, router, monkeypatch, bound):
     assert len(await told()) == 1, "the new conversation is told its skills"
 
     values["channel_skills"] = "on"
-    recorded = replace(more, recorded_identity=recorded_identity(grown.native_refs))
-    on = await bound(recorded)
+    on = await bound(more)
     assert on.native_refs == grown.native_refs, "Dynamic to On keeps it on what it recorded"
-    fresh = await bound(recorded, reuse=False)
+    fresh = await bound(more, reuse=False)
     assert "loadable_skills" not in fresh.native_refs, "a fresh start takes the place's On"
 
 

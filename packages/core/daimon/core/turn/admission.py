@@ -578,8 +578,8 @@ class Admission:
     # The turn-bound, session-tool and session-identity features at this place; None only
     # for hand-built admissions, which render every turn control and keep every tool.
     features: FeatureSnapshot | None = field(default=None, compare=False, repr=False)
-    # The identity values the thread's provider conversation recorded (`loader_refs`); None
-    # when it recorded none, or no provider conversation was read.
+    # The identity values the thread's provider conversation recorded (`recorded_identity`);
+    # None when no provider conversation was read.
     recorded_identity: tuple[tuple[str, str], ...] | None = field(
         default=None, compare=False, repr=False
     )

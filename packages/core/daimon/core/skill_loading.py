@@ -148,20 +148,25 @@ its identity values, its loadable skills, and "1" where its sandbox can fetch th
 def loader_refs(
     identity: SessionIdentity, loadable: Sequence[MaSkill], *, downloads: bool
 ) -> dict[str, str]:
-    """A provider conversation's `native_refs` for the loader; none without skills to load."""
+    """A provider conversation's `native_refs` for the loader: its identity values when one
+    is off its default or it has skills to load, so one that records none started with every
+    value at its default (`recorded_identity`)."""
+    stored = identity.stored()
+    refs = {IDENTITY_REF: json.dumps(stored)} if stored or loadable else {}
     if not loadable:
-        return {}
+        return refs
     return {
+        **refs,
         LOADABLE_REF: json.dumps(skill_versions(loadable)),
-        IDENTITY_REF: json.dumps(identity.stored()),
         **({SKILL_FILES_REF: "1"} if downloads else {}),
     }
 
 
-def recorded_identity(native_refs: Mapping[str, str]) -> tuple[tuple[str, str], ...] | None:
-    """The identity values a provider conversation recorded (`loader_refs`), if any."""
+def recorded_identity(native_refs: Mapping[str, str]) -> tuple[tuple[str, str], ...]:
+    """The identity values a provider conversation recorded (`loader_refs`). One that
+    recorded none, as every one made before them, started with each at its default (On)."""
     raw = native_refs.get(IDENTITY_REF)
-    return None if raw is None else tuple((k, v) for k, v in json.loads(raw))
+    return () if raw is None else tuple((k, v) for k, v in json.loads(raw))
 
 
 def loadable_digest(loadable: Sequence[MaSkill]) -> str:
