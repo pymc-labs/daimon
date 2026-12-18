@@ -25,7 +25,6 @@ import pytest
 import uvicorn
 from daimon_harness.auth import Authenticator
 from daimon_harness.catalog import Catalog
-from daimon_harness.completions import Completions
 from daimon_harness.model_adapter import ModelAdapter
 from daimon_harness.pi_adapter import PiModelAdapter
 from daimon_harness.pool import (
@@ -275,13 +274,7 @@ async def serve_pool(
 ) -> AsyncIterator[tuple[httpx.AsyncClient, httpx.AsyncClient]]:
     """Clients for the host app and the conversation app. The conversation app is also served
     on `shared/pool.sock`, where the containers reach it."""
-    completions = Completions(
-        pool.config.run_root.parent / "manager",
-        pool.registry,
-        upstream.client(),
-        pool.keys,
-        capabilities("pi", pool.registry),
-    )
+    completions = pool.completions(pool.config.run_root.parent / "manager", upstream.client())
     host, conversations = create_pool_apps(pool, completions, Authenticator(HOST_TOKEN), "test")
     socket_path = pool.config.run_root / "shared" / "pool.sock"
     socket_path.unlink(missing_ok=True)
@@ -431,6 +424,12 @@ async def test_models_and_completions_run_in_the_manager_with_the_real_key(setup
     assert sent.headers["authorization"] == f"Bearer {UPSTREAM_KEY}"
     assert sent.headers["x-extra"] == EXTRA_HEADER
     assert setup.containers.started == []
+
+
+def test_pool_side_calls_ask_each_model_for_its_quiet_effort(setup: Setup) -> None:
+    """As the service's: a call that asks for no effort sends what the model's list named."""
+    completions = setup.pool.completions(setup.root, setup.pool.upstream)
+    assert completions.quiet_effort == setup.pool.catalog.quiet_effort
 
 
 async def test_one_conversations_token_never_opens_another(setup: Setup) -> None:

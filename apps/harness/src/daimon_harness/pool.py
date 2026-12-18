@@ -370,6 +370,18 @@ class Pool:
         self.starting: set[str] = set()
         self.capacity = asyncio.Lock()
 
+    def completions(self, root: Path, client: httpx.AsyncClient) -> Completions:
+        """The side-call engine, on the service's rules: the pi loop's capabilities, and the
+        effort each model takes for none."""
+        return Completions(
+            root,
+            self.registry,
+            client,
+            self.keys,
+            capabilities("pi", self.registry),
+            quiet_effort=self.catalog.quiet_effort,
+        )
+
     def conversation(self, key: str) -> Conversation:
         if (found := self.conversations.get(key)) is None:
             found = self.conversations[key] = Conversation(check_key(key))
@@ -1076,17 +1088,11 @@ def main() -> None:
         ttl_s=float(environ.get("HARNESS_MODELS_TTL_S", "3600")),
     )
     headers = provider_auth(registry, keys)
-    completions = Completions(
-        HOME,
-        registry,
-        httpx.AsyncClient(timeout=COMPLETE_TIMEOUT),
-        headers,
-        capabilities("pi", registry),
-    )
     # No read timeout: the container's relay holds each request to its turn's deadline.
     # No connection limit: each conversation has its own (`MODEL_REQUESTS`) and none waits.
     upstream = httpx.AsyncClient(
         timeout=httpx.Timeout(None, connect=10.0), limits=httpx.Limits(max_connections=None)
     )
     pool = Pool(runtime, config, secret, catalog, passed, time.time, upstream, headers)
+    completions = pool.completions(HOME, httpx.AsyncClient(timeout=COMPLETE_TIMEOUT))
     asyncio.run(serve(pool, completions, auth, version, listen))
