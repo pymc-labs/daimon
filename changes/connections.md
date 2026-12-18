@@ -1,7 +1,7 @@
 - **Connections: share an outside server with a team (Discord, off by default).**
   A connection is an outside server that carries tools, skills and knowledge. Anyone
-  adds one in chat or on the web app's Integrations page and tries it alone; a
-  shared-key connection leads straight to its private key form. An admin approves
+  adds one in chat or on the web app's Integrations page and tries it alone; in
+  chat, a shared-key connection leads straight to its private key form. An admin approves
   each share with named people, a Space or everyone, on a card in chat or in the web
   app, and the first one approves the tools its card names. People add Daimon to their
   coding tool once, with one address shown in chat and on the Connections tab, and use

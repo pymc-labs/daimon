@@ -29,7 +29,7 @@ Choose how people sign in to the server:
 | Each person signs in | Each person signs in with their own account on the server. | Anyone |
 | Signed by Daimon | Daimon signs each call with the person who makes it. | An admin |
 
-A server that anyone may add needs a public `https` address. Daimon asks for a shared key in a private form, never in the conversation, and opens that form as soon as a shared-key connection is added. It shows the saved key to nobody.
+A server that anyone may add needs a public `https` address. Daimon asks for a shared key in a private form, never in the conversation, and in chat opens that form as soon as a shared-key connection is added. It shows the saved key to nobody.
 
 Daimon shows a connection's full address only to the person who added it and to admins. Everyone else sees the server's host name.
 
