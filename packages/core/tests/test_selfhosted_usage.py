@@ -1146,6 +1146,41 @@ async def test_the_replay_cursor_never_moves_back_under_two_writers(db_clean, db
         assert await contexts.replay_cursor(db, **where) == 10
 
 
+async def test_the_scheduler_reads_a_stopped_long_jobs_last_request(sessions, monkeypatch):
+    """A long job records its requests itself and keeps no replay cursor; once it stopped,
+    the scheduler reads its session from the start."""
+    from types import SimpleNamespace
+
+    from daimon.core import selfhosted_models
+    from daimon.core.stores import selfhosted_catalog
+    from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+    from mux.drivers.selfhosted import normalize, wire
+
+    started = normalize.usage(wire.Event.model_validate(HARNESS_EVENTS[0]), observation().session)
+    await record(sessions, started, admission_key="turn-admission-1")
+    reads = []
+
+    class Harness:
+        async def request(self, method, path, *, session_id, after_seq, **_):
+            reads.append(after_seq)
+            return {"events": [e for e in HARNESS_EVENTS if e["seq"] > after_seq], "complete": True}
+
+    async def transport(*_):
+        return Harness()
+
+    async def setup(*_, **__):
+        return SimpleNamespace(infrastructure_usd=Decimal(0), deadline_s=300.0, agent_id="a")
+
+    monkeypatch.setattr(selfhosted_models, "harness_transport", transport)
+    monkeypatch.setattr(selfhosted_catalog, "get_setup", setup)
+    rereads = SelfhostedRereads()
+    assert await rereads.run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(minutes=2))
+    await rereads.wait()
+    assert reads == [0]
+    assert await balance(sessions) == Decimal("-0.004050")
+    assert await pending(sessions) == []
+
+
 async def test_the_scheduler_stops_reading_a_failed_request_once_its_reply_could_end(
     sessions, monkeypatch
 ):

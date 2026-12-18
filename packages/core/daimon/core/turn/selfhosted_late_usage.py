@@ -1,11 +1,12 @@
 """Re-read a self-hosted session whose requests still wait on their usage, outside a turn.
 
 The harness can report a request after Daimon stopped reading its turn: a reply stopped
-mid-stream is reported some seconds after its turn ended, and a reader cut off by its
-deadline misses the end. The next turn in that conversation reads it (`replay_usage`);
-when none comes, the scheduler does. It takes a binding once the newest request still
-waiting there was seen `TAKE_AFTER` ago, reads the session's events past the binding's
-replay cursor and records them as a turn does, billed to whom each turn's admission names.
+mid-stream is reported some seconds after its turn ended, a reader cut off by its
+deadline misses the end, and a stopped long job reads no more. The next turn in that
+conversation reads it (`replay_usage`); when none comes, the scheduler does. It takes a
+binding once the newest request still waiting there was seen `TAKE_AFTER` ago, reads the
+session's events past the binding's replay cursor (from the start for a long job, which
+keeps none) and records them as a turn does, billed to whom each turn's admission names.
 A read that succeeds once the reply could have ended (the setup's deadline plus
 `TAKE_AFTER`) is the binding's last: a failed request is never reported. Each read runs in
 the background. A failed read backs off and retries; it gives up a day after the request was
@@ -162,9 +163,8 @@ async def reread(
     now: datetime,
 ) -> bool:
     """Read the session's events past the binding's replay cursor and record their usage;
-    False when no reply reads this binding (a long job settles its own), its thread moved
-    to another session, or the waiting request is still unmeasured once its reply could
-    have ended."""
+    False when its thread moved to another session, or the waiting request is still
+    unmeasured once its reply could have ended."""
     from daimon.core.selfhosted_models import harness_transport
     from daimon.core.selfhosted_usage import record_selfhosted_usage, replay_usage
     from daimon.core.stores import selfhosted_catalog
@@ -174,20 +174,12 @@ async def reread(
 
     tenant_id, binding_id = waiting.tenant_id, waiting.row.binding_id
     native = waiting.row.observation.session
-    cursor_key = contexts.context_key("replay", binding_id, "cursor")
     async with sessionmaker() as db:
         try:
             await contexts.check_session(
                 db, tenant_id=tenant_id, binding_id=binding_id, native=native
             )
         except ScopeViolation:
-            return False
-        if (
-            await contexts.read_context(
-                db, tenant_id=tenant_id, binding_id=binding_id, key=cursor_key
-            )
-            is None
-        ):
             return False
         after = await contexts.replay_cursor(db, tenant_id=tenant_id, binding_id=binding_id)
         setup = await selfhosted_catalog.get_setup(db, tenant_id=tenant_id)
