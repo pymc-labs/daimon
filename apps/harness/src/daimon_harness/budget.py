@@ -57,5 +57,10 @@ def usage_cost(usage: Mapping[str, JsonValue], price: ModelPrice | None) -> Deci
     )
 
 
-def spent(usages: Iterable[Mapping[str, JsonValue]], price: ModelPrice | None) -> Decimal:
-    return sum((usage_cost(usage, price) for usage in usages), ZERO)
+def spent(
+    usages: Iterable[Mapping[str, JsonValue]], price: ModelPrice | None, unmeasured: int = 0
+) -> Decimal:
+    """What the measured requests cost, with each `unmeasured` one (started, or waiting for a
+    late report) held at the dearest measured, as the host's own guard holds it."""
+    costs = [usage_cost(usage, price) for usage in usages]
+    return sum(costs, ZERO) + unmeasured * max(costs, default=ZERO)

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from daimon_harness.budget import usage_cost
+from daimon_harness.budget import spent, usage_cost
 from daimon_harness.journal import Journal
 from daimon_harness.runtime import TurnContext, thread_emit
 from daimon_harness.service import create_app
@@ -249,3 +249,23 @@ def test_prices_from_the_table():
     assert usage_cost(usage, free_reads) == Decimal("1.22"), (
         "a listed 0 is free, not the input rate"
     )
+
+
+def test_a_request_not_yet_measured_is_held_at_the_dearest_measured(tmp_path: Path) -> None:
+    journal = Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+    assert journal.claim(request)
+    for request_id in ("a", "b", "c", "d"):
+        journal.append(request, "model_request_started", {"request_id": request_id, "model": "m"})
+    for request_id, cost in (("a", "0.01"), ("b", "0.03")):
+        counts = dict.fromkeys(
+            ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens"), 1
+        )
+        journal.append(
+            request, "usage", {"request_id": request_id, "model": "m", "cost_usd": cost} | counts
+        )
+    unmeasured = journal.unmeasured(request)
+    # Two measured (0.04) and two running, each held at the dearest (0.03).
+    assert spent(journal.usages(request), None, unmeasured) == Decimal("0.10")
+    assert spent([], None, unmeasured) == 0, "nothing measured holds nothing"
+    journal.close()

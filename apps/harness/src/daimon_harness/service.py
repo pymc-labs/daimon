@@ -295,9 +295,12 @@ class Supervisor:
             owner.cancel()
 
     def over_budget(self, request: TurnRequest, price: ModelPrice | None) -> bool:
-        """The turn's recorded cost, every thread, has reached its limit."""
+        """The turn's cost, every thread, has reached its limit (`budget.spent`)."""
         limit = request.limits.max_cost_usd
-        return limit is not None and spent(self.journal.usages(request), price) >= Decimal(limit)
+        if limit is None:
+            return False
+        usages, unmeasured = self.journal.usages(request), self.journal.unmeasured(request)
+        return spent(usages, price, unmeasured) >= Decimal(limit)
 
     def attach_durability(self) -> None:
         if self.checkpoints is not None:
