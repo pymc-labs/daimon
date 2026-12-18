@@ -11,7 +11,6 @@ import httpx
 import pytest
 from daimon.adapters.cli.commands import selfhosted
 from daimon.adapters.cli.main import app
-from daimon.core._models import SelfHostedAgentRecord
 from daimon.core.defaults.metadata import build_metadata
 from daimon.core.defaults.owned import create_owned_record, owned_scope
 from daimon.core.ma_identity import derive_agent_uuid
@@ -19,10 +18,9 @@ from daimon.core.selfhosted_models import TOKEN_PREFIX
 from daimon.core.stores import agent_backends, security_audit, selfhosted_catalog
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from daimon.testing.factories import make_tenant
-from mux.contracts.ids import ModelRef, Scope
-from mux.contracts.resources import AgentSpec
+from mux.contracts.ids import ModelRef, PageRequest, Scope
+from mux.contracts.resources import AgentFilter, AgentSpec
 from mux.drivers.selfhosted.config import HarnessConfig
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from typer.testing import CliRunner
 
@@ -302,14 +300,16 @@ def _agent_backend(sessions, tenant_id, agent_id):
 
 def _records(sessions, tenant_id):
     async def read():
-        async with sessions() as db:
-            return sorted(
-                await db.scalars(
-                    select(SelfHostedAgentRecord.name).where(
-                        SelfHostedAgentRecord.tenant_id == tenant_id
-                    )
-                )
-            )
+        scope = Scope(
+            tenant_id=str(tenant_id),
+            account_id="operator",
+            principal_id="cli",
+            authorization_id="cli-deployment-operator",
+        )
+        page = await SelfHostedAgents(sessions).list(
+            scope, filters=AgentFilter(include_archived=True), page=PageRequest(limit=1000)
+        )
+        return sorted(agent.spec.name for agent in page.data)
 
     return asyncio.run(read())
 
