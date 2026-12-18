@@ -208,6 +208,15 @@ async def test_a_switch_applies_the_searched_pick_through_the_same_check(
     assert flow.pick.await_args.kwargs["choice"] == "openai:gpt-6", "same pick path"
 
 
+async def test_switch_with_nothing_chosen_asks_for_a_model(
+    flow: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Switch with the search left empty asks for a pick and writes nothing."""
+    answer = await _on(_press("selected", model_pick=""), monkeypatch, actor=_member())
+    assert module.PICK_PROMPT in str(answer.value)
+    flow.pick.assert_not_awaited()
+
+
 async def _search(
     monkeypatch: pytest.MonkeyPatch, *, actor: Actor | None, query: str = "gpt"
 ) -> list[Any]:

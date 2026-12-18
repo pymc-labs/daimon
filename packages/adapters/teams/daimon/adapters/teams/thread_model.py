@@ -224,7 +224,9 @@ class ThreadModelActions:
                 conversation_id=conversation_id,
             )
             if op == _SELECTED:
-                op = _PICK + str(data.get(_FIELD) or "")
+                if not (chosen := str(data.get(_FIELD) or "")):
+                    return toast(PICK_PROMPT)
+                op = _PICK + chosen
             if op.startswith(_PICK):
                 note = await pick_thread_model(
                     sessionmaker=self.runtime.sessionmaker,
