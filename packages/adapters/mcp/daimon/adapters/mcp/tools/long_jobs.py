@@ -6,10 +6,10 @@ import uuid
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 
-from daimon.adapters.mcp.resource_ports import mcp_scope, retrieve_session
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import _session_gate
 from daimon.adapters.mcp.tools._channel_policy import load_channel_policy
+from daimon.adapters.mcp.tools._conversation_calls import get_conversation_calls
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools._long_job_access import LongJobCaller, long_job_access
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
@@ -20,14 +20,12 @@ from daimon.core.errors import StoreError
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.long_job_models import LongJob, LongJobCancelReply, LongJobRedacted
 from daimon.core.long_jobs import require_admission
+from daimon.core.long_jobs_selfhosted import MODEL_KEY, approved_environment
 from daimon.core.permissions import limiting_ids_at
 from daimon.core.scope import ScopeContext
 from daimon.core.session_seal import child_seal_ids, origin_stamp
 from daimon.core.stores import long_jobs as store
 from daimon.core.stores.scoped_config_read import resolve
-from daimon.core.stores.thread_sessions import get_live_thread_session
-from daimon.core.tool_safety import DAIMON_SERVER_NAME
-from daimon.core.turn.io import turn_io
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 
@@ -51,7 +49,7 @@ def register_long_job_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         deadline_minutes: int | None = None,
         max_usd: float | None = None,
     ) -> LongJob:
-        """Run an exact human-approved shell command in a fresh isolated Managed Agents worker.
+        """Run an exact human-approved shell command in a fresh isolated worker.
 
         Requires an attended owner turn and approval card. The parent thread goes idle;
         completion wakes it to read and report. Worker waits are bounded to 280 seconds.
@@ -63,7 +61,9 @@ def register_long_job_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
         if origin.platform != "discord":
             raise ToolError("long jobs report back only in Discord threads for now")
-        if origin.responder_ma_agent_id.startswith(DAIMON_ID_PREFIXES):
+        if origin.responder_ma_agent_id.startswith(DAIMON_ID_PREFIXES) and not (
+            origin.responder_ma_agent_id.startswith("sh_agent_")
+        ):
             raise ToolError("Long jobs are not available for this agent")
         if (
             not origin.attended
@@ -82,14 +82,8 @@ def register_long_job_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         )
         if gap is not None:
             raise ToolError("Approval of this exact command is required in this conversation")
+        selfhosted = origin.responder_ma_agent_id.startswith("sh_agent_")
         async with runtime.session_factory.begin() as db:
-            live = await get_live_thread_session(
-                db,
-                tenant_id=auth.tenant_id,
-                platform=origin.platform,
-                thread_id=origin.thread_id,
-                account_id=auth.account_id,
-            )
             config = await resolve(
                 db,
                 context=ScopeContext(tenant_id=auth.tenant_id, channel_id=origin.parent_channel_id),
@@ -109,70 +103,81 @@ def register_long_job_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
                 )
             except StoreError as exc:
                 raise ToolError(str(exc)) from exc
-        if live is None:
-            raise ToolError("The original conversation is unavailable")
-        parent = await retrieve_session(runtime.client, live.ma_session_id, scope=mcp_scope(auth))
-        # Bind idempotency to provider evidence, never a caller-invented key.
-        events = await turn_io(runtime.client, parent.id, scope=mcp_scope(auth)).replay()
-        approvals = {
-            e.tool_use_id
-            for e in events
-            if e.type == "user.tool_confirmation" and e.result == "allow"
-        }
+        # Bind idempotency to the conversation's record, never a caller-invented key.
+        record = await get_conversation_calls(runtime, auth, origin)
         matches = [
-            e
-            for e in events
-            if e.type == "agent.mcp_tool_use"
-            and e.mcp_server_name == DAIMON_SERVER_NAME
-            and e.name == "start_long_job"
-            and e.input.get("command") == command
-            and e.input.get("title") == title
-            and e.input.get("origin_context_id") == origin_context_id
-            and e.input.get("deadline_minutes") == deadline_minutes
-            and _same_usd(e.input.get("max_usd"), max_usd)
-            and e.id in approvals
+            call
+            for call in record.calls
+            if call.tool == "start_long_job"
+            and call.approved
+            and call.arguments.get("command") == command
+            and call.arguments.get("title") == title
+            and call.arguments.get("origin_context_id") == origin_context_id
+            and call.arguments.get("deadline_minutes") == deadline_minutes
+            and _same_usd(call.arguments.get("max_usd"), max_usd)
         ]
         if not matches:
             raise ToolError(
                 "The provider has no approved call matching this command and its exact limits"
             )
-        environment = await find_environment_by_daimon_tag(
-            runtime.client,
-            tenant_id=auth.tenant_id,
-            name=config.environment_name or "default",
-            records=runtime.session_factory,
-        )
+        if selfhosted:
+            environment_id = record.environment_id
+            updated_at = (
+                await approved_environment(
+                    runtime.session_factory,
+                    auth.tenant_id,
+                    agent_id=origin.responder_ma_agent_id,
+                    environment_id=environment_id,
+                )
+                if environment_id is not None and record.model is not None
+                else None
+            )
+        else:
+            environment = await find_environment_by_daimon_tag(
+                runtime.client,
+                tenant_id=auth.tenant_id,
+                name=config.environment_name or "default",
+                records=runtime.session_factory,
+            )
+            environment_id = environment.id if environment is not None else None
+            updated_at = (
+                datetime.fromisoformat(environment.updated_at) if environment is not None else None
+            )
         if (
-            environment is None
-            or parent.agent.id != origin.responder_ma_agent_id
-            or parent.environment_id != environment.id
+            environment_id is None
+            or updated_at is None
+            or record.agent_version is None
+            or record.environment_id != environment_id
         ):
             raise ToolError("Approved agent or environment is unavailable")
         privacy_policy = await load_channel_policy(runtime, auth)
         provenance = origin_stamp(
             channel_id=origin.parent_channel_id,
             thread_id=origin.thread_id,
-            seal=child_seal_ids(parent.metadata, auth.seal_ids)
+            seal=child_seal_ids(record.metadata, auth.seal_ids)
             | limiting_ids_at(
                 privacy_policy, channel_id=origin.parent_channel_id, thread_id=origin.thread_id
             ),
         )
-        if MA_METADATA_KEY_PRIVATE_DM in parent.metadata:
-            provenance[MA_METADATA_KEY_PRIVATE_DM] = parent.metadata[MA_METADATA_KEY_PRIVATE_DM]
+        if MA_METADATA_KEY_PRIVATE_DM in record.metadata:
+            provenance[MA_METADATA_KEY_PRIVATE_DM] = record.metadata[MA_METADATA_KEY_PRIVATE_DM]
+        if selfhosted:
+            # The job's turn runs on the model its approval was given on.
+            provenance[MODEL_KEY] = str(record.model)
         job = LongJob(
             id=uuid.uuid4(),
             tenant_id=auth.tenant_id,
             owner_account_id=auth.account_id,
             owner_external_user_id=auth.platform_user_id,
-            agent_id=parent.agent.id,
+            agent_id=origin.responder_ma_agent_id,
             agent_name=origin.responder_name,
-            agent_version=parent.agent.version,
-            environment_id=environment.id,
-            environment_updated_at=datetime.fromisoformat(environment.updated_at),
+            agent_version=record.agent_version,
+            environment_id=environment_id,
+            environment_updated_at=updated_at,
             platform=origin.platform,
             parent_channel_id=origin.parent_channel_id,
             thread_id=origin.thread_id,
-            parent_session_id=parent.id,
+            parent_session_id=record.session_id,
             tool_use_id=matches[-1].id,
             source_metadata=provenance,
             command=command,

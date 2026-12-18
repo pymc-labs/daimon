@@ -49,6 +49,10 @@ class ConversationCalls:
     calls: tuple[RecordedCall, ...]
     late_auto_calls: bool = False
     """A call that runs without a pause can reach Daimon before the record shows it."""
+    agent_version: int | None = None
+    """The version of the agent the conversation runs, and its environment and model."""
+    environment_id: str | None = None
+    model: str | None = None
 
 
 def _daimon_call(
@@ -95,7 +99,13 @@ async def get_conversation_calls(
         and e.mcp_server_name == DAIMON_SERVER_NAME
         and (call := _daimon_call(e.name, cast(dict[str, JsonValue], e.input))) is not None
     )
-    return ConversationCalls(parent.id, dict(parent.metadata), calls)
+    return ConversationCalls(
+        parent.id,
+        dict(parent.metadata),
+        calls,
+        agent_version=parent.agent.version,
+        environment_id=parent.environment_id,
+    )
 
 
 async def journal_calls(
@@ -166,4 +176,13 @@ async def _journal_calls(
     }
     if auth.slack_turn_context_id is not None:
         metadata[MA_METADATA_KEY_PRIVATE_DM] = str(auth.slack_turn_context_id)
-    return ConversationCalls(session_id, metadata, tuple(running.values()), late_auto_calls=True)
+    refs = binding.native_refs
+    return ConversationCalls(
+        session_id,
+        metadata,
+        tuple(running.values()),
+        late_auto_calls=True,
+        agent_version=int(refs["agent_revision"]) if "agent_revision" in refs else None,
+        environment_id=refs.get("environment"),
+        model=refs.get("model"),
+    )

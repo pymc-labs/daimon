@@ -26,7 +26,7 @@ from mux.contracts.ids import ResourceRef
 
 TOOLS = Path(_conversation_calls.__file__).parent
 #: Tools that still replay a Managed Agents session themselves, and why.
-PENDING = {"long_jobs.py": "long jobs move to the port with their self-hosted support"}
+PENDING: dict[str, str] = {}
 
 
 def _replays(path: Path) -> bool:
@@ -70,7 +70,14 @@ async def test_a_selfhosted_conversation_is_read_from_the_journal_without_anthro
     allow = UserToolConfirmation(action_id="act-1", decision="allow")
     journal = [use, decision_event(session, "call-1", allow, cursor=None, on_card=True)]
     binding = SimpleNamespace(
-        provider="selfhosted", native_refs={"session": session.id, "agent": "agent"}
+        provider="selfhosted",
+        native_refs={
+            "session": session.id,
+            "agent": "agent",
+            "agent_revision": "4",
+            "environment": "env",
+            "model": "model-x",
+        },
     )
 
     async def read_events(db: object, session_id: str, *, after: int = -1) -> list[Event]:
@@ -106,3 +113,5 @@ async def test_a_selfhosted_conversation_is_read_from_the_journal_without_anthro
     # Deliberate: the harness runs an unpaused call before Daimon journals it, so a
     # background command is keyed afresh, as agent chat's is (`compute._approved`).
     assert record.late_auto_calls
+    # A long job runs on the agent version, environment and model its approval was given on.
+    assert (record.agent_version, record.environment_id, record.model) == (4, "env", "model-x")
