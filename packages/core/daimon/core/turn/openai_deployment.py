@@ -768,7 +768,6 @@ BACKEND = replace(
     HOST,
     runtime=build_openai_runtime,
     authorizations=partial(authorized_deployments, profile=PROFILE),
-    tariffs=partial(provider_prices, PROFILE),
     prepare_runtime=prepare_tenant_environment,
     shares_agent_threads=True,
     completions=_side_call_completions,

@@ -18,7 +18,6 @@ from mux.profiles import get_profile
 if TYPE_CHECKING:
     from daimon.core.auxiliary_calls import CompletionsFactory
     from daimon.core.mux_backend import BackendFactory
-    from daimon.core.pricing import ProviderPrice
     from daimon.core.turn.carry_over import SessionReader
     from daimon.core.turn.io import TurnCodecFactory
     from daimon.core.turn.prepare import ProviderPreparation, ProviderPreparationRequest
@@ -64,7 +63,6 @@ class HostedBackend:
     prepare: ProviderPreparation | None = None
     reader: SessionReader | None = None
     authorizations: DeploymentLoader | None = None
-    tariffs: Callable[[], Mapping[tuple[str, str], ProviderPrice]] | None = None
     prepare_runtime: RuntimePreparation | None = None
     # Its host runs an agent's own copy in a shared thread as the thread's owner.
     shares_agent_threads: bool = False
