@@ -15,6 +15,7 @@ import anthropic
 import structlog
 from cachetools import TTLCache
 from daimon.adapters.discord.attachments import (
+    attached,
     prepare_attachments,
     video_attachments,
     workspace_files,
@@ -1219,9 +1220,12 @@ class DirectMessageCog(commands.Cog):
         key = (message.author.id, message.channel.id)
         if (burst := self._bursts.join(key, message)) is not None:
             # The turn waiting or running here answers this message too; a running one
-            # may take it at once (`daimon.core.turn.steering`). Files wait for the next.
-            if not message.attachments:
-                await burst.offer(str(message.author.id), message)
+            # may take it at once, files and all (`daimon.core.turn.steering`).
+            await burst.offer(
+                str(message.author.id),
+                message,
+                partial(attached, message) if message.attachments else None,
+            )
             await burst.mark(message, self._react)
             return
         # The whole accepted DM -- slot wait, preparation, the pick, the turn and its

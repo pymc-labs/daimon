@@ -24,6 +24,7 @@ from typing import Any, Literal, cast
 import aiohttp
 import anthropic
 import structlog
+from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
 from cryptography.fernet import InvalidToken
 from daimon.adapters.slack import workflow_asks, workflow_cards
 from daimon.adapters.slack.admin import WorkspaceWebClient, resolve_requester
@@ -358,6 +359,7 @@ from daimon.core.turn.slots import (
     wait_for_slot,
 )
 from daimon.core.turn.state import ToolUseBlock
+from daimon.core.turn.steering import Attached
 from daimon.core.turn.thread_queue import (
     QUEUE_NOTICE,
     HeldThreads,
@@ -2085,6 +2087,55 @@ class SlackApp:
         )
         return slack_settings.history_page_limit
 
+    def _proxy(self, team_id: str) -> ProxyUrlContext | None:
+        """Signed file links for `team_id`; None when the proxy is unconfigured, with no
+        signing secret to mint URLs with."""
+        mcp = self.runtime.settings.mcp
+        if mcp.app_root_url is None or mcp.jwt_secret is None:
+            return None
+        return ProxyUrlContext(
+            public_url=mcp.app_root_url,
+            secret=mcp.jwt_secret.get_secret_value(),
+            team_id=team_id,
+            now=int(time.time()),
+        )
+
+    async def _attachments(
+        self, files: list[SlackFile], web_client: AsyncWebClient, proxy: ProxyUrlContext | None
+    ) -> tuple[str, list[BetaManagedAgentsImageBlockParam]]:
+        """A message's files as a turn takes them: a line per file, and its inlined images."""
+        trigger_images = [f for f in files if is_vision_image(f)]
+        image_blocks, images_skipped = await download_as_image_blocks(
+            trigger_images, token=web_client.token or "", http_client=self.runtime.http_client
+        )
+        if proxy is None:
+            return "", image_blocks
+        skipped_ids = {f["id"] for f, _ in images_skipped}
+        inlined = [f for f in trigger_images if f["id"] not in skipped_ids]
+        prefix = "\n".join(
+            part
+            for part in (
+                build_attachment_url_prefix([f for f in files if not is_vision_image(f)], proxy),
+                build_image_url_prefix(inlined, proxy),
+                build_skipped_image_prefix(images_skipped, proxy),
+            )
+            if part
+        )
+        return prefix, image_blocks
+
+    async def _attached(
+        self, event: dict[str, Any], team_id: str, web_client: AsyncWebClient
+    ) -> Attached:
+        """A message with files as a new reply takes it, for a running reply to take instead."""
+        files = _collect_files([event])
+        prefix, images = await self._attachments(files, web_client, self._proxy(team_id))
+        token, http = web_client.token or "", self.runtime.http_client
+        return Attached(
+            "\n".join(part for part in (prefix, str(event.get("text") or "")) if part),
+            images,
+            files=workspace_files(files, token=token, http_client=http),
+        )
+
     async def _orchestrate(
         self,
         event: dict[str, Any],
@@ -2146,13 +2197,15 @@ class SlackApp:
             self._pending.setdefault(thread_key, []).append(event)
             generation = self._processing.generation(thread_key)
             notify = self._processing.should_notify(thread_key)
-            # 👀 says the running reply took it (`daimon.core.turn.steering`); files wait.
-            if (
-                not event.get("_handover_agent_id")
-                and not event.get("files")
-                and await self._processing.offer(
-                    thread_key, _author_id(event), str(event.get("text") or ""), _steer_key(event)
-                )
+            # 👀 says the running reply took it (`daimon.core.turn.steering`), files and all.
+            if not event.get("_handover_agent_id") and await self._processing.offer(
+                thread_key,
+                _author_id(event),
+                str(event.get("text") or ""),
+                _steer_key(event),
+                functools.partial(self._attached, event, team_id, web_client)
+                if event.get("files")
+                else None,
             ):
                 event["_steered"] = True
             with contextlib.suppress(SlackApiError, aiohttp.ClientError, asyncio.TimeoutError):
@@ -3048,21 +3101,7 @@ class SlackApp:
                 )
 
             # --- Build user message ---
-            proxy_base = self.runtime.settings.mcp.app_root_url
-            proxy_secret = (
-                self.runtime.settings.mcp.jwt_secret.get_secret_value()
-                if self.runtime.settings.mcp.jwt_secret is not None
-                else None
-            )
-            now_i = int(time.time())
-            # None when the proxy is unconfigured — no signing secret to mint URLs with.
-            proxy_ctx = (
-                ProxyUrlContext(
-                    public_url=proxy_base, secret=proxy_secret, team_id=team_id, now=now_i
-                )
-                if proxy_base is not None and proxy_secret is not None
-                else None
-            )
+            proxy_ctx = self._proxy(team_id)
 
             user_text = (
                 content_override if content_override is not None else str(event.get("text") or "")
@@ -3133,28 +3172,9 @@ class SlackApp:
 
             # --- Attachments & vision ---
             files = files or []
-            trigger_images = [f for f in files if is_vision_image(f)]
-            data_files = [f for f in files if not is_vision_image(f)]
-
-            image_blocks, images_skipped = await download_as_image_blocks(
-                trigger_images, token=web_client.token or "", http_client=self.runtime.http_client
-            )
-            skipped_ids = {f["id"] for f, _ in images_skipped}
-            inlined = [f for f in trigger_images if f["id"] not in skipped_ids]
-
-            synthetic_prefix = ""
-            if proxy_ctx is not None:
-                synthetic_prefix = "\n".join(
-                    part
-                    for part in (
-                        build_attachment_url_prefix(data_files, proxy_ctx),
-                        build_image_url_prefix(inlined, proxy_ctx),
-                        build_skipped_image_prefix(images_skipped, proxy_ctx),
-                    )
-                    if part
-                )
-                if synthetic_prefix:
-                    user_message = synthetic_prefix + "\n" + user_message
+            synthetic_prefix, image_blocks = await self._attachments(files, web_client, proxy_ctx)
+            if synthetic_prefix:
+                user_message = synthetic_prefix + "\n" + user_message
 
             # --- Run the turn (run_prepared_turn owns the driver
             # call and the one-shot dead-session recovery cycle). lifecycle and

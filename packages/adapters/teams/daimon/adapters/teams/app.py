@@ -22,7 +22,7 @@ import dataclasses
 import functools
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
@@ -39,7 +39,11 @@ from daimon.adapters.teams.admissions import (
     TeamsAdmissions,
     too_old_to_replay,
 )
-from daimon.adapters.teams.attachments import BotToken, prepare_attachments
+from daimon.adapters.teams.attachments import (
+    BotToken,
+    PreparedAttachments,
+    prepare_attachments,
+)
 from daimon.adapters.teams.billing_panel import TeamChannels
 from daimon.adapters.teams.boot_sweep import retire_orphaned_turns
 from daimon.adapters.teams.budget_notice import teams_budget_alerter, with_budget_notifier
@@ -191,6 +195,7 @@ from daimon.core.turn.slots import (
     wait_for_slot,
 )
 from daimon.core.turn.state import ToolUseBlock
+from daimon.core.turn.steering import Attached, Load
 from daimon.core.turn.thread_queue import (
     QUEUE_NOTICE,
     HeldThreads,
@@ -357,8 +362,8 @@ def _history_depth(inbound: TeamsInbound, admission: Admission) -> HistoryDepth:
 
 
 def _steerable(inbound: TeamsInbound) -> bool:
-    """A plain message a running reply may take (`daimon.core.turn.steering`); files wait."""
-    return not (inbound.files or inbound.from_form or inbound.handover_agent_id)
+    """A message a running reply may take (`daimon.core.turn.steering`), files and all."""
+    return not (inbound.from_form or inbound.handover_agent_id)
 
 
 def _by_author(queued: list[TeamsInbound]) -> list[list[TeamsInbound]]:
@@ -1412,6 +1417,39 @@ class TeamsApp:
         default = self._teams.max_concurrent_turns_per_tenant
         return await get_turn_cap(self.runtime.sessionmaker, tenant_id=tenant_id, default=default)
 
+    async def _attachments(
+        self, inbound: TeamsInbound, history_images: Sequence[str] = ()
+    ) -> PreparedAttachments:
+        """A message's files as a turn takes them."""
+        reader = self._reader
+        # A channel activity carries only the text: its media are on Graph's copy.
+        media = await reader.read_media(inbound) if reader else None
+        return await prepare_attachments(
+            self.runtime.http_client,
+            inbound.files,
+            bot_token=self._bot_token,
+            service_url=inbound.service_url,
+            channel=inbound.kind != "dm",
+            channel_media=media,
+            graph_token=reader.token if reader else None,
+            history_images=history_images,
+        )
+
+    def _load(self, inbound: TeamsInbound) -> Load | None:
+        """Read a steered message's files as a new reply's are; a channel's are on Graph."""
+        if not inbound.files and inbound.kind == "dm":
+            return None
+
+        async def load() -> Attached:
+            attachments = await self._attachments(inbound)
+            return Attached(
+                attachments.prefix + inbound.text,
+                attachments.image_blocks,
+                files=attachments.files,
+            )
+
+        return load
+
     async def _orchestrate(self, inbound: TeamsInbound, tenant_id: uuid.UUID) -> None:
         key = inbound.conversation_id
         # Read first: no await may split the queue check from the claim below.
@@ -1425,7 +1463,7 @@ class TeamsApp:
             self._last_message_at[key] = datetime.now(UTC)
             if _steerable(inbound):
                 await self._processing.offer(
-                    key, inbound.user_id, inbound.text, inbound.activity_id
+                    key, inbound.user_id, inbound.text, inbound.activity_id, self._load(inbound)
                 )
             await burst.mark(inbound, self._burst_mark(tenant_id))
             return
@@ -1438,7 +1476,7 @@ class TeamsApp:
             notify = self._processing.should_notify(key)
             self._supersede_batch(inbound)
             if _steerable(inbound) and await self._processing.offer(
-                key, inbound.user_id, inbound.text, inbound.activity_id
+                key, inbound.user_id, inbound.text, inbound.activity_id, self._load(inbound)
             ):
                 # 👀 for ⌛ says the running reply took it.
                 self._reactions.clear_queued([inbound])
@@ -2057,19 +2095,7 @@ class TeamsApp:
             adopted.inherit_stop(previous)
             return adopted
 
-        reader = self._reader
-        # A channel activity carries only the text: its media are on Graph's copy.
-        media = await reader.read_media(inbound) if reader else None
-        attachments = await prepare_attachments(
-            self.runtime.http_client,
-            inbound.files,
-            bot_token=self._bot_token,
-            service_url=inbound.service_url,
-            channel=inbound.kind != "dm",
-            channel_media=media,
-            graph_token=reader.token if reader else None,
-            history_images=history.image_urls if history else (),
-        )
+        attachments = await self._attachments(inbound, history.image_urls if history else ())
         config = admission.config
         # A queued turn's id names its row, not a message the person sent.
         message_ref = None if inbound.from_form or continuation is not None else inbound.activity_id

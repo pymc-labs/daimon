@@ -22,6 +22,7 @@ import structlog.contextvars
 from daimon.adapters.discord import workflow_asks, workflow_cards
 from daimon.adapters.discord.agent_setup.stale_picture import StalePictureChangeButton
 from daimon.adapters.discord.attachments import (
+    attached,
     prepare_attachments,
     video_attachments,
     workspace_files,
@@ -3754,13 +3755,13 @@ class DaimonBot(commands.Bot):
         self._thread_queue.enqueue(thread_id, message)
         generation = self._processing.generation(thread_id)
         notify = self._processing.should_notify(thread_id)
-        # 👀 says the running reply took it (`daimon.core.turn.steering`); files wait.
-        steered = (
-            not isinstance(message, ButtonMessage)
-            and not message.attachments
-            and await self._processing.offer(
-                thread_id, str(message.author.id), message.content, str(message.id)
-            )
+        # 👀 says the running reply took it (`daimon.core.turn.steering`), files and all.
+        steered = not isinstance(message, ButtonMessage) and await self._processing.offer(
+            thread_id,
+            str(message.author.id),
+            message.content,
+            str(message.id),
+            functools.partial(attached, message) if message.attachments else None,
         )
         # 📨 says it joins the next turn, whose ⏳ replaces it; no notice is posted.
         mail = message.guild is not None and await self._message_feature_on(

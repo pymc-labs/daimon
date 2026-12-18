@@ -13,6 +13,7 @@ from typing import Any, cast
 import aiohttp
 import anthropic
 import structlog
+from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
 from cryptography.fernet import InvalidToken
 from daimon.adapters.slack.agent_post import post_as_agent
 from daimon.adapters.slack.blockkit import notice_fields
@@ -68,12 +69,14 @@ from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.handoff_context import TranscriptTurn
 from daimon.core.ma_identity import derive_tenant_uuid
 from daimon.core.ma_resolver import MAResolverMissError
+from daimon.core.media.files import WorkspaceFile
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.direct_messages import DirectMessageRow, dm_enabled, get_conversation
 from daimon.core.stores.domain import Role
 from daimon.core.stores.identity import find_platform_principal
 from daimon.core.turn.admission import admit
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.steering import Attached
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.workspace_settings import set_dms
 from slack_sdk.errors import SlackApiError
@@ -408,9 +411,12 @@ async def handle_direct_message(
     # No await before this: a message sent meanwhile joins the burst instead of racing it.
     if (joined := bursts.join(key, event)) is not None:
         # The turn waiting or running here answers this message too; a running one
-        # may take it at once (`daimon.core.turn.steering`). Files wait for the next.
-        if not event.get("files"):
-            await joined.offer(user_id, event)
+        # may take it at once, files and all (`daimon.core.turn.steering`).
+        await joined.offer(
+            user_id,
+            event,
+            partial(_attached, runtime, event, team_id) if event.get("files") else None,
+        )
         with contextlib.suppress(*_ERRORS):
             if (client := await resolve_web_client(runtime, team_id=team_id)) is not None:
                 await joined.mark(event, partial(_react, client, channel_id))
@@ -450,6 +456,24 @@ async def handle_direct_message(
                     await client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]
                         channel=channel_id, **notice_fields(_NOT_SENT), **thread_kwargs
                     )
+
+
+async def _media(
+    runtime: SlackRuntime, token: str, files: list[SlackFile]
+) -> tuple[list[BetaManagedAgentsImageBlockParam], tuple[WorkspaceFile, ...]]:
+    """A private chat's files as a turn takes them: its inlined images, and every file."""
+    images, _ = await download_as_image_blocks(
+        [f for f in files if is_vision_image(f)], token=token, http_client=runtime.http_client
+    )
+    return images, workspace_files(files, token=token, http_client=runtime.http_client)
+
+
+async def _attached(runtime: SlackRuntime, event: dict[str, Any], team_id: str) -> Attached:
+    """A message with files as a new reply takes it, for a running reply to take instead."""
+    client = await resolve_web_client(runtime, team_id=team_id)
+    files = [cast("SlackFile", f) for f in event.get("files") or ()]
+    images, saved = await _media(runtime, (client.token if client else None) or "", files)
+    return Attached(str(event.get("text") or ""), images, files=saved)
 
 
 async def _answer_burst(
@@ -591,12 +615,7 @@ def _answerer(
         try:
             # Read per group: one queued behind a running turn must not run on a stale role.
             role = await _live_role(client, user_id=user_id, team_id=team_id)
-            token = client.token or ""
-            images, _ = await download_as_image_blocks(
-                [f for f in files if is_vision_image(f)],
-                token=token,
-                http_client=runtime.http_client,
-            )
+            images, saved = await _media(runtime, client.token or "", files)
             reply = await reply_to_dm_result(
                 runtime.turn_deps,
                 platform="slack",
@@ -611,9 +630,7 @@ def _answerer(
                 on_agent=on_agent,
                 groups=groups,
                 image_blocks=images or None,
-                workspace_files=workspace_files(
-                    files, token=token, http_client=runtime.http_client
-                ),
+                workspace_files=saved,
                 history_notes=[f"[attachment: {f['name']}]" for f in files],
             )
             if reply is not None:

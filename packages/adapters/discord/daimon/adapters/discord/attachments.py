@@ -22,6 +22,7 @@ from daimon.adapters.discord.vision import (
 from daimon.core.media.attachments import AttachedFile, attachment_lines
 from daimon.core.media.files import WorkspaceFile
 from daimon.core.media.video import VideoAttachment, looks_like_video
+from daimon.core.turn.steering import Attached
 
 import discord
 
@@ -107,3 +108,11 @@ def video_attachments(attachments: Sequence[discord.Attachment]) -> tuple[VideoA
 def workspace_files(attachments: Sequence[discord.Attachment]) -> tuple[WorkspaceFile, ...]:
     """Every attachment, read only if the turn's agent keeps files in a workspace."""
     return tuple(WorkspaceFile(a.filename, a.size, a.read, a.content_type) for a in attachments)
+
+
+async def attached(message: discord.Message) -> Attached:
+    """A message with files as a new reply takes it, for a running reply to take instead."""
+    files = message.attachments
+    prefix, blocks = await prepare_attachments(files)
+    text = "\n".join(part for part in (prefix, message.content) if part)
+    return Attached(text, blocks or (), video_attachments(files), workspace_files(files))

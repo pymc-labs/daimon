@@ -3,15 +3,25 @@
 The rule is one core helper, `daimon.core.turn.steering`: a self-hosted reply takes a
 message its own person sends while it runs, and a message it did not take starts the
 next reply (`packages/core/tests/turn/test_steering.py`). Each arrival site offers the
-message, each thread drain finishes what a reply took (`steered=`), and each direct
-message burst knows its messages' keys. The paths that never steer are in `NOT_STEERED`.
+message, with a loader of the files it carries (`LOADERS`, read as a new reply reads them),
+each thread drain finishes what a reply took (`steered=`), and each direct message burst
+knows its messages' keys. The paths that never steer are in `NOT_STEERED`.
 """
 
 import ast
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
+from daimon.adapters.discord.attachments import attached
+from daimon.adapters.slack import direct_messages as slack_dms
+from daimon.adapters.slack.app import SlackApp
+from daimon.adapters.teams.app import TeamsApp
+from daimon.adapters.teams.attachments import InboundFile
 from daimon.core.dm_debounce import DmBursts
+from daimon.core.turn.steering import Attached
+from pydantic import SecretStr
 
 ROOT = Path(__file__).resolve().parents[2]
 ADAPTERS = ROOT / "packages/adapters"
@@ -26,11 +36,20 @@ ARRIVALS = {
     "../core/daimon/core/agent_chat_turns.py": "_send",
 }
 
+# The loader each chat arrival offers with a message's files.
+LOADERS = {
+    "discord/daimon/adapters/discord/bot.py": "attached",
+    "discord/daimon/adapters/discord/commands/direct_messages.py": "attached",
+    "slack/daimon/adapters/slack/app.py": "_attached",
+    "slack/daimon/adapters/slack/direct_messages.py": "_attached",
+    "teams/daimon/adapters/teams/app.py": "_load",
+}
+
 NOT_STEERED = {
     "web": "the web app refuses a message while a reply runs, on every backend",
     "cli and scheduler": "no person sends a message into a running reply there",
     "dm wait off": "with the direct message wait Off, each message gets its own reply",
-    "files, buttons and hand-overs": "a message carrying them waits for the next reply",
+    "buttons and hand-overs": "a message carrying them waits for the next reply",
 }
 
 
@@ -56,6 +75,87 @@ def test_each_arrival_offers_the_message_to_the_running_reply(source: str, funct
         if isinstance(node, ast.AsyncFunctionDef) and node.name == function
     ]
     assert _calls(found, "offer"), f"{source}:{function} never offers a held message"
+
+
+@pytest.mark.parametrize(("source", "loader"), LOADERS.items())
+def test_each_chat_arrival_offers_a_messages_files_with_it(source: str, loader: str) -> None:
+    (found,) = [
+        node
+        for node in ast.walk(_tree(ADAPTERS / source))
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == ARRIVALS[source]
+    ]
+    for call in _calls(found, "offer"):
+        names = {getattr(n, "attr", getattr(n, "id", None)) for n in ast.walk(call.args[-1])}
+        assert loader in names, f"{source}: an offer leaves the message's files behind"
+
+
+async def _read(data: bytes = b"hello") -> bytes:
+    return data
+
+
+async def _discord() -> Attached:
+    file = SimpleNamespace(
+        id=1, filename="notes.txt", url="https://cdn.example/n", size=5, content_type="text/plain"
+    )
+    file.read = _read
+    return await attached(cast(Any, SimpleNamespace(content="see this", attachments=[file])))
+
+
+async def _slack(dm: bool, monkeypatch: pytest.MonkeyPatch) -> Attached:
+    file = {
+        "id": "F1",
+        "mimetype": "text/plain",
+        "name": "notes.txt",
+        "size": 5,
+        "url_private": "https://files.slack.com/notes.txt",
+        "url_private_download": "https://files.slack.com/notes.txt",
+    }
+    event = {"text": "see this", "files": [file], "channel": "D1", "ts": "1.0"}
+    client = SimpleNamespace(token="xoxb-test")
+    mcp = SimpleNamespace(app_root_url="https://daimon.example", jwt_secret=SecretStr("s" * 32))
+    runtime = cast(Any, SimpleNamespace(settings=SimpleNamespace(mcp=mcp), http_client=None))
+    if dm:
+
+        async def resolve(runtime: Any, *, team_id: str) -> Any:
+            return client
+
+        monkeypatch.setattr(slack_dms, "resolve_web_client", resolve)
+        return await slack_dms._attached(runtime, event, "T1")
+    app = SlackApp.__new__(SlackApp)
+    app.runtime = runtime
+    return await app._attached(event, "T1", cast(Any, client))
+
+
+async def _teams() -> Attached:
+    app = TeamsApp.__new__(TeamsApp)
+    app.runtime, app._reader = cast(Any, SimpleNamespace(http_client=None)), None
+    app._bot_token = cast(Any, _read)
+    url = "https://contoso.sharepoint.com/notes.txt"
+    inbound = SimpleNamespace(
+        files=[InboundFile(kind="shared_file", name="notes.txt", url=url)],
+        kind="dm",
+        text="see this",
+        service_url=None,
+    )
+    load = app._load(cast(Any, inbound))
+    assert load is not None and app._load(cast(Any, SimpleNamespace(files=[], kind="dm"))) is None
+    return await load()
+
+
+@pytest.mark.parametrize("surface", ["discord", "slack", "slack dm", "teams"])
+async def test_each_loader_reads_a_message_as_a_new_reply_does(
+    surface: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The discord loader serves its channel and private message alike."""
+    loaded = await {
+        "discord": _discord,
+        "slack": lambda: _slack(False, monkeypatch),
+        "slack dm": lambda: _slack(True, monkeypatch),
+        "teams": _teams,
+    }[surface]()
+    assert loaded.text.endswith("see this")
+    assert surface == "slack dm" or "notes.txt" in loaded.text, "the file's line, as a reply's"
+    assert [file.name for file in loaded.files] == ["notes.txt"], "its bytes for the workspace"
 
 
 def test_each_thread_drain_finishes_what_a_reply_took() -> None:
