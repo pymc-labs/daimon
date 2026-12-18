@@ -67,12 +67,13 @@ matches. Skills come from the seeded defaults, a library, a GitHub repo an agent
 follows, a connected server or a channel. Admins and owners attach them to an agent;
 a channel can add its own.
 
-Each skill feature (platform, agent and channel skills, and a capability's skill, such
-as artifacts) is On, Dynamic or Off. With Dynamic, a Claude agent in a chat is told the
-skills' names and loads one only when a task needs it. It suits instruction skills: only
-text files up to 200,000 bytes load, so a skill with scripts, fonts or images works best
-On. Built-in skills stay attached, and elsewhere Dynamic works as On. Moving artifacts
-between On and Dynamic reaches running conversations; the skill features wait for a new one.
+Each skill feature (platform, agent and channel skills) is On, Dynamic or Off, as are
+artifacts, notebooks, Microsoft 365 and workflows. With Dynamic, a Claude agent in a chat
+is told the skills' names and loads one only when a task needs it; a capability keeps its
+tools. It suits instruction skills: only text files up to 200,000 bytes load, so a skill
+with scripts, fonts or images works best On. Built-in skills stay attached, and elsewhere
+Dynamic works as On. Moving a capability between On and Dynamic reaches running
+conversations; the skill features wait for a new one.
 
 A conversation attaches at most 50 skills. Dynamic ones take no slot, so a channel can
 add up to 200. A conversation that can't load skills attaches the first 50 and tells the
