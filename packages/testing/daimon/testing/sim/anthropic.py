@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import re
-from collections.abc import AsyncIterator
+import zipfile
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -39,6 +41,15 @@ Json = Any
 _LATENCY_S = 0.05
 
 
+def _zip(folder: str, files: dict[str, bytes]) -> bytes:
+    """A skill as the provider serves it: one zip, every file under the skill's folder."""
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        for path, body in files.items():
+            archive.writestr(f"{folder}/{path}", body)
+    return out.getvalue()
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
@@ -61,6 +72,9 @@ class AnthropicAPI(StrictFake):
         self.reported: list[tuple[int, int]] = []
         self._tick: dict[str, asyncio.Event] = {}
         self._due: dict[str, list[dict[str, Any]]] = {}
+        self._during: dict[str, Callable[[], Awaitable[None]]] = {}
+        self._running: set[asyncio.Task[None]] = set()
+        self.skill_files: dict[str, dict[str, Any]] = {}
         self._listening: dict[str, int] = {}
         self._agents = make_fake_ma_handler(self.ma)
         self._sessions = make_fake_sessions_handler(self.sessions)
@@ -82,6 +96,7 @@ class AnthropicAPI(StrictFake):
         self.route("POST", "/v1/skills", self._create_skill)
         self.route("GET", f"/v1/skills/{_ID}", self._get_skill)
         self.route("GET", f"/v1/skills/{_ID}/versions", self._skill_versions)
+        self.route("GET", f"/v1/skills/{_ID}/versions/{_ID}/content", self._skill_content)
         self.route("POST", f"/v1/agents/{_ID}/archive", self._archive_agent)
         self.shape("POST", "/v1/memory_stores", MemoryStoreCreateParams)
         for method in ("GET", "POST", "DELETE"):
@@ -109,7 +124,12 @@ class AnthropicAPI(StrictFake):
         kinds = {e["type"] for e in json.loads(request.content)["events"]}
         if response.status_code == 200 and kinds & {"user.message", "user.tool_confirmation"}:
             sid = match[1]
-            events = self._paused.pop(sid, None) or self._render(sid, self.script.next())
+            events = self._paused.pop(sid, None)
+            if events is None:
+                turn = self.script.next()
+                events = self._render(sid, turn)
+                if turn.during is not None:
+                    self._during[sid] = turn.during
             self._set_status(sid, "running")
             self._due[sid] = events
             if self._listening.get(sid):
@@ -124,7 +144,24 @@ class AnthropicAPI(StrictFake):
     def _answer(self, sid: str) -> None:
         """The model's events land a moment later; deterministic, it waits for a listener."""
         if (events := self._due.pop(sid, None)) is not None:
-            asyncio.get_running_loop().call_later(_LATENCY_S, self._emit, sid, events)
+            loop = asyncio.get_running_loop()
+            if (during := self._during.pop(sid, None)) is None:
+                loop.call_later(_LATENCY_S, self._emit, sid, events)
+                return
+            task = loop.create_task(self._work(sid, events, during))
+            self._running.add(task)
+            task.add_done_callback(self._running.discard)
+
+    async def _work(
+        self, sid: str, events: list[dict[str, Any]], during: Callable[[], Awaitable[None]]
+    ) -> None:
+        """The model works for a moment (`Turn.during`), then its events land."""
+        await asyncio.sleep(_LATENCY_S)
+        try:
+            await during()
+        except Exception as exc:
+            self.violations.append(f"Turn.during raised {exc!r}")
+        self._emit(sid, events)
 
     def _emit(self, sid: str, events: list[dict[str, Any]]) -> None:
         self.sessions.events[sid].extend(events)
@@ -170,6 +207,15 @@ class AnthropicAPI(StrictFake):
                 config.setdefault("permission_policy", default["permission_policy"])
         return agent
 
+    def add_skill(self, title: str, description: str, files: dict[str, bytes]) -> str:
+        """A custom skill the provider holds: SKILL.md (its manifest) and other files."""
+        skill = skill_response(ma_id("skill"), title)
+        self.skills[skill["id"]] = skill
+        manifest = f"---\nname: {title}\ndescription: {description}\n---\n".encode()
+        body = {**files, "SKILL.md": manifest + files.get("SKILL.md", b"")}
+        self.skill_files[skill["id"]] = {"description": description, "archive": _zip(title, body)}
+        return str(skill["id"])
+
     def _create_skill(self, request: httpx.Request, _: re.Match[str]) -> httpx.Response:
         title = re.search(rb'name="display_title"\r\n\r\n([^\r]*)', request.content)
         skill = skill_response(ma_id("skill"), title[1].decode() if title else None)
@@ -184,17 +230,24 @@ class AnthropicAPI(StrictFake):
         skill = self.skills.get(match[1])
         if skill is None:
             return self.refuse(404, "no such skill")
+        held = self.skill_files.get(skill["id"], {})
         row = {
-            "id": ma_id("skillver"),
+            "id": f"skill_version_{skill['id']}",
             "type": "skill_version",
             "skill_id": skill["id"],
             "version": skill["latest_version"],
             "name": skill["display_title"],
-            "description": "",
+            "description": held.get("description", ""),
             "directory": skill["display_title"],
             "created_at": skill["created_at"],
         }
         return list_response([row])
+
+    def _skill_content(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
+        held = self.skill_files.get(match[1])
+        if held is None:
+            return self.refuse(404, "no such skill")
+        return httpx.Response(200, content=held["archive"])
 
     def _archive_agent(self, _: httpx.Request, match: re.Match[str]) -> httpx.Response:
         agent = self.ma.agents.get(match[1])
