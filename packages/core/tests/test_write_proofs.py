@@ -10,14 +10,20 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from daimon.core import agent_lifecycle
 from daimon.core._models import Tenant, WriteProof
 from daimon.core.door_approval import Decision, decide, run_id
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.purge import purge_account, purge_principal
 from daimon.core.stores import host_call_cards
 from daimon.core.stores import write_proofs as proofs
-from daimon.core.stores.access_policy import lock_access_policy
+from daimon.core.stores.access_policy import AccessPolicyUnreadable, lock_access_policy
+from daimon.core.stores.agent_rekey import open_agent_work
 from daimon.core.stores.domain import ProofEvidence, WriteProofRow
 from daimon.core.stores.mux_state import Clock, fixed_clock
+from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_platform_principal
+from daimon.testing.ma_models import ma_agent
 from sqlalchemy import event as sql_event
 from sqlalchemy import select, text, update
 from sqlalchemy.exc import DBAPIError
@@ -842,11 +848,17 @@ async def test_signed_ask_cap_per_origin(case: Case, db_committing_engine: Async
 
 async def test_claim_commit_ack_lost(case: Case) -> None:
     row = await case.answered()
-    async with case.factory() as session:
-        await session.begin()
-        await case.apply(session, case.claim(), seconds=3)
-        # Losing the commit acknowledgement leaves the persisted claim as the only evidence.
-        await session.commit()
+
+    async def commit_without_acknowledgement() -> None:
+        async with case.factory() as session:
+            await session.begin()
+            result = await case.apply(session, case.claim(), seconds=3)
+            assert result.outcome is proofs.Outcome.CLAIMED
+            await session.commit()
+            raise ConnectionError("claim commit acknowledgement lost")
+
+    with pytest.raises(ConnectionError, match="claim commit acknowledgement lost"):
+        await commit_without_acknowledgement()
     assert (await case.commit(case.claim(), seconds=4)).outcome is proofs.Outcome.WAIT
     await proofs.sweep(case.factory, clock=fixed_clock(at(33)))
     after = (await case.rows())[row.id]
@@ -1038,3 +1050,324 @@ async def test_exact_native_decision_refuses_different_immutable_inputs(case: Ca
     changed = replace(case.issue(), arguments={"person": {"name": "Bea", "n": 1}})
     assert await case.commit(changed, seconds=4) == proofs.Result(proofs.Outcome.REFUSED)
     assert await case.rows() == {original.id: original}
+
+
+@pytest.mark.parametrize(
+    "writer",
+    [
+        "issue",
+        "post",
+        "post_failure",
+        "enable_ack",
+        "enable_failure",
+        "press",
+        "confirm_failure",
+        "confirm_unknown",
+        "claim",
+        "stop",
+        "expiry",
+        "settlement",
+        "abandonment",
+        "retention",
+    ],
+)
+@pytest.mark.parametrize("route", ["account", "principal"])
+@pytest.mark.parametrize("order", ["erase_first", "writer_commit", "writer_rollback"])
+async def test_principal_purge_fences_proof_writers(
+    case: Case,
+    db_committing_engine: AsyncEngine,
+    route: str,
+    writer: str,
+    order: str,
+) -> None:
+    subject = case.subject
+    principal_id = UUID(subject.evidence.source.principal_id)
+    row = await case.issue_row()
+    await case.post(row)
+    if writer in ("claim", "settlement", "abandonment", "retention"):
+        await case.commit(press(row), seconds=2)
+    if writer in ("settlement", "abandonment", "retention"):
+        row = await case.claimed()
+    if writer == "retention":
+        await case.commit(settlement(row, proofs.Success("created 42")), seconds=4)
+
+    other = await make_neighbor(case)
+    neighbor = await other.issue_row()
+    when = 4
+    match writer:
+        case "issue":
+            mutation = case.issue("second")
+        case "post":
+            # Use an intermediate locator on a different native decision.
+            row = await case.issue_row("fragment")
+            mutation = proofs.Post(row.id, 0, "part-one", False, compare=compare)
+        case "post_failure":
+            mutation = proofs.PostFailed(row.id)
+        case "enable_ack":
+            mutation = proofs.EnableAck(row.id, compare=compare)
+        case "enable_failure":
+            mutation = proofs.EnableFailed(row.id)
+        case "press":
+            mutation = press(row)
+        case "confirm_failure":
+            mutation = proofs.ConfirmFailed(row.id)
+        case "confirm_unknown":
+            mutation = proofs.ConfirmUnknown(row.id, compare=compare)
+        case "claim":
+            mutation = case.claim()
+        case "stop":
+            mutation = proofs.Stop(subject.evidence.execution)
+        case "expiry":
+            mutation = proofs.Expire(row.id)
+            when = 20
+        case "settlement":
+            mutation = settlement(row, proofs.Success("created 42"))
+        case "abandonment":
+            mutation = settlement(row, proofs.WriteResolution.ABANDONED)
+            when = 33
+        case "retention":
+            mutation = proofs.PruneClosedRun(case.run)
+            when = 31 * 86400
+        case _:
+            pytest.fail(f"unhandled writer {writer}")
+
+    async def erase() -> int:
+        if route == "account":
+            return (
+                await purge_account(sm=case.factory, account_id=subject.account_id)
+            ).db.write_proofs
+        return (
+            await purge_principal(sm=case.factory, principal_id=principal_id, kind="platform")
+        ).db.write_proofs
+
+    def writer_fence(statement: str) -> bool:
+        if route == "account":
+            return statement.startswith("SELECT pg_advisory_xact_lock_shared(")
+        return "FROM platform_principals" in statement and "FOR SHARE" in statement
+
+    def deletion_fence(statement: str) -> bool:
+        if route == "account":
+            return statement.startswith("SELECT pg_advisory_xact_lock(")
+        return "FROM platform_principals" in statement and "FOR UPDATE" in statement
+
+    erased_outcome = (
+        proofs.Outcome.UNCHANGED if writer in ("stop", "retention") else proofs.Outcome.REFUSED
+    )
+    if order == "erase_first":
+        async with asyncio.timeout(4), asyncio.TaskGroup() as tasks, case.factory() as holder:
+            await holder.begin()
+            await holder.execute(
+                select(WriteProof.id).where(WriteProof.id == row.id).with_for_update()
+            )
+            with observe_sql(
+                db_committing_engine, lambda sql: sql.startswith("DELETE FROM write_proofs")
+            ) as deleting:
+                purged = tasks.create_task(erase())
+                await deleting.wait()
+            with observe_sql(db_committing_engine, writer_fence) as waiting:
+                stale = tasks.create_task(case.commit(mutation, seconds=when))
+                await waiting.wait()
+                await holder.rollback()
+        assert stale.result() == proofs.Result(erased_outcome)
+        assert purged.result() == (2 if writer == "post" else 1)
+    else:
+        async with asyncio.timeout(4), asyncio.TaskGroup() as tasks, case.factory() as holder:
+            await holder.begin()
+            result = await case.apply(holder, mutation, seconds=when)
+            assert result.outcome is not proofs.Outcome.REFUSED
+            with observe_sql(db_committing_engine, deletion_fence) as waiting:
+                purged = tasks.create_task(erase())
+                await waiting.wait()
+                if order == "writer_commit":
+                    await holder.commit()
+                else:
+                    await holder.rollback()
+        expected = 2 if writer == "post" else 1
+        if order == "writer_commit":
+            expected += {"retention": -1, "issue": 1}.get(writer, 0)
+        assert purged.result() == expected
+        assert await case.commit(mutation, seconds=when) == proofs.Result(erased_outcome)
+    assert await case.rows() == {}
+    assert await other.rows() == {neighbor.id: neighbor}
+
+
+async def make_neighbor(case: Case) -> Case:
+    other = case.another_run()
+    async with case.factory.begin() as session:
+        tenant = await get_tenant(session, case.tenant)
+        assert tenant is not None
+        principal = await make_platform_principal(
+            session, platform="discord", external_id="neighbor", tenant=tenant
+        )
+    evidence = other.subject.evidence
+    source = evidence.source.model_copy(update={"principal_id": str(principal.id)})
+    return replace(
+        other,
+        tenant=principal.tenant_id,
+        run=run_id(
+            principal.tenant_id,
+            source.guild_id,
+            source.parent_channel_id,
+            source.thread_id,
+            source.message_id,
+        ),
+        subject=replace(
+            other.subject,
+            platform_user_id=principal.external_id,
+            account_id=principal.account_id,
+            evidence=evidence.model_copy(update={"source": source}),
+        ),
+    )
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_archived_agent_retires_unused_proofs_and_keeps_claimed_history(
+    case: Case,
+    monkeypatch: pytest.MonkeyPatch,
+    fallback: bool,
+) -> None:
+    source_agent = "ag_source"
+    source_id = derive_agent_uuid(tenant_id=case.tenant, ma_agent_id=source_agent)
+    case = replace(case, subject=replace(case.subject, agent_id=source_id))
+    pending = await case.issue_row("pending")
+    await case.answered("claimed", created=1)
+    claimed = await case.claimed()
+    approved = await case.answered("approved", created=4)
+    other = case.another_run()
+    other = replace(other, subject=replace(other.subject, agent_id=uuid4()))
+    other_row = await other.issue_row()
+
+    if fallback:
+
+        async def unreadable(_session: AsyncSession, *, tenant_id: UUID):
+            raise AccessPolicyUnreadable(tenant_id=tenant_id)
+
+        monkeypatch.setattr(agent_lifecycle, "load_access_policy", unreadable)
+
+    async with case.factory.begin() as session:
+        assert await open_agent_work(session, tenant_id=case.tenant, agent_id=source_agent) == 3
+    await agent_lifecycle.forget_archived_agent(
+        case.factory,
+        tenant_id=case.tenant,
+        name="source",
+        agent=ma_agent(id=source_agent, name="source", tenant_id=case.tenant),
+    )
+    states = await case.rows()
+    assert states[pending.id].status == states[approved.id].status == "retired"
+    assert states[claimed.id] == claimed
+    assert (await other.rows())[other_row.id] == other_row
+    async with case.factory.begin() as session:
+        assert await open_agent_work(session, tenant_id=case.tenant, agent_id=source_agent) == 1
+    await case.commit(settlement(claimed, proofs.Success("created 42")), seconds=7)
+    async with case.factory.begin() as session:
+        assert await open_agent_work(session, tenant_id=case.tenant, agent_id=source_agent) == 0
+
+
+async def test_foreign_or_repeated_settlement_cannot_change_done(case: Case) -> None:
+    await case.answered()
+    claimed = await case.claimed()
+    original = settlement(claimed, proofs.Success("created 42"))
+    assert await case.commit(replace(original, claimed_at=at(2)), seconds=4) == proofs.Result(
+        proofs.Outcome.UNCHANGED
+    )
+    done = await case.commit(original, seconds=5)
+    assert done.row is not None
+    assert await case.commit(
+        settlement(claimed, proofs.WriteResolution.REFUSED), seconds=6
+    ) == proofs.Result(proofs.Outcome.UNCHANGED)
+    assert await case.commit(proofs.ConfirmFailed(claimed.id), seconds=7) == proofs.Result(
+        proofs.Outcome.UNCHANGED
+    )
+    assert (await case.rows())[claimed.id] == done.row
+
+
+@pytest.mark.parametrize("settlement_commits", [True, False])
+async def test_real_sweep_rechecks_claim_after_settlement(
+    case: Case,
+    db_committing_engine: AsyncEngine,
+    settlement_commits: bool,
+) -> None:
+    await case.answered()
+    claimed = await case.claimed()
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks, case.factory() as settlement_tx:
+        await settlement_tx.begin()
+        await case.apply(
+            settlement_tx, settlement(claimed, proofs.Success("created 42")), seconds=33
+        )
+        with observe_sql(db_committing_engine, tenant_lock) as waiting:
+            tasks.create_task(proofs.sweep(case.factory, clock=fixed_clock(at(34))))
+            await waiting.wait()
+            if settlement_commits:
+                await settlement_tx.commit()
+            else:
+                await settlement_tx.rollback()
+    after = (await case.rows())[claimed.id]
+    assert (after.status, after.finished_at, after.unconfirmed_at) == (
+        ("done", at(33), None) if settlement_commits else ("unconfirmed", at(34), at(34))
+    )
+
+
+@pytest.mark.parametrize("route", ["account", "principal"])
+@pytest.mark.parametrize("maintenance", ["sweep", "archive"])
+async def test_purge_wins_against_maintenance_discovered_before_deletion(
+    case: Case,
+    db_committing_engine: AsyncEngine,
+    route: str,
+    maintenance: str,
+) -> None:
+    agent_id = "ag_source"
+    case = replace(
+        case,
+        subject=replace(
+            case.subject,
+            agent_id=derive_agent_uuid(
+                tenant_id=case.tenant,
+                ma_agent_id=agent_id,
+            ),
+        ),
+    )
+    if maintenance == "sweep":
+        await case.answered()
+        row = await case.claimed()
+    else:
+        row = await case.issue_row()
+
+    async def erase():
+        if route == "account":
+            return await purge_account(sm=case.factory, account_id=case.subject.account_id)
+        return await purge_principal(
+            sm=case.factory,
+            principal_id=UUID(case.subject.evidence.source.principal_id),
+            kind="platform",
+        )
+
+    async def maintain() -> None:
+        if maintenance == "sweep":
+            await proofs.sweep(case.factory, clock=fixed_clock(at(33)))
+        else:
+            await agent_lifecycle.forget_archived_agent(
+                case.factory,
+                tenant_id=case.tenant,
+                name="source",
+                agent=ma_agent(id=agent_id, name="source", tenant_id=case.tenant),
+            )
+
+    def waiting_for_purge(statement: str) -> bool:
+        if route == "account":
+            return statement.startswith("SELECT pg_advisory_xact_lock_shared(")
+        return "FROM platform_principals" in statement and "FOR SHARE" in statement
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks, case.factory() as holder:
+        await holder.begin()
+        await holder.execute(select(WriteProof.id).where(WriteProof.id == row.id).with_for_update())
+        with observe_sql(
+            db_committing_engine, lambda sql: sql.startswith("DELETE FROM write_proofs")
+        ) as deleting:
+            purged = tasks.create_task(erase())
+            await deleting.wait()
+        with observe_sql(db_committing_engine, waiting_for_purge) as waiting:
+            tasks.create_task(maintain())
+            await waiting.wait()
+            await holder.rollback()
+    assert purged.result().db.write_proofs == 1
+    assert await case.rows() == {}

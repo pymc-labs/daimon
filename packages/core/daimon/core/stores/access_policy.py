@@ -20,7 +20,7 @@ import hashlib
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -214,12 +214,15 @@ async def lock_policy_writes_exclusive_retrying(
 
 @asynccontextmanager
 async def policy_write_transaction(
-    factory: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    before_fence: Callable[[AsyncSession], Awaitable[None]] | None = None,
 ) -> AsyncIterator[AsyncSession]:
-    """Acquire exclusive -> tenant row; release every failed transaction before backoff.
+    """Acquire the exclusive policy fence, after any caller's earlier fences.
 
-    Retry only acquisition, never the caller's writes or MA side effects. Store
-    functions can reacquire this transaction's exclusive lock without waiting.
+    Release every failed transaction before backoff. Retry only acquisition,
+    never the caller's writes or MA side effects.
     """
 
     async def acquire() -> tuple[AsyncExitStack, AsyncSession]:
@@ -227,6 +230,8 @@ async def policy_write_transaction(
         session: AsyncSession | None = None
         try:
             session = await stack.enter_async_context(factory.begin())
+            if before_fence is not None:
+                await before_fence(session)
             await try_fence(
                 session,
                 _policy_write_key(tenant_id),

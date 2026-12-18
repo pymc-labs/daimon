@@ -127,6 +127,7 @@ from daimon.core.session_ports_compat import retrieve_session_record, session_sc
 from daimon.core.skill_sync.resync_queue import drain_github_push_resync_queue
 from daimon.core.skills.rate_limit import SkillsRateLimitedTransport
 from daimon.core.slack_event_dedup_sweep import sweep_expired_slack_event_dedup
+from daimon.core.stores import write_proofs
 from daimon.core.stores.direct_messages import dm_enabled
 from daimon.core.stores.domain import RoutineRow, TenantRow, ThreadSessionRow
 from daimon.core.stores.file_uploads import ROUTINE_OUTPUT_TITLE, delete_uploads
@@ -152,6 +153,7 @@ from daimon.core.stores.github_issued_tokens import (
 )
 from daimon.core.stores.github_router_sessions import close_for_ma_session
 from daimon.core.stores.identity import get_or_create_platform_principal
+from daimon.core.stores.mux_state import database_clock
 from daimon.core.stores.routines import (
     record_result,
     update_routine_agent_id,
@@ -160,6 +162,7 @@ from daimon.core.stores.secret_shares import clear_lapsed_shares
 from daimon.core.stores.security_audit import append_github_token_event
 from daimon.core.stores.thread_sessions import mark_dead, record_app_token_refresh
 from daimon.core.turn.deps import TurnDeps, build_turn_deps
+from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn_card_intent_sweep import sweep_retired_turn_card_intents
 from daimon.core.usage_sweep import sweep_headless_usage
@@ -554,6 +557,14 @@ async def _sweep_pending_carry_overs(sm: async_sessionmaker[AsyncSession]) -> No
         await sweep_stale_pending_carry_overs(sm, now=datetime.now(UTC))
     except SQLAlchemyError:
         log.exception("scheduler.pending_carry_over_sweep.failed")
+
+
+@scheduler_step
+async def _sweep_write_proofs(sm: async_sessionmaker[AsyncSession]) -> None:
+    try:
+        await write_proofs.sweep(sm, clock=database_clock)
+    except (SQLAlchemyError, SessionBusyError):
+        log.exception("scheduler.write_proof_sweep.failed")
 
 
 @scheduler_step
@@ -1752,6 +1763,7 @@ async def run(
             await _sweep_secret_shares(sm)
             await _sweep_slack_event_dedup(sm)
             await _sweep_retired_turn_card_intents(sm)
+            await _sweep_write_proofs(sm)
             await _sweep_pending_carry_overs(sm)
             await _sweep_hub_oauth_kv(sm)
             await _sweep_mcp_tokens(sm)
@@ -1803,6 +1815,7 @@ async def run(
             await _sweep_secret_shares(sm)
             await _sweep_slack_event_dedup(sm)
             await _sweep_retired_turn_card_intents(sm)
+            await _sweep_write_proofs(sm)
             await _sweep_pending_carry_overs(sm)
             await _sweep_hub_oauth_kv(sm)
             await _sweep_mcp_tokens(sm)

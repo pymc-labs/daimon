@@ -70,6 +70,7 @@ from daimon.testing.factories import (
     make_account,
     make_channel_budget,
     make_ledger_entry,
+    make_platform_principal,
     make_tenant,
 )
 from sqlalchemy import text
@@ -5128,3 +5129,137 @@ async def test_a_routine_aimed_at_a_channel_the_bot_cannot_reach_waits_quietly(
     assert (not seen) is wait, "with the setting on the turn never starts"
     assert (after.last_error == "bot_access_unavailable") is wait
     assert after.enabled is True and not rest.sent
+
+
+@pytest.mark.usefixtures("db_clean")
+@pytest.mark.parametrize("once", [True, False], ids=["once", "continuous"])
+async def test_pending_expires_without_waiter(
+    db_committing_engine: AsyncEngine,
+    db_nullpool_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    once: bool,
+) -> None:
+    import signal
+
+    from daimon.adapters.scheduler import main as scheduler
+    from daimon.core.stores.mux_state import fixed_clock
+
+    settings = _make_test_settings(monkeypatch)
+    monkeypatch.setattr(scheduler, "load_settings", lambda: settings)
+    monkeypatch.setattr(scheduler, "configure_logging", lambda _level: None)
+    monkeypatch.setenv("DAIMON_SCHEDULER__ADVISORY_LOCK_KEY", str(uuid.uuid4().int >> 65))
+    monkeypatch.setenv("DAIMON_SCHEDULER__HEALTH_PORT", "0")
+    now = datetime(2026, 1, 15, 0, 1, tzinfo=UTC)
+    monkeypatch.setattr(scheduler, "database_clock", fixed_clock(now))
+    # The continuous workflow loop keeps a LISTEN connection until it exits.
+    engine = db_committing_engine if once else db_nullpool_engine
+    sm = async_sessionmaker(engine, expire_on_commit=False)
+
+    async with sm.begin() as session:
+        principal = await make_platform_principal(
+            session, platform="discord", external_id="requester"
+        )
+        execution = {
+            "origin_id": str(uuid.uuid4()),
+            "mapping_id": str(uuid.uuid4()),
+            "token_id": str(uuid.uuid4()),
+            "recovery_deadline": "2026-01-15T00:05:00Z",
+            "attempt_digest": "A" * 43,
+        }
+        evidence = json.dumps(
+            {
+                "source": {
+                    "guild_id": "workspace",
+                    "parent_channel_id": "room",
+                    "thread_id": "thread",
+                    "message_id": "source",
+                    "provider_session_id": "session",
+                    "principal_id": str(principal.id),
+                },
+                "execution": execution,
+                "attachment": {
+                    "upstream_url": "https://receiver.example/tools",
+                    "relay_url": "https://service.example/tools",
+                    "registration_digest": "A" * 43,
+                },
+                "authority": {"destination_key": "indistinguishable", "authority_digest": "A" * 43},
+                "declaration": {"kind": "write", "cannot_undo": False},
+            }
+        )
+        await session.execute(
+            text("""
+            INSERT INTO write_proofs
+                (id, tenant_id, account_id, platform_user_id, agent_id, run_id, decision_id, server,
+                 tool, arguments, evidence, card, status, created_at, expires_at, answered_at, claimed_at)
+            SELECT gen_random_uuid(), :tenant, :account, :requester, gen_random_uuid(), runs.id,
+                   sample.decision, 'sample', sample.tool, '{}', CAST(:evidence AS jsonb),
+                   jsonb_build_object('posted', sample.posted, 'message_ids', sample.messages),
+                   sample.status, timestamp with time zone '2026-01-15 00:00:00+00',
+                   CAST(sample.expires AS timestamptz), CAST(sample.answered AS timestamptz),
+                   CAST(sample.claimed AS timestamptz)
+            FROM (VALUES
+                ('expired', 'other', false, ARRAY[]::text[], 'pending',
+                 '2026-01-15 00:00:59+00', NULL, NULL),
+                ('peer', 'change', true, ARRAY['peer'], 'approved',
+                 '2026-01-15 00:01:30+00', '2026-01-15 00:00:02+00', NULL),
+                ('abandoned', 'change', true, ARRAY['first'], 'claimed',
+                 '2026-01-15 00:01:30+00', '2026-01-15 00:00:01+00', '2026-01-15 00:00:30+00'),
+                ('live', 'live', true, ARRAY['latest'], 'claimed',
+                 '2026-01-15 00:01:30+00', '2026-01-15 00:00:01+00', '2026-01-15 00:00:31+00')
+            ) AS sample(decision, tool, posted, messages, status, expires, answered, claimed)
+            CROSS JOIN (SELECT gen_random_uuid() AS id) AS runs
+        """),
+            {
+                "tenant": principal.tenant_id,
+                "account": principal.account_id,
+                "requester": principal.external_id,
+                "evidence": evidence,
+            },
+        )
+
+    transport_calls: list[httpx.Request] = []
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        transport_calls.append(request)
+        return httpx.Response(500)
+
+    async def client_for(_settings: Settings) -> AsyncAnthropic:
+        return AsyncAnthropic(
+            api_key="test-key",
+            max_retries=0,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(transport)),
+        )
+
+    stop_handlers: dict[signal.Signals, Callable[[], None]] = {}
+    monkeypatch.setattr(asyncio.get_running_loop(), "add_signal_handler", stop_handlers.__setitem__)
+
+    def stop_after_housekeeping(_logger, _method, event):
+        if not once and event.get("event") == "scheduler.housekeeping_completed":
+            stop_handlers[signal.SIGTERM]()
+        return event
+
+    async with asyncio.timeout(10):
+        with structlog.testing.capture_logs(processors=[stop_after_housekeeping]):
+            rc = await scheduler.run(
+                ["--once"] if once else [],
+                _anthropic_factory=client_for,
+                _engine_override=engine,
+            )
+    assert rc == 0
+    assert transport_calls == []
+    async with sm() as session:
+        rows = (
+            await session.execute(
+                text("""
+            SELECT decision_id, status, finished_at, unconfirmed_at, receipt
+            FROM write_proofs
+            ORDER BY decision_id
+        """)
+            )
+        ).all()
+    assert rows == [
+        ("abandoned", "unconfirmed", now, now, {"reason": "abandoned"}),
+        ("expired", "expired", now, None, None),
+        ("live", "claimed", None, None, None),
+        ("peer", "retired", now, None, None),
+    ]

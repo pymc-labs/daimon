@@ -606,7 +606,7 @@ async def _issue(session: AsyncSession, event: Issue, facts: _Facts) -> Result:
             original = await _finish(session, original, "expired", facts.now)
         elif (
             original.status in _UNUSED
-            and facts.proof_authority(original) == Unavailable.INVALIDATED
+            and facts.target_authority(original) == Unavailable.INVALIDATED
         ):
             original = await _finish(session, original, "retired", facts.now)
         return Result(Outcome.REPLAYED, original)
@@ -1059,18 +1059,22 @@ async def fence_agent(
     try:
         await _fence(session, discovered)
     except ScopeViolation:
-        raise Rediscover from None
+        scope = (WriteProof.agent_id == agent) & WriteProof.status.in_(_UNUSED)
+        if await _discover(session, tenant, scope) != discovered:
+            raise Rediscover from None
+        raise
     return discovered
 
 
 async def retire_agent(
     session: AsyncSession, *, tenant: UUID, agent: UUID, discovered: tuple[FenceInput, ...]
 ) -> None:
-    """Retire an archived agent's unused proofs under the already acquired erasure fences."""
-    await lock_policy_writes_shared(session, tenant_id=tenant)
+    """Retire unused proofs after acquiring the erasure and policy fences."""
     await lock_access_policy(session, tenant_id=tenant)
-    await _lock_principals(session, discovered)
+    principals = await _lock_principals(session, discovered)
     rows = await _lock_rows(
         session, tenant, (WriteProof.agent_id == agent) & WriteProof.status.in_(_UNUSED), discovered
     )
+    if any(principal is None for principal in principals.values()):
+        return
     await _retire_unused(session, rows, await database_clock(session))

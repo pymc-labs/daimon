@@ -12,9 +12,10 @@ import uuid
 from collections.abc import Callable
 from typing import Final
 
-from daimon.core._models import Base
+from daimon.core._models import Base, WriteProof
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ops_catalog import CATALOG, fingerprint_of
+from daimon.core.stores.access_policy import lock_access_policy
 from sqlalchemy import Column, DateTime, Table, and_, case, exists, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -251,10 +252,12 @@ async def _rekey_issues(
 
 
 async def open_agent_work(session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str) -> int:
-    """Wakes, host-call cards, helper asks, long jobs and running replies for the agent.
+    """Count approvals, wakes, helper asks, long jobs and running replies for the agent.
 
     A running reply is a held, unexpired thread lease on one of the agent's live sessions.
     """
+    # The conversion's second check holds this lock through the rekey.
+    await lock_access_policy(session, tenant_id=tenant_id)
     agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent_id)
     spellings = (agent_id, str(agent_uuid))
     tables = Base.metadata.tables
@@ -267,6 +270,13 @@ async def open_agent_work(session: AsyncSession, *, tenant_id: uuid.UUID, agent_
         tables["thread_sessions"],
     )
     checks = (
+        select(func.count())
+        .select_from(WriteProof)
+        .where(
+            WriteProof.tenant_id == tenant_id,
+            WriteProof.agent_id == agent_uuid,
+            WriteProof.status.in_(("pending", "approved", "claimed")),
+        ),
         select(func.count())
         .select_from(wakes)
         .where(
