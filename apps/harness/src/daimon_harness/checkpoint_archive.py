@@ -22,8 +22,11 @@ MAX_REPORT_BYTES = 32 * 1024
 SECRET_FILES = frozenset({".daimon/.env", ".git-credentials"})
 
 
-def isolate_exporter(tool_uid: int, export_uid: int) -> None:
-    """Distinct signal/ptrace identity; filesystem access stays that of the tool."""
+def isolate_exporter(tool_uid: int, export_uid: int, helper: str) -> None:
+    """Distinct signal/ptrace identity; filesystem access stays that of the tool.
+
+    Errors name `helper`, the program being isolated.
+    """
     library = ctypes.CDLL(None, use_errno=True)
 
     class Header(ctypes.Structure):
@@ -38,7 +41,7 @@ def isolate_exporter(tool_uid: int, export_uid: int) -> None:
 
     def checked(result: int) -> None:
         if result != 0:
-            raise OSError(ctypes.get_errno(), "cannot isolate checkpoint exporter")
+            raise OSError(ctypes.get_errno(), f"cannot isolate {helper}")
 
     # The service's CAP_SETUID launches this tiny, trusted bootstrap as root.
     # Drop all privilege before opening any workspace path or parsing file data.
@@ -51,7 +54,7 @@ def isolate_exporter(tool_uid: int, export_uid: int) -> None:
     checked(library.capset(ctypes.byref(header), data))
     library.setfsuid(tool_uid)
     if library.setfsuid(-1) != tool_uid:
-        raise RuntimeError("checkpoint exporter filesystem identity unavailable")
+        raise RuntimeError(f"{helper} filesystem identity unavailable")
     data[0].effective = data[0].permitted = 0
     checked(library.capset(ctypes.byref(header), data))
     checked(library.prctl(8, 0, 0, 0, 0))
@@ -231,7 +234,7 @@ def restore_work(source: BinaryIO, target: Path) -> None:
 
 if __name__ == "__main__":
     if len(sys.argv) > 4:
-        isolate_exporter(int(sys.argv[3]), int(sys.argv[4]))
+        isolate_exporter(int(sys.argv[3]), int(sys.argv[4]), "checkpoint exporter")
     if len(sys.argv) > 2:
         with os.fdopen(int(sys.argv[2]), "w+b") as staged:
             report = export_work(Path(sys.argv[1]), sys.stdout.buffer, staged)

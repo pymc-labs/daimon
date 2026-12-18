@@ -91,7 +91,7 @@ def _close(descriptor: int, restore: int | None) -> None:
 def main() -> None:
     uid, isolated, roots = int(sys.argv[1]), sys.argv[2] == "1", sys.argv[3:]
     if isolated:
-        isolate_exporter(uid, EXPORT_UID)
+        isolate_exporter(uid, EXPORT_UID, "disk counter")
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))  # one open folder per level
     print(count(roots, uid))
