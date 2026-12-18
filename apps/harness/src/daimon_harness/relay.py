@@ -4,7 +4,9 @@ The loop holds a capability per thread, never a provider key. Each request is
 recorded before any upstream I/O, sent upstream once with the provider's key,
 returned to the loop byte for byte, and closed by exactly one usage outcome: a
 `usage` event, a zero `usage` event when the provider refused the request, or a
-`usage_unavailable` error. `forward` and `meter` work without a turn.
+`usage_unavailable` error. A provider that can say later what a request cost may
+turn that error into a `usage` event, after the turn if need be (`report_late`).
+`forward` and `meter` work without a turn.
 """
 
 from __future__ import annotations
@@ -119,6 +121,8 @@ def checked(usage: Usage) -> Usage:
 
 class Meter(ABC):
     """Reads one response's usage from its parsed body or stream events, in order."""
+
+    generation_id: str | None = None  # known before the usage, when the stream names it
 
     @abstractmethod
     def feed(self, event: Mapping[str, object]) -> None: ...
@@ -364,6 +368,82 @@ async def settle(write: Awaitable[None]) -> None:
         raise asyncio.CancelledError
 
 
+# A cut stream carries no usage, but a gateway that records each generation can say later
+# what it cost. OpenRouter answered 404 for the first seconds after a cut, then 200 (at 9 s).
+LOOKUP_DELAYS_S = (3.0, 6.0, 12.0, 24.0)
+LOOKUP_TIMEOUT_S = 10.0
+# What a lookup reads of the gateway's record; the pool manager passes on nothing else.
+LOOKUP_FIELDS = (
+    "total_cost",
+    "native_tokens_prompt",
+    "native_tokens_cached",
+    "native_tokens_completion",
+    "native_tokens_reasoning",
+    "provider_name",
+)
+lookups: set[asyncio.Task[None]] = set()  # running lookups, held until they end
+
+
+def generation_usage(record: Mapping[str, object], generation_id: str) -> Usage | None:
+    """A gateway's record of one generation as usage, or None when a count is missing."""
+    try:
+        return checked(
+            Usage(
+                input_tokens=count(record.get("native_tokens_prompt")),
+                cached_input_tokens=count_or_zero(record.get("native_tokens_cached")),
+                output_tokens=count(record.get("native_tokens_completion")),
+                reasoning_tokens=count_or_zero(record.get("native_tokens_reasoning")),
+                cost_usd=reported_cost(record.get("total_cost")),
+                upstream_provider=text(record.get("provider_name")),
+                generation_id=generation_id,
+            )
+        )
+    except ValueError:
+        return None
+
+
+async def look_up(provider: Provider, auth: Mapping[str, str], generation_id: str) -> Usage | None:
+    """Ask the provider what one request cost, a few times while it records it."""
+    assert provider.usage_lookup is not None
+    url = provider.base_url.rstrip("/") + "/" + provider.usage_lookup
+    async with httpx.AsyncClient(
+        transport=upstream_transport(), timeout=LOOKUP_TIMEOUT_S, follow_redirects=False
+    ) as client:
+        for delay in LOOKUP_DELAYS_S:
+            await asyncio.sleep(delay)
+            with suppress(httpx.HTTPError):
+                found = await client.get(url, params={"id": generation_id}, headers=dict(auth))
+                if found.status_code == 200:
+                    record = fields((parse(found.content) or {}).get("data"))
+                    return generation_usage(record, generation_id)
+    return None
+
+
+def usage_event(
+    provider: Provider, request_id: str, model: str, usage: Usage
+) -> dict[str, JsonValue]:
+    if provider.price == "free":
+        usage = replace(usage, cost_usd="0")
+    return {"request_id": request_id, "model": model, **cast(dict[str, JsonValue], asdict(usage))}
+
+
+async def report_late(
+    provider: Provider,
+    auth: Mapping[str, str],
+    generation_id: str,
+    emit: Emit,
+    request_id: str,
+    model: str,
+) -> None:
+    """The `usage` of a request already closed as `usage_unavailable`, when the provider
+    reports it later. It may land after the turn ended; the host bills it then."""
+    try:
+        if (usage := await look_up(provider, auth, generation_id)) is not None:
+            await emit("usage", usage_event(provider, request_id, model, usage))
+    except Exception as exc:
+        logger.warning("relay.lookup_failed request_id=%s error=%s", request_id, type(exc).__name__)
+
+
 def check_extras(provider: Provider, routing: str | None, web_search: bool) -> None:
     """Refuse a preset the provider does not define and a search it has no tool for."""
     if routing is not None and routing not in provider.routing:
@@ -422,7 +502,8 @@ async def forward(
     `auth` is the provider's key headers; `model` is the id events carry. `routing`
     and `web_search` add the provider's extras to the body (see `with_extras`); a
     refused option raises before anything is recorded. On exit exactly one usage
-    outcome is emitted. Transport failures raise `HarnessError` with a fixed
+    outcome is emitted; `usage_unavailable` starts a lookup when the provider has one and
+    the stream named its generation. Transport failures raise `HarnessError` with a fixed
     message, so no URL or upstream text travels on.
     """
     body = with_extras(provider, body, routing, web_search)
@@ -447,22 +528,29 @@ async def forward(
         usage = reply.usage() if reply is not None else None
         if usage is None:
             logger.warning("relay.usage_unavailable request_id=%s", request_id)
-            await settle(
-                emit(
-                    "error",
-                    {
-                        "kind": "usage_unavailable",
-                        "request_id": request_id,
-                        "message": "Model request ended without usage",
-                        "retryable": False,
-                    },
+            try:
+                await settle(
+                    emit(
+                        "error",
+                        {
+                            "kind": "usage_unavailable",
+                            "request_id": request_id,
+                            "message": "Model request ended without usage",
+                            "retryable": False,
+                        },
+                    )
                 )
-            )
+            finally:
+                generation_id = reply.meter.generation_id if reply is not None else None
+                if provider.usage_lookup is not None and generation_id is not None:
+                    # Its own task: a stop does not wait for the lookup, nor cancel it.
+                    task = asyncio.create_task(
+                        report_late(provider, auth, generation_id, emit, request_id, model)
+                    )
+                    lookups.add(task)
+                    task.add_done_callback(lookups.discard)
         else:
-            if provider.price == "free":
-                usage = replace(usage, cost_usd="0")
-            data = cast(dict[str, JsonValue], asdict(usage))
-            await settle(emit("usage", {"request_id": request_id, "model": model, **data}))
+            await settle(emit("usage", usage_event(provider, request_id, model, usage)))
 
 
 def upstream_transport() -> httpx.AsyncHTTPTransport | None:

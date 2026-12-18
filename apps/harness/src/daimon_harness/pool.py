@@ -8,7 +8,7 @@ template: nothing a request carries reaches it.
 
 Provider keys stay in the manager. A container's provider file points each provider at the
 manager's pass-through, which takes the container's own derived token, allows only the provider's
-one model route and adds the key on the way upstream.
+one model route (and its usage lookup) and adds the key on the way upstream.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ import socket
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Annotated, Any, Final, Literal
 from urllib.parse import urlsplit
@@ -71,7 +71,17 @@ from .pool_runtime import (
     docker_client_from_env,
 )
 from .providers import Provider, ProviderRegistry, load_registry
-from .relay import LOOP_HEADERS, MAX_BODY_BYTES, ROUTES, forward, parse, provider_auth
+from .relay import (
+    LOOKUP_FIELDS,
+    LOOKUP_TIMEOUT_S,
+    LOOP_HEADERS,
+    MAX_BODY_BYTES,
+    ROUTES,
+    fields,
+    forward,
+    parse,
+    provider_auth,
+)
 from .service import COMPLETE_TIMEOUT, MODELS_TIMEOUT_S, capabilities
 
 logger = logging.getLogger("daimon_harness.pool")
@@ -500,10 +510,8 @@ class Pool:
             background=BackgroundTask(close),
         )
 
-    async def pass_through(self, request: Request, key: str, provider: str, rest: str) -> Response:
-        """Send a container's model request to its provider with the provider's key, and stream
-        the answer back. One audit line per request; nothing here bills (the container's own
-        usage events do)."""
+    def provider_for(self, request: Request, key: str, provider: str) -> Provider:
+        """The provider a container's request names, once its own pool token is checked."""
         conversation = self.conversations.get(key)
         presented = request.headers.get("authorization", "").removeprefix("Bearer ")
         if (
@@ -514,8 +522,43 @@ class Pool:
             )
         ):
             raise HTTPException(status_code=401, detail="unauthorized")
-        target = self.registry.providers.get(provider)
-        if target is None or rest != f"{upstream_base(target)}/{ROUTES[target.api]}":
+        if (target := self.registry.providers.get(provider)) is None:
+            raise HTTPException(status_code=404, detail="not_found")
+        return target
+
+    async def usage_lookup(self, request: Request, key: str, provider: str, rest: str) -> Response:
+        """A container's lookup of what one of its cut requests cost (`relay.look_up`): one
+        `id`, the provider's key added, and only the fields the lookup reads passed back."""
+        target = self.provider_for(request, key, provider)
+        ids = request.query_params.getlist("id")
+        if (
+            target.usage_lookup is None
+            or rest != f"{upstream_base(target)}/{target.usage_lookup}"
+            or len(ids) != 1
+            or not ids[0]
+        ):
+            raise HTTPException(status_code=404, detail="not_found")
+        try:
+            found = await self.upstream.get(
+                target.base_url.rstrip("/") + "/" + target.usage_lookup,
+                params={"id": ids[0]},
+                headers=self.keys.get(target.id, {}),
+                timeout=LOOKUP_TIMEOUT_S,
+            )
+        except httpx.HTTPError:
+            raise HTTPException(status_code=502, detail="upstream_unavailable") from None
+        if found.status_code != 200:
+            raise HTTPException(status_code=404, detail="not_found")
+        record = fields((parse(found.content) or {}).get("data"))
+        data = {name: record[name] for name in LOOKUP_FIELDS if name in record}
+        return Response(json.dumps({"data": data}, default=str), media_type="application/json")
+
+    async def pass_through(self, request: Request, key: str, provider: str, rest: str) -> Response:
+        """Send a container's model request to its provider with the provider's key, and stream
+        the answer back. One audit line per request; nothing here bills (the container's own
+        usage events do)."""
+        target = self.provider_for(request, key, provider)
+        if rest != f"{upstream_base(target)}/{ROUTES[target.api]}":
             raise HTTPException(status_code=404, detail="not_found")
         body = bytearray()
         async for chunk in request.stream():
@@ -548,7 +591,7 @@ class Pool:
             reply = await stack.enter_async_context(
                 forward(
                     self.upstream,
-                    target,
+                    replace(target, usage_lookup=None),  # the container looks it up itself
                     self.keys.get(target.id, {}),
                     model,
                     bytes(body),
@@ -667,6 +710,9 @@ def create_pool_apps(
     conversations = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     conversations.add_api_route(
         "/p/{key}/{provider}/{rest:path}", pool.pass_through, methods=["POST"]
+    )
+    conversations.add_api_route(
+        "/p/{key}/{provider}/{rest:path}", pool.usage_lookup, methods=["GET"]
     )
     return host, conversations
 

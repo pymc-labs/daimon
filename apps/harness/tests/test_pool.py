@@ -16,7 +16,7 @@ import tempfile
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -505,8 +505,43 @@ async def test_the_pass_through_takes_only_the_conversations_token_and_route(set
     oversized = b"x" * (MAX_BODY_BYTES + 1)
     reply = await setup.conversations.post(route, content=oversized, headers=own)
     assert reply.status_code == 413
-    assert (await setup.conversations.get(route, headers=own)).status_code == 405
+    assert (await setup.conversations.get(route, headers=own)).status_code == 404, "no GET"
     assert setup.upstream.seen == [], "nothing refused reached a provider"
+
+
+async def test_the_usage_lookup_takes_only_the_conversations_token_path_and_one_id(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await setup.client.get(events(1))
+    await setup.client.get(events(2))
+    local = setup.registry.providers["local"]
+    monkeypatch.setitem(
+        setup.registry.providers, "local", replace(local, usage_lookup="generation")
+    )
+    route = f"/p/{key(1)}/local/upstream.test/v1/generation"
+    own = {"Authorization": f"Bearer {setup.token(key(1), 'pool')}"}
+    other = {"Authorization": f"Bearer {setup.token(key(2), 'pool')}"}
+    assert (await setup.conversations.get(f"{route}?id=g", headers=other)).status_code == 401
+    for path in (
+        route,
+        f"{route}?id=",
+        f"{route}?id=g&id=h",
+        f"/p/{key(1)}/local/upstream.test/v1/models?id=g",
+        f"/p/{key(1)}/msgs/upstream.test/generation?id=g",  # a provider without a lookup
+    ):
+        reply = await setup.conversations.get(path, headers=own)
+        assert reply.status_code == 404, f"{path}: only one id on the provider's own lookup"
+    assert setup.upstream.seen == [], "nothing refused reached a provider"
+    record = {"total_cost": 0.5, "native_tokens_prompt": 4, "app_id": "account-77"}
+    setup.upstream.answer = lambda _: httpx.Response(200, json={"data": record})
+    reply = await setup.conversations.get(f"{route}?id=gen-1", headers=own)
+    assert reply.json() == {"data": {"total_cost": "0.5", "native_tokens_prompt": 4}}
+    (sent,) = setup.upstream.seen
+    assert str(sent.url) == "http://upstream.test/v1/generation?id=gen-1"
+    assert sent.headers["authorization"] == f"Bearer {UPSTREAM_KEY}"
+    setup.upstream.answer = lambda _: httpx.Response(404, json={"error": "account-77"})
+    reply = await setup.conversations.get(f"{route}?id=gen-2", headers=own)
+    assert reply.status_code == 404 and "account-77" not in reply.text
 
 
 @pytest.mark.parametrize(

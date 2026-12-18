@@ -173,8 +173,9 @@ These variables of the `harness` service tune it; set one in
   has its own limit.
 - **Billing.** A request is billed what the gateway reports, capped at the
   model's price when the turn was admitted, plus the infrastructure cost; a
-  free model bills only that cost. [Billing](billing.md#what-is-metered) has
-  the rest.
+  free model bills only that cost. A stopped request is billed what OpenRouter
+  reports later; elsewhere it stays unknown. [Billing](billing.md#what-is-metered)
+  has the rest.
 - **Commands.** A command runs for 300 seconds at most, unless its turn sets
   another limit on a harness that lists `command_limit`, and never past the
   turn's deadline. Its CPU limit never stops it sooner. When the call ends,

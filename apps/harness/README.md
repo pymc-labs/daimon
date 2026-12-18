@@ -144,12 +144,15 @@ are interrupted on restart. A client must submit a new turn to continue.
 
 Before model I/O, `model_request_started` is committed with SQLite FULL durability.
 Its generated request ID is reused by exactly one measured usage or
-`usage_unavailable` error record, including cancellation and restart recovery.
+`usage_unavailable` error record, including cancellation and restart recovery,
+which only a late usage (below) may follow.
 The driver can hold unmatched starts as unknown usage if the process crashes.
 Successful model responses must include usage; one event is recorded immediately
 per response. Missing usage fails the turn with `usage_missing`. A failed or
 cancelled request with no measurement emits `usage_unavailable` with its request
-identifier; no zero-token usage is invented. A hard crash between receiving a
+identifier; no zero-token usage is invented. When its provider has a usage lookup
+(OpenRouter's `/generation`), the relay asks it for up to 45 seconds and records the
+measured usage under the same request ID, after `turn_ended` if the turn is over. A hard crash between receiving a
 response and committing usage leaves its request start for host reconciliation. Conversation
 history includes encrypted reasoning items requested for stateless Azure Responses
 continuity ([Azure reference](https://learn.microsoft.com/azure/cognitive-services/openai/quickstart#encrypted-reasoning-items))

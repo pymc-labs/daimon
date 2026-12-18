@@ -34,6 +34,44 @@ def test_ended_turn_refuses_tool_events_without_changing_history(tmp_path, kind)
         journal.close()
 
 
+def test_ended_turn_takes_late_usage_once_for_a_request_closed_without_usage(
+    tmp_path: Path,
+) -> None:
+    journal = Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+    lost: dict[str, JsonValue] = {
+        "kind": "usage_unavailable",
+        "message": "m",
+        "retryable": False,
+        "request_id": "r1",
+    }
+    late: dict[str, JsonValue] = {
+        "request_id": "r1",
+        "model": "m",
+        "input_tokens": 4,
+        "cached_input_tokens": 0,
+        "output_tokens": 2,
+        "reasoning_tokens": 0,
+    }
+    try:
+        journal.claim(request)
+        for kind, data in (
+            ("model_request_started", {"request_id": "r1", "model": "m"}),
+            ("error", lost),
+            ("model_request_started", {"request_id": "r2", "model": "m"}),
+            ("usage", {**late, "request_id": "r2"}),
+            ("turn_ended", {"outcome": "interrupted"}),
+        ):
+            journal.append(request, kind, data)
+        journal.append(request, "usage", late)
+        assert journal.events(request.session_id)[-1].data == late
+        for data in (late, {**late, "request_id": "r2"}, {**late, "request_id": "r3"}):
+            with pytest.raises(ConflictError, match="already ended"):
+                journal.append(request, "usage", data)
+    finally:
+        journal.close()
+
+
 def test_usage_held_back_by_a_failed_reservation_keeps_its_thread(tmp_path: Path) -> None:
     """A worker's usage that could not take a sequence is appended after a restart, still
     under the worker's thread."""

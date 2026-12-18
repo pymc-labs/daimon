@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict, dataclass, replace
@@ -9,6 +10,7 @@ from decimal import Decimal
 
 import httpx
 import pytest
+from daimon_harness import relay as relay_module
 from daimon_harness.errors import HarnessError
 from daimon_harness.providers import ApiStyle, PriceSource, Provider, ProviderRegistry
 from daimon_harness.relay import (
@@ -586,6 +588,70 @@ async def test_forward_meters_a_request_without_a_turn() -> None:
     assert json.loads(answer)["choices"][0]["message"]["content"] == "a title"
     assert [kind for kind, _ in events] == ["model_request_started", "usage"]
     assert reply.usage() == Usage(10, 0, 5, 0, generation_id=json.loads(answer)["id"])
+
+
+RECORD: dict[str, JsonValue] = {
+    "total_cost": 0.000123,
+    "native_tokens_prompt": 40,
+    "native_tokens_cached": 8,
+    "native_tokens_completion": 11,
+    "native_tokens_reasoning": 3,
+    "provider_name": "Upstream",
+    "cancelled": True,
+    "app_id": ACCOUNT,
+}
+
+
+@pytest.mark.parametrize(
+    ("record", "expected"),
+    [
+        (RECORD, Usage(40, 8, 11, 3, None, 0, "0.000123", "Upstream", "gen-1")),
+        ({**RECORD, "native_tokens_completion": None}, None),
+    ],
+)
+async def test_a_cut_request_reports_the_usage_its_gateway_records_later(
+    monkeypatch: pytest.MonkeyPatch, record: dict[str, JsonValue], expected: Usage | None
+) -> None:
+    """The cut closes the request as `usage_unavailable` at once; the lookup, in its own task,
+    asks until the gateway knows the generation and then reports its usage."""
+    cut = b'data: {"id":"gen-1","choices":[{"delta":{"content":"par"}}]}\n\n'
+    lookups: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, content=cut, headers={"content-type": "text/event-stream"})
+        lookups.append(request)
+        known = len(lookups) > 1  # not yet recorded at the first ask
+        return httpx.Response(200, json={"data": record}) if known else httpx.Response(404)
+
+    transport = httpx.MockTransport(upstream)
+    monkeypatch.setattr(relay_module, "upstream_transport", lambda: transport)
+    monkeypatch.setattr(relay_module, "LOOKUP_DELAYS_S", (0, 0, 0))
+    events: list[tuple[str, dict[str, JsonValue]]] = []
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        events.append((kind, data))
+
+    gateway = replace(provider("chat_completions"), usage_lookup="generation")
+    body = json.dumps({"model": "m", "stream": True}).encode()
+    auth = {"Authorization": f"Bearer {KEY}"}
+    async with (
+        httpx.AsyncClient(transport=transport) as client,
+        forward(client, gateway, auth, "fake/m", body, emit) as reply,
+    ):
+        assert b"".join([chunk async for chunk in reply.chunks()]) == cut
+    assert [data.get("kind") for _, data in events] == [None, "usage_unavailable"]
+    await asyncio.gather(*relay_module.lookups)
+    assert [str(r.url) for r in lookups] == ["http://upstream.test/v1/generation?id=gen-1"] * 2
+    assert all(r.headers["authorization"] == f"Bearer {KEY}" for r in lookups)
+    late = [data for kind, data in events if kind == "usage"]
+    request_id = events[0][1]["request_id"]
+    if expected is None:
+        assert late == []
+    else:
+        assert late == [{"request_id": request_id, "model": "fake/m", **asdict(expected)}]
+        UsageData.model_validate(late[0])
+        assert ACCOUNT not in repr(late)
 
 
 NAMES = st.sampled_from(

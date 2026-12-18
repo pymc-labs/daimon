@@ -91,6 +91,9 @@ class Provider:
     )
     web_search_tool: Mapping[str, JsonValue] | None = None  # appended to `tools` by the relay
     web_search_price: str | None = None  # USD per search for a model that lists none
+    # The path under `base_url` that answers `GET ?id=<generation id>` with what a request
+    # cost, in OpenRouter's `/generation` shape: asked when a stream ends without usage.
+    usage_lookup: str | None = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +131,7 @@ def openrouter() -> Provider:
         price="reported",
         web_search_tool={"type": "openrouter:web_search"},
         web_search_price=GATEWAY_SEARCH_CEILING,
+        usage_lookup="generation",
     )
 
 

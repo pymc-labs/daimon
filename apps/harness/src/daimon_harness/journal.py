@@ -438,7 +438,7 @@ class Journal:
         if db.execute(
             "SELECT 1 FROM events WHERE turn_id=? AND type='turn_ended' LIMIT 1",
             (request.turn_id,),
-        ).fetchone():
+        ).fetchone() and not (kind == "usage" and self.late_usage(db, request.turn_id, data)):
             raise ConflictError("turn already ended; events refused")
         try:
             self.reserve_append(request.session_id)
@@ -540,6 +540,17 @@ class Journal:
                 self.mark_diverged()
             raise
         return event
+
+    @staticmethod
+    def late_usage(db: sqlite3.Connection, turn_id: str, data: dict[str, JsonValue]) -> bool:
+        """Whether an ended turn takes this `usage`: once, for a request it closed as
+        `usage_unavailable` that its provider reported later (`relay.report_late`)."""
+        found = db.execute(
+            "SELECT type, json_extract(body, '$.data.kind') FROM events WHERE turn_id=? "
+            "AND type IN ('usage', 'error') AND json_extract(body, '$.data.request_id')=?",
+            (turn_id, data.get("request_id")),
+        ).fetchall()
+        return ("error", "usage_unavailable") in found and all(t != "usage" for t, _ in found)
 
     def events(
         self, session_id: str, after: int = 0, *, include_pending: bool = False
