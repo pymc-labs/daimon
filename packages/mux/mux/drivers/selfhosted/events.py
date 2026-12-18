@@ -198,22 +198,23 @@ class SelfHostedEvents:
         self._approvals: dict[tuple[ResourceRef, str, str], tuple[str, SendReceipt]] = {}
         self._cancels: dict[tuple[ResourceRef, str], CancelReceipt] = {}
         self._stream_cursors: dict[ResourceRef, int] = {}
-        self._capabilities: frozenset[str] | None = None
+        self._capabilities: dict[ResourceRef, frozenset[str]] = {}
 
     async def capabilities(self, session: ResourceRef) -> frozenset[str]:
-        """What the harness lists, read once per driver instance (a harness that
-        predates the list reads as none)."""
-        if self._capabilities is None:
+        """What the session's harness lists, read once per session (a harness that predates
+        the list reads as none): in a pool, each conversation's container answers for itself."""
+        if session not in self._capabilities:
             raw = await self._c.transport.request(
                 "GET", "/v0/healthz", session_id=session.id, after_seq=await self.cursor(session)
             )
             try:
-                self._capabilities = frozenset(wire.HealthResponse.model_validate(raw).capabilities)
+                listed = wire.HealthResponse.model_validate(raw).capabilities
             except ValidationError:
                 raise ProviderError(
                     "upstream", retryable=False, native_code="malformed_health"
                 ) from None
-        return self._capabilities
+            self._capabilities[session] = frozenset(listed)
+        return self._capabilities[session]
 
     def _remember(self, ref: ResourceRef, raw: wire.Event) -> Event | None:
         if raw.session_id != ref.id:

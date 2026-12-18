@@ -295,8 +295,12 @@ async def test_open_events_is_asked_only_when_listed_and_health_is_read_once():
             driver, session = await setup(client, fake)
             await driver.events.send(SCOPE, session.ref, [MESSAGE], key="first")
             await driver.events.send(SCOPE, session.ref, [MESSAGE], key="second")
-            assert fake.health_reads == 1, "health is read once per driver instance"
+            assert fake.health_reads == 1, "health is read once per session"
             bodies[name] = fake.request
+            fake.capabilities = ["steer"]
+            other = session.ref.model_copy(update={"id": "other"})
+            listed = await driver.events.capabilities(other)
+            assert listed == {"steer"}, "another session's harness answers for itself"
     assert bodies["old"] == bodies["unlisted"]
     assert "open_events" not in bodies["old"], "an unlisted capability is never requested"
     assert bodies["new"] == {**bodies["old"], "open_events": True}
