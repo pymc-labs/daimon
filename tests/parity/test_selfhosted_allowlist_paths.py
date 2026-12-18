@@ -17,6 +17,8 @@ MODELS = "packages/core/daimon/core/selfhosted_models.py"
 READERS = {
     MODELS: "the offer and turn admission",
     "packages/core/daimon/core/stores/access_policy.py": "the store",
+    "packages/core/daimon/core/agent_configuration.py": "a chat change's reference and digest",
+    "packages/core/daimon/core/confirmation.py": "the card of that change",
     "packages/adapters/web/daimon/adapters/web/admin_settings.py": "the admin's own checklist",
     "packages/adapters/cli/daimon/adapters/cli/commands/tenants.py": "the operator's snapshot",
 }
