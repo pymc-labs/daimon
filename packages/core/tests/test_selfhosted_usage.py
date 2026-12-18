@@ -195,6 +195,14 @@ async def test_metered_request_debits_once_with_cached_and_reasoning_subsets(ses
     assert rows[0].input_tokens == 800 and rows[0].cache_read_input_tokens == 200
 
 
+async def test_a_workers_request_bills_once_to_the_reply_and_counts_in_its_caps(sessions):
+    usage = observation(thread_id="w1")
+    assert await record(sessions, usage)
+    assert not await record(sessions, usage)
+    assert await balance(sessions) == Decimal("-0.004050")
+    assert await spent(sessions) == pytest.approx(0.0027)
+
+
 @pytest.mark.parametrize("counts", [True, False])
 async def test_unknown_usage_is_visible_and_held_until_measured_revision(sessions, counts):
     usage = observation(

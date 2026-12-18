@@ -50,6 +50,7 @@ from daimon.core.pricing import ProviderPrice, provider_prices
 from daimon.core.scope import HelperTarget
 from daimon.core.self_helpers import (
     TURN_BUDGET_USD,
+    WORKERS_PROFILE,
     is_self_roster,
     self_helper_thread_key,
     translates_self_roster,
@@ -520,17 +521,29 @@ def _in_thread(hook: ProviderActionHook | None, thread_id: str) -> ProviderActio
     return placed
 
 
-def asks_copies(admission: Admission) -> bool:
-    """Whether the turn's agent asks copies of itself: its roster is `[self]` and its
-    provider has no native multiagent, which would run the roster itself."""
+def _copies_profile(admission: Admission) -> str | None:
+    """The turn's profile when its agent's roster is `[self]` and the provider has no
+    native multiagent, which would run the roster itself."""
     revision = admission.backend_revision
     roster = admission.agent.multiagent
-    return (
-        revision is not None
-        and roster is not None
-        and translates_self_roster(revision.profile)
-        and is_self_roster(roster.agents, admission.agent.id)
-    )
+    if (
+        revision is None
+        or roster is None
+        or not translates_self_roster(revision.profile)
+        or not is_self_roster(roster.agents, admission.agent.id)
+    ):
+        return None
+    return revision.profile
+
+
+def asks_copies(admission: Admission) -> bool:
+    """Whether the turn's agent asks copies of itself through `ask_helper`."""
+    return _copies_profile(admission) not in (None, WORKERS_PROFILE)
+
+
+def copies_as_workers(admission: Admission) -> bool:
+    """Whether the harness runs the copies as workers of the reply, `MAX_RUNNING` at once."""
+    return _copies_profile(admission) == WORKERS_PROFILE
 
 
 async def _wind_down(serving: asyncio.Task[None], desk: _Desk) -> None:

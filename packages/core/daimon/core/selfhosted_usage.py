@@ -289,7 +289,6 @@ async def record_selfhosted_usage(
         or observation.grain != "model_request"
         or observation.basis != "increment"
         or observation.covers
-        or observation.thread_id is not None
     ):
         raise ValueError("selfhosted billing requires incremental model-request usage")
     receipt_key = contexts.context_key("receipt", binding_id, observation.id)

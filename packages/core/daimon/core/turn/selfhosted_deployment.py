@@ -22,6 +22,7 @@ from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import ResourceRef, Scope, SkillRef
 from mux.contracts.resources import Agent, AgentSpec, SessionSpec
 from mux.drivers.selfhosted import DirectTransport, ModelAbilities, carries_mcp_authorization
+from mux.drivers.selfhosted.wire import Workers
 from mux.errors import ScopeViolation
 from mux.profiles.anthropic import MANAGED_AGENTS
 from pydantic import (
@@ -111,6 +112,7 @@ async def prepare_selfhosted_turn(
 
 def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedHostRuntime:
     from daimon.core.channel_backend import BackendUnsupported, check_backend
+    from daimon.core.helpers import MAX_RUNNING, copies_as_workers
 
     revision, scope, turn = request.admission.backend_revision, request.scope, request.selfhosted
     if (
@@ -440,6 +442,9 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                         asked=bool(body.get("web_search")), unattended=unattended_execution.get()
                     ):
                         body.pop("web_search", None)
+                    if unattended_execution.get() and body.pop("workers", None) is not None:
+                        # As helpers, copies serve only a reply a person asked for.
+                        original_policy.pop("delegate", None)
                     effective_host_policy = dict(host_policy)
                     if unattended_execution.get():
                         # Automatic execution must not bypass the unattended
@@ -765,6 +770,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             [tool.model_dump(mode="json") for tool in request.admission.agent.tools],
             request.admission.toolset,
         ),
+        workers=Workers(max_parallel=MAX_RUNNING) if copies_as_workers(request.admission) else None,
         infrastructure_usd=setup.infrastructure_usd,
         spend_guard=SpendGuard(
             limit_cents=setup.reply_limit_cents,

@@ -26,7 +26,7 @@ from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.thread_release import caller_slot
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, PROXY_TOOL_NAME
 from daimon.core.turn.io import turn_io
-from daimon.core.turn.selfhosted_state import DECISION_EVENT, DECISION_REVISION
+from daimon.core.turn.selfhosted_state import DECISION_EVENT, DECISION_REVISION, call_key
 from fastmcp.exceptions import ToolError
 from mux.contracts.events import ToolResultPayload, ToolUsePayload
 from mux.contracts.resources import ProviderBinding
@@ -134,21 +134,29 @@ async def _journal_calls(
     after = -1
     while events := await mux_state.read_events(db, session_id, after=after):
         for event in events:
+            # A worker's calls are its own: keyed with their thread, as its approvals are.
             if event.type == "agent.tool_use":
                 use = ToolUsePayload.model_validate(event.payload)
+                key = call_key(use.call_id, event.thread_id)
                 server, _, name = use.tool_name.partition("/")
                 call = _daimon_call(name, dict(use.input)) if server == DAIMON_SERVER_NAME else None
-                running.pop(use.call_id, None)
+                running.pop(key, None)
                 if call is not None:
-                    running[use.call_id] = RecordedCall(use.call_id, *call, approved=False)
+                    running[key] = RecordedCall(key, *call, approved=False)
             elif event.type == "agent.tool_result":
-                running.pop(ToolResultPayload.model_validate(event.payload).call_id, None)
+                result = ToolResultPayload.model_validate(event.payload)
+                running.pop(call_key(result.call_id, event.thread_id), None)
             elif (
                 event.type == DECISION_EVENT
                 and event.native.api_revision == DECISION_REVISION
                 and event.payload.get("decision") == "allow"
                 and event.payload.get("on_card") is True
-                and (call := running.get(str(event.payload.get("call_id")))) is not None
+                and (
+                    call := running.get(
+                        call_key(str(event.payload.get("call_id")), event.thread_id)
+                    )
+                )
+                is not None
             ):
                 running[call.id] = replace(call, approved=True)
         after = events[-1].sequence

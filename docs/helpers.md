@@ -43,7 +43,9 @@ Limits keep a turn bounded:
 - A helper other than `self` runs one ask at a time; more asks to it wait their turn.
 - Helpers stop when the asking turn ends, so the agent waits before it answers.
 - A helper asks no helpers of its own.
-- Copies of self share a $10 budget per turn.
+- Copies of self share a $10 budget per turn. A self-hosted agent's copies run as
+  workers of its reply instead: they count toward the reply's spend limit, and their
+  approval cards show on the reply.
 
 Only a person's own message or a handoff starts a turn that may serve helpers. A
 routine, a watch or a relay turn asks none. Approvals for a helper's writes follow

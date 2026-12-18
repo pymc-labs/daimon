@@ -103,9 +103,10 @@ def agent_tool_policy(
 
     Custom tools are an eval agent's only: the host runs them (`host_tools`), so they
     carry no harness permission. `glob` and `grep` get a default only for a harness
-    that lists `search_tools`, and `delegate` only for a turn with workers: any other
-    harness has no such tool to deny."""
-    denied = _builtins(search_tools=search_tools, workers=workers)
+    that lists `search_tools`: any other harness has no such tool to deny. The host
+    turns workers on, so a turn with workers runs `delegate` unasked unless the agent
+    lists it."""
+    denied = _builtins(search_tools=search_tools, workers=False)
     policy: dict[str, Literal["auto", "ask", "deny"]] = {}
     if spec.tools is not None:
         if any(
@@ -149,6 +150,8 @@ def agent_tool_policy(
                     ("mcp_tool_policy_widens_allowlist",), "selfhosted.loop"
                 )
             policy[qualified] = permission
+    if workers:
+        policy.setdefault("delegate", "auto")
     return policy
 
 

@@ -16,7 +16,7 @@ in one conversation.
 | Tools that need a confirmation | Yes | Daimon's Approve card | Daimon's Approve card | Daimon's Approve card |
 | The agent's own connectors | Yes | Through Daimon | Through Daimon | Through Daimon |
 | Sealed channels and Slack DM context | Yes | Yes | Yes | Yes |
-| Multi-agent delegation | Yes | Copies of itself | Copies of itself | Copies of itself |
+| Multi-agent delegation | Yes | Copies of itself | Copies of itself | Copies of itself, as workers of the reply |
 | Memory across replies | Yes | Through Daimon, needs an Anthropic key | Through Daimon, needs an Anthropic key | Through Daimon, kept in its database |
 | Web fetch | Yes | Through Daimon | Through Daimon | Through Daimon |
 | Web search | Yes | Yes | Yes, through Google Search | If the model lists it, its search price is known and someone is waiting on the reply |
@@ -162,8 +162,9 @@ Memory settings show as needing setup.
   `ask` and channel tool rules use the same card, and a built-in tool a channel
   or thread switches off leaves the reply. Turn the card off with the
   `host_call_gate` feature; an `ask` rule then refuses the call.
-- **Copies of itself.** `ask_helper` with `self` starts a fresh copy per ask.
-  All copies of one message stop at $10 of spend together, and share no files.
+- **Copies of itself.** `ask_helper` with `self` starts a fresh copy per ask; a
+  self-hosted reply runs them as its workers. [Helpers](helpers.md#run-helpers-in-parallel)
+  lists their limits.
 - **Effort.** OpenAI takes low, medium or high, kept with the model or set for one
   conversation; Gemini takes none. Fast stays on Claude.
 - **Spend limit.** The host prices a reply's usage while it runs, as the runtime

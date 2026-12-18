@@ -827,9 +827,11 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     )
     # The tenant's setup and catalog, as `daimon selfhosted init` and a refresh store them.
     # The model lists web search, and the agent wants it: an attended reply sends it.
+    # So with workers: the agent runs copies of itself.
     searching = scenario in ("proxy_default", "builtin_auto_unattended")
     if searching:
-        wire.capabilities.append("web_search")
+        wire.capabilities += ["web_search", "workers"]
+        monkeypatch.setattr("daimon.core.helpers.copies_as_workers", lambda _admission: True)
         monkeypatch.setattr(
             "daimon.core.turn.selfhosted_deployment.claude_searches", lambda *_a, **_k: True
         )
@@ -1008,6 +1010,10 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 assert body.get("web_search", False) is (scenario == "proxy_default"), (
                     "an unattended reply sends no gateway search"
                 )
+                attended = scenario == "proxy_default"
+                assert body.get("workers") == ({"max_parallel": 3} if attended else None), (
+                    "an unattended reply runs no workers"
+                )
             token = call.headers["X-Daimon-MCP-Authorization"].removeprefix("Bearer ")
             claims = jwt.decode(
                 token,
@@ -1085,6 +1091,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 if not key.startswith("daimon-mcp/")
             } == {
                 **({"reports/delete_report": "deny"} if scenario == "host_deny" else {}),
+                **({"delegate": "auto"} if scenario == "proxy_default" else {}),
                 "bash": "deny",
                 "read": "deny",
                 "edit": "deny",
@@ -1732,6 +1739,96 @@ async def test_batched_host_approvals_submit_independent_idempotent_actions(comp
     }
 
 
+async def test_a_workers_approval_shows_on_the_reply_and_is_journaled_with_its_thread(
+    composed, monkeypatch
+):
+    """As Claude's threads post theirs: the card names the worker's call, and its answer
+    reaches that worker's action and is journaled with its thread."""
+    from daimon.core.turn.hosted_io import SelfHostedTurnIO
+    from daimon.core.turn.posture import approved_on_card
+    from mux.contracts.actions import UserMessage
+    from mux.contracts.events import TextPart
+
+    request, wire, _, _ = composed
+    prepared = await prepare_selfhosted(request)
+    await prepared.backend.events.send(
+        SCOPE,
+        prepared.session_ref,
+        [UserMessage(content=(TextPart(text="question"),))],
+        key="worker-turn",
+    )
+    root = wire.events[0]["turn_id"]
+    wire.events = wire.events[:2]
+    wire.events.append(
+        dict(
+            seq=3,
+            session_id=prepared.session_ref.id,
+            turn_id=root,
+            thread_id="w1",
+            at=datetime.now(UTC).isoformat(),
+            type="requires_action",
+            data=dict(action_id="act-w", call_id="call-1", name="write", input={"path": "w"}),
+        )
+    )
+    actions, decisions = [], []
+    original = wire.handle
+
+    def handle(call):
+        if call.url.path.endswith("/actions"):
+            actions.append(json.loads(call.content))
+            return httpx.Response(200, json={"accepted": True})
+        return original(call)
+
+    async def http(self, method, url, **kwargs):
+        call = httpx.Request(method, url, json=kwargs.get("json"), headers=kwargs["headers"])
+        response = handle(call)
+        response.request = call
+        return response
+
+    class Persistence:
+        async def record(self, session, event, *, source_key=None):
+            if event.type == "native.daimon.tool_confirmation":
+                decisions.append(event)
+
+        async def mutate(self, session, kind, payload, call, response, status):
+            return await call("approval:" + session.id + ":" + kind)
+
+    async def baseline(session, roots, after):
+        return (), True, 0
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", http)
+
+    def io():
+        return SelfHostedTurnIO(
+            prepared.backend,
+            SCOPE,
+            prepared.session_ref,
+            persistence=Persistence(),
+            root_turn_id=root,
+            baseline_loader=baseline,
+        )
+
+    card = "selfhosted:tool:w1/call-1"
+    shown = await io().replay()
+    assert [(e.type, e.id) for e in shown if e.type == "agent.tool_use"] == [
+        ("agent.tool_use", card)
+    ]
+    (idle,) = [e for e in shown if e.type == "session.status_idle"]
+    assert idle.stop_reason.event_ids == [card]
+    token = approved_on_card.set(frozenset({card}))
+    try:
+        # A fresh reader, as after a restart: it finds the worker's action in the record.
+        await io().send([dict(type="user.tool_confirmation", tool_use_id=card, result="allow")])
+    finally:
+        approved_on_card.reset(token)
+    assert actions == [dict(action_id="act-w", decision="allow")]
+    (decision,) = decisions
+    assert decision.thread_id == "w1"
+    assert dict(decision.payload) == dict(
+        call_id="call-1", action_id="act-w", decision="allow", on_card=True
+    )
+
+
 @pytest.mark.parametrize("delta_count", [0, 5100])
 async def test_interrupt_journals_canonical_stop_before_releasing_occupancy(
     composed, monkeypatch, delta_count
@@ -1804,8 +1901,13 @@ async def test_interrupt_journals_canonical_stop_before_releasing_occupancy(
     assert released == [(stopped.receipt_operation_id, prepared.session_ref)]
 
 
-async def test_a_reply_past_its_spend_limit_is_stopped_by_the_host_guard(composed, monkeypatch):
-    """The guard an OpenAI reply uses: priced usage past the limit cancels the turn."""
+@pytest.mark.parametrize("worker", [False, True])
+async def test_a_reply_past_its_spend_limit_is_stopped_by_the_host_guard(
+    composed, monkeypatch, worker
+):
+    """The guard an OpenAI reply uses: priced usage past the limit cancels the turn.
+
+    A worker's requests are the reply's own: they count toward the same limit."""
     from daimon.core.turn.driver import InterruptedDuringRecovery
     from daimon.core.turn.host_spend_cap import SpendGuard
     from daimon.core.turn.hosted_io import SelfHostedTurnIO
@@ -1821,6 +1923,8 @@ async def test_a_reply_past_its_spend_limit_is_stopped_by_the_host_guard(compose
         key="capped-turn",
     )
     wire.events.pop()  # still running
+    if worker:
+        wire.events[1]["thread_id"] = "w1"
     cancellations, told = [], []
     original = wire.handle
 

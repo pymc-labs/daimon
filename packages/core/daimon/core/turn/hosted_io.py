@@ -402,8 +402,13 @@ class HostedTurnIO:
             if event.turn_id not in (self._prior_roots or ()):
                 self._root = event.turn_id
 
+    def _shown(self, event: Event) -> Event | None:
+        """``event`` as the reply shows it; None for another thread's work."""
+        return event if event.thread_id is None else None
+
     def _frames(self, event: Event) -> list[TurnEvent]:
-        if event.thread_id is not None or (
+        shown = self._shown(event)
+        if shown is None or (
             event.turn_id != self._root and event.type != "session.status_terminated"
         ):
             return []
@@ -418,7 +423,7 @@ class HostedTurnIO:
         frames: list[TurnEvent] = []
         if event.type == "session.status_terminated":
             self._terminated = True
-        for display in self._display(event):
+        for display in self._display(shown):
             encoded = display.model_dump_json(exclude={"processed_at"})
             if self._displayed.get(display.id) != encoded:
                 self._displayed[display.id] = encoded
@@ -627,7 +632,8 @@ class HostedTurnIO:
                 raise InterruptedDuringRecovery(phase="replay")
             result: list[BetaManagedAgentsSessionEvent] = []
             for value in current:
-                if value.authority not in ("record", "reconciled") or value.thread_id is not None:
+                shown = self._shown(value)
+                if value.authority not in ("record", "reconciled") or shown is None:
                     continue
                 if value.type == "session.turn_ended":
                     payload = TurnEndedPayload.model_validate(value.payload)
@@ -636,7 +642,7 @@ class HostedTurnIO:
                             "upstream", retryable=False, native_code="conflicting_root_outcome"
                         )
                     self._terminal = payload.outcome
-                result.extend(self._display(value))
+                result.extend(self._display(shown))
             return result
 
     async def replay_usage(self, *, timeout_s: float = 8.0) -> tuple[UsageObservation, ...]:
@@ -914,6 +920,8 @@ class SelfHostedTurnIO(HostedTurnIO):
         self._history_cursor = history_cursor
         self._explicit_ask = explicit_ask
         self._action_ids: dict[str, str] = {}
+        #: A worker's approval as the reply shows it, to its thread and own call id.
+        self._worker_calls: dict[str, tuple[str, str]] = {}
         self._after = 0
         self._stop_asked = False
 
@@ -977,6 +985,21 @@ class SelfHostedTurnIO(HostedTurnIO):
         )
         return receipt.status
 
+    def _shown(self, event: Event) -> Event | None:
+        """A worker's approval shows on the reply, as Claude's threads post theirs."""
+        if event.thread_id is None or event.type != "session.requires_action":
+            return super()._shown(event)
+        payload = RequiresActionPayload.model_validate(event.payload)
+        actions: list[RequiredAction] = []
+        for action in payload.actions:
+            if action.call_id:
+                key = selfhosted_state.call_key(action.call_id, event.thread_id)
+                self._worker_calls[key] = (event.thread_id, action.call_id)
+                action = action.model_copy(update={"call_id": key})
+            actions.append(action)
+        shown = RequiresActionPayload(actions=tuple(actions)).model_dump(mode="json")
+        return Event.model_validate({**event.model_dump(), "thread_id": None, "payload": shown})
+
     def _learn_actions(self, payload: RequiresActionPayload) -> None:
         for action in payload.actions:
             if action.call_id:
@@ -1030,13 +1053,14 @@ class SelfHostedTurnIO(HostedTurnIO):
                 # durable approval records still identify the original batch,
                 # allowing the driver to recover already-settled receipts.
                 for event in await self._history():
+                    shown = self._shown(event)
                     if (
                         event.turn_id != self._root
-                        or event.thread_id is not None
+                        or shown is None
                         or event.authority not in ("record", "reconciled")
                     ):
                         continue
-                    payload = event.typed_payload()
+                    payload = shown.typed_payload()
                     if isinstance(payload, RequiresActionPayload):
                         self._learn_actions(payload)
         resolved: list[InputEvent] = []
@@ -1059,7 +1083,8 @@ class SelfHostedTurnIO(HostedTurnIO):
             return None
         if len(resolved) == 1 and isinstance(answer := resolved[0], UserToolConfirmation):
             # Journaled before the harness runs the call, which proves it from this record.
-            call_id = cast(UserToolConfirmation, inputs[0]).action_id
+            key = cast(UserToolConfirmation, inputs[0]).action_id
+            thread_id, call_id = self._worker_calls.get(key, (None, key))
             cursor = None
             if self._history_cursor is not None:
                 cursor = str(await self._history_cursor(self._session))
@@ -1068,7 +1093,8 @@ class SelfHostedTurnIO(HostedTurnIO):
                 call_id,
                 answer,
                 cursor=cursor,
-                on_card=self.codec.tool_display_id(call_id) in approved_on_card.get(),
+                on_card=self.codec.tool_display_id(key) in approved_on_card.get(),
+                thread_id=thread_id,
             )
             await self._persistence.record(self._session, decision, source_key=decision.id)
         return tuple(resolved)

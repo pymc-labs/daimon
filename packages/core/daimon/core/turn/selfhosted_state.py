@@ -27,6 +27,11 @@ DECISION_EVENT = "native.daimon.tool_confirmation"
 DECISION_REVISION = "daimon-host-decision@1"
 
 
+def call_key(call_id: str, thread_id: str | None) -> str:
+    """A call's identity across a reply's threads: each worker names its calls itself."""
+    return call_id if thread_id is None else thread_id + "/" + call_id
+
+
 def decision_event(
     session: ResourceRef,
     call_id: str,
@@ -34,11 +39,13 @@ def decision_event(
     *,
     cursor: str | None,
     on_card: bool,
+    thread_id: str | None = None,
 ) -> Event:
     """The journal record of ``answer`` to ``call_id``, keyed by its action.
 
     ``on_card``: a person pressed Approve on Daimon's card for this call; false when
     the host answered alone. ``cursor`` keeps the projection's harness cursor where it is.
+    ``thread_id``: the worker that made the call, as on its own events.
     """
     identity = "selfhosted:decision:" + answer.action_id
     return Event(
@@ -51,6 +58,7 @@ def decision_event(
         },
         id=identity,
         session_id=session.id,
+        thread_id=thread_id,
         sequence=0,
         observed_at=datetime.now(UTC),
         authority="record",

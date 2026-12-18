@@ -71,6 +71,7 @@ from mux.drivers.selfhosted import (
     Transport,
     TurnOptions,
 )
+from mux.drivers.selfhosted.wire import Workers
 from mux.errors import BindingConflict, ContinuityLost, ScopeViolation, UnsupportedCapability
 from mux.state.lease import Lease, LeaseBusy, Slot, StaleFence
 from mux.state.operations import request_digest
@@ -109,6 +110,8 @@ class SelfHostedHostRuntime(TurnRuntime):
     keys_file: str | None = field(default=None, repr=False)
     #: A watch report's turn: it may only read (`_prepare_selfhosted`).
     read_only: bool = False
+    #: The reply's workers: set when its agent runs copies of itself (`copies_as_workers`).
+    workers: Workers | None = None
 
 
 def runtime_for(
@@ -194,6 +197,7 @@ def driver(
             web_search=runtime.web_search,
             read_only=runtime.read_only,
             keys_file=runtime.keys_file,
+            workers=runtime.workers,
         ),
         abilities=runtime.abilities,
     )
@@ -636,7 +640,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
     ref = session_ref(binding)
 
     async def record(*, observation: UsageObservation) -> bool:
-        if observation.session != ref or observation.thread_id is not None:
+        if observation.session != ref:
             raise ScopeViolation(ref.id, "self-hosted usage differs from bound root session")
         if runtime.record_usage is not None:
             return await runtime.record_usage(observation, binding.id)
