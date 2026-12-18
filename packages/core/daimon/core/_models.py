@@ -3194,7 +3194,8 @@ class TurnOrigin(Base):
 
 
 class AgentHelper(Base):
-    """An agent another agent may ask for help inside its own turn (`daimon.core.helpers`)."""
+    """An agent's old helper list. Nothing reads it: any agent may ask any other the person
+    may use (`ask_agents`). Kept until a later migration drops the table."""
 
     __tablename__ = "agent_helpers"
     __table_args__ = (
