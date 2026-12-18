@@ -9,16 +9,19 @@ package:
 It starts the repository's own `harness` Compose service on a throwaway project. The only model
 provider is a scripted fake server on this machine, which the manager reaches as
 `host.docker.internal`; no key is real. Only one clone of a small public repository leaves the
-machine. Each phase prints what it checks and stops at the first failure with a message naming it,
+machine; a private-style repository is served from this machine with a throwaway certificate.
+Each phase prints what it checks and stops at the first failure with a message naming it,
 followed by the containers' logs.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import secrets
+import ssl
 import sys
 import tempfile
 import traceback
@@ -59,6 +62,9 @@ NOT_IN_A_POOL = {"mcp_delivery"}
 MUST_RUN = {"models", "complete", "isolation", "restart_without_rerun", "complete_restart"}
 UPGRADED = "daimon-harness:pool-upgraded"
 CLONE_URL = "https://github.com/octocat/Hello-World"  # small, public and long-lived
+GIT_PORT = 18093  # the private-style repository's host, allowlisted
+PRIVATE_URL = f"https://{FAKE_HOST}:{GIT_PORT}/owner/private"
+REPOSITORY_TOKEN = f"ghs_probe{secrets.token_hex(12)}"
 WORK = Path(tempfile.mkdtemp(prefix="pool-probe-"))
 
 OVERRIDE = f"""\
@@ -81,7 +87,7 @@ services:
 # Values the other services of the Compose file require to be set; none is used.
 COMPOSE_ENV = {
     "DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY": TOKEN,
-    "HARNESS_POOL_EGRESS_ALLOW": f"{FAKE_HOST}:{FAKE_PORT}",
+    "HARNESS_POOL_EGRESS_ALLOW": f"{FAKE_HOST}:{FAKE_PORT},{FAKE_HOST}:{GIT_PORT}",
     "POSTGRES_PASSWORD": "synthetic",
     "DAIMON_MCP__JWT_SECRET": "synthetic",
     "DAIMON_MCP__PUBLIC_URL": "https://daimon.invalid",
@@ -604,6 +610,88 @@ async def clone(fake: FakeModelServer) -> None:
         need("Hello World" in shown, f"the repository was not cloned: {shown}")
 
 
+@asynccontextmanager
+async def private_repository() -> AsyncIterator[bytes]:
+    """Serve a repository over git's plain HTTP and TLS that answers only with the token; yield
+    the certificate a container must trust to reach it."""
+    origin, source = WORK / "private.git", WORK / "private"
+    identity = ["-c", "user.name=probe", "-c", "user.email=probe@example.com"]
+    await run("git", "init", "-q", "-b", "main", str(source))
+    (source / "README").write_text("private repository\n")
+    await run("git", "-C", str(source), "add", "README")
+    await run("git", "-C", str(source), *identity, "commit", "-qm", "first")
+    await run("git", "clone", "-q", "--bare", str(source), str(origin))
+    await run("git", "-C", str(origin), "update-server-info")
+    await run(
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", f"/CN={FAKE_HOST}", "-addext", f"subjectAltName=DNS:{FAKE_HOST}",
+        "-keyout", str(WORK / "git.key"), "-out", str(WORK / "git.crt"),
+    )  # fmt: skip
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    context.load_cert_chain(WORK / "git.crt", WORK / "git.key")
+    signed = b"Basic " + base64.b64encode(f"x-access-token:{REPOSITORY_TOKEN}".encode())
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            path = head.split(b" ")[1].decode().partition("?")[0]
+            file = origin / path.removeprefix("/owner/private").lstrip("/")
+            if b"Authorization: " + signed not in head:
+                writer.write(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+            elif ".." not in path and file.is_file():
+                body = file.read_bytes()
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+            else:
+                writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+        except (OSError, ValueError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    async with await asyncio.start_server(serve, "0.0.0.0", GIT_PORT, ssl=context):
+        yield (WORK / "git.crt").read_bytes()
+
+
+async def repository_token(fake: FakeModelServer) -> None:
+    """A tool clones and fetches a granted private repository through the harness's forwarder,
+    another repository gets no token, and no file, environment or process the tool can read
+    holds it."""
+    session = f"pool-{uuid4().hex[:10]}"
+    # A pattern that finds the token but is not the token, so the search never finds itself.
+    pattern = f"{REPOSITORY_TOKEN[:4]}[{REPOSITORY_TOKEN[4]}]{REPOSITORY_TOKEN[5:]}"
+    command = (
+        "cat ~/owner/private/README; git -C ~/owner/private fetch -q && echo FETCHED; "
+        f"git ls-remote {PRIVATE_URL}-other >/dev/null 2>&1 || echo REFUSED; "
+        f"grep -rl '{pattern}' / --exclude-dir=proc --exclude-dir=sys --exclude-dir=dev 2>/dev/null; "
+        f"for f in /proc/[0-9]*/environ /proc/[0-9]*/cmdline; do grep -l '{pattern}' $f 2>/dev/null; "
+        "done; echo SCANNED"
+    )
+    async with private_repository() as certificate, conversation(fake, "repo", session) as ctx:
+        ctx.script(say("ready"))
+        need((await ctx.run_turn()).outcome == "completed", "the container did not start")
+        await run(
+            "docker", "exec", "-i", "-u", "0", container_name(sandbox_id(session)), "sh", "-c",
+            "cat >> /etc/ssl/certs/ca-certificates.crt", stdin=certificate.decode(),
+        )  # fmt: skip
+        ctx.script(call_tool(ctx.tool("bash"), {"command": command}, call_id="scan"), say("done"))
+        request = ctx.turn_request(
+            repositories=[{"url": PRIVATE_URL, "path": "owner/private"}],
+            secrets={"repository_tokens": {PRIVATE_URL: REPOSITORY_TOKEN}},
+            deadline_s=280,
+            command_s=240,
+        )
+        turn = await ctx.run_turn(request)
+        need(turn.outcome == "completed", f"the repository turn ended {turn.outcome}")
+        # JSON text: a found file would print its path between REFUSED and SCANNED.
+        shown = text_of(tool_result(turn.events, "scan").data["output"])
+        expected = ("private repository", "FETCHED", "REFUSED\\nSCANNED")
+        need(
+            all(part in shown for part in expected) and "[redacted]" not in shown,
+            f"the tool saw {shown}, not a clone, a fetch and no token",
+        )
+
+
 async def cut_upload(fake: FakeModelServer) -> None:
     """A request cut during its upload gives its slot back, so its idle container is removed."""
     session = f"pool-{uuid4().hex[:10]}"
@@ -750,6 +838,10 @@ async def main() -> int:
                 "the egress proxy refuses what it must and reaches the allowlist", egress(key)
             )
             await phase("a repository is cloned through the egress proxy", clone(fake))
+            await phase(
+                "a granted repository is reached through the forwarder, its token out of reach",
+                repository_token(fake),
+            )
             await phase("a request cut during upload gives its slot back", cut_upload(fake))
             await phase(
                 "a manager killed mid-reply is replaced and the reply finishes", recovery(fake)
