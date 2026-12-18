@@ -265,7 +265,7 @@ class SpendingTurns:
     async def turn(self, request: TurnRequest) -> None:
         request.meter.live = lambda: Usage(cost_usd=1000.0)
         try:
-            await asyncio.wait_for(request.cancel.wait(), 10)
+            await request.cancel.wait()
         finally:
             request.meter.settle()
 
@@ -274,14 +274,24 @@ class SpendingTurns:
 
 
 async def test_cap_when_a_running_turn_passes_it_then_the_item_and_run_stop_mid_turn(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+    db_committing_engine: AsyncEngine, db_clean: None, tmp_path: Path
 ) -> None:
-    runs, alex, run_id, _ = await _start(db_session, db_session_factory, repeats=1)
-    world = FakeWorld(db_session_factory, None, tmp_path)
-    await run_next(ItemDeps(db_session_factory, SpendingTurns(), world, poll_s=0.01))
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with sessions() as session:
+        runs, alex, run_id, _ = await _start(session, sessions, repeats=1, commit=True)
+    world = FakeWorld(sessions, None, tmp_path)
+    # The watcher and turn use separate connections, and the turn waits for the watcher's stop.
+    async with asyncio.timeout(10):
+        item = await run_next(ItemDeps(sessions, SpendingTurns(), world, poll_s=0))
+
+    assert item and not isinstance(item, bool)
+    assert item.status == "cancelled"
+    assert item.error is None
     run = await runs.status(alex, run_id)
-    assert isinstance(run, Run) and run.status in ("partial", "failed"), run.status
-    assert run.spend and run.spend.total_usd and run.spend.total_usd >= 1000, run.spend
+    assert isinstance(run, Run)
+    assert run.status == "partial"
+    assert run.spend is not None
+    assert run.spend.total_usd == 1000.0
 
 
 async def test_update_run_when_another_worker_settled_since_the_read_then_no_spend_is_lost(
