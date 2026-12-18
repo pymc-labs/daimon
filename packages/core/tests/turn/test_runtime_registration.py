@@ -72,9 +72,10 @@ for profile in runtimes.hosted_profiles():
     backend = runtimes.hosted_backend(profile)
     hooks = (backend.runtime, backend.backend, backend.codec, backend.prepare, backend.reader)
     assert None not in hooks, profile
-    assert backend.tariffs is not None, profile
-for profile in ("openai.persistent_workspace", "selfhosted.loop"):
-    assert runtimes.hosted_backend(profile).authorizations is not None, profile
+    # Self-hosted runs on the tenant's setup and prices from its model catalog at admission.
+    assert (backend.tariffs is None) == (profile == "selfhosted.loop"), profile
+assert runtimes.hosted_backend("openai.persistent_workspace").authorizations is not None
+assert runtimes.hosted_backend("selfhosted.loop").authorizations is None
 assert runtimes.hosted_backend("openai.conversation_only") is None
 """)
 
