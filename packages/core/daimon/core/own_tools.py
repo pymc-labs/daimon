@@ -163,27 +163,20 @@ def _post(args: _Arguments) -> frozenset[str]:
     return frozenset({"create_thread" if args.get("new_thread") else "send_message"})
 
 
-def _fix_post(args: _Arguments) -> frozenset[str]:
-    if args.get("text") is not None:
-        return frozenset({"edit_message"})
-    if args.get("rename") is not None:
-        return frozenset({"rename_thread"})
-    if args.get("archive") is not None:
-        return frozenset({"archive_thread"})
-    return REPLACED_BY["fix_post"]
+_FIX_POST_FIELDS = {"text": "edit_message", "rename": "rename_thread", "archive": "archive_thread"}
+_SCHEDULE_FIELDS = {"every": "create_routine", "at": "create_timer"}
+
+
+def _by_present(args: _Arguments, fields: Mapping[str, str], tool: str) -> frozenset[str]:
+    return next(
+        (frozenset({old}) for field, old in fields.items() if args.get(field) is not None),
+        REPLACED_BY[tool],
+    )
 
 
 def _publish(args: _Arguments) -> frozenset[str]:
     old = PUBLISHED_PARTS.get(args.get("what"))
     return frozenset({old}) if old else REPLACED_BY["publish"]
-
-
-def _schedule(args: _Arguments) -> frozenset[str]:
-    if args.get("every") is not None:
-        return frozenset({"create_routine"})
-    if args.get("at") is not None:
-        return frozenset({"create_timer"})
-    return REPLACED_BY["schedule"]
 
 
 def _schedules(args: _Arguments) -> frozenset[str]:
@@ -199,9 +192,9 @@ def _schedules(args: _Arguments) -> frozenset[str]:
 _PARTS: Final[Mapping[str, Callable[[_Arguments], frozenset[str]]]] = MappingProxyType(
     {
         "post": _post,
-        "fix_post": _fix_post,
+        "fix_post": lambda args: _by_present(args, _FIX_POST_FIELDS, "fix_post"),
         "publish": _publish,
-        "schedule": _schedule,
+        "schedule": lambda args: _by_present(args, _SCHEDULE_FIELDS, "schedule"),
         "schedules": _schedules,
     }
 )
@@ -221,3 +214,29 @@ def candidate_old_names(tool_name: str, arguments: _Arguments | None) -> frozens
         return frozenset()
     part = _PARTS.get(tool_name)
     return part(arguments or {}) if part is not None else olds
+
+
+def replacement_call_inputs(tool_name: str) -> tuple[dict[str, str | bool], ...]:
+    """Representative call inputs for each branch of the replacement lookup."""
+    match tool_name:
+        case "post":
+            return ({}, {"new_thread": True})
+        case "fix_post":
+            return ({}, *({field: True} for field in _FIX_POST_FIELDS))
+        case "publish":
+            return ({}, *({"what": key} for key in PUBLISHED_PARTS if isinstance(key, str)))
+        case "schedule":
+            return ({}, *({field: True} for field in _SCHEDULE_FIELDS))
+        case "schedules":
+            return (
+                {},
+                *({"action": action} for action in _SCHEDULES if isinstance(action, str)),
+                *(
+                    {"action": action, "kind": kind}
+                    for action, kinds in _SCHEDULES.items()
+                    if isinstance(action, str)
+                    for kind in kinds
+                ),
+            )
+        case _:
+            return ({},)
