@@ -38,7 +38,7 @@ from daimon_harness.pool import (
     socket_groups,
 )
 from daimon_harness.pool_keys import derive, load_secret
-from daimon_harness.pool_runtime import CONV_TARGET, FakeRuntime, Limits
+from daimon_harness.pool_runtime import CONV_TARGET, FakeRuntime, Limits, PoolRuntimeError
 from daimon_harness.providers import ProviderRegistry, load_registry
 from daimon_harness.relay import MAX_BODY_BYTES, provider_auth
 from daimon_harness.service import capabilities, create_app
@@ -842,6 +842,34 @@ async def test_a_restarted_manager_adopts_running_containers(setup: Setup) -> No
     async with serve_pool(successor, setup.upstream) as (client, _):
         assert (await client.get(events(1))).status_code == 200
     assert setup.containers.started == [key(1), key(2)], "adopted, not restarted"
+    setup.pool.conversations.clear()
+    await successor.stop()
+
+
+async def test_a_failed_removal_blocks_neither_the_next_start_nor_a_restart(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await setup.client.get(events(1))
+    await setup.client.get(events(2))
+    remove = setup.runtime.remove
+    failing = {key(1), key(2)}
+
+    async def flaky(name: str) -> None:
+        if name in failing:
+            failing.discard(name)
+            raise PoolRuntimeError("removal already in progress")
+        await remove(name)
+
+    monkeypatch.setattr(setup.runtime, "remove", flaky)
+    with pytest.raises(PoolRuntimeError):
+        await setup.pool.remove(key(1))
+    assert key(1) in setup.runtime.containers, "the old container still holds the name"
+    assert (await setup.client.get(events(1))).status_code == 200, "the next start removes it"
+
+    await setup.runtime.crash(key(2))
+    successor = make_pool(setup.root, setup.runtime, setup.clock, setup.upstream)
+    await successor.adopt()
+    assert key(1) in successor.conversations, "one failed removal stops no adoption"
     setup.pool.conversations.clear()
     await successor.stop()
 

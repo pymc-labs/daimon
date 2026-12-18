@@ -364,6 +364,7 @@ class Pool:
                 models = []  # the container then uses each provider's defaults
             env |= write_registry(self.directories(key)[0], key, self.registry, models)
             try:
+                await self.runtime.remove(key)  # one a failed removal left holds the name
                 await self.runtime.start(key, nonce, env, self.limits)
             except (PoolRuntimeError, httpx.HTTPError) as exc:
                 logger.warning("pool.start_failed key=%s error=%s", key, exc)
@@ -459,8 +460,12 @@ class Pool:
         for instance in await self.runtime.list():
             if instance.running and instance.nonce:
                 self.connect(self.conversation(instance.key), instance.nonce)
-            else:
+                continue
+            try:
                 await self.runtime.remove(instance.key)
+            except (PoolRuntimeError, httpx.HTTPError) as exc:
+                # A start or the hourly sweep removes it later; the manager must come up.
+                logger.warning("pool.adopt_failed key=%s error=%s", instance.key, exc)
 
     async def sweep(self) -> None:
         """Remove what no conversation owns: labelled containers that stopped or that the manager
