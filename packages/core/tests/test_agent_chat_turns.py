@@ -4,6 +4,7 @@ from any process, a silent runner claimed, and the turn's cost before markup."""
 from __future__ import annotations
 
 import asyncio
+import uuid
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -15,6 +16,7 @@ import pytest_asyncio
 from daimon.core import agent_chat_turns as chats
 from daimon.core.agent_chat_turns import AgentChats, ChatCaller, ConversationRefused, DriveRequest
 from daimon.core.scope import ResolvedConfig
+from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.turn import steering
@@ -266,3 +268,57 @@ async def test_archive_releases_the_slot_of_its_scope_even_when_shared(
     assert await store.get_binding(slot) is None, "its slot is released, not left bound"
     again = await agent_chats.archive(row.tenant_id, row.id)
     assert again is not None and again.archived_at == archived.archived_at, "archive is idempotent"
+
+
+async def test_an_agents_threads_are_the_sessions_its_revisions_bind(
+    world, db_session_factory
+) -> None:
+    tenant_id = world.account.tenant_id
+    agent_id = uuid.uuid4()
+    channel = ChannelRef(tenant_id=str(tenant_id), platform="slack", channel_id="C1")
+    async with db_session_factory.begin() as db:
+        agent_revision = await agent_backends.put_revision(
+            db,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            local=1,
+            backend="selfhosted",
+            digest="d",
+            previous_local=None,
+            agent_name="helper",
+            preview_digest="d",
+        )
+        await mux_state.put_config_revision(
+            db,
+            ConfigRevision.create(
+                channel,
+                1,
+                resolve_default(
+                    BackendConfig.model_validate(
+                        {"backend": "selfhosted", "profile": "selfhosted.loop", "model": "m"}
+                    )
+                ),
+            ),
+            origin="agent",
+            agent_revision=agent_revision,
+        )
+    for thread_id, config_revision in (("T1", 1), ("T2", 0)):
+        await PostgresStateStore(db_session_factory).put_binding(
+            ProviderBinding(
+                id=f"binding-{thread_id}",
+                thread=ThreadRef(channel=channel, thread_id=thread_id),
+                provider="selfhosted",
+                profile="selfhosted.loop",
+                native_refs={"session": f"session-{thread_id}"},
+                generation=1,
+                config_revision=config_revision,
+            ),
+            expected_generation=0,
+        )
+    async with db_session_factory() as db:
+        found = await mux_state.agent_threads(db, tenant_id=tenant_id, agent_id=agent_id)
+        other = await mux_state.agent_threads(db, tenant_id=tenant_id, agent_id=uuid.uuid4())
+    assert [(t.session_id, t.channel_id, t.thread_id) for t in found] == [
+        ("session-T1", "C1", "T1")
+    ], "only the thread bound to the agent's revision"
+    assert other == [], "another agent's threads are not its own"
