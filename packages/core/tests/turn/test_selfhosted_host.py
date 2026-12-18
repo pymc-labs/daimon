@@ -182,7 +182,7 @@ async def composed(request, db_committing_engine, db_clean, monkeypatch, pinned_
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
 
     async with db_session_factory() as db, db.begin():
-        await make_tenant(db, id=TENANT)
+        await make_tenant(db, id=TENANT, platform="slack")
     store = (
         MemoryStateStore() if request.param == "memory" else PostgresStateStore(db_session_factory)
     )
@@ -654,6 +654,8 @@ async def test_turn_finalizer_runs_when_the_turn_raises(composed, monkeypatch, f
         (False, False, "inspection_auto_chat"),
         (False, False, "inspection_auto_unattended"),
         (False, False, "builtin_auto_unattended"),
+        (False, False, "routine_unattended"),
+        (False, False, "routine_sandbox_unattended"),
         (False, False, "inspection_safety_off_unattended"),
         (False, False, "long_history"),
         (False, False, "receipt_restart"),
@@ -932,11 +934,9 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         "mcp_ask_accept",
         "stored_deny",
         "proxy_safety",
-        "builtin_auto_unattended",
     ) or scenario.startswith("inspection")
     if approval_case and scenario not in {
         "ask_disabled",
-        "builtin_auto_unattended",
         "inspection_safety_off_unattended",
     }:
         from daimon.core.tool_safety import ToolSafetyPolicy
@@ -1110,11 +1110,16 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 "bash": "deny",
                 "read": "deny",
                 "edit": "deny",
-                "write": "ask",
+                # Unattended, the host denies built-ins unless a routine's opt-in allows them.
+                "write": "deny"
+                if scenario.endswith("unattended") and scenario != "routine_sandbox_unattended"
+                else "ask",
                 "reports/*": "deny",
                 "reports/summarize": "ask",
                 "reports/get_report": "ask",
             }
+            if scenario.endswith("unattended"):
+                assert body["tool_policy"]["daimon-mcp/*"] == "ask", "every server call waits"
             assert body["mcp_servers"][1]["headers_env"] == {
                 "Authorization": "HARNESS_MCP_CRED_REPORTS"
             }
@@ -1227,6 +1232,8 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     )
     assert admitted.grant is not None and admitted.backend_revision == REVISION
     assert admitted.agent.id == agent.ref.id and admitted.account_id == ACCOUNT
+    if scenario == "routine_sandbox_unattended":
+        admitted = replace(admitted, routine_sandbox_tools=True)
     request = replace(request, admission=admitted)
     request = replace(
         request,
@@ -1278,6 +1285,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         render_interval_s=0.01,
         operation_key="production-shell",
         confirm_write=confirm,
+        origin="routine" if scenario.startswith("routine") else "chat",
         attended=not scenario.endswith("unattended"),
         # Leave room for durable admission before testing a missing terminal event.
         deadline=datetime.now(UTC) + timedelta(seconds=5) if late else None,
@@ -1287,20 +1295,15 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         assert actions == [
             dict(
                 action_id="approval",
-                decision="deny"
-                if scenario in ("ask_deny", "stored_deny", "builtin_auto_unattended")
-                else "allow",
+                decision="deny" if scenario in ("ask_deny", "stored_deny") else "allow",
             )
         ]
         assert len(cards) == (
             0
-            if scenario in ("stored_deny", "proxy_safety", "builtin_auto_unattended")
-            or scenario.startswith("inspection")
+            if scenario in ("stored_deny", "proxy_safety") or scenario.startswith("inspection")
             else 1
         )
-        assert bool(executions) == (
-            scenario not in ("ask_deny", "stored_deny", "builtin_auto_unattended")
-        )
+        assert bool(executions) == (scenario not in ("ask_deny", "stored_deny"))
         assert action_headers == turn_headers, "a decision carries the reply's own credential"
     if scenario == "proxy_default":
         assert executions == ["neutral"] and cards == [] and actions == []
@@ -2479,14 +2482,19 @@ async def test_a_watch_report_runs_read_only_and_the_host_refuses_each_write(com
     Daimon call. The watch's own send check (`require_watch_send`) is tested on its own."""
     from daimon.core.continuity import watch_turn
     from daimon.core.stores.domain import AgentFileRow, TaskContinuationRow
+    from daimon.core.stores.tenants import get_tenant
     from daimon.core.turn import provider_env
     from daimon.core.turn import run as run_module
     from daimon.core.turn.admission import AdmitRequest
     from daimon.core.turn.errors import AdmissionDenied
     from daimon.core.turn.outcomes import drain_outcomes
     from daimon.core.turn_hold import RequesterOrg
+    from daimon.testing.factories import make_account
 
     request, wire, _, _ = composed
+    # The report runs under an unattended origin of its own, as on OpenAI or Gemini.
+    async with request.deps.sessionmaker() as db, db.begin():
+        await make_account(db, tenant=await get_tenant(db, TENANT), id=ACCOUNT)
     wire.capabilities += ["keys_file"]
     now = datetime.now(UTC)
 
@@ -2633,3 +2641,62 @@ async def test_a_watch_report_runs_read_only_and_the_host_refuses_each_write(com
         ("write", "deny"),
     ], "the host refuses a connector write and a Daimon call"
     assert set(checked) == {prepared.ma_session_id, None}, "each send rechecks the watch"
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+@pytest.mark.parametrize("opted_in", [False, True], ids=["no_opt_in", "opted_in"])
+@pytest.mark.parametrize("origin", ["channel", "agent"])
+async def test_a_routine_runs_unattended_with_builtins_only_on_its_opt_in(
+    composed, opted_in, origin
+):
+    """A routine fire runs under an unattended origin, as on OpenAI or Gemini, whose
+    built-ins follow the admin opt-in (`capability_policy`), for the setup's agent and for
+    an agent's own choice alike. The host's policy from it: the production shell test."""
+    from daimon.core.stores.tenants import get_tenant
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.core.turn_origin import current_execution_flags, current_execution_origin_id
+    from daimon.testing.factories import make_account
+
+    request, wire, _, _ = composed
+    async with request.deps.sessionmaker() as db, db.begin():
+        await make_account(db, tenant=await get_tenant(db, TENANT), id=ACCOUNT)
+    origins = []
+    admitted = replace(
+        request.admission,
+        backend_revision_origin=origin,
+        routine_sandbox_tools=opted_in,
+    )
+    prepared = await prepare_selfhosted(replace(request, admission=admitted))
+
+    async def reseed():
+        return "fire"
+
+    def scripted(call):
+        if call.method == "POST" and call.url.path == "/v0/turns":
+            flags = current_execution_flags.get()
+            origins.append((current_execution_origin_id.get(), flags and flags.host_builtins))
+        return None
+
+    wire.intercept = scripted
+    outcome = await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="caller",
+        user_message="fire",
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        render_interval_s=0.01,
+        operation_key="routine-" + origin,
+        origin="routine",
+        attended=False,
+    )
+    await drain_outcomes()
+    assert outcome.state.error is None, outcome.state.error
+    ((origin_id, builtins),) = origins
+    assert origin_id is not None, "the fire runs under an unattended origin"
+    assert builtins is opted_in, "built-ins follow the routine's opt-in"

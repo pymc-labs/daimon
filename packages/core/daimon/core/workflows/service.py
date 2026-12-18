@@ -519,8 +519,6 @@ _ADMIT_WORDS: Final = {
     "routine_dms_closed": "it posts to a DM that is closed to Daimon.",
     "owner_not_allowed": "it posts to a DM its agent may not use. Ask an admin.",
     "routine_destination_parent_unknown": "Daimon can't tell which channel its thread is in.",
-    "routines_unsupported": "its place runs on a self-hosted harness, which can't run "
-    "workflow steps. Move it to a channel on Anthropic.",
     "access_policy_unreadable": "the team's access rules can't be read just now. Try again.",
     "invoker_not_allowed": "its agent can't run there as you. Ask an admin.",
     "restricted_source": "its place takes runs from its own people only. Ask an admin.",

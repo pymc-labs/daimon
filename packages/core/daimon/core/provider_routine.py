@@ -1,4 +1,5 @@
-"""A routine fire on OpenAI or Gemini, run as an unattended turn of the chat path.
+"""A routine fire on OpenAI, Gemini or a self-hosted harness, run as an unattended turn
+of the chat path.
 
 Managed Agents routines open a headless session (`headless_runner`); another provider
 has no such session, so its fire is admitted and driven like a chat turn nobody
@@ -32,9 +33,8 @@ from daimon.core.turn.lifecycle import TurnLifecycle
 from daimon.core.turn.prepare import bind_session
 from daimon.core.turn.run import run_prepared_turn, turn_output_runtime
 from daimon.core.turn.state import TurnState, extract_final_response
-from daimon.core.turn.unattended import is_provider_turn
+from daimon.core.turn.unattended import is_provider_turn, shell_always_on
 from daimon.core.turn_hold import RequesterOrg, TurnHold
-from mux.profiles import get_profile
 
 if TYPE_CHECKING:
     from daimon.core.fire.subject import RoutineFacts
@@ -246,7 +246,7 @@ async def with_routine_sandbox(
         opted_in = opted_in and await builtins_allowed(
             deps.sessionmaker, deps.settings, tenant_id, platform, admission.agent.id
         )
-    if not opted_in and get_profile(revision.profile).implicit_execution:
+    if not opted_in and shell_always_on(revision.profile):
         raise AdmissionDenied(reason="backend_unsupported", detail=refusal)
     return replace(admission, routine_sandbox_tools=opted_in)
 

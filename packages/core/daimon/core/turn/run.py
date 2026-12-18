@@ -2239,23 +2239,25 @@ async def run_prepared_turn_impl(
                             gate = _fenced_wake_gate
                         stack.enter_context(unattended_sends(gate))
                     else:
-                        # Selfhosted pauses every declared tool at the host boundary,
-                        # including automatic tools when unattended. Keep the composed
-                        # read/write and sandbox decider for those inspected actions.
+                        native_entry: UnattendedEntryPoint = (
+                            "long_job"
+                            if job_row is not None
+                            else "watch"
+                            if watch_row is not None
+                            else unattended_entry_point(origin)
+                        )
+                        native_policy = capability_policy(
+                            native_entry,
+                            routine_sandbox_tools=prepared.admission.routine_sandbox_tools,
+                        )
+                        host_builtins[0] = native_policy.allow_builtins
+                        owner_gate = native_owner_gate(deps, admission, tenant_id)
+                        # Selfhosted pauses every tool at the host boundary when
+                        # unattended and denies built-ins `host_builtins` leaves off
+                        # (`ConfiguredTransport`). Keep the composed read/write and
+                        # sandbox decider for those inspected actions.
                         if not selfhosted:
                             posture = PolicyApproval(decide=refuse_ungated_confirmation)
-                            native_entry: UnattendedEntryPoint = (
-                                "long_job"
-                                if job_row is not None
-                                else "watch"
-                                if watch_row is not None
-                                else unattended_entry_point(origin)
-                            )
-                            native_policy = capability_policy(
-                                native_entry,
-                                routine_sandbox_tools=prepared.admission.routine_sandbox_tools,
-                            )
-                            host_builtins[0] = native_policy.allow_builtins
                             native_profile = revision.profile if revision is not None else "unknown"
                             native_gated = deps.settings is not None and deployment_on(
                                 deps.settings, "host_call_gate", platform
@@ -2271,8 +2273,6 @@ async def run_prepared_turn_impl(
 
                             native_check()
 
-                            owner_gate = native_owner_gate(deps, admission, tenant_id)
-
                             async def native_gate() -> None:
                                 native_check()
                                 if native_entry != "mcp_chat":
@@ -2280,7 +2280,7 @@ async def run_prepared_turn_impl(
 
                             stack.enter_context(unattended_sends(native_gate))
                         elif watch_row is None:
-                            stack.enter_context(unattended_sends(None))
+                            stack.enter_context(unattended_sends(owner_gate))
                         else:
                             # A report rechecks its watch before every send, as on Managed Agents.
                             stack.enter_context(

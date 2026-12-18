@@ -1308,8 +1308,7 @@ class DmRoutineReply:
     state: TurnState | None = None
 
 
-#: Recorded on a watch whose agent runs on OpenAI or Gemini, or a fire on the
-#: self-hosted harness.
+#: Recorded on a watch whose agent runs on OpenAI or Gemini.
 MANAGED_AGENTS_ONLY = "This needs a Managed Agents agent"
 
 
@@ -1497,12 +1496,6 @@ async def run_channel_timer(
                 "invoker_not_allowed", message="The timer's agent changed."
             )
         provider = is_provider_turn(admission)
-        if (
-            admission.backend_revision is not None
-            and admission.backend_revision.profile != MANAGED_AGENTS.profile_id
-            and not provider
-        ):
-            raise DirectMessageAccessRevoked(MANAGED_AGENTS_ONLY, message=MANAGED_AGENTS_ONLY)
         if provider:
             from daimon.core.provider_routine import TIMER_NEEDS_NO_SHELL, with_routine_sandbox
 
@@ -1588,9 +1581,9 @@ async def _run_dm_fire(
                 dm_agent_name=agent_name,
                 cold_dm=True,
             )
-            # A routine or timer also runs on OpenAI or Gemini, gated at the host
-            # (`run_prepared_turn`); a watch's read-only turn needs Managed Agents or a
-            # self-hosted harness, which the host gates the same way.
+            # A routine or timer also runs on OpenAI, Gemini or a self-hosted harness,
+            # gated at the host (`run_prepared_turn`); a watch's read-only turn needs
+            # Managed Agents or a self-hosted harness, which the host gates the same way.
             provider = is_provider_turn(admission) and watch_row is None
             revision = admission.backend_revision
             hosted = provider or (
