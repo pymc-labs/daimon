@@ -19,6 +19,7 @@ server, so it would let the tools that are off run.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Collection
 from typing import Final
 
 import anthropic
@@ -64,6 +65,7 @@ from daimon.core.stores import agent_mcp_credentials as credentials
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow, ConnectionToolRow
 from mux.contracts.errors import ProviderError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
@@ -233,6 +235,12 @@ async def give(deps: Deps, actor: Actor, connection_id: uuid.UUID, agent_id: str
         if added:
             await _forget(deps, conn, agent_id)
         return refused
+    async with deps.sessions() as session:
+        still = await store.get_connection(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    if still is None:
+        # Removed while the server was being attached: the removal found no agent to clean.
+        await detach(deps, conn, agent_id)
+        return Refused(GONE)
     text = f"{conn.name} is given to the agent."
     if not any(t.state == "approved" for t in tools):
         text += " Its tools stay off until an admin approves them."
@@ -247,12 +255,16 @@ async def _forget(deps: Deps, conn: ConnectionRow, agent_id: str) -> None:
 
 
 async def detach(deps: Deps, conn: ConnectionRow, agent_id: str) -> bool:
-    """Take the connection out of an agent's setup, with its saved key and the copies of it.
-    False when copies of the key could not all be deleted. An agent that is gone is done."""
+    """Take the connection out of an agent's setup, with the agent's saved sign-in or key for
+    its address and the copies of it: whatever the sign-in kind, so a later give never reuses
+    an old one. False when copies could not all be deleted. An agent that is gone is done."""
     scope = resource_scope(tenant_id=str(conn.tenant_id))
     agent_uuid = derive_agent_uuid(tenant_id=conn.tenant_id, ma_agent_id=agent_id)
+    address = conn.url
 
     async def apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
+        nonlocal address
+        address = next((s.url for s in fresh.mcp_servers or [] if s.name == conn.key), conn.url)
         servers: list[BetaManagedAgentsURLMCPServerParams] = [
             {"name": s.name, "type": "url", "url": s.url}
             for s in fresh.mcp_servers or []
@@ -279,25 +291,21 @@ async def detach(deps: Deps, conn: ConnectionRow, agent_id: str) -> bool:
             await update_agent_with_version_retry(
                 deps.client, agent_id, apply, scope=scope, records=deps.sessions
             )
-            if conn.sign_in == "key":
-                await credentials.delete_credential(
-                    session,
-                    tenant_id=conn.tenant_id,
-                    agent_id=agent_uuid,
-                    mcp_server_url=conn.url,
-                )
+            had_sign_in = await credentials.delete_credential(
+                session, tenant_id=conn.tenant_id, agent_id=agent_uuid, mcp_server_url=address
+            )
     except (anthropic.NotFoundError, ProviderError) as err:
         if not _gone(err):
             raise
         return True
-    if conn.sign_in != "key":
-        return True
+    if not (had_sign_in or conn.sign_in == "key"):
+        return True  # nothing was stored, so no copy of it was made
     failed = await forget_mirrored_mcp_token(
         deps.client,
         sessionmaker=deps.sessions,
         tenant_id=conn.tenant_id,
         agent_id=agent_uuid,
-        mcp_server_url=conn.url,
+        mcp_server_url=address,
     )
     return not failed
 
@@ -318,6 +326,25 @@ async def take(deps: Deps, actor: Actor, connection_id: uuid.UUID, agent_id: str
         connection=conn,
         notice="" if clean else KEY_COPIES_LEFT,
     )
+
+
+async def held_refusal(
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    servers: Collection[str] | None,
+) -> str | None:
+    """Why an edit of the agent's servers or tool settings is refused: it touches a server the
+    agent holds as a connection (`servers` names those it touches, None for all of them), which
+    only taking the connection from the agent changes. None where it is free to go on."""
+    if servers is not None and not servers:
+        return None
+    async with sessions() as session:
+        held = await store.agent_connections(session, tenant_id=tenant_id, agent_id=agent_id)
+    taken = next((c for c in held if servers is None or c.key in servers), None)
+    if taken is None:
+        return None
+    return f"{taken.name} is a connection. Take the connection from the agent instead."
 
 
 async def sync(deps: Deps, tenant_id: uuid.UUID, connection_id: uuid.UUID) -> tuple[str, ...]:
@@ -357,6 +384,7 @@ __all__ = [
     "address_for",
     "detach",
     "give",
+    "held_refusal",
     "sync",
     "take",
     "toolset_config",

@@ -16,6 +16,7 @@ from daimon.core.config import McpIdentitySettings
 from daimon.core.connections import agents, calls, review
 from daimon.core.connections.access import reachable
 from daimon.core.connections.calls import (
+    KNOWLEDGE_MAX_BYTES,
     NO_OWN_SIGN_IN,
     OPERATION,
     CallDeps,
@@ -65,6 +66,11 @@ class Server:
         self.methods: list[str] = []
         self.arguments: list[object] = []
         self.tools = TOOLS
+        self.files = {SKILL_URI: SKILL_MD}
+        self.read: list[str] = []
+        self.answers: dict[str, httpx.Response] = {}
+        """What a method answers instead, as a server that is down, refuses or sends junk."""
+        self.changed_since_listed: dict[str, bytes] = {}
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         message = json.loads(request.content)
@@ -72,6 +78,8 @@ class Server:
         self.methods.append(method)
         if method == "notifications/initialized":
             return httpx.Response(202)
+        if method in self.answers:
+            return self.answers[method]
         result: dict[str, object] = {}
         match method:
             case "tools/list":
@@ -88,15 +96,20 @@ class Server:
                     },
                 }
             case "skills/list":
-                digest = f"sha256:{hashlib.sha256(SKILL_MD).hexdigest()}"
+                resources = [
+                    {
+                        "uri": uri,
+                        "digest": f"sha256:{hashlib.sha256(body).hexdigest()}",
+                        "size": len(body),
+                    }
+                    for uri, body in self.files.items()
+                ]
                 result = {
                     "skills": [
                         {
                             "uri": SKILL_URI,
                             "frontmatter": {"name": "notes", "description": "Take notes"},
-                            "resources": [
-                                {"uri": SKILL_URI, "digest": digest, "size": len(SKILL_MD)}
-                            ],
+                            "resources": resources,
                         }
                     ]
                 }
@@ -104,7 +117,9 @@ class Server:
                 result = {"resources": [{"uri": "docs://faq", "name": "FAQ"}, {"uri": SKILL_URI}]}
             case "resources/read":
                 uri = message["params"]["uri"]
-                body = SKILL_MD.decode() if uri == SKILL_URI else "Ask us anything."
+                self.read.append(uri)
+                served = self.changed_since_listed.get(uri) or self.files.get(uri)
+                body = "Ask us anything." if served is None else served.decode()
                 result = {"contents": [{"uri": uri, "text": body}]}
             case _:
                 pass
@@ -476,3 +491,93 @@ async def test_the_record_keeps_only_plain_names_and_only_this_connections_calls
     ]
     earlier = scene.conn.model_copy(update={"created_at": found[0].at + timedelta(seconds=1)})
     assert await recent(scene.sessions, person.tenant_id, connection=earlier) == []
+
+
+@pytest.mark.parametrize(
+    ("method", "answer", "ends"),
+    [
+        ("tools/call", httpx.Response(403), "Docs did not let you in. Ask whoever added it."),
+        ("tools/call", httpx.Response(401), "Docs did not let you in. Ask whoever added it."),
+        ("tools/call", httpx.Response(503), "Docs did not answer. Try again in a moment."),
+        (
+            "tools/call",
+            httpx.Response(200, content=b"not json"),
+            "Docs sent an answer Daimon cannot read. Ask an admin.",
+        ),
+        (
+            "resources/read",
+            httpx.Response(200, content=b"not json"),
+            "Docs sent an answer Daimon cannot read. Ask an admin.",
+        ),
+        (
+            "resources/read",
+            httpx.Response(200, content=b"x" * (2 * KNOWLEDGE_MAX_BYTES + 100_000)),
+            "Docs sent more than can be read here.",
+        ),
+    ],
+)
+async def test_a_failed_use_says_what_happened_and_what_helps(
+    scene: Scene, method: str, answer: httpx.Response, ends: str
+) -> None:
+    await scene.build()
+    await scene.approve("search", "read")
+    scene.server.answers[method] = answer
+
+    if method == "tools/call":
+        refused = await call(scene.deps, scene.adder, "docs", "search", {})
+    else:
+        refused = await read_knowledge(scene.deps, scene.adder, "docs", "docs://faq")
+
+    assert refused == Refused(ends)
+
+
+async def test_reading_one_file_of_a_skill_fetches_that_file_and_checks_it(scene: Scene) -> None:
+    await scene.build()
+    ref_uri = "skill://notes/ref.md"
+    scene.server.files[ref_uri] = b"Details."
+    await read_skill(scene.deps, scene.adder, "docs", "notes")  # noted, and waits for review
+    async with scene.sessions.begin() as session:
+        await store.set_skill(
+            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id,
+            uri=SKILL_URI, state="approved",
+        )  # fmt: skip
+    scene.server.read.clear()
+
+    one = await read_skill(scene.deps, scene.adder, "docs", "notes", "ref.md")
+    unknown = await read_skill(scene.deps, scene.adder, "docs", "notes", "nope.md")
+    scene.server.changed_since_listed[ref_uri] = b"Details!"
+    changed = await read_skill(scene.deps, scene.adder, "docs", "notes", "ref.md")
+
+    assert one == "Details." and scene.server.read[0] == ref_uri
+    assert scene.server.read == [ref_uri, ref_uri], "each read fetched its one file, never the rest"
+    assert unknown == Refused("That skill has no such file. Its files: SKILL.md, ref.md.")
+    assert changed == Refused("This skill on Docs just changed. Try again.")
+
+
+async def test_a_listing_that_failed_is_not_asked_again_for_a_while_and_is_asked_quickly(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 0.0
+    scene.deps = replace(scene.deps, failed=calls.ListingFailures(clock=lambda: now))
+    limits: list[float] = []
+    dialled = calls.open_upstream
+
+    async def spy(*args: object, **kwargs: object):
+        limits.append(kwargs["limits"].timeout_s if "limits" in kwargs else 60.0)  # type: ignore[attr-defined]
+        return await dialled(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(calls, "open_upstream", spy)
+    await scene.build()
+    reach = await scene.reach(scene.adder)
+    scene.server.answers["tools/list"] = httpx.Response(503)
+
+    first = await list_tools(scene.deps, scene.adder, reach)
+    second = await list_tools(scene.deps, scene.adder, reach)
+    assert first == second == Refused("Docs did not answer. Try again in a moment.")
+    assert scene.server.methods.count("tools/list") == 1, "the second listing did not ask"
+    assert limits == [10.0], "a listing waits about ten seconds"
+
+    del scene.server.answers["tools/list"]
+    now = calls.LISTING_RETRY_S + 1
+    assert not isinstance(await list_tools(scene.deps, scene.adder, reach), Refused)
+    assert scene.server.methods.count("tools/list") == 2, "asked again once the wait was over"

@@ -204,3 +204,70 @@ async def test_a_shared_key_is_stored_sealed_and_copied_to_agents(world: World) 
     assert stored is not None and stored.key_ciphertext is not None
     assert b"rotated" not in stored.key_ciphertext, "the key is stored sealed"
     assert [decrypt_token(world.deps.fernet, c.encrypted_token) for c in copies] == ["rotated"]
+
+
+async def test_a_connection_removed_while_it_is_given_is_not_left_on_the_agent(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = await _given(world)
+    attach = agents._attach  # pyright: ignore[reportPrivateUsage]
+
+    async def attach_then_remove(*args: Any, **kwargs: Any) -> Refused | None:
+        refused = await attach(*args, **kwargs)
+        async with world.deps.sessions.begin() as session:
+            await store.delete_connection(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+        return refused
+
+    monkeypatch.setattr(agents, "_attach", attach_then_remove)
+
+    outcome = await agents.give(world.deps, world.member, conn.id, AGENT_ID)
+
+    assert outcome == Refused(agents.GONE)
+    assert world.state.agents[AGENT_ID]["mcp_servers"] == [], "the server is taken off again"
+
+
+@pytest.mark.parametrize("sign_in", ["none", "key", "person"])
+async def test_taking_a_connection_takes_the_agents_saved_sign_in_for_it(
+    world: World, sign_in: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def no_copies(*_args: object, **_kwargs: object) -> tuple[str, ...]:
+        return ()  # the fake provider keeps no vaults
+
+    monkeypatch.setattr(agents, "forget_mirrored_mcp_token", no_copies)
+    conn = await _given(world, sign_in=sign_in)
+    if sign_in == "key":
+        assert isinstance(await keys.set_key(world.deps, world.member, conn.id, "s3cret"), Done)
+    assert isinstance(await agents.give(world.deps, world.member, conn.id, AGENT_ID), Done)
+    agent_uuid = derive_agent_uuid(tenant_id=conn.tenant_id, ma_agent_id=AGENT_ID)
+    async with world.deps.sessions.begin() as session:
+        await credentials.upsert_credential(
+            session, tenant_id=conn.tenant_id, agent_id=agent_uuid,
+            mcp_server_url=conn.url, encrypted_token=b"old",
+        )  # fmt: skip
+
+    taken = await agents.take(world.deps, world.member, conn.id, AGENT_ID)
+
+    assert isinstance(taken, Done) and taken.notice == ""
+    async with world.deps.sessions() as session:
+        left = await credentials.list_credentials(
+            session, tenant_id=conn.tenant_id, agent_id=agent_uuid
+        )
+        held = await store.list_agents(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    assert not left, "a later give cannot reuse an old sign-in"
+    assert held == [] and world.state.agents[AGENT_ID]["mcp_servers"] == []
+
+
+async def test_an_agent_holding_a_connection_refuses_edits_to_that_server(world: World) -> None:
+    conn = await _given(world)
+    assert isinstance(await agents.give(world.deps, world.member, conn.id, AGENT_ID), Done)
+    tenant = conn.tenant_id
+
+    async def refusal(*servers: str) -> str | None:
+        return await agents.held_refusal(world.deps.sessions, tenant, AGENT_ID, set(servers))
+
+    assert (
+        await refusal("docs") == "Docs is a connection. Take the connection from the agent instead."
+    )
+    assert await refusal("other") is None and await refusal() is None
+    assert await agents.held_refusal(world.deps.sessions, tenant, AGENT_ID, None) is not None
+    assert await agents.held_refusal(world.deps.sessions, tenant, "agent_other", None) is None

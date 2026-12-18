@@ -47,6 +47,7 @@ from daimon.core.mcp_oauth.connector_tokens import (
 from daimon.core.mcp_skills.protocol import Endpoint
 from daimon.core.mcp_tool_call import (
     INTERACTIVE_LIMITS,
+    Limits,
     McpCallError,
     McpToolSession,
     Resolver,
@@ -130,7 +131,11 @@ async def plan_upstream(
                 return _Public(None)
             case "key":
                 if conn.key_ciphertext is None:
-                    return Refused(f"{conn.name} has no key yet. Ask its owner.")
+                    return Refused(
+                        f"{conn.name} has no key yet. Save its key first."
+                        if conn.added_by == person.account_id
+                        else f"{conn.name} has no key yet. Ask whoever added it."
+                    )
                 return _Public(decrypt_token(deps.fernet, conn.key_ciphertext))
             case "person":
                 token = await _person_token(deps, person, conn)
@@ -163,14 +168,15 @@ def fingerprint(plan: Plan, person: Person) -> str:
 
 def signed_out(conn: ConnectionRow, status: int | None) -> NeedsSignIn | Refused | None:
     """What an HTTP `status` from `conn`'s server means for the person's sign-in, or None
-    when it is not a refusal of their credential."""
-    if status != 401:
+    when it is not a refusal of the person (a server that is down or slow is not one). Only a
+    401 on a person's own sign-in or on a key has a fix the person holds."""
+    if status not in (401, 403):
         return None
-    if conn.sign_in == "person":
+    if status == 401 and conn.sign_in == "person":
         return NeedsSignIn(conn)
-    if conn.sign_in == "key":
+    if status == 401 and conn.sign_in == "key":
         return Refused(f"{conn.name} did not accept its key. Ask its owner.")
-    return None
+    return Refused(f"{conn.name} did not let you in. Ask whoever added it.")
 
 
 async def open_upstream(
@@ -180,9 +186,11 @@ async def open_upstream(
     *,
     stack: AsyncExitStack,
     plan: Plan | None = None,
+    limits: Limits = INTERACTIVE_LIMITS,
 ) -> McpToolSession | NeedsSignIn | Refused:
     """An initialised session, closed when `stack` closes; or why there is none. `plan` is
-    what `plan_upstream` gave, when the caller already has it.
+    what `plan_upstream` gave, when the caller already has it; `limits` bound each request
+    (a door's route sets its own).
 
     A network failure raises `McpCallError`, as a call on the session would.
     """
@@ -199,14 +207,14 @@ async def open_upstream(
                     token,
                     resolve=deps.resolve,
                     transport=deps.wire,
-                    limits=INTERACTIVE_LIMITS,
+                    limits=limits,
                 )
             case _Signed(server):
                 opened = signed_session(
                     deps.identity,
                     server,
                     person,
-                    limits=INTERACTIVE_LIMITS,
+                    limits=limits,
                     clock=deps.clock,
                     wire=deps.wire,
                 )

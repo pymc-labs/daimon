@@ -572,6 +572,19 @@ async def list_agents(
     return [ConnectionAgentRow.model_validate(r) for r in rows]
 
 
+async def agent_connections(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str
+) -> list[ConnectionRow]:
+    """The connections given to a Managed Agents agent."""
+    rows = await session.scalars(
+        select(Connection)
+        .join(ConnectionAgent, ConnectionAgent.connection_id == Connection.id)
+        .where(ConnectionAgent.tenant_id == tenant_id, ConnectionAgent.agent_id == agent_id)
+        .order_by(Connection.key)
+    )
+    return [ConnectionRow.model_validate(r) for r in rows]
+
+
 async def agent_holds_connection(
     session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str
 ) -> bool:

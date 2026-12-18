@@ -13,7 +13,13 @@ import pytest
 from daimon.core.config import McpIdentitySettings
 from daimon.core.connections.model import Person
 from daimon.core.connections.personal_route import NotYetRoute
-from daimon.core.connections.upstream import NeedsSignIn, Refused, UpstreamDeps, open_upstream
+from daimon.core.connections.upstream import (
+    NeedsSignIn,
+    Refused,
+    UpstreamDeps,
+    open_upstream,
+    signed_out,
+)
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.mcp_tool_call import McpCallError, McpToolSession
 from daimon.core.stores import connections as store
@@ -68,6 +74,7 @@ async def _conn(
     *,
     url: str = URL,
     key: str = "docs",
+    added_by: uuid.UUID | None = None,
 ) -> ConnectionRow:
     return await store.create_connection(
         session,
@@ -77,7 +84,7 @@ async def _conn(
         url=url,
         sign_in=sign_in,
         signed_server=None,
-        added_by=None,
+        added_by=added_by,
     )
 
 
@@ -127,10 +134,13 @@ async def test_no_sign_in_sends_no_credential_and_a_key_goes_to_its_own_address(
 async def test_a_key_that_is_missing_or_refused_is_a_plain_refusal(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    ana, _ = await _people(db_session)
-    keyed = await _conn(db_session, ana.tenant_id, "key")
+    ana, bob = await _people(db_session)
+    keyed = await _conn(db_session, ana.tenant_id, "key", added_by=ana.account_id)
     assert await _open(_deps(Wire(), db_session_factory), ana, keyed) == Refused(
-        "Docs has no key yet. Ask its owner."
+        "Docs has no key yet. Save its key first."
+    ), "the person who added it is the one to save its key"
+    assert await _open(_deps(Wire(), db_session_factory), bob, keyed) == Refused(
+        "Docs has no key yet. Ask whoever added it."
     )
     await store.set_key(
         db_session,
@@ -142,6 +152,30 @@ async def test_a_key_that_is_missing_or_refused_is_a_plain_refusal(
     assert keyed is not None
     assert await _open(_deps(Wire(401), db_session_factory), ana, keyed) == Refused(
         "Docs did not accept its key. Ask its owner."
+    )
+
+
+@pytest.mark.parametrize(
+    ("sign_in", "status", "expected"),
+    [
+        ("none", 401, "Docs did not let you in. Ask whoever added it."),
+        ("none", 403, "Docs did not let you in. Ask whoever added it."),
+        ("key", 403, "Docs did not let you in. Ask whoever added it."),
+        ("person", 403, "Docs did not let you in. Ask whoever added it."),
+        ("none", 500, None),
+    ],
+)
+async def test_a_server_that_refuses_the_person_says_so_and_one_that_is_down_does_not(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    sign_in: store.SignIn,
+    status: int,
+    expected: str | None,
+) -> None:
+    ana, _ = await _people(db_session)
+    conn = await _conn(db_session, ana.tenant_id, "none")
+    assert signed_out(conn.model_copy(update={"sign_in": sign_in}), status) == (
+        None if expected is None else Refused(expected)
     )
 
 

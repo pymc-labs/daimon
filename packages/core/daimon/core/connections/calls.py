@@ -12,11 +12,13 @@ already done or already refused.
 
 from __future__ import annotations
 
+import asyncio
 import re
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Final, Literal
 
@@ -39,16 +41,20 @@ from daimon.core.connections.upstream import (
 )
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.mcp_rpc import McpStatusError
-from daimon.core.mcp_skills.install import fetch_server_skill
-from daimon.core.mcp_skills.manifest import SkillEntry, SkillRejected, parse_entry
+from daimon.core.mcp_skills.manifest import (
+    SkillEntry,
+    SkillRejected,
+    parse_entry,
+    verify_file,
+    verify_frontmatter,
+)
 from daimon.core.mcp_skills.protocol import (
     fetch_resource,
     fetch_resource_listing,
     fetch_serves_skills,
     fetch_skill_listing,
 )
-from daimon.core.mcp_tool_call import McpCallError, McpToolSession
-from daimon.core.skills.ingest import SkillIngestError
+from daimon.core.mcp_tool_call import INTERACTIVE_LIMITS, Limits, McpCallError, McpToolSession
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow
 from daimon.core.stores.security_audit import append_event, list_recent
@@ -67,19 +73,49 @@ KNOWLEDGE_MAX_BYTES: Final = 1024 * 1024
 _KEY_LIMIT: Final = 31
 
 
+#: A listing is asked quickly: one dead server must not hold up every listing of a person's
+#: connections. A call keeps the interactive limits.
+LISTING_LIMITS: Final = Limits(INTERACTIVE_LIMITS.max_response_bytes, 10.0)
+#: How long a listing that failed is answered as failed without asking again.
+LISTING_RETRY_S: Final = 30.0
+
+
+class ListingFailures:
+    """The connections whose listing just failed because the server was down or slow, for
+    `LISTING_RETRY_S`. Kept here, not in the listing cache, which other users share."""
+
+    def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._until: dict[uuid.UUID, float] = {}
+
+    def recent(self, connection_id: uuid.UUID) -> bool:
+        until = self._until.get(connection_id)
+        if until is not None and self._clock() >= until:
+            del self._until[connection_id]
+            return False
+        return until is not None
+
+    def note(self, connection_id: uuid.UUID) -> None:
+        self._until[connection_id] = self._clock() + LISTING_RETRY_S
+
+    def clear(self, connection_id: uuid.UUID) -> None:
+        self._until.pop(connection_id, None)
+
+
 @dataclass(frozen=True, slots=True)
 class CallDeps:
     """What using a connection needs. `tools` holds listings between calls (one per process);
     `app_root_url` is where sign-in links point, None where none is set up; `changes` is what
     the rules that change a connection take, for when a listing changes what agents may use;
-    `hub_address` is what a person adds to their coding tool, None where the hub is not set up.
-    `connections.deps.build` makes one."""
+    `hub_address` is what a person adds to their coding tool, None where the hub is not set up;
+    `failed` remembers listings that failed. `connections.deps.build` makes one."""
 
     upstream: UpstreamDeps
     tools: ToolsCache
     app_root_url: str | None
     changes: Deps
     hub_address: str | None = None
+    failed: ListingFailures = field(default_factory=ListingFailures)
 
 
 OPERATION: Final = "connection_call"
@@ -219,10 +255,39 @@ def _no_answer(conn: ConnectionRow) -> _Stop:
     return _Stop("failed", f"{conn.name} did not answer. Try again in a moment.")
 
 
+def _too_large(conn: ConnectionRow) -> _Stop:
+    return _Stop("failed", f"{conn.name} sent more than can be read here.")
+
+
+def _unreadable(conn: ConnectionRow) -> _Stop:
+    return _Stop("failed", f"{conn.name} sent an answer Daimon cannot read. Ask an admin.")
+
+
 def _http_stop(conn: ConnectionRow, status: int | None) -> _Stop:
     """A server that answered with `status` (or not at all, None), as an end."""
     refusal = signed_out(conn, status)
     return _no_answer(conn) if refusal is None else _unreached(refusal)
+
+
+def _failure(conn: ConnectionRow, err: McpCallError) -> _Stop:
+    """A failed dial or call, as the end that says what happened and what helps."""
+    match err.kind:
+        case "refused":
+            return _http_stop(conn, err.status)
+        case "too_large":
+            return _too_large(conn)
+        case "protocol":
+            return _unreadable(conn)
+        case _:
+            return _no_answer(conn)
+
+
+def _is_down(err: McpCallError) -> bool:
+    """A server that is down or slow, as against one that answered and refused or sent
+    something unusable."""
+    return err.kind in ("timeout", "transport") or (
+        err.kind == "refused" and err.status not in (401, 403)
+    )
 
 
 async def sign_in_link(deps: CallDeps, person: Person, conn: ConnectionRow) -> str | None:
@@ -346,14 +411,21 @@ async def _listed(deps: CallDeps, person: Person, reach: Reach) -> tuple[review.
     cached = deps.tools.get(conn.tenant_id, requester, conn.url, stamp)
     if cached is not None:
         return cached
+    if deps.failed.recent(conn.id):
+        raise _no_answer(conn)
     try:
         async with AsyncExitStack() as stack:
-            opened = await open_upstream(deps.upstream, person, conn, stack=stack, plan=plan)
+            opened = await open_upstream(
+                deps.upstream, person, conn, stack=stack, plan=plan, limits=LISTING_LIMITS
+            )
             if isinstance(opened, NeedsSignIn | Refused):
                 raise _unreached(opened)
             listed = review.one_per_name(await opened.list_tools())
     except McpCallError as err:
-        raise _http_stop(conn, err.status if err.kind == "refused" else None) from err
+        if _is_down(err):
+            deps.failed.note(conn.id)
+        raise _failure(conn, err) from err
+    deps.failed.clear(conn.id)
     deps.tools.put(conn.tenant_id, requester, conn.url, stamp, listed)
     async with deps.upstream.sessions.begin() as session:
         changed = await review.note_listing(session, conn, listed)
@@ -421,7 +493,7 @@ async def call(
                     raise _unreached(opened)
                 return await opened.call_tool_result(tool, arguments)
         except McpCallError as err:
-            raise _http_stop(conn, err.status if err.kind == "refused" else None) from err
+            raise _failure(conn, err) from err
 
     return await _used(deps, person, connection_key, tool, work)
 
@@ -455,9 +527,11 @@ async def _reading[T](conn: ConnectionRow, work: Awaitable[T]) -> T:
         return await work
     except McpStatusError as err:
         if err.status_code == 200:  # an answer past the size the read allows
-            raise _Stop("failed", f"{conn.name} sent more than can be read here.") from err
+            raise _too_large(conn) from err
         raise _http_stop(conn, err.status_code) from err
-    except (ValueError, httpx.HTTPError) as err:
+    except ValueError as err:  # an answer that is not a result Daimon can read
+        raise _unreadable(conn) from err
+    except httpx.HTTPError as err:
         raise _no_answer(conn) from err
 
 
@@ -537,19 +611,23 @@ async def read_skill(
             visible = await _visible(deps, reach, entries)
             if (gate := decide_read(reach, skill_approved=entry in visible)).verdict == "refuse":
                 raise _Stop(gate.code, gate.text)
-            try:
-                fetched = await fetch_server_skill(
-                    channel.http, channel.endpoint, server=conn.name, skill=entry.uri
-                )
-            except SkillIngestError as err:
-                raise _Stop("failed", str(err)) from err
-        if fetched.entry.manifest_digest != entry.manifest_digest:
+            wanted = path or "SKILL.md"
+            file = next((f for f in entry.files if f.path == wanted), None)
+            if file is None:
+                files = ", ".join(f.path for f in entry.files)
+                raise _Stop("no_such_tool", f"That skill has no such file. Its files: {files}.")
+            content = await _reading(
+                conn, fetch_resource(channel.http, channel.endpoint, file.uri, size=file.size)
+            )
+        try:
+            verify_file(file, content)
+            if wanted == "SKILL.md":
+                await asyncio.to_thread(verify_frontmatter, entry, content)
+        except SkillRejected as err:
             # The skill changed between the listing and the read: it waits for review again.
-            raise _Stop("skill_waiting", f"This skill on {conn.name} just changed. Try again.")
-        content = fetched.files.get(path or "SKILL.md")
-        if content is None:
-            files = ", ".join(sorted(fetched.files))
-            raise _Stop("no_such_tool", f"That skill has no such file. Its files: {files}.")
+            raise _Stop(
+                "skill_waiting", f"This skill on {conn.name} just changed. Try again."
+            ) from err
         return _as_text(content)
 
     return await _used(deps, person, connection_key, READ_SKILL, work)
@@ -601,6 +679,8 @@ async def read_knowledge(
 
 __all__ = [
     "KNOWLEDGE_MAX_BYTES",
+    "LISTING_LIMITS",
+    "LISTING_RETRY_S",
     "NO_OWN_SIGN_IN",
     "OPERATION",
     "READ_KNOWLEDGE",
@@ -609,6 +689,7 @@ __all__ = [
     "Call",
     "CallDeps",
     "CallReason",
+    "ListingFailures",
     "Result",
     "call",
     "end_sign_in",
