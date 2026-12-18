@@ -14,6 +14,8 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 import httpx
 import structlog
 from daimon.core.env_file import MAX_ENV_FILE_BYTES
+from daimon.core.github_app_session import GitHubTokenMintUnavailable
+from daimon.core.github_turn_router import close_turn_router, open_turn_checkout
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.media.files import UPLOADS_DIR
 from daimon.core.mux_backend import (
@@ -329,10 +331,6 @@ async def _with_checkout(
     """The reply's runtime with the agent's working repo checked out, as a Claude session
     mounts it (`open_turn_checkout`); the reply's end revokes its token. A watch report
     gets none, and a failed mint leaves the reply without one."""
-    from daimon.core.github_app_session import GitHubTokenMintUnavailable
-    from daimon.core.github_turn_router import close_turn_router, open_turn_checkout
-    from daimon.core.ma_identity import derive_agent_uuid
-
     config, fernet = request.deps.agent_github_app, request.deps.fernet
     if runtime.read_only or fernet is None or config is None or config.private_key is None:
         return runtime

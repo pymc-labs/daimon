@@ -2424,8 +2424,8 @@ async def test_the_working_repo_is_checked_out_with_a_token_for_this_reply_only(
     async def close(_sessions, _client, *, turn_jti, fernet):
         closed.append(turn_jti)
 
-    monkeypatch.setattr(github_turn_router, "open_turn_checkout", checkout)
-    monkeypatch.setattr(github_turn_router, "close_turn_router", close)
+    monkeypatch.setattr(selfhosted_host, "open_turn_checkout", checkout)
+    monkeypatch.setattr(selfhosted_host, "close_turn_router", close)
     prepared = await prepare_selfhosted(request)
     [minted] = opened
     assert (minted["tenant_id"], minted["account_id"]) == (TENANT, ACCOUNT)
