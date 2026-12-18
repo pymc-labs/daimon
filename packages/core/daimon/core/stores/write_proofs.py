@@ -12,6 +12,7 @@ from uuid import UUID
 
 import structlog
 from daimon.core._models import WriteProof
+from daimon.core.db_transient import database_failure_passes
 from daimon.core.door_approval import Decision, decision_id, proof_id, run_id
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
 from daimon.core.ma_identity import derive_agent_uuid
@@ -40,7 +41,6 @@ from daimon_door import strict_json
 from mux.errors import ScopeViolation
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import ColumnElement, func, or_, select, text, update
-from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _log = structlog.get_logger(__name__)
@@ -976,29 +976,44 @@ async def sweep(factory: async_sessionmaker[AsyncSession], *, clock: Clock = dat
     skipped = 0
     after: UUID | None = None
     while True:
-        async with factory() as session:
-            now = await clock(session)
-            statement = (
-                select(WriteProof.tenant_id, WriteProof.run_id, WriteProof.id)
-                .where(
-                    or_(
-                        (WriteProof.status.in_(_UNUSED)) & (WriteProof.expires_at <= now),
-                        (WriteProof.status == "claimed")
-                        & (WriteProof.claimed_at <= now - _ABANDON_AFTER),
+        # Retry discovery at the same cursor. A second failure leaves the page for the next sweep.
+        for _ in range(2):
+            try:
+                async with factory() as session:
+                    now = await clock(session)
+                    statement = (
+                        select(WriteProof.tenant_id, WriteProof.run_id, WriteProof.id)
+                        .where(
+                            or_(
+                                (WriteProof.status.in_(_UNUSED)) & (WriteProof.expires_at <= now),
+                                (WriteProof.status == "claimed")
+                                & (WriteProof.claimed_at <= now - _ABANDON_AFTER),
+                            )
+                        )
+                        .order_by(WriteProof.id)
+                        .limit(_BATCH_SIZE)
                     )
-                )
-                .order_by(WriteProof.id)
-                .limit(_BATCH_SIZE)
-            )
-            if after is not None:
-                statement = statement.where(WriteProof.id > after)
-            candidates = (await session.execute(statement)).all()
+                    if after is not None:
+                        statement = statement.where(WriteProof.id > after)
+                    candidates = (await session.execute(statement)).all()
+                break
+            except Exception as error:
+                if not database_failure_passes(error):
+                    raise
+                skipped += 1
+                _log.warning("write_proofs.sweep_discovery_skipped", exc_info=True)
+        else:
+            return skipped
         if not candidates:
             return skipped
         for tenant, run, proof in candidates:
             try:
                 await _sweep_candidate(factory, tenant, run, proof, clock)
-            except (PolicyBusyError, SessionBusyError, SQLAlchemyError):
+            except Exception as error:
+                if not isinstance(
+                    error, (PolicyBusyError, SessionBusyError)
+                ) and not database_failure_passes(error):
+                    raise
                 skipped += 1
                 _log.warning(
                     "write_proofs.sweep_candidate_skipped",

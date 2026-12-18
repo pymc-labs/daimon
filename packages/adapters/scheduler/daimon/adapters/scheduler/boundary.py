@@ -9,7 +9,7 @@ import anthropic
 import httpx
 import structlog
 from daimon.core.channel_backend import backend_refusal_causes
-from sqlalchemy.exc import SQLAlchemyError
+from daimon.core.db_transient import database_failure_passes
 
 log = structlog.get_logger(__name__)
 
@@ -28,7 +28,11 @@ def scheduler_step[**P, T](step: Callable[P, Awaitable[T]]) -> Callable[P, Await
     async def guarded(*args: P.args, **kwargs: P.kwargs) -> T | None:
         try:
             return await step(*args, **kwargs)
-        except (SQLAlchemyError, anthropic.APIError, httpx.HTTPError) as error:
+        except Exception as error:
+            if not isinstance(
+                error, (anthropic.APIError, httpx.HTTPError)
+            ) and not database_failure_passes(error):
+                raise
             log.exception(
                 "scheduler.step.failed", step=step.__name__, causes=backend_refusal_causes(error)
             )

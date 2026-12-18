@@ -36,7 +36,7 @@ from daimon.adapters.scheduler.main import (
 )
 from daimon.adapters.scheduler.workflows import loops as workflow_loops
 from daimon.core.config import Settings
-from sqlalchemy.exc import OperationalError, SQLAlchemyError
+from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import SessionTransaction
 
@@ -245,7 +245,9 @@ async def test_github_app_token_sweep_logs_a_database_error_instead_of_raising(
     fernet = MultiFernet([Fernet(Fernet.generate_key())])
     with (
         patch.object(
-            scheduler_main, "select_stale_tokens", AsyncMock(side_effect=SQLAlchemyError("down"))
+            scheduler_main,
+            "select_stale_tokens",
+            AsyncMock(side_effect=ConnectionRefusedError("sample database connection refused")),
         ),
         structlog.testing.capture_logs() as logs,
     ):
@@ -261,7 +263,7 @@ async def test_pending_file_sweep_logs_a_database_error_instead_of_raising(
         patch.object(
             scheduler_main,
             "sweep_pending_file_deletes",
-            AsyncMock(side_effect=SQLAlchemyError("down")),
+            AsyncMock(side_effect=ConnectionRefusedError("sample database connection refused")),
         ),
         structlog.testing.capture_logs() as logs,
     ):
@@ -275,10 +277,14 @@ async def test_github_app_session_steps_log_a_database_error_instead_of_raising(
     fernet = MultiFernet([Fernet(Fernet.generate_key())])
     with (
         patch.object(
-            scheduler_main, "list_live_app_sessions", AsyncMock(side_effect=SQLAlchemyError("x"))
+            scheduler_main,
+            "list_live_app_sessions",
+            AsyncMock(side_effect=ConnectionRefusedError("sample database connection refused")),
         ),
         patch.object(
-            scheduler_main, "list_closed_app_sessions", AsyncMock(side_effect=SQLAlchemyError("x"))
+            scheduler_main,
+            "list_closed_app_sessions",
+            AsyncMock(side_effect=ConnectionRefusedError("sample database connection refused")),
         ),
         structlog.testing.capture_logs() as logs,
     ):
@@ -292,12 +298,15 @@ async def test_github_app_session_steps_log_a_database_error_instead_of_raising(
     ]
 
 
-async def test_scheduler_step_does_not_hide_other_errors() -> None:
+@pytest.mark.parametrize(
+    "error", [RuntimeError("bug"), ProgrammingError("SELECT ...", None, Exception("bug"))]
+)
+async def test_scheduler_step_does_not_hide_other_errors(error: Exception) -> None:
     @scheduler_step
     async def broken() -> None:
-        raise RuntimeError("bug")
+        raise error
 
-    with pytest.raises(RuntimeError, match="bug"):
+    with pytest.raises(type(error), match="bug"):
         await broken()
 
 
@@ -368,7 +377,7 @@ async def test_a_failing_step_does_not_stop_the_next_tick() -> None:
 
     @scheduler_step
     async def failing_sweep() -> None:
-        raise SQLAlchemyError("down")
+        raise ConnectionRefusedError("sample database connection refused")
 
     async def tick() -> None:
         nonlocal ticks

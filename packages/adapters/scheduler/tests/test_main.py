@@ -73,7 +73,7 @@ from daimon.testing.factories import (
     make_platform_principal,
     make_tenant,
 )
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -5133,19 +5133,20 @@ async def test_a_routine_aimed_at_a_channel_the_bot_cannot_reach_waits_quietly(
 
 @pytest.mark.usefixtures("db_clean")
 @pytest.mark.parametrize("once", [True, False], ids=["once", "continuous"])
-@pytest.mark.parametrize("busy", [False, True], ids=["available", "first-busy"])
+@pytest.mark.parametrize(
+    "failure", ["available", "first-busy", "candidate-refused", "discovery-refused"]
+)
 async def test_pending_expires_without_waiter(
     db_committing_engine: AsyncEngine,
     db_nullpool_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
     once: bool,
-    busy: bool,
+    failure: str,
 ) -> None:
     import signal
 
     from daimon.adapters.scheduler import main as scheduler
     from daimon.core.stores import access_policy
-    from daimon.core.stores.mux_state import fixed_clock
 
     settings = _make_test_settings(monkeypatch)
     monkeypatch.setattr(scheduler, "load_settings", lambda: settings)
@@ -5153,10 +5154,30 @@ async def test_pending_expires_without_waiter(
     monkeypatch.setenv("DAIMON_SCHEDULER__ADVISORY_LOCK_KEY", str(uuid.uuid4().int >> 65))
     monkeypatch.setenv("DAIMON_SCHEDULER__HEALTH_PORT", "0")
     now = datetime(2026, 1, 15, 0, 1, tzinfo=UTC)
-    monkeypatch.setattr(scheduler, "database_clock", fixed_clock(now))
     # The continuous workflow loop keeps a LISTEN connection until it exits.
     engine = db_committing_engine if once else db_nullpool_engine
     sm = async_sessionmaker(engine, expire_on_commit=False)
+
+    reject_checkout = None
+    refused = False
+
+    def checkout(_connection, _record, _proxy):
+        nonlocal refused
+        if asyncio.current_task() is reject_checkout and not refused:
+            refused = True
+            raise ConnectionRefusedError("sample database connection refused")
+
+    async def clock(session: AsyncSession) -> datetime:
+        nonlocal reject_checkout
+        if failure == "discovery-refused":
+            reject_checkout = asyncio.current_task()
+        if failure == "candidate-refused":
+            # Discovery already owns a connection when the next checkout is refused.
+            await session.connection()
+            reject_checkout = asyncio.current_task()
+        return now
+
+    monkeypatch.setattr(scheduler, "database_clock", clock)
 
     async with sm.begin() as session:
         principal = await make_platform_principal(
@@ -5266,16 +5287,21 @@ async def test_pending_expires_without_waiter(
             stop_handlers[signal.SIGTERM]()
         return event
 
-    async with asyncio.timeout(10), sm.begin() as holder:
-        if busy:
-            await access_policy.lock_policy_writes_exclusive(holder, tenant_id=first.tenant_id)
-            monkeypatch.setattr(access_policy, "POLICY_WRITE_TIMEOUT_S", 0.02)
-        with structlog.testing.capture_logs(processors=[stop_after_housekeeping]) as logs:
-            rc = await scheduler.run(
-                ["--once"] if once else [],
-                _anthropic_factory=client_for,
-                _engine_override=engine,
-            )
+    event.listen(engine.sync_engine, "checkout", checkout)
+    try:
+        async with asyncio.timeout(10), sm.begin() as holder:
+            if failure == "first-busy":
+                await access_policy.lock_policy_writes_exclusive(holder, tenant_id=first.tenant_id)
+                monkeypatch.setattr(access_policy, "POLICY_WRITE_TIMEOUT_S", 0.02)
+            with structlog.testing.capture_logs(processors=[stop_after_housekeeping]) as logs:
+                rc = await scheduler.run(
+                    ["--once"] if once else [],
+                    _anthropic_factory=client_for,
+                    _engine_override=engine,
+                )
+    finally:
+        event.remove(engine.sync_engine, "checkout", checkout)
+    assert refused is failure.endswith("-refused")
     assert transport_calls == []
     async with sm() as session:
         rows = (
@@ -5291,21 +5317,26 @@ async def test_pending_expires_without_waiter(
         ("abandoned", "unconfirmed", now, now, {"reason": "abandoned"}),
         ("expired", "expired", now, None, None),
         ("first-busy", "pending", None, None, None)
-        if busy
+        if failure in {"first-busy", "candidate-refused"}
         else ("first-busy", "expired", now, None, None),
         ("live", "claimed", None, None, None),
         ("peer", "retired", now, None, None),
     ]
-    assert rc == (1 if once and busy else 0)
+    assert rc == (1 if once and failure != "available" else 0)
     reports = [
         entry.get("skipped")
         for entry in logs
         if entry.get("event") == "scheduler.write_proof_sweep_incomplete"
     ]
-    assert reports == ([1] if busy else [])
+    assert reports == ([] if failure == "available" else [1])
     skipped_tenants = [
         entry.get("tenant_id")
         for entry in logs
         if entry.get("event") == "write_proofs.sweep_candidate_skipped"
     ]
-    assert skipped_tenants == ([str(first.tenant_id)] if busy else [])
+    assert skipped_tenants == (
+        [str(first.tenant_id)] if failure in {"first-busy", "candidate-refused"} else []
+    )
+    assert sum(entry.get("event") == "write_proofs.sweep_discovery_skipped" for entry in logs) == (
+        1 if failure == "discovery-refused" else 0
+    )

@@ -1,5 +1,4 @@
-"""Which database failures another try may clear, read off Postgres's code: one rule for
-the turn path (`channel_backend.transient_failure`) and lead intake (`passing_failure`)."""
+"""Classify database failures that another try may clear."""
 
 from __future__ import annotations
 
@@ -38,15 +37,15 @@ def transient_sqlstate(code: str | None) -> bool:
 
 
 def database_failure_passes(error: BaseException) -> bool:
-    """A database failure another try may clear: a transient code, a pool timeout, or an
-    operational error with no code (a connection that went before Postgres answered). Both
-    paths ask this of each error they meet; a code that would fail every try does not pass."""
+    """Use the server's code when available. A connection can fail before Postgres answers."""
     from sqlalchemy.exc import OperationalError
     from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
-    if isinstance(error, PoolTimeoutError):
-        return True
     code = sqlstate(error)
     if code is not None:
         return transient_sqlstate(code)
-    return isinstance(error, OperationalError)
+    # asyncpg can raise refused or dropped connections as OSError without a driver wrapper.
+    return (
+        isinstance(error, (OSError, OperationalError, PoolTimeoutError))
+        or getattr(error, "connection_invalidated", False) is True
+    )
