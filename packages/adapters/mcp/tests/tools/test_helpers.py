@@ -327,6 +327,36 @@ async def test_an_ask_is_refused_outside_a_serving_turn_or_the_roster(
         )
 
 
+async def test_a_turn_that_serves_no_helpers_is_never_told_to_turn_the_setting_on(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    """A routine, watch or relay turn can't ask however the setting stands, so the
+    refusal must not send its person to switch `ask_agents` on."""
+    world, auth, origin = await _setup(db_session, committing_sessionmaker, serving=False)
+    async with committing_sessionmaker.begin() as session:
+        await set_workspace_feature(
+            session,
+            None,
+            tenant_id=auth.tenant_id,
+            platform="slack",
+            key="ask_agents",
+            value="off",
+            account_id=None,
+            surface="cli",
+        )
+
+    with pytest.raises(ToolError) as refused:
+        await tool._ask_helper_impl(  # pyright: ignore[reportPrivateUsage]
+            world.runtime(),
+            auth,
+            origin_context_id=str(origin.id),
+            helper="argon",
+            message="hi",
+            wait=False,
+        )
+    assert str(refused.value) == "Helpers can't be asked from this conversation."
+
+
 async def test_a_turn_asks_helpers_a_bounded_number_of_times(
     db_session: AsyncSession,
     committing_sessionmaker: async_sessionmaker[AsyncSession],

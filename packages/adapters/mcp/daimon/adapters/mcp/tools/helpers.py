@@ -231,7 +231,7 @@ async def _ask_helper_impl(
     files: list[str] | None = None,
 ) -> HelperAnswer:
     origin = refuse_helper(await require_turn_origin(runtime, auth, origin_context_id))
-    if not origin.serves_helpers and await _asks_others(runtime, auth, origin):
+    if not origin.serves_helpers:
         raise ToolError("Helpers can't be asked from this conversation.")
     roster = await askable_agents(runtime, auth, origin)
     chosen = next((h for h in roster if helper.strip() in (h.agent_id, h.name)), None)
