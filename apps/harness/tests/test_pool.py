@@ -42,8 +42,8 @@ from daimon_harness.pool_runtime import CONV_TARGET, FakeRuntime, Limits, PoolRu
 from daimon_harness.providers import ProviderRegistry, load_registry
 from daimon_harness.relay import MAX_BODY_BYTES, provider_auth
 from daimon_harness.service import capabilities, create_app
-from mux.drivers.selfhosted.transport import sandbox_id
 from fastapi import HTTPException
+from mux.drivers.selfhosted.transport import sandbox_id
 from mux.drivers.selfhosted.wire import ModelEntry
 from mux.testing.fake_model_server import say
 from mux.testing.fake_model_server.runner import serve
@@ -214,7 +214,7 @@ class Setup:
 def root() -> Iterator[Path]:
     # Short: a Unix socket path must fit in 108 bytes.
     path = Path(tempfile.mkdtemp(prefix="pool", dir="/tmp"))
-    for name in ("run/shared", "run/conv", "checkpoints"):
+    for name in ("run/shared", "run/conv", "run/named", "checkpoints"):
         (path / name).mkdir(parents=True)
     (path / "providers.toml").write_text(PROVIDERS)
     yield path
@@ -328,6 +328,12 @@ async def setup(root: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Se
     monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
     async with running(root) as started:
         yield started
+
+
+async def name_model(setup: Setup, model: str, n: int = 1) -> None:
+    """A turn naming `model`: only then may the conversation's container ask for it."""
+    turn_body = {**turn_for(n, "hello"), "model": model}
+    await setup.client.post(f"/v0/turns?session_id=session-{n}", json=turn_body, headers=JSON)
 
 
 async def until_state(setup: Setup, key: str, expected: str) -> None:
@@ -535,6 +541,14 @@ async def test_the_usage_lookup_takes_only_the_conversations_token_path_and_one_
         reply = await setup.conversations.get(path, headers=own)
         assert reply.status_code == 404, f"{path}: only one id on the provider's own lookup"
     assert setup.upstream.seen == [], "nothing refused reached a provider"
+    await name_model(setup, "local/tiny")
+    for generation in ("gen-1", "gen-2"):
+        setup.upstream.answer = lambda _, g=generation: httpx.Response(
+            200, json=CHAT_REPLY, headers={"x-generation-id": g}
+        )
+        chat = f"/p/{key(1)}/local/upstream.test/v1/chat/completions"
+        await setup.conversations.post(chat, json={"model": "tiny"}, headers=own)
+    setup.upstream.seen.clear()
     record = {"total_cost": 0.5, "native_tokens_prompt": 4, "app_id": "account-77"}
     setup.upstream.answer = lambda _: httpx.Response(200, json={"data": record})
     reply = await setup.conversations.get(f"{route}?id=gen-1", headers=own)
@@ -558,7 +572,7 @@ async def test_the_usage_lookup_takes_only_the_conversations_token_path_and_one_
 async def test_the_pass_through_adds_the_key_in_the_providers_style(
     setup: Setup, provider: str, rest: str, auth: tuple[str, str]
 ) -> None:
-    await setup.client.get(events())
+    await name_model(setup, f"{provider}/m")
     sent_headers = {
         "Authorization": f"Bearer {setup.token(KEY, 'pool')}",
         "anthropic-version": "2023-06-01",
@@ -585,7 +599,7 @@ async def test_the_pass_through_adds_the_key_in_the_providers_style(
 async def test_the_pass_through_streams_unchanged_and_logs_one_line_without_secrets(
     setup: Setup, caplog: pytest.LogCaptureFixture
 ) -> None:
-    await setup.client.get(events())
+    await name_model(setup, "local/tiny")
     route = f"/p/{KEY}/local/upstream.test/v1/chat/completions"
     own = {"Authorization": f"Bearer {setup.token(KEY, 'pool')}"}
     body = {"model": "tiny", "stream": True, "messages": [{"role": "user", "content": "private"}]}
@@ -617,6 +631,68 @@ async def test_the_pass_through_streams_unchanged_and_logs_one_line_without_secr
     for line in lines:
         for secret in ("private", "account-77", "upstream.test", setup.token(KEY, "pool")):
             assert secret not in line
+
+
+async def test_a_container_asks_only_for_what_its_conversations_requests_named(
+    setup: Setup, root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    local = setup.registry.providers["local"]
+    monkeypatch.setitem(
+        setup.registry.providers, "local", replace(local, usage_lookup="generation")
+    )
+    await name_model(setup, "local/tiny", 1)
+    await name_model(setup, "local/other", 2)
+    chat, lookup = "upstream.test/v1/chat/completions", "upstream.test/v1/generation"
+    own = {"Authorization": f"Bearer {setup.token(key(1), 'pool')}"}
+    for body in (
+        {"model": "other"},  # another conversation's model
+        {"model": "tiny", "models": ["other"]},  # as a fallback
+        {"model": "tiny", "models": "other"},
+        {"messages": []},
+    ):
+        reply = await setup.conversations.post(f"/p/{key(1)}/local/{chat}", json=body, headers=own)
+        assert (reply.status_code, reply.json()) == (403, {"detail": "model_not_requested"})
+    assert setup.upstream.seen == [], "nothing refused reached a provider"
+    setup.upstream.answer = lambda _: httpx.Response(
+        200, json={**CHAT_REPLY, "id": "gen-body"}, headers={"x-generation-id": "gen-head"}
+    )
+    reply = await setup.conversations.post(
+        f"/p/{key(1)}/local/{chat}", json={"model": "tiny"}, headers=own
+    )
+    assert reply.status_code == 200 and reply.headers["x-generation-id"] == "gen-head"
+    record = {"total_cost": 0.5}
+    setup.upstream.answer = lambda _: httpx.Response(200, json={"data": record})
+    other = {"Authorization": f"Bearer {setup.token(key(2), 'pool')}"}
+    for generation in ("gen-head", "gen-body"):
+        refused = await setup.conversations.get(
+            f"/p/{key(2)}/local/{lookup}?id={generation}", headers=other
+        )
+        assert (refused.status_code, refused.json()) == (
+            403,
+            {"detail": "generation_not_requested"},
+        ), "another conversation's generation"
+        found = await setup.conversations.get(
+            f"/p/{key(1)}/local/{lookup}?id={generation}", headers=own
+        )
+        assert found.json() == {"data": {"total_cost": "0.5"}}
+    restarted = make_pool(root, setup.runtime, setup.clock, setup.upstream)
+    named = restarted.named(restarted.conversation(key(1)))
+    assert named.models == {"local/tiny"} and set(named.generations) == {"gen-head", "gen-body"}
+    lines = [r.getMessage() for r in caplog.records]
+    assert sum(line.startswith("pool.model_refused") for line in lines) == 4
+    assert sum(line.startswith("pool.lookup_refused") for line in lines) == 2
+    await restarted.upstream.aclose()
+    await restarted.catalog.close()
+
+
+async def test_a_turns_routing_fallbacks_are_named_with_its_model(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = replace(setup.registry.providers["local"], routing={"cheap": {"models": ["spare"]}})
+    monkeypatch.setitem(setup.registry.providers, "local", local)
+    for body in ({"model": "local/tiny", "routing": "cheap"}, {"model": "absent/x"}, "[]"):
+        setup.pool.name_turn(KEY, json.dumps(body).encode())
+    assert setup.pool.named(setup.pool.conversation(KEY)).models == {"local/tiny", "local/spare"}
 
 
 async def test_a_whole_turn_reaches_the_model_only_through_the_pass_through(
@@ -926,10 +1002,13 @@ async def test_retention_deletes_conversations_unused_for_keep_days(setup: Setup
         for directory in (setup.root / "run" / "conv", setup.root / "checkpoints"):
             (directory / key(n)).mkdir(exist_ok=True)
             os.utime(directory / key(n), (setup.clock.now - age, setup.clock.now - age))
+        setup.pool.name(setup.pool.conversation(key(n)), {"local/tiny"}, [])
+        named = setup.root / "run" / "named" / key(n)
+        os.utime(named, (setup.clock.now - age, setup.clock.now - age))
     await setup.pool.retain()
     assert setup.runtime.volume_keys == {key(1), key(3)}, "running and recent ones stay"
-    for directory in (setup.root / "run" / "conv", setup.root / "checkpoints"):
-        assert {p.name for p in directory.iterdir()} == {key(1), key(3)}
+    for directory in ("run/conv", "checkpoints", "run/named"):
+        assert {p.name for p in (setup.root / directory).iterdir()} == {key(1), key(3)}
 
 
 def test_the_pool_secret_is_made_once_and_tokens_are_scoped(root: Path) -> None:

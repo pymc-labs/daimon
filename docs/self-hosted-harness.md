@@ -136,7 +136,8 @@ upgrades and restarts.
 
 A container reaches the model only through the manager. The manager checks
 the token, allows the provider's one model route, adds the key and logs one
-line per request, never its body. A container reaches the internet only through
+line per request, never its body. A container may ask only for the models its
+conversation's turns named, and look up the cost of its own requests only. A container reaches the internet only through
 the manager's proxy, which allows public addresses on ports 80 and 443.
 
 The manager starts as root, then drops to an unprivileged user that keeps only

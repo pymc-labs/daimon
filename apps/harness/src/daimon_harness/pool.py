@@ -8,7 +8,9 @@ template: nothing a request carries reaches it.
 
 Provider keys stay in the manager. A container's provider file points each provider at the
 manager's pass-through, which takes the container's own derived token, allows only the provider's
-one model route (and its usage lookup) and adds the key on the way upstream.
+one model route (and its usage lookup) and adds the key on the way upstream. A container may ask
+only for the models its conversation's turns named, and look up only the generations its own
+requests produced.
 """
 
 from __future__ import annotations
@@ -28,7 +30,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mappin
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Annotated, Any, Final, Literal
+from typing import Annotated, Any, Final, Literal, cast
 from urllib.parse import urlsplit
 
 import httpx
@@ -70,7 +72,7 @@ from .pool_runtime import (
     check_key,
     docker_client_from_env,
 )
-from .providers import Provider, ProviderRegistry, load_registry
+from .providers import Provider, ProviderRegistry, UnknownModelError, load_registry
 from .relay import (
     LOOKUP_FIELDS,
     LOOKUP_TIMEOUT_S,
@@ -99,6 +101,7 @@ PROXY: Final = f"http://127.0.0.1:{EGRESS_PORT}"
 REQUEST_HEADERS: Final = ("accept", "content-type", "x-daimon-mcp-authorization")
 RESPONSE_HEADERS: Final = ("content-type", "cache-control", "retry-after", "x-accel-buffering")
 REGISTRY_NAME: Final = "providers.json"
+GENERATIONS_KEPT: Final = 1000
 
 State = Literal["idle", "busy", "broken"]
 
@@ -249,6 +252,17 @@ class Conversation:
     client: httpx.AsyncClient | None = None
     last_seen: float = 0.0
     in_flight: int = 0
+    named: Named | None = None  # loaded on first use
+
+
+@dataclass
+class Named:
+    """What a conversation's own requests named: the models its turns asked for (qualified ids)
+    and the latest generations its model requests produced. Kept on disk, so a restarted
+    manager still knows them."""
+
+    models: set[str] = field(default_factory=set[str])
+    generations: list[str] = field(default_factory=list[str])
 
 
 class _Relayed(StreamingResponse):
@@ -315,6 +329,51 @@ class Pool:
 
     def directories(self, key: str) -> tuple[Path, Path]:
         return self.config.run_root / "conv" / key, self.config.checkpoint_root / key
+
+    def named(self, conversation: Conversation) -> Named:
+        if conversation.named is None:
+            try:
+                path = self.config.run_root / "named" / conversation.key
+                kept: dict[str, list[str]] = json.loads(path.read_text())
+            except FileNotFoundError:
+                kept = {}
+            conversation.named = Named(set(kept.get("models", [])), kept.get("generations", []))
+        return conversation.named
+
+    def name(
+        self, conversation: Conversation, models: set[str], generations: list[str | None]
+    ) -> None:
+        """Add to what the conversation's requests named, and keep it in its manager-only file."""
+        named = self.named(conversation)
+        new = [g for g in dict.fromkeys(generations) if g and g not in named.generations]
+        if models <= named.models and not new:
+            return
+        named.models |= models
+        named.generations = (named.generations + new)[-GENERATIONS_KEPT:]
+        path = self.config.run_root / "named" / conversation.key
+        kept = {"models": sorted(named.models), "generations": named.generations}
+        path.with_suffix(".tmp").write_text(json.dumps(kept))
+        path.with_suffix(".tmp").replace(path)
+
+    def name_turn(self, key: str, body: bytes) -> None:
+        """Record the model a turn names, with its routing fragment's fallback `models`."""
+        turn = parse(body) or {}
+        model, routing = turn.get("model"), turn.get("routing")
+        try:
+            resolved = self.registry.resolve(model) if isinstance(model, str) else None
+        except UnknownModelError:
+            resolved = None  # the container refuses the turn
+        if resolved is None:
+            return
+        fragment: Mapping[str, JsonValue] = {}
+        if isinstance(routing, str):
+            fragment = resolved.provider.routing.get(routing, {})
+        fallbacks = fragment.get("models")
+        listed: list[JsonValue] = fallbacks if isinstance(fallbacks, list) else []
+        models = {resolved.qualified_id} | {
+            f"{resolved.provider.id}/{m}" for m in listed if isinstance(m, str)
+        }
+        self.name(self.conversation(key), models, [])
 
     def connect(self, conversation: Conversation, nonce: str) -> None:
         socket_path = self.directories(conversation.key)[0] / SOCKET_NAME
@@ -497,20 +556,27 @@ class Pool:
                 os.utime(directory)
 
     async def retain(self) -> None:
-        """Delete the volume, run directory and checkpoints of conversations unused for
-        `keep_days`. Use is the newest mtime of the two directories, touched while running."""
+        """Delete the volume, run directory, checkpoints and named file of conversations unused
+        for `keep_days`. Use is the newest mtime of the three, the directories touched while
+        running."""
         cutoff = self.clock() - self.config.keep_days * 86400
+        named = self.config.run_root / "named"
         known = _keys(self.config.run_root / "conv") | _keys(self.config.checkpoint_root)
-        for key in known - self.active_keys():
+        for key in (known | _keys(named)) - self.active_keys():
             conversation = self.conversation(key)
             async with conversation.lock:  # a start touches the directories under it
                 if conversation.nonce is not None:
                     continue
-                present = [path for path in self.directories(key) if path.exists()]
+                paths = (*self.directories(key), named / key)
+                present = [path for path in paths if path.exists()]
                 if present and max(path.stat().st_mtime for path in present) < cutoff:
                     await self.runtime.drop_volume(key)
                     for path in present:
-                        shutil.rmtree(path)
+                        if path.is_dir():
+                            shutil.rmtree(path)
+                        else:
+                            path.unlink()
+                    conversation.named = None
 
     async def stop(self) -> None:
         await asyncio.gather(*(self.remove(c.key) for c in self.running()))
@@ -553,8 +619,11 @@ class Pool:
             headers={n: v for n in RESPONSE_HEADERS if (v := reply.headers.get(n)) is not None},
         )
 
-    def provider_for(self, request: Request, key: str, provider: str) -> Provider:
-        """The provider a container's request names, once its own pool token is checked."""
+    def provider_for(
+        self, request: Request, key: str, provider: str
+    ) -> tuple[Conversation, Provider]:
+        """The conversation and the provider a container's request names, once its own pool
+        token is checked."""
         conversation = self.conversations.get(key)
         presented = request.headers.get("authorization", "").removeprefix("Bearer ")
         if (
@@ -567,12 +636,12 @@ class Pool:
             raise HTTPException(status_code=401, detail="unauthorized")
         if (target := self.registry.providers.get(provider)) is None:
             raise HTTPException(status_code=404, detail="not_found")
-        return target
+        return conversation, target
 
     async def usage_lookup(self, request: Request, key: str, provider: str, rest: str) -> Response:
         """A container's lookup of what one of its cut requests cost (`relay.look_up`): one
         `id`, the provider's key added, and only the fields the lookup reads passed back."""
-        target = self.provider_for(request, key, provider)
+        conversation, target = self.provider_for(request, key, provider)
         ids = request.query_params.getlist("id")
         if (
             target.usage_lookup is None
@@ -581,6 +650,9 @@ class Pool:
             or not ids[0]
         ):
             raise HTTPException(status_code=404, detail="not_found")
+        if ids[0] not in self.named(conversation).generations:
+            logger.warning("pool.lookup_refused key=%s provider=%s", key, target.id)
+            raise HTTPException(status_code=403, detail="generation_not_requested")
         try:
             found = await self.upstream.get(
                 target.base_url.rstrip("/") + "/" + target.usage_lookup,
@@ -600,7 +672,7 @@ class Pool:
         """Send a container's model request to its provider with the provider's key, and stream
         the answer back. One audit line per request; nothing here bills (the container's own
         usage events do)."""
-        target = self.provider_for(request, key, provider)
+        conversation, target = self.provider_for(request, key, provider)
         if rest != f"{upstream_base(target)}/{ROUTES[target.api]}":
             raise HTTPException(status_code=404, detail="not_found")
         body = bytearray()
@@ -608,8 +680,17 @@ class Pool:
             body += chunk
             if len(body) > MAX_BODY_BYTES:
                 raise HTTPException(status_code=413, detail="request_too_large")
-        found = (parse(bytes(body)) or {}).get("model")
+        document = parse(bytes(body)) or {}
+        found, fallbacks = document.get("model"), document.get("models", [])
         model = found if isinstance(found, str) else ""
+        asked: list[object] = [found]
+        asked += cast(list[object], fallbacks) if isinstance(fallbacks, list) else [fallbacks]
+        named = self.named(conversation).models
+        if not all(isinstance(m, str) and f"{target.id}/{m}" in named for m in asked):
+            logger.warning(
+                "pool.model_refused key=%s provider=%s model=%r", key, target.id, model[:128]
+            )
+            raise HTTPException(status_code=403, detail="model_not_requested")
         usage: list[Mapping[str, JsonValue]] = []
 
         async def emit(kind: str, data: dict[str, JsonValue]) -> None:
@@ -646,6 +727,7 @@ class Pool:
         except HarnessError:
             audit(502)
             raise HTTPException(status_code=502, detail="upstream_unavailable") from None
+        self.name(conversation, set(), [reply.generation_id])
         closed = False
 
         async def close() -> None:
@@ -656,14 +738,18 @@ class Pool:
                 audit(reply.status)
 
         async def answer() -> AsyncIterator[bytes]:
-            with contextlib.suppress(httpx.HTTPError):
-                # Cut short: the container's own meter finds no usage and says so.
-                async for chunk in reply.chunks():
-                    yield chunk
+            try:
+                with contextlib.suppress(httpx.HTTPError):
+                    # Cut short: the container's own meter finds no usage and says so.
+                    async for chunk in reply.chunks():
+                        yield chunk
+            finally:
+                self.name(conversation, set(), [reply.meter.generation_id])
 
-        return _Relayed(
-            answer(), close, status_code=reply.status, headers={"content-type": reply.content_type}
-        )
+        headers = {"content-type": reply.content_type}
+        if reply.generation_id:  # the container's own meter looks a cut request up by it
+            headers["x-generation-id"] = reply.generation_id
+        return _Relayed(answer(), close, status_code=reply.status, headers=headers)
 
 
 def create_pool_apps(
@@ -717,7 +803,10 @@ def create_pool_apps(
         return known
 
     async def conversation_route(request: Request) -> Response:
-        conversation = await pool.acquire(key_of(request))
+        key = key_of(request)
+        if request.method == "POST" and request.url.path == "/v0/turns":
+            pool.name_turn(key, await request.body())  # before any model request of the turn
+        conversation = await pool.acquire(key)
         assert conversation is not None
         return await pool.forward(conversation, request)
 
@@ -777,7 +866,7 @@ def become_service(config: PoolConfig, home: Path, docker_socket: Path | None) -
     groups = socket_groups(docker_socket)
     secret = load_secret(home / "pool" / "secret")
     shared, conv = config.run_root / "shared", config.run_root / "conv"
-    for directory in (home, shared, conv, config.checkpoint_root):
+    for directory in (home, shared, conv, config.run_root / "named", config.checkpoint_root):
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chown(directory, SERVICE_UID, SERVICE_UID)
         directory.chmod(0o700)
