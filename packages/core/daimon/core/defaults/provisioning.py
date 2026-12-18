@@ -171,6 +171,7 @@ async def reconcile_tenant_defaults(
     defaults_root: Path,
     *,
     tenant_id: uuid.UUID,
+    door_names: frozenset[str],
     public_url: str | None = None,
 ) -> ApplyReport:
     """Tenant-scoped MA reconcile orchestrator.
@@ -192,6 +193,7 @@ async def reconcile_tenant_defaults(
         account_id=_derive_account_uuid(tenant_id),
         dry_run=False,
         run_preflight=True,
+        door_names=door_names,
         public_url=public_url,
     )
 
@@ -202,6 +204,7 @@ async def verify_tenant_defaults(
     defaults_root: Path,
     *,
     tenant_id: uuid.UUID,
+    door_names: frozenset[str],
     public_url: str | None = None,
 ) -> ApplyReport:
     """Read-only check: does this tenant's live MA state already match the shipped spec?
@@ -233,6 +236,7 @@ async def verify_tenant_defaults(
         account_id=_derive_account_uuid(tenant_id),
         dry_run=True,
         run_preflight=False,
+        door_names=door_names,
         public_url=public_url,
     )
 

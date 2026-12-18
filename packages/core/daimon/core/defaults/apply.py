@@ -30,9 +30,9 @@ async def apply_defaults(
     client: AsyncAnthropic,
     defaults_root: Path,
     *,
+    door_names: frozenset[str],
     dry_run: bool = False,
     public_url: str | None = None,
-    door_names: frozenset[str] = frozenset(),
     run_preflight: bool = True,
 ) -> ApplyReport:
     # 1. Provision cli:local deterministically (idempotent; signup_credit=0 → no ledger row).

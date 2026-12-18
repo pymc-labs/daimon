@@ -114,6 +114,7 @@ async def main() -> None:
                         if settings.mcp.public_url is not None
                         else None
                     ),
+                    door_names=settings.mcp_identity.door_names,
                 )
             )
             _bg_tasks.add(sweep_task)

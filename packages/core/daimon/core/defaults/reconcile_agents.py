@@ -67,6 +67,7 @@ async def reconcile_agent(
     *,
     tenant_id: uuid.UUID,
     dry_run: bool,
+    door_names: frozenset[str],
     account_id: uuid.UUID | None = None,
     public_url: str | None = None,
     managed: bool = True,
@@ -76,7 +77,6 @@ async def reconcile_agent(
     sessions: Sessions | None = None,
     settings: Settings | None = None,
     agents: list[BetaManagedAgentsAgent] | None = None,
-    door_names: frozenset[str] = frozenset(),
 ) -> ResourceOutcome:
     """Reconcile a single agent against MA.
 

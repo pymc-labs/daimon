@@ -18,7 +18,7 @@ import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
 from cryptography.fernet import MultiFernet
-from daimon.core.agent_pins import consume_form_unless_pinned
+from daimon.core.agent_pins import FormPinRefused, consume_form_unless_pinned
 from daimon.core.continuity.continuation import record_input_continuation
 from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
 from daimon.core.credential_requests import CredentialRequestOutcome
@@ -31,6 +31,7 @@ from daimon.core.env_file import (
 )
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.mcp_attach import McpConnectDecision
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mcp_oauth import begin_mcp_oauth_flow
 from daimon.core.mcp_token_connect import connect_mcp_server_with_token
 from daimon.core.posted_controls import CardState
@@ -335,6 +336,7 @@ async def begin_oauth_submit(
     agent: BetaManagedAgentsAgent | None,
     app_root_url: str,
     now: datetime,
+    door_names: frozenset[str],
     location_verified: bool = False,
 ) -> tuple[CredentialRequestRow | None, McpOAuthFlowRow | None]:
     """Consume and mint atomically; completion's vault/MCP pin checks stay there."""
@@ -342,6 +344,8 @@ async def begin_oauth_submit(
         consumed = await consume_form_unless_pinned(
             session, row=row, agent=agent, now=now, location_verified=location_verified
         )
+        if consumed is not None and consumed.target in door_names:
+            raise FormPinRefused(DOOR_CONNECTION_REFUSAL)
         flow = (
             await begin_mcp_oauth_flow(
                 session, request=consumed, app_root_url=app_root_url, now=now

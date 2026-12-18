@@ -256,7 +256,7 @@ async def _reconcile_core(
     dry_run: bool,
     run_preflight: bool,
     public_url: str | None,
-    door_names: frozenset[str] = frozenset(),
+    door_names: frozenset[str],
 ) -> ApplyReport:
     """Shared reconcile spine: load-tree → validate-refs → preflight → passes → sweep.
 

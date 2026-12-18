@@ -1911,6 +1911,7 @@ async def test_create_agent_merges_daimon_mcp_when_public_url_set(
     )
     auth = auth_identity(account_id, tenant_id)
     runtime = _runtime(client, public_url=public_url, session_factory=db_session_factory)
+    runtime.settings.mcp_identity = McpIdentitySettings()
     if with_door:
         runtime.settings.mcp_identity = McpIdentitySettings.model_validate(
             {

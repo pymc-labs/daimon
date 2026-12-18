@@ -54,6 +54,7 @@ from daimon.testing.factories import make_account
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from pydantic import SecretStr
+from sqlalchemy import text
 from sqlalchemy import update as sa_update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -497,20 +498,52 @@ async def test_an_mcp_token_is_stored_attached_and_resumes_the_work(
     dispatch.assert_awaited_once_with(TENANT, CONVERSATION_ID, SERVICE_URL)
 
 
+@pytest.mark.parametrize("reserved", [False, True])
 async def test_an_oauth_click_hands_the_requester_a_private_sign_in_link(
-    db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID
+    db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID, reserved: bool
 ) -> None:
-    row = await _request(db_session_factory, account_id, kind="mcp_oauth")
+    row = await _request(
+        db_session_factory,
+        account_id,
+        kind="mcp_oauth",
+        target="orchard-ledger" if reserved else None,
+    )
     fake = TeamsApiFake()
-    async with _running(fake, _runtime(db_session_factory, mcp=True)) as (service, _):
+    runtime = _runtime(db_session_factory, mcp=True)
+    if reserved:
+        runtime.settings.mcp_identity = McpIdentitySettings(
+            servers=[
+                DoorServer(
+                    name="orchard-ledger",
+                    url="https://orchard.example/mcp",
+                    issuer="daimon",
+                    audience="orchard-ledger",
+                    workspaces=["discord:1"],
+                    door={"tools": []},
+                )
+            ]
+        )
+    async with _running(fake, runtime) as (service, _):
         link = await post_activity(service, _open(row.token))
-        again = await post_activity(service, _open(row.token))
+        again = await post_activity(service, _open(row.token)) if not reserved else None
         await service.turns.drain(5)
+
+    if reserved:
+        assert notice_text(link) == "This connection isn’t ready yet. Nothing was changed."
+        async with db_session_factory() as session:
+            spent = await peek_credential_request(session, token=row.token)
+            flows = await session.scalar(text("SELECT count(*) FROM mcp_oauth_flows"))
+        assert spent is not None and spent.used_at is None
+        assert flows == 0
+        assert not _edits(fake)
+        return
 
     (button,) = link["task"]["value"]["card"]["content"]["actions"]
     assert button["type"] == "Action.OpenUrl"
     assert button["url"].startswith("https://daimon.example.com/")
-    assert notice_text(again) == module.ALREADY_USED_MESSAGE, "the link is handed out once"
+    assert again is not None and notice_text(again) == module.ALREADY_USED_MESSAGE, (
+        "the link is handed out once"
+    )
     assert _edits(fake), "the card stops offering the button"
 
 

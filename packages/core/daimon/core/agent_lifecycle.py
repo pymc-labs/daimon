@@ -63,6 +63,7 @@ async def create_user_agent(
     spec: AgentSpec,
     account_id: uuid.UUID,
     public_url: str | None,
+    door_names: frozenset[str],
     creator_account_id: uuid.UUID | None,
     taken_message: str,
 ) -> ResourceOutcome:
@@ -98,6 +99,7 @@ async def create_user_agent(
                 dry_run=False,
                 account_id=account_id,
                 public_url=public_url,
+                door_names=door_names,
                 managed=False,
                 create_only=True,
                 sessions=sessionmaker,
@@ -146,6 +148,7 @@ async def create_blank_agent(
         spec=spec,
         account_id=account_id,
         public_url=public_url,
+        door_names=frozenset(),
         creator_account_id=creator_account_id,
         taken_message=f"There is already an agent named {name} here. Pick a different name.",
     )

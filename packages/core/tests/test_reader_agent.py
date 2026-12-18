@@ -619,6 +619,7 @@ async def _create_from_a_panel(name: str, _sessions: async_sessionmaker[AsyncSes
         public_url=None,
         creator_account_id=None,
         taken_message="taken",
+        door_names=frozenset(),
     )
 
 

@@ -155,6 +155,7 @@ async def test_resolve_uses_flag_over_config(
         defaults_root=tmp_path,
         default=DeploymentDefault(),
         cache=new_resolver_cache(),
+        door_names=frozenset(),
     )
     assert agent.name == "flag-agent", "flag should override config"
     assert env.name == "flag-env", "flag should override config"
@@ -194,6 +195,7 @@ async def test_resolve_falls_back_to_tenant_system(
         defaults_root=tmp_path,
         default=DeploymentDefault(),
         cache=new_resolver_cache(),
+        door_names=frozenset(),
     )
     assert agent.name == "sys-agent", "should fall back to tenant_system config"
     assert env.name == "sys-env", "should fall back to tenant_system config"
@@ -294,6 +296,7 @@ async def test_resolve_ignores_user_scope_and_falls_to_tenant_system(
         defaults_root=tmp_path,
         default=DeploymentDefault(),
         cache=new_resolver_cache(),
+        door_names=frozenset(),
     )
     assert agent.name == "sys-agent", "user scope is retired; tenant_system applies"
     assert env.name == "sys-env", "user scope is retired; tenant_system applies"
@@ -319,6 +322,7 @@ async def test_resolve_raises_when_no_agent_configured(
             defaults_root=tmp_path,
             default=DeploymentDefault(),
             cache=new_resolver_cache(),
+            door_names=frozenset(),
         )
     assert exc_info.value.kind == "no_default_agent"
 
@@ -348,5 +352,6 @@ async def test_resolve_raises_when_agent_not_found(
             defaults_root=tmp_path,
             default=DeploymentDefault(),
             cache=new_resolver_cache(),
+            door_names=frozenset(),
         )
     assert exc_info.value.kind == "agent_not_found"

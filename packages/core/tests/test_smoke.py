@@ -51,7 +51,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_unknown_error import (
 )
 from daimon.core.errors import TurnError
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.ma_resolver import MAResolverMissError, new_resolver_cache
 from daimon.core.smoke import SMOKE_MODEL, SMOKE_TOPUP_USD, SmokeCheckError, run_smoke_check
 from daimon.core.stores import accounts as accounts_store
 from daimon.core.stores import tenant_ledger, usage_events
@@ -75,6 +75,7 @@ _run_smoke_check = partial(
     environment_tag="default",
     markup=Decimal("1.0"),
     tool_safety=OPEN_TOOL_SAFETY,
+    door_names=frozenset(),
 )
 
 
@@ -515,11 +516,33 @@ async def test_run_smoke_check_recreates_agent_when_ma_agent_missing(
         markup=Decimal("1.0"),
         on_stage=lambda msg: None,
         tool_safety=OPEN_TOOL_SAFETY,
+        door_names=frozenset(),
     )
 
     assert second.tail == "done", "second run must still complete successfully"
     assert len(workspace.agent_create_calls) >= 1, (
         "self-heal must issue at least one agent create request via the apply_callable branch"
+    )
+    del workspace.agents[second.agent_id]
+    workspace.agent_create_calls.clear()
+    (tmp_path / "agents" / "daimon.yaml").write_text(
+        f"name: daimon\nmodel: {_MODEL_ID}\n"
+        "tools:\n  - type: mcp_toolset\n    mcp_server_name: orchard-ledger\n"
+        "mcp_servers:\n  - type: url\n    name: orchard-ledger\n"
+        "    url: https://unrelated.example/mcp\n"
+    )
+    with pytest.raises(MAResolverMissError):
+        await _run_smoke_check(
+            session_factory=db_session_factory,
+            anthropic=_build_happy_client(workspace, session_id="ses_self_heal_3"),
+            defaults_root=tmp_path,
+            resolver_cache=new_resolver_cache(),
+            topup_key="self-heal",
+            on_stage=lambda msg: None,
+            door_names=frozenset({"orchard-ledger"}),
+        )
+    assert all(call["name"] != "daimon" for call in workspace.agent_create_calls), (
+        "a resolver miss cannot create the agent with the reserved connection"
     )
     turn_io_used.assert_ran()
 

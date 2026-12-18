@@ -403,6 +403,7 @@ class TeamsCredentialRequests:
                 agent=agent,
                 app_root_url=root,
                 now=now,
+                door_names=self._runtime.settings.mcp_identity.door_names,
                 location_verified=True,
             )
         except FormPinRefused as refused:
