@@ -123,7 +123,9 @@ Tightening access replaces an idle writable session. An active session refuses
 the restricted turn instead. The replacement skips the old session's checkpoint
 and uncommitted workspace files, and history supplies the new turn's context.
 An isolated agent-chat session started from an uploaded bundle mounts no
-vault, keys, memory or repo.
+vault, keys, memory or repo. For an agent that is not on Claude, Daimon keeps
+the bundle itself and the conversation carries it as a file in the agent's
+uploads folder, up to 10 MiB.
 
 People manage their own store in chat:
 

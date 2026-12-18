@@ -5,3 +5,6 @@
   them as on Claude: free, and with no person recorded.
   OpenAI agents stay refused there, as their sandbox can't run unwatched. Hub
   admins can also read members' channel threads with such an agent.
+  A report bundle uploaded for such an agent is kept by Daimon until it
+  expires and arrives in the conversation as a file in the agent's uploads
+  folder, up to 10 MiB.

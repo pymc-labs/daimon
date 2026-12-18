@@ -55,6 +55,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as dt
+import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
@@ -165,6 +166,7 @@ from daimon.core.session_snapshot import (
     canonical_json,
 )
 from daimon.core.sessions import create_isolated_session, create_session
+from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import session_settle_state
 from daimon.core.stores.github_access import list_live_grant_repositories
 from daimon.core.stores.github_issued_tokens import touch_unmapped_app_session
@@ -923,8 +925,6 @@ async def _start_turn_impl(
     require_outside_chat_turn(auth)
     ma_agent = await _resolve_ma_agent(runtime, auth)
     if await _provider_chat.runs_elsewhere(runtime, auth, ma_agent.id):
-        if bundle is not None:
-            raise ToolError(_BUNDLE_ELSEWHERE_MSG)
         return await _start_chat(
             runtime,
             auth,
@@ -932,6 +932,7 @@ async def _start_turn_impl(
             message,
             recheck=recheck,
             personal_memory=personal_memory,
+            bundle_id=None if bundle is None else await _held_bundle(runtime, auth, bundle),
         )
     billing_exempt: ExemptReason | None = (
         "mcp-internal-caller" if auth.platform_user_id is None else None
@@ -955,21 +956,7 @@ async def _start_turn_impl(
     if bundle is not None:
         if not is_isolated:
             raise ToolError("bundle requires an isolated agent")
-        if runtime.settings.mcp.jwt_secret is None:
-            raise ToolError("bundle upload is not set up")
-        claims = (
-            bundle_handle.verify(
-                runtime.settings.mcp.jwt_secret.get_secret_value(),
-                bundle,
-                tenant_id=auth.tenant_id,
-                agent_id=auth.agent_id,
-                now=dt.datetime.now(dt.UTC),
-            )
-            if auth.agent_id is not None
-            else None
-        )
-        if claims is None:
-            raise ToolError("bundle not found")
+        claims = _bundle_claims(runtime, auth, bundle)
         try:
             await retrieve_file_metadata(runtime.client, claims.file_id, scope=mcp_scope(auth))
         except anthropic.NotFoundError as err:
@@ -2153,10 +2140,6 @@ async def _ask_impl(
         await feed.close()
 
 
-_BUNDLE_ELSEWHERE_MSG = (
-    "This agent runs on another provider, where a bundle can't be attached. "
-    "Start without one. Nothing was started."
-)
 _REFUSED: dict[str, str] = {
     "not_found": _provider_chat.NOT_FOUND,
     "archived": "This conversation is archived.",
@@ -2182,8 +2165,10 @@ async def _start_chat(
     *,
     recheck: Callable[[], Awaitable[None]] | None,
     personal_memory: bool,
+    bundle_id: uuid.UUID | None,
 ) -> dict[str, str]:
-    """Open a conversation on the agent's provider, kept under the key's channel seal."""
+    """Open a conversation on the agent's provider, kept under the key's channel seal and
+    carrying the report bundle Daimon keeps for it, if any."""
     if recheck is not None:
         await recheck()
     chat_caller = _provider_chat.caller(auth)
@@ -2194,10 +2179,53 @@ async def _start_chat(
             message=message,
             personal_memory=personal_memory,
             seal=await _bound_seal(runtime, auth),
+            bundle_id=bundle_id,
         )
     except AdmissionDenied as denied:
         raise ToolError(_denied_text(denied, "Nothing was started.")) from None
     return _provider_chat.started(row)
+
+
+def _bundle_claims(
+    runtime: McpRuntime, auth: AuthIdentity, bundle: str
+) -> bundle_handle.BundleHandleClaims:
+    """What a bundle handle vouches for, refused as one 'not found' whatever failed."""
+    secret = runtime.settings.mcp.jwt_secret
+    if secret is None:
+        raise ToolError("bundle upload is not set up")
+    claims = (
+        bundle_handle.verify(
+            secret.get_secret_value(),
+            bundle,
+            tenant_id=auth.tenant_id,
+            agent_id=auth.agent_id,
+            now=dt.datetime.now(dt.UTC),
+        )
+        if auth.agent_id is not None
+        else None
+    )
+    if claims is None:
+        raise ToolError("bundle not found")
+    return claims
+
+
+async def _held_bundle(runtime: McpRuntime, auth: AuthIdentity, bundle: str) -> uuid.UUID:
+    """The id of the bundle Daimon keeps for this agent, checked as a Claude bundle is."""
+    claims = _bundle_claims(runtime, auth, bundle)
+    held_id = bundle_handle.held_bundle_id(claims.file_id)
+    if held_id is not None:
+        async with runtime.session_factory() as db:
+            held = await conversations.get_bundle(
+                db,
+                tenant_id=auth.tenant_id,
+                agent_id=str(auth.agent_id),
+                bundle_id=held_id,
+                now=dt.datetime.now(dt.UTC),
+            )
+        if held is not None:
+            return held_id
+    # One that was uploaded for Claude cannot ride here either: uploading it again keeps it.
+    raise ToolError("bundle expired; re-upload")
 
 
 async def _continue_chat(

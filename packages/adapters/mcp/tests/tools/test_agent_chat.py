@@ -92,6 +92,7 @@ from daimon.core.outside_access import KEEP_GITHUB
 from daimon.core.pricing import MODEL_PRICING, cost_of
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ResolvedConfig
 from daimon.core.stores import agent_backends, github_access, github_app_installations, mux_state
+from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.github_links import save_verified_link
@@ -4301,9 +4302,10 @@ async def _chat_world(
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     outputs: SessionOutputs | None = None,
+    files: list[bytes] | None = None,
 ) -> tuple[McpRuntime, AuthIdentity, dict[str, list[Event]]]:
     """A self-hosted agent, its member's identity and the journal its turns read; each
-    turn leaves `outputs` in its session."""
+    turn leaves `outputs` in its session and adds the files it carries to `files`."""
     async with db_session_factory.begin() as db:
         account = await make_account(db)
         agent_uuid = derive_agent_uuid(tenant_id=account.tenant_id, ma_agent_id=_MA_AGENT_ID)
@@ -4341,6 +4343,8 @@ async def _chat_world(
 
     async def drive(deps: Any, request: Any) -> TurnState:
         await request.on_session("session-1")
+        if files is not None:
+            files.extend([await f.read() for f in request.files])
         await request.on_outputs(outputs)
         return TurnState()
 
@@ -4423,6 +4427,49 @@ async def test_a_chat_handle_serves_every_tool_on_the_agents_provider(
     assert archived["archived"] == "true", "the conversation is archived"
     with pytest.raises(ToolError, match="This conversation is archived."):
         await _continue_turn_impl(runtime, auth, handle, "again")
+
+
+async def test_a_report_bundle_rides_into_a_conversation_on_the_agents_provider(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    carried: list[bytes] = []
+    runtime, auth, _ = await _chat_world(db_session_factory, monkeypatch, files=carried)
+    runtime.settings.mcp.jwt_secret = SecretStr(_BUNDLE_SECRET)
+    engine = runtime.agent_chats
+    assert engine is not None and auth.agent_id is not None, "the world installs an engine"
+    now = dt.datetime.now(dt.UTC)
+    async with db_session_factory.begin() as db:
+        kept = [
+            await conversations.put_bundle(
+                db,
+                tenant_id=auth.tenant_id,
+                agent_id=str(auth.agent_id),
+                sha256="a" * 64,
+                content=content,
+                expires_at=now + dt.timedelta(days=days),
+            )
+            for content, days in ((b"\x1f\x8bkept", 1), (b"old", -1))
+        ]
+    handles = [
+        _mint_bundle(file_id=f"held_{row.id}", tenant_id=auth.tenant_id, agent_id=auth.agent_id)
+        for row in kept
+    ]
+    await _start_turn_impl(runtime, auth, "read it", handles[0])
+    await engine.wait()
+    assert carried == [b"\x1f\x8bkept"], "the bundle Daimon keeps rides into the conversation"
+    for handle, refusal in (
+        (handles[1], "bundle expired; re-upload"),
+        (
+            _mint_bundle(
+                file_id="file_bundle_001", tenant_id=auth.tenant_id, agent_id=auth.agent_id
+            ),
+            "bundle expired",
+        ),
+        (_mint_bundle(file_id=f"held_{kept[0].id}"), "bundle not found"),
+    ):
+        with pytest.raises(ToolError, match=refusal):
+            await _start_turn_impl(runtime, auth, "read it", handle)
+    assert carried == [b"\x1f\x8bkept"], "a refused handle starts nothing"
 
 
 async def test_a_chat_reply_brings_its_charts_as_a_claude_sessions_does(
