@@ -45,6 +45,7 @@ from daimon.core.channel_backend import (
     backend_refusal_causes,
     channel_ref,
     current_backend,
+    revision_selection,
 )
 from daimon.core.constants import AGENT_SKILL_CAP, LOADABLE_SKILL_CAP
 from daimon.core.defaults.ma_index import (
@@ -65,13 +66,14 @@ from daimon.core.features.model_input import agent_toolset
 from daimon.core.features.registry import DYNAMIC, WORKSPACE_SKILLS
 from daimon.core.features.session_identity import IDENTITY_RESOLVE_KEYS, SessionIdentity
 from daimon.core.features.snapshot import FeaturePlace, resolve_features
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache, list_skills_lenient_cached
 from daimon.core.permissions import agent_permissions, ruled_agents
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.session_snapshot import MaSkill, session_skills
 from daimon.core.skill_loading import agent_reaches_loader, place_reaches_loader
 from daimon.core.specs import SkillRef
-from daimon.core.stores import mux_state
+from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.channel_changes import record_change
 from daimon.core.stores.channel_skills import add_channel_skill, list_channel_skills
@@ -80,6 +82,7 @@ from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.user_skills import list_user_skills_for_tenant
+from mux.contracts.config import ConfigRevision
 from mux.contracts.ids import Provider, Scope
 from mux.errors import ScopeViolation
 from mux.profiles import MANAGED_AGENTS, neutral_catalog_profile_for
@@ -556,8 +559,11 @@ async def channel_skill_leaves(
 ) -> SkillLeaves | None:
     """Which skills a conversation in `channel_id` would leave to the loader, None when none:
     something in its identity is Dynamic there, on the backend the agent runs on, and a
-    conversation there reaches the loader (`place_reaches_loader`). An add cannot know who
-    will talk there, so it assumes a person's own conversation: a shared thread, a routine
+    conversation there reaches the loader (`place_reaches_loader`; off Claude also
+    `template_reaches_loader`, as the turn's split reads it). An add cannot know who will
+    talk there, so it assumes a person's own conversation on the agent's own choice of
+    backend: a person no runtime row names by account, no conversation's own model choice,
+    and, on OpenAI, the hosted environment a first turn sets up. A shared thread, a routine
     or a workflow step attaches them as On, and `fit_attached` and its notice cover that."""
     if agent is None or not agent_reaches_loader(agent):
         return None
@@ -580,10 +586,27 @@ async def channel_skill_leaves(
             session, tenant_id=tenant_id, agent_id=agent.id, agent_name=agent.name
         )
     )
-    # Off Claude a conversation loads only on the template copy its turn's deployment selects
-    # (`HostedBackend.reaches_loader`), which needs a turn: an add attaches them all as On.
     if backend is not None and backend != MANAGED_AGENTS.provider:
-        return None
+        # Imported here: `daimon.core.turn` imports this module.
+        from daimon.core.turn.runtime_defaults import capture_template_rows
+        from daimon.core.turn.runtime_manifest import RuntimePlace, template_reaches_loader
+
+        if pinned is None:
+            setting = await agent_backends.current(
+                session, tenant_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
+            )
+            selection = revision_selection(setting)
+            revision = None if selection is None else ConfigRevision.create(place, 1, selection)
+            runtime = RuntimePlace.agent_own(tenant_id, agent)
+        else:
+            revision, runtime = pinned, RuntimePlace(str(tenant_id), None, None)
+        project = settings.channel_openai_project if settings is not None else None
+        if revision is None or not template_reaches_loader(
+            revision,
+            runtime,
+            lambda: capture_template_rows(str(tenant_id), openai_project=project),
+        ):
+            return None
     features = await resolve_features(
         cast("Sessions", same),
         settings,

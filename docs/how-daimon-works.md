@@ -84,10 +84,10 @@ routine, a workflow step, a shared thread or a self-hosted agent. So does a pinn
 or OpenAI agent, or one on a channel's own deployment. An agent whose Daimon tools are
 picked one by one, or ruled out, runs it as On too.
 
-A conversation attaches at most 50 skills. Dynamic ones take no slot, so a channel with a
-Claude agent can add up to 200. A conversation that can't load skills attaches the first 50,
-and a Claude, Gemini or OpenAI agent is told which it left out. An agent's own skills stay
-at 50.
+A conversation attaches at most 50 skills. Dynamic ones take no slot, so a channel whose
+conversations load them can add up to 200. A conversation that can't load skills attaches
+the first 50, and a Claude, Gemini or OpenAI agent is told which it left out. An agent's
+own skills stay at 50.
 
 See [Defaults](defaults.md#skills), [GitHub](github.md) and
 [MCP servers](mcp-servers.md#add-a-skill-a-server-serves).

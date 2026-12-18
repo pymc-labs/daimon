@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import itertools
+import json
 import uuid
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 import pytest
@@ -48,11 +50,16 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
     tenant_scoped_display_title,
 )
+from daimon.core.features.model_input import agent_toolset
 from daimon.core.features.registry import DYNAMIC
-from daimon.core.features.session_identity import SessionIdentity
+from daimon.core.features.session_identity import IDENTITY_RESOLVE_KEYS, SessionIdentity
+from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot, resolve_features
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import ResolverCache
+from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.session_snapshot import MaSkill
 from daimon.core.specs import SkillRef
+from daimon.core.stores import agent_backends
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.channel_changes import list_changes
 from daimon.core.stores.channel_skills import (
@@ -60,20 +67,23 @@ from daimon.core.stores.channel_skills import (
     list_channel_skills,
     remove_channel_skill,
 )
-from daimon.core.stores.domain import ChannelSkillRow, FeatureTarget
+from daimon.core.stores.domain import ChannelSkillRow, FeatureTarget, TenantRow
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.turn.runtime_defaults import capture_template_rows
+from daimon.core.turn.runtimes import hosted_profiles
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
 from daimon.testing.settings_mock import bare_settings
-from mux.contracts.config import BackendConfig
-from mux.contracts.ids import PROVIDERS
-from mux.profiles import backend_selection
+from mux.contracts.config import BackendConfig, ConfigRevision
+from mux.contracts.ids import PROVIDERS, Provider
+from mux.profiles import backend_selection, get_profile
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from pydantic import HttpUrl, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
 
 if TYPE_CHECKING:
+    from daimon.core.features.snapshot import Sessions
     from daimon.core.turn.admission import Admission
 
 _choose_channel_skill = partial(
@@ -798,9 +808,202 @@ async def test_a_channel_with_dynamic_skills_takes_more_than_fifty_when_the_agen
             place,
             BackendConfig(backend=backend, profile=selected.profile, model=selected.model),
         )
-        assert await choose(loads, 60) == "too_many", f"{backend}: no turn to read, so On"
+        assert await choose(loads, 60) == "too_many", f"{backend}: a pinned deployment, as On"
         await clear_channel_backend(db_session, place)
         assert not isinstance(await choose(loads, 60), str), "a cleared pin runs on Claude again"
+
+
+_LOADS_ON_ITS_OWN_TEMPLATE = {"gemini": True, "openai": True, "selfhosted": False}
+"""Whether a person's own conversation on an agent switched to each backend loads channel
+skills: Gemini's and OpenAI's default template mounts Daimon's tools; self-hosted has none."""
+
+
+async def _switch(
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tenant_id: uuid.UUID, backend: str
+) -> None:
+    """The agent `shared` switched to `backend`'s default, served by the deployment's key."""
+    selected = backend_selection(cast("Provider", backend))
+    await agent_backends.put_revision(
+        session,
+        tenant_id=tenant_id,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent(name="shared").id),
+        local=1,
+        backend=cast("Provider", backend),
+        model=selected.model,
+        profile=selected.profile,
+        digest=backend,
+        previous_local=None,
+        agent_name="shared",
+        preview_digest=backend,
+        # A self-hosted agent runs on a registered harness environment.
+        environment="sh_env_test" if backend == "selfhosted" else None,
+    )
+    if backend in DEFAULT_KEY_ENV:
+        monkeypatch.setenv(DEFAULT_KEY_ENV[backend], "key")
+    monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", raising=False)
+
+
+def _template_without_tools(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, tenant_id: uuid.UUID
+) -> None:
+    """An operator's runtime file whose agent templates leave out Daimon's tools."""
+    rows = capture_template_rows(str(tenant_id), openai_project=None)
+    bare = [{k: v for k, v in row.items() if k != "template_capabilities"} for row in rows]
+    (tmp_path / "runtime.json").write_text(json.dumps(bare))
+    monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(tmp_path / "runtime.json"))
+
+
+@pytest.mark.parametrize("backend", sorted(_LOADS_ON_ITS_OWN_TEMPLATE))
+async def test_an_agent_switched_off_claude_takes_up_to_200_on_its_own_template(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str
+) -> None:
+    """An agent on Gemini or OpenAI's default template leaves a channel's Dynamic skills to
+    the loader, as on Claude; a template without Daimon's tools, channel skills On, a pinned
+    deployment and self-hosted attach them, at 50."""
+    tenant = await make_tenant(db_session)
+    title = tenant_scoped_display_title(tenant_id=tenant.id, name="pdf-tools")
+    client = _client([_skill("skill_lib", title)])
+    loads = ma_agent(
+        name="shared",
+        mcp_servers=[{"type": "url", "name": "daimon-mcp", "url": "https://mcp.example/mcp"}],
+    )
+    rows = [_row(f"skill_{i}", f"s{i}") for i in range(LOADABLE_SKILL_CAP)]
+    await _switch(db_session, monkeypatch, tenant.id, backend)
+
+    async def choose(count: int) -> ChannelSkillChoice | str:
+        return await _choose_channel_skill(
+            db_session,
+            client,
+            tenant_id=tenant.id,
+            skill="pdf-tools",
+            agent=loads,
+            current=rows[:count],
+            platform_skills={},
+            settings=_SERVED,
+        )
+
+    async def channel_skills(value: str) -> None:
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("channel", channel_id="C1"),
+            key="channel_skills",
+            value=value,
+            set_by=None,
+            surface="chat",
+        )
+
+    assert await choose(60) == "too_many", "nothing at Dynamic: the same 50 as ever"
+    await channel_skills(DYNAMIC)
+    if not _LOADS_ON_ITS_OWN_TEMPLATE[backend]:
+        assert await choose(60) == "too_many", f"{backend}: no loader, so On"
+        return
+    assert not isinstance(await choose(60), str), f"{backend}: past 50"
+    assert not isinstance(await choose(LOADABLE_SKILL_CAP - 1), str), "the 200th"
+    assert await choose(LOADABLE_SKILL_CAP) == "too_many_loadable", "the 201st"
+    _template_without_tools(monkeypatch, tmp_path, tenant.id)
+    assert await choose(60) == "too_many", "a template without Daimon's tools: On"
+    monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE")
+    place = channel_ref(tenant.id, "slack", "C1")
+    selected = backend_selection(cast("Provider", backend))
+    pin = BackendConfig(backend=selected.backend, profile=selected.profile, model=selected.model)
+    await set_channel_backend(db_session, place, pin)
+    assert await choose(60) == "too_many", "the channel's own deployment: On"
+    await clear_channel_backend(db_session, place)
+    await channel_skills("on")
+    assert await choose(60) == "too_many", "channel skills On"
+
+
+async def test_the_add_and_the_turns_split_agree_on_every_hosted_backend(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """For one place, `channel_skill_leaves` leaves skills to the loader exactly where the
+    turn's split (`session_channel_skills`) does for a person's own conversation there, on
+    each hosted backend (`hosted_profiles`): its own template, one without Daimon's tools,
+    and the channel's pin."""
+    from daimon.core.turn.session_skills import session_channel_skills
+
+    agent = ma_agent(
+        name="shared",
+        mcp_servers=[{"type": "url", "name": "daimon-mcp", "url": "https://mcp.example/mcp"}],
+    )
+
+    @asynccontextmanager
+    async def same() -> AsyncIterator[AsyncSession]:
+        yield db_session
+
+    for profile in hosted_profiles():
+        backend = get_profile(profile).provider
+        tenant = await make_tenant(db_session)
+        await _switch(db_session, monkeypatch, tenant.id, backend)
+        await set_feature_value(
+            db_session,
+            tenant_id=tenant.id,
+            target=FeatureTarget("channel", channel_id="C1"),
+            key="channel_skills",
+            value=DYNAMIC,
+            set_by=None,
+            surface="chat",
+        )
+        features = await resolve_features(
+            cast("Sessions", same),
+            _SERVED,
+            FeaturePlace.of(tenant.id, "slack", "C1", agent_id=agent.id, backend=backend),
+            keys=IDENTITY_RESOLVE_KEYS,
+        )
+        place = channel_ref(tenant.id, "slack", "C1")
+        selected = backend_selection(backend)
+
+        async def agree(
+            case: str,
+            revision: ConfigRevision,
+            origin: str,
+            tenant: TenantRow = tenant,
+            features: FeatureSnapshot = features,
+            profile: str = profile,
+        ) -> None:
+            add = await channel_skill_leaves(
+                db_session,
+                _SERVED,
+                tenant_id=tenant.id,
+                platform="slack",
+                channel_id="C1",
+                agent=agent,
+            )
+            admission = SimpleNamespace(
+                identity=SessionIdentity.of(features),
+                recorded_identity=None,
+                shared_owner=None,
+                account_id=uuid.uuid4(),
+                agent=agent,
+                toolset=agent_toolset(features, agent),
+                daimon_rule_tools=frozenset[str](),
+                backend_revision=revision,
+                backend_revision_origin=origin,
+                channel_skills=(_NEW,),
+                skills_left_out=(),
+                platform_skill_ids=frozenset[str](),
+            )
+            request = SimpleNamespace(
+                admission=admission,
+                deps=SimpleNamespace(mcp=_SERVED.mcp, openai_project=None),
+                scope=SimpleNamespace(tenant_id=str(tenant.id), account_id="account"),
+                tenant_id=tenant.id,
+                openai_environment_id="env_1",
+                reuse_existing=True,
+                transfer=None,
+            )
+            turn = bool(session_channel_skills(cast(Any, request)).loadable)
+            assert (add is not None) == turn, f"{profile}, {case}: add {add}, turn {turn}"
+
+        own = ConfigRevision.create(place, 1, selected)
+        await agree("its own template", own, "agent")
+        _template_without_tools(monkeypatch, tmp_path, tenant.id)
+        await agree("a template without Daimon's tools", own, "agent")
+        monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE")
+        pin = BackendConfig(backend=backend, profile=selected.profile, model=selected.model)
+        pinned = await set_channel_backend(db_session, place, pin)
+        await agree("the channel's pin", pinned, "channel")
 
 
 async def test_the_add_check_leaves_skills_to_the_loader_when_anything_is_dynamic(
