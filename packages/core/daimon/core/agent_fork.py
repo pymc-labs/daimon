@@ -27,6 +27,7 @@ from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
     BetaManagedAgentsURLMCPServerParams,
 )
 from daimon.core import agent_lifecycle
+from daimon.core._models import AgentHelper
 from daimon.core.agent_guidance import apply_credential_guidance, has_new_own_tools_in
 from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_ownership import record_agent_creator
@@ -575,6 +576,11 @@ async def awaits_its_switch(
         or stamp.get(MA_METADATA_KEY_FORKED_FROM) != responder_ma_agent_id
         or stamp.get(MA_METADATA_KEY_FORKED_IN) != forked_in(platform, parent_channel_id, thread_id)
     ):
+        return False
+    # A copy on the responder's old helper list works alongside it. Goes with the
+    # `agent_helpers` table.
+    listed = await session.get(AgentHelper, (tenant_id, responder_ma_agent_id, copy_ma_agent_id))
+    if listed is not None:
         return False
     if platform is not None and parent_channel_id is not None and thread_id is not None:
         handed = await thread_agent_bindings.get_binding(
