@@ -969,6 +969,27 @@ async def test_a_backend_set_under_the_agents_name_alone_runs_and_adds_as_claude
     assert not isinstance(chosen, str), f"{backend} by name only: Claude's loader, past 50"
 
 
+def _pinned_to_agent(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    tenant_id: uuid.UUID,
+    agent: BetaManagedAgentsAgent,
+) -> None:
+    """An operator's runtime file holding only rows pinned to `agent`'s own native copy."""
+    rows = capture_template_rows(str(tenant_id), openai_project=None)
+    drop = {"template_capabilities", "root_materialization"}
+    pinned = [
+        {
+            **{k: v for k, v in row.items() if k not in drop},
+            "source_agent_id": str(derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)),
+            "source_agent_version": agent.version,
+        }
+        for row in rows
+    ]
+    (tmp_path / "runtime.json").write_text(json.dumps(pinned))
+    monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(tmp_path / "runtime.json"))
+
+
 @pytest.mark.parametrize("key", ["channel_skills", "agent_skills"])
 async def test_the_add_and_the_turns_split_agree_on_every_hosted_backend(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, key: str
@@ -976,7 +997,8 @@ async def test_the_add_and_the_turns_split_agree_on_every_hosted_backend(
     """For one place, `channel_skill_leaves` leaves skills to the loader exactly where the
     turn's split (`session_channel_skills`) does for a person's own conversation there, on
     each hosted backend (`hosted_profiles`): its own template, one without Daimon's tools,
-    and the channel's pin; with the channel's or the agent's own skills at Dynamic."""
+    an operator's row pinned to the agent, and the channel's pin or own deployment; with the
+    channel's or the agent's own skills at Dynamic."""
     from daimon.core.turn.session_skills import session_channel_skills
 
     agent = ma_agent(
@@ -1057,6 +1079,8 @@ async def test_the_add_and_the_turns_split_agree_on_every_hosted_backend(
         await agree("its own template", own, "agent")
         _template_without_tools(monkeypatch, tmp_path, tenant.id)
         await agree("a template without Daimon's tools", own, "agent")
+        _pinned_to_agent(monkeypatch, tmp_path, tenant.id, agent)
+        await agree("an operator's row pinned to the agent", own, "agent")
         monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE")
         pin = BackendConfig(backend=backend, profile=selected.profile, model=selected.model)
         pinned = await set_channel_backend(db_session, place, pin)

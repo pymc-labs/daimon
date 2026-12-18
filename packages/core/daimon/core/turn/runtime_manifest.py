@@ -2490,8 +2490,11 @@ def template_reaches_loader(
 ) -> bool:
     """Whether a conversation on `revision` for `place` can call the skill loader off Claude:
     its backend serves one (`HostedBackend.reaches_loader`) and its row is the agent's own
-    template, which mounts Daimon's tools under the turn's credential. A pinned or channel's
-    own deployment lists its tools by name or is no caller's. A row its plan type refuses
+    template, which mounts Daimon's tools under the turn's credential. A row an operator
+    pinned to the agent attaches the exact skills its own native agent holds
+    (`SourceCapabilities.skills`), so none can be left off. A channel's pin or own
+    deployment runs the row's fixed agent, with no Daimon tools under a caller's
+    credential (`load_gemini_deployment`, `OpenAIDeployment`). A row its plan type refuses
     refuses the turn itself (`select_runtime_manifest`)."""
     from daimon.core.turn.runtimes import hosted_backend
 

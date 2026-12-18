@@ -75,8 +75,14 @@ REACH: Mapping[str, str] = {
     "a workflow step": "its step decides each call by its own tool list (`step_refusal`)",
     "a shared thread": "its conversation carries no caller's credential (`loader_reaches`)",
     "an agent with Daimon tools picked or ruled": "the loader may be off its list",
-    "a pinned or channel's own deployment": (
-        "its credential lists its tools by name or is no caller's (`template_reaches_loader`)"
+    "an operator's deployment pinned to the agent": (
+        "it must attach exactly the skills its native agent holds (`SourceCapabilities.skills`, "
+        "`GeminiPlan.skill_ids`, `OpenAIDeployment` exact skills), so none can be left off"
+    ),
+    "a channel's pin or own deployment": (
+        "it runs the row's fixed agent with no Daimon tools under a caller's credential "
+        "(`load_gemini_deployment` refuses source capabilities off an agent's own choice; "
+        "an OpenAI fixed deployment's credential needs them)"
     ),
 }
 """Conversations on a loading backend that cannot call the loader, so attach as On."""
@@ -254,10 +260,11 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str, profile: str
 ) -> None:
     """`session_channel_skills`, the one split every provider path reads: an agent's own
-    template copy leaves Dynamic skills to the loader and its own skills Off out; a pinned or
-    channel's own deployment and a workflow step attach Dynamic as On, and a deployment that
-    is not the agent's template keeps the agent's own skills On."""
+    template copy leaves Dynamic skills to the loader and its own skills Off out; a row pinned
+    to the agent, a channel's own deployment and a workflow step attach Dynamic as On
+    (`REACH`), and a deployment that is not the agent's template keeps its own skills On."""
     from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+    from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.provider_keys import DEFAULT_KEY_ENV
     from daimon.core.turn.runtime_defaults import capture_template_rows
     from daimon.core.turn.session_skills import session_channel_skills
@@ -309,12 +316,20 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
     assert agents("agent") == (((_CHANNEL,), (own,), []), out), "and leaves the agent's"
     assert split("channel") == on, "a channel's own deployment: On"
     assert agents("channel") == (on, on), "the agent's own skills run as On there"
-    # An operator's template without Daimon's tools, as a pinned deployment lists them by name.
     rows = capture_template_rows(str(tenant), openai_project=None)
     bare = [{k: v for k, v in r.items() if k != "template_capabilities"} for r in rows]
     (tmp_path / "runtime.json").write_text(json.dumps(bare))
     monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(tmp_path / "runtime.json"))
     assert split("agent") == on, "a template without Daimon's tools: On"
+    assert agents("agent") == (on, on), "the agent's own skills too"
+    drop = {"template_capabilities", "root_materialization"}
+    source = {
+        "source_agent_id": str(derive_agent_uuid(tenant_id=tenant, ma_agent_id="a")),
+        "source_agent_version": ma_agent(id="a").version,
+    }
+    pinned = [{**{k: v for k, v in r.items() if k not in drop}, **source} for r in rows]
+    (tmp_path / "runtime.json").write_text(json.dumps(pinned))
+    assert split("agent") == on, "a row pinned to the agent holds exact skills: On"
     assert agents("agent") == (on, on), "the agent's own skills too"
     monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE")
     step = current_intake_execution.set(WorkflowExecution(uuid.uuid4(), uuid.uuid4()))
