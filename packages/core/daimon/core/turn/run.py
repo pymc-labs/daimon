@@ -1223,8 +1223,9 @@ async def _keep_recovery_notice(
 ) -> SendClaim | None:
     """Keep a recovery replacement's skill notice until its send claims it, as for a new session.
 
-    The loss framing is not kept: it is told only by the recovery send. None when the
-    notice could not be kept, so the send goes unclaimed and the turn is not blocked.
+    The loss framing is not kept: it is told only by the recovery send, which keeps it when
+    another turn claimed the notice first. None when the notice could not be kept, so the
+    send goes unclaimed and the turn is not blocked.
     """
     try:
         async with deps.sessionmaker.begin() as db:
@@ -1239,7 +1240,8 @@ async def _keep_recovery_notice(
     except SQLAlchemyError as error:
         log.warning("turn.carry_over_keep_failed", error=type(error).__name__)
         return None
-    return _claim_carry_over(deps, session_id, notice, tenant_id=tenant_id)
+    claim = _claim_carry_over(deps, session_id, notice, tenant_id=tenant_id)
+    return replace(claim, system_blocks=False)
 
 
 async def _restore_handoff_summary(

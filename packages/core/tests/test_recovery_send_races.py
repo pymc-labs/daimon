@@ -3,10 +3,14 @@
 from dataclasses import replace
 
 import pytest
+from daimon.core import handoff_context
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Surface, build_agent_ref, build_subject, build_turn_place
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.pending_carry_overs import get_pending_carry_over
+from daimon.core.stores.pending_carry_overs import (
+    delete_pending_carry_over,
+    get_pending_carry_over,
+)
 from daimon.core.stores.thread_sessions import get_thread_session_by_id
 from daimon.core.turn import prepare as prep_mod
 from daimon.core.turn import run as run_module
@@ -342,6 +346,35 @@ async def test_a_recovery_that_sends_claims_its_notice(
         kept = await get_pending_carry_over(db, tenant_id=tenant.id, session_id="sess_1")
     assert kept is None, "the send claimed the kept notice"
     assert await _next_turn(deps, prepared, tenant.id, batches) == "again", "no repeat"
+
+
+async def test_a_recovery_whose_notice_another_turn_claims_still_tells_the_loss(
+    db_session, db_committing_engine, with_notice, monkeypatch
+):
+    """Another turn on the replacement sends the kept notice first: the recovery send leaves
+    the notice out, so it is told once, and still says the conversation's context was lost."""
+    tenant, factory, deps, prepared, _, batches = await _dead_session_turn(
+        db_session, db_committing_engine, thread_id="thread-3", vault=False
+    )
+    keep = run_module._keep_recovery_notice  # pyright: ignore[reportPrivateUsage]
+
+    async def claimed_first(*args, **kwargs):
+        claim = await keep(*args, **kwargs)
+        async with factory.begin() as db:
+            await delete_pending_carry_over(db, tenant_id=tenant.id, session_id="sess_1")
+        return claim
+
+    monkeypatch.setattr(run_module, "_keep_recovery_notice", claimed_first)
+    # A model that takes Daimon's words as a system message: the loss framing rides one.
+    monkeypatch.setattr(handoff_context, "supports_system_message", lambda _model: True)
+    outcome = await run_prepared(deps, prepared, tenant_id=tenant.id, thread_id="thread-3")
+    assert outcome.recovered and outcome.state.error is None
+    (text,) = _texts(batches, "sess_1")
+    assert _NOTICE not in text, "the other turn told the notice"
+    (events,) = [events for sid, events in batches if sid == "sess_1"]
+    assert [e["type"] for e in events] == ["user.message", "system.message"], (
+        "the loss framing is still sent"
+    )
 
 
 async def test_a_recovery_without_a_skill_notice_writes_no_carry_over(
