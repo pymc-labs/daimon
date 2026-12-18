@@ -638,12 +638,7 @@ class WebTurns:
             await lifecycle.finish("done", card=failed())
         else:
             used_tools = any(isinstance(b, ToolUseBlock) for b in outcome.state.content)
-            revision = admission.backend_revision
-            if (
-                used_tools
-                and outcome.outputs is not None
-                and (revision is None or revision.backend != "selfhosted")
-            ):
+            if used_tools and outcome.outputs is not None:
                 lifecycle.files = await self._outputs(outcome.outputs, tenant_id, thread.person_id)
             async with self.sessionmaker() as session:
                 published = await artifact_store.published_in(

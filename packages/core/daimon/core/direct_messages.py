@@ -139,7 +139,7 @@ class DirectMessageReply:
     """Text and the exact agent authority used for this private model turn.
 
     ``outputs`` is the session whose saved files the adapter delivers after
-    the answer; None when the turn has none (self-hosted). A reply under way
+    the answer; None when the turn has none. A reply under way
     carries the claimed ``conversation``, so a later claim stops its output;
     a finished reply's has its claim released.
     """
@@ -1269,14 +1269,11 @@ async def reply_to_dm_result(
                 raise DirectMessageAccessRevoked(
                     "authorization_missing", message="Private authority unavailable."
                 )
-            revision = prepared.admission.backend_revision
             reply = DirectMessageReply(
                 text=done.text,
                 conversation=conversation.model_copy(update={"claimed_at": None}),
                 grant=grant,
-                outputs=None
-                if revision is not None and revision.backend == "selfhosted"
-                else done.outputs,
+                outputs=done.outputs,
             )
         except (BoundAgentUnavailable, AccessPolicyUnreadable, MAResolverMissError) as error:
             raise _revoked(error) from error
