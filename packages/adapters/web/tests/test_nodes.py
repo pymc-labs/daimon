@@ -28,7 +28,7 @@ from daimon.core.agent_view import AgentConfigDoc, McpServer, ModelChoice
 from daimon.core.config import Settings
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_identity import encode_seed, generate_signing_key
+from daimon.core.mcp_identity import encode_seed, generate_signing_key, identity_signer
 from daimon.core.stores import agent_owners
 from daimon.core.stores import web_identities as identities_store
 from daimon.core.stores import web_sessions as sessions_store
@@ -246,14 +246,15 @@ async def _client(
 ) -> AsyncIterator[httpx.AsyncClient]:
     token = await _token(factory, person)
     async with httpx.AsyncClient(transport=httpx.MockTransport(server.handler)) as http:
+        selected_settings = settings or _settings(key, workspaces=workspaces)
         runtime = WebRuntime(
-            settings=settings or _settings(key, workspaces=workspaces),
+            settings=selected_settings,
             web=web_settings(),
             sessionmaker=factory,
             http_client=http,
             fernet=build_multifernet((Fernet.generate_key().decode(),)),
             anthropic=build_fake_anthropic(agents.router.dispatch),
-            identity_key=key,
+            identity_signer=identity_signer(selected_settings.mcp_identity),
             now=lambda: _NOW,
         )
         async with httpx.AsyncClient(

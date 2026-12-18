@@ -772,7 +772,9 @@ async def through_relay(
             servers=servers,
             auth=DaimonJWTVerifier(secret=secret.encode(), sessionmaker=fx.runtime.session_factory),
             sessionmaker=fx.runtime.session_factory,
-            tokens=_WatchSigner(Ed25519PrivateKey.from_private_bytes(b"\x01" * 32))
+            tokens=_WatchSigner(
+                Ed25519PrivateKey.from_private_bytes(b"\x01" * 32), door_names=frozenset()
+            )
             if signed
             else None,
             bearers=None if signed else {name: SecretStr(TOKEN) for name in servers},

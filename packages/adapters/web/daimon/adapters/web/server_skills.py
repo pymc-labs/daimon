@@ -160,7 +160,7 @@ def server_skills_router(runtime: WebRuntime) -> APIRouter:
     async def _answered[T](
         node: DataServerNode, person: WebPersonRow, run: Callable[[NodeAsker], Awaitable[T]]
     ) -> T:
-        if runtime.identity_key is None:
+        if runtime.identity_signer is None:
             raise node.access_refusal(NodeAccessError("unconfigured"))
         async with runtime.sessionmaker() as db:
             asker = await asker_of_person(db, person)

@@ -39,7 +39,7 @@ from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mcp_identity import relay_url
+from daimon.core.mcp_identity import identity_signer, relay_url
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, TenantScopeRef
 from daimon.core.session_snapshot import SessionSnapshot, desired_snapshot
 from daimon.core.skills.ingest import bundle_from_markdown
@@ -114,7 +114,12 @@ class _World:
         )
 
 
-async def _world(factory: async_sessionmaker[AsyncSession], *, managed: bool = False) -> _World:
+async def _world(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    managed: bool = False,
+    identity: McpIdentitySettings | None = None,
+) -> _World:
     async with factory.begin() as session:
         tenant = await make_tenant(session)
         account = await make_account(session, tenant=tenant)
@@ -178,13 +183,14 @@ async def _world(factory: async_sessionmaker[AsyncSession], *, managed: bool = F
     settings.mcp.app_root_url = "https://daimon.example"
     settings.mcp.jwt_secret = SecretStr("proxy-secret")
     settings.microsoft_accounts.configured = False
-    settings.mcp_identity = McpIdentitySettings()
+    settings.mcp_identity = identity or McpIdentitySettings()
     runtime = McpRuntime(
         session_factory=factory,
         client=build_fake_anthropic(
             combine_handlers(skills_handler, sessions_handler, make_fake_ma_handler(state))
         ),
         settings=settings,  # type: ignore[arg-type]
+        identity_signer=identity_signer(settings.mcp_identity),
         deployment_default=DeploymentDefault(),
         fernet=make_fernet(),
     )
@@ -1462,9 +1468,10 @@ async def _mcp_world(
     *,
     url: str = _MCP_URL,
     token: str | None = "tok-1",
+    identity: McpIdentitySettings | None = None,
 ) -> tuple[_World, SkillsServer]:
     """`helper` with one MCP server, `docs`, that serves `triage`; reads go to the stub."""
-    world = await _world(factory)
+    world = await _world(factory, identity=identity)
     servers = ma_agent(mcp_servers=[{"type": "url", "name": "docs", "url": url}]).mcp_servers
     world.state.agents["agent_helper"]["mcp_servers"] = [
         server.model_dump(mode="json") for server in servers
@@ -1638,13 +1645,15 @@ async def test_a_relay_server_is_asked_for_the_person_and_the_channel(
     )
     public_url = "https://daimon.example.com/mcp"
     world, server = await _mcp_world(
-        db_session_factory, monkeypatch, url=relay_url(public_url, "tickets"), token=None
+        db_session_factory,
+        monkeypatch,
+        url=relay_url(public_url, "tickets"),
+        token=None,
+        identity=McpIdentitySettings(signing_key=SecretStr(pem), servers=[tickets]),
     )
     server.expected_wire = SIGNED_SKILL_WIRE
     settings = world.runtime.settings
     settings.mcp.public_url = public_url
-    settings.mcp_identity.signing_key = SecretStr(pem)
-    settings.mcp_identity.servers = [tickets]
     fixed_now = datetime(2027, 1, 1, tzinfo=UTC)
     auth, origin = await _chat_turn(world, channel=ROOM, now=fixed_now)
 

@@ -49,7 +49,12 @@ from daimon.core.caller import (
     verify,
 )
 from daimon.core.channel_audience import settled_audience
-from daimon.core.config import McpIdentitySettings, SignedIdentityServer, load_watches_settings
+from daimon.core.config import (
+    DoorServer,
+    McpIdentitySettings,
+    SignedIdentityServer,
+    load_watches_settings,
+)
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.defaults.builtin_agent import find_agent_or_builtin
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAMES, MA_METADATA_KEY_MANAGED
@@ -63,6 +68,7 @@ from daimon.core.mcp_identity import (
     IdentitySigner,
     RelayBinding,
     RequesterBodyError,
+    ReservedAudience,
     called_tool,
     parse_relay_claim,
     read_request_body,
@@ -517,6 +523,8 @@ def build_identity_relay_route(
         if server is None:
             tenant = await _bearer_tenant(auth, request)
             return _refused(404, "unknown_server", tenant_id=tenant, sessions=sessionmaker)
+        if isinstance(server, DoorServer):
+            return _refused(503, "receiver_not_ready", server=server)
         header = request.headers.get("authorization", "")
         if not header.lower().startswith("bearer "):
             return _refused(401, "no_bearer", server=server)
@@ -661,7 +669,11 @@ def build_identity_relay_route(
             headers["authorization"] = f"Bearer {bearer.get_secret_value()}"
         else:
             assert tokens is not None
-            headers["authorization"] = f"Bearer {tokens.token(plain_claims(who, server), now=now)}"
+            try:
+                signed = tokens.token(plain_claims(who, server), now=now)
+            except ReservedAudience:
+                return _refused(503, "receiver_not_ready", server=server)
+            headers["authorization"] = f"Bearer {signed}"
         if request.method in ("GET", "DELETE"):
             body = b""
         if server.requester_meta and request.method == "POST":

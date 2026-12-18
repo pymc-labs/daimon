@@ -349,7 +349,7 @@ async def test_refresh_keeps_the_binding_and_adds_a_relay_attached_since(
         signing_key,
         jwt_secret=SECRET,
         clock=lambda: _FIXED_NOW,
-        signer=_PinnedSigner(signing_key),
+        signer=_PinnedSigner(signing_key, door_names=frozenset()),
         expected_wire=[RENEWED_WIRE],
     ) as relay:
         response = await _post(relay, renewed["auth"]["token"], _tool_call())

@@ -6,13 +6,12 @@ from urllib.parse import parse_qs
 import httpx
 import jwt
 import pytest
-from daimon.core.mcp_identity import generate_signing_key
+from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
 from daimon.core.token_exchange import (
     TOKEN_EXCHANGE_GRANT,
     ExchangeClient,
     TokenExchangeError,
     exchange_subject_token,
-    sign_subject_token,
 )
 
 _NOW = datetime(2026, 5, 1, tzinfo=UTC)
@@ -26,8 +25,7 @@ _CLIENT = ExchangeClient(
 
 def test_the_subject_token_names_the_person_and_workspace_for_two_minutes() -> None:
     key = generate_signing_key()
-    token = sign_subject_token(
-        key=key,
+    token = IdentitySigner(key, door_names=frozenset()).subject_token(
         issuer="iss-1",
         audience="https://data.example.com",
         subject="discord:u-1",
@@ -91,8 +89,7 @@ def test_ordinary_subject_token_keeps_its_exact_bytes() -> None:
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
     key = Ed25519PrivateKey.from_private_bytes(bytes(range(32)))
-    token = sign_subject_token(
-        key=key,
+    token = IdentitySigner(key, door_names=frozenset()).subject_token(
         issuer="iss-1",
         audience="billing",
         subject="discord:u-1",

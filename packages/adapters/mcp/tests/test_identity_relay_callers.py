@@ -357,7 +357,7 @@ class _AfterSigning:
                 armed._armed = True
                 return signed
 
-        return Signer(key)
+        return Signer(key, door_names=frozenset())
 
     def sessions(self) -> AbstractAsyncContextManager[AsyncSession]:
         if not self._armed:
@@ -471,7 +471,9 @@ async def _send(
         async with _relay(
             factory, upstream, key, server, bearers=bearers, clock=clock,
             sessions=signed.sessions if signed else None,  # type: ignore[arg-type]
-            signer=signed.signer(key) if signed else _PinnedSigner(key),
+            signer=signed.signer(key)
+            if signed
+            else _PinnedSigner(key, door_names=frozenset()),
             beside=beside,
             expected_wire=[_WIRE[wire_case]],
         ) as client:  # fmt: skip
@@ -884,7 +886,7 @@ async def test_existing_special_calls_keep_their_complete_exchange(
         _PINNED_KEY,
         ALL,
         clock=lambda: _FIXED_NOW,
-        signer=_PinnedSigner(_PINNED_KEY),
+        signer=_PinnedSigner(_PINNED_KEY, door_names=frozenset()),
         expected_wire=[_SPECIAL_WIRE[case]],
     ) as client:
         response = await _post(client, token, _tool_call())
@@ -909,7 +911,7 @@ async def test_malformed_outgoing_token_fails_the_record_before_receiver_parsing
         _PINNED_KEY,
         ALL,
         clock=lambda: _FIXED_NOW,
-        signer=MalformedSigner(_PINNED_KEY),
+        signer=MalformedSigner(_PINNED_KEY, door_names=frozenset()),
         expected_wire=[_SPECIAL_WIRE["old credential"]],
     ) as client:
         with pytest.raises(AssertionError, match="ordered request headers changed"):
@@ -973,7 +975,7 @@ async def test_other_methods_keep_their_complete_exchange(
             server,
             bearers=_BEARERS,
             clock=lambda: _FIXED_NOW,
-            signer=_PinnedSigner(_PINNED_KEY),
+            signer=_PinnedSigner(_PINNED_KEY, door_names=frozenset()),
             expected_wire=[_METHOD_WIRE[f"{receiver}:{name}"] for name, _ in _METHOD_BODIES],
         ) as client:
             responses = [
@@ -1092,7 +1094,7 @@ async def test_a_list_made_before_its_turn_is_written_waits_for_the_turn(
             key,
             turn_wait=SLOW,
             clock=lambda: _FIXED_NOW,
-            signer=_PinnedSigner(key),
+            signer=_PinnedSigner(key, door_names=frozenset()),
             expected_wire=[_SPECIAL_WIRE[f"pending:{turn}"]],
         ) as client:
             listing = asyncio.create_task(_post(client, token, _LIST))

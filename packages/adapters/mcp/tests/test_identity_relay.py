@@ -386,7 +386,8 @@ def _relay(
             servers=servers,
             auth=DaimonJWTVerifier(secret=jwt_secret, sessionmaker=factory),
             sessionmaker=sessions or factory,
-            tokens=signer or (IdentitySigner(key) if key is not None else None),
+            tokens=signer
+            or (IdentitySigner(key, door_names=frozenset()) if key is not None else None),
             bearers=bearers,
             anthropic=anthropic,
             clients={
@@ -2245,7 +2246,7 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
                 server,
                 turn_wait=wait,
                 clock=lambda: fixed_now,
-                signer=PinnedSigner(key),
+                signer=PinnedSigner(key, door_names=frozenset()),
                 expected_wire=[expected[grant]] if signed_in is not None else [],
             ) as client:
                 listing = asyncio.create_task(_post(client, token, _LIST))
