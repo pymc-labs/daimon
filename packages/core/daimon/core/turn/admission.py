@@ -361,8 +361,6 @@ async def _thread_follow(
         if preference is not None and preference.backend is not None
         else MANAGED_AGENTS.provider
     )
-    if provider == LOOP.provider:
-        return None
     model = _effective_model(provider, preference.model if preference is not None else None)
     pin = (
         await mux_state.config_thread_pin(session, channel, retained_local)
