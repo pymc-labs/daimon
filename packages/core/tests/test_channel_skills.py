@@ -914,6 +914,57 @@ async def test_an_agent_switched_off_claude_takes_up_to_200_on_its_own_template(
     assert await choose(60) == "too_many", "channel skills On"
 
 
+@pytest.mark.parametrize("backend", ["gemini", "openai"])
+async def test_a_backend_set_under_the_agents_name_alone_runs_and_adds_as_claude(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    """A turn reads an agent's backend by its id (`resolve_turn_backend`); a setting found
+    only under its name runs the conversation on Claude, so the add takes Claude's rule."""
+    tenant = await make_tenant(db_session)
+    title = tenant_scoped_display_title(tenant_id=tenant.id, name="pdf-tools")
+    client = _client([_skill("skill_lib", title)])
+    loads = ma_agent(
+        name="shared",
+        mcp_servers=[{"type": "url", "name": "daimon-mcp", "url": "https://mcp.example/mcp"}],
+    )
+    selected = backend_selection(cast("Provider", backend))
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=uuid.uuid4(),
+        local=1,
+        backend=cast("Provider", backend),
+        model=selected.model,
+        profile=selected.profile,
+        digest=backend,
+        previous_local=None,
+        agent_name="shared",
+        preview_digest=backend,
+    )
+    monkeypatch.setenv(DEFAULT_KEY_ENV[backend], "key")
+    monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", raising=False)
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("channel", channel_id="C1"),
+        key="channel_skills",
+        value=DYNAMIC,
+        set_by=None,
+        surface="chat",
+    )
+    chosen = await _choose_channel_skill(
+        db_session,
+        client,
+        tenant_id=tenant.id,
+        skill="pdf-tools",
+        agent=loads,
+        current=[_row(f"skill_{i}", f"s{i}") for i in range(60)],
+        platform_skills={},
+        settings=_SERVED,
+    )
+    assert not isinstance(chosen, str), f"{backend} by name only: Claude's loader, past 50"
+
+
 @pytest.mark.parametrize("key", ["channel_skills", "agent_skills"])
 async def test_the_add_and_the_turns_split_agree_on_every_hosted_backend(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, key: str

@@ -41,7 +41,6 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.authz import Action, Decision, Place, Subject, authorize
 from daimon.core.channel_backend import (
-    agent_native_provider,
     backend_refusal_causes,
     channel_ref,
     current_backend,
@@ -579,29 +578,30 @@ async def channel_skill_leaves(
         "channel_clear"
     ):
         pinned = None
-    backend = (
-        pinned.backend
-        if pinned is not None
-        else await agent_native_provider(
-            session, tenant_id=tenant_id, agent_id=agent.id, agent_name=agent.name
-        )
-    )
-    if backend is not None and backend != MANAGED_AGENTS.provider:
-        # Imported here: `daimon.core.turn` imports this module.
-        from daimon.core.turn.runtime_defaults import capture_template_rows
-        from daimon.core.turn.runtime_manifest import RuntimePlace, template_reaches_loader
+    # Imported here: `daimon.core.turn` imports this module.
+    from daimon.core.turn.runtime_manifest import RuntimePlace, template_reaches_loader
 
-        if pinned is None:
-            setting = await agent_backends.current(
-                session, tenant_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
-            )
-            selection = revision_selection(setting)
-            revision = None if selection is None else ConfigRevision.create(place, 1, selection)
-            runtime = RuntimePlace.agent_own(tenant_id, agent)
-        else:
-            revision, runtime = pinned, RuntimePlace(str(tenant_id), None, None)
+    if pinned is None:
+        # The agent's own choice as a turn selects it (`resolve_turn_backend`): its setting
+        # read by id. A name never selects one (`agent_native_provider` only refuses by it).
+        setting = await agent_backends.current(
+            session, tenant_id, derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
+        )
+        selection = revision_selection(setting)
+        revision = None if selection is None else ConfigRevision.create(place, 1, selection)
+        runtime = RuntimePlace.agent_own(tenant_id, agent)
+    else:
+        revision, runtime = pinned, RuntimePlace(str(tenant_id), None, None)
+    backend = (
+        None
+        if revision is None or revision.backend == MANAGED_AGENTS.provider
+        else revision.backend
+    )
+    if revision is not None and backend is not None:
+        from daimon.core.turn.runtime_defaults import capture_template_rows
+
         project = settings.channel_openai_project if settings is not None else None
-        if revision is None or not template_reaches_loader(
+        if not template_reaches_loader(
             revision,
             runtime,
             lambda: capture_template_rows(str(tenant_id), openai_project=project),
