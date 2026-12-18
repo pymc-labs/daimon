@@ -8,8 +8,9 @@ package:
 
 It starts the repository's own `harness` Compose service on a throwaway project. The only model
 provider is a scripted fake server on this machine, which the manager reaches as
-`host.docker.internal`; no key is real and nothing leaves the machine. Each phase prints what it
-checks and stops at the first failure with a message naming it, followed by the containers' logs.
+`host.docker.internal`; no key is real. Only one clone of a small public repository leaves the
+machine. Each phase prints what it checks and stops at the first failure with a message naming it,
+followed by the containers' logs.
 """
 
 from __future__ import annotations
@@ -56,12 +57,14 @@ CAPABILITY_MASK = 0xEB
 # The kit's MCP case serves on this machine's loopback, which a conversation cannot reach by design.
 NOT_IN_A_POOL = {"mcp_delivery"}
 MUST_RUN = {"models", "complete", "isolation", "restart_without_rerun", "complete_restart"}
+UPGRADED = "daimon-harness:pool-upgraded"
+CLONE_URL = "https://github.com/octocat/Hello-World"  # small, public and long-lived
 WORK = Path(tempfile.mkdtemp(prefix="pool-probe-"))
 
 OVERRIDE = f"""\
 services:
   harness:
-    image: {IMAGE}
+    image: ${{PROBE_IMAGE:-{IMAGE}}}
     pull_policy: never
     restart: "no"
     extra_hosts:
@@ -109,6 +112,19 @@ print(json.dumps({
     "service": {k: service.get(k) for k in ("Uid", "Gid", "Groups", "CapEff", "CapPrm")},
     "socket_gid": os.stat("/var/run/docker.sock").st_gid,
 }))
+"""
+
+# A tool process tries the manager's sockets, which a container sees in /run/daimon/pool.
+SOCKETS = r"""
+import json, socket
+out = {}
+for name in ("pool.sock", "egress.sock"):
+    try:
+        socket.socket(socket.AF_UNIX).connect("/run/daimon/pool/" + name)
+        out[name] = "connected"
+    except OSError as exc:
+        out[name] = type(exc).__name__
+print(json.dumps(out))
 """
 
 # Raw requests to the loopback forwarder, as a tool process sends them; one line of JSON out.
@@ -173,12 +189,18 @@ async def until(done: Callable[[], Awaitable[bool]], seconds: float, what: str) 
         raise ProbeFailed(f"{what} (waited {seconds:.0f} s)") from None
 
 
-async def compose(*args: str, idle: int | None = None) -> str:
-    env = {**COMPOSE_ENV, "POOL_IDLE_S": str(idle if idle is not None else 900)}
+async def compose(
+    *args: str,
+    idle: int | None = None,
+    check_exit: bool = True,
+    settings: Mapping[str, str] | None = None,
+) -> str:
+    """`settings` are Compose variables, such as `PROBE_IMAGE` or `HARNESS_POOL_MAX_RUNNING`."""
+    env = {**COMPOSE_ENV, "POOL_IDLE_S": str(idle if idle is not None else 900), **(settings or {})}
     return await run(
         "docker", "compose", "-p", PROJECT, "-f", "docker-compose.yml",
         "-f", str(WORK / "override.yml"), "--profile", "harness", *args,
-        env=env,
+        env=env, check_exit=check_exit, merge=not check_exit,
     )  # fmt: skip
 
 
@@ -212,9 +234,9 @@ async def manager_id() -> str:
     return found[0]
 
 
-async def start_manager(idle: int | None = None) -> None:
+async def start_manager(idle: int | None = None, settings: Mapping[str, str] | None = None) -> None:
     """Start the Compose service and wait until the manager answers."""
-    await compose("up", "-d", "--no-build", "harness", idle=idle)
+    await compose("up", "-d", "--no-build", "harness", idle=idle, settings=settings)
 
     async def ready() -> bool:
         exited = await run(
@@ -470,6 +492,13 @@ async def confinement(key: str) -> None:
     devices = (await run("docker", "exec", name, "cat", "/proc/net/dev")).splitlines()[2:]
     names = [line.partition(":")[0].strip() for line in devices]
     need(names == ["lo"], f"the container has network interfaces {names}")
+    tried = json.loads(
+        await run("docker", "exec", "-i", "-u", "10001", name, "python", "-", stdin=SOCKETS)
+    )
+    need(
+        set(tried.values()) == {"PermissionError"},
+        f"a tool process reached the manager's sockets: {tried}",
+    )
 
 
 async def egress(key: str) -> None:
@@ -565,6 +594,114 @@ async def recovery(fake: FakeModelServer) -> None:
         )
 
 
+async def clone(fake: FakeModelServer) -> None:
+    """A turn's repository is cloned through the container's only way out, the egress proxy."""
+    async with conversation(fake, "clone", f"pool-{uuid4().hex[:10]}") as ctx:
+        read = {"command": "cat ~/octocat/Hello-World/README"}
+        ctx.script(call_tool(ctx.tool("bash"), read, call_id="read"), say("read"))
+        repositories = [{"url": CLONE_URL, "path": "octocat/Hello-World"}]
+        run = await ctx.run_turn(ctx.turn_request(repositories=repositories))
+        need(run.outcome == "completed", f"the cloning turn ended {run.outcome}")
+        shown = text_of(tool_result(run.events, "read").data["output"])
+        need("Hello World" in shown, f"the repository was not cloned: {shown}")
+
+
+async def cut_upload(fake: FakeModelServer) -> None:
+    """A request cut during its upload gives its slot back, so its idle container is removed."""
+    session = f"pool-{uuid4().hex[:10]}"
+    key = sandbox_id(session)
+    async with conversation(fake, "cut", session) as ctx:
+        ctx.script(say("before the cut"))
+        need((await ctx.run_turn()).outcome == "completed", "the turn before the cut failed")
+    head = (
+        f"POST /v0/turns/turn-cut/input?session_id={session} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        f"Authorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\n"
+        "Content-Length: 100000\r\n\r\n"
+    )
+    _, writer = await asyncio.open_connection("127.0.0.1", 8088)
+    writer.write(head.encode() + b'{"input": [')
+    await writer.drain()
+    await asyncio.sleep(3)  # the manager is forwarding the upload by now
+    writer.close()
+
+    async def removed() -> bool:
+        return not await containers(key)
+
+    await until(removed, 150, "a container whose request was cut during upload was kept")
+
+
+async def eviction(fake: FakeModelServer) -> None:
+    """With room for one container, an idle one makes way for a new conversation; a busy one
+    does not, and the new conversation is refused until it ends."""
+    await compose("stop", "-t", "60", "harness")
+    await start_manager(settings={"HARNESS_POOL_MAX_RUNNING": "1"})
+    sessions = [f"pool-{uuid4().hex[:10]}" for _ in range(3)]
+    keys = [sandbox_id(session) for session in sessions]
+    async with (
+        conversation(fake, "evict-idle", sessions[0]) as idle,
+        conversation(fake, "evict-busy", sessions[1]) as busy,
+        conversation(fake, "evict-wait", sessions[2]) as waiting,
+    ):
+        idle.script(say("idle"))
+        need((await idle.run_turn()).outcome == "completed", "the first conversation's turn failed")
+        slow = {"command": "sleep 20; echo slept"}
+        busy.script(call_tool(busy.tool("bash"), slow, call_id="slow"), say("slept"))
+        request = busy.turn_request()
+        await busy.start(request)
+        await busy.client.wait_event(sessions[1], request.turn_id, "tool_use")
+        need(not await containers(keys[0]), "the idle container was not evicted")
+        refused = await waiting.client.submit(waiting.turn_request())
+        need(
+            refused.status_code == 503 and refused.json()["detail"] == "pool_full",
+            f"a full pool of busy containers answered {refused.status_code} {refused.text[:200]}",
+        )
+        ended = (await busy.client.wait_ended(sessions[1], request.turn_id))[-1]
+        need(ended.data["outcome"] == "completed", f"the busy turn ended {ended.data}")
+        waiting.script(say("waited"))
+        need((await waiting.run_turn()).outcome == "completed", "the waiting turn failed")
+        need(not await containers(keys[1]), "the container idle after its turn was not evicted")
+    await compose("stop", "-t", "60", "harness")
+    await start_manager(IDLE_S)
+
+
+async def second_manager() -> None:
+    """A second manager on the same run volume refuses to start, so it removes nothing."""
+    try:
+        async with asyncio.timeout(120):
+            out = await compose("run", "--rm", "--no-deps", "-T", "harness", check_exit=False)
+    except TimeoutError:
+        raise ProbeFailed("a second manager on the same volume kept running") from None
+    need("another pool manager runs" in out, f"a second manager was not refused: {out[-600:]}")
+    async with httpx.AsyncClient(timeout=5) as http:
+        need((await http.get(f"{MANAGER}/readiness")).status_code == 200, "the first one stopped")
+
+
+async def upgrade(fake: FakeModelServer) -> None:
+    """A manager restarted on another image replaces the containers it finds instead of
+    adopting them."""
+    session = f"pool-{uuid4().hex[:10]}"
+    key = sandbox_id(session)
+    async with conversation(fake, "upgrade", session) as ctx:
+        ctx.script(say("old image"))
+        need((await ctx.run_turn()).outcome == "completed", "the turn on the old image failed")
+        need(len(await containers(key, running=True)) == 1, "no container ran the turn")
+        await compose("kill", "harness")
+        made = (await run("docker", "create", IMAGE)).strip()
+        await run("docker", "commit", "-c", "LABEL daimon.probe=upgraded", made, UPGRADED)
+        await run("docker", "rm", made)
+        await start_manager(IDLE_S, {"PROBE_IMAGE": UPGRADED})
+        need(not await containers(key), "the upgraded manager adopted a container of the old image")
+        ctx.script(say("new image"))
+        need((await ctx.run_turn()).outcome == "completed", "the turn on the new image failed")
+        started = await containers(key, running=True)
+        need(len(started) == 1, f"expected one container on the new image, found {started}")
+        image = (await run("docker", "inspect", "-f", "{{.Image}}", started[0])).strip()
+        wanted = (await run("docker", "image", "inspect", "-f", "{{.Id}}", UPGRADED)).strip()
+        need(image == wanted, f"the container runs {image}, not the manager's {wanted}")
+    await compose("stop", "-t", "60", "harness")
+    await start_manager(IDLE_S)
+
+
 async def restart_everything() -> None:
     """The kit's restart hook: the manager and every conversation container die at once."""
     found = (await run("docker", "ps", "-q", "--filter", f"label=daimon.pool={PROJECT}")).split()
@@ -614,9 +751,14 @@ async def main() -> int:
             await phase(
                 "the egress proxy refuses what it must and reaches the allowlist", egress(key)
             )
+            await phase("a repository is cloned through the egress proxy", clone(fake))
+            await phase("a request cut during upload gives its slot back", cut_upload(fake))
             await phase(
                 "a manager killed mid-reply is replaced and the reply finishes", recovery(fake)
             )
+            await phase("a second manager on the same volume is refused", second_manager())
+            await phase("a manager on another image replaces old containers", upgrade(fake))
+            await phase("an idle container is evicted and a busy one is not", eviction(fake))
 
             async def stop_removes() -> None:
                 await compose("stop", "-t", "60", "harness")
