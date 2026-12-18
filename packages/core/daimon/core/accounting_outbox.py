@@ -218,6 +218,7 @@ async def apply_usage_outbox(
     work = await workflow_runs.work_of_session(
         session, tenant_id=tenant_id, session_id=observation.session.id, at=revisions.occurred_at
     )
+    was_estimated = work is not None and await usage_events.is_estimated(session, observation)
     await usage_events.project_revision(
         session,
         tenant_id=tenant_id,
@@ -272,9 +273,17 @@ async def apply_usage_outbox(
             and unreported_cache_writes(observation, provider_price)
             else None,
         )
-        if work is not None:
+    if work is not None:
+        # The run's figures follow each revision, and count the requests still estimated.
+        estimates = await usage_events.is_estimated(session, observation) - was_estimated
+        if amount or estimates:
             await workflow_runs.add_cost(
-                session, run_id=work[0], step_id=work[1], attempt_id=work[2], cost_usd=amount
+                session,
+                run_id=work[0],
+                step_id=work[1],
+                attempt_id=work[2],
+                cost_usd=amount,
+                estimates=estimates,
             )
     return True
 

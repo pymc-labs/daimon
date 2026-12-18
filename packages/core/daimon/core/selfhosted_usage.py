@@ -13,9 +13,8 @@ import structlog
 from daimon.core.accounting_outbox import record_observation_usage
 from daimon.core.pricing import ProviderPrice, WebSearchPrice, provider_cost_of
 from daimon.core.stores import agent_chat_conversations as conversations
-from daimon.core.stores import long_jobs
+from daimon.core.stores import long_jobs, usage_events
 from daimon.core.stores import selfhosted_usage as contexts
-from daimon.core.stores import usage_events
 from daimon.core.stores.agent_chat_conversations import RequestCost
 from daimon.core.stores.domain import PriceSource
 from mux.contracts.ids import ModelRef, ResourceRef

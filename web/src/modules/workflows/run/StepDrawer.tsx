@@ -66,7 +66,7 @@ export function StepView({ run, events, stepKey, now }: { run: RunDetail; events
           ["Model", model && modelLabel(model)],
           ["Started", s.started_at && <Ago key="a" iso={s.started_at} />],
           ["Duration", took != null && <span key="d" className="tabular">{duration(took)}</span>],
-          ["Cost", (a?.cost_usd ?? s.cost_usd) > 0 && <Money key="c" usd={a?.cost_usd ?? s.cost_usd} />],
+          ["Cost", (a?.cost_usd ?? s.cost_usd) > 0 && <Money key="c" usd={a?.cost_usd ?? s.cost_usd} estimated={(a ?? s).cost_estimated} />],
           ["Session", a?.session && <Mono key="s">{a.session}</Mono>],
           ...waitFacts(s, now),
         ]} />
@@ -130,7 +130,7 @@ function Summary({ run, s, d }: { run: RunDetail; s: StepRun; d: StepDetail }) {
             {items.map((i) => (
               <button key={i.key} onClick={() => setStep(i.key)} className="flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-sm hover:bg-accent">
                 <StepIcon status={i.status} answer={i.answer} /><span className="min-w-0 flex-1 truncate">{stepTitle(run.spec, i)}</span>
-                {i.wait ? <span className="shrink-0 text-xs text-muted-foreground">{i.answer?.label ?? answerWord(i.wait) ?? stillAsked(i.wait)}</span> : i.cost_usd > 0 && <Money usd={i.cost_usd} className="text-xs text-muted-foreground" />}
+                {i.wait ? <span className="shrink-0 text-xs text-muted-foreground">{i.answer?.label ?? answerWord(i.wait) ?? stillAsked(i.wait)}</span> : i.cost_usd > 0 && <Money usd={i.cost_usd} estimated={i.cost_estimated} className="text-xs text-muted-foreground" />}
               </button>
             ))}
           </div>

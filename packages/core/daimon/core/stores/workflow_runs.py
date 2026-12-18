@@ -77,6 +77,8 @@ class RunRow(_Row):
     card: dict[str, Any] | None
     budget_usd: Decimal
     cost_usd: Decimal
+    #: The requests in `cost_usd` still billed at an estimate.
+    estimates: int = 0
     deadline_at: datetime | None
     last_seq: int
     head_hash: str | None
@@ -304,14 +306,19 @@ async def add_cost(
     step_id: uuid.UUID | None,
     cost_usd: Decimal,
     attempt_id: uuid.UUID | None = None,
+    estimates: int = 0,
 ) -> None:
     """Roll a debit up to the run, and to its step and attempt when known; a called run's
-    debit also reaches each calling run and its Workflow step, up to `MAX_CHAIN_DEPTH`."""
+    debit also reaches each calling run and its Workflow step, up to `MAX_CHAIN_DEPTH`.
+    `estimates` changes the count of requests the run and attempt bill at an estimate."""
     if attempt_id is not None:
         await session.execute(
             update(WorkflowAttempt)
             .where(WorkflowAttempt.id == attempt_id)
-            .values(cost_usd=WorkflowAttempt.cost_usd + cost_usd)
+            .values(
+                cost_usd=WorkflowAttempt.cost_usd + cost_usd,
+                estimates=WorkflowAttempt.estimates + estimates,
+            )
         )
     at: uuid.UUID | None = run_id
     for _ in range(MAX_CHAIN_DEPTH + 1):
@@ -327,7 +334,10 @@ async def add_cost(
             await session.execute(
                 update(WorkflowRun)
                 .where(WorkflowRun.id == at)
-                .values(cost_usd=WorkflowRun.cost_usd + cost_usd)
+                .values(
+                    cost_usd=WorkflowRun.cost_usd + cost_usd,
+                    estimates=WorkflowRun.estimates + estimates,
+                )
                 .returning(WorkflowRun.parent_run_id, WorkflowRun.parent_step_id)
             )
         ).first()
@@ -860,8 +870,9 @@ async def list_attempts(session: AsyncSession, step_id: uuid.UUID) -> list[Attem
 
 async def list_attempt_costs(
     session: AsyncSession, run_id: uuid.UUID
-) -> list[tuple[str, int, int | None, datetime, Decimal]]:
-    """Each attempt's step (node, visit, item), start and cost, oldest first."""
+) -> list[tuple[str, int, int | None, datetime, Decimal, bool]]:
+    """Each attempt's step (node, visit, item), start, cost and whether that holds an
+    estimate, oldest first."""
     rows = await session.execute(
         select(
             WorkflowStep.node_id,
@@ -869,6 +880,7 @@ async def list_attempt_costs(
             WorkflowStep.item_index,
             WorkflowAttempt.started_at,
             WorkflowAttempt.cost_usd,
+            WorkflowAttempt.estimates > 0,
         )
         .join(WorkflowStep, WorkflowStep.id == WorkflowAttempt.step_id)
         .where(WorkflowStep.run_id == run_id)

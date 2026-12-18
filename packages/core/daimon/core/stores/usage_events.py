@@ -143,6 +143,18 @@ async def mark_capped(
     )
 
 
+async def is_estimated(session: AsyncSession, observation: UsageObservation) -> bool:
+    """Whether a request's usage row bills it at an estimate (`UsageEvent.estimated`)."""
+    return bool(
+        await session.scalar(
+            select(UsageEvent.estimated).where(
+                UsageEvent.managed_session_id == observation.session.id,
+                UsageEvent.event_id == observation.id,
+            )
+        )
+    )
+
+
 async def project_revision(
     session: AsyncSession,
     *,

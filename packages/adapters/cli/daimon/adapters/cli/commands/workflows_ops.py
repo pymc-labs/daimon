@@ -224,6 +224,11 @@ async def decide_publish(
         _say_text(console, f"The request is {decided.status}.")
 
 
+def _mark(cost: run_views.RunSummary | run_views.StepRun) -> str:
+    """A cost billed at an estimate until the gateway's report is read says so."""
+    return " (estimate)" if cost.cost_estimated else ""
+
+
 def _run_line(run: run_views.RunSummary) -> str:
     return (
         f"Run {run.number} of {run.workflow.get('name', '')}"
@@ -307,11 +312,14 @@ async def show_run(
         return
     _say_text(console, _run_line(run))
     waiting = f" ({run.waiting_reason})" if run.waiting_reason else ""
-    _say_text(console, f"Now: {run.current_step or 'none'}{waiting}. Cost ${run.cost_usd:.4f}.")
+    _say_text(
+        console,
+        f"Now: {run.current_step or 'none'}{waiting}. Cost ${run.cost_usd:.4f}{_mark(run)}.",
+    )
     if run.failure:
         _say_text(console, f"Failed at {run.failure.step}: {run.failure.reason}.")
     for s in run.steps:
-        _say_text(console, f"  {s.key}: {s.status}, ${s.cost_usd:.4f}")
+        _say_text(console, f"  {s.key}: {s.status}, ${s.cost_usd:.4f}{_mark(s)}")
 
 
 def _event_lines(events: Sequence[run_views.RunEvent]) -> list[_EventLine]:
@@ -370,7 +378,7 @@ async def follow_run(
         last = here
         if ended:
             if not as_json:
-                _say_text(console, f"Ended {run.status}. Cost ${run.cost_usd:.4f}.")
+                _say_text(console, f"Ended {run.status}. Cost ${run.cost_usd:.4f}{_mark(run)}.")
             return run.status
         await sleep(interval)
 

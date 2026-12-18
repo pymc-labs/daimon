@@ -459,6 +459,51 @@ async def test_a_long_jobs_stored_cost_is_marked_until_its_report_is_read(sessio
     assert await cost() == (Decimal("0.001"), False)
 
 
+async def test_a_workflow_runs_stored_cost_is_marked_until_its_report_is_read(sessions):
+    """A workflow run's and attempt's costs follow their lane's requests: an estimate marks
+    them, and the report, read by whichever process, makes them exact and unmarked."""
+    from daimon.core._models import Tenant, WorkflowAttempt
+    from daimon.core.stores import workflow_runs
+    from daimon.testing import workflows as flows
+    from daimon.testing.factories import make_account
+    from sqlalchemy import update
+
+    async with sessions.begin() as db:
+        owner = await make_account(db, tenant=await db.get(Tenant, TENANT))
+        await db.execute(
+            update(Tenant).where(Tenant.id == TENANT).values(funding_mode="operator_funded")
+        )
+        spec = flows._spec({"a": {"kind": "agent", "instructions": "x"}}, "a")
+        flow = await flows._publish(db, TENANT, owner.id, spec, None)
+    world = flows.World(sessions, flows.make_settings(), TENANT, owner.id, flow)
+    run = await world.run()
+    claimed = await world.claim(run.id, "a")
+    async with sessions.begin() as db:
+        await db.execute(
+            update(WorkflowAttempt)
+            .where(WorkflowAttempt.step_id == claimed.step.id)
+            .values(session_id="session", started_at=NOW - timedelta(minutes=1))
+        )
+
+    async def figures() -> tuple[Decimal, bool, Decimal, bool]:
+        async with sessions() as db:
+            row = await workflow_runs.get_run(db, run.id)
+            ((*_, attempt_usd, attempt_marked),) = await workflow_runs.list_attempt_costs(
+                db, run.id
+            )
+        assert row is not None
+        return row.cost_usd, row.estimates > 0, attempt_usd, attempt_marked
+
+    await admit(sessions, tariff=REPORTED, key="estimate")
+    estimate = observation(revision=2, estimated=True)
+    assert await record(sessions, estimate, admission_key="estimate")
+    usd, marked, attempt_usd, attempt_marked = await figures()
+    assert marked and attempt_marked and usd == attempt_usd > 0
+    exact = observation(revision=3, reported_cost_usd=Decimal("0.001"))
+    assert await record(sessions, exact, admission_key="estimate")
+    assert await figures() == (Decimal("0.0015"), False, Decimal("0.0015"), False)
+
+
 async def test_the_reply_limit_counts_each_requests_infrastructure():
     """A reply's limit counts what it is billed before markup, infrastructure included."""
     from daimon.core.turn.host_spend_cap import SpendGuard

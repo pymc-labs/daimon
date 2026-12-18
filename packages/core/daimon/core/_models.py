@@ -7637,6 +7637,8 @@ class WorkflowRun(Base):
     card: Mapped[dict[str, Any] | None]
     budget_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6))
     cost_usd: Mapped[Usd]
+    #: The requests in `cost_usd` still billed at an estimate (`UsageEvent.estimated`).
+    estimates: Mapped[int] = mapped_column(server_default=text("0"))
     deadline_at: Mapped[datetime | None]
     last_seq: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
     head_hash: Mapped[str | None]
@@ -7731,6 +7733,8 @@ class WorkflowAttempt(Base):
     send_intent_at: Mapped[datetime | None]
     usage: Mapped[dict[str, Any] | None]
     cost_usd: Mapped[Usd]
+    #: The requests in `cost_usd` still billed at an estimate (`UsageEvent.estimated`).
+    estimates: Mapped[int] = mapped_column(server_default=text("0"))
     error_class: Mapped[str | None]
     error_message: Mapped[str | None]
     started_at: Mapped[TsNow]

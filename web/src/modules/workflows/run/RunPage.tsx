@@ -150,7 +150,7 @@ function FactsStrip({ run, now }: { run: RunDetail; now: number }) {
       <Fact label="Version"><Link to={`/workflows/${run.workflow.id}/versions`} className="tabular hover:underline">{run.test ? "Draft" : `v${run.version}`}</Link></Fact>
       <Fact label="Started"><Ago iso={run.started_at} /></Fact>
       <Fact label="Duration"><span className="tabular">{duration(took)}</span></Fact>
-      <Fact label="Cost"><Money usd={run.cost_usd} />{run.budget_usd > 0 && <span className="text-muted-foreground tabular">of <Money usd={run.budget_usd} /></span>}</Fact>
+      <Fact label="Cost"><Money usd={run.cost_usd} estimated={run.cost_estimated} />{run.budget_usd > 0 && <span className="text-muted-foreground tabular">of <Money usd={run.budget_usd} /></span>}</Fact>
       {run.label && <Fact label="Label">{run.label}</Fact>}
       {run.parent && <Fact label="From"><Link to={`/workflows/${run.workflow.id}/runs/${run.parent.number}`} className="tabular hover:underline">Run {run.parent.number}</Link></Fact>}
     </div>
