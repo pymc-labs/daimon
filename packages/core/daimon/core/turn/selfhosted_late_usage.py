@@ -64,9 +64,10 @@ class SelfhostedRereads:
     ) -> None:
         self._delays, self._take_after = tuple(delays_s), take_after
         self._give_up_after, self._reads = give_up_after, reads
-        self._due: dict[str, tuple[int, datetime]] = {}
-        #: Bindings given up on, or that no reply reads: listed still, never read again.
-        self._ended: set[str] = set()
+        #: Keyed by binding and waiting request: a newer request on a binding starts fresh.
+        self._due: dict[tuple[str, str], tuple[int, datetime]] = {}
+        #: Requests given up on, or that no reply reads: listed still, never read again.
+        self._ended: set[tuple[str, str]] = set()
 
     async def run(
         self,
@@ -81,17 +82,20 @@ class SelfhostedRereads:
             waiting = await contexts.awaited_usage(
                 db, seen_since=now - 2 * self._give_up_after, limit=PASS_ROWS
             )
-        listed = {each.row.binding_id for each in waiting}
+        listed = {(each.row.binding_id, each.row.observation.id) for each in waiting}
         self._due = {key: due for key, due in self._due.items() if key in listed}
         self._ended &= listed
         due: list[tuple[AwaitedUsage, int]] = []
         for each in waiting:
-            key, seen = each.row.binding_id, each.row.observation.observed_at
+            key, seen = (
+                (each.row.binding_id, each.row.observation.id),
+                each.row.observation.observed_at,
+            )
             if key in self._ended or now - seen < self._take_after:
                 continue
             if now - seen > self._give_up_after:
                 self._ended.add(key)
-                log.warning("selfhosted_late_usage.gave_up", binding_id=key, seen_at=str(seen))
+                log.warning("selfhosted_late_usage.gave_up", binding_id=key[0], seen_at=str(seen))
                 continue
             attempt, at = self._due.get(key, (0, now))
             if at <= now and len(due) < self._reads:
@@ -100,7 +104,7 @@ class SelfhostedRereads:
             return 0
         async with httpx.AsyncClient(timeout=READ_TIMEOUT_S) as client:
             for each, attempt in due:
-                key = each.row.binding_id
+                key = (each.row.binding_id, each.row.observation.id)
                 try:
                     async with asyncio.timeout(READ_TIMEOUT_S):
                         if not await reread(
@@ -111,7 +115,7 @@ class SelfhostedRereads:
                     log.info(
                         "selfhosted_late_usage.retry",
                         causes=backend_refusal_causes(error),
-                        binding_id=key,
+                        binding_id=key[0],
                         attempt=attempt + 1,
                         error_class=type(error).__name__,
                     )

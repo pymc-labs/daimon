@@ -1039,6 +1039,14 @@ async def test_the_scheduler_stops_reading_a_failed_request_once_its_reply_could
     last = [log for log in logs if log["event"] == "selfhosted_late_usage.last_read"]
     assert len(last) == 1, "logged once"
     assert len(await pending(sessions)) == 1, "left pending, never dropped"
+    # Hours later a new reply there leaves its own request waiting: it is read.
+    later = NOW + timedelta(hours=4)
+    newer = {**HARNESS_EVENTS[0], "seq": 3, "at": later.isoformat()}
+    newer["data"] = {**newer["data"], "request_id": "r2"}
+    events.append(newer)
+    assert await _replay(sessions, [newer], after=2, person="person-a") == 3
+    await rereads.run(sessions, markup=Decimal(1), now=later + timedelta(minutes=2))
+    assert reads == [1, 1, 3], "a newer request on an ended binding starts fresh"
 
 
 async def test_the_scheduler_gives_up_on_unreported_usage_after_a_day(sessions, monkeypatch):
