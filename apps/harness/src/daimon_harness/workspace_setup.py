@@ -136,7 +136,7 @@ async def setup[Reply: BaseModel](
         user=uid,
         group=gid,
         extra_groups=groups,
-        cwd=context.work,
+        cwd=context.home,  # the service cannot enter the tool-owned work directory
         start_new_session=True,
         env={
             "PATH": "/usr/bin:/bin",
