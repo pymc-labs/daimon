@@ -65,7 +65,7 @@ function useGroups(place: FeaturePlace, tier: Tier, edit: boolean, report: (erro
     // What this tier falls back to: the nearest level above it with a value, else the built-in default.
     const above = v.tiers.slice(0, Math.max(v.tiers.findIndex((t) => t.tier === tier), 0)).reverse().find((t) => t.value !== DEFAULT)
     const base = own ? { value: above?.value ?? s.default, from: above ? (TIER_NAME[above.tier] ?? "Built-in") : "Built-in" } : { value: v.value, from: TIER_NAME[v.source] ?? "Built-in" }
-    return (
+    const select = (
       <>
         {s.maxLength ? (
           <Input
@@ -80,7 +80,12 @@ function useGroups(place: FeaturePlace, tier: Tier, edit: boolean, report: (erro
           options={s.values.map((o) => ({ value: o.value, label: o.label }))}
           onChange={(next) => void run(s, v, next ?? DEFAULT, false)}
         />}
-        {overridden && <span className="text-xs text-muted-foreground">{v.summary}</span>}
+      </>
+    )
+    return (
+      <>
+        {v.fallback ? <div className="flex min-w-0 flex-1 flex-col gap-1">{select}<span className="text-xs text-muted-foreground">{v.summary}</span></div> : select}
+        {overridden && !v.fallback && <span className="text-xs text-muted-foreground">{v.summary}</span>}
         {lockable && (
           <Button
             variant={lockable.locked ? "secondary" : "outline"} size="sm" disabled={save.pending} aria-pressed={lockable.locked}
