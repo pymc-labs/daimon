@@ -5241,11 +5241,13 @@ async def test_pending_expires_without_waiter(
                 "other": principal.tenant_id,
             },
         )
-    monkeypatch.setattr(access_policy, "POLICY_WRITE_TIMEOUT_S", 0.02)
 
     transport_calls: list[httpx.Request] = []
 
     def transport(request: httpx.Request) -> httpx.Response:
+        # The once-only mode also runs unrelated vault housekeeping when it is due.
+        if request.method == "GET" and request.url.path == "/v1/vaults":
+            return httpx.Response(200, json={"data": [], "has_more": False})
         transport_calls.append(request)
         return httpx.Response(500)
 
@@ -5266,8 +5268,6 @@ async def test_pending_expires_without_waiter(
 
     async with asyncio.timeout(10), sm.begin() as holder:
         if busy:
-            # Give the holder the ordinary budget. Recovery uses the short one below.
-            monkeypatch.setattr(access_policy, "POLICY_WRITE_TIMEOUT_S", 1.0)
             await access_policy.lock_policy_writes_exclusive(holder, tenant_id=first.tenant_id)
             monkeypatch.setattr(access_policy, "POLICY_WRITE_TIMEOUT_S", 0.02)
         with structlog.testing.capture_logs(processors=[stop_after_housekeeping]) as logs:
@@ -5303,3 +5303,9 @@ async def test_pending_expires_without_waiter(
         if entry.get("event") == "scheduler.write_proof_sweep_incomplete"
     ]
     assert reports == ([1] if busy else [])
+    skipped_tenants = [
+        entry.get("tenant_id")
+        for entry in logs
+        if entry.get("event") == "write_proofs.sweep_candidate_skipped"
+    ]
+    assert skipped_tenants == ([str(first.tenant_id)] if busy else [])
