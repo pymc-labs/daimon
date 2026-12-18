@@ -78,6 +78,7 @@ from daimon.core.env_file import (
 from daimon.core.evals.eval_tenant import is_eval_tenant
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_attach import decide_mcp_connect
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mcp_oauth.urls import McpUrlError, assert_public_host
 from daimon.core.mcp_server_url import ascii_mcp_url, same_ascii_mcp_url
 from daimon.core.mux_backend import resource_scope
@@ -762,6 +763,8 @@ async def _request_mcp_token_impl(
         url=url,
         shares_token=True,
     )
+    if server_name in runtime.settings.mcp_identity.door_names:
+        raise ToolError(DOOR_CONNECTION_REFUSAL)
     return await _mint_and_post(
         runtime,
         auth,
@@ -816,6 +819,8 @@ async def _request_mcp_oauth_impl(
         url=url,
         shares_token=False,
     )
+    if server_name in runtime.settings.mcp_identity.door_names:
+        raise ToolError(DOOR_CONNECTION_REFUSAL)
     return await _mint_and_post(
         runtime,
         auth,

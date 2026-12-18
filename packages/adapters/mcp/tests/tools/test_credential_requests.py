@@ -33,6 +33,8 @@ from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
     DiscordSettings,
+    DoorServer,
+    McpIdentitySettings,
     Settings,
 )
 from daimon.core.continuity.continuation import MAX_REQUESTED_WORK
@@ -645,6 +647,72 @@ async def test_request_mcp_token_refuses_the_reserved_daimon_mcp_entry(
             url="https://mcp.linear.app/sse",
             channel_id="222",
         )
+    assert await _row_count(db_session) == 0
+
+
+@pytest.mark.parametrize("kind", ["token", "oauth"])
+async def test_reserved_connection_request_refuses_after_access_and_before_a_form(
+    committing_sessionmaker: async_sessionmaker[AsyncSession],
+    db_session: AsyncSession,
+    kind: str,
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    client = _ma_client_with_agents(
+        [_ma_agent(agent_id="ag_mcp", name="daimon", tenant_id=tenant.id)]
+    )
+    door = DoorServer(
+        name="orchard-ledger",
+        url="https://orchard.example/mcp",
+        issuer="daimon",
+        audience="orchard-ledger",
+        workspaces=["discord:1"],
+        door={"tools": []},
+    )
+    settings = Settings(
+        database=DatabaseSettings(url="postgresql+asyncpg://x/y"),  # pyright: ignore[reportArgumentType]
+        anthropic=AnthropicSettings(api_key=SecretStr("k")),
+        discord=DiscordSettings(bot_token=SecretStr("test-bot-token")),
+        mcp_identity=McpIdentitySettings(servers=[door]),
+    )
+    runtime = dataclasses.replace(
+        _runtime(committing_sessionmaker, client=client), settings=settings
+    )
+    auth = _auth_identity(tenant_id=tenant.id, is_admin=True)
+    await make_account(db_session, tenant=tenant, id=auth.account_id)
+    await db_session.commit()
+    async with committing_sessionmaker.begin() as session:
+        origin = await create_origin(
+            session,
+            tenant_id=tenant.id,
+            account_id=auth.account_id,
+            platform="discord",
+            parent_channel_id="1111",
+            thread_id="222",
+            responder_ma_agent_id="ag_daimon",
+            responder_name="Daimon",
+            configuration_target_ma_agent_id=None,
+            configuration_target_name=None,
+            role=auth.role,
+            sender_foreign=False,
+            shared_channel=False,
+            expires_at=datetime.now(UTC) + timedelta(minutes=10),
+            now=datetime.now(UTC),
+            chat_session_id="test-session",
+        )
+    request = _request_mcp_token_impl if kind == "token" else _request_mcp_oauth_impl
+    with pytest.raises(ToolError) as raised:
+        await request(
+            runtime,
+            auth,
+            origin_context_id=str(origin.id),
+            expected_ma_agent_id="ag_mcp",
+            agent_name="daimon",
+            server_name="orchard-ledger",
+            url="https://orchard.example/mcp",
+            channel_id="222",
+        )
+    assert str(raised.value) == "This connection isn’t ready yet. Nothing was changed."
     assert await _row_count(db_session) == 0
 
 

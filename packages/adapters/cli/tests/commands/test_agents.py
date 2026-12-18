@@ -46,7 +46,7 @@ from daimon.core import agent_identity
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
 from daimon.core.agent_rename import AgentRenameRefused
-from daimon.core.config import Settings
+from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.errors import AgentNameReserved, DaimonError, SpecError, StoreError
 from daimon.core.github_credentials import build_multifernet
@@ -86,6 +86,7 @@ class _FakeMcp:
 class _FakeSettings:
     cli = _FakeCli()
     mcp = _FakeMcp()
+    mcp_identity = McpIdentitySettings()
     tool_safety = SimpleNamespace(agent_rules=True)
 
 
@@ -936,6 +937,7 @@ class _FakeMcpWithUrl:
 class _FakeSettingsWithUrl:
     cli = _FakeCli()
     mcp = _FakeMcpWithUrl()
+    mcp_identity = McpIdentitySettings()
 
 
 def _build_rt_with_url(

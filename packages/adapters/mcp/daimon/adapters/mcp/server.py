@@ -36,6 +36,7 @@ from daimon.adapters.mcp.eval_mcp import (
 from daimon.adapters.mcp.hub.app import mount_hub_apps
 from daimon.adapters.mcp.middleware.call_origin import CallOriginMiddleware
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
+from daimon.adapters.mcp.middleware.door_refusal import DoorRefusalMiddleware
 from daimon.adapters.mcp.middleware.eval_world import EvalWorldMiddleware
 from daimon.adapters.mcp.middleware.ma_errors import MaErrorMiddleware
 from daimon.adapters.mcp.middleware.mcp_identity import (
@@ -185,6 +186,7 @@ from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, PlainTextResponse, Response
+from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import Scope
 
@@ -773,7 +775,7 @@ def create_mcp_app(
         methods=["POST"],
     )
     app.add_route("/healthz", _healthz, methods=["GET"])
-    if relay_clients:
+    if relay_clients or identity.doors:
         from daimon.adapters.mcp.identity_relay import (
             RELAY_METHODS,
             RELAY_ROUTE,
@@ -781,26 +783,33 @@ def create_mcp_app(
             known_servers,
         )
 
-        app.add_route(
-            RELAY_ROUTE,
-            build_identity_relay_route(
-                servers=known_servers(identity),
-                auth=effective_auth,
-                sessionmaker=effective_sessionmaker,
-                tokens=signer,
-                bearers=identity.bearers,
-                anthropic=effective_anthropic,
-                clients=relay_clients,
-                clock=lambda: datetime.now(UTC),
-                world=eval_world,
-                public_url=(
-                    str(effective_settings.mcp.public_url)
-                    if effective_settings.mcp.public_url is not None
-                    else None
-                ),
+        relay_handler = build_identity_relay_route(
+            servers=known_servers(identity),
+            auth=effective_auth,
+            sessionmaker=effective_sessionmaker,
+            tokens=signer,
+            bearers=identity.bearers,
+            anthropic=effective_anthropic,
+            clients=relay_clients,
+            clock=lambda: datetime.now(UTC),
+            world=eval_world,
+            public_url=(
+                str(effective_settings.mcp.public_url)
+                if effective_settings.mcp.public_url is not None
+                else None
             ),
-            methods=RELAY_METHODS,
         )
+        relay_route = Route(RELAY_ROUTE, relay_handler, methods=RELAY_METHODS)
+        app.router.routes.append(relay_route)
+        if identity.doors:
+            app.add_middleware(
+                DoorRefusalMiddleware,
+                routes=(
+                    relay_route,
+                    Route(RELAY_ROUTE + "/", relay_handler, methods=RELAY_METHODS),
+                ),
+                doors={door.name: door for door in identity.doors},
+            )
     if github_router_client is not None:
         assert fernet is not None
         from daimon.adapters.mcp.github_router import (

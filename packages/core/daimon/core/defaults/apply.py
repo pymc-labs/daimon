@@ -32,6 +32,7 @@ async def apply_defaults(
     *,
     dry_run: bool = False,
     public_url: str | None = None,
+    door_names: frozenset[str] = frozenset(),
     run_preflight: bool = True,
 ) -> ApplyReport:
     # 1. Provision cli:local deterministically (idempotent; signup_credit=0 → no ledger row).
@@ -53,4 +54,5 @@ async def apply_defaults(
         dry_run=dry_run,
         run_preflight=run_preflight,
         public_url=public_url,
+        door_names=door_names,
     )

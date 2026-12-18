@@ -21,7 +21,8 @@ from daimon.core.defaults.metadata import (
     is_renamed_seeded_record,
 )
 from daimon.core.defaults.report import Action, ResourceOutcome
-from daimon.core.errors import DaimonError
+from daimon.core.errors import DaimonError, SpecError
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, adds_or_repoints_door
 from daimon.core.model_presets import model_choice_id
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import agent_spec, create_owned_agent, create_owned_environment
@@ -173,6 +174,7 @@ async def reconcile_owned_agent(
     account_id: uuid.UUID | None,
     managed: bool,
     create_only: bool,
+    door_names: frozenset[str] = frozenset(),
 ) -> ResourceOutcome:
     """Create the agent as a Daimon record unless one of that name is live.
 
@@ -195,6 +197,12 @@ async def reconcile_owned_agent(
         )
     if dry_run:
         return ResourceOutcome(kind="agent", name=spec.name, action=Action.CREATED)
+    if adds_or_repoints_door(
+        (),
+        ((str(server["name"]), str(server["url"])) for server in spec.mcp_servers or []),
+        door_names,
+    ):
+        raise SpecError(DOOR_CONNECTION_REFUSAL)
     provider = keyless_provider()
     metadata = build_metadata(
         tenant_id=tenant_id,

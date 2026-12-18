@@ -25,6 +25,7 @@ from daimon.core import credential_submit
 from daimon.core._models import PlatformPrincipal
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_pins import PIN_WRITE_REFUSAL
+from daimon.core.config import DoorServer, McpIdentitySettings
 from daimon.core.credential_requests import ENV_FILE_TARGET, build_skill_repo_target
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED
 from daimon.core.defaults.report import Action, ResourceOutcome
@@ -442,6 +443,38 @@ async def test_an_mcp_token_needs_setup_and_a_token_the_server_accepts(
     store.assert_awaited_once()
     dispatch.assert_awaited_once()
     assert "✅" in _edits(fake)[-1]
+
+
+async def test_mcp_form_issued_before_a_name_was_reserved_saves_nothing(
+    db_session_factory: async_sessionmaker[AsyncSession], account_id: uuid.UUID
+) -> None:
+    row = await _request(db_session_factory, account_id, kind="mcp", target="orchard-ledger")
+    runtime = _admin_runtime(db_session_factory, mcp=True)
+    runtime.settings.mcp_identity = McpIdentitySettings(
+        servers=[
+            DoorServer(
+                name="orchard-ledger",
+                url="https://orchard.example/mcp",
+                issuer="daimon",
+                audience="orchard-ledger",
+                workspaces=["discord:1"],
+                door={"tools": []},
+            )
+        ]
+    )
+    probe, store = AsyncMock(), AsyncMock()
+    runtime = dataclasses.replace(runtime, mcp_token_probe=probe)
+    with patch.object(module, "connect_mcp_server_with_token", store):
+        async with _running(TeamsApiFake(), runtime) as (service, dispatch):
+            answer = await post_activity(service, _submit(row.token))
+            await service.turns.drain(5)
+    assert answer["task"]["value"] == "This connection isn’t ready yet. Nothing was changed."
+    probe.assert_not_awaited()
+    store.assert_not_awaited()
+    dispatch.assert_not_awaited()
+    async with db_session_factory() as session:
+        saved = await peek_credential_request(session, token=row.token)
+    assert saved is not None and saved.used_at is None
 
 
 async def test_an_mcp_token_is_stored_attached_and_resumes_the_work(

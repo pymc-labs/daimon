@@ -94,9 +94,8 @@ def _router(
         metadata={"daimon_account": "acct", **meta},
         version=version,
         tools=[_TOOLSET],
+        mcp_servers=servers or [],
     )
-    if servers is not None:
-        agent = agent.model_copy(update={"mcp_servers": servers})
 
     def on_update(req: httpx.Request, _m: re.Match[str]) -> httpx.Response:
         body = json_body(req)
@@ -497,6 +496,55 @@ async def test_update_agent_refuses_a_new_connection_under_the_reserved_actions_
         )
     assert raised.value.kind == "invalid" and "reserved" in str(raised.value)
     assert updates == [], "nothing is written"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "refused"),
+    [
+        ([], [("orchard-ledger", "https://orchard.example/mcp")], True),
+        (
+            [("orchard-ledger", "https://old.example/mcp")],
+            [("orchard-ledger", "https://orchard.example/mcp")],
+            True,
+        ),
+        (
+            [("orchard-ledger", "https://old.example/mcp")],
+            [("orchard-ledger", "https://old.example/mcp")],
+            False,
+        ),
+        ([("orchard-ledger", "https://old.example/mcp")], [], False),
+        ([], [("other", "https://orchard.example/mcp")], False),
+    ],
+)
+async def test_editing_checks_new_connection_pairs_against_a_reserved_name(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    before: list[tuple[str, str]],
+    after: list[tuple[str, str]],
+    refused: bool,
+) -> None:
+    actor = await _actor(db_session, owner=True)
+    updates: list[dict[str, Any]] = []
+    before_servers = [{"type": "url", "name": name, "url": url} for name, url in before]
+    after_servers = [{"type": "url", "name": name, "url": url} for name, url in after]
+    deps = dataclasses.replace(
+        _deps(_router(actor.tenant_id, updates, servers=before_servers), db_session_factory),
+        door_names=frozenset({"orchard-ledger"}),
+    )
+    patch = AgentPatch(mcp_servers=after_servers, merge="replace")  # pyright: ignore[reportArgumentType]
+    if refused:
+        with pytest.raises(AgentEditError) as raised:
+            await agent_editing.update_agent(
+                deps, actor=actor, ma_agent_id="ag_x", patch=patch, expected_version=None
+            )
+        assert str(raised.value) == "This connection isn’t ready yet. Nothing was changed."
+        assert raised.value.kind == "invalid"
+        assert updates == []
+    else:
+        await agent_editing.update_agent(
+            deps, actor=actor, ma_agent_id="ag_x", patch=patch, expected_version=None
+        )
+        assert len(updates) == 1
 
 
 async def test_update_agent_keeps_a_connection_that_already_took_the_actions_name(

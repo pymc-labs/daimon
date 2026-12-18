@@ -114,6 +114,7 @@ async def defaults_apply(
             defaults_root,
             dry_run=dry_run,
             public_url=public_url,
+            door_names=rt.settings.mcp_identity.door_names,
         )
     # Other tenants' renames are reported but never fail the boot: one tenant's
     # error must not stop every container from starting.

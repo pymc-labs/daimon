@@ -85,6 +85,7 @@ from daimon.core.mcp_attach import (
     McpServerReplaceRefusedError,
     decide_mcp_connect,
 )
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mcp_oauth import INVITE_BUTTON_LABEL, invite_copy, start_url
 from daimon.core.mcp_token_check import check_token, rejected_token_message
 from daimon.core.mcp_token_connect import (
@@ -487,6 +488,8 @@ class TeamsCredentialRequests:
         elif row.kind == "env_file":
             work = self._save_env_file(row, agent, entries, service_url=url)
         elif row.kind == "mcp":
+            if row.target in self._runtime.settings.mcp_identity.door_names:
+                return dialog_message(DOOR_CONNECTION_REFUSAL)
             connect = await self._decide_mcp(row, agent, is_admin=is_admin)
             if not connect.refused:
                 rejected = await self._mcp_token_refusal(row, secret, url)

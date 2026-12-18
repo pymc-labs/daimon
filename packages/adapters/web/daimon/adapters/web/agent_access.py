@@ -59,6 +59,7 @@ def change_deps(runtime: WebRuntime, caller: WebCaller | None = None) -> AgentCh
             client=runtime.anthropic,
             session_factory=runtime.sessionmaker,
             public_url=base,
+            door_names=runtime.settings.mcp_identity.door_names,
             denied_tools=runtime.settings.tool_safety.denied,
             resolver_cache=runtime.resolver_cache,
             deployment_default=runtime.deployment_default,
