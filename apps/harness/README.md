@@ -462,7 +462,7 @@ and trailing slashes; a different server name cannot alias the reserved URL.
 
 Inline skills support UTF-8 text and base64 binary files with a verified SHA-256
 digest (canonical encoding documented in the mux README). The harness rechecks
-8 MiB per-skill and 24 MiB per-turn decoded limits, stages complete bundles under
+28 MiB per-skill and 56 MiB per-turn decoded limits, stages complete bundles under
 the session's `skills` directory, and records digests under its private
 `$HOME/.daimon/sessions/<id>/skills` directory. An unchanged
 digest skips rewriting files; changed bundles replace all previous files. Seed

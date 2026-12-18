@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 from types import SimpleNamespace
 from typing import Any
 
@@ -31,6 +32,17 @@ Factory = async_sessionmaker[AsyncSession]
 def bundle(name: str = "notes", body: str = "Take notes.") -> SkillBundle:
     return bundle_from_files(
         {"SKILL.md": f"---\nname: {name}\ndescription: Notes.\n---\n{body}".encode()}
+    )
+
+
+def compressible(name: str, size: int) -> SkillBundle:
+    """A bundle that holds `size` decoded bytes and a few hundred bytes zipped."""
+    manifest = bundle(name).preview.total_bytes
+    return bundle_from_files(
+        {
+            "SKILL.md": f"---\nname: {name}\ndescription: Notes.\n---\nTake notes.".encode(),
+            "data.bin": b"0" * (size - manifest),
+        }
     )
 
 
@@ -242,3 +254,55 @@ async def test_a_channel_adds_a_stored_skill_within_the_caps(
     assert await choose("helper/theirs") == "not_found"
     monkeypatch.setattr(selfhosted, "SKILL_MAX_BYTES", bundle("other").preview.total_bytes - 1)
     assert await choose("helper/other") == "too_large"
+
+
+async def test_channel_add_counts_decoded_bytes_not_zipped_ones(
+    db_session_factory: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tenant, account, scope, agent = await world(db_session_factory)
+    held = await add(db_session_factory, tenant, agent, account, compressible("held", 300_000))
+    await add(
+        db_session_factory, tenant, agent, account, compressible("big", 600_000), attach=False
+    )
+    more = await add(
+        db_session_factory, tenant, agent, account, compressible("more", 300_000), attach=False
+    )
+    await add(
+        db_session_factory, tenant, agent, account, compressible("next", 300_000), attach=False
+    )
+    running = ma_agent(
+        id=agent.ref.id,
+        name="helper",
+        skills=[{"type": "custom", "skill_id": held.skill_id, "version": held.version}],
+    )
+    channel = ChannelSkillRow(
+        tenant_id=tenant,
+        platform="slack",
+        channel_id="C1",
+        skill_id=more.skill_id,
+        version=more.version,
+        name="more",
+        owner_agent_name=None,
+        added_by_account_id=None,
+        added_at=dt.datetime(2026, 10, 20, tzinfo=dt.UTC),
+    )
+
+    async def choose(skill: str, current: tuple[ChannelSkillRow, ...] = ()):
+        async with db_session_factory() as db:
+            return await choose_channel_skill(
+                db,
+                None,  # type: ignore[arg-type]
+                tenant_id=tenant,
+                channel_id="C1",
+                skill=skill,
+                agent=running,
+                current=current,
+                platform="slack",
+                platform_skills={},
+            )
+
+    monkeypatch.setattr(selfhosted, "SKILL_MAX_BYTES", 500_000)
+    monkeypatch.setattr(selfhosted, "TURN_SKILLS_MAX_BYTES", 800_000)
+    assert await choose("helper/big") == "too_large"
+    assert not isinstance(await choose("helper/next"), str)
+    assert await choose("helper/next", (channel,)) == "too_large"

@@ -254,7 +254,7 @@ def test_skill_and_turn_decoded_byte_caps() -> None:
 
     content = "a" * SKILL_MAX_BYTES
     admitted = InlineSkill(name="a", files={"SKILL.md": content})
-    with pytest.raises(ValidationError, match="8 MiB"):
+    with pytest.raises(ValidationError, match="28 MiB"):
         InlineSkill(name="a", files={"SKILL.md": content + "a"})
     body = {
         "session_id": "s",
@@ -268,12 +268,12 @@ def test_skill_and_turn_decoded_byte_caps() -> None:
         "skills": [
             admitted.model_dump()
             | {"name": str(i), "sha256": InlineSkill(name=str(i), files=admitted.files).sha256}
-            for i in range(3)
+            for i in range(2)
         ],
     }
-    assert len(TurnRequest.model_validate(body).skills) == 3
+    assert len(TurnRequest.model_validate(body).skills) == 2
     body["skills"].append(InlineSkill(name="extra", files={"SKILL.md": "x"}).model_dump())
-    with pytest.raises(ValidationError, match="24 MiB"):
+    with pytest.raises(ValidationError, match="56 MiB"):
         TurnRequest.model_validate(body)
 
 

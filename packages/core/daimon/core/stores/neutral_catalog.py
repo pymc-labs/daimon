@@ -30,7 +30,7 @@ from mux.contracts.resources import Agent
 from mux.errors import ScopeViolation
 from mux.profiles import neutral_catalog_profile_for
 from mux.state.lease import Slot
-from sqlalchemy import ColumnElement, delete, func, select, text
+from sqlalchemy import ColumnElement, delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -64,7 +64,7 @@ class TenantSkill:
     version: str
     agent_name: str
     display_title: str
-    size: int
+    size: int  # decoded bytes, as the bundle's preview counts them
 
 
 type CatalogTable = type[NeutralAgentRevision] | type[NeutralSkillVersion]
@@ -425,7 +425,7 @@ async def list_tenant_skills(
             NeutralSkillVersion.version,
             NeutralSkillVersion.agent_name,
             NeutralSkillVersion.display_title,
-            func.length(NeutralSkillVersion.zip_bytes),
+            NeutralSkillVersion.preview["total_bytes"].as_integer(),
         ).where(
             NeutralSkillVersion.tenant_id == tenant_id,
             NeutralSkillVersion.provider == provider,

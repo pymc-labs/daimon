@@ -870,7 +870,7 @@ async def test_decoded_skill_caps_refuse_before_any_post(binary, per_turn):
                     binary_files={"asset.bin": base64.b64encode(data).decode()} if binary else {},
                     sha256="",
                 )
-                for i in range(4 if per_turn else 1)
+                for i in range(3 if per_turn else 1)
             ),
         )
 

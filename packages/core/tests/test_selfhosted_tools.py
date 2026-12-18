@@ -21,7 +21,6 @@ from daimon.core.skills.ingest import SkillBundle, SkillIngestError, bundle_from
 from daimon.core.stores.domain import ChannelSkillRow
 from daimon.core.turn.selfhosted_tools import (
     DAIMON_MCP_AUTH_ENV,
-    MAX_SKILL_BYTES,
     SkippedSkill,
     TurnTools,
     build_turn_tools,
@@ -271,22 +270,39 @@ def test_binary_files_round_trip_and_digest_covers_every_byte() -> None:
     assert mounted.sha256 == skill_sha256("skill", decoded)
 
 
-def test_decoded_per_skill_and_turn_caps() -> None:
-    with pytest.raises(SkillIngestError, match="decoded byte caps"):
-        build(
-            refs=(SkillRef(id="huge"),),
-            bundles={("huge", None): bundle("huge", **{"data.bin": b"x" * MAX_SKILL_BYTES})},
-        )
-    refs = tuple(SkillRef(id=f"large-{i}") for i in range(4))
-    bundles: dict[tuple[str, str | None], SkillBundle] = {}
-    for ref in refs:
-        manifest_size = bundle(ref.id).preview.total_bytes
-        bundles[(ref.id, None)] = bundle(
-            ref.id, **{"data.bin": b"x" * (MAX_SKILL_BYTES - manifest_size)}
-        )
-    assert len(build(refs=refs[:3], bundles=bundles).skills) == 3
-    with pytest.raises(SkillIngestError, match="decoded byte caps"):
-        build(refs=refs, bundles=bundles)
+def test_skills_over_the_decoded_caps_are_left_out_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from daimon.core.turn import selfhosted_tools
+
+    def sized(name: str, size: int) -> SkillBundle:
+        return bundle(name, **{"data.bin": b"x" * (size - bundle(name).preview.total_bytes)})
+
+    each = 2_000
+    monkeypatch.setattr(selfhosted_tools, "MAX_SKILL_BYTES", each)
+    monkeypatch.setattr(selfhosted_tools, "MAX_TURN_SKILL_BYTES", each * 3)
+    bundles: dict[tuple[str, str | None], SkillBundle] = {
+        ("huge", None): sized("huge", each + 1),
+        ("agent", None): sized("agent", each),
+        ("platform", None): sized("platform", each),
+        ("channel", "v1"): sized("channel", each),
+        ("late", "v1"): sized("late", 500),
+    }
+    tools = build(
+        refs=(SkillRef(id="huge"), SkillRef(id="agent")),
+        platform_refs=(SkillRef(id="platform"),),
+        rows=(row("channel", "channel"), row("late", "late", added_at=NOW + dt.timedelta(1))),
+        bundles=bundles,
+    )
+    assert [skill.name for skill in tools.skills] == [
+        "agent",
+        "channel",
+        "platform",
+    ]  # sorted by name
+    assert tools.skipped == (
+        SkippedSkill("huge", "too_large"),
+        SkippedSkill("late", "too_large"),
+    )
 
 
 def test_archive_decompression_is_bounded_before_full_read(monkeypatch: pytest.MonkeyPatch) -> None:

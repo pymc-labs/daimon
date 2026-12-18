@@ -147,10 +147,6 @@ def _inline_skill(
     digest_kind: Literal["content", "zip"],
 ) -> InlineSkill:
     cap = min(MAX_SKILL_BYTES, remaining_bytes)
-    if bundle.preview.total_bytes > cap:
-        raise SkillIngestError(
-            "Harness skills exceed decoded byte caps (8 MiB/skill, 24 MiB/turn)."
-        )
     digest = hashlib.sha256(bundle.zip_bytes).hexdigest()
     if digest != bundle.preview.content_hash:
         raise SkillIngestError("An admitted skill bundle has a different content digest.")
@@ -209,10 +205,12 @@ def build_turn_tools(
 ) -> TurnTools:
     """Pure preparation from authorized records; exact pins never fall back to latest.
 
-    Missing agent custom bundles fail closed. Provider built-ins and unavailable
-    pinned channel bundles are reported as skips. Platform/channel additions use
-    the shared ownership, mount and count rules. Archive corruption/digest/cap
-    failures refuse the turn rather than quietly changing requested content.
+    Missing agent custom bundles fail closed. Provider built-ins, unavailable
+    pinned channel bundles and skills over the decoded size caps (taken in the
+    order agent, platform, channel) are reported as skips. Platform/channel
+    additions use the shared ownership, mount and count rules. Archive
+    corruption and digest failures refuse the turn rather than quietly changing
+    requested content.
     With `daimon_tools` off the Daimon server is left out; its name stays reserved.
     A `relayed` server is mounted at its relay URL under the turn's own Daimon credential.
     """
@@ -285,6 +283,9 @@ def build_turn_tools(
         bundle = skill_bundles.get((ref.id, ref.version))
         if bundle is None:
             raise SkillIngestError("An admitted skill version has no local bundle.")
+        if bundle.preview.total_bytes > min(MAX_SKILL_BYTES, MAX_TURN_SKILL_BYTES - consumed):
+            skipped.append(SkippedSkill(bundle.preview.name, "too_large"))
+            return
         skill = _inline_skill(
             ref,
             bundle,

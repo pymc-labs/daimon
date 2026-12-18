@@ -3,7 +3,7 @@
 The catalog holds each version's bundle and the agent's record pins it. The rules of
 adding a skill are `neutral_resources.add_catalog_skill`'s, as for OpenAI and Gemini
 agents; this host supplies the storage. The size caps are those a turn enforces when it
-loads the skills (`mux.drivers.selfhosted.wire`), so a skill that is stored always loads.
+loads the skills (`mux.drivers.selfhosted.wire`), counted in decoded bytes.
 """
 
 from __future__ import annotations
@@ -44,12 +44,15 @@ def is_selfhosted_skill(skill_id: str) -> bool:
 
 
 def refuse_oversize(sizes: Iterable[int]) -> None:
-    """Refuse what a turn would refuse to load: one skill over 8 MiB, or all over 24 MiB."""
+    """Refuse what a reply would leave out: a skill over the per-skill cap, or all over the total.
+
+    `sizes` are decoded bytes (`SkillPreview.total_bytes`), of every skill the reply would load.
+    """
     held = list(sizes)
     if any(size > SKILL_MAX_BYTES for size in held) or sum(held) > TURN_SKILLS_MAX_BYTES:
         raise SkillIngestError(
-            f"A skill may hold at most {SKILL_MAX_BYTES // _MIB} MiB here, and an agent's "
-            f"skills together {TURN_SKILLS_MAX_BYTES // _MIB} MiB."
+            f"A skill may hold at most {SKILL_MAX_BYTES // _MIB} MiB decoded, and the skills "
+            f"of one reply together {TURN_SKILLS_MAX_BYTES // _MIB} MiB."
         )
 
 

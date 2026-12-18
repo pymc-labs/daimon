@@ -617,7 +617,9 @@ class TurnContext:
             files = bundle.decoded_files()
             total += sum(map(len, files.values()))
             if total > TURN_SKILLS_MAX_BYTES:
-                raise ValueError("turn skills exceed 24 MiB decoded bytes")
+                raise ValueError(
+                    f"turn skills exceed {TURN_SKILLS_MAX_BYTES // 2**20} MiB decoded bytes"
+                )
             if "SKILL.md" not in files:
                 raise ValueError("skill requires SKILL.md")
             instructions = files["SKILL.md"].decode("utf-8")

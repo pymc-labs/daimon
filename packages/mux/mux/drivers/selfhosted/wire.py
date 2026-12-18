@@ -186,8 +186,9 @@ class MCPServer(WireModel):
     headers_env: dict[str, str] = Field(default_factory=dict)
 
 
-SKILL_MAX_BYTES = 8 * 1024 * 1024
-TURN_SKILLS_MAX_BYTES = 24 * 1024 * 1024
+# Decoded bytes: one skill, and all of a reply's skills. Every size check counts the same unit.
+SKILL_MAX_BYTES = 28 * 1024 * 1024
+TURN_SKILLS_MAX_BYTES = 56 * 1024 * 1024
 
 
 def skill_sha256(name: str, files: Mapping[str, bytes]) -> str:
@@ -226,13 +227,13 @@ class InlineSkill(WireModel):
         decoded = {path: text.encode("utf-8") for path, text in self.files.items()}
         for path, data in self.binary_files.items():
             if len(data) > ((SKILL_MAX_BYTES + 2) // 3) * 4:
-                raise ValueError("skill exceeds 8 MiB decoded bytes")
+                raise ValueError(f"skill exceeds {SKILL_MAX_BYTES // 2**20} MiB decoded bytes")
             try:
                 decoded[path] = base64.b64decode(data, validate=True)
             except (ValueError, binascii.Error):
                 raise ValueError("skill binary file requires valid base64") from None
         if sum(map(len, decoded.values())) > SKILL_MAX_BYTES:
-            raise ValueError("skill exceeds 8 MiB decoded bytes")
+            raise ValueError(f"skill exceeds {SKILL_MAX_BYTES // 2**20} MiB decoded bytes")
         for path in decoded:
             validate_skill_path(path)
             parts = path.split("/")
@@ -404,7 +405,9 @@ class TurnRequest(WireModel):
             if isinstance(skill, InlineSkill)
         )
         if size > TURN_SKILLS_MAX_BYTES:
-            raise ValueError("turn skills exceed 24 MiB decoded bytes")
+            raise ValueError(
+                f"turn skills exceed {TURN_SKILLS_MAX_BYTES // 2**20} MiB decoded bytes"
+            )
         return self
 
     @model_validator(mode="after")

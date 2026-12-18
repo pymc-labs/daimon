@@ -5,11 +5,15 @@ never to a provider. Every way to add a skill to an agent ends in `add_agent_ski
 self-hosted agent to `skills.selfhosted`; every way to add one to a channel ends in
 `add_skill_to_channel`. A new caller of either is a new path: decide it here. The server skills
 library and the display listings stay Anthropic-only. Change this record with the behaviour.
+
+Sizes count decoded bytes everywhere (28 MiB a skill, 56 MiB a reply): a skill is refused when it
+is added, and a reply that still holds too many leaves the last ones out with a notice.
 """
 
 from __future__ import annotations
 
 import ast
+import datetime as dt
 from pathlib import Path
 
 import pytest
@@ -17,8 +21,11 @@ from daimon.core import channel_skills
 from daimon.core.anthropic_guard import without_anthropic
 from daimon.core.mux_backend import resource_scope
 from daimon.core.skills.add import add_agent_skill
-from daimon.core.skills.ingest import bundle_from_files
+from daimon.core.skills.ingest import SkillBundle, bundle_from_files
+from daimon.core.skills.selfhosted import add_selfhosted_skill
+from daimon.core.stores.domain import ChannelSkillRow
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.core.turn.selfhosted_tools import build_turn_tools
 from daimon.testing.db import (  # noqa: F401
     db_clean,
     db_engine,
@@ -29,7 +36,7 @@ from daimon.testing.db import (
 )
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
-from mux.contracts.ids import ModelRef
+from mux.contracts.ids import ModelRef, SkillRef
 from mux.contracts.resources import AgentSpec
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -122,3 +129,85 @@ async def test_an_agent_skill_is_added_without_any_anthropic_call(
         )
 
     assert added.action == "created" and added.skill_id.startswith("sh_skill_")
+
+
+def compressible(name: str, size: int) -> SkillBundle:
+    """`size` decoded bytes that zip to a few hundred: the zipped size says nothing."""
+    manifest = f"---\nname: {name}\ndescription: Notes.\n---\nTake notes.".encode()
+    return bundle_from_files({"SKILL.md": manifest, "data.bin": b"0" * (size - len(manifest))})
+
+
+async def test_sizes_count_decoded_bytes_at_the_channel_add_and_the_turn(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    mib = 1024 * 1024
+    async with db_session_factory() as db, db.begin():
+        tenant = await make_tenant(db)
+        account = await make_account(db, tenant=tenant)
+    scope = resource_scope(tenant_id=str(tenant.id), account_id=str(account.id))
+    record = await SelfHostedAgents(db_session_factory).create(
+        scope,
+        AgentSpec(name="helper", model=ModelRef(provider="selfhosted", id="gpt-6-luna")),
+        key="create",
+    )
+
+    async def allow(_facts: object) -> None:
+        return None
+
+    async def store(bundle: SkillBundle, *, attach: bool):
+        return await add_selfhosted_skill(
+            db_session_factory,
+            tenant_id=tenant.id,
+            agent_id=record.ref.id,
+            account_id=account.id,
+            bundle=bundle,
+            recheck=allow,  # type: ignore[arg-type]
+            attach=attach,
+        )
+
+    bundles = {name: compressible(name, 20 * mib) for name in ("one", "two", "three")}
+    held = [await store(bundles["one"], attach=True), await store(bundles["two"], attach=True)]
+    by_id = {item.skill_id: bundles[name] for item, name in zip(held, ("one", "two"), strict=True)}
+    third = await store(bundles["three"], attach=False)
+    assert third.version is not None
+    pins = [{"type": "custom", "skill_id": item.skill_id, "version": item.version} for item in held]
+    async with db_session_factory() as db:
+        refused = await channel_skills.choose_channel_skill(
+            db,
+            None,  # type: ignore[arg-type]
+            tenant_id=tenant.id,
+            channel_id="C1",
+            skill="helper/three",
+            agent=ma_agent(id=record.ref.id, name="helper", skills=pins),
+            current=(),
+            platform="slack",
+            platform_skills={},
+        )
+    assert refused == "too_large", "40 MiB held plus 20 MiB added is over 56 MiB decoded"
+
+    channel = ChannelSkillRow(
+        tenant_id=tenant.id,
+        platform="slack",
+        channel_id="C1",
+        skill_id=third.skill_id,
+        version=third.version,
+        name="three",
+        owner_agent_name=None,
+        added_by_account_id=None,
+        added_at=dt.datetime(2026, 10, 20, tzinfo=dt.UTC),
+    )
+    tools = build_turn_tools(
+        daimon_mcp_url="https://mcp.example/mcp",
+        tenant_id=tenant.id,
+        platform="slack",
+        channel_id="C1",
+        agent_names=("helper",),
+        skill_bundles={
+            **{(item.skill_id, item.version): by_id[item.skill_id] for item in held},
+            (third.skill_id, third.version): bundles["three"],
+        },
+        agent_skills=tuple(SkillRef(id=item.skill_id, version=item.version) for item in held),
+        channel_skills=(channel,),
+    )
+    assert [skill.name for skill in tools.skills] == ["one", "two"]
+    assert [(skip.reason, skip.name) for skip in tools.skipped] == [("too_large", "three")]
