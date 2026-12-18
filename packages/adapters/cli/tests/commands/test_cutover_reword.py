@@ -1,9 +1,10 @@
 """`daimon cutover reword`: which names it changes, and a run recorded, written, carried on
-after a stop, undone with the routine approvals it moved, and dropped. Synthetic workspace."""
+after a stop, and dropped. Synthetic workspace."""
 
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from pathlib import Path
 
@@ -13,7 +14,6 @@ from daimon.adapters.cli.commands.cutover import (
     run_drop,
     run_install,
     run_scan,
-    run_undo,
 )
 from daimon.adapters.cli.commands.cutover.names import NamesFileError, load_table, parse_table
 from daimon.adapters.cli.commands.cutover.reword import (
@@ -22,6 +22,7 @@ from daimon.adapters.cli.commands.cutover.reword import (
     routine_place,
     watch_places,
 )
+from daimon.adapters.cli.main import app
 from daimon.core.mcp_identity import routine_revision
 from daimon.core.stores import prompt_backups, routine_approvals, routines
 from daimon.core.stores.domain import RoutineRow
@@ -36,6 +37,10 @@ from typer.testing import CliRunner
 
 WORKSPACE = "900000000000000001"
 OWNER = "730000000000000001"
+ADMIN = "730000000000000002"
+OWNER_ACCOUNT_ID = uuid.UUID(int=1)
+ADMIN_ACCOUNT_ID = uuid.UUID(int=2)
+BACKUP_WARNING = "No command can restore these backups."
 TOOL = "acme_post"
 NAMES: dict[str, object] = {
     "servers": {"old-tools": "the new tool server, each tool by the name in renames"},
@@ -221,6 +226,22 @@ def test_a_names_file_holds_the_whole_table(tmp_path: Path) -> None:
     assert bad.exit_code == 2 and "key 5: not a key" in bad.output
 
 
+def test_reword_help_lists_the_commands_and_warns_about_backups() -> None:
+    runner = CliRunner(env={"COLUMNS": "100", "NO_COLOR": "1", "TERM": "dumb"})
+    help_output = runner.invoke(app, ["cutover", "reword", "--help"])
+    assert help_output.exit_code == 0, help_output.output
+    description, _, panels = help_output.output.partition("╭─ Options ")
+    commands_panel = panels.partition("╭─ Commands ")[2].partition("╰")[0]
+    assert set(re.findall(r"(?m)^│ (\S+)\s", commands_panel)) == {"scan", "install", "drop"}, (
+        help_output.output
+    )
+    assert BACKUP_WARNING in " ".join(description.split()), help_output.output
+
+    install_help = runner.invoke(app, ["cutover", "reword", "install", "--help"])
+    assert install_help.exit_code == 0, install_help.output
+    assert BACKUP_WARNING in " ".join(install_help.output.split()), install_help.output
+
+
 class Lines(list[str]):
     def __call__(self, line: str) -> None:
         self.append(line)
@@ -230,19 +251,22 @@ async def _workspace(sessions: async_sessionmaker[AsyncSession]) -> dict[str, Ro
     """A workspace with routines to reword and one only a person can fix."""
     async with sessions.begin() as db:
         tenant = await make_tenant(db, workspace_id=WORKSPACE)
-        owner = await make_account(db, tenant=tenant)
-        admin = await make_account(db, tenant=tenant)
+        owner = await make_account(db, tenant=tenant, id=OWNER_ACCOUNT_ID)
+        admin = await make_account(db, tenant=tenant, id=ADMIN_ACCOUNT_ID)
         await make_platform_principal(
             db, platform="discord", external_id=OWNER, tenant=tenant, account=owner
         )
+        await make_platform_principal(
+            db, platform="discord", external_id=ADMIN, tenant=tenant, account=admin
+        )
         made = {
             name: await make_routine(
-                db, tenant=tenant, created_by_user_id=OWNER, trigger_message=text
+                db, tenant=tenant, created_by_user_id=creator, trigger_message=text
             )
-            for name, text in (
-                ("approved", "Each Monday read the sheet with acme_read."),
-                ("edited", "Post stats_hits numbers."),
-                ("person", "Count with old-tools/query."),
+            for name, creator, text in (
+                ("approved", OWNER, "Each Monday read the sheet with acme_read."),
+                ("edited", ADMIN, "Post stats_hits numbers."),
+                ("person", OWNER, "Count with old-tools/query."),
             )
         }
         approved = made["approved"]
@@ -298,7 +322,7 @@ async def _approved_at(
         )
 
 
-async def test_a_run_rewords_routines_moves_their_approvals_and_undoes_cleanly(
+async def test_a_run_rewords_routines_moves_their_approvals_and_drops_backups(
     schema_sessionmaker: async_sessionmaker[AsyncSession],
 ) -> None:
     sessions = schema_sessionmaker
@@ -330,9 +354,13 @@ async def test_a_run_rewords_routines_moves_their_approvals_and_undoes_cleanly(
         routine_place(approved.id): "written",
         routine_place(edited.id): "written",
     }
-    assert {c.owner_account_id for c in changes} != {None}, "the owner's text names the owner"
+    assert {c.place: c.owner_account_id for c in changes} == {
+        routine_place(approved.id): OWNER_ACCOUNT_ID,
+        routine_place(edited.id): ADMIN_ACCOUNT_ID,
+    }, "each backup records the owner of its own routine"
     assert all(c.undo_facts["names"] == NAMES for c in changes), "the run keeps its table"
     assert f"{routine_place(approved.id)}: written; 1 routine approvals moved" in out
+    assert BACKUP_WARNING in out, "installation warns that no command can restore the backups"
     now = await _routine(sessions, approved)
     assert now.trigger_message == "Each Monday read the sheet with acme_fetch."
     assert now.created_by_user_id == OWNER, "the owner stays"
@@ -344,40 +372,14 @@ async def test_a_run_rewords_routines_moves_their_approvals_and_undoes_cleanly(
 
     out = Lines()
     assert await _install(sessions, out, tenant_id, run) == 0
-    assert out == [f"Run {run}: 0 written, 0 skipped. Run install again with --run to finish a "
-                   "skipped place."], "a finished run writes nothing again"  # fmt: skip
-
-    # A person edits one reworded routine after the install: the undo leaves it.
-    async with sessions.begin() as db:
-        current = await routines.get_routine(db, edited.id, tenant_id=tenant_id)
-        assert current is not None
-        await routines.operator_reword_routine(
-            db, edited.id, tenant_id=tenant_id, trigger_message="Post the numbers.",
-            expected_sha256=routines.prompt_sha256(current.trigger_message),
-            expected_updated_at=current.updated_at, operator="ops", reason="a person's edit",
-        )  # fmt: skip
-    out = Lines()
-    assert await run_undo(sessions, out, tenant_id=tenant_id, operator="ops", run_id=None,
-                          dry_run=True) == 1  # fmt: skip
-    assert out[-1].startswith(f"Would put back 1 places of run {run}; 1 left")
-    assert (await _routine(sessions, approved)).trigger_message == now.trigger_message
-
-    out = Lines()
-    assert await run_undo(sessions, out, tenant_id=tenant_id, operator="ops", run_id=None,
-                          dry_run=False) == 1  # fmt: skip
-    assert f"{routine_place(edited.id)}: kept: someone changed it since" in out
-    back = await _routine(sessions, approved)
-    assert back.trigger_message == approved.trigger_message
-    assert _revision(back) == _revision(approved)
-    assert await _approved_at(sessions, back, _revision(approved)), "the approval came back"
-    assert (await _routine(sessions, edited)).trigger_message == "Post the numbers."
-    out = Lines()
-    assert await run_undo(sessions, out, tenant_id=tenant_id, operator="ops", run_id=run,
-                          dry_run=False) == 0, "an undone run puts nothing back twice"  # fmt: skip
+    assert out == [
+        BACKUP_WARNING,
+        f"Run {run}: 0 written, 0 skipped. Run install again with --run to finish a skipped place.",
+    ], "a finished run writes nothing again"
 
     out = Lines()
     assert await run_drop(sessions, out, tenant_id=tenant_id, run_id=run) == 0
-    assert out == [f"Dropped run {run}: 2 backed-up places. It can no longer be undone."]
+    assert out == [f"Dropped run {run}: 2 backed-up places."]
     assert await run_drop(sessions, Lines(), tenant_id=tenant_id, run_id=run) == 1
 
 
@@ -412,75 +414,3 @@ async def test_a_place_changed_after_the_plan_is_skipped_and_finished_on_the_nex
     out = Lines()
     assert await _install(sessions, out, tenant_id, run) == 0
     assert f"{routine_place(approved.id)}: written; 1 routine approvals moved" in out
-
-
-async def _live(
-    sessions: async_sessionmaker[AsyncSession], row: RoutineRow, revision: str, tool: str = TOOL
-) -> routine_approvals.RoutineApproval | None:
-    async with sessions() as db:
-        return await routine_approvals.live_approval(
-            db, tenant_id=row.tenant_id, routine_id=row.id, tool=tool, routine_revision=revision
-        )
-
-
-async def test_undo_moves_back_only_the_approvals_install_moved(
-    schema_sessionmaker: async_sessionmaker[AsyncSession],
-) -> None:
-    sessions = schema_sessionmaker
-    made = await _workspace(sessions)
-    approved, edited = made["approved"], made["edited"]
-    tenant_id = approved.tenant_id
-    first = await _live(sessions, approved, _revision(approved))
-    assert first is not None and first.approved_by_account_id is not None
-    admin = first.approved_by_account_id
-    async with sessions.begin() as db:
-        await routine_approvals.approve(
-            db, tenant_id=tenant_id, routine_id=edited.id, tool=TOOL,
-            routine_revision=_revision(edited), approved_by_account_id=admin,
-        )  # fmt: skip
-    assert await _install(sessions, Lines(), tenant_id, None) == 0
-    now_a, now_e = await _routine(sessions, approved), await _routine(sessions, edited)
-    kept = await _live(sessions, now_e, _revision(now_e))
-    assert kept is not None
-
-    # Between install and undo: the moved approval of one routine is pinned to a vendor
-    # account; on the other an admin grants another tool, and withdraws and replaces the
-    # moved one.
-    async with sessions.begin() as db:
-        assert await routine_approvals.pin_vendor_account(
-            db, tenant_id=tenant_id, approval_id=kept.id, vendor_account="team@example.com"
-        )
-        await routine_approvals.approve(
-            db, tenant_id=tenant_id, routine_id=approved.id, tool="acme_other",
-            routine_revision=_revision(now_a), approved_by_account_id=admin,
-        )  # fmt: skip
-        await routine_approvals.remove(
-            db, tenant_id=tenant_id, routine_id=approved.id, tool=TOOL, removed_by_account_id=admin
-        )
-        replaced = await routine_approvals.approve(
-            db, tenant_id=tenant_id, routine_id=approved.id, tool=TOOL,
-            routine_revision=_revision(now_a), approved_by_account_id=admin,
-        )  # fmt: skip
-    assert replaced is not None and replaced.id != first.id
-
-    out = Lines()
-    assert await run_undo(sessions, out, tenant_id=tenant_id, operator="ops", run_id=None,
-                          dry_run=True) == 0  # fmt: skip
-    assert f"{routine_place(approved.id)}: undone" in out, "nothing of the run's left to move"
-    assert f"{routine_place(edited.id)}: undone; 1 routine approvals moved" in out
-    out = Lines()
-    assert await run_undo(sessions, out, tenant_id=tenant_id, operator="ops", run_id=None,
-                          dry_run=False) == 0  # fmt: skip
-    assert f"{routine_place(approved.id)}: undone" in out
-    assert f"{routine_place(edited.id)}: undone; 1 routine approvals moved" in out
-
-    back_a = await _routine(sessions, approved)
-    assert back_a.trigger_message == approved.trigger_message
-    assert await _live(sessions, back_a, _revision(approved)) is None, "the withdrawn one stays"
-    for tool in (TOOL, "acme_other"):
-        assert await _live(sessions, back_a, _revision(now_a), tool), "the admin's stay put"
-    back = await _live(sessions, edited, _revision(edited))
-    assert back is not None
-    assert (back.id, back.vendor_account, back.approved_by_account_id) == (
-        kept.id, "team@example.com", admin,
-    ), "the same approval, with its vendor account and approver"  # fmt: skip

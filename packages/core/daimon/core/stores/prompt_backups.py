@@ -3,11 +3,11 @@
 The cutover's rewording step changes text that names a tool the switch renames: routine
 prompts, agent instructions, memory notes. Before its first write it records every change
 of the run here as `planned`; after each write it marks that change `written`. Run again
-after a stop, it carries on from the record; its undo reads only the record, last change
-first, and marks each change `undone`, or `kept` when a person has edited the place since.
+after a stop, it carries on from the record. Older runs can also contain `undone` and
+`kept` entries.
 
 A change of one person's text names them (`owner_account_id`) and goes with their account.
-`delete_run` drops a run once it is no longer to be undone.
+`delete_run` drops a run's backups.
 
 Every function runs in the caller's session and transaction.
 """
@@ -33,7 +33,7 @@ Status = Literal["planned", "written", "undone", "kept"]
 @dataclass(frozen=True)
 class Rewrite:
     """One place's change: where (the step's own name for the place), its text before and
-    after, what undoing it needs, whose text it is, and how far it got."""
+    after, its recorded details, whose text it is, and how far it got."""
 
     place: str
     before: str
@@ -90,8 +90,8 @@ async def mark(
     status: Status,
     undo_facts: Mapping[str, Any] | None = None,
 ) -> bool:
-    """Set how far one change got, and what undoing it needs when given. False: the run
-    has no such place (erased with its owner, or never recorded)."""
+    """Set the change's status and update its recorded details when given. Return false
+    if the place was erased with its owner or was never recorded."""
     values: dict[str, Any] = {"status": status, "updated_at": func.now()}
     if undo_facts is not None:
         values["undo_facts"] = dict(undo_facts)
@@ -154,8 +154,8 @@ async def count_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> 
 
 
 async def erase_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
-    """Remove every backed-up change of the account's own text (the account row would
-    cascade them too); how many went. Undo then leaves those places as they are."""
+    """Remove the account's own backed-up changes and return the number removed. The
+    account row would cascade them too."""
     done = await session.execute(
         delete(PromptRewriteBackup).where(PromptRewriteBackup.owner_account_id == account_id)
     )

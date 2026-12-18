@@ -25,6 +25,8 @@ from daimon.core.stores import prompt_backups
 from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+_BACKUP_WARNING = "No command can restore these backups."
+
 cutover_app = typer.Typer(
     help="Reword saved text and copy account links.",
     hidden=True,
@@ -32,10 +34,8 @@ cutover_app = typer.Typer(
 )
 reword_app = typer.Typer(
     help=(
-        "Change saved text that names a tool the switch renames or removes, and undo it. "
-        "Each run keeps a backup of every place it changed until you drop it: keep it until "
-        "the switch is final (the release that removes the source system's tools), so the "
-        "switch can still be rolled back, then drop it."
+        "Find old tool names in saved text and apply renames. "
+        f"Each run keeps a backup of every place it changed until you drop it. {_BACKUP_WARNING}"
     ),
     no_args_is_help=True,
 )
@@ -171,38 +171,13 @@ async def run_install(
             out(f"{place}: would be reworded")
         out(f"Would reword {len(left)} places of run {run_id}; nothing was written.")
         return 0
+    out(_BACKUP_WARNING)
     counts = _say_steps(out, await reword.install(sessions, tenant_id, run_id, operator=operator))
     out(
         f"Run {run_id}: {counts['written']} written, {counts['skipped']} skipped. "
         "Run install again with --run to finish a skipped place."
     )
     return 1 if counts["skipped"] else 0
-
-
-async def run_undo(
-    sessions: async_sessionmaker[AsyncSession],
-    out: Out,
-    *,
-    tenant_id: uuid.UUID,
-    operator: str,
-    run_id: uuid.UUID | None,
-    dry_run: bool,
-) -> int:
-    """Undo a run (the latest when `run_id` is None); 1 when a place was kept or skipped."""
-    if run_id is None:
-        async with sessions() as session:
-            run_id = await prompt_backups.latest_run(session, tenant_id=tenant_id)
-        if run_id is None:
-            out("No rewording run in this workspace: nothing to undo.")
-            return 1
-    steps = await reword.undo(sessions, tenant_id, run_id, operator=operator, dry_run=dry_run)
-    counts = _say_steps(out, steps)
-    verb = "Would put back" if dry_run else "Put back"
-    out(
-        f"{verb} {counts['undone']} places of run {run_id}; {counts['kept']} left as someone "
-        f"changed them, {counts['skipped']} skipped." + (" Nothing was written." if dry_run else "")
-    )
-    return 1 if counts["kept"] or counts["skipped"] else 0
 
 
 async def run_drop(
@@ -213,7 +188,7 @@ async def run_drop(
     if not gone:
         out(f"No run {run_id} in this workspace.")
         return 1
-    out(f"Dropped run {run_id}: {gone} backed-up places. It can no longer be undone.")
+    out(f"Dropped run {run_id}: {gone} backed-up places.")
     return 0
 
 
@@ -224,19 +199,22 @@ def scan_command(tenant: TenantOption, names: NamesOption) -> None:
     _cli(lambda sessions, out, _op: run_scan(sessions, out, tenant_id=tenant, table=table))
 
 
-@reword_app.command("install")
+@reword_app.command(
+    "install",
+    help=(
+        "Reword every routine prompt that names a renamed tool, keeping a backup of each. "
+        f"{_BACKUP_WARNING}\n\n"
+        "Without --run it starts a new run from the names file; with --run it finishes the places "
+        "that run skipped, with the names it was planned with. A routine's approvals move with its "
+        "prompt when the change is only renamed tools."
+    ),
+)
 def install_command(
     tenant: TenantOption,
     names: NewRunNamesOption = None,
     run: RunOption = None,
     dry_run: DryRunOption = False,
 ) -> None:
-    """Reword every routine prompt that names a renamed tool, keeping a backup of each.
-
-    Without --run it starts a new run from the names file; with --run it finishes the places
-    that run skipped, with the names it was planned with. A routine's approvals move with its
-    prompt when the change is only renamed tools.
-    """
     if run is not None and names is not None:
         raise typer.BadParameter(
             "a run carries on with the names it was planned with: leave it out with --run.",
@@ -258,27 +236,12 @@ def install_command(
     )
 
 
-@reword_app.command("undo")
-def undo_command(
-    tenant: TenantOption, run: RunOption = None, dry_run: DryRunOption = False
-) -> None:
-    """Put back what a run changed (the latest run without --run), with the approvals it
-    moved. A place someone changed since is left as they made it."""
-    _cli(
-        lambda sessions, out, operator: run_undo(
-            sessions, out, tenant_id=tenant, operator=operator, run_id=run, dry_run=dry_run
-        )
-    )
-
-
 @reword_app.command("drop")
 def drop_command(
     tenant: TenantOption,
     run: Annotated[uuid.UUID, typer.Option("--run", help="The run to drop.")],
 ) -> None:
-    """Delete a run's backups once the switch is final: after the release that removes the
-    source system's tools, putting the old names back would only break routines. A dropped
-    run can no longer be undone."""
+    """Delete a run's backups after the release that removes the source system's tools."""
     _cli(lambda sessions, out, _op: run_drop(sessions, out, tenant_id=tenant, run_id=run))
 
 
