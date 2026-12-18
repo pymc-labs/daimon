@@ -68,12 +68,15 @@ follows, a connected server or a channel. Admins and owners attach them to an ag
 a channel can add its own.
 
 Each skill feature (platform, agent and channel skills) is On, Dynamic or Off, as are
-artifacts, notebooks, Microsoft 365 and workflows. With Dynamic, a Claude agent in a chat
-is told the skills' names and loads one only when a task needs it; a capability keeps its
-tools. It suits instruction skills: only text files up to 200,000 bytes load, so a skill
-with scripts, fonts or images works best On. Built-in skills stay attached, and elsewhere
-Dynamic works as On. Moving a capability between On and Dynamic reaches running
-conversations; the skill features wait for a new one.
+artifacts, notebooks, Microsoft 365 and workflows. With Dynamic, an agent in a chat is told
+the skills' names and loads one only when a task needs it. Built-in skills stay attached,
+and a capability keeps its tools. Where the agent's sandbox can reach Daimon, loading a
+skill also gives a command that saves its other files to disk. Moving a capability between
+On and Dynamic reaches running conversations; the skill features wait for a new one.
+
+Claude agents load every kind. Gemini and OpenAI agents load channel skills, and their
+other skills stay attached. A conversation that can't load skills runs Dynamic as On: a
+routine, a workflow step, a shared thread or a self-hosted agent.
 
 A conversation attaches at most 50 skills. Dynamic ones take no slot, so a channel can
 add up to 200. A conversation that can't load skills attaches the first 50 and tells the
