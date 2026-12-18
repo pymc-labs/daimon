@@ -176,7 +176,7 @@ class DmBurst[T]:
                 del self.unanswered[: len(group)]
                 if (key_of := self._key_of) is not None:
                     # What the reply took is answered; the rest waits for the next.
-                    taken = {id(i) for i in self.unanswered if steering.took(key_of(i))}
+                    taken = {id(i) for i in self.unanswered if await steering.took(key_of(i))}
                     if taken and finish is not None:
                         await finish([i for i in self.unanswered if id(i) in taken])
                     self.unanswered = [i for i in self.unanswered if id(i) not in taken]

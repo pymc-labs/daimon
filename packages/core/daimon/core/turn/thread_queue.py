@@ -152,7 +152,7 @@ class ThreadQueue[Key: Hashable, Message]:
         if steered is None:
             return queued
         key_of, finish = steered
-        taken = {id(message) for message in queued if steering.took(key_of(message))}
+        taken = {id(message) for message in queued if await steering.took(key_of(message))}
         if taken:
             await finish([message for message in queued if id(message) in taken])
         return [message for message in queued if id(message) not in taken]

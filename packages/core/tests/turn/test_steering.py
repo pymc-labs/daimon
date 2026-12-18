@@ -65,9 +65,28 @@ async def test_each_offer_is_taken_or_left_for_the_next_reply(answers, shown, ta
     reply = running(harness)
     assert await steering.offer(reply, "ann", "also this", "m1") is shown
     await steering.settle(reply)
-    assert steering.took("m1") is taken
-    assert not steering.took("m1"), "a taken message is answered once"
+    assert await steering.took("m1") is taken
+    assert not await steering.took("m1"), "a taken message is answered once"
     assert harness.ends == (len(answers) > 1), "a turn still holding it is ended first"
+
+
+async def test_an_offer_undecided_when_settling_ends_is_decided_before_the_next_reply(
+    monkeypatch,
+):
+    monkeypatch.setattr(steering, "SETTLE_S", 0.05)
+    harness = Harness("queued", "processed")
+    reply = running(harness)
+    assert await steering.offer(reply, "ann", "also this", "m1")
+    slow = harness.end
+
+    async def end() -> None:
+        await asyncio.sleep(0.1)  # settling hits its bound while the turn ends
+        await slow()
+
+    reply._end = end
+    await steering.settle(reply)
+    assert await steering.took("m1"), "the turn took it: the next reply must not answer it"
+    assert not await steering.took("m1")
 
 
 class PausedTurn:
@@ -111,7 +130,7 @@ async def test_a_message_steered_into_a_paused_reply_is_answered_once(ending, ta
     if ending != "deadline":
         turn.finish(delivered=ending == "approved")
     await steering.settle(reply)
-    assert steering.took("m1") is taken, "taken, or else it starts the next reply"
+    assert await steering.took("m1") is taken, "taken, or else it starts the next reply"
     assert turn.cancels == cancels
 
 

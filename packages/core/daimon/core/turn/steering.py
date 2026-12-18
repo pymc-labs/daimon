@@ -6,7 +6,8 @@ runs for the same person in the same conversation and its backend accepts it (on
 self-hosted reply opens for this). It is taken only once the backend delivered it. When
 the reply ends, `settle` asks again for each offer still waiting; if one still waits, it
 ends the backend's turn first, which nobody reads any more, then asks until the answer
-is final. One not taken starts the next reply, as before. A message is therefore answered
+is final; one still undecided at settling's bound is asked about again before the next reply
+(`took`). One not taken starts the next reply, as before. A message is therefore answered
 once: by the running reply, or by the next.
 """
 
@@ -35,6 +36,7 @@ _ASK_GAP_S = 0.25
 _REFUSED = frozenset({"turn_not_running", "expected_turn_mismatch", "empty_input"})
 _TAKEN_BOUND = 10_000
 _taken: dict[str, None] = {}
+_unsettled: dict[str, tuple[Reply, str]] = {}
 
 current: ContextVar[Reply | None] = ContextVar("steering_reply", default=None)
 
@@ -48,6 +50,7 @@ class Reply:
         self._steer: Steer | None = None
         self._end: End | None = None
         self._closed = False
+        self._ended = False
         self._offers: dict[str, tuple[str, asyncio.Task[str | None]]] = {}
 
     def open(self, session: str, steer: Steer, end: End) -> None:
@@ -72,29 +75,38 @@ class Reply:
 
     async def settle(self) -> None:
         """Close, then record each offer the backend delivered; one still waiting ends the
-        turn, so its answer becomes final."""
+        turn, so its answer becomes final. One undecided at the bound waits for `took`."""
         self._closed = True
         offers = list(self._offers.items())
-        firsts = await asyncio.gather(
-            *(task for _, task in self._offers.values()), return_exceptions=True
-        )
-        ended = False
+        for key, (text, _) in offers:
+            _hold(_unsettled, key, (self, text))
+        firsts = await asyncio.gather(*(task for _, (_, task) in offers), return_exceptions=True)
         for (key, (text, _)), first in zip(offers, firsts, strict=True):
-            state = first if isinstance(first, str) or first is None else "unknown"
-            for _ in range(_ASKS):
-                if state not in ("queued", "unknown") or self._steer is None:
-                    break
-                if not ended and self._end is not None:
-                    ended = True
-                    with contextlib.suppress(Exception):
-                        await self._end()
-                else:
-                    await asyncio.sleep(_ASK_GAP_S)
-                state = await _status(self._steer, text, key)
-            if state == "processed":
-                _taken[key] = None
-                while len(_taken) > _TAKEN_BOUND:
-                    del _taken[next(iter(_taken))]
+            await self.decide(key, text, first if isinstance(first, str | None) else "unknown")
+
+    async def decide(self, key: str, text: str, state: str | None) -> None:
+        """Ask until the offer's answer is final; a resend of the same key is safe."""
+        for _ in range(_ASKS):
+            if state not in ("queued", "unknown") or self._steer is None:
+                break
+            if not self._ended and self._end is not None:
+                self._ended = True
+                with contextlib.suppress(Exception):
+                    await self._end()
+            else:
+                await asyncio.sleep(_ASK_GAP_S)
+            state = await _status(self._steer, text, key)
+        if state in ("queued", "unknown"):
+            return
+        _unsettled.pop(key, None)
+        if state == "processed":
+            _hold(_taken, key, None)
+
+
+def _hold[V](held: dict[str, V], key: str, value: V) -> None:
+    held[key] = value
+    while len(held) > _TAKEN_BOUND:
+        del held[next(iter(held))]
 
 
 async def _status(steer: Steer, text: str, key: str) -> str | None:
@@ -134,13 +146,20 @@ async def offer(reply: Reply | None, person: str, text: str, key: str) -> bool:
 
 
 async def settle(reply: Reply | None) -> None:
-    """Settle a turn's reply, bounded; an offer whose answer is unknown was not taken."""
+    """Settle a turn's reply, bounded; `took` decides an offer it left undecided."""
     if reply is None:
         return
     with contextlib.suppress(Exception):
         await asyncio.wait_for(reply.settle(), SETTLE_S)
 
 
-def took(key: str) -> bool:
-    """Whether a reply took the message keyed `key`; it is then answered."""
+async def took(key: str) -> bool:
+    """Whether a reply took the message keyed `key`; it is then answered. One its reply left
+    undecided is asked about again, its turn ended; still unknown, the backend could not be
+    reached, and the next reply, which needs it too, answers it or fails."""
+    if (held := _unsettled.pop(key, None)) is not None:
+        reply, text = held
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(reply.decide(key, text, "unknown"), SETTLE_S)
+        _unsettled.pop(key, None)
     return _taken.pop(key, False) is None
