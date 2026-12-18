@@ -74,6 +74,8 @@ def _latest(observations: Iterable[UsageObservation]) -> dict[str, UsageObservat
 
 def _cents(each: UsageObservation, price: ProviderPrice, provider: Provider) -> Decimal | None:
     """One observation's cost in US cents, as `priced_cents` counts it; None if unpriceable."""
+    from daimon.core.selfhosted_usage import billable_price
+
     if each.completeness == "unknown":
         return None
     # The meter names no model; the admitted one is the model of the turn.
@@ -83,10 +85,13 @@ def _cents(each: UsageObservation, price: ProviderPrice, provider: Provider) -> 
             **({"completeness": "measured"} if each.completeness == "partial" else {}),
         }
     )
-    cost = provider_cost_of(counted, price, infrastructure_usd=Decimal(0))
+    billable = billable_price(counted, price)
+    if billable is None:
+        return None
+    cost = provider_cost_of(counted, billable, infrastructure_usd=Decimal(0))
     tiered = price.max_priced_input_tokens is not None
     if cost is None and tiered and price.long_context_multipliers is None:
-        floor = replace(price, max_priced_input_tokens=None)
+        floor = replace(billable, max_priced_input_tokens=None)
         cost = provider_cost_of(counted, floor, infrastructure_usd=Decimal(0))
         if cost is not None:
             log.warning("turn.spend_priced_at_base_rate", model=price.model)

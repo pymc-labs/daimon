@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, cast
@@ -133,17 +134,28 @@ class SelfhostedTariff(BaseModel):
         )
 
 
-def _unpriced(usage: UsageObservation, price: ProviderPrice) -> str | None:
-    """Why the frozen price cannot bound this request's cost, checked before pricing.
+def billable_price(usage: UsageObservation, price: ProviderPrice) -> ProviderPrice | None:
+    """The price that bills this request; None while nothing bounds its cost: a search
+    the price lists no rate for, with no reported cost.
 
-    A `free` price bounds every stage: only infrastructure bills."""
+    A `free` price bills only infrastructure. A `reported` cost the price cannot bound
+    (a cache write or search it lists no rate for) bills as reported: the missing rate is
+    set so that its stage alone reaches that cost, the ceiling `provider_cost_of` caps
+    at. Otherwise a cache write with no listed rate bills as input."""
     if price.source == "free":
-        return None
-    if usage.input_cache_write_tokens and price.cache_write is None:
-        return "cache_write_unpriced"
-    if usage.web_searches and price.web_search is None:
-        return "web_search_unpriced"
-    return None
+        return price
+    writes = (usage.input_cache_write_tokens or 0) if price.cache_write is None else 0
+    searches = usage.web_searches if price.web_search is None else 0
+    reported = usage.reported_cost_usd
+    if not writes and not searches:
+        return price
+    if price.source == "reported" and reported is not None:
+        return replace(
+            price,
+            cache_write=reported * 1_000_000 / writes if writes else price.cache_write,
+            web_search=WebSearchPrice(usd=reported) if searches else price.web_search,
+        )
+    return None if searches else replace(price, cache_write=price.input)
 
 
 def selfhosted_cost(
@@ -151,9 +163,10 @@ def selfhosted_cost(
 ) -> Decimal | None:
     """One request's bill at a frozen price, as a turn's is settled; None, never billed,
     while the price cannot bound it (a side call has no later settlement)."""
-    if _unpriced(usage, price) is not None:
+    billable = billable_price(usage, price)
+    if billable is None:
         return None
-    return provider_cost_of(usage, price, infrastructure_usd=infrastructure_usd)
+    return provider_cost_of(usage, billable, infrastructure_usd=infrastructure_usd)
 
 
 def _admitted_model(identity: _SelfhostedBillingIdentity) -> ModelRef:
@@ -395,7 +408,17 @@ async def record_selfhosted_usage(
         elif reason is None and infrastructure_usd is None:
             reason = "infrastructure_unknown"
         elif reason is None and price is not None:
-            reason = _unpriced(billing_observation, price)
+            listed, price = price, billable_price(billing_observation, price)
+            if price is None:
+                reason = "web_search_unpriced"
+            elif price is not listed:
+                log.warning(
+                    "selfhosted.unlisted_rate_billed",
+                    tenant_id=str(tenant_id),
+                    model=listed.model,
+                    source=listed.source,
+                    reported_usd=str(observation.reported_cost_usd),
+                )
         if reason is None and price is not None and infrastructure_usd is not None:
             try:
                 billed = provider_cost_of(

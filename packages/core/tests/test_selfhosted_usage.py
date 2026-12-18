@@ -251,19 +251,19 @@ async def test_missing_infrastructure_and_unexpected_model_remain_pending(sessio
 
 
 @pytest.mark.parametrize(
-    ("changes", "reason"),
+    ("tariff", "changes", "reason"),
     [
-        ({"input_cache_write_tokens": 50}, "cache_write_unpriced"),
-        ({"web_searches": 1}, "web_search_unpriced"),
-        ({"output_tokens": None}, "usage_counts_missing"),
-        ({"model": ModelRef(provider="selfhosted", id="other-model")}, "model_mismatch"),
+        (TARIFF, {"web_searches": 1}, "web_search_unpriced"),
+        (REPORTED, {"web_searches": 1, "reported_cost_usd": None}, "web_search_unpriced"),
+        (REPORTED, {"output_tokens": None}, "usage_counts_missing"),
+        (REPORTED, {"model": ModelRef(provider="selfhosted", id="other-model")}, "model_mismatch"),
     ],
-    ids=["cache_write", "web_search", "counts", "model"],
+    ids=["table_search", "unreported_search", "counts", "model"],
 )
-async def test_an_unknown_cost_stays_pending_under_its_reason(sessions, changes, reason):
-    """A reported cost never stands in for what the frozen price cannot bound."""
-    await admit(sessions, tariff=REPORTED, key="reported")
-    usage = observation(reported_cost_usd=Decimal("0.001"), **changes)
+async def test_an_unknown_cost_stays_pending_under_its_reason(sessions, tariff, changes, reason):
+    """Nothing bounds these costs: no listed rate and no reported cost, or no counts."""
+    await admit(sessions, tariff=tariff, key="reported")
+    usage = observation(**{"reported_cost_usd": Decimal("0.001"), **changes})
     assert not await record(sessions, usage, admission_key="reported")
     assert await balance(sessions) == 0, "an unknown cost is never billed"
     gaps = await pending(sessions)
@@ -298,6 +298,39 @@ async def test_a_reported_cost_bills_up_to_the_frozen_price_once(
         )
     assert context is not None
     assert context.get("capped_costs", {}).get("1") == capped, "a cap that bites is recorded"
+
+
+@pytest.mark.parametrize(
+    ("tariff", "changes", "debit"),
+    [
+        # The reported 0.004 bills: the unlisted rate never caps it.
+        (REPORTED, {"input_cache_write_tokens": 50}, "-0.006000"),
+        (REPORTED, {"web_searches": 1}, "-0.006000"),
+        # Unreported: the 50 written tokens bill at the input rate, 0.0027 + 0.001 in all.
+        (REPORTED, {"input_cache_write_tokens": 50, "reported_cost_usd": None}, "-0.005550"),
+        # 50 of 800 uncached input tokens written: (750 * 2 + 50 * 2 + 200 * .5 + 1000) / 1M.
+        (TARIFF, {"input_cache_write_tokens": 50}, "-0.004050"),
+    ],
+    ids=["reported_write", "reported_search", "unreported_write", "table_write"],
+)
+async def test_a_rate_the_model_does_not_list_never_leaves_a_request_unbilled(
+    sessions, tariff, changes, debit
+):
+    """A reported cost bills as reported; otherwise a cache write bills as input. A side
+    call and the reply limit count the same."""
+    from daimon.core.selfhosted_usage import selfhosted_cost
+    from daimon.core.turn.host_spend_cap import priced_cents
+
+    await admit(sessions, tariff=tariff, key="unlisted")
+    usage = observation(**{"reported_cost_usd": Decimal("0.004"), **changes})
+    assert await record(sessions, usage, admission_key="unlisted"), "billed, not pending"
+    assert await pending(sessions) == []
+    assert await balance(sessions) == Decimal(debit)
+    cost = Decimal(debit) / Decimal("-1.5")
+    assert await spent(sessions) == pytest.approx(float(cost))
+    price = tariff.price(NOW.date())
+    assert selfhosted_cost(usage, price, infrastructure_usd=Decimal(0)) == cost, "a side call"
+    assert priced_cents([usage], price, "selfhosted") == cost * 100, "the reply limit"
 
 
 async def test_a_free_model_settles_infrastructure_only_whatever_it_reports(sessions):
