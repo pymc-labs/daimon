@@ -11,8 +11,8 @@ never needs a rotation (a longer credential gets a fresh router); the scheduler'
 stale sweep still revokes a token whose grant is removed mid-turn.
 
 A self-hosted reply also gets the agent's working repo checked out
-(`open_turn_checkout`): the repository a Managed Agents session mounts, with
-the same App token, minted for that reply and revoked by `close_turn_router`.
+(`open_turn_checkout`), with an App token minted for that reply and revoked by
+`close_turn_router`.
 """
 
 from __future__ import annotations
@@ -137,10 +137,12 @@ async def open_turn_checkout(
     config: GithubAppSettings,
     fernet: MultiFernet,
 ) -> tuple[Checkout, ...]:
-    """The working repo a Managed Agents session mounts, with a token for this turn only.
+    """The agent's working repo, to clone into the reply's workspace, with a token for
+    this turn only.
 
-    Only the working repo's installation is minted. Close with
-    `close_turn_router(turn_jti=turn_id)`, which revokes every token minted here.
+    Only the working repo's installation is minted. A non-empty result is closed with
+    `close_turn_router(turn_jti=turn_id)`, which revokes every token minted here; an
+    empty one has already revoked its tokens.
     """
     grant_view = await effective_app_grant_view(
         sessionmaker, tenant_id=tenant_id, agent_id=agent_id, fernet=fernet
@@ -176,11 +178,15 @@ async def open_turn_checkout(
         if access is not None:
             await revoke_app_access(sessionmaker, client, access)
         raise
-    return tuple(
+    checkouts = tuple(
         Checkout(resource["url"], path, resource["authorization_token"])
         for resource in access.resources
         if resource["type"] == "github_repository" and (path := resource.get("mount_path"))
     )
+    if not checkouts:
+        # Nothing to clone, so the caller closes nothing: revoke what was minted now.
+        await close_turn_router(sessionmaker, client, turn_jti=turn_id, fernet=fernet)
+    return checkouts
 
 
 async def close_turn_router(

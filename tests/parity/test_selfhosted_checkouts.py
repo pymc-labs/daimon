@@ -175,3 +175,48 @@ async def test_a_reply_checks_out_the_working_repo_as_a_claude_session_mounts_it
             fernet=fernet,
         )
     assert not empty.minted
+
+
+async def test_a_checkout_with_nothing_to_clone_revokes_what_it_minted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Its caller closes only a non-empty checkout, so an empty one closes itself."""
+    from types import SimpleNamespace
+
+    from daimon.core import github_turn_router as router
+
+    working = (SimpleNamespace(is_working_repo=True), SimpleNamespace(installation_id=771), None)
+    revoked: list[str] = []
+
+    async def view(*_a: Any, **_k: Any) -> Any:
+        return ([working],)
+
+    async def prepare(*_a: Any, **_k: Any) -> Any:
+        return SimpleNamespace(resources=[], tokens=["minted"])
+
+    async def finish(*_a: Any, **_k: Any) -> None:
+        return None
+
+    async def revoke(*_a: Any, session_id: str, **_k: Any) -> None:
+        revoked.append(session_id)
+
+    for name, value in (
+        ("effective_app_grant_view", view),
+        ("prepare_app_access", prepare),
+        ("finish_app_delivery", finish),
+        ("revoke_session_tokens", revoke),
+    ):
+        monkeypatch.setattr(router, name, value)
+    turn_id = uuid.uuid4()
+    no_io: Any = None
+    assert not await open_turn_checkout(
+        no_io,
+        no_io,
+        tenant_id=uuid.uuid4(),
+        agent_id=uuid.uuid4(),
+        account_id=uuid.uuid4(),
+        turn_id=turn_id,
+        config=_CONFIG,
+        fernet=make_fernet(),
+    )
+    assert revoked == [router.turn_session_id(turn_id)]
