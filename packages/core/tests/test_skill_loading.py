@@ -163,8 +163,10 @@ def test_packed_files_unpack_to_the_same_files() -> None:
     import io
     import tarfile
 
-    files = {"SKILL.md": b"# x", "assets/logo.png": b"\x89PNG\xff"}
+    files = {"SKILL.md": b"# x", "assets/logo.png": b"\x89PNG\xff", "run.sh": b"#!/bin/sh\n"}
     packed = skill_loading.pack_skill_files(files)
     with tarfile.open(fileobj=io.BytesIO(packed), mode="r:gz") as tar:
         got = {m.name: (tar.extractfile(m) or io.BytesIO()).read() for m in tar.getmembers()}
+        modes = {m.name: m.mode for m in tar.getmembers()}
     assert got == files, "each file at its path"
+    assert modes == {"SKILL.md": 0o644, "assets/logo.png": 0o644, "run.sh": 0o755}, "scripts run"

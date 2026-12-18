@@ -280,12 +280,13 @@ def verify_skill_files_token(secret: str, token: str, *, now: datetime) -> Skill
 
 
 def pack_skill_files(files: Mapping[str, bytes]) -> bytes:
-    """`files` as one `.tar.gz`, each at its path. Pure."""
+    """`files` as one `.tar.gz`, each at its path, a script (`#!`) executable. Pure."""
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
         for path in sorted(files):
             info = tarfile.TarInfo(path)
-            info.size, info.mode = len(files[path]), 0o644
+            info.size = len(files[path])
+            info.mode = 0o755 if files[path].startswith(b"#!") else 0o644
             tar.addfile(info, io.BytesIO(files[path]))
     return out.getvalue()
 
