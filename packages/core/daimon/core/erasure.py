@@ -407,6 +407,14 @@ async def _count_cards(session: AsyncSession, subject: Subject) -> int:
     return await host_call_cards.count_for_account(session, account_id=subject.account_id)
 
 
+async def _erase_principal_proofs(session: AsyncSession, principal: Principal) -> int:
+    if not isinstance(principal, PlatformPrincipalRow):
+        return 0
+    return await account_records.delete_write_proofs_for_principal(
+        session, tenant_id=principal.tenant_id, principal_id=principal.id
+    )
+
+
 ERASABLE: tuple[Erasable, ...] = (
     by_account(
         "gemini_records", (gemini.count_records_for_account, gemini.delete_records_for_account)
@@ -508,6 +516,17 @@ ERASABLE: tuple[Erasable, ...] = (
         count=_tpu(agent_posts.count_requester),
     ),
     by_user("host_call_cards", _tpu(host_call_cards.delete_for_platform_user), total=_count_cards),
+    Erasable(
+        "write_proofs",
+        count=lambda s, sub: account_records.count_write_proofs(
+            s, account_id=sub.account_id, principals=[(p.tenant_id, p.id) for p in sub.platform]
+        ),
+        principal=_erase_principal_proofs,
+        account=lambda s, sub: account_records.delete_write_proofs_for_account(
+            s, account_id=sub.account_id
+        ),
+        tables=("write_proofs",),
+    ),
     # An agent-chat session keeps its driver record, which names no one; where it came
     # from names its creator's account, so that is cleared and the session is not found.
     by_account(

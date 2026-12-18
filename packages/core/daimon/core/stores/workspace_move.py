@@ -44,9 +44,15 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 #: Tables whose rows keep the old IDs: the move's own map, Alembic's version
-#: row, and the two ledgers a trigger keeps append-only.
+#: row, and original approval and audit evidence.
 KEPT_AS_HISTORY: frozenset[str] = frozenset(
-    {"workspace_move_map", "alembic_version", "workflow_run_events", "security_audit_events"}
+    {
+        "workspace_move_map",
+        "alembic_version",
+        "workflow_run_events",
+        "security_audit_events",
+        "write_proofs",
+    }
 )
 
 #: Approved workflow nodes are pinned by a hash of the node. A node that names a

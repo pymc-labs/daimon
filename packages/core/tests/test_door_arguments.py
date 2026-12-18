@@ -2,6 +2,7 @@
 
 import itertools
 import uuid
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
@@ -37,6 +38,8 @@ def test_exact_digests_and_scale() -> None:
     assert args.comparison == b'["sample","change",{"a":1e0,"b":2e0,"z":0}]'
     assert args.match_hash == "n5AJ0rQ52Pq7SO-Bu1_tx1ebm3MMuXND6-lkkGnWHzc"
     assert args.op == "P3zQpqO8HJ6k3VviMtsTV1JXVwtGNKLkXloWWv_hwZ8"
+    assert not args.matches(replace(args, comparison=b'["sample","change",{}]'))
+    assert not args.matches(replace(args, match_hash="different"))
 
 
 @pytest.mark.parametrize(

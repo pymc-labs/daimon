@@ -99,6 +99,7 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
 )
 
 KEPT: Final[dict[tuple[str, str], str]] = {
+    ("write_proofs", "agent_id"): "the agent that presented the original signed decision",
     ("agent_helpers", "agent_id"): "nothing reads the old helper lists",
     ("agent_helpers", "helper_agent_id"): "nothing reads the old helper lists",
     ("agent_backend_revision", "agent_id"): "the new record states its own provider",

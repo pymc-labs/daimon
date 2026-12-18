@@ -8,12 +8,9 @@ Registry note: the tables and their FK-safe order live in `daimon.core.erasure.E
 which the privacy preview counts from too. Each principal runs the principal pass; the
 account pass runs after every principal and before the account row goes.
 
-message_feedback is the one table deleted on BOTH paths, because it is the
-one table whose rows can carry either identity key. The principal path
-deletes only the principal's own (tenant, platform-user) rows; the account
-path then sweeps whatever the account-id predicate still reaches. The two
-passes cannot double-count — the second only sees what the first left — so
-the summed report still equals `collect_purge_preview`'s single count.
+For rows that carry both identity keys, such as signed approvals and message
+feedback, the principal pass deletes its own rows first. The account pass
+counts and deletes the remaining account-keyed rows. The preview counts their union.
 
 wizard_session rides the platform-user-scoped delete path rather than an
 accounts.id cascade: the row's identity key is the requester's platform user
@@ -227,6 +224,7 @@ class PurgeReport(BaseModel):
     mux_release_requests: int = 0
     mux_operations: int = 0
     host_call_cards: int = 0
+    write_proofs: int = 0
     account_external_ids: int = 0
     pending_identity_links: int = 0
     access_policy_notes: int = 0
@@ -299,8 +297,14 @@ async def purge_principal(
     upstream failure).
     """
     async with sm() as session, session.begin():
-        principal = await identity_store.get_principal_by_id(
-            session, principal_id=principal_id, kind=kind
+        principal = (
+            await identity_store.lock_platform_principal(
+                session, principal_id=principal_id, deleting=True
+            )
+            if kind == "platform"
+            else await identity_store.get_principal_by_id(
+                session, principal_id=principal_id, kind=kind
+            )
         )
         if principal is None:
             return PrincipalPurgeResult(db=PurgeReport())
@@ -364,8 +368,6 @@ async def _purge_account_transaction(
     order).
     """
     await privacy_deletes_store.lock_account(session, account_id=account_id)
-    watches_count = await watches_store.delete_for_account(session, account_id=account_id)
-    await security_audit_store.erase_account_for_privacy(session, account_id=account_id)
     # Who the person is, read once before anything goes: the account pass gets it whole,
     # though the principal passes and earlier entries remove parts of it.
     subject = await subject_of(session, account_id)
@@ -377,6 +379,16 @@ async def _purge_account_transaction(
         account_id=account_id,
         principal_ids=[principal.id for principal in (*cli_list, *pp_list)],
     )
+    # Take the platform rows before deleting any proofs, in the same order as
+    # principal-only erasure. Recheck linkage after a concurrent delete or relink.
+    pp_list = await identity_store.list_platform_principals_for_account(
+        session, account_id=account_id, lock_for_delete=[p.id for p in pp_list]
+    )
+    subject = replace(subject, platform=tuple(pp_list))
+    # An approval insert holds the shared fence before its account foreign-key lock.
+    # The audit erasure locks that account row, so it must run after the fences.
+    watches_count = await watches_store.delete_for_account(session, account_id=account_id)
+    await security_audit_store.erase_account_for_privacy(session, account_id=account_id)
     # Capture every distinct tenant before the session closes — each
     # tenant's agents must be enumerated for upstream session deletion.
     tenant_ids: set[uuid.UUID] = {principal.tenant_id for principal in (*cli_list, *pp_list)}
