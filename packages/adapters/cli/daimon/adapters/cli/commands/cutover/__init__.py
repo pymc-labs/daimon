@@ -1,5 +1,5 @@
 """`daimon cutover`: the one-time steps that move a workspace off a source system's tools:
-reword saved text that names them, and copy its routine tool approvals and account links.
+reword saved text that names them and copy its account links.
 
 Hidden: an operator runs these steps once for a workspace, before the source system's tools
 go. Each step's work is in its own module; the commands here only build the
@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Annotated, Protocol
 
 import typer
-from daimon.adapters.cli.commands.cutover import approvals, links, reword
+from daimon.adapters.cli.commands.cutover import links, reword
 from daimon.adapters.cli.commands.cutover.names import NamesFileError, Table, load_table
 from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.runtime import build_runtime
@@ -26,7 +26,7 @@ from rich.console import Console
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 cutover_app = typer.Typer(
-    help="Reword saved text, and copy routine tool approvals and account links.",
+    help="Reword saved text and copy account links.",
     hidden=True,
     no_args_is_help=True,
 )
@@ -40,11 +40,6 @@ reword_app = typer.Typer(
     no_args_is_help=True,
 )
 cutover_app.add_typer(reword_app, name="reword")
-approvals_app = typer.Typer(
-    help="Copy the source system's routine tool approvals, once the rewording has run.",
-    no_args_is_help=True,
-)
-cutover_app.add_typer(approvals_app, name="approvals")
 links_app = typer.Typer(
     help="Copy people's account links (company email, GitHub account and the others the "
     "source system holds) from the source system.",
@@ -290,28 +285,6 @@ def drop_command(
 ExportOption = Annotated[
     Path, typer.Option("--export", help="The source system's export: a JSON file.")
 ]
-
-
-@approvals_app.command("import")
-def approvals_import_command(
-    tenant: TenantOption,
-    export: ExportOption,
-    names: NamesOption,
-    dry_run: DryRunOption = False,
-) -> None:
-    """Import each approval that still describes its routine, at its current revision and
-    under the tool's new name; list the rest for a person. Run it after reword install.
-    Safe to run again."""
-    table = _table(names)
-    try:
-        rows = approvals.load_export(export)
-    except approvals.ExportError as exc:
-        raise typer.BadParameter(str(exc), param_hint="--export") from exc
-    _cli(
-        lambda sessions, out, _op: approvals.run_import(
-            sessions, out, tenant_id=tenant, export=rows, table=table, dry_run=dry_run
-        )
-    )
 
 
 @links_app.command("import")
