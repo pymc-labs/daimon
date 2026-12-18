@@ -225,6 +225,18 @@ async def delete_connection(
     return _changed(result)
 
 
+async def lock_connection(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
+) -> None:
+    """Hold the connection's row until the transaction ends: nothing new is tied to it
+    meanwhile, and whatever waited finds it as the transaction left it."""
+    await session.execute(
+        select(Connection.id)
+        .where(Connection.tenant_id == tenant_id, Connection.id == connection_id)
+        .with_for_update()
+    )
+
+
 async def _update_connection(
     session: AsyncSession,
     tenant_id: uuid.UUID,

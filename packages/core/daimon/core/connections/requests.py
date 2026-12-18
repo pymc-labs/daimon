@@ -505,37 +505,50 @@ async def _set_paused(
     return await _synced(deps, conn, f"{conn.name} is {'paused' if paused else 'on again'}.")
 
 
+#: How often a removal looks again for an agent given the connection while it ran.
+_REMOVE_ROUNDS: Final = 3
+_AGENTS_KEPT: Final = (
+    "Could not take this connection from every agent, so nothing was removed. "
+    "Try again, or ask an admin."
+)
+
+
 async def remove(deps: Deps, actor: Actor, connection_id: uuid.UUID) -> Outcome:
     """Remove a connection: take it from its agents, delete people's sign-ins to it, delete it.
     Nothing is deleted if an agent could not be changed."""
     async with deps.sessions() as session:
         conn = await _connection(session, actor, connection_id)
-        held = (
-            await store.list_agents(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-            if conn
-            else []
-        )
     if conn is None:
         return Refused(agents.GONE)
     if not manages(actor, conn):
         return Refused(NOT_YOURS)
-    leftovers: list[str] = []
-    for row in held:
-        try:
-            if not await agents.detach(deps, conn, row.agent_id):
-                leftovers.append(row.agent_id)
-        except Exception as err:
-            log.warning(
-                "connection.remove_blocked", agent_id=row.agent_id, error=type(err).__name__
-            )
-            return Refused(
-                "Could not take this connection from every agent, so nothing was removed. "
-                "Try again, or ask an admin."
-            )
-    async with deps.sessions.begin() as session:
-        await delete_connector_tokens_for_agent(session, agent_id=conn.id)
-        await store.delete_connection(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-    return Done(f"{conn.name} is removed.", notice=agents.KEY_COPIES_LEFT if leftovers else "")
+    taken: set[str] = set()
+    leftovers = False
+    for _ in range(_REMOVE_ROUNDS):
+        async with deps.sessions.begin() as session:
+            # A give can record its agent while agents are being changed. Hold the row and
+            # look again: one recorded before now is taken next, one after finds it gone.
+            await store.lock_connection(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+            rows = await store.list_agents(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+            held = [row.agent_id for row in rows if row.agent_id not in taken]
+            if not held:
+                await delete_connector_tokens_for_agent(session, agent_id=conn.id)
+                await store.delete_connection(
+                    session, tenant_id=conn.tenant_id, connection_id=conn.id
+                )
+                return Done(
+                    f"{conn.name} is removed.", notice=agents.KEY_COPIES_LEFT if leftovers else ""
+                )
+        for agent_id in held:
+            try:
+                leftovers |= not await agents.detach(deps, conn, agent_id)
+            except Exception as err:
+                log.warning(
+                    "connection.remove_blocked", agent_id=agent_id, error=type(err).__name__
+                )
+                return Refused(_AGENTS_KEPT)
+            taken.add(agent_id)
+    return Refused(_AGENTS_KEPT)
 
 
 async def _agent_refusal(

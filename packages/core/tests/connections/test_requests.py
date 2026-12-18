@@ -9,7 +9,7 @@ import uuid
 import pytest
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections import agents, inbox, requests, views
-from daimon.core.connections.model import Actor, Decided, Done, Refused, Waiting
+from daimon.core.connections.model import Actor, Decided, Deps, Done, Refused, Waiting
 from daimon.core.connections.personal_route import NOT_SET_UP_TEXT
 from daimon.core.connections.review import digest, note_listing
 from daimon.core.ma_identity import derive_agent_uuid
@@ -26,6 +26,7 @@ from daimon.core.stores.connections import (
     ToolNote,
 )
 from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.ma_models import ma_agent
 from pydantic import JsonValue
 
 from .conftest import AGENT_ID, NOW, World
@@ -301,6 +302,29 @@ async def test_resume_is_for_an_admin_or_the_adder_while_nothing_is_shared(world
     assert (await _stored(world, conn)).paused
     assert isinstance(await requests.resume(world.deps, world.admin, conn.id), Done)
     assert isinstance(await requests.pause(world.deps, world.other_member, conn.id), Refused)
+
+
+async def test_remove_takes_an_agent_given_the_connection_while_it_ran(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = await _add(world, world.member)
+    late = ma_agent(id="agent_02Late", name="late", tenant_id=world.tenant_id)
+    world.state.agents[late.id] = late.model_dump(mode="json")
+    assert isinstance(await agents.give(world.deps, world.member, conn.id, AGENT_ID), Done)
+    detach = agents.detach
+
+    async def detach_after_a_give(deps: Deps, row: ConnectionRow, agent_id: str) -> bool:
+        if agent_id == AGENT_ID:
+            assert isinstance(await agents.give(deps, world.member, row.id, late.id), Done)
+        return await detach(deps, row, agent_id)
+
+    monkeypatch.setattr(agents, "detach", detach_after_a_give)
+
+    assert isinstance(await requests.remove(world.deps, world.member, conn.id), Done)
+
+    assert world.state.agents[AGENT_ID]["mcp_servers"] == []
+    assert world.state.agents[late.id]["mcp_servers"] == [], "the late agent was taken too"
+    assert isinstance(await agents.give(world.deps, world.member, conn.id, late.id), Refused)
 
 
 async def test_remove_takes_the_connection_from_agents_and_deletes_sign_ins(

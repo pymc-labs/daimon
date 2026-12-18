@@ -65,6 +65,7 @@ from daimon.core.stores import agent_mcp_credentials as credentials
 from daimon.core.stores import connections as store
 from daimon.core.stores.connections import ConnectionRow, ConnectionToolRow
 from mux.contracts.errors import ProviderError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -217,14 +218,17 @@ async def give(deps: Deps, actor: Actor, connection_id: uuid.UUID, agent_id: str
         return Refused(_HARNESS)
     if conn.sign_in == "key" and conn.key_ciphertext is None:
         return Refused("This connection has no saved key yet. Save its key first.")
-    async with deps.sessions.begin() as session:
-        added = await store.give_agent(
-            session,
-            tenant_id=conn.tenant_id,
-            connection_id=conn.id,
-            agent_id=agent_id,
-            given_by=actor.person.account_id,
-        )
+    try:
+        async with deps.sessions.begin() as session:
+            added = await store.give_agent(
+                session,
+                tenant_id=conn.tenant_id,
+                connection_id=conn.id,
+                agent_id=agent_id,
+                given_by=actor.person.account_id,
+            )
+    except IntegrityError:
+        return Refused(GONE)  # removed since it was read
     try:
         refused = await _attach(deps, conn, agent_id, replace_allowed=actor.admin)
     except BaseException:
