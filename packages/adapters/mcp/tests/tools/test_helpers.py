@@ -145,8 +145,19 @@ async def test_a_self_hosted_agent_lists_its_self_hosted_helpers(
     with without_anthropic():
         roster = await tool._roster(world.runtime(), auth, origin)  # pyright: ignore[reportPrivateUsage]
 
-    assert [(h.agent_id, h.name) for h in roster] == [(ids[1], "argon-sh")], (
-        "a self-hosted conversation reads the tenant's own agents, never Anthropic"
+    assert [(h.agent_id, h.name) for h in roster] == [(ids[1], "argon-sh")]
+
+
+async def test_a_self_hosted_agent_lists_a_helper_on_claude(
+    db_session: AsyncSession, committing_sessionmaker: async_sessionmaker[AsyncSession]
+) -> None:
+    world, auth, origin = await _setup(db_session, committing_sessionmaker)
+
+    with without_anthropic():
+        roster = await tool._roster(world.runtime(), auth, origin)  # pyright: ignore[reportPrivateUsage]
+
+    assert [(h.agent_id, h.name) for h in roster] == [("ag_argon", "argon")], (
+        "a helper on another backend is listed, and its turn runs in its own provider context"
     )
 
 

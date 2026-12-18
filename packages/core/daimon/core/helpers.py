@@ -22,7 +22,7 @@ import contextvars
 import mimetypes
 import shlex
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -30,7 +30,11 @@ from functools import partial
 
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
-from daimon.core.anthropic_guard import anthropic_disabled, without_anthropic
+from daimon.core.anthropic_guard import (
+    anthropic_disabled,
+    guard_selfhosted_channel,
+    independent_wake_provider_context,
+)
 from daimon.core.billing_panel import spend_over_cap
 from daimon.core.confirmation import ConfirmationHook
 from daimon.core.context_prompt import TurnContext
@@ -266,7 +270,7 @@ class _Desk:
     deadline: datetime
     confirm_write: ConfirmationHook | None
     provider_action: ProviderActionHook | None
-    # The asking run's self-hosted guard, which a helper's fresh context would drop.
+    # The asking run is self-hosted: its guard does not carry over to a helper on another backend.
     no_anthropic: bool
     # The asking agent's id when it may ask copies of itself.
     self_id: str | None = None
@@ -359,7 +363,7 @@ class _Desk:
         status: HelperAskStatus
         spent: Decimal | None = None
         try:
-            with without_anthropic() if self.no_anthropic else nullcontext():
+            async with self._provider_context(ask, lane):
                 status, reply, spent = await (self.runner or self._run)(ask, cancel, lane)
         # A helper's turn is a named boundary: whatever stops it is the asking
         # agent's to hear about, and must never end the asking turn.
@@ -369,6 +373,31 @@ class _Desk:
         if lane is not None:
             self._count_copy(lane, spent)
         await self._finish(ask, status, reply)
+
+    @asynccontextmanager
+    async def _provider_context(self, ask: HelperAskRow, lane: str | None) -> AsyncIterator[None]:
+        """A helper's turn runs under its own backend's guard, as a wake does, never its asker's.
+
+        A self-hosted asker's helper on another backend may call that provider (it receives
+        the ask); a self-hosted helper never calls Anthropic.
+        """
+        if not self.no_anthropic:
+            yield
+            return
+        request, asking = self.request, self.origin
+        async with (
+            independent_wake_provider_context(),
+            guard_selfhosted_channel(
+                self.deps.sessionmaker,
+                tenant_id=request.tenant_id,
+                platform=request.platform,
+                channel_id=request.channel_id,
+                thread_id=lane or helper_thread_key(asking.thread_id, ask.helper_agent_id),
+                caller_id=request.external_user_id,
+                force=ask.helper_agent_id.startswith("sh_agent_"),
+            ),
+        ):
+            yield
 
     def _count_copy(self, lane: str, spent: Decimal | None) -> None:
         """Add a finished copy's cost; past the budget, the copies still running stop."""

@@ -25,8 +25,9 @@ An admin can also pick helpers on the agent's canvas in the web app.
 <!-- /knowledge -->
 
 A helper runs for the same person, in the same channel and thread, as if that person
-had asked it there. Its tools, keys, rules, budget and approval cards all apply. It
-keeps its own conversation per thread and posts nothing: its last message is the
+had asked it there. Its tools, keys, rules, budget and approval cards all apply, and
+it runs on its own model provider, which may differ from its asker's: a self-hosted
+agent's ask goes to that provider. It keeps its own conversation per thread and posts nothing: its last message is the
 reply to the asking agent, and the person never sees it.
 
 ## Run helpers in parallel
