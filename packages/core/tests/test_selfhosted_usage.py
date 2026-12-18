@@ -1140,6 +1140,109 @@ async def test_the_scheduler_bills_usage_the_harness_reported_after_its_turn(
     assert await run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(hours=1)) == 0
 
 
+@pytest.mark.parametrize("exempt", [False, True], ids=["paid", "exempt"])
+async def test_a_conversations_cost_follows_its_requests_whichever_process_reads_them(
+    sessions, monkeypatch, exempt
+):
+    """A reply's request still unmeasured when it ends shows at the estimate of what it
+    sent, marked; the scheduler's later read measures it and the conversation's cost
+    follows. One no person pays for writes no usage row and no debit: a mark lists it
+    for that read, which clears it."""
+    from daimon.core import selfhosted_models
+    from daimon.core._models import Account, SelfHostedEnvironmentRecord
+    from daimon.core.selfhosted_usage import ChargedTo
+    from daimon.core.stores import agent_chat_conversations as conversations
+    from daimon.core.stores import selfhosted_catalog
+    from daimon.core.stores.domain import SelfHostedSetupRow
+    from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+
+    conversation = uuid.uuid4()
+    key = {"tenant_id": TENANT, "conversation_id": conversation}
+    async with sessions() as db, db.begin():
+        db.add(SelfHostedEnvironmentRecord(id="env", tenant_id=TENANT, name="env", spec={}))
+        await db.flush()
+        await selfhosted_catalog.upsert_setup(
+            db,
+            SelfHostedSetupRow(
+                tenant_id=TENANT,
+                environment_id="env",
+                agent_id="setup-agent",
+                harness_origin="https://harness.example",
+                auth_ref="TOKEN",
+                default_model="model",
+            ),
+        )
+        account = Account(tenant_id=TENANT)
+        db.add(account)
+        await db.flush()
+        await conversations.create(
+            db,
+            **key,
+            account_id=account.id,
+            external_user_id="person-a",
+            agent_id="agent",
+            agent_name="helper",
+            platform="discord",
+            channel_id="channel",
+            surface="agent_chat",
+            personal_memory=False,
+            billing_exempt="mcp-internal-caller" if exempt else None,
+            agent_revision="revision",
+            title=None,
+            now=NOW,
+        )
+        await conversations.begin_turn(db, **key, turn_id="t1", message="hi", now=NOW)
+        await conversations.set_session(db, **key, session_id="session")
+    await admit_selfhosted_usage(
+        sessionmaker=sessions,
+        tenant_id=TENANT,
+        binding_id="selfhosted-binding",
+        session_ref=observation().session,
+        admission_key="selfhosted:turn:turn-a",
+        tariff=TARIFF,
+        charged_to=ChargedTo(
+            platform_user_id="person-a", channel_id="channel", agent_id="agent", exempt=exempt
+        ),
+    )
+    started = _harness_event(
+        1,
+        "model_request_started",
+        {"request_id": "r1", "model": "underlying-model", "estimated_input_tokens": 500},
+    )
+    events = [started, *HARNESS_EVENTS[1:]]
+    with TurnObservation(sessions, TENANT, "discord", session_id="session").activate():
+        await _replay(sessions, events[:1], after=0, person="person-a", turn_id="turn-a")
+    async with sessions() as db, db.begin():
+        ended = await conversations.finish_turn(
+            db, **key, turn_id="t1", error=None, cost_usd=None, now=NOW
+        )
+        waiting = await contexts.awaited_usage(db, seen_since=NOW - timedelta(days=1), limit=10)
+    assert ended is not None and (ended.cost_usd, ended.cost_estimated) == (
+        Decimal("0.001000"),
+        True,
+    ), "its 500 sent tokens at 2 per million, marked as an estimate"
+    assert [w.request_id for w in waiting] == ["selfhosted:session:turn-a:request:r1"]
+
+    class Harness:
+        async def request(self, method, path, *, session_id, after_seq, **_):
+            return {"events": [e for e in events if e["seq"] > after_seq], "complete": True}
+
+    async def transport(*_):
+        return Harness()
+
+    monkeypatch.setattr(selfhosted_models, "harness_transport", transport)
+    rereads = SelfhostedRereads()
+    assert await rereads.run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(minutes=2)) == 1
+    await rereads.wait()
+    async with sessions() as db:
+        row = await conversations.get(db, **key)
+        waiting = await contexts.awaited_usage(db, seen_since=NOW - timedelta(days=1), limit=10)
+        rows = await usage_events.list_for_tenant(db, tenant_id=TENANT)
+    assert row is not None and (row.cost_usd, row.cost_estimated) == (Decimal("0.002700"), False)
+    assert waiting == [], "a measured request is read no more"
+    assert (len(rows), await balance(sessions)) == ((0, 0) if exempt else (1, Decimal("-0.004050")))
+
+
 @pytest.mark.parametrize("reply", ["turn-a", "turn-b"])
 async def test_a_reply_costs_only_its_own_turns_replayed_usage(sessions, reply):
     """A reply that reads an earlier turn's late report bills it, but not in its own cost."""

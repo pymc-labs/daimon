@@ -8445,7 +8445,9 @@ class AgentChatConversation(Base):
     it. `session_id` is the provider session its turns run in, whose journal holds its
     events. `cancel_requested` asks the runner, wherever it runs, to stop the turn.
     `runner_seen_at` is the runner's last sign of life. `cost_usd` is the current
-    turn's raw provider cost, before markup; NULL until known.
+    turn's raw provider cost, before markup; NULL until known. `request_costs` holds that
+    turn's self-hosted model requests (`stores.agent_chat_conversations.RequestCost`), by
+    harness turn and request id, which `cost_usd` sums once the turn ended.
     """
 
     __tablename__ = "agent_chat_conversation"
@@ -8491,6 +8493,7 @@ class AgentChatConversation(Base):
     next_role_ids: Mapped[list[str]] = mapped_column(server_default="{}")
     cancel_requested: Mapped[FalseFlag]
     cost_usd: Mapped[Decimal | None] = mapped_column(Numeric)
+    request_costs: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
     error: Mapped[str | None]
     runner_seen_at: Mapped[datetime | None]
     created_at: Mapped[TsNow]

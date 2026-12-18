@@ -4,7 +4,8 @@ The harness can report a request after Daimon stopped reading its turn: a reply 
 mid-stream is reported some seconds after its turn ended, a reader cut off by its
 deadline misses the end, and a stopped long job reads no more. The next turn in that
 conversation reads it (`replay_usage`); when none comes, the scheduler does. It takes a
-binding once the newest request still waiting there was seen `TAKE_AFTER` ago, or once a
+binding once the newest request still waiting there (its usage row, or the mark of one no
+person pays for) was seen `TAKE_AFTER` ago, or once a
 reply whose last read or cancel failed marked its session's tail unread, reads the
 session's events past the binding's replay cursor (from the start for a long job, which
 keeps none) and records them as a turn does, billed to whom each turn's admission names.
@@ -179,10 +180,14 @@ async def reread(
     tenant_id, binding_id, native = waiting.tenant_id, waiting.binding_id, waiting.session
 
     async def done() -> bool:
-        if waiting.request_id is None:
-            async with sessionmaker() as db, db.begin():
+        async with sessionmaker() as db, db.begin():
+            if waiting.request_id is None:
                 await contexts.clear_unread_tail(
                     db, tenant_id=tenant_id, binding_id=binding_id, at=waiting.seen_at
+                )
+            else:  # an exempt request's mark; a paid request has none
+                await contexts.clear_unmeasured_exempt(
+                    db, tenant_id=tenant_id, request_id=waiting.request_id
                 )
         return False
 

@@ -12,8 +12,10 @@ from typing import TYPE_CHECKING, cast
 import structlog
 from daimon.core.accounting_outbox import record_observation_usage
 from daimon.core.pricing import ProviderPrice, WebSearchPrice, provider_cost_of
+from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import selfhosted_usage as contexts
 from daimon.core.stores import usage_events
+from daimon.core.stores.agent_chat_conversations import RequestCost
 from daimon.core.stores.domain import PriceSource
 from mux.contracts.ids import ModelRef, ResourceRef
 from mux.contracts.usage import UsageObservation
@@ -222,6 +224,24 @@ def bounded_report(
     return usage.model_copy(update={"reported_cost_usd": bound}), bound
 
 
+def unmeasured_estimate(usage: UsageObservation) -> UsageObservation | None:
+    """A request not measured yet, as the harness closes one nobody saw end: the input its
+    start recorded sending, no output, estimated; None when it recorded none."""
+    sent = usage.native_meter.get("estimated_input_tokens")
+    if usage.completeness != "unknown" or type(sent) is not int:
+        return None
+    return usage.model_copy(
+        update={
+            "completeness": "measured",
+            "estimated": True,
+            "input_tokens": sent,
+            "input_cached_tokens": 0,
+            "output_tokens": 0,
+            "output_reasoning_tokens": 0,
+        }
+    )
+
+
 def capped_report(reported: UsageObservation, bound: Decimal, **context: str) -> None:
     """The operator's one warning for a request billed at its bound."""
     log.warning(
@@ -388,7 +408,9 @@ async def record_selfhosted_usage(
     Absent/corrupt pricing context leaves a durable pending reason. Accounting
     uses the admitted model and native meters stay untouched. The admitted person,
     channel and agent win over the caller's, as does the admitted
-    infrastructure cost, and an admitted exemption records nothing;
+    infrastructure cost, and an admitted exemption records no usage, only a mark while
+    unmeasured (`note_unmeasured_exempt`). Either way an agent chat conversation's cost
+    follows (`note_request_cost`), an unmeasured request at its estimate;
     `infrastructure_usd` prices a snapshot from before the upgrade, or usage
     without one. None is unknown; an explicit zero means
     the operator funds compute separately.
@@ -517,6 +539,7 @@ async def record_selfhosted_usage(
                     reason = "model_mismatch"
         except (ValueError, ArithmeticError):
             reason = "tariff_context_invalid"
+        admitted, billed = price, None
         if observation.completeness != "measured":
             reason = f"usage_{observation.completeness}"
         elif reason is None and infrastructure_usd is None:
@@ -535,7 +558,22 @@ async def record_selfhosted_usage(
             if billed is None:
                 reason = reason or "usage_counts_missing"
         if reason is not None:
-            price, bound = None, None
+            price, bound, billed = None, None, None
+        # Shown until measured: the estimate of what it sent (`unmeasured_estimate`).
+        shown, shown_price = billing_observation, price
+        estimate = unmeasured_estimate(billing_observation)
+        if estimate is not None and admitted is not None and infrastructure_usd is not None:
+            shown, shown_price = estimate, billable_price(estimate, admitted)
+            try:
+                billed = (
+                    None
+                    if shown_price is None
+                    else provider_cost_of(
+                        estimate, shown_price, infrastructure_usd=infrastructure_usd
+                    )
+                )
+            except (ValueError, ArithmeticError):
+                billed = None
         # An exempt turn's usage is neither recorded nor charged, as a Claude one's is not.
         settled = not exempt and await record_observation_usage(
             db,
@@ -557,6 +595,28 @@ async def record_selfhosted_usage(
             )
             if bound is not None:
                 capped_report(observation, bound, tenant_id=str(tenant_id))
+        if exempt and observation.completeness == "unknown":
+            await contexts.note_unmeasured_exempt(
+                db, tenant_id=tenant_id, binding_id=binding_id, request=observation
+            )
+        elif exempt:
+            await contexts.clear_unmeasured_exempt(
+                db, tenant_id=tenant_id, request_id=observation.id
+            )
+        if observation.turn_id is not None:
+            await conversations.note_request_cost(
+                db,
+                tenant_id=tenant_id,
+                session_id=observation.session.id,
+                turn_id=observation.turn_id,
+                request_id=observation.id,
+                cost=RequestCost(
+                    usd=None if billed is None else billed.quantize(Decimal("0.000001")),
+                    estimated=shown.estimated,
+                    revision=observation.revision,
+                ),
+                running=current_outcome.get() is not None,
+            )
         # Even an invalid snapshot must not prevent the native receipt write.
         # Database failures still propagate and roll back the entire transaction.
         await contexts.note_pending_reason(
@@ -571,7 +631,7 @@ async def record_selfhosted_usage(
         newest = await get_newest_usage_revision(db, binding_id, observation.id)
     if exempt or newest == observation.revision:  # a stale revision never replaces a newer debit
         LATE_TURN_COSTS.settle(
-            billing_observation, price=price, infrastructure_usd=infrastructure_usd, markup=markup
+            shown, price=shown_price, infrastructure_usd=infrastructure_usd, markup=markup
         )
     if (outcome := current_outcome.get()) is not None:
         outcome.note_usage(

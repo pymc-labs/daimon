@@ -16,11 +16,35 @@ from decimal import Decimal
 from typing import Literal
 
 from daimon.core._models import AgentChatBundle, AgentChatConversation
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, TypeAdapter
 from sqlalchemy import ColumnElement, Update, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 ConversationStatus = Literal["running", "idle", "failed"]
+
+
+class RequestCost(BaseModel):
+    """One self-hosted model request's raw cost, before markup, as its newest `revision`
+    prices it: None when nothing prices it; `estimated` while the provider has not measured
+    it (the estimate of what it sent)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    usd: Decimal | None
+    estimated: bool
+    revision: int
+
+
+#: A turn's requests, by harness turn, then request id.
+RequestCosts = dict[str, dict[str, RequestCost]]
+_REQUEST_COSTS = TypeAdapter(RequestCosts)
+
+
+def _total(costs: RequestCosts) -> Decimal | None:
+    values = [cost.usd for requests in costs.values() for cost in requests.values()]
+    if None in values:
+        return None
+    return sum((value for value in values if value is not None), Decimal(0))
 
 
 class AgentChatConversationRow(BaseModel):
@@ -55,11 +79,19 @@ class AgentChatConversationRow(BaseModel):
     next_role_ids: list[str]
     cancel_requested: bool
     cost_usd: Decimal | None
+    request_costs: RequestCosts
     error: str | None
     runner_seen_at: datetime | None
     created_at: datetime
     updated_at: datetime
     archived_at: datetime | None
+
+    @property
+    def cost_estimated(self) -> bool:
+        """Whether `cost_usd` counts the estimate of a request not measured yet."""
+        return any(
+            c.estimated for requests in self.request_costs.values() for c in requests.values()
+        )
 
 
 class AgentChatBundleRow(BaseModel):
@@ -189,6 +221,7 @@ async def begin_turn(
             turn_started_at=now,
             cancel_requested=False,
             cost_usd=None,
+            request_costs={},
             error=None,
             runner_seen_at=now,
             updated_at=now,
@@ -252,12 +285,15 @@ async def finish_turn(
         current.next_role_ids = []
         current.turn_started_at = current.runner_seen_at = now
         current.cost_usd = current.error = None
+        current.request_costs = {}
         current.cancel_requested = False
     else:
         current.status = "idle" if error is None else "failed"
         current.message = current.next_turn_id = current.next_message = current.next_role = None
         current.next_role_ids = []
-        current.cost_usd, current.error = cost_usd, error
+        # A self-hosted turn's cost is its requests' (`note_request_cost`).
+        costs = _REQUEST_COSTS.validate_python(current.request_costs)
+        current.cost_usd, current.error = (_total(costs) if costs else cost_usd), error
         current.cancel_requested = False
     current.updated_at = now
     await session.flush()
@@ -272,7 +308,8 @@ async def set_cost(
     turn_id: str,
     cost_usd: Decimal,
 ) -> bool:
-    """A turn's cost settled after it ended; False once another turn started."""
+    """A turn's cost settled after it ended; False once another turn started. A turn of
+    self-hosted requests takes theirs instead (`note_request_cost`)."""
     result = await _updated(
         session,
         update(AgentChatConversation)
@@ -280,10 +317,50 @@ async def set_cost(
             *_where(tenant_id, conversation_id),
             AgentChatConversation.turn_id == turn_id,
             AgentChatConversation.status != "running",
+            AgentChatConversation.request_costs == {},
         )
         .values(cost_usd=cost_usd),
     )
     return result is not None
+
+
+async def note_request_cost(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    session_id: str,
+    turn_id: str,
+    request_id: str,
+    cost: RequestCost,
+    running: bool,
+) -> None:
+    """A self-hosted request's cost in the conversation whose session ran it, read by any
+    process: one of the running turn (`running`) joins that turn's requests; another of a
+    harness turn the latest turn ran replaces an older revision, and an ended turn's cost
+    follows. A request of an earlier turn changes nothing."""
+    row = await session.scalar(
+        select(AgentChatConversation)
+        .where(
+            AgentChatConversation.tenant_id == tenant_id,
+            AgentChatConversation.session_id == session_id,
+        )
+        .limit(1)
+        .with_for_update()
+    )
+    if row is None:
+        return
+    costs = _REQUEST_COSTS.validate_python(row.request_costs)
+    requests = costs.get(turn_id)
+    if requests is None and not (running and row.status == "running"):
+        return
+    prior = (requests or {}).get(request_id)
+    if prior is not None and prior.revision > cost.revision:
+        return
+    costs[turn_id] = {**(requests or {}), request_id: cost}
+    row.request_costs = _REQUEST_COSTS.dump_python(costs, mode="json")
+    if row.status != "running":
+        row.cost_usd = _total(costs)
+    await session.flush()
 
 
 async def heartbeat(

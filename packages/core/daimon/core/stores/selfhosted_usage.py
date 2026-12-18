@@ -23,6 +23,7 @@ from daimon.core._models import (
 )
 from mux.contracts.ids import ModelRef, ResourceRef
 from mux.contracts.receipts import Operation
+from mux.contracts.usage import UsageObservation as ObservedUsage
 from mux.errors import ScopeViolation
 from mux.state.operations import OperationRecord
 from mux.state.usage_ledger import AppliedUsage, OutboxRow
@@ -344,6 +345,9 @@ async def advance_replay_cursor(
 #: one per binding (keyed by its id): found by primary key for each self-hosted team.
 UNREAD_TAILS = "selfhosted-billing:unread-tails"
 
+#: The account of the marks of unmeasured requests no person pays for, keyed by request id.
+UNMEASURED_EXEMPT = "selfhosted-billing:unmeasured-exempt"
+
 
 async def note_unread_tail(
     session: AsyncSession,
@@ -357,19 +361,11 @@ async def note_unread_tail(
 ) -> None:
     """Mark the binding's session as read short of its end (a reply's last read or its
     cancel failed), so the scheduler reads it on; the newest mark wins."""
-    now = datetime.now(UTC)
-    record = OperationRecord(
-        tenant_id=str(tenant_id),
-        account_id=UNREAD_TAILS,
-        principal_id="host:selfhosted-billing",
-        operation=Operation(
-            id=binding_id,
-            key=binding_id,
-            request_digest=binding_id,
-            status="processed",
-            created_at=now,
-            updated_at=now,
-        ),
+    await _put_mark(
+        session,
+        tenant_id=tenant_id,
+        account=UNREAD_TAILS,
+        key=binding_id,
         result={
             "binding_id": binding_id,
             "session": native.model_dump(mode="json"),
@@ -378,13 +374,65 @@ async def note_unread_tail(
             "at": at.isoformat(),
         },
     )
+
+
+async def note_unmeasured_exempt(
+    session: AsyncSession, *, tenant_id: uuid.UUID, binding_id: str, request: ObservedUsage
+) -> None:
+    """Mark a request no person pays for as still unmeasured: it writes no usage row, so
+    this lists it for the scheduler (`awaited_usage`) as a paid one's row does."""
+    await _put_mark(
+        session,
+        tenant_id=tenant_id,
+        account=UNMEASURED_EXEMPT,
+        key=request.id,
+        result={
+            "binding_id": binding_id,
+            "request_id": request.id,
+            "session": request.session.model_dump(mode="json"),
+            "at": request.observed_at.isoformat(),
+        },
+    )
+
+
+async def clear_unmeasured_exempt(
+    session: AsyncSession, *, tenant_id: uuid.UUID, request_id: str
+) -> None:
+    """Drop a request's unmeasured mark: it was measured, or is read no more."""
+    await session.execute(
+        delete(MuxOperation).where(
+            MuxOperation.tenant_id == tenant_id,
+            MuxOperation.account_id == UNMEASURED_EXEMPT,
+            MuxOperation.key == request_id,
+        )
+    )
+
+
+async def _put_mark(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account: str,
+    key: str,
+    result: dict[str, JsonValue],
+) -> None:
+    now = datetime.now(UTC)
+    record = OperationRecord(
+        tenant_id=str(tenant_id),
+        account_id=account,
+        principal_id="host:selfhosted-billing",
+        operation=Operation(
+            id=key, key=key, request_digest=key, status="processed", created_at=now, updated_at=now
+        ),
+        result=result,
+    )
     values = {"record": record.model_dump(mode="json"), "updated_at": now}
     await session.execute(
         insert(MuxOperation)
         .values(
             tenant_id=tenant_id,
-            account_id=UNREAD_TAILS,
-            key=binding_id,
+            account_id=account,
+            key=key,
             principal_id=record.principal_id,
             status="processed",
             **values,
@@ -410,7 +458,8 @@ async def clear_unread_tail(
 @dataclass(frozen=True)
 class AwaitedUsage:
     """A self-hosted binding the scheduler reads on: its newest request whose usage is
-    still unknown, or (`request_id` None) its session's tail a reply could not read."""
+    still unknown, a request no person pays for still unmeasured, or (`request_id` None)
+    its session's tail a reply could not read."""
 
     tenant_id: uuid.UUID
     binding_id: str
@@ -426,7 +475,7 @@ async def awaited_usage(
 ) -> list[AwaitedUsage]:
     """One per self-hosted binding with a request seen since `seen_since` whose newest
     revision is still unknown and unbilled (its newest such request), and each unread
-    tail marked since; newest first."""
+    tail and unmeasured exempt request marked since; newest first."""
     newer = aliased(AccountingOutbox)
     superseded = (
         select(newer.revision)
@@ -485,7 +534,7 @@ async def awaited_usage(
         select(MuxOperation.record)
         .where(
             MuxOperation.tenant_id.in_(select(SelfHostedSetup.tenant_id)),
-            MuxOperation.account_id == UNREAD_TAILS,
+            MuxOperation.account_id.in_((UNREAD_TAILS, UNMEASURED_EXEMPT)),
             MuxOperation.updated_at >= seen_since,
         )
         .order_by(MuxOperation.updated_at.desc())
@@ -498,7 +547,7 @@ async def awaited_usage(
             AwaitedUsage(
                 tenant_id=uuid.UUID(record.tenant_id),
                 binding_id=str(tail["binding_id"]),
-                request_id=None,
+                request_id=_text(tail.get("request_id")),
                 session=ResourceRef.model_validate(tail["session"]),
                 seen_at=datetime.fromisoformat(str(tail["at"])),
                 platform_user_id=_text(tail.get("platform_user_id")),
