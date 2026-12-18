@@ -892,7 +892,8 @@ async def test_the_sweep_removes_what_no_conversation_owns(setup: Setup) -> None
     (conv / key(4)).mkdir()
     await setup.pool.sweep()
     assert set(setup.runtime.containers) == {key(1)}, "an untracked container is removed"
-    assert setup.runtime.volume_keys == {key(1)}, "a volume without a run directory is dropped"
+    assert setup.runtime.volume_keys == {key(1), key(2), key(3)}, "every volume is kept"
+    assert (conv / key(3)).is_dir(), "and one without a run directory gets one back"
     assert not (conv / key(4)).exists(), "a run directory without a volume is removed"
     assert (conv / key(1)).stat().st_mtime > 0, "a running conversation is touched"
 

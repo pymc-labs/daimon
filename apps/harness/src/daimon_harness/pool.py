@@ -469,7 +469,8 @@ class Pool:
 
     async def sweep(self) -> None:
         """Remove what no conversation owns: labelled containers that stopped or that the manager
-        does not track, volumes without a run directory, run directories without a volume."""
+        does not track, and run directories without a volume. A volume without a run directory
+        gets one back, so retention ages it out instead of losing it with the run volume."""
         for instance in await self.runtime.list():
             conversation = self.conversations.get(instance.key)
             if conversation is None or conversation.nonce != instance.nonce:
@@ -481,7 +482,7 @@ class Pool:
         directories = _keys(self.config.run_root / "conv")
         volumes = set(await self.runtime.volumes())
         for key in volumes - directories - active:
-            await self.runtime.drop_volume(key)
+            self.directories(key)[0].mkdir(mode=0o700, exist_ok=True)
         for key in directories - volumes - active:
             shutil.rmtree(self.directories(key)[0])
         for conversation in self.running():
