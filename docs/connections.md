@@ -65,7 +65,9 @@ A looser setting needs an admin, and a member's request for one waits like a sha
 
 ## Review tools and skills
 
-Daimon hides each tool a server lists until an admin reviews it as a read or a change. An admin can also turn a tool off. A tool that changes after review waits again, and a tool turned off stays off. The first approved share approves the tools its card names, each as the kind its server suggests. A later share approves none.
+Daimon hides each tool a server lists until an admin reviews it as a read or a change, or turns it off. A server may word a tool differently for each person: each wording is reviewed once, a new or changed one waits, and approved ones stay offered. A tool turned off stays off in every wording. The first approved share approves the tools its card names, each as the kind its server suggests. A later share approves none.
+
+A server's instructions, its notes on using its tools, are reviewed like a tool. Once approved, the coding tool reads them in `what_can_i_use`; agents do not get them.
 
 Skills follow the connection's skills setting. With Wait for review, each skill waits for an admin, and a skill that changes waits again. With Flow freely, people get skills as the server lists them. An admin picks the setting when approving a connection's first share, and can change it after. Knowledge is not reviewed.
 
@@ -77,7 +79,7 @@ Removing a connection takes it from its agents, then deletes it with its shares,
 
 ## Give a connection to an agent
 
-The person who added a connection, or an admin, gives it to an agent they may change. The agent gets the reviewed tools the changes setting allows, and it asks first where the setting says so. A paused connection gives the agent no tools.
+The person who added a connection, or an admin, gives it to an agent they may change. The agent gets each tool approved in every wording, as the changes setting allows, and it asks first where the setting says so. A paused connection gives the agent no tools.
 
 Daimon updates the agent after each review and each change of settings. When an update fails, Daimon says so and tries again by itself every few minutes until it goes through.
 
