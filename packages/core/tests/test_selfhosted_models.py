@@ -307,6 +307,18 @@ async def test_the_sweep_goes_on_past_a_failing_tenant(
     assert await _offered(db_session, working, NOW) == [FLASH["id"]], "the next tenant refreshes"
 
 
+async def test_a_setup_naming_another_tenants_environment_is_refused(
+    db_session: AsyncSession,
+) -> None:
+    from mux.errors import ScopeViolation
+
+    mine, theirs = await _setup(db_session), await _setup(db_session)
+    with pytest.raises(ScopeViolation):
+        await selfhosted_catalog.upsert_setup(
+            db_session, mine.model_copy(update={"environment_id": theirs.environment_id})
+        )
+
+
 async def test_the_offer_follows_the_allowlist_and_the_provider_list(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:

@@ -14,6 +14,7 @@ from daimon.core._models import SelfHostedEnvironmentRecord, SelfHostedModel, Se
 from daimon.core.stores.domain import SelfHostedModelRow, SelfHostedSetupRow
 from mux.contracts.resources import EnvironmentSpec
 from mux.drivers.selfhosted import HarnessConfig
+from mux.errors import ScopeViolation
 from sqlalchemy import delete, func, insert, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +26,14 @@ async def get_setup(session: AsyncSession, *, tenant_id: uuid.UUID) -> SelfHoste
 
 
 async def upsert_setup(session: AsyncSession, setup: SelfHostedSetupRow) -> None:
+    """Save the tenant's setup, whose environment must be the tenant's own."""
+    owner = await session.scalar(
+        select(SelfHostedEnvironmentRecord.tenant_id).where(
+            SelfHostedEnvironmentRecord.id == setup.environment_id
+        )
+    )
+    if owner != setup.tenant_id:
+        raise ScopeViolation(setup.environment_id, "self-hosted environment of another tenant")
     values = setup.model_dump()
     await session.execute(
         pg_insert(SelfHostedSetup)
