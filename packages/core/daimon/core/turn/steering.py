@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -84,7 +85,15 @@ class Reply:
         """The backend can take steered messages from now on; only the session of the turn
         that bound this reply opens it, never a helper's turn running inside it."""
         if self._steer is None and not self._closed and session == self.session:
-            self._steer, self._end = steer, end
+            turn = contextvars.copy_context()  # an offer comes from another task's context
+
+            async def in_turn(text: str, key: str, media: Sequence[MediaBlockParam]) -> str:
+                async def post() -> str:
+                    return await steer(text, key, media)
+
+                return await asyncio.create_task(post(), context=turn.copy())
+
+            self._steer, self._end = in_turn, end
 
     def offer(
         self, person: str, text: str, key: str, load: Load | None = None
