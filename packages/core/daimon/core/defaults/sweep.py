@@ -78,7 +78,7 @@ async def sweep_removed_agents(
             continue
         await archive_agent(client, ag.id, scope=resource_scope(tenant_id=str(tenant_id)))
         if sessions is not None:
-            await write_proofs.retire_agent(
+            await write_proofs.retire_agent_best_effort(
                 sessions,
                 tenant=tenant_id,
                 agent_id=ag.id,

@@ -312,7 +312,7 @@ async def _archive_retired(
             _log.exception("agents.retired_archive_failed", agent_id=agent.id)
             failed.append(agent.id)
         else:
-            await write_proofs.retire_agent(
+            await write_proofs.retire_agent_best_effort(
                 sessions,
                 tenant=plan.tenant_id,
                 agent_id=agent.id,

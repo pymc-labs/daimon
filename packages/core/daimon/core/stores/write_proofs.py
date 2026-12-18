@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
@@ -1052,3 +1053,29 @@ async def retire_agent(
                 continue
 
     await retry_fences(attempt, busy_error=PolicyBusyError, label="agent_archive")
+
+
+async def retire_agent_best_effort(
+    factory: async_sessionmaker[AsyncSession], *, tenant: UUID, agent_id: str
+) -> None:
+    """Report a retirement failure without replacing the archive's outcome."""
+    try:
+        await retire_agent(factory, tenant=tenant, agent_id=agent_id)
+    except Exception:
+        _log.exception(
+            "write_proofs.agent_retirement_failed", tenant_id=str(tenant), agent_id=agent_id
+        )
+
+
+@asynccontextmanager
+async def retire_agent_after(
+    factory: async_sessionmaker[AsyncSession], *, tenant: UUID, agent_id: str
+) -> AsyncIterator[None]:
+    """Retire approvals after existing cleanup and preserve a primary failure."""
+    try:
+        yield
+    except BaseException:
+        await retire_agent_best_effort(factory, tenant=tenant, agent_id=agent_id)
+        raise
+    else:
+        await retire_agent(factory, tenant=tenant, agent_id=agent_id)

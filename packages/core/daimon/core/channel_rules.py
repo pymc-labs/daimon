@@ -709,7 +709,9 @@ async def _archive_unused_copy(
                 scope=resource_scope(tenant_id=str(tenant_id)),
                 records=sessionmaker,
             )
-            await write_proofs.retire_agent(sessionmaker, tenant=tenant_id, agent_id=agent_id)
+            await write_proofs.retire_agent_best_effort(
+                sessionmaker, tenant=tenant_id, agent_id=agent_id
+            )
         else:
             made = await resource_host.find(name)
             if made is None or made.id != agent_id:

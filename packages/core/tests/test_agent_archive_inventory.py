@@ -74,7 +74,12 @@ def _archive_calls(tree: ast.Module) -> tuple[Counter[str], Counter[str]]:
             )
         ):
             archives[name] += 1
-        if fn.endswith(".retire_agent") or fn.rsplit(".", 1)[-1] == "forget_archived_agent":
+        if fn.rsplit(".", 1)[-1] in {
+            "retire_agent",
+            "retire_agent_after",
+            "retire_agent_best_effort",
+            "forget_archived_agent",
+        }:
             retirements[name] += 1
     return archives, retirements
 

@@ -944,7 +944,7 @@ async def discard_created(deps: AgentEditDeps, actor: AgentActor, ma_agent_id: s
         await archive_agent(
             deps.client, ma_agent_id, scope=actor.scope(), records=deps.session_factory
         )
-        await write_proofs.retire_agent(
+        await write_proofs.retire_agent_best_effort(
             deps.session_factory, tenant=actor.tenant_id, agent_id=ma_agent_id
         )
     except Exception as exc:  # boundary: the caller reports the original failure either way

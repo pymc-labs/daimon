@@ -239,7 +239,7 @@ async def reconcile_agent(
             if sessions is not None:
                 from daimon.core.stores import write_proofs
 
-                await write_proofs.retire_agent(
+                await write_proofs.retire_agent_best_effort(
                     sessions,
                     tenant=tenant_id,
                     agent_id=dup.id,

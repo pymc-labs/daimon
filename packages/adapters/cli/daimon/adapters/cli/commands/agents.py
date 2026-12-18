@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import uuid
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Final, Literal, cast, get_args
 
@@ -1345,8 +1346,8 @@ async def agents_archive(
 ) -> None:
     """Archive an agent, its memory store, its rule and every scope row that names it.
 
-    Archive the agent, clear its approvals, rule and scope rows, then archive
-    its memory store best-effort.
+    Archive the agent, archive its memory store best-effort, and then clear
+    its rule, scope rows and unused approvals.
     Without the clear, a channel or tenant default naming this agent survives
     the archive and turn resolution misses instead of falling through the
     cascade.
@@ -1374,13 +1375,19 @@ async def agents_archive(
         scope=resource_scope(tenant_id=str(tenant_id)),
         records=rt.sessionmaker,
     )
-    await forget_archived_agent(rt.sessionmaker, tenant_id=tenant_id, name=name, agent=agent)
-    await archive_memory_store_best_effort(
-        anthropic=rt.anthropic,
-        sessionmaker=rt.sessionmaker,
+    await forget_archived_agent(
+        rt.sessionmaker,
         tenant_id=tenant_id,
-        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
-        log_context={"tenant_id": str(tenant_id), "agent_name": name, "ma_agent_id": agent.id},
+        name=name,
+        agent=agent,
+        archive_memory=partial(
+            archive_memory_store_best_effort,
+            anthropic=rt.anthropic,
+            sessionmaker=rt.sessionmaker,
+            tenant_id=tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
+            log_context={"tenant_id": str(tenant_id), "agent_name": name, "ma_agent_id": agent.id},
+        ),
     )
 
     console.print(f"[green]✓ archived agent {name!r}[/green]")

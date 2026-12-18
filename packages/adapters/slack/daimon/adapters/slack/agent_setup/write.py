@@ -14,6 +14,7 @@ cross-platform state reuse.
 from __future__ import annotations
 
 import uuid
+from functools import partial
 from typing import TYPE_CHECKING
 
 import structlog
@@ -90,14 +91,18 @@ async def delete_agent(runtime: SlackRuntime, *, tenant_id: uuid.UUID, name: str
         records=runtime.sessionmaker,
     )
     await agent_lifecycle.forget_archived_agent(
-        runtime.sessionmaker, tenant_id=tenant_id, name=name, agent=agent
-    )
-    await agent_lifecycle.archive_memory_store_best_effort(
-        anthropic=runtime.anthropic,
-        sessionmaker=runtime.sessionmaker,
+        runtime.sessionmaker,
         tenant_id=tenant_id,
-        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
-        log_context={"tenant_id": str(tenant_id), "agent_name": name, "ma_agent_id": agent.id},
+        name=name,
+        agent=agent,
+        archive_memory=partial(
+            agent_lifecycle.archive_memory_store_best_effort,
+            anthropic=runtime.anthropic,
+            sessionmaker=runtime.sessionmaker,
+            tenant_id=tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
+            log_context={"tenant_id": str(tenant_id), "agent_name": name, "ma_agent_id": agent.id},
+        ),
     )
 
 

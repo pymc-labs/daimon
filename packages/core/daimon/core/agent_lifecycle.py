@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import uuid
+from collections.abc import Awaitable, Callable
 
 import anthropic as anthropic_errors
 import structlog
@@ -49,6 +50,7 @@ from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
     PolicyBusyError,
     load_access_policy,
+    lock_access_policy,
     policy_write_transaction,
     set_access_policy,
 )
@@ -223,16 +225,7 @@ async def archive_memory_store_best_effort(
     agent_id: uuid.UUID,
     log_context: dict[str, object],
 ) -> None:
-    """Archive the agent's memory store, degrading best-effort on failure.
-
-    Callers invoke this after the MA agent itself has already been archived
-    and the retry path is dead (archived agents are filtered from lookup),
-    so a transient memory-store archive failure must not strand the delete
-    flow in a failed state — mirrors the mount-side degrade policy in
-    `memory_resource.py`. Catches ONLY `anthropic.APIError` and a missing
-    Anthropic key (a Daimon-owned agent has no Managed Agents store); any
-    other exception propagates.
-    """
+    """Archive memory after the agent, when a provider failure is safe to report and continue."""
     try:
         await archive_memory_store_for_agent(
             anthropic,
@@ -241,11 +234,7 @@ async def archive_memory_store_best_effort(
             agent_id=agent_id,
         )
     except (anthropic_errors.APIError, AnthropicDisabled) as error:
-        # Best-effort degrade: the caller's own delete flow has already
-        # committed (e.g. the MA agent is archived and the retry path is
-        # dead), so a transient memory-store archive failure must not
-        # strand it in a failed state — mirrors the mount-side policy in
-        # memory_resource.py.
+        # The provider has already archived the agent, so ordinary lookup cannot retry.
         _log.warning(
             "agent_lifecycle.memory_store_archive_failed",
             **log_context,
@@ -291,44 +280,44 @@ async def forget_archived_agent(
     tenant_id: uuid.UUID,
     name: str,
     agent: BetaManagedAgentsAgent,
+    archive_memory: Callable[[], Awaitable[None]] | None = None,
+    audited: Callable[[AsyncSession, str], Awaitable[None]] | None = None,
 ) -> tuple[str, ...]:
-    """Drop an archived agent's rules and clear every scope row naming it, by its own names.
+    """Finish a confirmed archive and return the names whose access rules were dropped.
 
-    Called after the MA archive by the CLI, MCP and Slack archive actions.
-    The rule goes on each of its own names (the one asked for, its MA name
-    and its config name), never the source names a report reader also
-    answers to, which are another agent's. A rule left behind outlives the
-    agent, and a later agent taking the name (a channel copy,
-    `channel_rules.copy_name`) inherits it. One transaction under the policy
-    lock. When the policy can't be read or its lock can't be
-    had, the scope rows are still cleared and the rule is left for
-    `daimon agents rule set <name> --anywhere`; any other failure raises.
-    Returns the names whose rule was dropped.
+    The agent's own names lose rules and references. A reader's source names
+    belong to another agent. If the policy cannot be read or its write fence
+    cannot be acquired, clear references and leave the rules for the operator.
     """
-    names = _own_names(name, agent)
-    log_fields = {"tenant_id": str(tenant_id), "agent_name": name, "ma_agent_id": agent.id}
-    agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
-
-    try:
+    async with write_proofs.retire_agent_after(sessionmaker, tenant=tenant_id, agent_id=agent.id):
+        if archive_memory is not None:
+            await archive_memory()
+        names = _own_names(name, agent)
         try:
             async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
+                await lock_access_policy(session, tenant_id=tenant_id)
                 policy = await load_access_policy(session, tenant_id=tenant_id)
                 updated = without_agent_rules(policy, names)
                 if updated != policy:
                     await set_access_policy(session, tenant_id=tenant_id, policy=updated)
-                await _clear_references(
-                    session, tenant_id=tenant_id, names=names, agent_uuid=agent_uuid
-                )
-            return tuple(n for n in names if n in policy.agent_rules)
+                await _clear_references(session, tenant_id=tenant_id, names=names, agent=agent)
+            dropped = tuple(n for n in names if n in policy.agent_rules)
         except (AccessPolicyUnreadable, PolicyBusyError):
-            _log.warning("agent_lifecycle.agent_rule_kept", exc_info=True, **log_fields)
+            _log.warning(
+                "agent_lifecycle.agent_rule_kept",
+                exc_info=True,
+                tenant_id=str(tenant_id),
+                agent_name=name,
+                ma_agent_id=agent.id,
+            )
             async with sessionmaker.begin() as session:
-                await _clear_references(
-                    session, tenant_id=tenant_id, names=names, agent_uuid=agent_uuid
-                )
-            return ()
-    finally:
-        await write_proofs.retire_agent(sessionmaker, tenant=tenant_id, agent_id=agent.id)
+                await lock_access_policy(session, tenant_id=tenant_id)
+                await _clear_references(session, tenant_id=tenant_id, names=names, agent=agent)
+            dropped = ()
+        if audited is not None:
+            async with sessionmaker() as session, session.begin():
+                await audited(session, name)
+    return dropped
 
 
 async def _clear_references(
@@ -336,11 +325,12 @@ async def _clear_references(
     *,
     tenant_id: uuid.UUID,
     names: tuple[str, ...],
-    agent_uuid: uuid.UUID,
+    agent: BetaManagedAgentsAgent,
 ) -> None:
     for each in names:
         await clear_agent_references(session, tenant_id=tenant_id, agent_name=each)
     # No agents table to cascade from: drop the rows keyed by the agent's id.
+    agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
     await connector_tokens.delete_connector_tokens_for_agent(session, agent_id=agent_uuid)
     await thread_models.delete_consents_for_agent(session, agent_id=agent_uuid)
     await host_call_cards.delete_for_agent(session, agent_id=agent_uuid)

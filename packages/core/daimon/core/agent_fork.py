@@ -459,7 +459,9 @@ async def _copy_rules_or_remove(
                 scope=resource_scope(tenant_id=str(tenant_id)),
                 records=sessionmaker,
             )
-            await write_proofs.retire_agent(sessionmaker, tenant=tenant_id, agent_id=copy_id)
+            await write_proofs.retire_agent_best_effort(
+                sessionmaker, tenant=tenant_id, agent_id=copy_id
+            )
         except Exception as archive_exc:
             _log.error(
                 "agent_fork.rule_copy_archive_failed",

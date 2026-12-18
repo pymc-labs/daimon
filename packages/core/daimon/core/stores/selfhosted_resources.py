@@ -651,7 +651,7 @@ class SelfHostedAgents(_Resources[AgentSpec, AgentPatch, Agent]):
         from daimon.core.stores import write_proofs
 
         deleted = await super().delete(scope, ref, key=key)
-        await write_proofs.retire_agent(
+        await write_proofs.retire_agent_best_effort(
             self.sessionmaker, tenant=self._tenant(scope), agent_id=ref.id
         )
         return deleted

@@ -13,6 +13,7 @@ import uuid
 import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
+from uuid import uuid4
 
 import structlog
 from anthropic import AnthropicError, AsyncAnthropic
@@ -35,8 +36,8 @@ from daimon.core.defaults.metadata import (
 from daimon.core.defaults.owned import create_owned_record, keyless_provider, owned_scope
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mux_backend import resource_scope
-from daimon.core.mux_compat import archive_agent, create_agent, retrieve_agent, source_agent_record
+from daimon.core.mux_backend import managed_agents, resource_ref, resource_scope
+from daimon.core.mux_compat import create_agent, legacy_call, retrieve_agent, source_agent_record
 from daimon.core.routine_sandbox import clear_agent_opt_ins
 from daimon.core.skills.add import add_agent_skill
 from daimon.core.skills.ingest import SkillIngestError, bundle_from_files, retained_archive_files
@@ -162,8 +163,14 @@ async def convert_agent_to_daimon(
         await _move_rows(
             sessionmaker, tenant_id=tenant_id, name=name, old_id=source.id, new_id=created.id
         )
-        await archive_agent(anthropic, source.id, scope=scope)
-        await write_proofs.retire_agent(sessionmaker, tenant=tenant_id, agent_id=source.id)
+        backend = managed_agents(
+            anthropic, scope=scope, resources=frozenset({("agent", source.id)})
+        )
+        await legacy_call(
+            backend.agents.archive(
+                scope, resource_ref(backend, "agent", source.id, scope=scope), key=str(uuid4())
+            )
+        )
     queue_agent_face(
         sessionmaker,
         tenant_id=tenant_id,
@@ -174,6 +181,7 @@ async def convert_agent_to_daimon(
     _log.info(
         "agent.converted", name=name, source_id=source.id, agent_id=created.id, provider=target
     )
+    await write_proofs.retire_agent_best_effort(sessionmaker, tenant=tenant_id, agent_id=source.id)
     return ConvertedAgent(created, dropped, copied, kept)
 
 
@@ -234,7 +242,6 @@ async def convert_agent_to_anthropic(
         await records.archive(
             writer, records.record_ref(writer, record.ref.id), key=f"convert:{record.ref.id}"
         )
-        await write_proofs.retire_agent(sessionmaker, tenant=tenant_id, agent_id=record.ref.id)
     queue_agent_face(
         sessionmaker,
         tenant_id=tenant_id,
@@ -248,6 +255,9 @@ async def convert_agent_to_anthropic(
         source_id=record.ref.id,
         agent_id=created.id,
         provider=DEFAULT_BACKEND,
+    )
+    await write_proofs.retire_agent_best_effort(
+        sessionmaker, tenant=tenant_id, agent_id=record.ref.id
     )
     return ConvertedAgent(created, dropped, copied)
 

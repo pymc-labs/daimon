@@ -504,7 +504,7 @@ class NeutralResourceHost:
                 self.scope, row.agent.ref, key=self.operation_key + ":retire:" + catalog_id
             )
         finally:
-            await write_proofs.retire_agent(
+            await write_proofs.retire_agent_best_effort(
                 self.sessions, tenant=uuid.UUID(self.scope.tenant_id), agent_id=row.agent.ref.id
             )
 
