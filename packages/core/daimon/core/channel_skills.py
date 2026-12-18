@@ -601,10 +601,13 @@ async def channel_skill_leaves(
         from daimon.core.turn.runtime_defaults import capture_template_rows
 
         project = settings.channel_openai_project if settings is not None else None
+        # This process may lack the provider's key the turn's host has: a host without it
+        # runs no conversation on that provider at all, so the add assumes it (`key_checked`).
         if not template_reaches_loader(
             revision,
             runtime,
             lambda: capture_template_rows(str(tenant_id), openai_project=project),
+            key_checked=False,
         ):
             return None
     features = await resolve_features(

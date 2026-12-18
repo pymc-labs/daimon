@@ -2416,6 +2416,8 @@ def runtime_row(
     revision: ConfigRevision,
     place: RuntimePlace,
     defaults: Callable[[], list[dict[str, JsonValue]]],
+    *,
+    key_checked: bool = True,
 ) -> dict[str, JsonValue]:
     """Select exactly one installed scope/configuration grant before credential discovery.
 
@@ -2429,7 +2431,8 @@ def runtime_row(
     or refuse" rule refuses them as ambiguous.
     The resolved plan always carries the request's real platform/channel_id/
     account_id — a wildcard row is a template, never a literal "*" identity.
-    `defaults` are the deployment's code-default rows (`runtime_defaults`).
+    `defaults` are the deployment's code-default rows (`runtime_defaults`). `key_checked`
+    False skips the deployment key check, for a caller outside the turn's process.
     """
     from daimon.core.provider_keys import DEFAULT_KEY_ENV, provider_key_present
 
@@ -2443,7 +2446,7 @@ def runtime_row(
             # deployment's code defaults serve it. Where the operator configured
             # the profile, its rows alone decide, so a narrower scope never widens.
             provider = get_profile(revision.profile).provider
-            if provider in DEFAULT_KEY_ENV and not provider_key_present(provider):
+            if key_checked and provider in DEFAULT_KEY_ENV and not provider_key_present(provider):
                 # The operator's step, named only in the log: set DEFAULT_KEY_ENV[provider].
                 log.warning(
                     "provider_runtime.not_configured",
@@ -2482,6 +2485,8 @@ def template_reaches_loader(
     revision: ConfigRevision,
     place: RuntimePlace,
     defaults: Callable[[], list[dict[str, JsonValue]]],
+    *,
+    key_checked: bool = True,
 ) -> bool:
     """Whether a conversation on `revision` for `place` can call the skill loader off Claude:
     its backend serves one (`HostedBackend.reaches_loader`) and its row is the agent's own
@@ -2494,7 +2499,7 @@ def template_reaches_loader(
     if place.source is None or backend is None or not backend.reaches_loader:
         return False
     try:
-        row = runtime_row(revision, place, defaults)
+        row = runtime_row(revision, place, defaults, key_checked=key_checked)
     except AdmissionDenied:
         return False
     return row.get("root_materialization") is True and row.get("template_capabilities") == "mcp"

@@ -901,6 +901,10 @@ async def test_an_agent_switched_off_claude_takes_up_to_200_on_its_own_template(
     assert not isinstance(await choose(60), str), f"{backend}: past 50"
     assert not isinstance(await choose(LOADABLE_SKILL_CAP - 1), str), "the 200th"
     assert await choose(LOADABLE_SKILL_CAP) == "too_many_loadable", "the 201st"
+    monkeypatch.delenv(DEFAULT_KEY_ENV[backend])
+    assert not isinstance(await choose(60), str), (
+        "a process without the key decides as the turn's host, which has it"
+    )
     _template_without_tools(monkeypatch, tmp_path, tenant.id)
     assert await choose(60) == "too_many", "a template without Daimon's tools: On"
     monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE")
