@@ -8,10 +8,12 @@ from pathlib import Path
 
 import httpx
 import pytest
+from agents.tool_context import ToolContext
 from daimon_harness import model_adapter
 from daimon_harness.journal import Journal
 from daimon_harness.model_adapter import AzureModelAdapter
 from daimon_harness.runtime import TurnContext
+from daimon_harness.tools import HarnessTool, ToolOutput
 from mux.drivers.selfhosted.wire import TurnRequest
 from openai import AsyncAzureOpenAI
 
@@ -465,8 +467,10 @@ async def test_denied_call_retains_reasoning_and_paired_output_in_next_turn(tmp_
     await AzureModelAdapter().run(second, history)
     assert len(requests) == 3
     assert not (runtime.work / "forbidden").exists()
+    use = next(data for kind, data in events if kind == "tool_use")
     result = next(data for kind, data in events if kind == "tool_result")
-    assert result["call_id"] == "denied-call" and result["is_error"] is True
+    assert result["is_error"] is True
+    assert result["call_id"] == use["call_id"] != "denied-call", "the harness's own id"
 
 
 @pytest.mark.parametrize(
@@ -802,3 +806,18 @@ def test_openai_probe_refused_in_production_or_with_azure(
         RuntimeError, match="production mode|Azure configuration|file-based credentials"
     ):
         adapter()
+
+
+async def test_each_call_runs_under_its_own_harness_id_whatever_the_model_names_it():
+    seen: list[str] = []
+
+    async def invoke(call_id, arguments):
+        seen.append(call_id)
+        return ToolOutput("ok")
+
+    schema = {"type": "object", "properties": {}}
+    tool = model_adapter.agents_sdk_tool(HarnessTool("t", "t", "", schema, invoke))
+    for _ in range(2):  # an empty id, repeated
+        context = ToolContext(None, tool_name="t", tool_call_id="", tool_arguments="{}")
+        await tool.on_invoke_tool(context, "{}")
+    assert len(set(seen)) == 2 and "" not in seen

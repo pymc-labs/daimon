@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import shutil
 import signal
 import tempfile
@@ -161,8 +162,9 @@ class CodexConnection:
             tool = self.tools.get(str(params.get("tool")))
             if tool is None or params.get("namespace") not in (None, "functions"):
                 raise HarnessError("codex_native_tool", "Unregistered Codex dynamic tool")
+            # The harness's own id, never codex's, which a model can repeat.
             result = await tool.invoke(
-                str(params["callId"]), cast(dict[str, JsonValue], params["arguments"])
+                secrets.token_hex(16), cast(dict[str, JsonValue], params["arguments"])
             )
             items: list[JsonValue] = [
                 {"type": "inputText", "text": result.text},

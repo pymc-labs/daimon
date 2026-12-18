@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack
 from typing import Literal, Protocol, cast, overload
@@ -226,7 +227,7 @@ class MeteredResponsesModel(OpenAIResponsesModel):
                                 raise AssertionError("denied tool must not execute")
 
                             output = await self.context.tool(
-                                ctx.tool_call_id,
+                                secrets.token_hex(16),
                                 policy_name,
                                 {"arguments": arguments},
                                 never_execute,
@@ -273,8 +274,9 @@ def agents_sdk_tool(tool: HarnessTool) -> FunctionTool:
     async def invoke(
         ctx: ToolContext[TurnContext], arguments: str
     ) -> str | list[ToolOutputText | ToolOutputImage]:
+        # The harness's own id, never the model's, which can be empty or repeated.
         output = await tool.invoke(
-            ctx.tool_call_id, cast(dict[str, JsonValue], JSON.validate_json(arguments))
+            secrets.token_hex(16), cast(dict[str, JsonValue], JSON.validate_json(arguments))
         )
         if not output.images:
             return output.text

@@ -7,12 +7,14 @@ import json
 import os
 import shutil
 from pathlib import Path
+from typing import cast
 
 import httpx
 import pytest
-from daimon_harness.codex_adapter import CodexModelAdapter
+from daimon_harness.codex_adapter import CodexConnection, CodexModelAdapter
 from daimon_harness.journal import Journal
 from daimon_harness.runtime import TurnContext
+from daimon_harness.tools import HarnessTool, ToolOutput
 from mux.drivers.selfhosted.wire import TurnRequest
 
 from .conftest import turn
@@ -706,3 +708,24 @@ async def test_real_codex_compaction_preserves_progress_and_budget(
         assert sum(item.get("role") == "user" for item in history) == 2
     finally:
         await supervisor.close()
+
+
+async def test_each_codex_call_runs_under_its_own_harness_id(tmp_path):
+    seen: list[str] = []
+
+    async def invoke(call_id, arguments):
+        seen.append(call_id)
+        return ToolOutput("ok")
+
+    tool = HarnessTool("t", "t", "", {"type": "object", "properties": {}}, invoke)
+    context = TurnContext(TurnRequest.model_validate(turn()), tmp_path, None)
+    connection = CodexConnection(cast(asyncio.subprocess.Process, None), context, {"t": tool})
+
+    async def send(message):
+        pass
+
+    connection.send = send
+    call = {"tool": "t", "callId": "same", "arguments": {}}
+    for n in range(2):  # codex names both calls alike
+        await connection.event({"id": n, "method": "item/tool/call", "params": call})
+    assert len(set(seen)) == 2 and "same" not in seen
