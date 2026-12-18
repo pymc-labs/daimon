@@ -87,13 +87,15 @@ def message_event(
 ) -> Event:
     """The journal record of ``message``, keyed by its send (``key``).
 
-    ``cursor`` keeps the projection's harness cursor where it is."""
+    ``cursor`` keeps the projection's harness cursor where it is. Only its text is kept:
+    attached images, videos and files go to the harness and never into the journal."""
     identity = "selfhosted:message:" + key
+    text = tuple(part for part in message.content if isinstance(part, TextPart))
     return Event(
         type="user.message",
-        payload=UserMessagePayload(
-            input_id=identity, content=message.content, mode=message.mode
-        ).model_dump(mode="json"),
+        payload=UserMessagePayload(input_id=identity, content=text, mode=message.mode).model_dump(
+            mode="json"
+        ),
         id=identity,
         session_id=session.id,
         sequence=0,
