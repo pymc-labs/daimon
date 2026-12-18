@@ -14,7 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 log = structlog.get_logger(__name__)
 
 
-def scheduler_step[**P](step: Callable[P, Awaitable[None]]) -> Callable[P, Awaitable[None]]:
+def scheduler_step[**P, T](step: Callable[P, Awaitable[T]]) -> Callable[P, Awaitable[T | None]]:
     """Mark a sweep or drain that `tick` awaits, and stop its transient failures.
 
     `_run_loops` ends every loop when one loop raises. A database, Anthropic or
@@ -25,12 +25,13 @@ def scheduler_step[**P](step: Callable[P, Awaitable[None]]) -> Callable[P, Await
     """
 
     @functools.wraps(step)
-    async def guarded(*args: P.args, **kwargs: P.kwargs) -> None:
+    async def guarded(*args: P.args, **kwargs: P.kwargs) -> T | None:
         try:
-            await step(*args, **kwargs)
+            return await step(*args, **kwargs)
         except (SQLAlchemyError, anthropic.APIError, httpx.HTTPError) as error:
             log.exception(
                 "scheduler.step.failed", step=step.__name__, causes=backend_refusal_causes(error)
             )
+            return None
 
     return guarded

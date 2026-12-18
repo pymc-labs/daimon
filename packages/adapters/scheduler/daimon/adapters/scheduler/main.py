@@ -162,7 +162,6 @@ from daimon.core.stores.secret_shares import clear_lapsed_shares
 from daimon.core.stores.security_audit import append_github_token_event
 from daimon.core.stores.thread_sessions import mark_dead, record_app_token_refresh
 from daimon.core.turn.deps import TurnDeps, build_turn_deps
-from daimon.core.turn.errors import SessionBusyError
 from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn_card_intent_sweep import sweep_retired_turn_card_intents
 from daimon.core.usage_sweep import sweep_headless_usage
@@ -560,11 +559,11 @@ async def _sweep_pending_carry_overs(sm: async_sessionmaker[AsyncSession]) -> No
 
 
 @scheduler_step
-async def _sweep_write_proofs(sm: async_sessionmaker[AsyncSession]) -> None:
-    try:
-        await write_proofs.sweep(sm, clock=database_clock)
-    except (SQLAlchemyError, SessionBusyError):
-        log.exception("scheduler.write_proof_sweep.failed")
+async def _sweep_write_proofs(sm: async_sessionmaker[AsyncSession]) -> bool:
+    skipped = await write_proofs.sweep(sm, clock=database_clock)
+    if skipped:
+        log.warning("scheduler.write_proof_sweep_incomplete", skipped=skipped)
+    return skipped == 0
 
 
 @scheduler_step
@@ -1763,7 +1762,7 @@ async def run(
             await _sweep_secret_shares(sm)
             await _sweep_slack_event_dedup(sm)
             await _sweep_retired_turn_card_intents(sm)
-            await _sweep_write_proofs(sm)
+            approval_recovery_complete = await _sweep_write_proofs(sm)
             await _sweep_pending_carry_overs(sm)
             await _sweep_hub_oauth_kv(sm)
             await _sweep_mcp_tokens(sm)
@@ -1788,7 +1787,7 @@ async def run(
             )
             await _drain_github_installation_reconciliations(sm=sm, settings=settings)
             await _workflows_once(workflow_engine)
-            return 0
+            return 0 if approval_recovery_complete else 1
 
         async def tick() -> None:
             await _run_one_tick_step(

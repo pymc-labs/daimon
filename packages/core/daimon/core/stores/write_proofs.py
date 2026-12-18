@@ -9,11 +9,16 @@ from enum import StrEnum
 from typing import assert_never
 from uuid import UUID
 
+import structlog
 from daimon.core._models import WriteProof
 from daimon.core.door_approval import Decision, decision_id, proof_id, run_id
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
 from daimon.core.session_fence_retry import retry_fences
-from daimon.core.stores.access_policy import lock_access_policy, lock_policy_writes_shared
+from daimon.core.stores.access_policy import (
+    PolicyBusyError,
+    lock_access_policy,
+    lock_policy_writes_shared,
+)
 from daimon.core.stores.domain import (
     INDISTINGUISHABLE_DESTINATION,
     PlatformPrincipalRow,
@@ -28,11 +33,15 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.identity import lock_platform_principal
 from daimon.core.stores.mux_erasure import fence_writers
 from daimon.core.stores.mux_state import Clock, database_clock
+from daimon.core.turn.errors import SessionBusyError
 from daimon_door import strict_json
 from mux.errors import ScopeViolation
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import ColumnElement, func, or_, select, text, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+_log = structlog.get_logger(__name__)
 
 _UNUSED = ("pending", "approved")
 _ABANDON_AFTER = timedelta(seconds=30)
@@ -953,10 +962,9 @@ async def _sweep_one(session: AsyncSession, facts: _Facts, row: WriteProofRow) -
     return await _expire(session, facts, row)
 
 
-async def sweep(
-    factory: async_sessionmaker[AsyncSession], *, clock: Clock = database_clock
-) -> None:
-    """Expire unused approvals and record abandoned claims without a live execution."""
+async def sweep(factory: async_sessionmaker[AsyncSession], *, clock: Clock = database_clock) -> int:
+    """Expire unused approvals and settle abandoned claims. Return the number skipped."""
+    skipped = 0
     after: UUID | None = None
     while True:
         async with factory() as session:
@@ -977,9 +985,18 @@ async def sweep(
                 statement = statement.where(WriteProof.id > after)
             candidates = (await session.execute(statement)).all()
         if not candidates:
-            return
+            return skipped
         for tenant, run, proof in candidates:
-            await _sweep_candidate(factory, tenant, run, proof, clock)
+            try:
+                await _sweep_candidate(factory, tenant, run, proof, clock)
+            except (PolicyBusyError, SessionBusyError, SQLAlchemyError):
+                skipped += 1
+                _log.warning(
+                    "write_proofs.sweep_candidate_skipped",
+                    tenant_id=str(tenant),
+                    proof_id=str(proof),
+                    exc_info=True,
+                )
         after = candidates[-1].id
 
 

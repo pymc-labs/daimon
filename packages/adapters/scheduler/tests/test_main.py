@@ -5133,15 +5133,18 @@ async def test_a_routine_aimed_at_a_channel_the_bot_cannot_reach_waits_quietly(
 
 @pytest.mark.usefixtures("db_clean")
 @pytest.mark.parametrize("once", [True, False], ids=["once", "continuous"])
+@pytest.mark.parametrize("busy", [False, True], ids=["available", "first-busy"])
 async def test_pending_expires_without_waiter(
     db_committing_engine: AsyncEngine,
     db_nullpool_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
     once: bool,
+    busy: bool,
 ) -> None:
     import signal
 
     from daimon.adapters.scheduler import main as scheduler
+    from daimon.core.stores import access_policy
     from daimon.core.stores.mux_state import fixed_clock
 
     settings = _make_test_settings(monkeypatch)
@@ -5217,6 +5220,29 @@ async def test_pending_expires_without_waiter(
             },
         )
 
+    async with sm.begin() as session:
+        first = await make_platform_principal(session, platform="discord", external_id="first")
+        await session.execute(
+            text("""
+            INSERT INTO write_proofs
+                (id, tenant_id, account_id, platform_user_id, agent_id, run_id, decision_id, server,
+                 tool, arguments, evidence, card, status, created_at, expires_at)
+            SELECT '00000000-0000-0000-0000-000000000001', :tenant, :account, :requester,
+                   agent_id, gen_random_uuid(), 'first-busy', server, tool, arguments,
+                   jsonb_set(evidence, '{source,principal_id}', to_jsonb(CAST(:principal AS text))),
+                   card, status, created_at, expires_at
+            FROM write_proofs WHERE tenant_id = :other AND decision_id = 'expired'
+            """),
+            {
+                "tenant": first.tenant_id,
+                "account": first.account_id,
+                "requester": first.external_id,
+                "principal": str(first.id),
+                "other": principal.tenant_id,
+            },
+        )
+    monkeypatch.setattr(access_policy, "POLICY_WRITE_TIMEOUT_S", 0.02)
+
     transport_calls: list[httpx.Request] = []
 
     def transport(request: httpx.Request) -> httpx.Response:
@@ -5238,14 +5264,18 @@ async def test_pending_expires_without_waiter(
             stop_handlers[signal.SIGTERM]()
         return event
 
-    async with asyncio.timeout(10):
-        with structlog.testing.capture_logs(processors=[stop_after_housekeeping]):
+    async with asyncio.timeout(10), sm.begin() as holder:
+        if busy:
+            # Give the holder the ordinary budget. Recovery uses the short one below.
+            monkeypatch.setattr(access_policy, "POLICY_WRITE_TIMEOUT_S", 1.0)
+            await access_policy.lock_policy_writes_exclusive(holder, tenant_id=first.tenant_id)
+            monkeypatch.setattr(access_policy, "POLICY_WRITE_TIMEOUT_S", 0.02)
+        with structlog.testing.capture_logs(processors=[stop_after_housekeeping]) as logs:
             rc = await scheduler.run(
                 ["--once"] if once else [],
                 _anthropic_factory=client_for,
                 _engine_override=engine,
             )
-    assert rc == 0
     assert transport_calls == []
     async with sm() as session:
         rows = (
@@ -5260,6 +5290,16 @@ async def test_pending_expires_without_waiter(
     assert rows == [
         ("abandoned", "unconfirmed", now, now, {"reason": "abandoned"}),
         ("expired", "expired", now, None, None),
+        ("first-busy", "pending", None, None, None)
+        if busy
+        else ("first-busy", "expired", now, None, None),
         ("live", "claimed", None, None, None),
         ("peer", "retired", now, None, None),
     ]
+    assert rc == (1 if once and busy else 0)
+    reports = [
+        entry.get("skipped")
+        for entry in logs
+        if entry.get("event") == "scheduler.write_proof_sweep_incomplete"
+    ]
+    assert reports == ([1] if busy else [])
