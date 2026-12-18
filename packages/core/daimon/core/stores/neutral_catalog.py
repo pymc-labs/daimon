@@ -33,6 +33,14 @@ from mux.state.lease import Slot
 from sqlalchemy import ColumnElement, delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+# The `agent_name` of a library row. Not an agent name: `put_skill` refuses it.
+LIBRARY_AGENT_NAME = "*library*"
+
+
+def library_owner(tenant_id: uuid.UUID) -> uuid.UUID:
+    """The account key of a team's library rows: never a person's, so erasing one keeps them."""
+    return uuid.uuid5(tenant_id, "skill-library")
+
 
 class CatalogConflict(ValueError):
     """A stale agent revision or a conflicting immutable skill/ownership write."""
@@ -92,7 +100,8 @@ class PostgresNeutralCatalog:
         self._workspace = account_scope_id
         self._shared_slot = shared_slot
 
-    def _key(self, scope: Scope) -> dict[str, Any]:
+    def _key(self, scope: Scope, *, library: bool = False) -> dict[str, Any]:
+        """The row key of `scope`'s own rows, or with `library` of its team's library rows."""
         if (
             scope.is_platform
             or scope.is_legacy_host_authorized
@@ -100,8 +109,11 @@ class PostgresNeutralCatalog:
             or not scope.principal_id.strip()
         ):
             raise ScopeViolation("catalog", "explicit tenant/account authorization required")
+        if library and (self._provider != "selfhosted" or self._workspace != scope.tenant_id):
+            raise ScopeViolation("catalog", "the library is a self-hosted team's")
         try:
-            tenant, account = uuid.UUID(scope.tenant_id), uuid.UUID(scope.account_id)
+            tenant = uuid.UUID(scope.tenant_id)
+            account = library_owner(tenant) if library else uuid.UUID(scope.account_id)
         except ValueError:
             raise ScopeViolation("catalog", "Daimon tenant/account UUIDs required") from None
         return {
@@ -140,9 +152,12 @@ class PostgresNeutralCatalog:
         if account is None:
             raise ScopeViolation("catalog", "account is outside the authorized tenant")
 
-    async def _lock(self, session: AsyncSession, scope: Scope, kind: str, id_: str) -> None:
+    async def _lock(
+        self, session: AsyncSession, scope: Scope, kind: str, id_: str, *, library: bool = False
+    ) -> None:
         # Full routing tuple, stable across processes; collisions only serialize.
-        body = json.dumps([str(v) for v in self._key(scope).values()] + [kind, id_])
+        key = self._key(scope, library=library)
+        body = json.dumps([str(v) for v in key.values()] + [kind, id_])
         key = int.from_bytes(hashlib.sha256(body.encode()).digest()[:8], signed=True)
         await session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": key})
 
@@ -248,8 +263,9 @@ class PostgresNeutralCatalog:
         if (
             any(not value.strip() for value in (skill_id, version, agent_name, display_title))
             or version == "latest"
+            or agent_name == LIBRARY_AGENT_NAME
         ):
-            raise ValueError("owned skill and concrete version required")
+            raise ValueError("owned skill, agent name and concrete version required")
         checked = bundle_from_upload(bundle.zip_bytes, filename="bundle.zip")
         if checked != bundle:
             raise ValueError("bundle bytes and preview must be the checked canonical bundle")
@@ -286,6 +302,91 @@ class PostgresNeutralCatalog:
             session.add(row)
             await session.flush()
             return self._skill(row)
+
+    async def put_library_skill(
+        self, scope: Scope, *, skill_id: str, bundle: SkillBundle, version: str | None = None
+    ) -> SkillVersion:
+        """Store `bundle` as the team's library skill `skill_id`, at `version` or the next number.
+
+        Library rows are the team's (`library_owner`): any editor adds versions, any agent of
+        the team pins them, and the host edge decides who may write. A version already
+        stored is returned when its bytes match and conflicts otherwise.
+        """
+        # Imported here: the defaults package imports the stores.
+        from daimon.core.defaults.metadata import tenant_scoped_display_title
+
+        key = self._key(scope, library=True)
+        if not skill_id.strip() or (version is not None and version.strip() in ("", "latest")):
+            raise ValueError("library skill id and concrete version required")
+        if bundle_from_upload(bundle.zip_bytes, filename="bundle.zip") != bundle:
+            raise ValueError("bundle bytes and preview must be the checked canonical bundle")
+        async with self._sessions() as session, session.begin():
+            await self._lock(session, scope, "skill", skill_id, library=True)
+            held = {
+                row.version: row
+                for row in await session.scalars(
+                    select(NeutralSkillVersion).where(
+                        *self._library_where(scope), NeutralSkillVersion.skill_id == skill_id
+                    )
+                )
+            }
+            if version is None:
+                version = str(max((int(v) for v in held if v.isdigit()), default=0) + 1)
+            old = held.get(version)
+            if old is not None:
+                if old.zip_bytes != bundle.zip_bytes:
+                    raise CatalogConflict("immutable skill version differs")
+                return self._skill(old)
+            row = NeutralSkillVersion(
+                **key,
+                skill_id=skill_id,
+                version=version,
+                agent_name=LIBRARY_AGENT_NAME,
+                principal_id=scope.principal_id,
+                display_title=tenant_scoped_display_title(
+                    tenant_id=key["tenant_id"], name=bundle.preview.name
+                ),
+                preview=bundle.preview.model_dump(mode="json"),
+                zip_bytes=bundle.zip_bytes,
+            )
+            session.add(row)
+            await session.flush()
+            return self._skill(row)
+
+    def _library_where(self, scope: Scope) -> list[ColumnElement[bool]]:
+        key = self._key(scope, library=True)
+        return [
+            NeutralSkillVersion.tenant_id == key["tenant_id"],
+            NeutralSkillVersion.account_id == key["account_id"],
+            NeutralSkillVersion.provider == self._provider,
+            NeutralSkillVersion.account_scope_id == self._workspace,
+            NeutralSkillVersion.agent_name == LIBRARY_AGENT_NAME,
+        ]
+
+    async def get_library_skill(
+        self, scope: Scope, skill_id: str, version: str
+    ) -> SkillVersion | None:
+        """One version of the team's library skill, whoever stored it."""
+        async with self._sessions() as session:
+            row = await session.scalar(
+                select(NeutralSkillVersion).where(
+                    *self._library_where(scope),
+                    NeutralSkillVersion.skill_id == skill_id,
+                    NeutralSkillVersion.version == version,
+                )
+            )
+            return None if row is None else self._skill(row)
+
+    async def library_versions(self, scope: Scope, skill_id: str) -> tuple[SkillVersion, ...]:
+        """Every version of the team's library skill, oldest first."""
+        async with self._sessions() as session:
+            rows = await session.scalars(
+                select(NeutralSkillVersion).where(
+                    *self._library_where(scope), NeutralSkillVersion.skill_id == skill_id
+                )
+            )
+            found = [self._skill(row) for row in rows]
+        return tuple(sorted(found, key=lambda row: (len(row.version), row.version)))
 
     async def get_skill(self, scope: Scope, skill_id: str, version: str) -> SkillVersion | None:
         self._key(scope)

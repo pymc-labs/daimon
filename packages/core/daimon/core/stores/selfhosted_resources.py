@@ -110,7 +110,13 @@ async def _skill_attachments(
     previous: list[dict[str, str]],
     previous_spec: AgentSpec | None,
 ) -> list[dict[str, str]]:
-    """Keep provenance; authorize only pins introduced by this write."""
+    """Keep provenance; authorize only pins introduced by this write.
+
+    A library version is the team's, so any writer's pin of one is attached.
+    """
+    # Imported here: the catalog reaches the defaults package, which imports this module.
+    from daimon.core.stores.neutral_catalog import LIBRARY_AGENT_NAME, library_owner
+
     previous_pins: set[tuple[str, str | None]] = (
         {(ref.id, ref.version) for ref in (previous_spec.skills or ())}
         if previous_spec is not None
@@ -131,24 +137,36 @@ async def _skill_attachments(
         if old is not None:
             attachments.append(old)
             continue
-        # An unchanged but unattached pin must stay unattached. Another editor
-        # may have added it without the current writer's authorization.
-        if (ref.id, ref.version) in previous_pins:
-            continue
-        # Operator-created seeded refs have no personal catalog ownership.
-        if scope.account_id == "operator":
-            continue
         retained = await session.scalar(
             select(NeutralSkillVersion).where(
                 NeutralSkillVersion.tenant_id == UUID(scope.tenant_id),
-                NeutralSkillVersion.account_id == UUID(scope.account_id),
+                NeutralSkillVersion.account_id == library_owner(UUID(scope.tenant_id)),
                 NeutralSkillVersion.provider == "selfhosted",
                 NeutralSkillVersion.account_scope_id == scope.tenant_id,
+                NeutralSkillVersion.agent_name == LIBRARY_AGENT_NAME,
                 NeutralSkillVersion.skill_id == ref.id,
                 NeutralSkillVersion.version == ref.version,
-                NeutralSkillVersion.principal_id == scope.principal_id,
             )
         )
+        if retained is None:
+            # An unchanged but unattached pin must stay unattached. Another editor
+            # may have added it without the current writer's authorization.
+            if (ref.id, ref.version) in previous_pins:
+                continue
+            # Operator-created seeded refs have no personal catalog ownership.
+            if scope.account_id == "operator":
+                continue
+            retained = await session.scalar(
+                select(NeutralSkillVersion).where(
+                    NeutralSkillVersion.tenant_id == UUID(scope.tenant_id),
+                    NeutralSkillVersion.account_id == UUID(scope.account_id),
+                    NeutralSkillVersion.provider == "selfhosted",
+                    NeutralSkillVersion.account_scope_id == scope.tenant_id,
+                    NeutralSkillVersion.skill_id == ref.id,
+                    NeutralSkillVersion.version == ref.version,
+                    NeutralSkillVersion.principal_id == scope.principal_id,
+                )
+            )
         if retained is not None:
             attachments.append(
                 {

@@ -68,6 +68,7 @@ from daimon.core.stores.channel_changes import record_change
 from daimon.core.stores.channel_skills import add_channel_skill, list_channel_skills
 from daimon.core.stores.domain import ChangeSurface, ChannelSkillRow
 from daimon.core.stores.neutral_catalog import (
+    LIBRARY_AGENT_NAME,
     PostgresNeutralCatalog,
     TenantSkill,
     list_tenant_skills,
@@ -350,7 +351,12 @@ async def choose_channel_skill(
     if stored:
         versions = await list_tenant_skills(session, tenant_id=tenant_id, provider="selfhosted")
         rows = _stored_rows(versions)
-        owners_of = {item.skill_id: item.agent_name for item in versions}
+        # A library skill has no owning agent, as on Anthropic.
+        owners_of = {
+            item.skill_id: item.agent_name
+            for item in versions
+            if item.agent_name != LIBRARY_AGENT_NAME
+        }
     else:
         versions = ()
         rows = await list_skills_strict(client)

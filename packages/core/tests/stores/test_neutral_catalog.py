@@ -17,7 +17,11 @@ from daimon.core._models import (
 )
 from daimon.core.purge import purge_account
 from daimon.core.skills.ingest import SkillBundle, bundle_from_files, bundle_from_markdown
-from daimon.core.stores.neutral_catalog import CatalogConflict, PostgresNeutralCatalog
+from daimon.core.stores.neutral_catalog import (
+    LIBRARY_AGENT_NAME,
+    CatalogConflict,
+    PostgresNeutralCatalog,
+)
 from daimon.testing.factories import make_account, make_tenant
 from mux.contracts.ids import (
     ChannelRef,
@@ -308,6 +312,44 @@ async def test_concurrent_skill_claims_cannot_transfer_ownership(setup: Setup) -
     )
     assert sum(isinstance(result, ScopeViolation) for result in results) == 1
     assert len(await store(sessions).list_skills(scope)) == 1
+
+
+async def test_two_editors_version_one_library_skill_that_outlives_its_writers(
+    setup: Setup,
+) -> None:
+    """Library versions are the team's: numbered in turn, kept when a writer is erased."""
+    sessions, scope, other, foreign = setup
+    library = PostgresNeutralCatalog(
+        sessions, provider="selfhosted", account_scope_id=scope.tenant_id
+    )
+    first, second = bundle_from_markdown(MARKDOWN), bundle_from_markdown(MARKDOWN + "More.\n")
+
+    v1 = await library.put_library_skill(scope, skill_id="skill_lib", bundle=first)
+    v2 = await library.put_library_skill(other, skill_id="skill_lib", bundle=second)
+    again = await library.put_library_skill(scope, skill_id="skill_lib", bundle=first, version="1")
+    with pytest.raises(CatalogConflict):
+        await library.put_library_skill(scope, skill_id="skill_lib", bundle=second, version="1")
+    await purge_account(sm=sessions, account_id=uuid.UUID(scope.account_id))
+
+    assert (v1.version, v2.version, again) == ("1", "2", v1), (
+        "versions follow on, writes are idempotent"
+    )
+    assert [row.bundle for row in await library.library_versions(other, "skill_lib")] == [
+        first,
+        second,
+    ], "both versions stay after the first writer is erased"
+    assert await library.list_skills(other) == (), "a library version is no person's own skill"
+    with pytest.raises(ScopeViolation):
+        await library.get_library_skill(foreign, "skill_lib", "1")
+    with pytest.raises(ValueError, match="agent name"):
+        await library.put_skill(
+            other,
+            skill_id="own",
+            version="1",
+            agent_name=LIBRARY_AGENT_NAME,
+            display_title="t",
+            bundle=first,
+        )
 
 
 @pytest.mark.parametrize("provider", ("openai", "gemini"))
