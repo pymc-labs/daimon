@@ -10,7 +10,9 @@ own database, never at Anthropic.
 ## Start the harness with Compose
 
 The `harness` profile runs a pool manager next to the other services. It needs
-Docker Engine 26 or newer and a key for a model gateway such as OpenRouter.
+Docker Engine 26 or newer and a key for a model gateway such as OpenRouter. Run
+step 3 only after the [quickstart](quickstart.md) stack is up and its bot has
+joined a server, which creates the tenant.
 
 1. Add two lines to `.env`. Generate the token yourself; Daimon sends it to
    the harness and the harness checks it.
