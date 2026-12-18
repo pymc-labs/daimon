@@ -4447,24 +4447,13 @@ async def test_a_chat_handle_serves_every_tool_on_the_agents_provider(
     turn = (started["turn_started_at"], started["turn_event_id"])
     cost = await _get_turn_cost_impl(runtime, auth, handle, *turn)
     assert cost == {"cost_usd": "3.000000", "event_count": 2}, "its cost and two model requests"
-    for request, usd in (("r1", "1.25"), ("r2", "0.5")):
-        await _usage_row(db_session_factory, auth, "session-1", request, usd)
-    since = "2026-12-18T12:00:00+00:00"
-    assert await _get_turn_cost_impl(runtime, auth, handle, since, "turn_other") == {
-        "cost_usd": "1.750000",
-        "event_count": 2,
-    }, "an earlier start sums every request first reported since, as Claude's does"
-    later = await _get_turn_cost_impl(runtime, auth, handle, "2026-12-18T12:04:00Z", "x")
-    assert later["event_count"] == 1, "a request first reported before the start is not its"
-    journal["session-1"].append(
-        _journal_event(7, "usage.observed", {"observation_id": "r3", "revision": 1})
-    )
-    with pytest.raises(ToolError, match="has no recorded cost"):
-        await _get_turn_cost_impl(runtime, auth, handle, since, "turn_other")
-    journal["session-1"].pop()
+    same = await _get_turn_cost_impl(runtime, auth, handle, turn[0], "turn_other")
+    assert same == cost, "the latest turn and its start read one record"
     with pytest.raises(ToolError, match="did not finish a reply within 0 seconds"):
         await _ask_impl(runtime, auth, "more", handle=handle, timeout_seconds=0)
     await engine.wait()
+    both = await _get_turn_cost_impl(runtime, auth, handle, *turn)
+    assert both["cost_usd"] == "6.000000", "an earlier turn sums the turns since, as on Claude"
     cancelled = await _cancel_turn_impl(runtime, auth, handle)
     assert cancelled["handle"] == handle, "a stop is accepted on the handle"
     stranger = auth_identity(

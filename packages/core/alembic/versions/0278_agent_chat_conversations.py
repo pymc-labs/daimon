@@ -64,9 +64,9 @@ def upgrade() -> None:
         sa.Column("cancel_requested", sa.Boolean(), server_default=sa.false(), nullable=False),
         sa.Column("cost_usd", sa.Numeric(), nullable=True),
         sa.Column(
-            "request_costs",
+            "turn_costs",
             postgresql.JSONB(),
-            server_default=sa.text("'{}'::jsonb"),
+            server_default=sa.text("'[]'::jsonb"),
             nullable=False,
         ),
         sa.Column("error", sa.Text(), nullable=True),

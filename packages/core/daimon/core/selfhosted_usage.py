@@ -615,6 +615,7 @@ async def record_selfhosted_usage(
                     estimated=shown.estimated,
                     revision=observation.revision,
                 ),
+                measured=observation.completeness == "measured" and not shown.estimated,
                 running=current_outcome.get() is not None,
             )
         # Even an invalid snapshot must not prevent the native receipt write.

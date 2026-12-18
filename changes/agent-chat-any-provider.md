@@ -5,7 +5,8 @@
   them as on Claude: free, and with no person recorded.
   OpenAI agents stay refused there, as their sandbox can't run unwatched. Hub
   admins can also read members' channel threads with such an agent.
-  `get_turn_cost` answers for any turn and thread there as on Claude, adding
+  `get_turn_cost` answers for any turn and thread there as on Claude, a running
+  turn at its cost so far, also in a conversation nobody pays for, adding
   `"estimated": true` when part of the cost is an estimate.
   A report bundle needs an isolated agent there too. Daimon keeps it until it
   expires, and it arrives as a file in the agent's uploads folder, up to

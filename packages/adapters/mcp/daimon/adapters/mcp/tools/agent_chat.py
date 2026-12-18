@@ -1425,7 +1425,7 @@ async def _get_turn_cost_impl(
         return await _provider_chat.turn_cost(runtime, row, turn_started_at, turn_event_id)
     if handle.startswith(_provider_chat.THREAD_PREFIX):
         thread = await _provider_chat.thread(runtime, auth, handle)
-        return await _provider_chat.cost_since(
+        return await _provider_chat.thread_cost(
             runtime, auth.tenant_id, thread.session_id, turn_started_at
         )
     session = await _verify_agent_owns_session(runtime, auth, handle)
@@ -2721,10 +2721,11 @@ def register_agent_chat_tools(
         turn_started_at: str,
         turn_event_id: str,
     ) -> dict[str, object]:
-        """Return one finished turn's raw provider cost, before markup.
+        """Return a turn's raw provider cost, before markup.
 
         Pass the ``turn_started_at``/``turn_event_id`` returned by
-        ``start_turn`` or ``continue_turn``. Call this once per terminal —
+        ``start_turn`` or ``continue_turn``. It sums the turns started since
+        then; a running turn counts at its cost so far. Call this once per terminal —
         the host polls status every two seconds and should read cost once,
         not on every poll. Returns ``{"cost_usd": "<decimal string>" | None,
         "event_count": <int>}``, with ``"estimated": true`` when part of it

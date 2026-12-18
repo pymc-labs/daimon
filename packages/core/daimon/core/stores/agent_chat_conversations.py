@@ -13,11 +13,12 @@ import uuid
 from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
 from daimon.core._models import AgentChatBundle, AgentChatConversation
-from pydantic import BaseModel, ConfigDict, TypeAdapter
-from sqlalchemy import ColumnElement, Update, delete, select, update
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from sqlalchemy import ColumnElement, Update, cast, delete, literal, select, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 ConversationStatus = Literal["running", "idle", "failed"]
@@ -35,16 +36,46 @@ class RequestCost(BaseModel):
     revision: int
 
 
-#: A turn's requests, by harness turn, then request id.
-RequestCosts = dict[str, dict[str, RequestCost]]
-_REQUEST_COSTS = TypeAdapter(RequestCosts)
+class TurnCost(BaseModel):
+    """One turn's raw cost, before markup: `usd` settled (None once something in it has no
+    price), and its self-hosted requests, by `harness` turn: those `measured` (in `usd`) and
+    those `pending` a measure, at their estimate."""
+
+    model_config = ConfigDict(frozen=True)
+
+    turn_id: str
+    started_at: datetime
+    usd: Decimal | None = Decimal(0)
+    harness: tuple[str, ...] = ()
+    measured: tuple[str, ...] = ()
+    pending: dict[str, RequestCost] = Field(default_factory=dict[str, RequestCost])
 
 
-def _total(costs: RequestCosts) -> Decimal | None:
-    values = [cost.usd for requests in costs.values() for cost in requests.values()]
-    if None in values:
-        return None
-    return sum((value for value in values if value is not None), Decimal(0))
+_TURN_COSTS = TypeAdapter(list[TurnCost])
+
+
+class CostSince(BaseModel):
+    """The turns started since a time: their cost (None when part has no price), whether
+    it holds an estimate, and whether a request in them has neither a measure nor an estimate
+    yet (`unknown`), so nothing can tell their cost."""
+
+    usd: Decimal | None
+    estimated: bool
+    turns: int
+    unknown: bool
+
+
+def cost_since(turns: Sequence[TurnCost], since: datetime) -> CostSince:
+    """The turns started at or after `since`, as one cost: each turn's settled cost plus
+    its requests' estimates."""
+    kept = [turn for turn in turns if turn.started_at >= since]
+    pending = [cost for turn in kept for cost in turn.pending.values()]
+    parts = [turn.usd for turn in kept] + [cost.usd for cost in pending]
+    usd = None if None in parts else sum((p for p in parts if p is not None), Decimal(0))
+    unknown = any(cost.usd is None and not cost.estimated for cost in pending)
+    return CostSince(
+        usd=usd, estimated=any(c.estimated for c in pending), turns=len(kept), unknown=unknown
+    )
 
 
 class AgentChatConversationRow(BaseModel):
@@ -79,7 +110,7 @@ class AgentChatConversationRow(BaseModel):
     next_role_ids: list[str]
     cancel_requested: bool
     cost_usd: Decimal | None
-    request_costs: RequestCosts
+    turn_costs: list[TurnCost]
     error: str | None
     runner_seen_at: datetime | None
     created_at: datetime
@@ -89,8 +120,8 @@ class AgentChatConversationRow(BaseModel):
     @property
     def cost_estimated(self) -> bool:
         """Whether `cost_usd` counts the estimate of a request not measured yet."""
-        return any(
-            c.estimated for requests in self.request_costs.values() for c in requests.values()
+        return bool(self.turn_costs) and any(
+            cost.estimated for cost in self.turn_costs[-1].pending.values()
         )
 
 
@@ -221,7 +252,7 @@ async def begin_turn(
             turn_started_at=now,
             cancel_requested=False,
             cost_usd=None,
-            request_costs={},
+            turn_costs=AgentChatConversation.turn_costs.op("||")(_entry(turn_id, now)),
             error=None,
             runner_seen_at=now,
             updated_at=now,
@@ -278,6 +309,7 @@ async def finish_turn(
         return None
     if error is None:
         current.bundle_id = None
+    shown = _settle(current, turn_id, cost_usd)
     if current.next_message is not None and current.archived_at is None:
         current.turn_id, current.message = current.next_turn_id, current.next_message
         current.role, current.role_ids = current.next_role, current.next_role_ids
@@ -285,15 +317,14 @@ async def finish_turn(
         current.next_role_ids = []
         current.turn_started_at = current.runner_seen_at = now
         current.cost_usd = current.error = None
-        current.request_costs = {}
+        turns = [*_turns(current), TurnCost(turn_id=current.turn_id or "", started_at=now)]
+        current.turn_costs = _TURN_COSTS.dump_python(turns, mode="json")
         current.cancel_requested = False
     else:
         current.status = "idle" if error is None else "failed"
         current.message = current.next_turn_id = current.next_message = current.next_role = None
         current.next_role_ids = []
-        # A self-hosted turn's cost is its requests' (`note_request_cost`).
-        costs = _REQUEST_COSTS.validate_python(current.request_costs)
-        current.cost_usd, current.error = (_total(costs) if costs else cost_usd), error
+        current.cost_usd, current.error = shown, error
         current.cancel_requested = False
     current.updated_at = now
     await session.flush()
@@ -308,20 +339,43 @@ async def set_cost(
     turn_id: str,
     cost_usd: Decimal,
 ) -> bool:
-    """A turn's cost settled after it ended; False once another turn started. A turn of
-    self-hosted requests takes theirs instead (`note_request_cost`)."""
-    result = await _updated(
-        session,
-        update(AgentChatConversation)
-        .where(
-            *_where(tenant_id, conversation_id),
-            AgentChatConversation.turn_id == turn_id,
-            AgentChatConversation.status != "running",
-            AgentChatConversation.request_costs == {},
-        )
-        .values(cost_usd=cost_usd),
+    """A turn's cost settled after it ended, kept with its turn; False while it runs or
+    when the conversation has no such turn. A turn of self-hosted requests keeps theirs
+    (`note_request_cost`)."""
+    row = await session.scalar(
+        select(AgentChatConversation).where(*_where(tenant_id, conversation_id)).with_for_update()
     )
-    return result is not None
+    if row is None or (row.turn_id == turn_id and row.status == "running"):
+        return False
+    if not any(turn.turn_id == turn_id for turn in _turns(row)):
+        return False
+    shown = _settle(row, turn_id, cost_usd)
+    if row.turn_id == turn_id:
+        row.cost_usd = shown
+    await session.flush()
+    return True
+
+
+def _turns(row: AgentChatConversation) -> list[TurnCost]:
+    return _TURN_COSTS.validate_python(row.turn_costs)
+
+
+def _entry(turn_id: str, now: datetime) -> ColumnElement[Any]:
+    entry = TurnCost(turn_id=turn_id, started_at=now)
+    return cast(literal(_TURN_COSTS.dump_json([entry]).decode()), JSONB)
+
+
+def _settle(row: AgentChatConversation, turn_id: str, cost_usd: Decimal | None) -> Decimal | None:
+    """Keep `cost_usd` as `turn_id`'s settled cost, unless self-hosted requests price it;
+    the turn's cost shown."""
+    turns = _turns(row)
+    for index, turn in enumerate(turns):
+        if turn.turn_id == turn_id:
+            if not turn.harness:
+                turns[index] = turn = turn.model_copy(update={"usd": cost_usd})
+            row.turn_costs = _TURN_COSTS.dump_python(turns, mode="json")
+            return cost_since([turn], turn.started_at).usd
+    return cost_usd
 
 
 async def note_request_cost(
@@ -332,12 +386,13 @@ async def note_request_cost(
     turn_id: str,
     request_id: str,
     cost: RequestCost,
+    measured: bool,
     running: bool,
 ) -> None:
     """A self-hosted request's cost in the conversation whose session ran it, read by any
-    process: one of the running turn (`running`) joins that turn's requests; another of a
-    harness turn the latest turn ran replaces an older revision, and an ended turn's cost
-    follows. A request of an earlier turn changes nothing."""
+    process. A request of harness turn `turn_id` joins the conversation turn that ran it
+    (the running one, when `running`): pending at its estimate until `measured`, then in
+    its turn's settled cost, once. An older revision changes nothing."""
     row = await session.scalar(
         select(AgentChatConversation)
         .where(
@@ -349,17 +404,29 @@ async def note_request_cost(
     )
     if row is None:
         return
-    costs = _REQUEST_COSTS.validate_python(row.request_costs)
-    requests = costs.get(turn_id)
-    if requests is None and not (running and row.status == "running"):
+    turns = _turns(row)
+    index = next((i for i, turn in enumerate(turns) if turn_id in turn.harness), None)
+    if index is None and running and row.status == "running" and turns:
+        index = len(turns) - 1
+        turns[index] = turns[index].model_copy(update={"harness": (*turns[index].harness, turn_id)})
+    if index is None:
         return
-    prior = (requests or {}).get(request_id)
-    if prior is not None and prior.revision > cost.revision:
+    turn = turns[index]
+    prior = turn.pending.get(request_id)
+    if request_id in turn.measured or (prior is not None and prior.revision > cost.revision):
         return
-    costs[turn_id] = {**(requests or {}), request_id: cost}
-    row.request_costs = _REQUEST_COSTS.dump_python(costs, mode="json")
-    if row.status != "running":
-        row.cost_usd = _total(costs)
+    pending = {key: value for key, value in turn.pending.items() if key != request_id}
+    if measured:
+        usd = None if turn.usd is None or cost.usd is None else turn.usd + cost.usd
+        turn = turn.model_copy(
+            update={"usd": usd, "measured": (*turn.measured, request_id), "pending": pending}
+        )
+    else:
+        turn = turn.model_copy(update={"pending": {**pending, request_id: cost}})
+    turns[index] = turn
+    row.turn_costs = _TURN_COSTS.dump_python(turns, mode="json")
+    if index == len(turns) - 1 and row.status != "running":
+        row.cost_usd = cost_since([turn], turn.started_at).usd
     await session.flush()
 
 

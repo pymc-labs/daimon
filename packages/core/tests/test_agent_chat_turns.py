@@ -148,9 +148,12 @@ async def test_a_conversation_runs_its_turns_on_one_session_and_keeps_their_cost
         row.tenant_id, row.id, account_id=world.account.id, message="more", wait=True
     )
     assert [r.reuse_existing for r in harness.requests] == [False, True], "one session"
-    assert row.cost_usd == Decimal("1.5") and not await world.debits[0](8.0), (
-        "a late cost never overwrites a later turn's"
+    assert row.cost_usd == Decimal("1.5") and await world.debits[0](8.0), (
+        "a late cost is kept with its own turn"
     )
+    async with world.deps.sessionmaker() as db:
+        latest = await conversations.get(db, tenant_id=row.tenant_id, conversation_id=row.id)
+    assert latest is not None and latest.cost_usd == Decimal("1.5"), "never a later turn's"
     world.current["admission"] = replace(
         world.current["admission"], backend_revision=revision("selfhosted", "selfhosted.loop", "m2")
     )

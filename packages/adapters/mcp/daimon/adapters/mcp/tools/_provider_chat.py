@@ -54,11 +54,13 @@ READ_ONLY = (
     "This conversation runs in chat: it can be read here, not continued. "
     "Answer it in chat. Nothing was sent."
 )
-STILL_RUNNING = "This turn is still running: its cost is known once it ends. Ask again then."
+UNMEASURED = (
+    "A model request since this turn started is not measured yet and has no estimate, "
+    "so its cost is not known yet. Ask again in a minute. Nothing was summed."
+)
 UNRECORDED = (
-    "A model request since this turn started has no recorded cost: it is not measured yet, "
-    "or no one is charged for it, so only a conversation's latest turn shows it. "
-    "Nothing was summed."
+    "A model request in this thread since then has no recorded cost: it is not measured "
+    "yet, or no one is charged for it. Nothing was summed."
 )
 BAD_START = "turn_started_at is not a time. Pass the one start_turn or continue_turn returned."
 # Enough for any one conversation a caller pages through; older events are not listed.
@@ -322,29 +324,50 @@ def newest_turn(events: list[SessionEventOut]) -> tuple[tuple[str, str], ...]:
 async def turn_cost(
     runtime: McpRuntime, row: AgentChatConversationRow, turn_started_at: str, turn_event_id: str
 ) -> dict[str, object]:
-    """`get_turn_cost` as Claude's: the cost before markup (None when unpriced) and model
-    requests, one usage report each in the journal. The latest ended turn answers with the
-    conversation's cost, an estimate marked; any other start with `cost_since`."""
-    if turn_event_id != row.turn_id:
-        return await cost_since(runtime, row.tenant_id, row.session_id, turn_started_at)
-    if row.status == "running":
-        raise ToolError(STILL_RUNNING)
-    reports = {
+    """`get_turn_cost` as Claude's: the cost before markup (None when unpriced) of the
+    conversation's turns started at or after `turn_started_at`, a running one's so far, from
+    the conversation's own record (`conversations.cost_since`), and their model requests,
+    one usage report each in the journal."""
+    since = row.turn_started_at if turn_event_id == row.turn_id else _when(turn_started_at)
+    if since is None:
+        raise ToolError(BAD_START)
+    cost = conversations.cost_since(row.turn_costs, since)
+    if cost.unknown:
+        raise ToolError(UNMEASURED)
+    answer: dict[str, object] = {
+        "cost_usd": None if cost.usd is None else str(cost.usd),
+        "event_count": _requests_of_last(await journal(runtime, row.session_id), cost.turns),
+    }
+    return {**answer, "estimated": True} if cost.estimated else answer
+
+
+def _requests_of_last(events: list[SessionEventOut], turns: int) -> int:
+    """The model requests first reported in the journal's last `turns` turns."""
+    starts = [
+        index
+        for index, event in enumerate(events)
+        if event.type == "user.message" and (event.model_extra or {}).get("mode") != "steer"
+    ]
+    begin = len(events) if turns == 0 else (starts[-turns] if len(starts) >= turns else 0)
+    seen = [
         (event.model_extra or {}).get("observation_id")
-        for event in _since_newest_turn(await journal(runtime, row.session_id))
+        for event in events
+        if event.type == "usage.observed"
+    ]
+    before = {
+        (event.model_extra or {}).get("observation_id")
+        for event in events[:begin]
         if event.type == "usage.observed"
     }
-    cost = str(row.cost_usd) if row.cost_usd is not None else None
-    answer: dict[str, object] = {"cost_usd": cost, "event_count": len(reports)}
-    return {**answer, "estimated": True} if row.cost_estimated else answer
+    return len(set(seen) - before)
 
 
-async def cost_since(
+async def thread_cost(
     runtime: McpRuntime, tenant_id: uuid.UUID, session_id: str | None, turn_started_at: str
 ) -> dict[str, object]:
-    """As Claude sums a session's model requests since `turn_started_at`: those the journal
-    first reported then or later, at their usage rows' cost; refused (`UNRECORDED`) while
-    one has no row."""
+    """As Claude sums a session's model requests since `turn_started_at`, for a chat thread,
+    which keeps no record of its own: those the journal first reported then or later, at
+    their usage rows' cost; refused (`UNRECORDED`) while one has no row."""
     since = _when(turn_started_at)
     if since is None:
         raise ToolError(BAD_START)
