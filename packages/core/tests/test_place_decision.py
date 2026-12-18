@@ -947,6 +947,9 @@ async def test_a_decision_is_an_ordinary_frozen_value_holding_nothing_to_resolve
         ("empty", None, False),
         ("stale", None, False),
         ("missing_thread", "member", False),
+        ("non_internal_viewer", "member", False),
+        ("ordinary_room", "member", False),
+        ("unpinned_space", "member", False),
     ],
 )
 async def test_public_thread_receiver_requires_positive_space_evidence(
@@ -961,14 +964,26 @@ async def test_public_thread_receiver_requires_positive_space_evidence(
     if case == "outsider":
         roles[FACTS.guild_id] = 1024
         members = (*members, raw_facts.Member("730000000000000008", ()))
+    if case == "non_internal_viewer":
+        roles[other] = 1024
+        members = (*members, raw_facts.Member("730000000000000008", (other,)))
     if case == "empty":
         members = ()
     facts = dataclasses.replace(FACTS, roles=roles, channels=channels, members=members)
     north = {"member_roles": [team], "rooms": [GENERAL], "mcp_servers": ["tools"]}
     if case == "guest":
         north.update(member_roles=[other], guest_roles=[team])
+    if case == "non_internal_viewer":
+        north["guest_roles"] = [other]
+    if case == "unpinned_space":
+        north["rooms"] = []
     policy = {
-        **from_yaml_spaces({"north": north, "south": {"member_roles": [team]}}),
+        **from_yaml_spaces(
+            {
+                "north": north,
+                "south": {"member_roles": [other if case == "unpinned_space" else team]},
+            }
+        ),
         "internal_role_ids": [team],
     }
     async with committing_sessionmaker.begin() as s:
@@ -977,7 +992,7 @@ async def test_public_thread_receiver_requires_positive_space_evidence(
             s, tenant_id=world.tenant_id, policy=TenantAccessPolicy.model_validate(policy)
         )
         await put_named_spaces(
-            s, tenant_id=world.tenant_id, rooms={"north": (GENERAL,), "south": ()}
+            s, tenant_id=world.tenant_id, rooms={"north": tuple(north["rooms"]), "south": ()}
         )
         generation = await audience_facts.publish_facts(
             s, tenant_id=world.tenant_id, rooms={}, now=NOW, fresh_until=NOW + timedelta(minutes=3)
@@ -985,17 +1000,29 @@ async def test_public_thread_receiver_requires_positive_space_evidence(
         await raw_facts.replace_raw_facts(
             s, tenant_id=world.tenant_id, facts=facts, generation=generation, now=NOW
         )
+    in_thread = case != "ordinary_room"
     found = await _decide(
         committing_sessionmaker,
-        dataclasses.replace(world.turn, thread_id=thread_id, public_thread=True, held=GENERAL),
+        dataclasses.replace(
+            world.turn,
+            thread_id=thread_id if in_thread else None,
+            public_thread=in_thread,
+            held=GENERAL,
+        ),
         at=NOW + timedelta(minutes=4) if case == "stale" else NOW,
     )
-    if standing is None:
-        assert not isinstance(found, Placed) or found.standing is None, found
-        assert not isinstance(found, Placed) or not found.all_readers_internal, found
-    else:
-        assert isinstance(found, Placed), found
-        assert found.standing == standing and found.all_readers_internal is internal, found
-        assert [(space.name, space.servers) for space in found.spaces] == [("north", ("tools",))], (
-            found
+    if case == "stale":
+        assert type(found) is Unplaced, found
+        assert (found.reason, found.established) == (spaces.STALE, False)
+        return
+    assert type(found) is Placed, found
+    assert found.standing == standing and found.all_readers_internal is internal, found
+    if case in ("outsider", "empty"):
+        assert (found.classification, found.reason, found.spaces) == (
+            "outside",
+            spaces.OUTSIDE_SPACE if case == "outsider" else spaces.GUEST_ONLY,
+            (),
         )
+    else:
+        assert (found.classification, found.reason) == ("space", spaces.IN_SPACE)
+        assert [(space.name, space.servers) for space in found.spaces] == [("north", ("tools",))]
