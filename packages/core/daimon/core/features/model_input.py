@@ -28,7 +28,7 @@ HIDING_KEYS: Final[tuple[str, ...]] = (*CAPABILITY_KEYS, *_TURN_HIDING)
 TURN_KEYS: Final[tuple[str, ...]] = ("web_awareness", "self_knowledge")
 PER_TURN_KEYS: Final[tuple[str, ...]] = (
     "mcp_briefing", "repo_memory", "context_provider", "origin_fragments",
-    "monitor_direct_messages",
+    "monitor_direct_messages", "ask_agents",
 )  # fmt: skip
 """Turn-bound switches each turn checks with `Admission.feature_on`."""
 MODEL_INPUT_KEYS: Final[tuple[str, ...]] = ("guidance", *SESSION_KEYS, *TURN_KEYS)
