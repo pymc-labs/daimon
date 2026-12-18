@@ -11,16 +11,12 @@ from mux.contracts import events as mux
 from mux.contracts.ids import ModelRef, ResourceRef
 from mux.contracts.usage import UsageObservation
 from mux.drivers.selfhosted import wire
+from mux.drivers.selfhosted.wire import wire_id
 from mux.errors import ProviderError, ScopeViolation
 
 
 def identity(session_id: str, seq: int) -> str:
     return f"selfhosted:{session_id}:{seq}"
-
-
-def wire_id(value: str) -> str:
-    """A harness call or thread id with `%` and `/` escaped: `thread/call` names one call."""
-    return value.replace("%", "%25").replace("/", "%2F")
 
 
 def thread_of(event: wire.Event) -> str | None:

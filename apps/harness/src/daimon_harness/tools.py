@@ -12,6 +12,7 @@ from typing import cast
 
 import httpx
 from agents.mcp import MCPServerStreamableHttp
+from mux.drivers.selfhosted.wire import CALL_META, CallRef
 from pydantic import JsonValue, TypeAdapter
 
 from .credentials import mcp_headers
@@ -332,7 +333,10 @@ def mcp_tool(
         images: list[tuple[str, str]] = []
 
         async def execute() -> JsonValue:
-            result = await server.call_tool(name, dict(args))
+            # The call it runs, named the way its `tool_use` event names it, so Daimon checks
+            # an approval against exactly this call.
+            ref = CallRef(call_id=call_id, thread_id=current_thread.get())
+            result = await server.call_tool(name, dict(args), meta={CALL_META: ref.model_dump()})
             content = without_images(JSON.validate_python(result.model_dump(mode="json")), images)
             if result.isError:
                 # The server's error text tells the model how to recover.

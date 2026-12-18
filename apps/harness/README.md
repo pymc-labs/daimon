@@ -121,6 +121,11 @@ Sequence numbers are per session and strictly increase. Repeating a key with
 the same request replays records; conflicting key/turn payloads return 409.
 Only one turn runs per session.
 
+Every call a turn makes has an id of the harness's own, unique within the turn,
+which its `tool_use` event carries. Each MCP `tools/call` names that call in
+`_meta["daimon/call"]` (`CallRef`: `call_id`, and `thread_id` for a worker), so
+Daimon runs an approval-gated tool only for the exact call a person approved.
+
 Since 0.2.0, `GET /v0/sessions/{id}/outputs` lists the regular files under the
 session's `work/outputs` (500 files), `GET .../outputs/{output_id}` returns one
 as base64 (32 MiB), and `POST .../outputs/{output_id}/delete` removes it. They

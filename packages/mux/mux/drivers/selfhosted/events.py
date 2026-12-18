@@ -31,10 +31,11 @@ from mux.contracts.resources import AgentSpec, ProjectionSnapshot
 from mux.contracts.usage import UsageObservation
 from mux.drivers.selfhosted import wire
 from mux.drivers.selfhosted.context import Context
-from mux.drivers.selfhosted.normalize import normalize, thread_of, usage, wire_id
+from mux.drivers.selfhosted.normalize import normalize, thread_of, usage
 from mux.drivers.selfhosted.options import FILE_NAMESPACE, Abilities, ModelAbilities, TurnOptions
 from mux.drivers.selfhosted.sessions import SelfHostedSessions
 from mux.drivers.selfhosted.transport import secure_url
+from mux.drivers.selfhosted.wire import wire_id
 from mux.errors import (
     ContinuityLost,
     OperationConflict,

@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from typing import cast
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.middleware.harness_call import HarnessCall, harness_call
 from daimon.adapters.mcp.resource_ports import mcp_scope, retrieve_session
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.core.defaults.metadata import (
@@ -50,6 +51,8 @@ class ConversationCalls:
     calls: tuple[RecordedCall, ...]
     late_auto_calls: bool = False
     """A call that runs without a pause can reach Daimon before the record shows it."""
+    call_key: str | None = None
+    """The harness call this request runs (`harness_call`), for a self-hosted conversation."""
     agent_id: str | None = None
     agent_version: int | None = None
     """The agent record the conversation runs on, its version, environment and model."""
@@ -65,6 +68,10 @@ def _daimon_call(
         return name, arguments
     inner, given = arguments.get("name"), arguments.get("arguments") or {}
     return (inner, given) if isinstance(inner, str) and isinstance(given, dict) else None
+
+
+def _is(call: RecordedCall, requested: HarnessCall) -> bool:
+    return (call.tool, call.arguments) == (requested.tool, requested.arguments)
 
 
 async def get_conversation_calls(
@@ -136,11 +143,13 @@ async def journal_calls(
 async def _journal_calls(
     db: AsyncSession, auth: AuthIdentity, binding: ProviderBinding
 ) -> ConversationCalls:
-    """The calls still running in a self-hosted conversation, in journal order.
+    """The one call still running in a self-hosted conversation that this request is.
 
-    A call's approval is a person's Approve on Daimon's card, journaled by the host
-    after that call; an allow the host gave alone is none. A call with a result is
-    over, so neither proves another launch.
+    The harness names the call in the request (`harness_call`); it counts only with the
+    tool and arguments on record, so no other call, a worker's or one through the
+    `call_tool` proxy, can use its approval. A call's approval is a person's Approve on
+    Daimon's card, journaled by the host after that call; an allow the host gave alone is
+    none. A call with a result is over, so neither proves another launch.
     """
     session_id = binding.native_refs["session"]
     running: dict[str, RecordedCall] = {}
@@ -173,6 +182,10 @@ async def _journal_calls(
             ):
                 running[call.id] = replace(call, approved=True)
         after = events[-1].sequence
+    requested = harness_call.get()
+    found = None if requested is None else running.get(requested.key)
+    if requested is not None and found is not None and not _is(found, requested):
+        requested = found = None  # the call on record is another one
     metadata = {
         MA_METADATA_KEY_TENANT: str(auth.tenant_id),
         MA_METADATA_KEY_ACCOUNT: str(auth.account_id),
@@ -183,8 +196,9 @@ async def _journal_calls(
     return ConversationCalls(
         session_id,
         metadata,
-        tuple(running.values()),
+        () if found is None else (found,),
         late_auto_calls=True,
+        call_key=None if requested is None else requested.key,
         agent_id=refs.get("agent"),
         agent_version=int(refs["agent_revision"]) if "agent_revision" in refs else None,
         environment_id=refs.get("environment"),

@@ -217,8 +217,9 @@ async def _journal_gap(
 ) -> CardGap | None:
     """`session_card_gap` for a self-hosted harness's call, read from Daimon's journal.
 
-    Its conversation must hold a call to `tool_name`, still running, that a person
-    approved on Daimon's card (`get_conversation_calls`). Nothing is asked of Anthropic.
+    The harness call this request runs must be a call to `tool_name`, still running, with
+    these arguments, that a person approved on Daimon's card (`journal_calls`). Nothing is
+    asked of Anthropic.
     """
     try:
         record = await journal_calls(runtime, auth, origin)

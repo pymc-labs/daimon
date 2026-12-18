@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
+from daimon.adapters.mcp.middleware.harness_call import HarnessCall, harness_call
 from daimon.adapters.mcp.tools import _conversation_calls, compute
 from daimon.core.compute_models import ComputeSession
 from daimon.core.compute_thin_mcp import MAX_READ_BYTES
@@ -614,14 +615,19 @@ async def test_a_selfhosted_launch_needs_its_approval_in_the_journal(monkeypatch
         args,
         {"ttl_hours": None, "region": None},
     )
-    if mode == "approved":
-        key, metadata = await approve()
-        assert key == "sh-session:call-1"
-        assert metadata["daimon_thread"] == "thread"
-        assert metadata["daimon_account"] == str(auth.account_id)
-    else:
-        with pytest.raises(ToolError):
-            await approve()
+    sent = {"template": "mmm", "origin_context_id": "origin", "region": "us-central1"}
+    token = harness_call.set(HarnessCall("call-1", "compute_launch_session", sent))
+    try:
+        if mode == "approved":
+            key, metadata = await approve()
+            assert key == "sh-session:call-1"
+            assert metadata["daimon_thread"] == "thread"
+            assert metadata["daimon_account"] == str(auth.account_id)
+        else:
+            with pytest.raises(ToolError):
+                await approve()
+    finally:
+        harness_call.reset(token)
 
 
 async def test_a_selfhosted_background_command_is_keyed_afresh(monkeypatch):

@@ -16,6 +16,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from daimon.adapters.mcp.middleware.harness_call import HarnessCall, harness_call
 from daimon.adapters.mcp.tools import _conversation_calls
 from daimon.core.anthropic_guard import without_anthropic
 from daimon.core.stores import mux_state
@@ -108,13 +109,17 @@ async def test_a_selfhosted_conversation_is_read_from_the_journal_without_anthro
         responder_ma_agent_id="agent",
     )
     runtime: Any = SimpleNamespace(session_factory=db, client=None)
-    with without_anthropic():
-        record = await _conversation_calls.get_conversation_calls(runtime, auth, origin)
+    token = harness_call.set(HarnessCall("call-1", "compute_launch_session", {"template": "mmm"}))
+    try:
+        with without_anthropic():
+            record = await _conversation_calls.get_conversation_calls(runtime, auth, origin)
+    finally:
+        harness_call.reset(token)
     assert [(c.id, c.tool, c.approved) for c in record.calls] == [
         ("call-1", "compute_launch_session", True)
     ]
     # Deliberate: the harness runs an unpaused call before Daimon journals it, so a
-    # background command is keyed afresh, as agent chat's is (`compute._approved`).
-    assert record.late_auto_calls
+    # background command is keyed on the harness call it names (`compute._approved`).
+    assert record.late_auto_calls and record.call_key == "call-1"
     # A long job runs on the agent version, environment and model its approval was given on.
     assert (record.agent_version, record.environment_id, record.model) == (4, "env", "model-x")

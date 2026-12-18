@@ -37,6 +37,7 @@ from daimon.adapters.mcp.hub.app import mount_hub_apps
 from daimon.adapters.mcp.middleware.call_origin import CallOriginMiddleware
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
 from daimon.adapters.mcp.middleware.eval_world import EvalWorldMiddleware
+from daimon.adapters.mcp.middleware.harness_call import HarnessCallMiddleware
 from daimon.adapters.mcp.middleware.ma_errors import MaErrorMiddleware
 from daimon.adapters.mcp.middleware.mcp_identity import (
     ClaimResolver,
@@ -602,6 +603,7 @@ def create_mcp_app(
         HostCallGate(runtime, public_url=str(effective_settings.mcp.public_url or ""))
     )
     mcp.add_middleware(CallOriginMiddleware(runtime))  # where the call's turn started
+    mcp.add_middleware(HarnessCallMiddleware())  # the harness call it runs
     mcp.add_middleware(CapabilityGateMiddleware(runtime))  # reads the identity
     mcp.add_middleware(EvalWorldMiddleware(eval_world))  # innermost: eval callers never run
     eval_world_tools.register_eval_world_tools(mcp)

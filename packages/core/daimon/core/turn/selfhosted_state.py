@@ -1,5 +1,6 @@
 """Invocation checkpoints in the host's fenced journal, independent of any SDK."""
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 
 from daimon.core.turn.persistence import TurnPersistence, current_persistence
@@ -12,8 +13,10 @@ from mux.contracts.events import (
     UserMessagePayload,
 )
 from mux.contracts.ids import Page, PageRequest, ResourceRef, Scope
+from mux.drivers.selfhosted.wire import CALL_META, CallRef, wire_id
 from mux.errors import ProviderError, ScopeViolation
 from mux.state.store import StateStore
+from pydantic import ValidationError
 
 
 def persistence(session: ResourceRef) -> TurnPersistence:
@@ -39,6 +42,16 @@ def call_key(call_id: str, thread_id: str | None) -> str:
 
     The driver escapes `/` in both ids (`wire_id`), so no two calls share a key."""
     return call_id if thread_id is None else thread_id + "/" + call_id
+
+
+def requested_call_key(meta: Mapping[str, object]) -> str | None:
+    """The `call_key` of the harness call an MCP request's `_meta` names, else None."""
+    try:
+        ref = CallRef.model_validate(meta.get(CALL_META))
+    except ValidationError:
+        return None
+    thread = None if ref.thread_id is None else wire_id(ref.thread_id)
+    return call_key(wire_id(ref.call_id), thread)
 
 
 def decision_event(

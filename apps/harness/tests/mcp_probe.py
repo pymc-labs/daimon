@@ -16,8 +16,8 @@ from daimon_harness.credentials import turn_credentials
 from daimon_harness.journal import Journal
 from daimon_harness.model_adapter import AzureModelAdapter
 from daimon_harness.runtime import TurnContext, discard_event
-from mcp.server.fastmcp import FastMCP
-from mux.drivers.selfhosted.wire import ActionRequest, MCPServer, TurnRequest
+from mcp.server.fastmcp import Context, FastMCP
+from mux.drivers.selfhosted.wire import CALL_META, ActionRequest, MCPServer, TurnRequest
 from openai import AsyncAzureOpenAI
 
 from .conftest import turn
@@ -40,10 +40,13 @@ async def mcp_turn_probe(
     journal = Journal(tmp_path)
     mcp = FastMCP("unit-test", stateless_http=True)
     executed: list[str] = []
+    named: list[object] = []
 
     @mcp.tool()
-    def echo(text: str) -> str:
+    def echo(text: str, ctx: Context) -> str:
         executed.append(text)
+        meta = ctx.request_context.meta
+        named.append(None if meta is None else (meta.model_extra or {}).get(CALL_META))
         return text if interop else text + " " + secret
 
     @mcp.tool()
@@ -360,6 +363,7 @@ async def mcp_turn_probe(
         journal.close()
         return
     assert executed == ["mcp-result"]
+    assert named == [{"call_id": "mcp-call", "thread_id": None}], "the request names its call"
     tool_use = next(data for kind, data in events if kind == "tool_use")
     assert tool_use == {
         "call_id": "mcp-call",

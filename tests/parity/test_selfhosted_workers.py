@@ -15,6 +15,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
+from daimon.adapters.mcp.middleware.harness_call import HarnessCall, harness_call
 from daimon.adapters.mcp.tools import _conversation_calls
 from daimon.core.helpers import asks_copies, copies_as_workers
 from daimon.core.stores import mux_state
@@ -100,7 +101,10 @@ def _use(call_id: str, thread_id: str | None) -> Event:
     )
 
 
-async def _record(monkeypatch: pytest.MonkeyPatch, journal: list[Event]) -> list[tuple[str, bool]]:
+async def _record(
+    monkeypatch: pytest.MonkeyPatch, journal: list[Event], key: str
+) -> list[tuple[str, bool]]:
+    """The calls on record for a request that names the harness call ``key``."""
     binding = SimpleNamespace(
         provider="selfhosted",
         native_refs={"session": SESSION.id, "agent": "agent"},
@@ -129,7 +133,11 @@ async def _record(monkeypatch: pytest.MonkeyPatch, journal: list[Event]) -> list
         responder_ma_agent_id="agent",
     )
     runtime: Any = SimpleNamespace(session_factory=db)
-    record = await _conversation_calls.journal_calls(runtime, auth, origin)
+    token = harness_call.set(HarnessCall(key, "compute_launch_session", {"template": "mmm"}))
+    try:
+        record = await _conversation_calls.journal_calls(runtime, auth, origin)
+    finally:
+        harness_call.reset(token)
     assert record is not None
     return [(c.id, c.approved) for c in record.calls]
 
@@ -144,8 +152,8 @@ async def test_a_workers_call_is_proved_by_the_replys_record(
 ) -> None:
     """The worker's approval proves its own call, never the reply's call of the same id."""
     journal = [_use("call-1", None), _use("call-1", "w1"), _approval("call-1", "w1")]
-    calls = await _record(monkeypatch, journal)
-    assert calls == [("call-1", False), ("w1/call-1", True)]
+    assert await _record(monkeypatch, journal, "call-1") == [("call-1", False)]
+    assert await _record(monkeypatch, journal, "w1/call-1") == [("w1/call-1", True)]
 
 
 async def test_a_replys_call_never_shares_a_name_with_a_workers(
@@ -167,4 +175,5 @@ async def test_a_replys_call_never_shares_a_name_with_a_workers(
     assert keys == ["w1%2Fcall-1", "w1/call-1"]
     assert len({SELFHOSTED.tool_display_id(key) for key in keys}) == 2
     journal = [_use(*ids[0]), _use(*ids[1]), _approval(*ids[1])]
-    assert await _record(monkeypatch, journal) == [(keys[0], False), (keys[1], True)]
+    assert await _record(monkeypatch, journal, keys[0]) == [(keys[0], False)]
+    assert await _record(monkeypatch, journal, keys[1]) == [(keys[1], True)]

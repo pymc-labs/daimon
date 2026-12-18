@@ -1,9 +1,10 @@
 """Executable record of the card check on a self-hosted conversation.
 
 Every Daimon tool that runs only after a person's Approve asks `session_card_gap`.
-For a self-hosted harness's call it reads Daimon's journal (`journal_calls`): the
-conversation must hold that tool's call, still running, that a person approved on
-Daimon's card. An allow the host gave alone, or anything a harness sends, is none.
+For a self-hosted harness's call it reads Daimon's journal (`journal_calls`): the call
+the request names (`harness_call`) must be that tool's call, still running, with the
+same arguments, that a person approved on Daimon's card. An allow the host gave alone,
+anything a harness sends, or another call's approval is none.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from daimon.adapters.mcp.middleware.harness_call import HarnessCall, harness_call
 from daimon.adapters.mcp.tools import _conversation_calls, _session_gate
 from daimon.core.anthropic_guard import without_anthropic
 from daimon.core.stores import mux_state
@@ -67,10 +69,17 @@ def test_every_caller_of_the_card_check_is_recorded() -> None:
     assert callers == set(CALLERS)
 
 
-def _use(tool: str, call_id: str = "call-1") -> Event:
+def _use(
+    tool: str,
+    call_id: str = "call-1",
+    *,
+    arguments: dict[str, Any] | None = None,
+    worker: str | None = None,
+) -> Event:
     return Event(
-        id="use-" + call_id,
+        id=f"use-{worker}-{call_id}",
         session_id=SESSION.id,
+        thread_id=worker,
         sequence=0,
         type="agent.tool_use",
         observed_at=datetime.now(UTC),
@@ -78,7 +87,7 @@ def _use(tool: str, call_id: str = "call-1") -> Event:
         payload={
             "call_id": call_id,
             "tool_name": f"{_conversation_calls.DAIMON_SERVER_NAME}/{tool}",
-            "input": {},
+            "input": arguments or {},
             "executor": "mcp",
             "permission": "ask",
         },
@@ -105,9 +114,12 @@ async def _gap(
     bound: bool = True,
     session: str = SESSION.id,
     thread: str = "th",
+    call: str | None = "call-1",
+    arguments: dict[str, Any] | None = None,
     **check: Any,
 ) -> str | None:
-    """The gap for a self-hosted reply whose conversation's journal is ``journal``."""
+    """The gap for a self-hosted reply whose conversation's journal is ``journal``, for a
+    request naming the harness call ``call`` (None: none) with ``arguments``."""
     # A channel-pinned conversation: its harness record's agent is the one answering.
     binding = SimpleNamespace(
         provider="selfhosted",
@@ -154,8 +166,13 @@ async def _gap(
         responder_ma_agent_id="agent",
     )
     runtime: Any = SimpleNamespace(session_factory=db, client=None, settings=None)
-    with without_anthropic():
-        return await _session_gate.session_card_gap(runtime, auth, origin, **check)
+    requested = None if call is None else HarnessCall(call, check["tool_name"], arguments or {})
+    token = harness_call.set(requested)
+    try:
+        with without_anthropic():
+            return await _session_gate.session_card_gap(runtime, auth, origin, **check)
+    finally:
+        harness_call.reset(token)
 
 
 @pytest.mark.parametrize(("module", "check"), CHECKS)
@@ -219,3 +236,26 @@ async def test_another_conversation_or_agent_proves_nothing(
     assert await _gap(monkeypatch, approved, bound=False, tool_name="delete_post") == (
         "no_live_session"
     )
+
+
+async def test_an_approval_belongs_to_its_one_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Approved and running, a call lends its approval to no other: another call of the
+    tool, one through `call_tool`, a worker's, other arguments or a request naming none."""
+    one, other = {"post_id": "1"}, {"post_id": "2"}
+    approved = [_use("delete_post", arguments=one), _answer(on_card=True)]
+    proxy = _use("call_tool", "call-2", arguments={"name": "delete_post", "arguments": one})
+    cases = [
+        ([], {}),
+        ([], {"arguments": other}),
+        ([], {"call": None}),
+        ([_use("delete_post", "call-2", arguments=other)], {"call": "call-2", "arguments": other}),
+        ([proxy], {"call": "call-2"}),
+        ([_use("delete_post", arguments=one, worker="w1")], {"call": "w1/call-1"}),
+    ]
+    gaps = [
+        await _gap(
+            monkeypatch, [*approved, *more], tool_name="delete_post", **{"arguments": one} | given
+        )
+        for more, given in cases
+    ]
+    assert gaps == [None] + ["session_not_gated"] * (len(cases) - 1)

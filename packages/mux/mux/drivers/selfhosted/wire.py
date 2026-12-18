@@ -36,6 +36,7 @@ from pydantic import (
 
 __all__ = [
     "BUILTIN_TOOLS",
+    "CALL_META",
     "CAPABILITIES",
     "CLEANUP_EXHAUSTED",
     "DATA_MODELS",
@@ -51,6 +52,7 @@ __all__ = [
     "ActionRequest",
     "AgentMessageData",
     "AgentMessageDeltaData",
+    "CallRef",
     "CancelResponse",
     "CheckpointWarningData",
     "CompleteRequest",
@@ -109,6 +111,7 @@ __all__ = [
     "required_capabilities",
     "skill_sha256",
     "validate_skill_path",
+    "wire_id",
 ]
 
 PROTOCOL = "daimon-harness/0"
@@ -509,6 +512,24 @@ class AgentMessageDeltaData(ResponseModel):
 class AgentMessageData(ResponseModel):
     message_id: str
     parts: list[MessagePart]
+
+
+#: The `_meta` entry of each MCP `tools/call` a harness sends: the call it is (`CallRef`).
+CALL_META = "daimon/call"
+
+
+class CallRef(WireModel):
+    """The turn's call an MCP request is made for, as its `tool_use` event names it: the
+    harness's own `call_id`, unique within the turn, and the worker's `thread_id` (None for
+    the main thread). The harness sets it; nothing the model sends does."""
+
+    call_id: str = Field(min_length=1)
+    thread_id: str | None = None
+
+
+def wire_id(value: str) -> str:
+    """A harness call or thread id with `%` and `/` escaped: `thread/call` names one call."""
+    return value.replace("%", "%25").replace("/", "%2F")
 
 
 class ToolUseData(ResponseModel):
