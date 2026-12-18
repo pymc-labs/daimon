@@ -33,7 +33,6 @@ on or undoing it never reads the file again.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping
@@ -136,11 +135,6 @@ class Table:
             "gone": dict(sorted(self.gone.items())),
             "after_server": sorted(self.after_server),
         }
-
-    def digest(self) -> str:
-        """The table's fingerprint: equal for two files that say the same thing."""
-        text = json.dumps(self.document(), sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(text.encode()).hexdigest()
 
     def renamed(self, tool: str) -> Name:
         """What one tool becomes under this table: itself when the table does not name it."""

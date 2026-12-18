@@ -119,21 +119,6 @@ async def load_run(
     return [_of(row) for row in rows]
 
 
-async def written_at(session: AsyncSession, *, tenant_id: uuid.UUID, place: str) -> list[Rewrite]:
-    """Every change of one place that is written and not undone, in any run, newest first:
-    how its text came to be what it is."""
-    rows = await session.scalars(
-        select(PromptRewriteBackup)
-        .where(
-            PromptRewriteBackup.tenant_id == tenant_id,
-            PromptRewriteBackup.place == place,
-            PromptRewriteBackup.status == "written",
-        )
-        .order_by(PromptRewriteBackup.updated_at.desc(), PromptRewriteBackup.made_at.desc())
-    )
-    return [_of(row) for row in rows]
-
-
 async def latest_run(session: AsyncSession, *, tenant_id: uuid.UUID) -> uuid.UUID | None:
     """The workspace's most recently recorded run."""
     return await session.scalar(

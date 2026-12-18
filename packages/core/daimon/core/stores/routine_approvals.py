@@ -10,9 +10,8 @@ again marks the earlier one removed.
 
 A fire's tool call asks `fire_approval` (`daimon.core.routine_approval`), one decision under
 the routine's row lock; the rewording step moves approvals to a reworded routine's revision
-(`move_revision`); the cutover's importer copies the source system's approvals (`approve`
-with `imported_from`, safe to run again). Imports and rewording have no callers yet; the
-privacy preview and erasure already count and clear the table (`daimon.core.erasure`).
+(`move_revision`). The privacy preview and erasure count and clear the table
+(`daimon.core.erasure`).
 
 Every change to a routine's approvals first locks the routine's row, so two changes to one
 routine run one after the other. Every function runs in the caller's session and transaction.
