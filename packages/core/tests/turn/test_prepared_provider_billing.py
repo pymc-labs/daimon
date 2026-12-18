@@ -20,7 +20,7 @@ from daimon.core.turn import driver
 from daimon.core.turn import run as run_module
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.io import TurnEvent, TurnIO, TurnStream
-from daimon.core.turn.posture import Billed
+from daimon.core.turn.posture import Billed, BillingExempt
 from daimon.core.turn.prepare import PreparedTurn
 from daimon.core.turn.provider_actions import ProviderActionApproval, ProviderActionPrompt
 from daimon.core.turn.run import prepared_billing, run_prepared_turn_impl
@@ -177,6 +177,22 @@ def test_foreign_recorder_requires_an_admitted_authorized_native_ref(change: str
     )
     with pytest.raises(ScopeViolation):
         prepared_billing(prepared, tenant_id=TENANT)
+
+
+def test_a_turn_no_person_pays_for_is_exempt_only_once_its_session_is_proved() -> None:
+    async def record(*, observation: UsageObservation) -> bool:
+        raise AssertionError("an exempt turn records nothing")
+
+    exempt = replace(admitted(), billing_exempt="mcp-internal-caller")
+    prepared = _prepared_turn(admission=exempt, ma_session_id="anthropic-session", _record=record)
+    assert prepared_billing(prepared, tenant_id=TENANT) == BillingExempt(
+        reason="mcp-internal-caller"
+    ), "the admitted exemption decides the posture"
+    foreign = _prepared_turn(
+        admission=exempt, ma_session_id=NATIVE.id, _record=record, session_ref=NATIVE
+    )
+    with pytest.raises(ScopeViolation, match="admitted profile"):
+        prepared_billing(foreign, tenant_id=TENANT)
 
 
 def test_default_profile_cannot_bill_a_foreign_native_session() -> None:

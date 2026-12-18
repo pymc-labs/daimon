@@ -175,6 +175,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         platform_user_id=request.external_user_id,
         channel_id=revision.channel.channel_id,
         agent_id=request.admission.agent.id,
+        exempt=request.admission.billing_exempt is not None,
     )
     from daimon.core.mux_backend import owner_turn_scope
 

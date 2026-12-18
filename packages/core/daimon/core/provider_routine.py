@@ -173,7 +173,7 @@ async def admit_provider_routine(
         origin="routine",
         attended=False,
         surface=Surface.ROUTINE,
-        routine_agent_name=row.agent_name,
+        own_agent_name=row.agent_name,
         # A thread destination keeps its own provider, as `place_provider` routes it.
         routine_thread_id=routine_thread_id(row, platform=platform),
     )

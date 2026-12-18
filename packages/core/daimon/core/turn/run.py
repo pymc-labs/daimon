@@ -155,6 +155,7 @@ from daimon.core.turn.output import (
 from daimon.core.turn.persistence import BindingSuperseded, LeaseWait, TurnPersistence
 from daimon.core.turn.posture import (
     Billed,
+    BillingExempt,
     BillingPosture,
     PolicyApproval,
     ToolConfirmation,
@@ -237,7 +238,14 @@ class _ProviderActionKwargs(TypedDict, total=False):
 
 
 def prepared_billing(prepared: PreparedTurn, *, tenant_id: uuid.UUID) -> BillingPosture:
-    """Choose the native recorder only for a proved foreign prepared session."""
+    """Choose the native recorder only for a proved foreign prepared session; a turn
+    admitted as no person's (`Admission.billing_exempt`) is proved the same, then exempt."""
+    posture = _proved_billing(prepared, tenant_id=tenant_id)
+    exempt = prepared.admission.billing_exempt
+    return posture if exempt is None else BillingExempt(reason=exempt)
+
+
+def _proved_billing(prepared: PreparedTurn, *, tenant_id: uuid.UUID) -> BillingPosture:
     revision = prepared.admission.backend_revision
     profile = revision.profile if revision is not None else "anthropic.managed_agents"
     ref = prepared.session_ref
