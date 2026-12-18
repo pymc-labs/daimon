@@ -1,6 +1,8 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 
-import type { Changes, ConnectionStatus, Share, SignIn, SkillsMode } from "./types"
+import { api } from "@/lib/api"
+
+import type { Changes, ConnectionRequest, ConnectionStatus, RequestKind, Share, SignIn, SkillsMode } from "./types"
 
 export const BASE = "/api/integrations/connections"
 export const KEY = ["integrations", "connections"]
@@ -11,6 +13,7 @@ export const SIGN_IN: Record<SignIn, string> = {
 export const CHANGES: Record<Changes, string> = { reads: "Reads only", ask: "Changes ask first", allowed: "Changes allowed" }
 export const SKILLS: Record<SkillsMode, string> = { review: "Wait for review", free: "Flow freely" }
 export const STATUS: Record<ConnectionStatus, string> = { ready: "Ready", waiting: "Waiting", review: "Needs review", paused: "Paused" }
+export const REQUEST_KIND: Record<RequestKind, string> = { share: "Share", changes: "Looser changes", tools: "New tools", skills: "New skills" }
 
 /** Who a share is for, in words. */
 export const who = (s: Share) => (s.audience === "everyone" ? "Everyone" : (s.person ?? s.space)!.name)
@@ -28,3 +31,6 @@ export function useWrite<V = void, R = unknown>(fn: (v: V) => Promise<R>, done?:
   const refresh = useRefresh()
   return useMutation({ mutationFn: fn, onSuccess: (r) => { void refresh(); done?.(r) }, meta: { inline } })
 }
+
+/** The requests waiting for an admin. */
+export const useRequests = () => useQuery({ queryKey: [...KEY, "requests"], queryFn: () => api.get<ConnectionRequest[]>(`${BASE}/requests`) })

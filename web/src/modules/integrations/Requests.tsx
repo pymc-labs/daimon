@@ -1,4 +1,3 @@
-import { useQuery } from "@tanstack/react-query"
 import { ChevronDown } from "lucide-react"
 import { toast } from "sonner"
 
@@ -8,19 +7,17 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { api } from "@/lib/api"
 import { rowProps, useParam } from "@/lib/filters"
+import { cn } from "@/lib/utils"
 import { Pill } from "../agents/bits"
-import { BASE, KEY, SKILLS, useWrite } from "./connection-words"
+import { BASE, REQUEST_KIND, SKILLS, useRequests, useWrite } from "./connection-words"
 import { Section } from "./shared"
-import type { ConnectionRequest, Decision, RequestKind, SkillsMode } from "./types"
+import type { ConnectionRequest, Decision, SkillsMode } from "./types"
 
 /** Both Approve buttons share one width, so Decline lines up down the column. */
 const APPROVE = "w-28"
-export const KIND: Record<RequestKind, string> = { share: "Share", changes: "Looser changes", tools: "New tools", skills: "New skills" }
-
-export const useRequests = () => useQuery({ queryKey: [...KEY, "requests"], queryFn: () => api.get<ConnectionRequest[]>(`${BASE}/requests`) })
 
 /** Decline and Approve for one request; the first share offers what happens to skills. */
-export function RequestActions({ r }: { r: ConnectionRequest }) {
+export function RequestActions({ r, className }: { r: ConnectionRequest; className?: string }) {
   // The row goes once the screen refreshes, so the toast comes from the write, not the click.
   const decide = useWrite(
     async (body: Decision) => { await api.post(`${BASE}/requests/${r.id}/decision`, body); return body },
@@ -28,7 +25,7 @@ export function RequestActions({ r }: { r: ConnectionRequest }) {
   )
   const send = (body: Decision) => decide.mutate(body)
   return (
-    <span className="flex justify-end gap-1.5">
+    <span className={cn("flex justify-end gap-1.5", className)}>
       <Button variant="outline" size="sm" className="w-20" disabled={decide.isPending} onClick={() => send({ approve: false })}>Decline</Button>
       {r.first_share ? <ApproveFirst onApprove={(skills) => send({ approve: true, skills })} disabled={decide.isPending} /> : (
         <Button size="sm" className={APPROVE} disabled={decide.isPending} onClick={() => send({ approve: true })}>Approve</Button>
@@ -54,7 +51,7 @@ export function Requests() {
           {rows.map((r) => (
             <TableRow key={r.id} {...(r.connection ? rowProps(() => open(r.connection!.id)) : {})}>
               <TableCell>
-                <span className="flex flex-col items-start gap-1 sm:flex-row sm:items-center sm:gap-2"><span className="max-w-full truncate font-medium">{(r.connection ?? r.agent)?.name}</span><Pill>{KIND[r.kind]}</Pill></span>
+                <span className="flex flex-col items-start gap-1 sm:flex-row sm:items-center sm:gap-2"><span className="max-w-full truncate font-medium">{(r.connection ?? r.agent)?.name}</span><Pill>{REQUEST_KIND[r.kind]}</Pill></span>
                 {r.detail.split("\n").map((line) => <span key={line} className="block max-w-36 text-xs break-words whitespace-normal text-muted-foreground sm:max-w-xl">{line}</span>)}
               </TableCell>
               <TableCell className="text-muted-foreground max-sm:hidden">{r.requested_by?.name ?? "Daimon"}</TableCell>

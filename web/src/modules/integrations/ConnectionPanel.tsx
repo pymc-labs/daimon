@@ -18,9 +18,9 @@ import { ENTITY_FALLBACK } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { useAgents } from "../agents/api"
 import { Pill } from "../agents/bits"
-import { BASE, CHANGES, KEY, SIGN_IN, SKILLS, useWrite } from "./connection-words"
+import { BASE, CHANGES, KEY, REQUEST_KIND, SIGN_IN, SKILLS, useRequests, useWrite } from "./connection-words"
 import { ShareEditor, StatusPill, WaitingPill } from "./connection-bits"
-import { KIND as REQUEST_KIND, RequestActions, useRequests } from "./Requests"
+import { RequestActions } from "./Requests"
 import type { Changes, Connection, ConnectionCall, ConnectionSkill, ConnectionTool, Share, ShareBody, SkillsMode, ToolKind } from "./types"
 
 const path = (c: Pick<Connection, "id">, rest = "") => `${BASE}/${c.id}${rest}`
@@ -267,7 +267,7 @@ function PanelRequests({ c }: { c: Connection }) {
               <Pill>{REQUEST_KIND[r.kind]}</Pill>
               {r.detail.split("\n").map((line) => <div key={line} className="text-xs break-words text-muted-foreground">{line}</div>)}
             </div>
-            <div className="ml-auto"><RequestActions r={r} /></div>
+            <div className="ml-auto max-sm:w-full"><RequestActions r={r} className="max-sm:[&>button]:flex-1" /></div>
           </div>
         ))}
       </div>

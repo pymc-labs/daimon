@@ -50,7 +50,7 @@ function CodingToolAddress({ address }: { address: string }) {
           <div key={r.label} className="space-y-1">
             <div className="text-xs text-muted-foreground">{r.label}</div>
             <div className="flex items-center gap-1 rounded-md border bg-muted py-1 pr-1 pl-3">
-              <Mono className="min-w-0 flex-1 break-all">{r.text}</Mono>
+              <Mono className="min-w-0 flex-1 break-words">{r.text}</Mono>
               <CopyButton text={r.text} label={r.copy} className="shrink-0" />
             </div>
           </div>
