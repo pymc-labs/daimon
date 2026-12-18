@@ -723,13 +723,16 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             raise ScopeViolation(ref.id, "self-hosted usage differs from bound root session")
         if runtime.record_usage is not None:
             return await runtime.record_usage(observation, binding.id)
+        from daimon.core.selfhosted_usage import billable_price
+
+        # An eval arm: the runtime's own price, under the rule a deployment's turn bills by.
         return await record_provider_usage(
             sessionmaker=request.deps.sessionmaker,
             binding_id=binding.id,
             observation=observation,
             tenant_id=request.tenant_id,
             platform_user_id=request.external_user_id,
-            provider_price=runtime.price,
+            provider_price=billable_price(observation, runtime.price),
             infrastructure_usd=runtime.infrastructure_usd,
             billing_grain="model_request",
             managed_session_id=ref.id,

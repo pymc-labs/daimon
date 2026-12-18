@@ -788,6 +788,20 @@ async def _offer_harness_model(sessions: async_sessionmaker[AsyncSession]) -> No
                                                                   now=datetime.now(UTC))])  # fmt: skip
 
 
+async def test_harness_price_when_offered_then_admitted_today_so_rows_keep_their_cost(
+    db_committing_engine: AsyncEngine, db_clean: None,
+) -> None:  # fmt: skip
+    from daimon.core.evals.runner.harness import harness_price
+
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    await _offer_harness_model(sessions)
+    async with sessions() as db:
+        price = await harness_price(db, await eval_tenant(sessions), "harness-model", settings=None)
+    assert price is not None and price.admitted_on == datetime.now(UTC).date(), (
+        "settled usage rows record their cost only for an admitted price"
+    )
+
+
 async def test_production_port_when_harness_item_runs_then_its_pod_harness_and_tools_answer(
     db_committing_engine: AsyncEngine, db_clean: None, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

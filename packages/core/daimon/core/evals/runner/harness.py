@@ -61,14 +61,14 @@ class _Record[T: Agent | Environment]:
 async def harness_price(
     session: AsyncSession, tenant_id: uuid.UUID, model: str, *, settings: Settings | None
 ) -> ProviderPrice | None:
-    """A harness arm's price: what the eval workspace's self-hosted catalog offers it at."""
+    """A harness arm's price: what the eval workspace's self-hosted catalog offers it at,
+    admitted now, so each row keeps the cost it settled at."""
+    now = datetime.now(UTC)
     try:
-        turn = await load_turn_setup(
-            session, tenant_id, model, settings=settings, now=datetime.now(UTC)
-        )
+        turn = await load_turn_setup(session, tenant_id, model, settings=settings, now=now)
     except AdmissionDenied:
         return None
-    return SelfhostedTariff.offered(turn.model, turn.setup).price()
+    return SelfhostedTariff.offered(turn.model, turn.setup).price(now.date())
 
 
 class HarnessArms:

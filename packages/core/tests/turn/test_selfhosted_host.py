@@ -282,6 +282,25 @@ async def composed(request, db_committing_engine, db_clean, monkeypatch, pinned_
         yield request, wire, store, observations
 
 
+async def test_an_unadmitted_cache_write_bills_at_the_input_rate_not_pending(composed):
+    """An eval arm's runtime records without an admission: its price lists no cache-write
+    rate, so a cache write bills as input, as a deployment's turn does."""
+    from mux.contracts.usage import UsageObservation
+
+    request, _, _, observations = composed
+    prepared = await prepare_selfhosted(request)
+    await prepared._record(
+        observation=UsageObservation(
+            id="r1", revision=2, session=prepared.session_ref, grain="model_request",
+            basis="increment", completeness="measured", input_tokens=10, input_cached_tokens=0,
+            input_cache_write_tokens=4, output_tokens=1, observed_at=datetime.now(UTC),
+            model=ModelRef(provider="selfhosted", id="gpt-6-luna"),
+        )
+    )  # fmt: skip
+    (row,) = observations
+    assert row["provider_price"].cache_write == Decimal(2), "billed at the input rate"
+
+
 async def test_a_held_admission_prepares_without_io(composed):
     """The hold travels on the turn's minted credential (`mint_turn_mcp_authorization`)."""
     request, wire, _, _ = composed
