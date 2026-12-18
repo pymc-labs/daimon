@@ -32,8 +32,13 @@ from daimon.core.defaults.ma_index import list_skills_lenient
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.mux_compat import create_skill, publish_skill_version
 from daimon.core.skill_library import library_skill, own_skills
+from daimon.core.skill_listing import reads_catalog
 from daimon.core.skills.ingest import SkillIngestError, bundle_from_files
-from daimon.core.skills.selfhosted import add_library_skill, library_skill_names
+from daimon.core.skills.selfhosted import (
+    add_library_skill,
+    add_library_version,
+    library_skill_names,
+)
 from daimon.core.stores.server_skills import mirror_of_skill
 from mux.contracts.errors import ProviderError, ScopeViolation
 from pydantic import BaseModel
@@ -135,18 +140,28 @@ async def _publish(
         raise AgentEditError(str(exc), kind="invalid") from exc
     if bundle.preview.name != name:
         raise AgentEditError(f"SKILL.md name must stay {name}.", kind="invalid")
-    try:
-        published = await publish_skill_version(
-            deps.client, skill_id, data=bundle.zip_bytes, scope=actor.scope()
-        )
-    except (anthropic.APIStatusError, ProviderError, ScopeViolation) as exc:
-        raise AgentEditError(
-            "The skill could not be saved. Try again.", kind="unavailable"
-        ) from exc
+    if reads_catalog(deps.client, skill_id):
+        try:
+            version = (
+                await add_library_version(deps.session_factory, actor.scope(), skill_id, bundle)
+            ).version or ""
+        except SkillIngestError as exc:
+            raise AgentEditError(str(exc), kind="invalid") from exc
+    else:
+        try:
+            version = (
+                await publish_skill_version(
+                    deps.client, skill_id, data=bundle.zip_bytes, scope=actor.scope()
+                )
+            ).version
+        except (anthropic.APIStatusError, ProviderError, ScopeViolation) as exc:
+            raise AgentEditError(
+                "The skill could not be saved. Try again.", kind="unavailable"
+            ) from exc
     if audited is not None:
         async with deps.session_factory() as session, session.begin():
-            await audited(session, _target(name, published.version))
-    return SkillRef(id=skill_id, name=name, version=published.version)
+            await audited(session, _target(name, version))
+    return SkillRef(id=skill_id, name=name, version=version)
 
 
 async def save_library_files(

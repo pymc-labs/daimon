@@ -920,6 +920,7 @@ class SkillRepoModal(discord.ui.Modal):
                         seeded_skill_names=seeded_skill_names,
                         is_admin=await is_guild_admin(interaction, action=None),  # pyright: ignore[reportArgumentType]  # see refuse_if_shared_and_not_admin_for_request
                         token=pat,
+                        sessions=self._runtime.sessionmaker,
                     )
             except DaimonError:
                 # Validation can fail before storage; preserve only confirmed saves.

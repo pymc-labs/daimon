@@ -24,10 +24,7 @@ from daimon.core.agent_pins import pin_refusal
 from daimon.core.authz import Place, Subject
 from daimon.core.channel_skills import NativeSkillDeleteGuard, refuse_native_skill_delete
 from daimon.core.config import load_settings
-from daimon.core.defaults.ma_index import (
-    find_agent_by_daimon_tag,
-    find_skill_by_display_title,
-)
+from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_ACCOUNT,
     MA_METADATA_KEY_MANAGED,
@@ -129,6 +126,7 @@ async def sync_skills(
             seeded_skill_names=seeded_skill_names,
             # The operator owns the library.
             is_admin=True,
+            sessions=rt.sessionmaker,
         )
 
     if http_client is not None:
@@ -449,7 +447,9 @@ async def delete_skill(
             session, tenant_id=tenant_id, os_user=rt.settings.cli.local_user
         )
     canonical = tenant_scoped_display_title(tenant_id=tenant_id, name=name)
-    skill = await find_skill_by_display_title(rt.anthropic, canonical, on_truncation="degrade")
+    skill = await find_library_row(
+        rt.anthropic, rt.sessionmaker, tenant_id=tenant_id, display_title=canonical
+    )
     if skill is None:
         raise StoreError(f"no skill named {name!r} in your account.")
 
@@ -474,7 +474,13 @@ async def delete_skill(
     # creation there; deleting it would fail each of those turns. This first
     # look only shapes the prompt; the decision is made again under the lock.
     async with rt.sessionmaker() as session:
-        preview = await find_skill_attachments(rt.anthropic, session, skill_id=skill.id)
+        preview = await find_skill_attachments(
+            rt.anthropic,
+            session,
+            skill_id=skill.id,
+            records=rt.sessionmaker,
+            tenant_id=tenant_id,
+        )
     if preview and not force:
         raise _refusal(preview)
     question = f"delete skill {name!r} in {tenant_label}?"
@@ -495,6 +501,7 @@ async def delete_skill(
             skill_id=skill.id,
             detach=force,
             scope=resource_scope(tenant_id=str(tenant_id)),
+            records=rt.sessionmaker,
         )
         if not outcome.deleted:
             raise _refusal(outcome.attachments)

@@ -378,6 +378,7 @@ async def sync_from_github(
             token=None,
             max_tarball_bytes=max_tarball_bytes,
             max_tarball_decompressed_bytes=max_tarball_decompressed_bytes,
+            sessions=deps.session_factory,
         )
     except GitHubFetchError as exc:
         if exc.status_code == 404:
@@ -425,7 +426,12 @@ async def delete_library_skill(
         raise AgentEditError(f"{name} is a default skill and can't be deleted.", kind="forbidden")
     async with deps.session_factory() as session, session.begin():
         outcome = await delete_skill_unless_attached(
-            deps.client, session, skill_id=skill_id, detach=False, scope=actor.scope()
+            deps.client,
+            session,
+            skill_id=skill_id,
+            detach=False,
+            scope=actor.scope(),
+            records=deps.session_factory,
         )
         if not outcome.deleted:
             mine = str(actor.tenant_id)

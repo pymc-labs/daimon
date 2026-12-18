@@ -42,7 +42,6 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.defaults.ma_index import (
     find_attach_mount_collision,
-    find_skill_by_display_title,
     list_agents_by_tenant,
 )
 from daimon.core.defaults.metadata import strip_tenant_prefix, tenant_scoped_display_title
@@ -256,6 +255,7 @@ async def _sync_impl(
                 max_tarball_decompressed_bytes=(
                     runtime.settings.github.max_tarball_decompressed_bytes
                 ),
+                sessions=runtime.session_factory,
             )
         except GitHubFetchError as exc:
             # A 404 from an ANONYMOUS fetch is ambiguous: GitHub returns it for
@@ -437,7 +437,9 @@ async def _delete_impl(
             "deleted from chat. Use remove_skill to detach it from an agent you own."
         )
     canonical = tenant_scoped_display_title(tenant_id=auth.tenant_id, name=name)
-    skill = await find_skill_by_display_title(runtime.client, canonical, on_truncation="degrade")
+    skill = await find_library_row(
+        runtime.client, runtime.session_factory, tenant_id=auth.tenant_id, display_title=canonical
+    )
     if skill is None or await _hidden(runtime, auth, skill):
         raise ToolError(f"skill '{name}' not found in this server's skills")
     # A skill an agent pins or a channel rule adds is resolved at every session
@@ -450,6 +452,7 @@ async def _delete_impl(
             skill_id=skill.id,
             detach=False,
             scope=resource_scope(tenant_id=str(auth.tenant_id), account_id=str(auth.account_id)),
+            records=runtime.session_factory,
         )
     if not outcome.deleted:
         raise ToolError(

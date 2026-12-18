@@ -1,5 +1,8 @@
 """Where a skill is still attached, and the guard that keeps a delete from stranding it.
 
+A self-hosted agent reads its skills from Daimon's catalog, so its record counts as a
+reference too, and a catalog skill is deleted from the catalog.
+
 A session resolves every skill its agent pins and every skill its channel rule
 adds when it is created. Deleting a skill one of those still names fails that
 session creation (`Could not resolve one or more skills`), and every later
@@ -24,19 +27,23 @@ from typing import cast
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSkillParams
-from daimon.core.defaults.ma_index import list_agents_referencing_skill
-from daimon.core.defaults.metadata import MA_METADATA_KEY_TENANT
+from daimon.core.defaults.ma_index import list_agents_by_tenant, list_agents_referencing_skill
+from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
 from daimon.core.errors import UserFacingError
 from daimon.core.ma import delete_skill_and_versions, update_agent_with_version_retry
+from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import update_agent
+from daimon.core.skill_listing import reads_catalog
+from daimon.core.skills.selfhosted import is_selfhosted_agent
 from daimon.core.stores.channel_skills import (
     list_skill_channel_rules,
     remove_skill_from_every_channel,
 )
 from daimon.core.stores.domain import ChannelSkillRow
+from daimon.core.stores.neutral_catalog import delete_library_rows
 from daimon.core.stores.user_skills import delete_user_skills_for_skill_id
 from mux.contracts.ids import Scope
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
 @dataclass(frozen=True)
@@ -45,6 +52,8 @@ class AgentAttachment:
     name: str
     tenant: str | None
     """The agent's `daimon_tenant` metadata, or None for an agent Daimon did not stamp."""
+    owner: str | None = None
+    """The account that owns a Daimon-kept agent record, which only it can change."""
 
 
 @dataclass(frozen=True)
@@ -77,17 +86,36 @@ async def find_skill_attachments(
     session: AsyncSession,
     *,
     skill_id: str,
+    records: async_sessionmaker[AsyncSession] | None = None,
+    tenant_id: uuid.UUID | None = None,
 ) -> SkillAttachments:
     """Every non-archived agent pinning `skill_id` and every channel rule adding it.
 
+    `records` with `tenant_id` adds the tenant's self-hosted agents. Without an Anthropic
+    key, or for a skill Daimon keeps itself, no Managed Agents agent can pin the skill.
     On its own this is a preview: use `delete_skill_unless_attached` to act on it.
     """
-    agents = [
-        AgentAttachment(
-            agent_id=agent.id, name=agent.name, tenant=agent.metadata.get(MA_METADATA_KEY_TENANT)
-        )
-        for agent in await list_agents_referencing_skill(client, skill_id)
-    ]
+    agents: list[AgentAttachment] = []
+    if not reads_catalog(client, skill_id):
+        agents = [
+            AgentAttachment(
+                agent_id=agent.id,
+                name=agent.name,
+                tenant=agent.metadata.get(MA_METADATA_KEY_TENANT),
+            )
+            for agent in await list_agents_referencing_skill(client, skill_id)
+        ]
+    if records is not None and tenant_id is not None:
+        agents += [
+            AgentAttachment(
+                agent_id=agent.id,
+                name=agent.name,
+                tenant=str(tenant_id),
+                owner=agent.metadata.get(MA_METADATA_KEY_ACCOUNT),
+            )
+            for agent in await list_agents_by_tenant(None, tenant_id=tenant_id, records=records)
+            if any(pin.skill_id == skill_id for pin in agent.skills)
+        ]
     channels = await list_skill_channel_rules(session, skill_id=skill_id)
     return SkillAttachments(agents=tuple(agents), channels=tuple(channels))
 
@@ -108,6 +136,7 @@ async def delete_skill_unless_attached(
     detach: bool,
     own_agent_ids: Collection[str] = (),
     scope: Scope | None = None,
+    records: async_sessionmaker[AsyncSession] | None = None,
 ) -> GuardedDelete:
     """Delete `skill_id` unless something references it, or detach it first.
 
@@ -121,8 +150,13 @@ async def delete_skill_unless_attached(
     and never refuse the delete; any other reference still does. `scope` is
     the tenant scope of the provider delete; without it the delete runs under
     the legacy host scope. Detaching crosses tenants and keeps the host scope.
+    With `records` and a `scope`, the tenant's self-hosted agents count as references,
+    and the tenant's catalog copies of the skill go with it.
     """
-    attachments = await find_skill_attachments(client, session, skill_id=skill_id)
+    tenant = None if scope is None else uuid.UUID(scope.tenant_id)
+    attachments = await find_skill_attachments(
+        client, session, skill_id=skill_id, records=records, tenant_id=tenant
+    )
     others = SkillAttachments(
         agents=tuple(a for a in attachments.agents if a.agent_id not in own_agent_ids),
         channels=attachments.channels,
@@ -130,9 +164,12 @@ async def delete_skill_unless_attached(
     if others and not detach:
         return GuardedDelete(deleted=False, attachments=others)
     if attachments:
-        await _detach_agents(client, skill_id=skill_id, attachments=attachments)
+        await _detach_agents(client, skill_id=skill_id, attachments=attachments, records=records)
         await remove_skill_from_every_channel(session, skill_id=skill_id)
-    await delete_skill_and_versions(client, skill_id, scope=scope)
+    if not reads_catalog(client, skill_id):
+        await delete_skill_and_versions(client, skill_id, scope=scope)
+    if tenant is not None:
+        await delete_library_rows(session, tenant_id=tenant, skill_id=skill_id)
     await delete_user_skills_for_skill_id(session, anthropic_id=skill_id)
     return GuardedDelete(deleted=True, attachments=attachments)
 
@@ -185,12 +222,17 @@ def still_attached_message(
 
 
 async def _detach_agents(
-    client: AsyncAnthropic, *, skill_id: str, attachments: SkillAttachments
+    client: AsyncAnthropic,
+    *,
+    skill_id: str,
+    attachments: SkillAttachments,
+    records: async_sessionmaker[AsyncSession] | None,
 ) -> None:
     """Remove `skill_id` from every agent in `attachments`.
 
     Each agent is re-read before its update (`update_agent_with_version_retry`),
-    and keeps its other skills at the versions it pins.
+    and keeps its other skills at the versions it pins. A self-hosted agent's record
+    is written as the account that owns it.
     """
     # Skills are workspace-wide, so a detach crosses tenants by design: the
     # agents come from an org-wide reference read, not the caller's tenant.
@@ -198,8 +240,18 @@ async def _detach_agents(
         call_site="daimon.core.skills.attachments:_detach_agents"
     )
     for attachment in attachments.agents:
+        held = records if is_selfhosted_agent(attachment.agent_id) else None
+        scope = (
+            resource_scope(tenant_id=attachment.tenant, account_id=attachment.owner)
+            if held is not None and attachment.tenant is not None and attachment.owner is not None
+            else backend_scope
+        )
 
-        async def _apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
+        async def _apply(
+            fresh: BetaManagedAgentsAgent,
+            scope: Scope = scope,
+            held: async_sessionmaker[AsyncSession] | None = held,
+        ) -> BetaManagedAgentsAgent:
             kept = [
                 cast(BetaManagedAgentsSkillParams, skill.model_dump(mode="json"))
                 for skill in fresh.skills
@@ -212,11 +264,16 @@ async def _detach_agents(
                 fresh.id,
                 version=fresh.version,
                 payload={"skills": kept},
-                scope=backend_scope,
+                scope=scope,
+                records=held,
             )
 
         await update_agent_with_version_retry(
-            client, attachment.agent_id, _apply, scope=backend_scope
+            client,
+            attachment.agent_id,
+            _apply,
+            scope=scope,
+            records=held,
         )
 
 

@@ -1,8 +1,8 @@
 """skill_version_created_at: a catalog skill version records when it was stored.
 
 `neutral_skill_versions.created_at` lets the library list a Daimon-kept skill with the time
-it was made and changed, as the skills of a Claude agent show. Rows stored before it get the
-time of this migration. The previous release ignores the column. Downgrading drops it.
+it was made and changed, as the skills of a Claude agent show. The column defaults to the
+time a row is stored. The previous release ignores it. Downgrading drops it.
 
 downgrade: destructive
 schema: expand

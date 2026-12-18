@@ -825,6 +825,7 @@ class TeamsCredentialRequests:
                     seeded_skill_names=seeded,
                     is_admin=is_admin,
                     token=pat,
+                    sessions=self._runtime.sessionmaker,
                 )
             except Exception as err:
                 # Upstream details stay in operator logs, never on the card.

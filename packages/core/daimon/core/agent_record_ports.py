@@ -10,7 +10,6 @@ Daimon only. With no key, every Managed Agents call raises `AnthropicUnconfigure
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable
-from typing import cast
 from uuid import UUID
 
 from anthropic import AsyncAnthropic
@@ -34,8 +33,6 @@ from mux.contracts.resources import (
     EnvironmentFilter,
     EnvironmentPatch,
     EnvironmentSpec,
-    Skill,
-    SkillVersion,
 )
 from mux.drivers.anthropic import (
     AGENT_VERSIONS_NAMESPACE,
@@ -399,19 +396,15 @@ class RoutedEnvironments(AnthropicEnvironments):
 
 
 class RoutedResourceWalk:
-    """Agent and environment walks merge both sources; skill walks stay MA."""
+    """Agent and environment walks merge both sources.
 
-    def __init__(
-        self,
-        agents: RoutedAgents,
-        environments: RoutedEnvironments,
-        ma: ResourceWalk,
-        client: AsyncAnthropic,
-    ) -> None:
+    Skills are listed through `skill_listing`, which reads Anthropic's library and Daimon's
+    catalog together, so this walk carries no skill methods.
+    """
+
+    def __init__(self, agents: RoutedAgents, environments: RoutedEnvironments) -> None:
         self._agents = agents
         self._environments = environments
-        self._ma = ma
-        self._ma_client = client
 
     def agents(self, scope: Scope, *, filters: AgentFilter) -> AsyncIterator[Agent]:
         return self._agents.walk(scope, filters=filters)
@@ -420,16 +413,6 @@ class RoutedResourceWalk:
         self, scope: Scope, *, filters: EnvironmentFilter
     ) -> AsyncIterator[Environment]:
         return self._environments.walk(scope, filters=filters)
-
-    def skill_pages(self, scope: Scope, *, limit: int) -> AsyncIterator[Page[Skill]]:
-        require_anthropic(self._ma_client)
-        return self._ma.skill_pages(scope, limit=limit)
-
-    def skill_versions(
-        self, scope: Scope, skill_id: str, *, limit: int | None = None
-    ) -> AsyncIterator[SkillVersion]:
-        require_anthropic(self._ma_client)
-        return self._ma.skill_versions(scope, skill_id, limit=limit)
 
 
 class RecordRoutedManagedAgents(AnthropicManagedAgents):
@@ -461,10 +444,7 @@ class RecordRoutedManagedAgents(AnthropicManagedAgents):
         )
         self.agents = self.routed_agents
         self.environments = self.routed_environments
-        ma_walk = cast(ResourceWalk, self._extensions[_WALK])
-        self._extensions[_WALK] = RoutedResourceWalk(
-            self.routed_agents, self.routed_environments, ma_walk, client
-        )
+        self._extensions[_WALK] = RoutedResourceWalk(self.routed_agents, self.routed_environments)
         self._extensions[(AgentVersions, AGENT_VERSIONS_NAMESPACE, 1)] = self.routed_agents
         self._extensions[(EnvironmentReads, ENVIRONMENT_READS_NAMESPACE, 1)] = (
             self.routed_environments

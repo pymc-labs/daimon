@@ -16,7 +16,7 @@ import json
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 from daimon.core._models import (
     Account,
@@ -31,7 +31,7 @@ from mux.contracts.resources import Agent
 from mux.errors import ScopeViolation
 from mux.profiles import neutral_catalog_profile_for
 from mux.state.lease import Slot
-from sqlalchemy import ColumnElement, delete, select, text
+from sqlalchemy import ColumnElement, CursorResult, delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 # The `agent_name` of a library row. Not an agent name: `put_skill` refuses it.
@@ -540,6 +540,21 @@ async def list_tenant_skills(
     )
     unique = {(r[0], r[1]): TenantSkill(*r) for r in rows}
     return tuple(unique.values())
+
+
+async def delete_library_rows(session: AsyncSession, *, tenant_id: uuid.UUID, skill_id: str) -> int:
+    """Delete every version of one library skill of the team (`LIBRARY_AGENT_NAME` rows)."""
+    result = await session.execute(
+        delete(NeutralSkillVersion).where(
+            NeutralSkillVersion.tenant_id == tenant_id,
+            NeutralSkillVersion.account_id == library_owner(tenant_id),
+            NeutralSkillVersion.provider == "selfhosted",
+            NeutralSkillVersion.account_scope_id == str(tenant_id),
+            NeutralSkillVersion.agent_name == LIBRARY_AGENT_NAME,
+            NeutralSkillVersion.skill_id == skill_id,
+        )
+    )
+    return cast(CursorResult[Any], result).rowcount
 
 
 async def delete_account_rows(session: AsyncSession, *, account_id: uuid.UUID) -> None:

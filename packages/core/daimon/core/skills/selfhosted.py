@@ -294,11 +294,20 @@ async def add_library_skill(
 ) -> UploadedSkill:
     """A new skill in the team's catalog library, for an install with no Anthropic key."""
     refuse_oversize([bundle.preview.total_bytes])
-    catalog = PostgresNeutralCatalog(
-        sessions, provider=LOOP.provider, account_scope_id=scope.tenant_id
-    )
+    catalog = catalog_of(sessions, scope.tenant_id)
     skill_id = f"{SKILL_ID_PREFIX}{ULID()}"
     stored = await catalog.put_library_skill(scope, skill_id=skill_id, bundle=bundle, version="1")
+    return UploadedSkill(skill_id, stored.version)
+
+
+async def add_library_version(
+    sessions: async_sessionmaker[AsyncSession], scope: Scope, skill_id: str, bundle: SkillBundle
+) -> UploadedSkill:
+    """`bundle` as the next version of a skill of the team's catalog library."""
+    refuse_oversize([bundle.preview.total_bytes])
+    stored = await catalog_of(sessions, scope.tenant_id).put_library_skill(
+        scope, skill_id=skill_id, bundle=bundle
+    )
     return UploadedSkill(skill_id, stored.version)
 
 
