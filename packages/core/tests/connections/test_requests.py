@@ -135,6 +135,11 @@ async def test_only_the_first_share_approves_tools_and_only_those_it_named(world
         "look": ("approved", "read"),
         "edit": ("waiting", None),
     }, "a tool that changed after the request was named stays waiting"
+    async with world.deps.sessions() as session:
+        asks = await queue.list_open(session, tenant_id=conn.tenant_id)
+    assert [r.payload for r in asks if r.kind == "tools"] == [{"tools": {"edit": "d-edit-2"}}], (
+        "and gets a request of its own"
+    )
 
     assert isinstance(
         await requests.unshare(world.deps, world.admin, decided.request.share_id), Done

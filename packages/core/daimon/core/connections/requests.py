@@ -197,12 +197,23 @@ async def _first_share_effects(
 ) -> list[ConnectionToolRow]:
     """A connection's first share approves the waiting tools `named` (each by its digest) by
     their suggested kind, sets the skills mode an admin chose, and marks the connection
-    reviewed, so no later share approves a tool. Returns the tools it approved."""
-    approved = [
+    reviewed, so no later share approves a tool. A waiting tool it did not name gets a
+    request of its own. Returns the tools it approved."""
+    waiting = [
         tool
         for tool in await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
-        if tool.state == "waiting" and named.get(tool.name) == tool.digest
+        if tool.state == "waiting"
     ]
+    approved = [tool for tool in waiting if named.get(tool.name) == tool.digest]
+    if unnamed := {tool.name: tool.digest for tool in waiting if tool not in approved}:
+        await queue.open_request(
+            session,
+            tenant_id=conn.tenant_id,
+            kind="tools",
+            connection_id=conn.id,
+            payload={"tools": unnamed},
+            requested_by=None,
+        )
     for tool in approved:
         await store.set_tool(
             session,
