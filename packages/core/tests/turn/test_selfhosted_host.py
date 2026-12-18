@@ -772,12 +772,6 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                     kind="builtin",
                     permission="auto" if scenario == "builtin_auto_unattended" else "ask",
                 ),
-                # Skills need the read tool (`channel_skills` depends on `tool.read`).
-                *(
-                    (ToolSpec(name="read", kind="builtin", permission="ask"),)
-                    if scenario.startswith("retained_skills")
-                    else ()
-                ),
                 ToolSpec(
                     name="reports",
                     kind="mcp_toolset",
@@ -1148,7 +1142,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             } == {
                 **({"reports/delete_report": "deny"} if scenario == "host_deny" else {}),
                 "bash": "deny",
-                "read": "ask" if scenario.startswith("retained_skills") else "deny",
+                "read": "deny",
                 "edit": "deny",
                 "write": "ask",
                 "reports/*": "deny",

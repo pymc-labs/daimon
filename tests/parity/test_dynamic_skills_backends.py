@@ -23,7 +23,7 @@ import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsCustomSkill
 from daimon.core.agent_skill_files import MAX_EDIT_BYTES
 from daimon.core.config import McpSettings
-from daimon.core.features.model_input import SessionToolset
+from daimon.core.features.model_input import SessionToolset, builtins_of
 from daimon.core.features.registry import (
     BACKEND_NAMES,
     DYNAMIC,
@@ -89,7 +89,14 @@ def _backends() -> set[str]:
 def _found(key: str, backend: str, value: str) -> FeatureSnapshot:
     """`key` set to `value` for the workspace, resolved on `backend`."""
     place = FeaturePlace(uuid.uuid4(), "discord", "c1", agent_id="a", backend=backend)
-    row = FeatureValueRow(
+    return FeatureSnapshot(
+        place, 1, {key: resolve_one(FEATURES[key], None, place, [_row(place, key, value)])}
+    )
+
+
+def _row(place: FeaturePlace, key: str, value: str) -> FeatureValueRow:
+    """`key` set to `value` for `place`'s workspace."""
+    return FeatureValueRow(
         tenant_id=place.tenant_id,
         tier="workspace",
         agent_id="",
@@ -103,7 +110,6 @@ def _found(key: str, backend: str, value: str) -> FeatureSnapshot:
         set_at=datetime.now(UTC),
         revision=1,
     )
-    return FeatureSnapshot(place, 1, {key: resolve_one(FEATURES[key], None, place, [row])})
 
 
 def _resolved(key: str, backend: str, value: str) -> tuple[str, str | None]:
@@ -163,6 +169,39 @@ def test_each_skill_is_attached_or_loadable_on_every_backend() -> None:
             loads = value == DYNAMIC and backend in LOADS
             want = ((), ()) if value == "off" else ((), (_CHANNEL,)) if loads else ((_CHANNEL,), ())
             assert (attached, loadable) == want, f"{value} on {backend}"
+
+
+def test_the_read_tool_gates_channel_skills_on_claude_alone() -> None:
+    """`channel_skills` depends on `tool.read` only where read opens a skill's files
+    (`depends_on_at`): elsewhere an agent with read off still attaches its channel's
+    skills, as before Dynamic; an explicit Off leaves them out everywhere."""
+
+    def toolset(read: bool) -> dict[str, Any]:
+        allow = {"enabled": True, "permission_policy": {"type": "always_allow"}}
+        return {
+            "type": "agent_toolset_20260401",
+            "default_config": allow,
+            "configs": [{"name": "read", **allow, "enabled": read}],
+        }
+
+    for backend in ("anthropic", "gemini", "openai", "selfhosted"):
+        place = FeaturePlace(uuid.uuid4(), "discord", "c1", agent_id="a", backend=backend)
+        for tools, value in (
+            ([], None),
+            ([toolset(True)], None),
+            ([toolset(False)], None),
+            ([toolset(True)], "off"),
+        ):
+            builtins = builtins_of(ma_agent(id="a", tools=cast(Any, tools)))
+            read = resolve_one(FEATURES["tool.read"], None, place, [], agent_builtins=builtins)
+            rows = [] if value is None else [_row(place, "channel_skills", value)]
+            spec = FEATURES["channel_skills"]
+            found = resolve_one(spec, None, place, rows, {"tool.read": read})
+            identity = SessionIdentity.of(FeatureSnapshot(place, 1, {"channel_skills": found}))
+            read_off = tools == [toolset(False)] and backend == "anthropic"
+            want = () if value == "off" or read_off else (_CHANNEL,)
+            got = identity.extra_skills((_CHANNEL,), frozenset())
+            assert got == want, (backend, tools, value)
 
 
 def test_a_session_without_the_loader_attaches_dynamic_skills_as_on() -> None:

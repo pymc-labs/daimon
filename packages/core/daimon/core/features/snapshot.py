@@ -26,6 +26,7 @@ from daimon.core.features.registry import (
     FeatureSpec,
     Requirement,
     Tier,
+    depends_on_at,
     loads_skills_on,
     resolution_order,
 )
@@ -305,7 +306,8 @@ def resolve_one(
     `support` the workspace's own support setup."""
     reason = unavailable_reason(spec, settings, place, support, server_setup=server_setup)
     if reason is None and any(
-        resolved is not None and dep in resolved and not resolved[dep].on for dep in spec.depends_on
+        resolved is not None and dep in resolved and not resolved[dep].on
+        for dep in depends_on_at(spec, place.backend)
     ):
         reason = "depends_on"
     fixed = spec.backend_fixed.get(place.backend) if reason == "backend" and place.backend else None

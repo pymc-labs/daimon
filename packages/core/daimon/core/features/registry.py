@@ -423,7 +423,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         binds="session_identity",
         doc=(
             "The skills listed on the agent. Off leaves them out of new conversations; Dynamic "
-            "loads them when needed. Skills need the read tool. "
+            "loads them when needed. On Claude, skills need the read tool. "
             f"{_KEPT} Always on for Gemini and OpenAI agents."
         ),
         backend_fixed=_FIXED_ON,
@@ -442,8 +442,8 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "The skills added to a channel; Dynamic loads them when needed. They need the "
-            f"read tool. {_KEPT}"
+            "The skills added to a channel; Dynamic loads them when needed. On Claude, they "
+            f"need the read tool. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
@@ -1999,6 +1999,14 @@ def loads_skills_on(backend: str | None, key: str) -> bool:
         return True
     keys = _LOADS_SKILLS.get(backend, frozenset[str]())
     return keys is None or key in keys
+
+
+def depends_on_at(spec: FeatureSpec, backend: str | None) -> tuple[str, ...]:
+    """What `spec` needs on `backend` (unknown: Claude's). Only Claude opens a skill's files
+    with the read tool, so elsewhere the skill features need no `tool.read`."""
+    if backend in (None, _ANTHROPIC):
+        return spec.depends_on
+    return tuple(key for key in spec.depends_on if key != "tool.read")
 
 
 def feature(key: str) -> FeatureSpec | None:
