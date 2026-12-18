@@ -70,7 +70,8 @@ async def test_backfill_keeps_only_admin_choices_explicit_and_matches_the_model(
             assert "enabled_backends_explicit" not in columns
             module.upgrade()
             columns_list = [c["name"] for c in inspect(sync).get_columns(table, schema=here)]
-            assert columns_list == list(Base.metadata.tables[table].columns.keys())
+            # Re-adding the column puts it last; later migrations add columns too.
+            assert sorted(columns_list) == sorted(Base.metadata.tables[table].columns.keys())
             differences = compare_metadata(MigrationContext.configure(sync), Base.metadata)
             assert not [d for d in differences if table in str(d)], differences
         rows = sync.execute(text(f"SELECT tenant_id, enabled_backends_explicit FROM {table}"))
