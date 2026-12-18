@@ -27,7 +27,6 @@ from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
     BetaManagedAgentsURLMCPServerParams,
 )
 from daimon.core import agent_lifecycle
-from daimon.core._models import AgentHelper
 from daimon.core.agent_guidance import apply_credential_guidance, has_new_own_tools_in
 from daimon.core.agent_identity import queue_agent_face
 from daimon.core.agent_ownership import record_agent_creator
@@ -66,7 +65,13 @@ from daimon.core.skills.add import add_agent_skill
 from daimon.core.skills.ingest import bundle_from_upload
 from daimon.core.skills.ownership import AttachedSkillOwnership, partition_copy_skills
 from daimon.core.specs import merge_default_agent_toolset
-from daimon.core.stores import agent_backends, agent_owners, agent_tool_rules, thread_agent_bindings
+from daimon.core.stores import (
+    agent_backends,
+    agent_helpers,
+    agent_owners,
+    agent_tool_rules,
+    thread_agent_bindings,
+)
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.domain import UserSkillRow
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
@@ -579,8 +584,9 @@ async def awaits_its_switch(
         return False
     # A copy on the responder's old helper list works alongside it. Goes with the
     # `agent_helpers` table.
-    listed = await session.get(AgentHelper, (tenant_id, responder_ma_agent_id, copy_ma_agent_id))
-    if listed is not None:
+    if await agent_helpers.is_listed_helper(
+        session, tenant_id=tenant_id, agent_id=responder_ma_agent_id, helper_id=copy_ma_agent_id
+    ):
         return False
     if platform is not None and parent_channel_id is not None and thread_id is not None:
         handed = await thread_agent_bindings.get_binding(
