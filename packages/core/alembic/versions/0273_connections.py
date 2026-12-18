@@ -14,6 +14,9 @@ downgrade: destructive
 schema: contract
 """
 
+import uuid
+from datetime import datetime
+
 import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
@@ -27,15 +30,15 @@ _UUID = postgresql.UUID(as_uuid=True)
 _KINDS = "'env', 'env_file', 'mcp', 'mcp_oauth', 'repo', 'skill_repo', 'watch_credential'"
 
 
-def _now(name: str) -> sa.Column[object]:
+def _now(name: str) -> sa.Column[datetime]:
     return sa.Column(name, sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False)
 
 
-def _id() -> sa.Column[object]:
+def _id() -> sa.Column[uuid.UUID]:
     return sa.Column("id", _UUID, server_default=sa.text("gen_random_uuid()"), nullable=False)
 
 
-def _tenant(table: str) -> tuple[sa.Column[object], sa.ForeignKeyConstraint]:
+def _tenant(table: str) -> tuple[sa.Column[uuid.UUID], sa.ForeignKeyConstraint]:
     return (
         sa.Column("tenant_id", _UUID, nullable=False),
         sa.ForeignKeyConstraint(
