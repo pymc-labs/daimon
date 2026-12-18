@@ -2185,7 +2185,7 @@ async def _start_chat(
     """Open a conversation on the agent's provider, kept under the key's channel seal."""
     if recheck is not None:
         await recheck()
-    chat_caller = await _provider_chat.caller(runtime, auth)
+    chat_caller = _provider_chat.caller(auth)
     try:
         row = await _provider_chat.engine(runtime).start(
             chat_caller,

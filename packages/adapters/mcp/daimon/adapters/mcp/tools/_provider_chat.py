@@ -31,6 +31,7 @@ from daimon.core.agent_chat_turns import (
     conversation_of,
     conversation_of_scope,
     handle_of,
+    personless_caller,
 )
 from daimon.core.authz import Surface
 from daimon.core.billing import BillingConfig
@@ -40,7 +41,6 @@ from daimon.core.session_seal import origin_stamp, seal_ids_from_value
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.agent_chat_conversations import AgentChatConversationRow
-from daimon.core.stores.identity import list_platform_principals_for_account
 from daimon.core.stores.mux_state import AgentThread
 from fastmcp.exceptions import ToolError
 from mux.contracts.config import DEFAULT_BACKEND
@@ -50,10 +50,6 @@ NOT_FOUND = "conversation not found"
 READ_ONLY = (
     "This conversation runs in chat: it can be read here, not continued. "
     "Answer it in chat. Nothing was sent."
-)
-NO_PERSON = (
-    "This agent runs on another provider, and this caller has no chat account to run it as. "
-    "Nothing was started."
 )
 # Enough for any one conversation a caller pages through; older events are not listed.
 _MAX_EVENTS = 5000
@@ -91,24 +87,28 @@ async def runs_elsewhere(runtime: McpRuntime, auth: AuthIdentity, ma_agent_id: s
     return revision is not None and revision.backend != DEFAULT_BACKEND
 
 
-async def caller(runtime: McpRuntime, auth: AuthIdentity) -> ChatCaller:
-    """The caller's own account on its platform; a caller with no person behind it runs as
-    its account's chat identity and is not charged."""
-    platform, external = auth.platform, auth.platform_user_id
-    if platform is None or external is None:
-        async with runtime.session_factory() as db:
-            principals = await list_platform_principals_for_account(db, account_id=auth.account_id)
-        if not principals:
-            raise ToolError(NO_PERSON)
-        platform, external = principals[0].platform, principals[0].external_id
+def caller(auth: AuthIdentity) -> ChatCaller:
+    """The caller's own account on its platform; a caller with no person behind it (an
+    operator or internal token) runs as `personless_caller` and is not charged, as at `_admit`."""
+    # A hub admin is pin-exempt on the hub, as at `_admit`.
+    surface = Surface.HUB if hub_admin() else Surface.AGENT_CHAT
+    exempt = "mcp-internal-caller" if auth.platform_user_id is None else None
+    if auth.platform is None or auth.platform_user_id is None:
+        return personless_caller(
+            auth.tenant_id,
+            auth.account_id,
+            billing_exempt=exempt,
+            channel_id=token_channel_id(auth),
+            surface=surface,
+            role=auth.role,
+            role_ids=auth.verified_role_ids,
+        )
     return ChatCaller(
         tenant_id=auth.tenant_id,
-        platform=platform,
-        external_user_id=external,
+        platform=auth.platform,
+        external_user_id=auth.platform_user_id,
         channel_id=token_channel_id(auth),
-        # A hub admin is pin-exempt on the hub, as at `_admit`.
-        surface=Surface.HUB if hub_admin() else Surface.AGENT_CHAT,
-        billing_exempt="mcp-internal-caller" if auth.platform_user_id is None else None,
+        surface=surface,
         role=auth.role,
         role_ids=auth.verified_role_ids,
     )

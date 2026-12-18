@@ -454,6 +454,8 @@ class AdmitRequest:
     person: Standing | None = None
     # The turn is not charged (`Admission.billing_exempt`); nor are its helpers.
     billing_exempt: ExemptReason | None = None
+    # The account a caller with no person runs under (`admit(personless_account_id=...)`).
+    personless_account_id: uuid.UUID | None = None
 
 
 @dataclass
@@ -827,6 +829,7 @@ async def admit(
     dm_agent_name: str | None = None,
     own_agent_name: str | None = None,
     billing_exempt: ExemptReason | None = None,
+    personless_account_id: uuid.UUID | None = None,
     routine_thread_id: str | None = None,
     dm_no_source: bool = False,
     cold_dm: bool = False,
@@ -861,7 +864,9 @@ async def admit(
     is not the one the turn runs on (a web person linked to a platform account).
     `helper` admits a helper's turn as its agent (`admit_helper`), and
     `own_agent_name` a turn as a named agent rather than the channel's (a routine's
-    fire, an agent chat), `billing_exempt` a turn no person pays for (no spend gate), and
+    fire, an agent chat), `billing_exempt` a turn no person pays for (no spend gate),
+    `personless_account_id` the account a caller with no person behind it runs under, as
+    the principal `external_user_id` names without reading or recording one, and
     `routine_thread_id` the thread it posts to, whose kept provider it runs on.
     """
     observation = current_outcome.get() or TurnObservation(
@@ -887,6 +892,7 @@ async def admit(
                 dm_agent_name=dm_agent_name,
                 own_agent_name=own_agent_name,
                 billing_exempt=billing_exempt,
+                personless_account_id=personless_account_id,
                 routine_thread_id=routine_thread_id,
                 dm_no_source=dm_no_source,
                 cold_dm=cold_dm,
@@ -961,6 +967,7 @@ async def admit(
         relay_scoped=result.relay_scoped,
         person=result.person,
         billing_exempt=billing_exempt,
+        personless_account_id=personless_account_id,
     )
     return replace(result, observation=observation, request=request)
 
@@ -999,6 +1006,7 @@ async def admit_helper(
         principal_platform=request.principal_platform,
         public_thread=request.public_thread,
         billing_exempt=request.billing_exempt,
+        personless_account_id=request.personless_account_id,
         helper=replace(helper, relay_scoped=request.relay_scoped, person=request.person),
     )
 
@@ -1031,6 +1039,7 @@ async def admit_impl(
     dm_agent_name: str | None = None,
     own_agent_name: str | None = None,
     billing_exempt: ExemptReason | None = None,
+    personless_account_id: uuid.UUID | None = None,
     routine_thread_id: str | None = None,
     dm_no_source: bool = False,
     cold_dm: bool = False,
@@ -1074,6 +1083,7 @@ async def admit_impl(
         dm_agent_name=dm_agent_name,
         own_agent_name=own_agent_name,
         billing_exempt=billing_exempt,
+        personless_account_id=personless_account_id,
         routine_thread_id=routine_thread_id,
         dm_no_source=dm_no_source,
         cold_dm=cold_dm,
@@ -1119,6 +1129,7 @@ async def _admit_gates(
     dm_agent_name: str | None = None,
     own_agent_name: str | None = None,
     billing_exempt: ExemptReason | None = None,
+    personless_account_id: uuid.UUID | None = None,
     routine_thread_id: str | None = None,
     dm_no_source: bool = False,
     cold_dm: bool = False,
@@ -1154,12 +1165,20 @@ async def _admit_gates(
 
     # --- Identity resolution ---
     async with deps.sessionmaker() as session:
-        principal = await get_or_create_platform_principal(
-            session,
-            tenant_id=tenant_id,
-            platform=principal_platform or platform,
-            external_id=external_user_id,
+        # A caller with no person behind it has no principal of record and makes none.
+        principal = (
+            await get_or_create_platform_principal(
+                session,
+                tenant_id=tenant_id,
+                platform=principal_platform or platform,
+                external_id=external_user_id,
+            )
+            if personless_account_id is None
+            else None
         )
+        account_id = principal.account_id if principal is not None else personless_account_id
+        assert account_id is not None, "a turn runs under an account"
+        foreign = principal is not None and principal.foreign_home_id is not None
         # Only a Discord server has a mode; every other platform is `off`. One read
         # serves this admission's standing, hold and facts.
         mode: AudienceMode = (
@@ -1175,7 +1194,7 @@ async def _admit_gates(
             principal_platform=principal_platform,
             external_user_id=external_user_id,
             requester_org=requester_org,
-            foreign=principal.foreign_home_id is not None,
+            foreign=foreign,
             mode=mode,
             event_role_ids=None if standing is None else standing.event_role_ids,
             helper_person=None if helper is None else helper.person,
@@ -1191,18 +1210,19 @@ async def _admit_gates(
                 resolver=deps.membership_resolver,
                 mode=mode,
                 # The same sources, already read; a helper's standing is its asker's.
-                known=person if helper is None and principal.foreign_home_id is None else None,
+                known=person if helper is None and not foreign else None,
             )
-        client = requester_org is not RequesterOrg.HOST or principal.foreign_home_id is not None
-        await _record_requester(
-            session,
-            principal_id=principal.id,
-            account_id=principal.account_id,
-            requester_org=requester_org,
-            requester_home_id=requester_home_id,
-            role=role,
-            already_foreign=principal.foreign_home_id is not None,
-        )
+        client = requester_org is not RequesterOrg.HOST or foreign
+        if principal is not None:
+            await _record_requester(
+                session,
+                principal_id=principal.id,
+                account_id=account_id,
+                requester_org=requester_org,
+                requester_home_id=requester_home_id,
+                role=role,
+                already_foreign=foreign,
+            )
         shared = False
         source_shared = False
         audience: ChannelAudience | None = None
@@ -1247,7 +1267,7 @@ async def _admit_gates(
                 channel=channel_ref(tenant_id, platform, channel_id),
                 thread_id=slot_thread_id or "",
             ),
-            account_id=str(principal.account_id),
+            account_id=str(account_id),
         )
         if deps.backend_selection_enabled and slot_thread_id is not None and not is_dm:
             released = await release_due(deps.sessionmaker, state_store, own_slot)
@@ -1298,10 +1318,8 @@ async def _admit_gates(
         subject = replace(subject, is_admin=platform_admin and hold is None, client=client)
         # Stored authority belongs only to live platform admins. A grant affects
         # this subject, never the hub's account/transcript admin exception.
-        if role is not None and requester_org is RequesterOrg.HOST:
-            await set_role(
-                session, principal.account_id, Role.ADMIN if platform_admin else Role.USER
-            )
+        if role is not None and requester_org is RequesterOrg.HOST and principal is not None:
+            await set_role(session, account_id, Role.ADMIN if platform_admin else Role.USER)
         await session.commit()
         if (
             platform == "discord"
@@ -1327,10 +1345,10 @@ async def _admit_gates(
         mark("start_policy")
 
         if (observation := current_outcome.get()) is not None:
-            observation.account_id = principal.account_id
+            observation.account_id = account_id
 
         scope = ScopeContext(
-            account_id=principal.account_id,
+            account_id=account_id,
             tenant_id=tenant_id,
             channel_id=channel_id,
             platform=platform,
@@ -1403,7 +1421,7 @@ async def _admit_gates(
             nonlocal backend_revision, backend_revision_origin, backend_footer_profile
             assert channel is not None and provider_thread_id is not None
             thread = ThreadRef(channel=channel, thread_id=provider_thread_id)
-            slots = [Slot(thread=thread, account_id=str(principal.account_id))]
+            slots = [Slot(thread=thread, account_id=str(account_id))]
             if backend_ever_shared:
                 slots.insert(0, Slot(thread=thread))
             for slot in slots:
@@ -1459,7 +1477,7 @@ async def _admit_gates(
                     tenant_id=tenant_id,
                     platform=platform,
                     thread_id=provider_thread_id,
-                    account_id=principal.account_id,
+                    account_id=account_id,
                     at=now,
                 )
                 if previous is not None:
@@ -1481,7 +1499,7 @@ async def _admit_gates(
                 session,
                 Slot(
                     thread=ThreadRef(channel=channel, thread_id=routine_thread_id),
-                    account_id=str(principal.account_id),
+                    account_id=str(account_id),
                 ),
             )
         if (
@@ -1557,7 +1575,7 @@ async def _admit_gates(
     # agent on a keyless install. Everything else is a Managed Agents agent, which needs the key.
     record_scope = Scope(
         tenant_id=str(tenant_id),
-        account_id=str(principal.account_id),
+        account_id=str(account_id),
         principal_id=external_user_id,
         authorization_id="turn-admission",
     )
@@ -1804,7 +1822,7 @@ async def _admit_gates(
     )
     if helper is not None:
         here, owned = await _helper_reach(
-            deps, tenant_id, platform, channel_id, helper, account_id=principal.account_id
+            deps, tenant_id, platform, channel_id, helper, account_id=account_id
         )
         grant = replace(grant, helper_here=here, helper_owned=owned)
     if agent_invoker_roles(policy, grant.agent.names):
@@ -1886,7 +1904,7 @@ async def _admit_gates(
         provisional = Admission(
             is_platform_admin=platform_admin,
             effective_is_admin=effective_admin,
-            account_id=principal.account_id,
+            account_id=account_id,
             agent=agent,
             environment=environment,
             config=config.model_copy(update={"responder_ma_agent_id": agent.id}),
@@ -2272,7 +2290,7 @@ async def _admit_gates(
         # it to anyone but its own execution grant, admins included. /dm-me
         # replaces this with its execution-specific grant.
         private_dm_id=(thread_id or channel_id) if is_dm else None,
-        account_id=principal.account_id,
+        account_id=account_id,
         agent=agent,
         environment=environment,
         config=config.model_copy(update={"responder_ma_agent_id": agent.id}),
@@ -2284,7 +2302,7 @@ async def _admit_gates(
         model_override=thread_model.model_override,
         model_effort=thread_model.model_effort,
         model_fell_back=thread_model.fell_back,
-        web=await _web_links(deps, tenant_id, principal.account_id, chat_admin=effective_admin),
+        web=await _web_links(deps, tenant_id, account_id, chat_admin=effective_admin),
         **_room_rule(github_mode, None if is_dm or platform != "discord" else audience, person),
     )
     result = replace(result, features=await features_at(result))
@@ -2302,7 +2320,7 @@ async def _admit_gates(
             own_slot,
             generation=follow_generation,
             tenant_id=tenant_id,
-            account_id=principal.account_id,
+            account_id=account_id,
             now=now,
             openai_project=deps.openai_project,
         )
@@ -2313,7 +2331,7 @@ async def _admit_gates(
             state_store,
             own_slot,
             tenant_id=tenant_id,
-            account_id=principal.account_id,
+            account_id=account_id,
             now=now,
             openai_project=deps.openai_project,
         )

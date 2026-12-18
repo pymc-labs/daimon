@@ -113,7 +113,8 @@ def conversation_of_scope(thread_id: str) -> uuid.UUID | None:
 class ChatCaller:
     """Whom a conversation's turns are admitted for: the caller's own account on its
     platform, in its key's channel (None: the conversation's own scope), on `surface`
-    (the hub's for a pin-exempt admin). `billing_exempt` when no person pays."""
+    (the hub's for a pin-exempt admin). `billing_exempt` when no person pays;
+    `personless_account_id` for a caller with no person behind it (`personless_caller`)."""
 
     tenant_id: uuid.UUID
     platform: str
@@ -123,6 +124,38 @@ class ChatCaller:
     billing_exempt: ExemptReason | None = None
     role: Role | None = None
     role_ids: tuple[str, ...] = ()
+    personless_account_id: uuid.UUID | None = None
+
+
+#: The principal a caller with no person behind it runs as, kept in no record: an
+#: operator's CLI run, or an operator or internal token through MCP.
+OPERATOR_PLATFORM = "cli"
+OPERATOR = "operator"
+
+
+def personless_caller(
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    *,
+    billing_exempt: ExemptReason | None,
+    channel_id: str | None = None,
+    surface: Surface = Surface.AGENT_CHAT,
+    role: Role | None = None,
+    role_ids: tuple[str, ...] = (),
+) -> ChatCaller:
+    """A caller with no chat account: it runs as `OPERATOR` on its own account, with no
+    principal read or recorded, as it reaches a Claude agent."""
+    return ChatCaller(
+        tenant_id=tenant_id,
+        platform=OPERATOR_PLATFORM,
+        external_user_id=OPERATOR,
+        channel_id=channel_id,
+        surface=surface,
+        billing_exempt=billing_exempt,
+        role=role,
+        role_ids=role_ids,
+        personless_account_id=account_id,
+    )
 
 
 async def admit_agent_chat(
@@ -152,6 +185,7 @@ async def admit_agent_chat(
         surface=caller.surface,
         own_agent_name=agent_name,
         billing_exempt=caller.billing_exempt,
+        personless_account_id=caller.personless_account_id,
     )
     revision = admission.backend_revision
     if not is_provider_turn(admission) or revision is None:
@@ -252,6 +286,7 @@ class _Runner:
 
 
 def _caller_of(row: AgentChatConversationRow) -> ChatCaller:
+    personless = (row.platform, row.external_user_id) == (OPERATOR_PLATFORM, OPERATOR)
     return ChatCaller(
         tenant_id=row.tenant_id,
         platform=row.platform,
@@ -259,6 +294,7 @@ def _caller_of(row: AgentChatConversationRow) -> ChatCaller:
         channel_id=row.channel_id,
         surface=Surface(row.surface),
         billing_exempt=_exempt(row.billing_exempt),
+        personless_account_id=row.account_id if personless else None,
     )
 
 

@@ -63,6 +63,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from daimon.testing.factories import (  # isort: skip
+    make_account,
     make_channel_budget,
     make_ledger_entry,
     make_platform_principal,
@@ -207,6 +208,43 @@ async def test_a_turn_no_person_pays_for_skips_only_the_spend_gate(
     assert admission.billing_exempt == "mcp-internal-caller", "the exemption is admitted"
     assert admission.request is not None, "admit keeps what it was called with"
     assert admission.request.billing_exempt == "mcp-internal-caller", "a helper inherits it"
+
+
+async def test_a_caller_with_no_person_runs_under_its_own_account_and_records_none(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    tenant = await make_tenant(db_session)
+    await _tenant_config(db_session, tenant=tenant)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    router = resolved_agent_env_router(
+        ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id),
+        ma_environment(id="env_1", name="default", tenant_id=tenant.id),
+    )
+    deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
+    admission = await admit(
+        deps,
+        origin="agent_chat",
+        attended=False,
+        tenant_id=tenant.id,
+        requester_org=RequesterOrg.HOST,
+        platform="cli",
+        external_user_id="operator",
+        channel_id="chan-1",
+        now=_NOW,
+        billing_exempt="mcp-internal-caller",
+        personless_account_id=account.id,
+    )
+    assert admission.account_id == account.id, "the turn runs under the caller's own account"
+    assert admission.request is not None, "admit keeps what it was called with"
+    assert admission.request.personless_account_id == account.id, "a helper runs under it too"
+    async with db_session_factory() as s:
+        made = await s.scalar(
+            text("SELECT count(*) FROM platform_principals WHERE tenant_id = :t"), {"t": tenant.id}
+        )
+    assert made == 0, "no person record is made for a caller with no person"
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])

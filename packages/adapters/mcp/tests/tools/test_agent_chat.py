@@ -63,6 +63,7 @@ from daimon.adapters.mcp.tools.sessions import SessionEventOut
 from daimon.core import agent_chat_turns as chats
 from daimon.core import bundle_handle
 from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.agent_chat_turns import OPERATOR, OPERATOR_PLATFORM, conversation_of
 from daimon.core.authz import Subject
 from daimon.core.config import (
     AnthropicSettings,
@@ -4382,6 +4383,34 @@ async def test_a_chat_reply_brings_its_charts_as_a_claude_sessions_does(
             f"{name} carries the reply's chart as an image"
         )
     assert news.messages == ("here",), "the reply's text is unchanged without a chart store"
+
+
+async def test_a_caller_with_no_chat_account_runs_as_the_operator_as_on_claude(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime, member, _ = await _chat_world(db_session_factory, monkeypatch)
+    admitted: list[dict[str, Any]] = []
+    fake_admit = chats.admit
+
+    async def spy(deps: Any, **kwargs: Any) -> Admission:
+        admitted.append(kwargs)
+        return await fake_admit(deps, **kwargs)
+
+    monkeypatch.setattr(chats, "admit", spy)
+    token = auth_identity(
+        member.account_id, member.tenant_id, role=Role.USER, agent_id=member.agent_id
+    )
+    handle = (await _start_turn_impl(runtime, token, "hi"))["handle"]
+    engine = runtime.agent_chats
+    assert engine is not None, "the world installs an engine"
+    await engine.wait()
+    row = await engine.get(member.tenant_id, conversation_of(handle) or uuid.uuid4())
+    assert row is not None, "the conversation is kept"
+    assert (row.platform, row.external_user_id) == (OPERATOR_PLATFORM, OPERATOR)
+    assert row.billing_exempt == "mcp-internal-caller", "no person pays, as on Claude"
+    assert [(a["personless_account_id"], a["billing_exempt"]) for a in admitted] == [
+        (member.account_id, "mcp-internal-caller")
+    ], "admitted under its own account, with no person record"
 
 
 @pytest.mark.parametrize(
