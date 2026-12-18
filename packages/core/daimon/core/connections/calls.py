@@ -80,26 +80,30 @@ LISTING_LIMITS: Final = Limits(INTERACTIVE_LIMITS.max_response_bytes, 10.0)
 LISTING_RETRY_S: Final = 30.0
 
 
+#: Whose listing failed: the connection, and the person where each signs in as themselves.
+type Asker = tuple[uuid.UUID, uuid.UUID | None]
+
+
 class ListingFailures:
-    """The connections whose listing just failed because the server was down or slow, for
+    """The listings that just failed because the server was down or slow, for
     `LISTING_RETRY_S`. Kept here, not in the listing cache, which other users share."""
 
     def __init__(self, *, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
-        self._until: dict[uuid.UUID, float] = {}
+        self._until: dict[Asker, float] = {}
 
-    def recent(self, connection_id: uuid.UUID) -> bool:
-        until = self._until.get(connection_id)
+    def recent(self, asker: Asker) -> bool:
+        until = self._until.get(asker)
         if until is not None and self._clock() >= until:
-            del self._until[connection_id]
+            del self._until[asker]
             return False
         return until is not None
 
-    def note(self, connection_id: uuid.UUID) -> None:
-        self._until[connection_id] = self._clock() + LISTING_RETRY_S
+    def note(self, asker: Asker) -> None:
+        self._until[asker] = self._clock() + LISTING_RETRY_S
 
-    def clear(self, connection_id: uuid.UUID) -> None:
-        self._until.pop(connection_id, None)
+    def clear(self, asker: Asker) -> None:
+        self._until.pop(asker, None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -399,9 +403,12 @@ async def _used[T](
 # --- tools ------------------------------------------------------------------------
 
 
-async def _listed(deps: CallDeps, person: Person, reach: Reach) -> tuple[review.Listed, ...]:
+async def _listed(
+    deps: CallDeps, person: Person, reach: Reach, *, patient: bool = False
+) -> tuple[review.Listed, ...]:
     """The server's tools as listed for this person: from the cache, else asked and noted
-    for review. Raises `_Stop` where the server cannot be reached."""
+    for review. Raises `_Stop` where the server cannot be reached. A call is `patient`: it
+    waits as long as the call itself may, whatever a listing just found."""
     conn = reach.connection
     plan = await plan_upstream(deps.upstream, person, conn)
     if isinstance(plan, NeedsSignIn | Refused):
@@ -411,21 +418,23 @@ async def _listed(deps: CallDeps, person: Person, reach: Reach) -> tuple[review.
     cached = deps.tools.get(conn.tenant_id, requester, conn.url, stamp)
     if cached is not None:
         return cached
-    if deps.failed.recent(conn.id):
+    asker = (conn.id, requester)
+    if not patient and deps.failed.recent(asker):
         raise _no_answer(conn)
+    limits = INTERACTIVE_LIMITS if patient else LISTING_LIMITS
     try:
         async with AsyncExitStack() as stack:
             opened = await open_upstream(
-                deps.upstream, person, conn, stack=stack, plan=plan, limits=LISTING_LIMITS
+                deps.upstream, person, conn, stack=stack, plan=plan, limits=limits
             )
             if isinstance(opened, NeedsSignIn | Refused):
                 raise _unreached(opened)
             listed = review.one_per_name(await opened.list_tools())
     except McpCallError as err:
-        if _is_down(err):
-            deps.failed.note(conn.id)
+        if not patient and _is_down(err):
+            deps.failed.note(asker)
         raise _failure(conn, err) from err
-    deps.failed.clear(conn.id)
+    deps.failed.clear(asker)
     deps.tools.put(conn.tenant_id, requester, conn.url, stamp, listed)
     async with deps.upstream.sessions.begin() as session:
         changed = await review.note_listing(session, conn, listed)
@@ -482,7 +491,7 @@ async def call(
 
     async def work(reach: Reach) -> Result:
         conn = reach.connection
-        listed = await _listed(deps, person, reach)
+        listed = await _listed(deps, person, reach, patient=True)
         standing = review.tool_standing(reach, listed, await _tool_rows(deps, conn), tool)
         if (decision := decide_call(reach, standing)).verdict == "refuse":
             raise _Stop(decision.code, decision.text)

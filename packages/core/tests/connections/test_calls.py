@@ -577,7 +577,12 @@ async def test_a_listing_that_failed_is_not_asked_again_for_a_while_and_is_asked
     assert scene.server.methods.count("tools/list") == 1, "the second listing did not ask"
     assert limits == [10.0], "a listing waits about ten seconds"
 
+    called = await call(scene.deps, scene.adder, "docs", "search", {})
+    assert called == first and scene.server.methods.count("tools/list") == 2
+    assert limits[-1] == 60.0, "a call asks whatever a listing found, and waits as a call may"
+
     del scene.server.answers["tools/list"]
+    assert isinstance(await list_tools(scene.deps, scene.adder, reach), Refused), "still waiting"
     now = calls.LISTING_RETRY_S + 1
     assert not isinstance(await list_tools(scene.deps, scene.adder, reach), Refused)
-    assert scene.server.methods.count("tools/list") == 2, "asked again once the wait was over"
+    assert scene.server.methods.count("tools/list") == 3, "asked again once the wait was over"
