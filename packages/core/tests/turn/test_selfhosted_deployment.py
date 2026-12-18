@@ -142,12 +142,12 @@ def test_host_policy_asks_publishing_and_rule_tools():
 
 
 @pytest.mark.parametrize("server", ["reports", "daimon-mcp"])
-def test_with_tool_safety_off_no_rule_or_override_asks_so_the_harness_asks_what_claude_does(
+def test_with_tool_safety_off_no_agent_rule_asks_so_the_harness_asks_what_claude_does(
     server: str,
 ):
-    """Rules and approval overrides apply only with tool safety on, on every backend: an
-    `ask` rule decides nothing with it off, so the harness policy cannot drop one. What
-    still asks, confirmed and publish tools, pauses in the harness too."""
+    """Agent rules apply only with tool safety on, on every backend: an `ask` rule decides
+    nothing with it off, so the harness policy cannot drop one. What still asks, confirmed
+    and publish tools, pauses in the harness too."""
     from daimon.core.tool_safety import (
         CONFIRMED_DAIMON_TOOLS,
         PUBLISH_TOOLS,
