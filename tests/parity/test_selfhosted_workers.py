@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock
 import pytest
 from daimon.adapters.mcp.middleware.harness_call import HarnessCall, harness_call
 from daimon.adapters.mcp.tools import _conversation_calls
-from daimon.core.helpers import asks_copies, copies_as_workers
+from daimon.core.helpers import asks_copies, copies_as_workers, runs_workers
 from daimon.core.stores import mux_state
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.hosted_codec import SELFHOSTED
@@ -55,6 +55,24 @@ def test_a_self_roster_runs_as_helpers_or_workers_by_provider(
     copies = admission(SimpleNamespace(agents=[{"type": "self"}]))
     assert (asks_copies(copies), copies_as_workers(copies)) == (helpers, workers)
     assert not copies_as_workers(admission(None)), "off unless the agent's settings say so"
+
+
+@pytest.mark.parametrize(
+    ("grant", "runs"),
+    [
+        (SimpleNamespace(human_invocation=True, asked_by=None), True),
+        (SimpleNamespace(human_invocation=False, asked_by=None), False),
+        (SimpleNamespace(human_invocation=True, asked_by="lead"), False),
+        (None, False),
+    ],
+    ids=["a-persons-reply", "a-wake", "a-helpers-turn", "no-grant"],
+)
+def test_workers_run_only_where_helpers_would_serve(grant: object, runs: bool) -> None:
+    """Copies serve only a reply a person asked for: no routine, watch or helper's turn."""
+    agent = SimpleNamespace(id="lead", multiagent=SimpleNamespace(agents=[{"type": "self"}]))
+    revision = SimpleNamespace(profile="selfhosted.loop")
+    admitted = SimpleNamespace(backend_revision=revision, agent=agent, grant=grant)
+    assert runs_workers(cast(Admission, admitted)) is runs
 
 
 async def test_a_workers_requests_count_with_the_replys_own() -> None:

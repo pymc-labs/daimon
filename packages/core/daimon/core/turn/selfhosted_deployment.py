@@ -131,7 +131,7 @@ async def prepare_selfhosted_turn(
 
 def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedHostRuntime:
     from daimon.core.channel_backend import BackendUnsupported, check_backend
-    from daimon.core.helpers import MAX_RUNNING, copies_as_workers
+    from daimon.core.helpers import MAX_RUNNING, runs_workers
 
     revision, scope, turn = request.admission.backend_revision, request.scope, request.selfhosted
     if (
@@ -842,7 +842,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             request.admission.toolset,
         ),
         workers=Workers(max_parallel=MAX_RUNNING)
-        if copies_as_workers(request.admission) and not isolated
+        if runs_workers(request.admission) and not isolated
         else None,
         infrastructure_usd=setup.infrastructure_usd,
         spend_guard=SpendGuard(

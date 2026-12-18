@@ -312,7 +312,7 @@ async def test_a_bundle_conversations_turn_gets_no_other_skill_helper_or_mcp_cre
     [tools] = built
     others = tools["platform_skills"], tools["channel_skills"]
     assert (others == ((), [])) is isolated, "no platform, feature or place skill"
-    assert (runtime.workers is None) is isolated, "no helper workers"
+    assert runtime.workers is None, "an agent's chat turn is no person's reply: no workers"
 
     class Active:
         binding = type("Binding", (), {"id": "binding"})

@@ -49,9 +49,9 @@ Limits keep a turn bounded:
   workers of its reply instead: they count toward the reply's spend limit, and their
   approval cards show on the reply.
 
-Only a person's own message or a handoff starts a turn that may serve helpers. A
-routine, a watch or a relay turn asks none. A helper's write skips its approval card
-only when both the asking agent's and the helper's Approvals settings allow writes
+Only a person's own message or a handoff starts a turn that may serve helpers or
+workers. A routine, a watch or a relay turn asks none. A helper's write skips its
+approval card only when both the asking agent's and the helper's Approvals settings allow writes
 ([Approvals](approvals.md#approvals-per-agent)).
 
 ## Agent-to-agent requests

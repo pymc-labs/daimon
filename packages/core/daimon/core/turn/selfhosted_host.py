@@ -136,7 +136,7 @@ class SelfHostedHostRuntime(TurnRuntime):
     keys_file: str | None = field(default=None, repr=False)
     #: A watch report's turn: it may only read (`_prepare_selfhosted`).
     read_only: bool = False
-    #: The reply's workers: set when its agent runs copies of itself (`copies_as_workers`).
+    #: The reply's workers: set when its agent runs copies of itself (`runs_workers`).
     workers: Workers | None = None
     #: The agent's working repo for this reply, with a token minted for it (`_with_checkout`).
     repositories: tuple[RepositoryCheckout, ...] = ()

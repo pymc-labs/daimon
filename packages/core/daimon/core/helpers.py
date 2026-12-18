@@ -575,6 +575,18 @@ def copies_as_workers(admission: Admission) -> bool:
     return _copies_profile(admission) == WORKERS_PROFILE
 
 
+def runs_workers(admission: Admission) -> bool:
+    """Whether this reply runs its agent's copies as workers: by the rule helpers serve by,
+    only a reply a person asked for, never a wake's or a helper's own turn."""
+    grant = admission.grant
+    return (
+        copies_as_workers(admission)
+        and grant is not None
+        and grant.human_invocation
+        and grant.asked_by is None
+    )
+
+
 async def _wind_down(serving: asyncio.Task[None], desk: _Desk) -> None:
     serving.cancel()
     await asyncio.gather(serving, return_exceptions=True)
