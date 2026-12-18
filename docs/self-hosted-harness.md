@@ -168,10 +168,9 @@ These variables of the `harness` service tune it; set one in
   for Daimon's Approve card.
 - **Spend limit.** Each reply and side call is checked against the balance
   and limits before it runs. A reply stops once its bill before markup,
-  infrastructure included, passes the setup's reply limit. It is checked every
-  few seconds, so a reply can end slightly over. The setup's tool-call and time
-  limits also bound it. A [long job](long-jobs.md) has its own limit, which
-  counts model cost without infrastructure.
+  infrastructure included, passes the setup's reply limit, checked every few
+  seconds. The setup's tool-call and time limits also bound it; a
+  [long job's](long-jobs.md) own limit counts model cost only.
 - **Billing.** A request is billed what the gateway reports, capped at the
   model's price when the turn was admitted, plus the infrastructure cost; a
   free model bills only that cost. A stopped request is billed what OpenRouter
