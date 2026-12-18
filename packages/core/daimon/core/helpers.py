@@ -85,8 +85,8 @@ log = structlog.get_logger(__name__)
 MAX_RUNNING = 3
 #: Asks one turn may make, so a looping agent cannot run up the person's bill.
 MAX_ASKS = 20
-#: How often the asking turn's process looks for new asks once it has seen one, and
-#: before that: most turns ask no agent, so an idle turn reads the database less.
+#: How often the asking turn's process looks for new asks while one runs, and while
+#: none does: most turns ask no agent, so an idle turn reads the database less.
 POLL_S = 1.0
 IDLE_POLL_S = 3.0
 #: How long a stopped helper gets to end its turn before it is cancelled.
@@ -290,7 +290,6 @@ class _Desk:
         return SELF_BUDGET_SPENT if spend_over_cap(float(held), TURN_BUDGET_USD) else None
 
     async def serve(self) -> None:
-        seen = False
         while True:
             for helper_id, task in list(self.running.items()):
                 if task.done():
@@ -314,7 +313,6 @@ class _Desk:
             except Exception as error:
                 log.warning("helpers.poll_failed", err_type=type(error).__name__, exc_info=error)
                 claimed = []
-            seen = seen or bool(claimed)
             for ask in claimed:
                 lane = None
                 if ask.helper_agent_id == self.self_id:
@@ -333,7 +331,7 @@ class _Desk:
                 self.running[key] = asyncio.create_task(
                     self._answer(ask, cancel, lane), context=contextvars.Context()
                 )
-            await asyncio.sleep(POLL_S if seen else IDLE_POLL_S)
+            await asyncio.sleep(POLL_S if self.running else IDLE_POLL_S)
 
     async def stop(self) -> None:
         for events in self.stops.values():

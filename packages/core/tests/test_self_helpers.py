@@ -374,7 +374,7 @@ def test_running_copies_hold_budget_before_another_starts() -> None:
     assert desk.copies_refusal() == SELF_BUDGET_SPENT, "4 spent plus 8 held passes it"
 
 
-async def test_an_idle_desk_polls_slowly_until_it_sees_an_ask(
+async def test_a_desk_polls_fast_only_while_an_ask_runs(
     db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
@@ -410,4 +410,4 @@ async def test_an_idle_desk_polls_slowly_until_it_sees_an_ask(
         await desk.stop()
     fast = pauses.index(0.011)
     assert set(pauses[:fast]) == {0.033} and fast >= 2, "an idle turn reads every few seconds"
-    assert set(pauses[fast:]) == {0.011}, "once an ask was seen, every second"
+    assert pauses[-1] == 0.033, "and goes back to that once no ask runs"
