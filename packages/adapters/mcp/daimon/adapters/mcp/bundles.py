@@ -28,7 +28,6 @@ from datetime import UTC, datetime, timedelta
 
 import structlog
 from anthropic import AsyncAnthropic
-from anthropic.types.beta import FileMetadata
 from daimon.adapters.mcp.resource_ports import upload_bundle_file
 from daimon.core import bundle_handle
 from daimon.core.config import McpSettings
@@ -123,6 +122,8 @@ def build_bundles_route(
         # the cap must also be enforced against a running total while reading.
         digest = hashlib.sha256()
         total_bytes = 0
+        content: bytes | None = None
+        uploaded_id: str | None = None
         with tempfile.SpooledTemporaryFile(max_size=max_bytes) as spooled:
             async for chunk in request.stream():
                 total_bytes += len(chunk)
@@ -145,7 +146,7 @@ def build_bundles_route(
             else:
                 subject = access.claims.get("sub")
                 account_id = subject if isinstance(subject, str) else access.client_id or "service"
-                uploaded: FileMetadata = await upload_bundle_file(
+                uploaded = await upload_bundle_file(
                     anthropic,
                     spooled,
                     scope=resource_scope(
@@ -154,11 +155,12 @@ def build_bundles_route(
                         authorization_id="mcp-bundle",
                     ),
                 )
+                uploaded_id = uploaded.id
 
         now = datetime.now(UTC)
         delete_after = now + timedelta(days=mcp_settings.bundle_ttl_days)
         async with session_factory() as session, session.begin():
-            if kept_here:
+            if content is not None:
                 held = await conversations.put_bundle(
                     session,
                     tenant_id=tenant_id,
@@ -169,10 +171,11 @@ def build_bundles_route(
                 )
                 file_id = f"{bundle_handle.HELD_PREFIX}{held.id}"
             else:
+                assert uploaded_id is not None, "a bundle not kept here was uploaded"
                 await enqueue_pending_file_delete(
-                    session, file_id=uploaded.id, delete_after=delete_after
+                    session, file_id=uploaded_id, delete_after=delete_after
                 )
-                file_id = uploaded.id
+                file_id = uploaded_id
 
         # The handle's expiry and the uploaded object's deletion time share the
         # same horizon on purpose — a handle that outlived its object would
