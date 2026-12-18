@@ -51,8 +51,13 @@ from daimon.core.credential_requests import mcp_permission_message
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_attach import decide_mcp_connect
 from daimon.core.stores import connections as store
+from daimon.core.stores import workspace_members as members
 from daimon.core.stores.connections import ConnectionRow
-from daimon.core.stores.identity import find_platform_principal, platform_external_ids
+from daimon.core.stores.identity import (
+    find_platform_principal,
+    get_or_create_platform_principal,
+    platform_external_ids,
+)
 from daimon.core.stores.spaces import space_ids
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -60,14 +65,24 @@ from pydantic import BaseModel, Field
 
 _NOT_SET_UP = "Connections are not set up on this Daimon yet. Ask whoever runs Daimon."
 _NOT_HERE = "Connections can only be managed from Discord by a person."
-_NOBODY = "They have not used Daimon here yet. Ask them to message Daimon first."
+_UNKNOWN = "Daimon does not know that person. Check their Discord user id."
+_NOT_A_MEMBER = (
+    "That person is not a member of this workspace, so it cannot be shared with them. "
+    "Check their Discord user id, or ask them to join the workspace first."
+)
+_CODING_TOOL = "Add this address to a coding tool to use these connections there."
 _CHOOSE = "Choose who to share with."
 _CALLS_SHOWN = 30
-_SIGN_IN_HELP = (
-    ", ".join(f"{key} ({words.SIGN_IN[key]})" for key in ("none", "key", "person"))
-    + f", or, for an admin, signed ({words.SIGN_IN['signed']}) "
-    + f"or door ({words.SIGN_IN['door']})."
-)
+
+
+def sign_in_help(*, door: bool) -> str:
+    """What each sign-in kind means, for the model: the door kind only where it is set up."""
+    plain = ", ".join(f"{key} ({words.SIGN_IN[key]})" for key in ("none", "key", "person"))
+    admin = f"signed ({words.SIGN_IN['signed']})"
+    if door:
+        admin += f" or door ({words.SIGN_IN['door']})"
+    return f"{plain}, or, for an admin, {admin}."
+
 
 Handle = Annotated[
     str,
@@ -105,9 +120,16 @@ class RequestLine(BaseModel):
     asked_by: str | None
 
 
+class CodingTool(BaseModel):
+    address: str
+    say: str = _CODING_TOOL
+
+
 class ConnectionList(BaseModel):
     connections: list[ConnectionLine]
     open_requests: list[RequestLine] = []
+    signed_servers: list[str] = []
+    coding_tool: CodingTool | None = None
 
 
 class ShareLine(BaseModel):
@@ -117,6 +139,8 @@ class ShareLine(BaseModel):
 
 class ToolLine(BaseModel):
     name: str
+    description: str
+    suggested: str | None
     kind: str | None
     state: str
 
@@ -242,8 +266,10 @@ async def _targets(
     people: Sequence[str],
     everyone: bool,
     space: str | None,
+    share: bool = False,
 ) -> list[_Target]:
-    """Who a share is for: each person by Discord user id, everyone, a Space by name."""
+    """Who a share is for: each person by Discord user id, everyone, a Space by name. Sharing
+    reaches a member of the workspace who has not used Daimon yet: their principal is made."""
     found: list[_Target] = []
     async with runtime.session_factory() as session:
         for user_id in dict.fromkeys(people):
@@ -253,7 +279,15 @@ async def _targets(
                 session, tenant_id=auth.tenant_id, platform="discord", external_id=user_id
             )
             if principal is None:
-                raise ToolError(_NOBODY)
+                listed = await members.list_member_tenant_ids(
+                    session, platform_user_id=user_id, tenant_ids=[auth.tenant_id]
+                )
+                if not share or auth.tenant_id not in listed:
+                    raise ToolError(_NOT_A_MEMBER if share else _UNKNOWN)
+                principal = await get_or_create_platform_principal(
+                    session, tenant_id=auth.tenant_id, platform="discord", external_id=user_id
+                )
+                await session.commit()
             found.append(_Target(f"<@{user_id}>", "person", person_id=principal.account_id))
         if everyone:
             found.append(_Target("Everyone", "everyone"))
@@ -338,8 +372,9 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
         )
         for e in entries
     ]
+    coding_tool = None if deps.hub_address is None else CodingTool(address=deps.hub_address)
     if not actor.admin:
-        return ConnectionList(connections=lines)
+        return ConnectionList(connections=lines, coding_tool=coding_tool)
     tenant_id = actor.person.tenant_id
     asked = await inbox.open_requests(deps.upstream.sessions, tenant_id)
     async with runtime.session_factory() as session:
@@ -351,6 +386,8 @@ async def list_connections_impl(runtime: McpRuntime, auth: AuthIdentity) -> Conn
         )
     return ConnectionList(
         connections=lines,
+        signed_servers=list(views.signed_servers(deps, actor)),
+        coding_tool=coding_tool,
         open_requests=[
             RequestLine(
                 id=str(a.request.id),
@@ -397,7 +434,16 @@ async def show_connection_impl(
             None if detail.requested_changes is None else words.CHANGES[detail.requested_changes]
         ),
         shares=await _share_lines(runtime, conn.tenant_id, entry.shares),
-        tools=[ToolLine(name=t.name, kind=t.kind, state=t.state) for t in detail.tools],
+        tools=[
+            ToolLine(
+                name=t.name,
+                description=str(t.snapshot.get("description") or ""),
+                suggested=t.suggested,
+                kind=t.kind,
+                state=t.state,
+            )
+            for t in detail.tools
+        ],
         skills=[SkillLine(name=s.name, state=s.state) for s in detail.skills],
         knowledge=[name for name, _ in detail.knowledge],
         agents=list(detail.agents),
@@ -459,15 +505,16 @@ async def add_connection_impl(
     url: str | None,
     sign_in: SignIn,
     signed_server: str | None,
-) -> str:
+) -> tuple[str, ConnectionRow | None]:
+    """Add a connection: what to tell the asker, and the connection when one was made."""
     deps, actor = await _asker(runtime, auth)
     outcome = await requests.add(
         deps.changes, actor, name=name, url=url, sign_in=sign_in, signed_server=signed_server
     )
     text = _say(outcome)
     if isinstance(outcome, Done) and outcome.connection is not None:
-        text += f" Its handle is {outcome.connection.key}."
-    return text
+        return f"{text} Its handle is {outcome.connection.key}.", outcome.connection
+    return text, None
 
 
 async def change_connection_impl(
@@ -513,7 +560,9 @@ async def share_connection_impl(
 ) -> str:
     deps, actor = await _asker(runtime, auth)
     conn = (await _entry(deps, actor, connection)).connection
-    targets = await _targets(runtime, auth, people=people, everyone=everyone, space=space)
+    targets = await _targets(
+        runtime, auth, people=people, everyone=everyone, space=space, share=True
+    )
     return _said(
         [
             (
@@ -680,7 +729,9 @@ async def _agent_audience_impl(
 ) -> str:
     deps, actor = await _asker(runtime, auth)
     target = await _agent_to_edit(runtime, auth, agent, expected_ma_agent_id, origin_context_id)
-    targets = await _targets(runtime, auth, people=people, everyone=everyone, space=space)
+    targets = await _targets(
+        runtime, auth, people=people, everyone=everyone, space=space, share=share
+    )
     held: Sequence[store.ShareRow] = (
         ()
         if share
@@ -743,32 +794,6 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         """List who an agent is shared with, so they can use it from their coding tool."""
         return await list_agent_shares_impl(
             runtime, await _auth(ctx), agent, expected_ma_agent_id, origin_context_id
-        )
-
-    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
-    async def add_connection(  # pyright: ignore[reportUnusedFunction]
-        ctx: Context,
-        name: str,
-        sign_in: Annotated[SignIn, Field(description=_SIGN_IN_HELP)],
-        url: Annotated[
-            str | None,
-            Field(
-                description="The server's public https address. Leave it out for signed and door."
-            ),
-        ] = None,
-        signed_server: Annotated[
-            str | None, Field(description="For signed or door: the operator's server name.")
-        ] = None,
-    ) -> str:
-        """Add a connection. An admin shares it; anyone else adds it for their own use and
-        asks an admin to share it."""
-        return await add_connection_impl(
-            runtime,
-            await _auth(ctx),
-            name=name,
-            url=url,
-            sign_in=sign_in,
-            signed_server=signed_server,
         )
 
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]

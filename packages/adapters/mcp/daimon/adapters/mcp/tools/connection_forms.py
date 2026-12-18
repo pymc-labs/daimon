@@ -8,21 +8,27 @@ in) are the core's; the Discord press calls them again as whoever pressed.
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.mcp.tools.connections import (
     Handle,
+    OriginContext,
     _asker,  # pyright: ignore[reportPrivateUsage]
     _entry,  # pyright: ignore[reportPrivateUsage]
+    sign_in_help,
 )
+from daimon.adapters.mcp.tools.connections import add_connection_impl as add_impl
 from daimon.adapters.mcp.tools.credential_requests import (
     _REPLY_POINTS_AT_THE_FORM,  # pyright: ignore[reportPrivateUsage]
     _mint_and_post,  # pyright: ignore[reportPrivateUsage]
     _require_requestable_platform,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.adapters.mcp.tools.setup_target import refuse_helper, require_turn_origin
-from daimon.core.connections import calls, keys
+from daimon.core.connections import calls, keys, views
+from daimon.core.connections.model import SignIn
 from daimon.core.credential_requests import CredentialRequestKind
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
@@ -30,6 +36,13 @@ from daimon.core.mux_compat import retrieve_agent
 from daimon.core.stores.connections import ConnectionRow
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
+from pydantic import Field
+
+_SIGN_IN_FIELD = {door: Field(description=sign_in_help(door=door)) for door in (False, True)}
+_KEY_NEXT = (
+    "Next, ask me to set its shared key in your own conversation with me: "
+    "the key is typed into a private form."
+)
 
 
 async def _post_form(
@@ -73,13 +86,9 @@ async def _post_form(
     return _REPLY_POINTS_AT_THE_FORM
 
 
-async def set_connection_key_impl(
-    runtime: McpRuntime, auth: AuthIdentity, *, connection: str, origin_context_id: str | None
+async def _key_form(
+    runtime: McpRuntime, auth: AuthIdentity, conn: ConnectionRow, origin_context_id: str | None
 ) -> str:
-    deps, actor = await _asker(runtime, auth)
-    conn = (await _entry(deps, actor, connection)).connection
-    if (refusal := keys.key_refusal(actor, conn)) is not None:
-        raise ToolError(refusal.text)
     return await _post_form(
         runtime,
         auth,
@@ -88,6 +97,39 @@ async def set_connection_key_impl(
         purpose=f"the shared key for {conn.name}",
         origin_context_id=origin_context_id,
     )
+
+
+async def add_connection_impl(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    *,
+    name: str,
+    url: str | None,
+    sign_in: SignIn,
+    signed_server: str | None,
+    origin_context_id: str | None,
+) -> str:
+    """Add a connection. One with a shared key leads on to its key: the private form where
+    this conversation allows one, else the next step."""
+    text, conn = await add_impl(
+        runtime, auth, name=name, url=url, sign_in=sign_in, signed_server=signed_server
+    )
+    if conn is None or conn.sign_in != "key":
+        return text
+    try:
+        return f"{text} {await _key_form(runtime, auth, conn, origin_context_id)}"
+    except ToolError:
+        return f"{text} {_KEY_NEXT}"
+
+
+async def set_connection_key_impl(
+    runtime: McpRuntime, auth: AuthIdentity, *, connection: str, origin_context_id: str | None
+) -> str:
+    deps, actor = await _asker(runtime, auth)
+    conn = (await _entry(deps, actor, connection)).connection
+    if (refusal := keys.key_refusal(actor, conn)) is not None:
+        raise ToolError(refusal.text)
+    return await _key_form(runtime, auth, conn, origin_context_id)
 
 
 async def sign_in_to_connection_impl(
@@ -120,6 +162,41 @@ async def sign_in_to_connection_impl(
 
 
 def register_connection_form_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
+    door = runtime.connections is not None and views.door_offered(runtime.connections)
+
+    @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
+    async def add_connection(  # pyright: ignore[reportUnusedFunction]
+        ctx: Context,
+        name: str,
+        # A default, not `Annotated`: the help depends on this deployment, known only here.
+        sign_in: SignIn = _SIGN_IN_FIELD[door],
+        url: Annotated[
+            str | None,
+            Field(
+                description="The server's public https address. Leave it out for signed and door."
+            ),
+        ] = None,
+        signed_server: Annotated[
+            str | None,
+            Field(
+                description="For signed or door: a name from signed_servers in list_connections."
+            ),
+        ] = None,
+        origin_context_id: OriginContext = None,
+    ) -> str:
+        """Add a connection for your own use. Adding never shares it: share it next, which an
+        admin does at once and anyone else asks an admin for. A connection with a shared key
+        then asks for the key in a private form in this conversation."""
+        return await add_connection_impl(
+            runtime,
+            await _auth(ctx),
+            name=name,
+            url=url,
+            sign_in=sign_in,
+            signed_server=signed_server,
+            origin_context_id=origin_context_id,
+        )
+
     @mcp.tool(tags={"discord"})  # pyright: ignore[reportArgumentType]
     async def set_connection_key(  # pyright: ignore[reportUnusedFunction]
         ctx: Context, origin_context_id: str, connection: Handle

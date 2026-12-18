@@ -28,6 +28,7 @@ from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
+URL = "https://docs.example.com/mcp"
 
 
 @dataclass
@@ -122,3 +123,34 @@ async def test_a_connection_with_another_sign_in_gets_no_sign_in_card(scene: Sce
         await forms.sign_in_to_connection_impl(
             scene.runtime, scene.admin, connection=handle, sign_out=False, origin_context_id=None
         )
+
+
+async def test_adding_a_shared_key_connection_leads_to_its_key_form_or_the_next_step(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    posted: list[str] = []
+
+    async def post(*_args: object, conn: Any, **_kwargs: object) -> str:
+        posted.append(conn.name)
+        return "The form is below."
+
+    monkeypatch.setattr(forms, "_post_form", post)
+    kwargs: dict[str, Any] = {"url": None, "signed_server": None, "origin_context_id": "ctx"}
+    keyed = await forms.add_connection_impl(
+        scene.runtime, scene.admin, name="Docs", sign_in="key", **{**kwargs, "url": URL}
+    )
+    plain = await forms.add_connection_impl(
+        scene.runtime, scene.admin, name="Wiki", sign_in="none", **{**kwargs, "url": URL + "2"}
+    )
+
+    assert posted == ["Docs"], "only a shared key asks for a key"
+    assert keyed.endswith("The form is below.") and "private form" not in plain
+
+    async def refuse(*_args: object, **_kwargs: object) -> str:
+        raise ToolError("Ask for this in your own conversation with me.")
+
+    monkeypatch.setattr(forms, "_post_form", refuse)
+    later = await forms.add_connection_impl(
+        scene.runtime, scene.admin, name="Notes", sign_in="key", **{**kwargs, "url": URL + "3"}
+    )
+    assert "Notes is added." in later and "ask me to set its shared key" in later

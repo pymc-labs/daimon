@@ -4,7 +4,7 @@ and who may change an agent. The rules themselves are the core's and are tested 
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -13,7 +13,7 @@ import httpx
 import pytest
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, Role
 from daimon.adapters.mcp.tools import connections as tool
-from daimon.core.config import McpIdentitySettings
+from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Deps
 from daimon.core.connections.personal_route import NotYetRoute
@@ -21,6 +21,8 @@ from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT
 from daimon.core.stores import connections as store
+from daimon.core.stores import workspace_members as members
+from daimon.core.stores.identity import find_platform_principal
 from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
@@ -30,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2030, 1, 1, tzinfo=UTC)
 URL = "https://docs.example.com/mcp"
+HUB = "https://daimon.example.com/discord/mcp"
 
 
 @dataclass
@@ -184,21 +187,85 @@ async def test_an_admin_only_tool_refuses_a_member(scene: Scene) -> None:
         )
 
 
-async def test_a_person_with_no_account_is_refused(scene: Scene) -> None:
+async def test_sharing_reaches_a_member_who_has_not_used_daimon_but_no_one_else(
+    scene: Scene,
+) -> None:
     handle = await _added_by(scene, scene.admin)
-    with pytest.raises(ToolError, match="not used Daimon here yet"):
-        await tool.share_connection_impl(
-            scene.runtime,
-            scene.admin,
-            connection=handle,
-            people=("999",),
-            everyone=False,
-            space=None,
+    kwargs: dict[str, Any] = {"connection": handle, "everyone": False, "space": None}
+    with pytest.raises(ToolError, match="not a member of this workspace"):
+        await tool.share_connection_impl(scene.runtime, scene.admin, people=("999",), **kwargs)
+    async with scene.runtime.session_factory.begin() as session:
+        await members.upsert_member(
+            session, tenant_id=scene.tenant_id, platform_user_id="999", is_admin=False, now=NOW
         )
+
+    done = await tool.share_connection_impl(scene.runtime, scene.admin, people=("999",), **kwargs)
+
+    assert "Shared" in done, "a listed member is shared with before they ever message Daimon"
+    async with scene.runtime.session_factory() as session:
+        made = await find_platform_principal(
+            session, tenant_id=scene.tenant_id, platform="discord", external_id="999"
+        )
+    assert made is not None, "their principal was made for the share"
+    with pytest.raises(ToolError, match="does not know that person"):
+        await tool.unshare_connection_impl(scene.runtime, scene.admin, people=("998",), **kwargs)
     nobody = _auth(scene.tenant_id, scene.admin.account_id, "1", admin=True)
     object.__setattr__(nobody, "platform_user_id", None)
     with pytest.raises(ToolError, match="from Discord by a person"):
         await tool.list_connections_impl(scene.runtime, nobody)
+
+
+async def test_the_list_says_where_to_connect_and_which_signed_servers_an_admin_may_pick(
+    scene: Scene,
+) -> None:
+    assert (await tool.list_connections_impl(scene.runtime, scene.member)).coding_tool is None
+    scene.runtime.connections = replace(scene.runtime.connections, hub_address=HUB)
+    server = SignedIdentityServer(
+        name="data", url=URL, issuer="i", audience="a", direct_calls=True,
+        workspaces=frozenset({"discord:g-1"}),
+    )  # fmt: skip
+    upstream = replace(
+        scene.runtime.connections.upstream,
+        identity=McpIdentitySettings(servers=[server]),
+    )
+    scene.runtime.connections = replace(scene.runtime.connections, upstream=upstream)
+
+    member = await tool.list_connections_impl(scene.runtime, scene.member)
+    admin = await tool.list_connections_impl(scene.runtime, scene.admin)
+
+    assert member.coding_tool is not None and member.coding_tool.address == HUB
+    assert "coding tool" in member.coding_tool.say, "the model is given words to repeat"
+    assert (member.signed_servers, admin.signed_servers) == ([], ["data"])
+
+
+async def test_a_reviewing_admin_sees_what_each_tool_does(scene: Scene) -> None:
+    handle = await _added_by(scene, scene.admin)
+    async with scene.runtime.session_factory.begin() as session:
+        (conn,) = await store.list_connections(session, tenant_id=scene.tenant_id)
+        await store.note_tools(
+            session,
+            tenant_id=scene.tenant_id,
+            connection_id=conn.id,
+            listed=[
+                store.ToolNote(
+                    name="search",
+                    digest="d1",
+                    suggested="read",
+                    snapshot={"description": "Find a page."},
+                )
+            ],
+        )
+
+    shown = await tool.show_connection_impl(scene.runtime, scene.admin, handle)
+
+    assert [(t.name, t.description, t.suggested) for t in shown.tools] == [
+        ("search", "Find a page.", "read")
+    ]
+
+
+def test_the_door_sign_in_is_described_only_where_it_is_offered() -> None:
+    assert "Spaces" not in tool.sign_in_help(door=False)
+    assert "Spaces" in tool.sign_in_help(door=True)
 
 
 async def test_nothing_works_where_connections_are_not_set_up(scene: Scene) -> None:

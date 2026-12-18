@@ -1,7 +1,8 @@
 {
   "description": [
-    "Add a connection. An admin shares it; anyone else adds it for their own use and",
-    "asks an admin to share it."
+    "Add a connection for your own use. Adding never shares it: share it next, which an",
+    "admin does at once and anyone else asks an admin for. A connection with a shared key",
+    "then asks for the key in a private form in this conversation."
   ],
   "parameters": {
     "additionalProperties": false,
@@ -9,8 +10,20 @@
       "name": {
         "type": "string"
       },
+      "origin_context_id": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "description": "This turn's origin_context_id, so its channel counts."
+      },
       "sign_in": {
-        "description": "none (None), key (Shared key), person (Each person signs in), or, for an admin, signed (Signed by Daimon) or door (Signed by Daimon, with Spaces).",
+        "description": "none (None), key (Shared key), person (Each person signs in), or, for an admin, signed (Signed by Daimon).",
         "enum": [
           "none",
           "key",
@@ -30,7 +43,7 @@
           }
         ],
         "default": null,
-        "description": "For signed or door: the operator's server name."
+        "description": "For signed or door: a name from signed_servers in list_connections."
       },
       "url": {
         "anyOf": [
