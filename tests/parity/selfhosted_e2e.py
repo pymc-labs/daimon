@@ -18,7 +18,7 @@ import uuid
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
@@ -34,7 +34,7 @@ from daimon.core.confirmation import ConfirmationHook
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.media.files import WorkspaceFile
 from daimon.core.selfhosted_models import refresh_catalog
-from daimon.core.stores import selfhosted_catalog, tenant_ledger
+from daimon.core.stores import selfhosted_catalog, tenant_ledger, usage_events
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import SelfHostedSetupRow, TenantLedgerRow
 from daimon.core.stores.mux_state import PostgresStateStore
@@ -46,6 +46,7 @@ from daimon.core.turn.outcomes import drain_outcomes
 from daimon.core.turn.prepare import bind_session_impl
 from daimon.core.turn.run import RunOutcome, run_prepared_turn
 from daimon.core.turn.runtimes import build_channel_runtime
+from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
 from daimon.core.turn_hold import RequesterOrg
 from daimon.testing.factories import (
     make_account,
@@ -60,6 +61,7 @@ from daimon.testing.turn_fakes import (
     reseed_user_message,
 )
 from daimon.testing.turn_leg import MUX_LEG
+from daimon_harness import relay
 from daimon_harness.pi_adapter import PiModelAdapter
 from daimon_harness.pi_history import Entry, append_message
 from daimon_harness.providers import load_registry
@@ -121,9 +123,10 @@ def answer(text: str) -> list[Step]:
     ]
 
 
-def replying(text: str) -> list[Step]:
+def replying(text: str, *, stream: bool = False) -> list[Step]:
     """pi's whole run for a plain reply: the prompt, one gateway request, the answer."""
-    return [PROMPT, ASK, *answer(text), SETTLED]
+    ask = {"request": {"body": {**ASK["request"]["body"], "stream": True}}} if stream else ASK
+    return [PROMPT, ask, *answer(text), SETTLED]
 
 
 class Pi:
@@ -244,11 +247,27 @@ class E2E:
         await drain_outcomes()
         return Reply(outcome, lifecycle)
 
+    async def late_usage(self) -> None:
+        """Usage reported after a reply, billed as the scheduler bills it: the harness's
+        lookups finish, then one pass of re-reads runs."""
+        await asyncio.gather(*relay.lookups.values())
+        rereads = SelfhostedRereads(delays_s=(0.0,), take_after=timedelta(0))
+        await rereads.run(self.sessionmaker, markup=MARKUP, now=datetime.now(UTC))
+        await rereads.wait()
+
     async def ledger(self) -> list[TenantLedgerRow]:
         """The team's ledger after its opening credit."""
         async with self.sessionmaker() as db:
             rows = await tenant_ledger.list_for_tenant(db, tenant_id=self.tenant_id)
         return [row for row in rows if row.reason != "manual_credit"]
+
+    async def estimated(self) -> bool:
+        """Whether the team's spend holds an estimate."""
+        async with self.sessionmaker() as db:
+            since = datetime(2000, 1, 1, tzinfo=UTC)
+            return await usage_events.estimated_in_tenant_since(
+                db, tenant_id=self.tenant_id, since=since
+            )
 
     async def paid(self) -> Decimal:
         return -sum((row.delta_usd for row in await self.ledger()), Decimal(0))

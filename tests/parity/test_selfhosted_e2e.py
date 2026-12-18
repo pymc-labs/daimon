@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from daimon_harness import relay
 from mux.testing.fake_model_server import Usage, say
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
@@ -46,3 +47,41 @@ async def test_usage_is_settled_once_at_the_listed_price_with_the_markup(e2e: E2
     [debit] = await e2e.ledger()
     assert (debit.reason, debit.estimate) == ("turn_debit", None)
     assert -debit.delta_usd == cost(1000, 200) * MARKUP
+
+
+async def test_a_stopped_request_without_a_gateway_record_is_charged_its_estimate(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(relay, "LOOKUP_DELAYS_S", (0.0,))
+    e2e.pi.script(replying("Partly", stream=True))
+    cut = Usage(input_tokens=1000, output_tokens=200, id="gen-cut")
+    e2e.gateway.script([say("Partly", usage=cut, shape="cut_short")])
+
+    await e2e.reply("Work")
+    await e2e.late_usage()
+
+    [debit] = await e2e.ledger()
+    assert debit.reason == "turn_debit" and debit.delta_usd < 0
+    assert await e2e.estimated()
+
+
+async def test_the_gateway_record_of_a_stopped_request_is_billed_exactly_once(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(relay, "LOOKUP_DELAYS_S", (0.0,))
+    e2e.pi.script(replying("Partly", stream=True))
+    cut = Usage(input_tokens=1000, output_tokens=200, id="gen-cut")
+    e2e.gateway.script([say("Partly", usage=cut, shape="cut_short")])
+    e2e.gateway.generations["gen-cut"] = {
+        "native_tokens_prompt": 1000,
+        "native_tokens_completion": 200,
+        "total_cost": 0.004,
+    }
+
+    await e2e.reply("Work")
+    await e2e.late_usage()
+
+    [debit] = await e2e.ledger()
+    assert (debit.reason, debit.estimate) == ("turn_debit", None)
+    assert -debit.delta_usd == cost(1000, 200) * MARKUP
+    assert not await e2e.estimated()
