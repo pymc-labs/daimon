@@ -1018,11 +1018,10 @@ async def test_a_pin_reads_what_its_turn_continues(
 ):
     """A routine fire starts anew where a running conversation recorded its values: its pin,
     taken in the fire's own scope (`admit_provider_routine`), reads none of them, as the fire."""
-    from types import SimpleNamespace
-
     from daimon.core.skill_loading import recorded_identity
     from daimon.core.turn import runtime_manifest
     from daimon.core.turn.admission import counterpart_pin
+    from daimon.core.turn.errors import AdmissionDenied
 
     from .test_gemini_template_mcp import _bound
 
@@ -1030,24 +1029,26 @@ async def test_a_pin_reads_what_its_turn_continues(
     kept = recorded_identity((await _bound(request, request.admission)).native_refs)
     read = []
 
-    async def counterpart(pinning: Any) -> Any:
+    async def capture(pinning: Any, **_: Any) -> Any:
+        # The source the counterpart is built from carries the skills of what it read.
         read.append(pinning.admission.recorded_identity)
-        return SimpleNamespace(counterpart=None)
+        raise RuntimeError("read")
 
-    monkeypatch.setattr(runtime_manifest, "read_preparation_counterpart", counterpart)
+    monkeypatch.setattr(runtime_manifest, "capture_preparation_source", capture)
     # What admission reads from the thread a routine posts to.
     admission = replace(request.admission, recorded_identity=kept)
     for reuse in (False, True):
-        await counterpart_pin(
-            request.deps,
-            admission,
-            tenant_id=request.tenant_id,
-            platform=request.platform,
-            external_user_id=request.external_user_id,
-            thread_id=request.thread_id,
-            now=datetime.now(UTC),
-            reuse_existing=reuse,
-        )
+        with pytest.raises(AdmissionDenied):
+            await counterpart_pin(
+                request.deps,
+                admission,
+                tenant_id=request.tenant_id,
+                platform=request.platform,
+                external_user_id=request.external_user_id,
+                thread_id=request.thread_id,
+                now=datetime.now(UTC),
+                reuse_existing=reuse,
+            )
     assert read == [None, kept]
 
 

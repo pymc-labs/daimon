@@ -273,7 +273,8 @@ async def with_recorded(request: ProviderPreparationRequest) -> ProviderPreparat
     """`request` with what the conversation its host continues recorded
     (`Admission.recorded_identity`): its slot's binding, on the turn's own revision, provider
     and profile, in a thread or a DM alike. A new one (no reuse, a hand-over, another
-    backend) records nothing and takes the place's values. A pin reads it as its turn does."""
+    backend) records nothing and takes the place's values. An agent's turn and its pin read
+    it in `prepare_source`, once its refusals have passed."""
     from daimon.core.skill_loading import recorded_identity
     from mux.contracts.ids import ThreadRef
     from mux.state.lease import Slot
@@ -1304,11 +1305,12 @@ async def bind_session_impl(
         request, runtimes = scope_channel_runtimes(request)
 
         async def _prepare_provider() -> PreparedTurn:
-            selected = await with_recorded(request)
             if admission.backend_revision_origin == "agent":
                 from daimon.core.turn.runtime_manifest import read_preparation_counterpart
 
-                selected = await read_preparation_counterpart(selected)
+                selected = await read_preparation_counterpart(request)
+            else:
+                selected = await with_recorded(request)
             result = await prepare(selected)
             # Unattended execution must inspect actual provider tools, not the
             # source's Anthropic representation or a retained origin grant.

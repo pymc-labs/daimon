@@ -701,11 +701,7 @@ async def counterpart_pin(
     `thread_id` and `reuse_existing` are the turn's own, so both read what it continues."""
     from daimon.core.session_compat import DEFAULT_MA_CAPABILITIES
     from daimon.core.turn.ceiling import turn_deadline
-    from daimon.core.turn.prepare import (
-        ProviderPreparationRequest,
-        admitted_session_scope,
-        with_recorded,
-    )
+    from daimon.core.turn.prepare import ProviderPreparationRequest, admitted_session_scope
     from daimon.core.turn.runtime_manifest import read_preparation_counterpart
     from daimon.core.turn.runtimes import scope_channel_runtimes
 
@@ -727,7 +723,6 @@ async def counterpart_pin(
         source=source,
     )
     request, _ = scope_channel_runtimes(request)
-    request = await with_recorded(request)
     return (await read_preparation_counterpart(request)).counterpart
 
 
