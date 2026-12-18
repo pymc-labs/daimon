@@ -566,7 +566,7 @@ other version.
 `HARNESS_LOOP=pi` runs each turn in one pi process with no key and no tools of
 its own: its model requests go through the metering relay, and its tool calls
 come back to the harness gate. It serves every configured provider, with
-effort, routing presets, web search and the command limit; the other loops reach the Azure
+effort, web search and the command limit; the other loops reach the Azure
 provider only. `service.capabilities` decides what each loop lists.
 
 The Codex provider uses the Responses wire API through an authenticated

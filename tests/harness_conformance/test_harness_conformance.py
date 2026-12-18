@@ -149,7 +149,6 @@ def pi_providers(style: str) -> tuple[FakeProvider, ...]:
     """Two providers on the style under test: one that reports its cost, one that is free."""
     paid = FakeProvider(
         f"fake-{style}".replace("_", "-"),
-        routing={"fast": {"x_route": {"order": ["fast"]}}},
         web_search_tool={"type": "fake_web_search"},
     )
     return (paid, FakeProvider(f"{paid.id}-free", price="free"))
@@ -166,7 +165,6 @@ def providers_file(path: Path, fake_url: str, style: str) -> None:
             "auth": "x_api_key" if style == "messages" else "bearer",
             "price": provider.price,
             "defaults": {"supports": ["effort"]},
-            "routing": {name: dict(fragment) for name, fragment in provider.routing.items()},
             "web_search_tool": dict(provider.web_search_tool) if provider.web_search_tool else None,
         }
         for provider in pi_providers(style)

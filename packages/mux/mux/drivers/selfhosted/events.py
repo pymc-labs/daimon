@@ -659,7 +659,6 @@ class SelfHostedEvents:
                 if turn.keys_file is not None or tokens
                 else None,
                 web_search=turn.web_search and can.web_search,
-                routing=turn.routing,
                 workers=turn.workers,
                 open_events="open_events" in capabilities,
             )

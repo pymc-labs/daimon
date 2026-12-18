@@ -531,7 +531,6 @@ class PiModelAdapter:
                     upstream,
                     thread_emit(context.emit, thread_id),  # the relay runs in its own tasks
                     request.model,
-                    routing=request.routing,
                     web_search=request.web_search,
                 )
                 files = pi_files(

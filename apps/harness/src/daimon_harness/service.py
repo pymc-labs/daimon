@@ -147,7 +147,6 @@ def capabilities(loop: str, registry: ProviderRegistry) -> frozenset[str]:
         names |= {
             "cost_limit",
             "effort",
-            "routing",
             "steer",
             "web_search",
             "workers",
@@ -1541,7 +1540,7 @@ def create_app(
             except UnknownModelError:
                 raise HTTPException(status_code=422, detail="unknown_model") from None
             try:
-                check_extras(resolved.provider, request.routing, request.web_search)
+                check_extras(resolved.provider, request.web_search)
             except HarnessError as exc:
                 raise HTTPException(status_code=422, detail=exc.kind) from None
             if (

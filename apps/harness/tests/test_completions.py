@@ -25,7 +25,7 @@ from mux.testing.fake_model_server import Usage as FakeUsage
 KEY = "sk-provider-key-0123456789"
 ACCOUNT = "user_operator_account_42"
 STYLES: tuple[ApiStyle, ...] = ("chat_completions", "responses", "messages")
-ALL = frozenset({"complete", "effort", "providers", "routing"})
+ALL = frozenset({"complete", "effort", "providers"})
 
 
 def provider(style: ApiStyle = "chat_completions") -> Provider:
@@ -35,7 +35,6 @@ def provider(style: ApiStyle = "chat_completions") -> Provider:
         base_url="http://upstream.test" + ("" if style == "messages" else "/v1"),
         key_env="FAKE_KEY",
         auth="x_api_key" if style == "messages" else "bearer",
-        routing={"cheap": {"provider": {"sort": "price"}}},
     )
 
 
@@ -87,7 +86,7 @@ async def test_each_style_answers_with_one_usage_and_the_effort_in_its_own_diale
     fake.script([say("A title", usage=FakeUsage(input_tokens=12, output_tokens=3))])
     completions = store(tmp_path, httpx.ASGITransport(app=fake), style)
 
-    response = await completions.complete(request(effort="low", routing="cheap"))
+    response = await completions.complete(request(effort="low"))
 
     assert (response.state, response.text, response.refused) == ("completed", "A title", False)
     assert response.usage is not None
@@ -97,7 +96,6 @@ async def test_each_style_answers_with_one_usage_and_the_effort_in_its_own_diale
     sent = recorded.body
     assert sent["model"] == "m"
     assert sent["stream"] is False
-    assert sent["provider"] == {"sort": "price"}
     assert json.dumps(sent).count("Title this.") == 1
     match style:
         case "chat_completions":
@@ -347,14 +345,13 @@ async def test_requests_the_harness_cannot_serve_are_refused_before_a_row_exists
     )
     for refused in (
         request(effort="high"),  # needs `effort`
-        request(routing="cheap"),  # needs `routing`
         request(model="other/m"),  # no such provider
     ):
         with pytest.raises(CompleteRefused) as error:
             await completions.complete(refused)
         assert error.value.status == 422
     plain = store(tmp_path, httpx.ASGITransport(app=fake), "messages", capabilities=ALL)
-    for refused in (request(routing="nowhere"), request(effort="low", max_tokens=1000)):
+    for refused in (request(effort="low", max_tokens=1000),):
         with pytest.raises(CompleteRefused) as error:
             await plain.complete(refused)
         assert error.value.status == 422

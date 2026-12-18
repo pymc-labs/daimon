@@ -1,4 +1,4 @@
-"""Cases about what a turn can ask for: capabilities, models, cost, effort, routing and search."""
+"""Cases about what a turn can ask for: capabilities, models, cost, effort and search."""
 
 from __future__ import annotations
 
@@ -23,9 +23,9 @@ from mux.drivers.selfhosted.wire import (
 
 from ..fake_model_server import RecordedRequest, Usage, call_tool, say
 from ..fake_model_server.script import as_dict, as_list
-from .target import CaseContext, SkipCase, check
+from .target import CaseContext, check
 
-NEW_TURN_FIELDS = {"effort", "repositories", "secrets", "web_search", "routing", "workers"}
+NEW_TURN_FIELDS = {"effort", "repositories", "secrets", "web_search", "workers"}
 
 
 def refused_as_unsupported(response: httpx.Response) -> bool:
@@ -58,7 +58,6 @@ async def capabilities(ctx: CaseContext) -> None:
         "keys_file": ctx.turn_request(secrets={"keys_file": "PROBE_KEY=probe-value-1234\n"}),
         "repositories": ctx.turn_request(repositories=[repository.model_dump()]),
         "web_search": ctx.turn_request(web_search=True),
-        "routing": ctx.turn_request(routing="no-such-preset"),
         "workers": ctx.turn_request(workers={"max_parallel": 1}),
         "open_events": ctx.turn_request(open_events=True),
         "cost_limit": ctx.turn_request(max_cost_usd="1"),
@@ -214,36 +213,6 @@ async def effort(ctx: CaseContext) -> None:
         if seen["low"][0] != "anthropic_messages":
             for level, (_, value) in seen.items():
                 check(level in str(value), f"{where}: {level} sent as {value!r}")
-
-
-def contains(actual: object, expected: object) -> bool:
-    """True when ``expected`` is ``actual`` or a sub-object of it, key by key."""
-    wanted: dict[str, object] = as_dict(expected)
-    if not wanted:
-        return actual == expected
-    found: dict[str, object] = as_dict(actual)
-    return all(key in found and contains(found[key], value) for key, value in wanted.items())
-
-
-async def routing(ctx: CaseContext) -> None:
-    """A routing preset is merged into the request; one the provider lacks is refused."""
-    defined = [provider for provider in ctx.providers() if provider.routing]
-    if not defined:
-        raise SkipCase("no provider of the target defines a routing preset")
-    for provider in defined:
-        for preset, fragment in provider.routing.items():
-            where = f"{provider.id} preset {preset}"
-            start = len(ctx.model_requests())
-            ctx.script(say("plain"), say("routed"))
-            await ctx.run_turn(ctx.turn_request(model=ctx.qualified(provider)))
-            await ctx.run_turn(ctx.turn_request(model=ctx.qualified(provider), routing=preset))
-            plain, routed = ctx.model_requests()[start : start + 2]
-            check(not contains(plain.body, fragment), f"{where}: merged without being asked")
-            check(contains(routed.body, fragment), f"{where}: the fake did not see {fragment}")
-        refused = await ctx.client.submit(
-            ctx.turn_request(model=ctx.qualified(provider), routing="no-such-preset")
-        )
-        check(refused.status_code == 422, f"{provider.id}: unknown preset {refused.status_code}")
 
 
 async def web_search(ctx: CaseContext) -> None:

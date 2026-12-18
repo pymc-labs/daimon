@@ -399,7 +399,6 @@ class TurnRequest(WireModel):
     )
     secrets: TurnSecrets | None = Field(default=None, repr=False, exclude_if=not_set)
     web_search: bool = Field(default=False, exclude_if=lambda v: not v)
-    routing: str | None = Field(default=None, pattern=r"^[a-z0-9-]{1,64}$", exclude_if=not_set)
     workers: Workers | None = Field(default=None, exclude_if=not_set)
     open_events: bool = Field(default=False, exclude_if=lambda v: not v)
 
@@ -503,7 +502,6 @@ CAPABILITIES = (
     "open_events",
     "providers",
     "repositories",
-    "routing",
     "search_tools",
     "steer",
     "web_search",
@@ -808,7 +806,6 @@ class CompleteRequest(WireModel):
     prompt: str
     max_tokens: int = Field(gt=0, le=32768)
     effort: Literal["none", "low", "medium", "high"] = "none"
-    routing: str | None = Field(default=None, pattern=r"^[a-z0-9-]{1,64}$")
 
 
 class CompleteResponse(ResponseModel):
@@ -833,8 +830,6 @@ def required_capabilities(request: TurnRequest | SteerRequest | CompleteRequest)
             needed.add("complete")
             if request.effort != "none":
                 needed.add("effort")
-            if request.routing is not None:
-                needed.add("routing")
         case TurnRequest():
             if request.effort is not None:
                 needed.add("effort")
@@ -844,8 +839,6 @@ def required_capabilities(request: TurnRequest | SteerRequest | CompleteRequest)
                 needed.add("keys_file")
             if request.web_search:
                 needed.add("web_search")
-            if request.routing is not None:
-                needed.add("routing")
             if request.workers is not None or "delegate" in request.tool_policy:
                 needed.add("workers")
             if request.open_events:

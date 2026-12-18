@@ -47,7 +47,6 @@ FULL = {
         "repository_tokens": {"https://git.example.com/o/n.git": "token"},
     },
     "web_search": True,
-    "routing": "cheap",
     "workers": {"max_parallel": 2},
     "open_events": True,
 }
@@ -87,7 +86,6 @@ def test_full_request_round_trips_and_needs_every_request_capability() -> None:
         "repositories",
         "keys_file",
         "web_search",
-        "routing",
         "open_events",
     }
     assert "token" not in repr(request), "secrets stay out of tracebacks and logs"
@@ -139,7 +137,6 @@ def test_steer_and_complete_requests_name_their_capabilities() -> None:
         {"limits": {**BASE["limits"], "command_s": 0}},
         {"limits": {**BASE["limits"], "command_s": "inf"}},
         {"workers": {"max_parallel": 9}},
-        {"routing": "Not Valid"},
         {"effort": "max"},
         {"input": [{**FILE, "filename": ".hidden"}]},
         {"input": [{**FILE, "filename": "a/b"}]},

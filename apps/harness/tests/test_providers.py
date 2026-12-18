@@ -26,7 +26,6 @@ price = "free"
 defaults = { context_window = 8192, input = ["text"], supports = ["tools"] }
 [[provider]]
 id = "openrouter"
-routing = { zdr = { provider = { zdr = true } } }
 [[provider]]
 id = "acme"
 api = "responses"
@@ -55,7 +54,6 @@ def test_file_adds_and_overrides_providers(tmp_path: Path) -> None:
     openrouter = registry.providers["openrouter"]
     assert openrouter.base_url == "https://openrouter.ai/api/v1", "an override keeps preset keys"
     assert openrouter.price == "reported"
-    assert openrouter.routing["zdr"] == {"provider": {"zdr": True}}
     local = registry.providers["local"]
     assert local.key_env is None and local.defaults.context_window == 8192
     (acme_large,) = registry.providers["acme"].models

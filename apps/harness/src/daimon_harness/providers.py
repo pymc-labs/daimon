@@ -86,9 +86,6 @@ class Provider:
     price: PriceSource = "table"
     models: Literal["discover"] | tuple[ModelEntry, ...] = "discover"
     defaults: ModelFields = ModelFields()
-    routing: Mapping[str, Mapping[str, JsonValue]] = field(
-        default_factory=dict[str, Mapping[str, JsonValue]]
-    )
     web_search_tool: Mapping[str, JsonValue] | None = None  # appended to `tools` by the relay
     web_search_price: str | None = None  # USD per search for a model that lists none
     # The path under `base_url` that answers `GET ?id=<generation id>` with what a request
@@ -161,7 +158,6 @@ class FileProvider(BaseModel):
     models: Literal["discover"] | None = None
     model: list[ListedModel] | None = None
     defaults: ModelFields | None = None
-    routing: dict[str, dict[str, JsonValue]] | None = None
     web_search_tool: dict[str, JsonValue] | None = None
     web_search_price: str | None = None
 

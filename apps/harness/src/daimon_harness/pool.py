@@ -228,7 +228,6 @@ def derived_provider(provider: Provider, models: list[ModelEntry], key: str) -> 
         "price": provider.price,
         "model": listed,
         "defaults": provider.defaults.model_dump(mode="json", exclude_none=True),
-        "routing": {name: dict(fragment) for name, fragment in provider.routing.items()},
         "web_search_tool": dict(provider.web_search_tool) if provider.web_search_tool else None,
         "web_search_price": provider.web_search_price,
     }
@@ -420,12 +419,11 @@ class Pool:
         path.with_suffix(".tmp").replace(path)
 
     def name_turn(self, key: str, body: bytes) -> None:
-        """Record the model a turn names, with its routing fragment's fallback `models`, and
-        how long it may keep the container busy: queued after the turns before it, its deadline
-        and `BUSY_GRACE_S` for the end of the turn."""
+        """Record the model a turn names and how long it may keep the container busy: queued
+        after the turns before it, its deadline and `BUSY_GRACE_S` for the end of the turn."""
         conversation = self.conversation(key)
         turn = parse(body) or {}
-        model, routing, limits = turn.get("model"), turn.get("routing"), turn.get("limits")
+        model, limits = turn.get("model"), turn.get("limits")
         deadline = (
             cast(Mapping[str, object], limits).get("deadline_s")
             if isinstance(limits, dict)
@@ -439,16 +437,7 @@ class Pool:
             resolved = self.registry.resolve(model) if isinstance(model, str) else None
         except UnknownModelError:
             resolved = None  # the container refuses the turn
-        models: set[str] = set()
-        if resolved is not None:
-            fragment: Mapping[str, JsonValue] = {}
-            if isinstance(routing, str):
-                fragment = resolved.provider.routing.get(routing, {})
-            fallbacks = fragment.get("models")
-            listed: list[JsonValue] = fallbacks if isinstance(fallbacks, list) else []
-            models = {resolved.qualified_id} | {
-                f"{resolved.provider.id}/{m}" for m in listed if isinstance(m, str)
-            }
+        models = set() if resolved is None else {resolved.qualified_id}
         self.name(conversation, models, busy_until=busy_until)
 
     def connect(self, conversation: Conversation, nonce: str) -> None:

@@ -348,7 +348,6 @@ def providers() -> tuple[FakeProvider, ...]:
     return (
         FakeProvider(
             "fake-chat",
-            routing={"fast": {"x_route": {"order": ["fast"]}}},
             web_search_tool={"type": "fake_web_search"},
         ),
         FakeProvider("fake-chat-free", price="free"),
@@ -365,7 +364,6 @@ def write_files() -> None:
             "auth": "bearer",
             "price": provider.price,
             "defaults": {"supports": ["effort"]},
-            "routing": {name: dict(part) for name, part in provider.routing.items()},
             "web_search_tool": dict(provider.web_search_tool) if provider.web_search_tool else None,
         }
         for provider in providers()

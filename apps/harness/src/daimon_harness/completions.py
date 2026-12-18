@@ -31,7 +31,7 @@ from pydantic import JsonValue
 from .errors import HarnessError
 from .journal import connect
 from .providers import Provider, ProviderRegistry, UnknownModelError
-from .relay import Emit, check_extras, fields, forward, parse, text
+from .relay import Emit, fields, forward, parse, text
 
 logger = logging.getLogger("daimon_harness.completions")
 
@@ -204,11 +204,8 @@ class Completions:
                 return known
         try:
             resolved = self.registry.resolve(request.model)
-            check_extras(resolved.provider, request.routing, False)
         except UnknownModelError:
             raise CompleteRefused(422, "unknown_model") from None
-        except HarnessError:
-            raise CompleteRefused(422, "unsupported_field") from None
         body = json.dumps(request_body(resolved.provider, resolved.upstream_id, request)).encode()
         # Written before any model I/O, and not awaited between the check above and here.
         self.prune()
@@ -250,7 +247,6 @@ class Completions:
             body,
             emitter,
             headers=headers,
-            routing=request.routing,
         ) as reply:
             answer = b"".join([chunk async for chunk in reply.chunks()])
             if reply.refused:

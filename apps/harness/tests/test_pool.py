@@ -688,14 +688,10 @@ async def test_a_container_asks_only_for_what_its_conversations_requests_named(
     await restarted.catalog.close()
 
 
-async def test_a_turns_routing_fallbacks_are_named_with_its_model(
-    setup: Setup, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    local = replace(setup.registry.providers["local"], routing={"cheap": {"models": ["spare"]}})
-    monkeypatch.setitem(setup.registry.providers, "local", local)
-    for body in ({"model": "local/tiny", "routing": "cheap"}, {"model": "absent/x"}, "[]"):
+async def test_a_turn_names_only_a_model_the_registry_resolves(setup: Setup) -> None:
+    for body in ({"model": "local/tiny"}, {"model": "absent/x"}, "[]"):
         setup.pool.name_turn(KEY, json.dumps(body).encode())
-    assert setup.pool.named(setup.pool.conversation(KEY)).models == {"local/tiny", "local/spare"}
+    assert setup.pool.named(setup.pool.conversation(KEY)).models == {"local/tiny"}
 
 
 async def test_a_conversation_holds_a_bounded_number_of_model_requests(setup: Setup) -> None:
