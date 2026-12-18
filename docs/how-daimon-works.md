@@ -67,7 +67,7 @@ follows, a connected server or a channel. Admins and owners attach them to an ag
 a channel can add its own.
 
 See [Defaults](defaults.md#skills), [GitHub](github.md) and
-[MCP servers](mcp-servers.md#add-a-skill-a-server-serves).
+[MCP skills](mcp-skills.md#add-a-skill-a-server-serves).
 
 ## Memory
 
