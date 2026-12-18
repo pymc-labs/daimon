@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Awaitable, Callable, Collection
-from functools import partial
 from pathlib import Path
 
 import structlog
@@ -454,13 +453,7 @@ async def _reconcile_core(
         }
         if not skip_agents:
             await _run_sweep(
-                report,
-                partial(sweep_removed_agents, sessions=session_factory),
-                "agent",
-                client,
-                present_agents,
-                tenant_id,
-                dry_run,
+                report, sweep_removed_agents, "agent", client, present_agents, tenant_id, dry_run
             )
         await _run_sweep(
             report,

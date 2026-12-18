@@ -42,7 +42,7 @@ from daimon.core.routine_sandbox import clear_agent_opt_ins
 from daimon.core.skills.add import add_agent_skill
 from daimon.core.skills.ingest import SkillIngestError, bundle_from_files, retained_archive_files
 from daimon.core.specs import merge_default_agent_toolset
-from daimon.core.stores import thread_models, write_proofs
+from daimon.core.stores import thread_models
 from daimon.core.stores.agent_rekey import open_agent_work, rekey_agent
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
@@ -181,7 +181,6 @@ async def convert_agent_to_daimon(
     _log.info(
         "agent.converted", name=name, source_id=source.id, agent_id=created.id, provider=target
     )
-    await write_proofs.retire_agent_best_effort(sessionmaker, tenant=tenant_id, agent_id=source.id)
     return ConvertedAgent(created, dropped, copied, kept)
 
 
@@ -255,9 +254,6 @@ async def convert_agent_to_anthropic(
         source_id=record.ref.id,
         agent_id=created.id,
         provider=DEFAULT_BACKEND,
-    )
-    await write_proofs.retire_agent_best_effort(
-        sessionmaker, tenant=tenant_id, agent_id=record.ref.id
     )
     return ConvertedAgent(created, dropped, copied)
 

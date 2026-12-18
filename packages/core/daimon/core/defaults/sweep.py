@@ -36,7 +36,7 @@ from daimon.core.errors import DefaultsError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent, archive_environment
 from daimon.core.skills.attachments import delete_skill_unless_attached
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 _log = structlog.get_logger(__name__)
 
@@ -58,10 +58,7 @@ async def sweep_removed_agents(
     present_names: set[str],
     tenant_id: uuid.UUID,
     dry_run: bool,
-    sessions: async_sessionmaker[AsyncSession] | None = None,
 ) -> list[ResourceOutcome]:
-    from daimon.core.stores import write_proofs
-
     all_agents = await list_agents_by_tenant(client, tenant_id=tenant_id)
     outcomes: list[ResourceOutcome] = []
     for ag in all_agents:
@@ -77,12 +74,6 @@ async def sweep_removed_agents(
             )
             continue
         await archive_agent(client, ag.id, scope=resource_scope(tenant_id=str(tenant_id)))
-        if sessions is not None:
-            await write_proofs.retire_agent_best_effort(
-                sessions,
-                tenant=tenant_id,
-                agent_id=ag.id,
-            )
         outcomes.append(
             ResourceOutcome(kind="agent", name=name, action=Action.ARCHIVED, anthropic_id=ag.id)
         )

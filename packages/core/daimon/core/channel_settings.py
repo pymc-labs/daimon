@@ -514,13 +514,7 @@ async def retire_channel_copy(
     The copy must have been made for `channel_id`; another channel's copy is refused.
     """
     await require_channel_admin(sessionmaker, actor, channel_id)
-
-    async def audit_archive() -> None:
-        async with sessionmaker.begin() as session:
-            await _record(session, actor, platform, channel_id, "channel_copy", name, None)
-            await after_write(session, actor, True)
-
-    return await archive_channel_copy(
+    archived = await archive_channel_copy(
         client,
         sessionmaker,
         tenant_id=actor.tenant_id,
@@ -529,8 +523,11 @@ async def retire_channel_copy(
         subject=actor.subject,
         default=default,
         expected_ma_agent_id=expected_ma_agent_id,
-        after_archive=audit_archive,
     )
+    async with sessionmaker.begin() as session:
+        await _record(session, actor, platform, channel_id, "channel_copy", name, None)
+        await after_write(session, actor, True)
+    return archived
 
 
 # ---------- Workspace default agent ----------

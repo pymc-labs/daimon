@@ -61,7 +61,6 @@ from daimon.core.permissions import (
     with_channel_rule,
 )
 from daimon.core.scope import ChannelConfigRow, ChannelScopeRef, DeploymentDefault, pick_agent
-from daimon.core.stores import write_proofs
 from daimon.core.stores.access_policy import (
     load_access_policy,
     lock_access_policy,
@@ -708,9 +707,6 @@ async def _archive_unused_copy(
                 agent_id,
                 scope=resource_scope(tenant_id=str(tenant_id)),
                 records=sessionmaker,
-            )
-            await write_proofs.retire_agent_best_effort(
-                sessionmaker, tenant=tenant_id, agent_id=agent_id
             )
         else:
             made = await resource_host.find(name)

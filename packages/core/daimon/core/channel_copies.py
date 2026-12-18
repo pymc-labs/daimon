@@ -11,8 +11,7 @@ with it. The channel keeps its rule, so nothing answers there after.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import AsyncExitStack
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -33,7 +32,6 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent
 from daimon.core.permissions import SEALED_REFUSAL, without_agent_rules
 from daimon.core.scope import ChannelConfigRow, DeploymentDefault, TenantConfigRow
-from daimon.core.stores import write_proofs
 from daimon.core.stores.access_policy import (
     load_access_policy,
     lock_access_policy,
@@ -152,7 +150,6 @@ async def archive_channel_copy(
     subject: Subject,
     default: DeploymentDefault,
     expected_ma_agent_id: str | None = None,
-    after_archive: Callable[[], Awaitable[None]] | None = None,
 ) -> ArchivedCopy:
     """Archive `name`; raise `ChannelCopyArchiveRefused` unless it may go.
 
@@ -168,61 +165,52 @@ async def archive_channel_copy(
         expected_ma_agent_id=expected_ma_agent_id,
     )
     names = {n for n in agent_pin_names(agent.name, agent.metadata) if n}
-    async with AsyncExitStack() as retirement:
-        async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
-            await lock_access_policy(session, tenant_id=tenant_id)
-            policy = await load_access_policy(session, tenant_id=tenant_id)
-            decision = authorize(
-                policy,
-                subject=subject,
-                action=Action.ARCHIVE_CHANNEL_COPY,
-                agent=AgentRef.of(name, *names),
+    async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
+        await lock_access_policy(session, tenant_id=tenant_id)
+        policy = await load_access_policy(session, tenant_id=tenant_id)
+        decision = authorize(
+            policy,
+            subject=subject,
+            action=Action.ARCHIVE_CHANNEL_COPY,
+            agent=AgentRef.of(name, *names),
+        )
+        if not decision:
+            raise ChannelCopyArchiveRefused(
+                "sealed_channel" if decision.reason == "sealed_channel" else "admin_required"
             )
-            if not decision:
-                raise ChannelCopyArchiveRefused(
-                    "sealed_channel" if decision.reason == "sealed_channel" else "admin_required"
-                )
-            tenant, channels = await list_propagations_for_tenant(session, tenant_id=tenant_id)
-            refusal = archive_refusal(
-                name=name,
-                metadata=agent.metadata,
-                policy=policy,
-                tenant=tenant,
-                channels=channels,
-                default=default,
-                closing_channel_id=closing_channel_id,
-            )
-            if refusal is not None:
-                raise ChannelCopyArchiveRefused(refusal)
-            await archive_agent(
-                client,
-                agent.id,
-                scope=resource_scope(tenant_id=str(tenant_id)),
-                records=sessionmaker,
-            )
-            await retirement.enter_async_context(
-                write_proofs.retire_agent_after(sessionmaker, tenant=tenant_id, agent_id=agent.id)
-            )
-            updated = without_agent_rules(policy, names)
-            if updated != policy:
-                await set_access_policy(session, tenant_id=tenant_id, policy=updated)
-            for each in names:
-                await clear_agent_references(session, tenant_id=tenant_id, agent_name=each)
-        try:
-            await archive_memory_store_for_agent(
-                client,
-                sessionmaker,
-                tenant_id=tenant_id,
-                agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id),
-            )
-        except anthropic.APIError as error:
-            # The agent is archived already; its store is an audit trail, kept.
-            _log.warning(
-                "channel_copy.memory_store_archive_failed",
-                tenant_id=str(tenant_id),
-                agent=name,
-                causes=backend_refusal_causes(error),
-            )
-        if after_archive is not None:
-            await after_archive()
+        tenant, channels = await list_propagations_for_tenant(session, tenant_id=tenant_id)
+        refusal = archive_refusal(
+            name=name,
+            metadata=agent.metadata,
+            policy=policy,
+            tenant=tenant,
+            channels=channels,
+            default=default,
+            closing_channel_id=closing_channel_id,
+        )
+        if refusal is not None:
+            raise ChannelCopyArchiveRefused(refusal)
+        await archive_agent(
+            client, agent.id, scope=resource_scope(tenant_id=str(tenant_id)), records=sessionmaker
+        )
+        updated = without_agent_rules(policy, names)
+        if updated != policy:
+            await set_access_policy(session, tenant_id=tenant_id, policy=updated)
+        for each in names:
+            await clear_agent_references(session, tenant_id=tenant_id, agent_name=each)
+    try:
+        await archive_memory_store_for_agent(
+            client,
+            sessionmaker,
+            tenant_id=tenant_id,
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id),
+        )
+    except anthropic.APIError as error:
+        # The agent is archived already; its store is an audit trail, kept.
+        _log.warning(
+            "channel_copy.memory_store_archive_failed",
+            tenant_id=str(tenant_id),
+            agent=name,
+            causes=backend_refusal_causes(error),
+        )
     return ArchivedCopy(name=name, agent_id=agent.id, closed_channel_id=closing_channel_id)

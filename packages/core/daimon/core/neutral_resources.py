@@ -36,7 +36,6 @@ from daimon.core.skills.service import (
     add_skill,
     refuse_shared_skill,
 )
-from daimon.core.stores import write_proofs
 from daimon.core.stores.neutral_catalog import (
     AgentRevision,
     CatalogConflict,
@@ -499,14 +498,9 @@ class NeutralResourceHost:
             row.agent.model_copy(update={"lifecycle": "deleted"}),
             expected_revision=row.local_revision,
         )
-        try:
-            await self.backend.agents.delete(
-                self.scope, row.agent.ref, key=self.operation_key + ":retire:" + catalog_id
-            )
-        finally:
-            await write_proofs.retire_agent_best_effort(
-                self.sessions, tenant=uuid.UUID(self.scope.tenant_id), agent_id=row.agent.ref.id
-            )
+        await self.backend.agents.delete(
+            self.scope, row.agent.ref, key=self.operation_key + ":retire:" + catalog_id
+        )
 
 
 class _NeutralSkillAddHost:

@@ -236,14 +236,6 @@ async def reconcile_agent(
                 duplicate_id=dup.id,
             )
             await archive_agent(client, dup.id, scope=resource_scope(tenant_id=str(tenant_id)))
-            if sessions is not None:
-                from daimon.core.stores import write_proofs
-
-                await write_proofs.retire_agent_best_effort(
-                    sessions,
-                    tenant=tenant_id,
-                    agent_id=dup.id,
-                )
     # The safety preamble always, then the guidance unless it is Off or the agent is
     # isolated (no vault, no mounted env: the guidance would be wrong). Applied before
     # the hash, so a changed `guidance` updates the agent once, then stabilises.

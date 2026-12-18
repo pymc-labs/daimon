@@ -28,7 +28,6 @@ from daimon.core.errors import DaimonError
 from daimon.core.github_repo_auth import normalize_owner_repo
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import TenantScopeRef
-from daimon.core.stores import access_policy
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
@@ -43,7 +42,7 @@ from mux.testing.drivers.anthropic.ma import (
     make_fake_ma_handler,
     make_fake_memory_store_handler,
 )
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -139,10 +138,7 @@ def _agent_dict(
     ).model_dump(mode="json")
 
 
-@pytest.mark.parametrize("busy", [False, True], ids=["available", "retirement-busy"])
-async def test_delete_agent_archives_memory_store(
-    db_session, db_session_factory, db_committing_engine, monkeypatch, busy: bool
-) -> None:
+async def test_delete_agent_archives_memory_store(db_session, db_session_factory) -> None:
     tenant = await make_tenant(db_session, platform="slack", workspace_id="T_DELETE_MEM")
     mem_state = FakeMemoryStoreState()
     client = build_fake_anthropic(
@@ -172,14 +168,7 @@ async def test_delete_agent_archives_memory_store(
     runtime.anthropic = client
     runtime.sessionmaker = db_session_factory
 
-    if busy:
-        async with async_sessionmaker(db_committing_engine).begin() as holder:
-            await access_policy.lock_policy_writes_exclusive(holder, tenant_id=tenant.id)
-            monkeypatch.setattr(access_policy, "POLICY_WRITE_TIMEOUT_S", 0.02)
-            with pytest.raises(access_policy.PolicyBusyError):
-                await write_mod.delete_agent(runtime, tenant_id=tenant.id, name="doomed")
-    else:
-        await write_mod.delete_agent(runtime, tenant_id=tenant.id, name="doomed")
+    await write_mod.delete_agent(runtime, tenant_id=tenant.id, name="doomed")
 
     assert mem_state.stores[store.id]["archived_at"] is not None
     async with db_session_factory() as s:

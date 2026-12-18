@@ -56,7 +56,6 @@ from daimon.core.errors import AgentNameReserved, DaimonError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent
 from daimon.core.reader_agent import refuse_reader_name
-from daimon.core.stores import write_proofs
 from daimon.core.stores.agent_avatars import normalize_agent_name
 from daimon.core.stores.agent_rename import (
     agent_name_collisions,
@@ -281,7 +280,7 @@ async def rename_user_agent(
             await _move_back(client, done, tenant_id=tenant_id)
             raise
     _log.info("agents.renamed", tenant_id=str(tenant_id), old=old, new=new, agent_id=plan.agent.id)
-    unarchived = await _archive_retired(client, session_factory, plan)
+    unarchived = await _archive_retired(client, plan)
     return AgentRenameResult(plan, tuple(unarchived))
 
 
@@ -299,9 +298,7 @@ async def _move_back(
             _log.exception("agents.rename_undo_failed", agent_id=agent.id, name=dst, restore=src)
 
 
-async def _archive_retired(
-    client: AsyncAnthropic, sessions: async_sessionmaker[AsyncSession], plan: AgentRenamePlan
-) -> list[str]:
+async def _archive_retired(client: AsyncAnthropic, plan: AgentRenamePlan) -> list[str]:
     failed: list[str] = []
     for agent in plan.seeded:
         try:
@@ -311,10 +308,4 @@ async def _archive_retired(
         except Exception:
             _log.exception("agents.retired_archive_failed", agent_id=agent.id)
             failed.append(agent.id)
-        else:
-            await write_proofs.retire_agent_best_effort(
-                sessions,
-                tenant=plan.tenant_id,
-                agent_id=agent.id,
-            )
     return failed

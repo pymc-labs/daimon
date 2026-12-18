@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import uuid
 from collections.abc import Sequence
-from functools import partial
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core import agent_ownership
@@ -155,21 +154,19 @@ async def archive(
     if refusal is not None:
         raise AgentEditError(refusal, kind="forbidden")
     await archive_agent(deps.client, agent.id, scope=actor.scope(), records=deps.session_factory)
-    await forget_archived_agent(
-        deps.session_factory,
+    await archive_memory_store_best_effort(
+        anthropic=deps.client,
+        sessionmaker=deps.session_factory,
         tenant_id=actor.tenant_id,
-        name=name,
-        agent=agent,
-        archive_memory=partial(
-            archive_memory_store_best_effort,
-            anthropic=deps.client,
-            sessionmaker=deps.session_factory,
-            tenant_id=actor.tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=actor.tenant_id, ma_agent_id=agent.id),
-            log_context={"tenant_id": str(actor.tenant_id), "agent_name": name},
-        ),
-        audited=audited,
+        agent_id=derive_agent_uuid(tenant_id=actor.tenant_id, ma_agent_id=agent.id),
+        log_context={"tenant_id": str(actor.tenant_id), "agent_name": name},
     )
+    await forget_archived_agent(
+        deps.session_factory, tenant_id=actor.tenant_id, name=name, agent=agent
+    )
+    if audited is not None:
+        async with deps.session_factory() as session, session.begin():
+            await audited(session, name)
     return name
 
 

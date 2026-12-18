@@ -79,7 +79,6 @@ from daimon.core.reader_agent import refuse_reader_name_in_tenant
 from daimon.core.rule_views import binding_refusal, clear_refusal, render_binding_refusal
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault
 from daimon.core.specs import AgentSpec, merge_default_agent_toolset
-from daimon.core.stores import write_proofs
 from daimon.core.stores.access_policy import load_access_policy, lock_access_policy
 from daimon.core.stores.channel_changes import write_channel_default
 from daimon.core.stores.scoped_config_read import get_scope
@@ -943,9 +942,6 @@ async def discard_created(deps: AgentEditDeps, actor: AgentActor, ma_agent_id: s
     try:
         await archive_agent(
             deps.client, ma_agent_id, scope=actor.scope(), records=deps.session_factory
-        )
-        await write_proofs.retire_agent_best_effort(
-            deps.session_factory, tenant=actor.tenant_id, agent_id=ma_agent_id
         )
     except Exception as exc:  # boundary: the caller reports the original failure either way
         log.error(

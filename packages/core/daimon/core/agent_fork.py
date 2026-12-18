@@ -71,7 +71,6 @@ from daimon.core.stores import (
     agent_owners,
     agent_tool_rules,
     thread_agent_bindings,
-    write_proofs,
 )
 from daimon.core.stores.access_policy import AccessPolicyUnreadable, load_access_policy
 from daimon.core.stores.domain import UserSkillRow
@@ -458,9 +457,6 @@ async def _copy_rules_or_remove(
                 copy_id,
                 scope=resource_scope(tenant_id=str(tenant_id)),
                 records=sessionmaker,
-            )
-            await write_proofs.retire_agent_best_effort(
-                sessionmaker, tenant=tenant_id, agent_id=copy_id
             )
         except Exception as archive_exc:
             _log.error(

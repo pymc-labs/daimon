@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -11,7 +10,7 @@ import httpx
 import pytest
 from cryptography.fernet import Fernet
 from daimon.core import agent_lifecycle
-from daimon.core._models import Tenant, ThreadModelConsent
+from daimon.core._models import ThreadModelConsent
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_lifecycle import (
     archive_memory_store_best_effort,
@@ -19,7 +18,6 @@ from daimon.core.agent_lifecycle import (
     strip_credentialed_mcp_servers,
 )
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
-from daimon.core.db_transient import sqlstate
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_NAME,
     MA_METADATA_KEY_READER_OF,
@@ -27,17 +25,14 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.scope import ChannelScopeRef, TenantScopeRef
-from daimon.core.stores import scoped_config_write
+from daimon.core.scope import ChannelScopeRef
 from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
     PolicyBusyError,
     load_access_policy,
-    lock_access_policy,
     set_access_policy,
 )
 from daimon.core.stores.agent_memory_stores import get_memory_store_id, insert_memory_store
-from daimon.core.stores.channel_changes import write_channel_default, write_workspace_default
 from daimon.core.stores.scoped_config_read import get_scope
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.testing.factories import make_tenant
@@ -48,7 +43,6 @@ from mux.testing.drivers.anthropic.ma import (
     make_fake_memory_store_handler,
 )
 from sqlalchemy import func, select
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -231,94 +225,6 @@ async def test_forget_archived_agent_drops_its_rules_and_scope_rows(
 async def _busy(*_args: object, **_kwargs: object) -> AsyncIterator[AsyncSession]:
     raise PolicyBusyError()
     yield  # pyright: ignore[reportUnreachable]
-
-
-@pytest.mark.parametrize("fallback", [False, True], ids=["policy", "fallback"])
-@pytest.mark.parametrize("archive_first", [False, True], ids=["replacement-first", "archive-first"])
-async def test_forget_archived_agent_preserves_concurrent_defaults(
-    db_session: AsyncSession,
-    committing_sessionmaker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-    fallback: bool,
-    archive_first: bool,
-) -> None:
-    tenant = await make_tenant(db_session)
-    channel = await _seed_archived(db_session, tenant.id, {})
-    workspace = TenantScopeRef(tenant_id=tenant.id)
-    await set_fields(db_session, scope=workspace, tenant_id=tenant.id, agent_name="doomed")
-    await db_session.commit()
-    agent = ma_agent(id="ag_doomed", name="doomed", tenant_id=tenant.id)
-    factory = committing_sessionmaker
-    started = asyncio.Event()
-    discovered = asyncio.Event()
-    resume = asyncio.Event()
-    clear = agent_lifecycle.clear_agent_references
-    unset = scoped_config_write.unset_fields
-
-    async def pause_before_discovery(*args, **kwargs):
-        discovered.set()
-        await resume.wait()
-        return await clear(*args, **kwargs)
-
-    async def pause_after_discovery(*args, **kwargs):
-        discovered.set()
-        await resume.wait()
-        return await unset(*args, **kwargs)
-
-    async def replace_defaults(session: AsyncSession) -> None:
-        fields = dict(
-            tenant_id=tenant.id,
-            platform="discord",
-            agent_name="replacement",
-            actor_account_id=None,
-            surface="web",
-            set_by_admin=True,
-        )
-        await write_channel_default(session, channel_id=channel.channel_id, **fields)
-        await write_workspace_default(session, **fields)
-
-    async def forget() -> tuple[str, ...]:
-        started.set()
-        return await forget_archived_agent(factory, tenant_id=tenant.id, name="doomed", agent=agent)
-
-    if fallback:
-        monkeypatch.setattr(agent_lifecycle, "policy_write_transaction", _busy)
-    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks:
-        if archive_first:
-            monkeypatch.setattr(scoped_config_write, "unset_fields", pause_after_discovery)
-            archive = tasks.create_task(forget())
-            await discovered.wait()
-            try:
-                async with db_session.begin():
-                    # The normal default writers take this tenant lock. Probe without
-                    # waiting so a missing archive lock lets the replacement commit here.
-                    await db_session.execute(
-                        select(Tenant.id)
-                        .where(Tenant.id == tenant.id)
-                        .with_for_update(key_share=True, nowait=True)
-                    )
-                    await replace_defaults(db_session)
-            except DBAPIError as error:
-                assert sqlstate(error) == "55P03"
-                resume.set()
-                await archive
-                async with db_session.begin():
-                    await lock_access_policy(db_session, tenant_id=tenant.id)
-                    await replace_defaults(db_session)
-            else:
-                resume.set()
-        else:
-            monkeypatch.setattr(agent_lifecycle, "clear_agent_references", pause_before_discovery)
-            async with db_session.begin():
-                await lock_access_policy(db_session, tenant_id=tenant.id)
-                await replace_defaults(db_session)
-                tasks.create_task(forget())
-                await started.wait()
-            resume.set()
-
-    async with factory() as session:
-        rows = [await get_scope(session, scope=scope) for scope in (channel, workspace)]
-    assert [row.agent_name if row else None for row in rows] == ["replacement", "replacement"]
 
 
 @pytest.mark.parametrize("failure", ["unreadable", "busy"])

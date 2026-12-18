@@ -647,15 +647,6 @@ class SelfHostedAgents(_Resources[AgentSpec, AgentPatch, Agent]):
     result_type = Agent
     kind = "agent"
 
-    async def delete(self, scope: Scope, ref: ResourceRef, *, key: str) -> DeletionReceipt:
-        from daimon.core.stores import write_proofs
-
-        deleted = await super().delete(scope, ref, key=key)
-        await write_proofs.retire_agent_best_effort(
-            self.sessionmaker, tenant=self._tenant(scope), agent_id=ref.id
-        )
-        return deleted
-
     async def find_by_derived_uuid(self, scope: Scope, agent_id: UUID) -> Agent | None:
         """Resolve a chat credential's execution identity among this tenant's live records."""
         async with self.sessionmaker() as session:
