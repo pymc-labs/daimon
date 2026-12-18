@@ -45,7 +45,11 @@ async def _turn_probe(ctx: CaseContext, request: TurnRequest) -> httpx.Response:
 
 
 async def capabilities(ctx: CaseContext) -> None:
-    """Every capability the harness lists accepts its field; every one it omits refuses it."""
+    """Every capability the harness lists accepts its field; every one it omits refuses it.
+
+    Accepted means the answer the protocol gives a request it serves: 202 for a turn, 404
+    for a steer of a turn it does not know, 422 ``unknown_model`` for a model it does not
+    know (the ``providers`` and ``complete`` probes name one)."""
     listed = set((await ctx.client.health()).capabilities)
     part = FilePart(
         media_type="text/plain", filename="probe.txt", data_b64=base64.b64encode(b"x").decode()
@@ -80,12 +84,18 @@ async def capabilities(ctx: CaseContext) -> None:
         set(probes) == set(CAPABILITIES),
         f"the kit has no probe for {sorted(set(CAPABILITIES) ^ set(probes))}",
     )
+    served = {"steer": (404, None), "providers": (422, "unknown_model")}
+    served["complete"] = served["providers"]
     for name, send in probes.items():
         response = await send()
         if name in listed:
+            status, detail = served.get(name, (202, None))
+            body: object = response.json() if response.content else None
             check(
-                not refused_as_unsupported(response),
-                f"{name} is listed, but its field was refused as unsupported ({response.text})",
+                response.status_code == status
+                and (detail is None or as_dict(body).get("detail") == detail),
+                f"{name} is listed, but its probe answered {response.status_code} "
+                f"{response.text}, not {status} {detail or ''}",
             )
         else:
             check(

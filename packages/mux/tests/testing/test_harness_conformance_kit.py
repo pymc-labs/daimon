@@ -204,6 +204,19 @@ def listing_handler(*capabilities: str) -> Handler:
     return handle
 
 
+async def test_a_listed_capability_whose_probe_errors_fails_the_case() -> None:
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v0/healthz":
+            return listing_handler("keys_file")(request)
+        if request.url.path == "/v0/turns" and b"keys_file" in request.content:
+            return httpx.Response(500, json={"detail": "internal"})
+        return httpx.Response(422, json={"detail": "unsupported_capability"})
+
+    (result,) = await run_conformance(target_with(handle), only=["capabilities"])
+    assert result.status == "fail", "a listed field the harness fails on is not served"
+    assert "keys_file is listed" in result.detail
+
+
 async def test_cases_skip_with_the_missing_capability_and_never_call_the_harness() -> None:
     gated = [case for case in CASES if case.needs]
     results = await run_conformance(target_with(listing_handler()), cases=gated)
