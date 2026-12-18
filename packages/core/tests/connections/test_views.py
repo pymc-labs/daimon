@@ -4,12 +4,20 @@ sees its shares, every tool and the agents that hold it, and what the server is 
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
+from daimon.core.config import McpIdentitySettings, SignedIdentityServer
+from daimon.core.connections import views
 from daimon.core.connections.model import Actor, Person, shown_address, shown_host
 from daimon.core.connections.views import detail, listing
 from daimon.core.stores import connection_requests as requests
 from daimon.core.stores import connections as store
+from daimon.core.stores.platform_names import KnownName, upsert_user_names
+from daimon.core.stores.spaces import put_named_spaces, space_ids
+from daimon.core.stores.tenants import get_tenant
+from daimon.testing.factories import make_platform_principal, make_web_person
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .support import connection
@@ -146,3 +154,78 @@ async def test_a_missing_sign_in_is_noted_and_an_open_request_and_a_pause_are_sh
     assert signed_out.note == "Sign in to Docs first." and not signed_out.can_resume
     assert paused.note is not None and "paused" in paused.note, "the refusal is told in words"
     assert paused.can_resume and paused.entry.status == "paused"
+
+
+async def test_the_door_sign_in_is_offered_only_where_personal_sign_in_is_set_up(
+    scene: Scene,
+) -> None:
+    assert not views.door_offered(scene.deps), "a deployment with no personal sign-in offers none"
+    ready = SimpleNamespace(ready=True)
+    assert views.door_offered(
+        replace(scene.deps, upstream=replace(scene.deps.upstream, route=ready))
+    )  # pyright: ignore[reportArgumentType]
+
+
+async def test_an_admin_is_offered_the_signed_servers_open_to_their_workspace(
+    scene: Scene,
+) -> None:
+    await scene.build()
+    servers = [
+        SignedIdentityServer(
+            name=name,
+            url="https://data.example.com/mcp",
+            issuer="i",
+            audience="a",
+            direct_calls=direct,
+            workspaces=frozenset({workspace}),
+        )  # fmt: skip
+        for name, direct, workspace in (
+            ("open", True, "discord:g-1"),
+            ("closed", False, "discord:g-1"),
+            ("elsewhere", True, "discord:g-2"),
+        )
+    ]
+    identity = McpIdentitySettings(servers=servers)
+    deps = replace(scene.deps, upstream=replace(scene.deps.upstream, identity=identity))
+    person = replace(scene.adder, workspace_id="g-1")
+
+    assert views.signed_servers(deps, Actor(person, admin=True)) == ("open",)
+    assert views.signed_servers(deps, Actor(person, admin=False)) == (), "members pick none"
+
+
+async def test_a_share_may_name_people_met_in_chat_and_a_member_only_the_spaces_they_are_in(
+    scene: Scene, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await scene.build()
+    tenant_id = scene.conn.tenant_id
+    async with scene.sessions.begin() as session:
+        joined = await make_web_person(
+            session, tenant=await get_tenant(session, tenant_id), display_name="Ada Web"
+        )
+        met = await make_platform_principal(
+            session, platform="discord", external_id="u-9", tenant=await get_tenant(session, tenant_id)
+        )  # fmt: skip
+        await upsert_user_names(
+            session, tenant_id=tenant_id, platform="discord",
+            names={"u-9": KnownName("Bo Chat")},
+        )  # fmt: skip
+        await put_named_spaces(session, tenant_id=tenant_id, rooms={"Data": [], "Sales": []})
+        ids = await space_ids(session, tenant_id=tenant_id)
+
+    async def belong(*_args: object) -> frozenset[uuid.UUID]:
+        return frozenset({ids.named["Data"]})
+
+    monkeypatch.setattr(views, "spaces_of", belong)
+    admin = await views.audience_options(
+        scene.sessions, Actor(scene.adder, admin=True), query="", limit=50, now=NOW
+    )
+    member = await views.audience_options(
+        scene.sessions, Actor(scene.adder, admin=False), query="", limit=50, now=NOW
+    )
+
+    assert {account: name for account, name in admin.people} == {
+        joined.account_id: "Ada Web",
+        met.account_id: "Bo Chat",
+    }, "people from the web app and from chat are both named"
+    assert sorted(name for _, name in admin.spaces) == ["Data", "Sales"]
+    assert [name for _, name in member.spaces] == ["Data"], "a member sees only their Spaces"

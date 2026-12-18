@@ -33,7 +33,7 @@ Sessions = async_sessionmaker[AsyncSession]
 _MEMBERSHIP: Final = Operation(agent="", server="connections", server_url="", listing=True)
 
 
-async def _spaces_of(sessions: Sessions, person: Person, now: datetime) -> frozenset[uuid.UUID]:
+async def spaces_of(sessions: Sessions, person: Person, now: datetime) -> frozenset[uuid.UUID]:
     """The Spaces the person belongs to. `Placed.spaces` names those whose member role they
     hold (the workspace's own where it names no Space), read in the person's own place.
     Off, Unplaced and Unreadable are no Space at all."""
@@ -57,7 +57,7 @@ async def _reaching(
 ) -> list[ShareRow]:
     """Which of the approved shares name the person. Spaces are asked only when one does."""
     spaces = (
-        await _spaces_of(sessions, person, now)
+        await spaces_of(sessions, person, now)
         if any(share.audience == "space" for share in approved)
         else frozenset[uuid.UUID]()
     )
@@ -110,4 +110,4 @@ def shareable_agent(policy: TenantAccessPolicy, agent: BetaManagedAgentsAgent) -
     return None
 
 
-__all__ = ["agents_shared", "reachable", "shareable_agent"]
+__all__ = ["agents_shared", "reachable", "shareable_agent", "spaces_of"]

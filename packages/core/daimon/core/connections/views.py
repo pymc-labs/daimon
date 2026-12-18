@@ -17,7 +17,7 @@ from typing import get_args
 
 from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.core.connections import calls
-from daimon.core.connections.access import reachable, shareable_agent
+from daimon.core.connections.access import reachable, shareable_agent, spaces_of
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import (
     Actor,
@@ -28,6 +28,7 @@ from daimon.core.connections.model import (
     tool_permission,
 )
 from daimon.core.connections.requests import ConnectionStatus, status
+from daimon.core.connections.signing import DirectCallRefused, direct_claims
 from daimon.core.connections.upstream import NeedsSignIn, Refused, plan_upstream
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_skills.manifest import SkillEntry
@@ -40,6 +41,10 @@ from daimon.core.stores.connections import (
     ConnectionToolRow,
     ShareRow,
 )
+from daimon.core.stores.platform_names import search_account_names
+from daimon.core.stores.spaces import space_ids
+from daimon.core.stores.web_people import list_people
+from daimon.core.stores.workspace_members import list_synced
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 Sessions = async_sessionmaker[AsyncSession]
@@ -233,6 +238,67 @@ async def detail(deps: CallDeps, actor: Actor, connection_id: uuid.UUID) -> Deta
     )
 
 
+def door_offered(deps: CallDeps) -> bool:
+    """Whether the sign-in "Signed by Daimon, with Spaces" is offered to whoever adds a
+    connection: only where personal sign-in is set up."""
+    return deps.upstream.route.ready
+
+
+def signed_servers(deps: CallDeps, actor: Actor) -> tuple[str, ...]:
+    """The operator's signed servers this admin may pick for a connection; none for anyone
+    else. A server shows only where the operator opened it to direct calls from the admin's
+    workspace."""
+    if not actor.admin:
+        return ()
+    found: list[str] = []
+    for server in deps.upstream.identity.servers:
+        try:
+            direct_claims(server, actor.person)
+        except DirectCallRefused:
+            continue
+        found.append(server.name)
+    return tuple(found)
+
+
+@dataclass(frozen=True, slots=True)
+class AudienceOptions:
+    """Who a share may name: people as (account, name), and Spaces as (id, name)."""
+
+    people: tuple[tuple[uuid.UUID, str], ...]
+    spaces: tuple[tuple[uuid.UUID, str], ...]
+
+
+async def audience_options(
+    sessions: Sessions, actor: Actor, *, query: str, limit: int, now: datetime
+) -> AudienceOptions:
+    """The people Daimon knows in the workspace (those who joined the web app and those it
+    has met in chat, by the name each is known by) and the Spaces whose name contains
+    `query`. An admin sees every Space, anyone else the Spaces they belong to."""
+    tenant_id = actor.person.tenant_id
+    needle = query.strip()
+    async with sessions() as session:
+        web = await list_people(session, tenant_id=tenant_id, limit=limit, search=needle or None)
+        synced = tenant_id in await list_synced(session, tenant_ids=[tenant_id])
+        chat = await search_account_names(
+            session, tenant_id=tenant_id, query=needle, members_only=synced, limit=limit
+        )
+        named = (await space_ids(session, tenant_id=tenant_id)).named
+    visitors = {p.account_id for p in web if p.kind == "visitor"}
+    people = {p.account_id: p.display_name for p in web if p.kind != "visitor"}
+    for account, name in chat.items():
+        if account not in visitors:
+            people.setdefault(account, name)
+    belong = None if actor.admin else await spaces_of(sessions, actor.person, now)
+    return AudienceOptions(
+        people=tuple(people.items())[:limit],
+        spaces=tuple(
+            (id_, name)
+            for name, id_ in named.items()
+            if needle.lower() in name.lower() and (belong is None or id_ in belong)
+        ),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class AgentShares:
     """Who an agent is shared with, waiting and approved. `refusal` says in plain words why
@@ -255,4 +321,15 @@ async def agent_shares(
     )
 
 
-__all__ = ["AgentShares", "Detail", "Entry", "agent_shares", "detail", "listing"]
+__all__ = [
+    "AgentShares",
+    "AudienceOptions",
+    "Detail",
+    "Entry",
+    "agent_shares",
+    "audience_options",
+    "detail",
+    "door_offered",
+    "listing",
+    "signed_servers",
+]
