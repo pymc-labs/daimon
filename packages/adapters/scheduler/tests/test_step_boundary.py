@@ -37,6 +37,7 @@ from daimon.adapters.scheduler.main import (
 from daimon.adapters.scheduler.workflows import loops as workflow_loops
 from daimon.core.config import Settings
 from sqlalchemy.exc import OperationalError, ProgrammingError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import SessionTransaction
 
@@ -247,7 +248,7 @@ async def test_github_app_token_sweep_logs_a_database_error_instead_of_raising(
         patch.object(
             scheduler_main,
             "select_stale_tokens",
-            AsyncMock(side_effect=ConnectionRefusedError("sample database connection refused")),
+            AsyncMock(side_effect=PoolTimeoutError("sample pool timeout")),
         ),
         structlog.testing.capture_logs() as logs,
     ):
@@ -263,7 +264,7 @@ async def test_pending_file_sweep_logs_a_database_error_instead_of_raising(
         patch.object(
             scheduler_main,
             "sweep_pending_file_deletes",
-            AsyncMock(side_effect=ConnectionRefusedError("sample database connection refused")),
+            AsyncMock(side_effect=PoolTimeoutError("sample pool timeout")),
         ),
         structlog.testing.capture_logs() as logs,
     ):
@@ -279,12 +280,12 @@ async def test_github_app_session_steps_log_a_database_error_instead_of_raising(
         patch.object(
             scheduler_main,
             "list_live_app_sessions",
-            AsyncMock(side_effect=ConnectionRefusedError("sample database connection refused")),
+            AsyncMock(side_effect=PoolTimeoutError("sample pool timeout")),
         ),
         patch.object(
             scheduler_main,
             "list_closed_app_sessions",
-            AsyncMock(side_effect=ConnectionRefusedError("sample database connection refused")),
+            AsyncMock(side_effect=PoolTimeoutError("sample pool timeout")),
         ),
         structlog.testing.capture_logs() as logs,
     ):
@@ -299,7 +300,12 @@ async def test_github_app_session_steps_log_a_database_error_instead_of_raising(
 
 
 @pytest.mark.parametrize(
-    "error", [RuntimeError("bug"), ProgrammingError("SELECT ...", None, Exception("bug"))]
+    "error",
+    [
+        RuntimeError("bug"),
+        ProgrammingError("SELECT ...", None, Exception("bug")),
+        PermissionError("bug"),
+    ],
 )
 async def test_scheduler_step_does_not_hide_other_errors(error: Exception) -> None:
     @scheduler_step
@@ -377,7 +383,7 @@ async def test_a_failing_step_does_not_stop_the_next_tick() -> None:
 
     @scheduler_step
     async def failing_sweep() -> None:
-        raise ConnectionRefusedError("sample database connection refused")
+        raise PoolTimeoutError("sample pool timeout")
 
     async def tick() -> None:
         nonlocal ticks

@@ -36,16 +36,17 @@ def transient_sqlstate(code: str | None) -> bool:
     return code in TRANSIENT_SQLSTATES or code.startswith("08")
 
 
-def database_failure_passes(error: BaseException) -> bool:
+def database_failure_passes(error: BaseException, *, during_database_io: bool = False) -> bool:
     """Use the server's code when available. A connection can fail before Postgres answers."""
-    from sqlalchemy.exc import OperationalError
+    from sqlalchemy.exc import DBAPIError, OperationalError
     from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
     code = sqlstate(error)
     if code is not None:
         return transient_sqlstate(code)
-    # asyncpg can raise refused or dropped connections as OSError without a driver wrapper.
+    # asyncpg can raise a bare OSError. Mixed I/O callers cannot attribute it to the database.
     return (
-        isinstance(error, (OSError, OperationalError, PoolTimeoutError))
-        or getattr(error, "connection_invalidated", False) is True
+        isinstance(error, (OperationalError, PoolTimeoutError))
+        or (isinstance(error, DBAPIError) and error.connection_invalidated)
+        or (during_database_io and isinstance(error, OSError))
     )

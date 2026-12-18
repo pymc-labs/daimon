@@ -5165,6 +5165,8 @@ async def test_pending_expires_without_waiter(
         nonlocal refused
         if asyncio.current_task() is reject_checkout and not refused:
             refused = True
+            if failure == "discovery-refused":
+                raise OSError("sample database connection refused")
             raise ConnectionRefusedError("sample database connection refused")
 
     async def clock(session: AsyncSession) -> datetime:

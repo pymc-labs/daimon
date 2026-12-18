@@ -997,7 +997,7 @@ async def sweep(factory: async_sessionmaker[AsyncSession], *, clock: Clock = dat
                     candidates = (await session.execute(statement)).all()
                 break
             except Exception as error:
-                if not database_failure_passes(error):
+                if not database_failure_passes(error, during_database_io=True):
                     raise
                 skipped += 1
                 _log.warning("write_proofs.sweep_discovery_skipped", exc_info=True)
@@ -1011,7 +1011,7 @@ async def sweep(factory: async_sessionmaker[AsyncSession], *, clock: Clock = dat
             except Exception as error:
                 if not isinstance(
                     error, (PolicyBusyError, SessionBusyError)
-                ) and not database_failure_passes(error):
+                ) and not database_failure_passes(error, during_database_io=True):
                     raise
                 skipped += 1
                 _log.warning(
