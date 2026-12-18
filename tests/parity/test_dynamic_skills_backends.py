@@ -237,6 +237,7 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
             backend_revision=SimpleNamespace(profile=profile),
             backend_revision_origin=origin,
             channel_skills=(_CHANNEL,),
+            skills_left_out=(),
             platform_skill_ids=frozenset[str](),
         )
         deps = SimpleNamespace(mcp=_MCP)
