@@ -94,20 +94,29 @@ async def _find(
     return matches[0]
 
 
-def files_download(
-    runtime: McpRuntime, auth: AuthIdentity, skill: LoadableSkill, *, downloads: bool
+def _slug(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-.") or "skill"
+
+
+async def files_download(
+    runtime: McpRuntime, auth: AuthIdentity, skill: LoadableSkill, held: CallerSkills
 ) -> str:
     """How the agent puts all of `skill`'s files on its disk: a 15-minute link its sandbox
     fetches from Daimon, and the one command that unpacks them, where its conversation can
     run it (`CallerSkills.downloads`). Mint it only after `_find` showed the skill is the
-    caller's own. The app root, not `public_url`, as for uploads."""
+    caller's own. The app root, not `public_url`, as for uploads. The folder is the skill's
+    name, with its id added when another of the caller's skills has the same folder name."""
     root, secret = runtime.settings.mcp.app_root_url, runtime.settings.mcp.jwt_secret
-    if not downloads or root is None or secret is None:
+    if not held.downloads or root is None or secret is None:
         return _NO_DOWNLOAD
     token = mint_skill_files_token(
         secret.get_secret_value(), _scope(auth), skill, now=datetime.now(UTC)
     )
-    folder = f"/tmp/skills/{re.sub(r'[^A-Za-z0-9._-]+', '-', skill.name).strip('-.') or 'skill'}"
+    folder = _slug(skill.name)
+    siblings = await fetch_loadable_skills(runtime.client, _scope(auth), held.skills)
+    if any(o.skill_id != skill.skill_id and _slug(o.name) == folder for o in siblings):
+        folder = f"{folder}-{_slug(skill.skill_id)[-8:]}"
+    folder = f"/tmp/skills/{folder}"
     minutes = int(SKILL_FILES_TTL.total_seconds() // 60)
     return (
         f"To run this skill's scripts or use its other files, save them all to `{folder}` with "
@@ -171,5 +180,5 @@ def register_skill_loading_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             raise ToolError(f"`{path}` {_UNSERVABLE}. Its files:\n{listing}")
         head = f"Skill `{skill.name}`, version {skill.version}. Its files:\n{listing}"
         if len(files) > 1:
-            head += f"\n\n{files_download(runtime, auth, skill, downloads=held.downloads)}"
+            head += f"\n\n{await files_download(runtime, auth, skill, held)}"
         return f"{head}\n\n{path}:\n{text}"
