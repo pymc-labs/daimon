@@ -1195,6 +1195,41 @@ async def test_chat_enabled_agent_switches_without_daimon_mcp_and_runs_without_i
     assert reads and all(call.method == "GET" for call in reads)
 
 
+DOCS_SERVER = {"type": "url", "name": "docs", "url": "https://mcp.example.com/docs"}
+DOCS_TOOLSET = {
+    "type": "mcp_toolset",
+    "mcp_server_name": "docs",
+    "configs": [],
+    "default_config": {"enabled": True, "permission_policy": {"type": "always_allow"}},
+}
+
+
+@pytest.mark.parametrize(
+    "switched_request",
+    [{"backend": "gemini", "tools": [DOCS_TOOLSET], "mcp_servers": [DOCS_SERVER]}],
+    indirect=True,
+)
+@pytest.mark.parametrize("isolated", [False, True], ids=["plain", "isolated"])
+async def test_an_isolated_agents_chat_turn_runs_its_own_definition_with_no_mcp(
+    switched_request, isolated
+):
+    """As `create_isolated_session`: no connector, no Daimon MCP (so no memory) and no
+    skill of the platform, the place or a feature, declared so no provider adds one."""
+    from .test_selfhosted_host import agent_chat_request
+
+    request, *_ = switched_request
+    asked, metadata = agent_chat_request(isolated)
+    agent = request.admission.agent
+    marked = agent.model_copy(update={"metadata": {**(agent.metadata or {}), **metadata}})
+    request = replace(request, admission=replace(request.admission, request=asked, agent=marked))
+    target = (await prepare_source(request)).target_spec
+    assert target.mcp_servers == ()
+    assert not any(tool.kind == "mcp_toolset" for tool in target.tools or ())
+    left_out = {"mcp", "memory", "skills"} if isolated else {"mcp", "memory"}
+    assert left_out <= set(target.declared_drops)
+    assert ("skills" in target.declared_drops) is isolated, "no skill but its own"
+
+
 @pytest.mark.parametrize("unknown", ["toolset_field", "config_field", "policy_value", "server"])
 async def test_unclassified_daimon_mcp_entry_refuses_as_source_definition(
     switched_request, unknown

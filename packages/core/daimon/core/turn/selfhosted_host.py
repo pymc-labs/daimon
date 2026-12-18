@@ -40,6 +40,7 @@ from daimon.core.turn.host_tools import host_tools
 from daimon.core.turn.hosted_codec import SELFHOSTED
 from daimon.core.turn.hosted_io import SelfHostedTurnIO
 from daimon.core.turn.io import TurnCodecRequest, TurnIO
+from daimon.core.turn.isolated_chat import isolated_chat
 from daimon.core.turn.persistence import current_persistence
 from daimon.core.turn.prepare import (
     CONTINUED,
@@ -330,9 +331,16 @@ async def _with_checkout(
 ) -> SelfHostedHostRuntime:
     """The reply's runtime with the agent's working repo checked out, as a Claude session
     mounts it (`open_turn_checkout`); the reply's end revokes its token. A watch report
-    gets none, and a failed mint leaves the reply without one."""
+    gets none, nor an isolated agent's agent chat turn, and a failed mint leaves the reply
+    without one."""
     config, fernet = request.deps.agent_github_app, request.deps.fernet
-    if runtime.read_only or fernet is None or config is None or config.private_key is None:
+    if (
+        runtime.read_only
+        or isolated_chat(request.admission)
+        or fernet is None
+        or config is None
+        or config.private_key is None
+    ):
         return runtime
     sessionmaker, turn_id = request.deps.sessionmaker, uuid4()
     try:

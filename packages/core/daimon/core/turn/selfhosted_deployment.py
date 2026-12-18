@@ -15,6 +15,7 @@ import httpx
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier
 from daimon.core.turn.hosted_codec import SELFHOSTED
+from daimon.core.turn.isolated_chat import isolated_chat
 from daimon.core.turn.prepare import ProviderPreparationRequest
 from daimon.core.turn.selfhosted_host import HOST, SelfHostedHostRuntime
 from daimon.core.turn.web_search_sources import claude_searches, selfhosted_searches
@@ -171,6 +172,11 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
 
     model = revision.model
     settings = load_settings()
+    # An isolated agent's agent chat turn runs its isolated target (`prepare_source`), with
+    # no skill but its own and no MCP credential.
+    isolated = isolated_chat(request.admission)
+    if isolated and not agent_origin:
+        raise AdmissionDenied(reason="backend_unsupported")
     tariff = SelfhostedTariff.offered(turn.model, setup)
     charged_to = ChargedTo(
         platform_user_id=request.external_user_id,
@@ -290,19 +296,26 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         public_url, signing_secret = request.deps.mcp.public_url, request.deps.mcp.jwt_secret
         if public_url is None or signing_secret is None:
             raise AdmissionDenied(reason="backend_unsupported")
+        # An isolated agent's agent chat turn keeps its own skills only.
         platform_authored = (
-            *platform_skill_refs(
-                preparation.admission.agent, request.platform, request.deps.platform_skills
-            ),
-            *feature_skill_refs(preparation.admission.features),
-        )
-        async with request.deps.sessionmaker() as session:
-            channel_rows = await list_channel_skills(
-                session,
-                tenant_id=request.tenant_id,
-                platform=request.platform,
-                channel_id=revision.channel.channel_id,
+            ()
+            if isolated
+            else (
+                *platform_skill_refs(
+                    preparation.admission.agent, request.platform, request.deps.platform_skills
+                ),
+                *feature_skill_refs(preparation.admission.features),
             )
+        )
+        channel_rows = []
+        if not isolated:
+            async with request.deps.sessionmaker() as session:
+                channel_rows = await list_channel_skills(
+                    session,
+                    tenant_id=request.tenant_id,
+                    platform=request.platform,
+                    channel_id=revision.channel.channel_id,
+                )
         own_refs, platform_refs, channel_rows = switched_skills(
             preparation.admission.identity,
             agent=agent.spec.skills or (),
@@ -516,9 +529,14 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 )
                 active_turn = session_id, str(body["turn_id"])
                 session_bindings[session_id] = active.binding.id
-                if minted is None:
+                if minted is None and not isolated:
                     minted = await mint_reply_credential()
-            elif carries_mcp_authorization(method, route) and minted is None and left_s() > 0:
+            elif (
+                carries_mcp_authorization(method, route)
+                and minted is None
+                and not isolated
+                and left_s() > 0
+            ):
                 # A decision sent by a host request that did not start the turn (one run
                 # again after a restart) continues it with this reply's own credential.
                 from daimon.core.turn.persistence import current_persistence
@@ -820,7 +838,9 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             [tool.model_dump(mode="json") for tool in request.admission.agent.tools],
             request.admission.toolset,
         ),
-        workers=Workers(max_parallel=MAX_RUNNING) if copies_as_workers(request.admission) else None,
+        workers=Workers(max_parallel=MAX_RUNNING)
+        if copies_as_workers(request.admission) and not isolated
+        else None,
         infrastructure_usd=setup.infrastructure_usd,
         spend_guard=SpendGuard(
             limit_cents=setup.reply_limit_cents,

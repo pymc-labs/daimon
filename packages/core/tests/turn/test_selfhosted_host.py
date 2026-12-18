@@ -2599,6 +2599,116 @@ async def test_the_working_repo_is_checked_out_with_a_token_for_this_reply_only(
     assert len(opened) == 1, "a watch report's read-only turn mints nothing"
 
 
+def agent_chat_request(isolated: bool):
+    """An agent chat turn's admission (`admit_agent_chat`), its agent marked isolated or not."""
+    from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
+    from daimon.core.turn.admission import AdmitRequest
+    from daimon.core.turn_hold import RequesterOrg
+
+    return AdmitRequest(
+        tenant_id=TENANT,
+        platform="slack",
+        external_user_id="caller",
+        channel_id=BASE.channel.channel_id,
+        thread_id="thread",
+        role=None,
+        role_ids=(),
+        verified_membership=None,
+        is_dm=False,
+        dm_source_channel_id=None,
+        category_id=None,
+        category_unresolved=False,
+        requester_org=RequesterOrg.HOST,
+        requester_home_id=None,
+        channel_shared=None,
+        origin="agent_chat",
+        attended=False,
+        spend_person=None,
+        surface=None,
+        principal_platform=None,
+    ), {MA_METADATA_KEY_ISOLATED: "true"} if isolated else {}
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+@pytest.mark.parametrize("bundle", [True, False], ids=["bundle", "no-bundle"])
+async def test_an_isolated_agents_chat_turn_reaches_the_harness_with_its_message_only(
+    composed, monkeypatch, bundle
+):
+    """No keys file, no repository or its token, no file but this conversation's bundle.
+    MCP servers, skills, helpers and the MCP credential: `test_selfhosted_deployment.py`."""
+    from daimon.core.config import GithubAppSettings
+    from daimon.core.media.files import WorkspaceFile, kept
+    from daimon.core.stores.domain import AgentFileRow
+    from daimon.core.turn import provider_env
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.testing.crypto import make_fernet
+    from pydantic import SecretStr
+
+    request, wire, _, _ = composed
+    wire.capabilities += ["file_parts", "keys_file", "repositories"]
+    asked, isolated = agent_chat_request(isolated=True)
+    agent = request.admission.agent
+    request = replace(
+        request,
+        admission=replace(
+            request.admission,
+            request=asked,
+            backend_revision_origin="agent",
+            agent=agent.model_copy(update={"metadata": {**(agent.metadata or {}), **isolated}}),
+        ),
+        deps=replace(
+            request.deps,
+            fernet=make_fernet(),
+            agent_github_app=GithubAppSettings(app_id="1", private_key=SecretStr("unused")),
+        ),
+    )
+
+    async def listed(_session, *, tenant_id, agent_id):
+        now = datetime.now(UTC)
+        return [AgentFileRow(tenant_id=tenant_id, agent_id=agent_id, key="API_KEY",
+                             content=KEYS_SECRET, created_at=now, updated_at=now)]  # fmt: skip
+
+    async def checkout(*_args, **_kwargs):
+        raise AssertionError("an isolated agent's chat turn checks out no repository")
+
+    monkeypatch.setattr(provider_env, "list_agent_files", listed)
+    monkeypatch.setattr(selfhosted_host, "open_turn_checkout", checkout)
+    prepared = await prepare_selfhosted(request)
+
+    async def reseed():
+        return "question"
+
+    tarball = b"\x1f\x8b report bundle"
+    outcome = await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="caller",
+        user_message="review the report",
+        workspace_files=[WorkspaceFile("bundle.tar.gz", len(tarball), kept(tarball))]
+        if bundle
+        else (),
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        render_interval_s=0.01,
+        operation_key="isolated-chat",
+    )
+    await drain_outcomes()
+    assert outcome.state.error is None, outcome.state.error
+    [body] = wire.turns.values()
+    assert not body.get("secrets"), "no keys file and no repository token"
+    assert not body.get("repositories"), "no repository checkout"
+    assert not body.get("workers"), "no helper agents"
+    assert [(part["type"], part.get("filename")) for part in body["input"]] == [
+        *([("file", "bundle.tar.gz")] if bundle else []),
+        ("text", None),
+    ], "this conversation's bundle and message, nothing else"
+
+
 @pytest.mark.parametrize("composed", ["memory"], indirect=True)
 async def test_a_watch_report_runs_read_only_and_the_host_refuses_each_write(composed, monkeypatch):
     """A report's turn reaches the harness read-only and without its keys; every server

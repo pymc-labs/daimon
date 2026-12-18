@@ -172,3 +172,163 @@ def test_with_tool_safety_off_no_agent_rule_asks_so_the_harness_asks_what_claude
     assert {key for key, value in host.items() if value == "ask"} == {
         "daimon-mcp/" + name for name in ("call_tool", *CONFIRMED_DAIMON_TOOLS, *PUBLISH_TOOLS)
     }
+
+
+@pytest.mark.parametrize("isolated", [False, True], ids=["plain", "isolated"])
+async def test_an_isolated_agents_chat_turn_gets_no_other_skill_helper_or_mcp_credential(
+    monkeypatch, isolated
+):
+    """Its target is already isolated (`prepare_source`); the runtime adds no platform,
+    feature or place skill, no helper workers and no MCP credential."""
+    from dataclasses import replace
+    from datetime import UTC, date, datetime, timedelta
+    from decimal import Decimal
+
+    from daimon.core.config import McpSettings, Settings
+    from daimon.core.pricing import ProviderPrice
+    from daimon.core.selfhosted_models import OfferedModel, SelfhostedTurnSetup
+    from daimon.core.stores import selfhosted_resources
+    from daimon.core.stores.domain import ChannelSkillRow
+    from daimon.core.turn import selfhosted_tools
+    from daimon.core.turn.persistence import current_persistence
+    from daimon.core.turn.prepare import ProviderPreparationRequest
+    from daimon.core.turn.selfhosted_tools import TurnTools
+    from daimon.testing.turn_fakes import deps_for
+    from mux.contracts.extensions import ExtensionConfig
+    from mux.contracts.ids import ModelRef, Revision
+    from mux.contracts.resources import Agent, AgentSpec, Environment, EnvironmentSpec
+    from mux.state.memory import MemoryStateStore
+    from pydantic import SecretStr
+
+    from .conformance_support import ACCOUNT, TENANT, admission
+    from .test_selfhosted_host import agent_chat_request
+
+    now = datetime.now(UTC)
+    spec = AgentSpec(name="test", model=ModelRef(provider="selfhosted", id="gpt-6-luna"))
+    harness = ExtensionConfig(
+        namespace="selfhosted.environment",
+        version=1,
+        value={"harness_url": "https://harness", "auth_ref": SETUP.auth_ref},
+    )
+
+    class Records:
+        def __init__(self, _sessionmaker):
+            pass
+
+        async def retrieve(self, _scope, ref):
+            common = dict(ref=ref, revision=Revision(local=1), created_at=now)
+            if ref.kind == "agent":
+                return Agent(**common, spec=spec)
+            return Environment(**common, spec=EnvironmentSpec(name="test", native_config=harness))
+
+    built, minted, sent = [], [], []
+    offline = Settings(database={"url": "postgresql+asyncpg://offline/none"}, _env_file=None)
+
+    def build_turn_tools(**kwargs):
+        built.append(kwargs)
+        return TurnTools(mcp_servers=(), skills=())
+
+    async def bundles(*_args, **_kwargs):
+        return {}
+
+    async def channel_skills(*_args, **_kwargs):
+        return [
+            ChannelSkillRow(
+                tenant_id=TENANT, platform="slack", channel_id="C1", skill_id="channel-note",
+                version="v1", name="channel-note", owner_agent_name=None,
+                added_by_account_id=None, added_at=now,
+            )
+        ]  # fmt: skip
+
+    async def mint(*_args, **_kwargs):
+        minted.append(True)
+        raise LookupError("minted")
+
+    async def admit_usage(**_kwargs):
+        return None
+
+    async def replay_cursor(*_args, **_kwargs):
+        return 0
+
+    class Harness:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        async def request(self, method, path, **kwargs):
+            sent.append(kwargs["mcp_authorization"])
+            return {}
+
+    for target, name, value in (
+        (selfhosted_resources, "SelfHostedAgents", Records),
+        (selfhosted_resources, "SelfHostedEnvironments", Records),
+        (selfhosted_tools, "build_turn_tools", build_turn_tools),
+        (selfhosted_tools, "load_turn_skill_bundles", bundles),
+        (selfhosted_tools, "mint_turn_mcp_authorization", mint),
+        ("daimon.core.stores.channel_skills", "list_channel_skills", channel_skills),
+        ("daimon.core.selfhosted_usage", "admit_selfhosted_usage", admit_usage),
+        ("daimon.core.stores.selfhosted_usage", "replay_cursor", replay_cursor),
+        ("daimon.core.helpers", "copies_as_workers", lambda _admission: True),
+        ("daimon.core.turn.selfhosted_deployment", "DirectTransport", Harness),
+        ("daimon.core.config", "load_settings", lambda: offline),
+    ):
+        if isinstance(target, str):
+            monkeypatch.setattr(f"{target}.{name}", value)
+        else:
+            monkeypatch.setattr(target, name, value)
+    monkeypatch.setenv(SETUP.auth_ref, "offline")
+    asked, metadata = agent_chat_request(isolated)
+    agent = admission().agent
+    admitted = replace(
+        admission(),
+        backend_revision=REVISION,
+        backend_revision_origin="agent",
+        request=asked,
+        agent=agent.model_copy(update={"metadata": {**(agent.metadata or {}), **metadata}}),
+    )
+    deps = replace(
+        deps_for(None, None),
+        mcp=McpSettings(public_url="https://mcp.example/mcp", jwt_secret=SecretStr("s" * 32)),
+        state_store=MemoryStateStore(),
+    )
+    price = ProviderPrice(
+        provider="selfhosted", model="gpt-6-luna", checked_on=date(2026, 1, 1),
+        input=Decimal(1), output=Decimal(1), cache_read=Decimal(0),
+    )  # fmt: skip
+    model = OfferedModel(
+        id="gpt-6-luna", name="Luna", provider="test", context_window=None,
+        max_output_tokens=None, input=frozenset({"text"}), supports=frozenset({"tools"}),
+        price=price, request_usd=Decimal(0), price_source="reported", fetched_at=now,
+    )  # fmt: skip
+    request = ProviderPreparationRequest(
+        deps, admitted, SCOPE, TENANT, "slack", "caller", "thread", ACCOUNT, True, None, None,
+        now + timedelta(seconds=60), lambda: datetime.now(UTC),
+        target_spec=spec, selfhosted=SelfhostedTurnSetup(setup=SETUP, model=model),
+    )  # fmt: skip
+    runtime = build_selfhosted_runtime(request)
+    await runtime.session_plan(request)
+
+    [tools] = built
+    others = tools["platform_skills"], tools["channel_skills"]
+    assert (others == ((), [])) is isolated, "no platform, feature or place skill"
+    assert (runtime.workers is None) is isolated, "no helper workers"
+
+    class Active:
+        binding = type("Binding", (), {"id": "binding"})
+
+        def check_session(self, *_args):
+            pass
+
+    token = current_persistence.set(Active())
+    try:
+        transport = runtime.transport_factory(REVISION, SCOPE)
+        call = transport.request(
+            "POST", "/v0/turns", session_id="s", after_seq=0, body={"turn_id": "t"}
+        )
+        if isolated:
+            await call
+        else:
+            with pytest.raises(LookupError):
+                await call
+    finally:
+        current_persistence.reset(token)
+    assert (minted, sent) == (([], [None]) if isolated else ([True], [])), "no MCP credential"

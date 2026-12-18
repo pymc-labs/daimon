@@ -4,7 +4,8 @@ The same rows, bytes and hash (`assemble_env_bytes`, `hash_env_bytes`), placed i
 provider's sandbox at `PATH`: OpenAI mounts files only under `/workspace`. A self-hosted
 reply sends the text with the turn and the harness writes `~/.daimon/.env`. Where a
 Claude session mounts none (`agent_env_file` Off, no keys), or an admin turned
-`provider_keys_file` off, or the reply is a self-helper's copy, there is none.
+`provider_keys_file` off, or the reply is a self-helper's copy or an isolated agent's
+agent chat turn (`isolated_chat`), there is none.
 Logs name only the hash, never a key or its value.
 """
 
@@ -53,13 +54,15 @@ async def agent_env_file(
 
 
 def carries_keys(request: ProviderPreparationRequest) -> bool:
-    """Whether this reply's OpenAI or Gemini sandbox holds the agent's keys file."""
+    """Whether this reply's OpenAI, Gemini or self-hosted sandbox holds the agent's keys file."""
     from daimon.core.features.snapshot import deployment_on_everywhere
+    from daimon.core.turn.isolated_chat import isolated_chat
 
     settings = request.deps.settings
     return (
         request.admission.toolset.env_file
         and not is_self_helper_thread(request.thread_id)
+        and not isolated_chat(request.admission)
         and (
             settings is None
             or deployment_on_everywhere(

@@ -36,6 +36,7 @@ from daimon.core.tool_safety import DAIMON_SERVER_NAME
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.ceiling import remaining_s, turn_deadline
 from daimon.core.turn.errors import AdmissionDenied
+from daimon.core.turn.isolated_chat import isolated_chat, isolated_target
 from daimon.core.turn.provider_env import carries_keys
 from daimon.core.turn.stage_timing import stage_timer
 from mux.contracts.config import CapabilityRequirement, ConfigRevision, ThreadMode
@@ -2061,6 +2062,10 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
             ModelRef(provider=revision.backend, id=model or spec.model.id),
             effort=revision.effort,
         )
+    if isolated_chat(request.admission):
+        if target is None:
+            raise AdmissionDenied(reason="backend_unsupported")
+        target = isolated_target(target)
     # A record runs a counterpart built from its representation, as a switched source does.
     retain_native = (
         not owned
