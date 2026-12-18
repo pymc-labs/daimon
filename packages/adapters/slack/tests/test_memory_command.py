@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from daimon.adapters.slack.memory import handle_memory_command
 from daimon.adapters.slack.runtime import SlackRuntime
+from daimon.core import memory_view
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.scope import DeploymentDefault
@@ -319,10 +320,11 @@ async def test_memory_for_a_member_when_slack_lookups_fail_on_the_channel_uses_t
     assert "/wide.md" in web.chat_postEphemeral.call_args.kwargs["text"]
 
 
-async def test_memory_in_a_self_hosted_channel_shows_daimons_own_store(
-    db_session, db_session_factory
+async def test_memory_in_a_self_hosted_channel_shows_the_agents_one_memory(
+    db_session, db_session_factory, monkeypatch
 ) -> None:
-    """A channel whose turns run self-hosted shows the memory those turns keep."""
+    """One memory per agent: a Claude record shows its Anthropic memory even where replies
+    run self-hosted, and an agent whose record is Daimon's shows Daimon's own store."""
     runtime, web = await _setup(db_session, db_session_factory, seed={"/claude.md": "other"})
     tenant_id = derive_tenant_uuid(platform="slack", workspace_id=TEAM_ID)
     agent = await find_agent_by_daimon_tag(
@@ -338,7 +340,14 @@ async def test_memory_in_a_self_hosted_channel_shows_daimons_own_store(
         files={"/kept.md": "self-hosted"},
     )
     await db_session.commit()
-    with patch("daimon.adapters.slack.memory.resolve_web_client", AsyncMock(return_value=web)):
-        await handle_memory_command(runtime, _payload())
-    text = web.chat_postEphemeral.call_args.kwargs["text"]
-    assert "/kept.md" in text and "/claude.md" not in text, "Daimon's own store, not Anthropic's"
+
+    async def shown() -> str:
+        with patch("daimon.adapters.slack.memory.resolve_web_client", AsyncMock(return_value=web)):
+            await handle_memory_command(runtime, _payload())
+        return web.chat_postEphemeral.call_args.kwargs["text"]
+
+    text = await shown()
+    assert "/claude.md" in text and "/kept.md" not in text, "a Claude record's is Anthropic's"
+    monkeypatch.setattr(memory_view, "keeps_daimon_memory", lambda _agent_id: True)
+    text = await shown()
+    assert "/kept.md" in text and "/claude.md" not in text, "a Daimon record's is Daimon's"

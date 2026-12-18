@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock, MagicMock
 
+from daimon.adapters.discord.commands import memory as memory_module
 from daimon.adapters.discord.commands.memory import MemoryCog
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
@@ -329,10 +330,11 @@ async def test_personal_memory_commands_say_it_is_not_used_in_a_shared_channel(
         assert "Personal memory isn't used in this channel." in _sent_text(interaction)
 
 
-async def test_memory_in_a_self_hosted_channel_shows_daimons_own_store(
-    db_session, db_session_factory
+async def test_memory_in_a_self_hosted_channel_shows_the_agents_one_memory(
+    db_session, db_session_factory, monkeypatch
 ) -> None:
-    """A channel whose turns run self-hosted shows the memory those turns keep."""
+    """One memory per agent: a Claude record shows its Anthropic memory even where replies
+    run self-hosted, and an agent whose record is Daimon's shows Daimon's own store."""
     runtime = await _setup(db_session, db_session_factory, seed={"/claude.md": "other"})
     tenant_id = derive_tenant_uuid(platform="discord", workspace_id=str(GUILD_ID))
     agent = await find_agent_by_daimon_tag(
@@ -349,10 +351,15 @@ async def test_memory_in_a_self_hosted_channel_shows_daimons_own_store(
     )
     await db_session.commit()
     cog = MemoryCog(MagicMock())
-    interaction = _interaction(runtime)
 
-    await cog.memory.callback(cog, interaction, path=None)
+    async def shown() -> str:
+        interaction = _interaction(runtime)
+        await cog.memory.callback(cog, interaction, path=None)
+        sent = interaction.followup.send.call_args
+        return sent.args[0] if sent.args else sent.kwargs.get("content", "")
 
-    sent = interaction.followup.send.call_args
-    text = sent.args[0] if sent.args else sent.kwargs.get("content", "")
-    assert "/kept.md" in text and "/claude.md" not in text, "Daimon's own store, not Anthropic's"
+    text = await shown()
+    assert "/claude.md" in text and "/kept.md" not in text, "a Claude record's is Anthropic's"
+    monkeypatch.setattr(memory_module, "keeps_daimon_memory", lambda _agent_id: True)
+    text = await shown()
+    assert "/kept.md" in text and "/claude.md" not in text, "a Daimon record's is Daimon's"

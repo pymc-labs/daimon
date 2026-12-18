@@ -17,7 +17,7 @@ in one conversation.
 | The agent's own connectors | Yes | Through Daimon | Through Daimon | Through Daimon |
 | Sealed channels and Slack DM context | Yes | Yes | Yes | Yes |
 | Multi-agent delegation | Yes | Copies of itself | Copies of itself | Copies of itself, as workers of the reply |
-| Memory across replies | Yes | Through Daimon, needs an Anthropic key | Through Daimon, needs an Anthropic key | Through Daimon, kept in its database |
+| Memory across replies | Yes | Through Daimon, with its record | Through Daimon, with its record | Through Daimon, with its record |
 | Web fetch | Yes | Through Daimon | Through Daimon | Through Daimon |
 | Web search | Yes | Yes | Yes, through Google Search | If the model lists it, its search price is known and someone is waiting on the reply |
 | Output files | Yes | Yes | Yes | Yes, from harness 0.2.0 |
@@ -51,7 +51,7 @@ pypdf) instead.
   OpenAI's size limit cannot hold, or whose tool names clash with Gemini's own,
   is off there, as is a web search that must ask first. They lack
   repository checkouts.
-- **Without an Anthropic key:** memory, except when self-hosted.
+- **Without an Anthropic key:** memory on Anthropic.
 
 ## Route channels to a backend
 
@@ -134,13 +134,12 @@ keyed provider at its default model, and agents you create later live there
 too, and `daimon selfhosted init` does the same on a harness. Each is pinned and replies with no Anthropic request. Thread titles and
 participation checks use a small model from that provider. An agent still on Anthropic gets a card offering a copy on
 another provider, or asking whoever runs Daimon to add the Anthropic key.
-Memory settings show as needing setup.
 
 ## What Daimon adds on OpenAI and Gemini
 
 - **Memory.** Daimon's own tools read and write the agent's shared, personal
-  and channel memory, under the same rules as on Claude. The stores live on
-  Anthropic.
+  and channel memory, under the same rules as on Claude. The stores live
+  with the agent's record.
 - **Web fetch.** Daimon opens public https pages for the agent, checks every
   redirect and cuts long text. The place's Open web pages setting decides. Self-hosted
   agents get it too.

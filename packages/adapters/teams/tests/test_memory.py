@@ -9,6 +9,7 @@ import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.teams.identity import TeamsInbound
 from daimon.adapters.teams.memory import EMPTY, KEPT_INSIDE
+from daimon.core import memory_view
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
@@ -417,10 +418,15 @@ async def test_memory_in_a_held_channel_is_never_carried_to_the_1_1_chat(
         assert "agreed here" not in sent and "internal" not in sent
 
 
-async def test_memory_in_a_self_hosted_channel_shows_daimons_own_store(
-    db_session_factory: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake
+@pytest.mark.parametrize("daimon_record", [False, True])
+async def test_memory_in_a_self_hosted_channel_shows_the_agents_one_memory(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    teams_api_fake: TeamsApiFake,
+    monkeypatch: pytest.MonkeyPatch,
+    daimon_record: bool,
 ) -> None:
-    """A channel whose turns run self-hosted shows the memory those turns keep."""
+    """One memory per agent: a Claude record shows its Anthropic memory even where replies
+    run self-hosted, and an agent whose record is Daimon's shows Daimon's own store."""
     anthropic = await _anthropic(db_session_factory, {"/claude.md": "other"})
     agent = await find_agent_by_daimon_tag(
         anthropic, tenant_id=TENANT, name="daimon", records=db_session_factory
@@ -435,6 +441,8 @@ async def test_memory_in_a_self_hosted_channel_shows_daimons_own_store(
             agent_id=derive_agent_uuid(tenant_id=TENANT, ma_agent_id=str(agent.id)),
             files={"/kept.md": "self-hosted"},
         )
+    monkeypatch.setattr(memory_view, "keeps_daimon_memory", lambda _agent_id: daimon_record)
     card = await _chat_card(db_session_factory, teams_api_fake, anthropic)
 
-    assert "/kept.md" in card and "/claude.md" not in card, "Daimon's own store, not Anthropic's"
+    shown, hidden = ("/kept.md", "/claude.md") if daimon_record else ("/claude.md", "/kept.md")
+    assert shown in card and hidden not in card, "the record decides the one memory shown"

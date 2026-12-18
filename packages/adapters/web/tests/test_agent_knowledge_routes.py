@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import uuid
 
+import pytest
+from daimon.core import agent_knowledge
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_store import selfhosted_store
 from daimon.core.stores.agent_google_binding import upsert_agent_google_binding
@@ -78,10 +80,13 @@ async def test_an_owner_reads_shared_memory_and_only_an_admin_sees_channel_memor
     assert channel.json()["content"] == "weekly"
 
 
-async def test_memory_kept_by_self_hosted_turns_is_shown_from_daimons_own_store(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+async def test_the_record_decides_which_memory_is_shown(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An agent whose memory only self-hosted turns wrote lists and reads the same way."""
+    """One memory per agent: a Claude record shows its Anthropic memory only, and an agent
+    whose record is Daimon's lists and reads Daimon's own store the same way."""
     agents, owner, _other = await agent_people(db_session)
     await make_admin(db_session_factory, owner)
     agent_id = derive_agent_uuid(tenant_id=owner.tenant_id, ma_agent_id="ag_w")
@@ -95,6 +100,10 @@ async def test_memory_kept_by_self_hosted_turns_is_shown_from_daimons_own_store(
         )
         assert store is not None and await store.create(path, "kept"), f"seeded {scope}"
     token = await sign_in_token(db_session_factory, owner)
+    async with agent_client(agents, owner.tenant_id, db_session_factory, token) as client:
+        claude = await client.get("/api/agents/ag_w/knowledge")
+    assert claude.json() == {"shared": False, "channels": []}, "a Claude record's is on Anthropic"
+    monkeypatch.setattr(agent_knowledge, "keeps_daimon_memory", lambda _agent_id: True)
     async with agent_client(agents, owner.tenant_id, db_session_factory, token) as client:
         stores = await client.get("/api/agents/ag_w/knowledge")
         text = await client.get(

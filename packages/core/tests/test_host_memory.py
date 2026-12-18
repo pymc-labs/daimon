@@ -5,6 +5,12 @@ from __future__ import annotations
 import uuid
 
 import pytest
+from anthropic import AsyncAnthropic
+from daimon.core.anthropic_guard import (
+    ANTHROPIC_UNCONFIGURED_PLACEHOLDER,
+    anthropic_disabled,
+    without_anthropic,
+)
 from daimon.core.host_memory import (
     HostMemory,
     HostMemoryError,
@@ -39,17 +45,18 @@ def _place(
     hold: TurnHold | None = None,
     shared_thread: bool = False,
     read_only: bool = False,
-    selfhosted: bool = False,
+    daimon_memory: bool = False,
+    account_id: uuid.UUID | None = None,
 ) -> HostMemoryPlace:
     return HostMemoryPlace(
         tenant_id=tenant_id,
         agent_id=uuid.uuid4(),
         agent_name="daimon",
-        account_id=uuid.uuid4(),
+        account_id=account_id or uuid.uuid4(),
         hold=hold,
         shared_thread=shared_thread,
         read_only=read_only,
-        selfhosted=selfhosted,
+        daimon_memory=daimon_memory,
     )
 
 
@@ -151,13 +158,13 @@ async def test_host_memory_when_personal_or_held_then_own_store(
 
 
 @pytest.mark.parametrize("kind", ["shared", "personal", "channel"])
-async def test_host_memory_when_self_hosted_then_daimons_own_store_and_no_anthropic(
+async def test_host_memory_when_daimon_record_then_daimons_own_store_and_no_anthropic(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession], kind: StoreKind
 ) -> None:
-    """A self-hosted turn's memory tools run on Daimon's store with no Anthropic client."""
+    """A Daimon record's memory tools run on Daimon's store with no Anthropic client."""
     tenant = await make_tenant(db_session)
     await db_session.commit()
-    place = _place(tenant.id, hold=_hold() if kind == "channel" else None, selfhosted=True)
+    place = _place(tenant.id, hold=_hold() if kind == "channel" else None, daimon_memory=True)
     memory = HostMemory(None, db_session_factory, place, kind)
 
     assert await memory.create("/notes/a.md", "hello world") == "Saved /notes/a.md."
@@ -181,3 +188,59 @@ async def test_host_memory_when_self_hosted_then_daimons_own_store_and_no_anthro
     assert not await store.delete(record), "so is a delete"
     await memory.delete("/notes/a.md")
     assert await store.records() == [], "deleted from the agent's own store"
+
+
+async def test_host_memory_when_claude_record_answers_self_hosted_then_its_anthropic_store(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """One memory per agent: a self-hosted reply of a Claude-record agent writes its
+    Anthropic store, under the turn's guard, and Daimon's store stays empty."""
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    state = FakeMemoryStoreState()
+    client = build_fake_anthropic(make_fake_memory_store_handler(state))
+    place = _place(tenant.id)
+    with without_anthropic():
+        await HostMemory(client, db_session_factory, place, "shared").create("/a.md", "x")
+        assert anthropic_disabled(), "the guard is back after the call"
+    store_id = await get_memory_store_id(db_session, tenant_id=tenant.id, agent_id=place.agent_id)
+    assert store_id is not None and len(state.memories[store_id]) == 1, "its Anthropic store"
+    assert (
+        await selfhosted_store(
+            db_session_factory, tenant_id=tenant.id, agent_id=place.agent_id, scope=SHARED_SCOPE
+        )
+        is None
+    ), "no second store in Daimon's database"
+
+
+async def test_host_memory_when_claude_record_and_no_anthropic_key_then_says_so(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    keyless = AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
+    memory = HostMemory(keyless, db_session_factory, _place(tenant.id), "shared")
+    with pytest.raises(HostMemoryError, match="no Anthropic key"):
+        await memory.view("/")
+
+
+async def test_host_memory_when_personal_then_unreachable_from_other_people_and_channels(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """One person's Daimon store is out of reach of another person and of a held channel."""
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    alice = _place(tenant.id, daimon_memory=True)
+    await HostMemory(None, db_session_factory, alice, "personal").create("/me.md", "alice")
+    bob = HostMemoryPlace(**{**_fields(alice), "account_id": uuid.uuid4()})
+    held = HostMemoryPlace(**{**_fields(alice), "hold": _hold()})
+    for other, kind in ((bob, "personal"), (bob, "shared"), (held, "channel")):
+        listed = await HostMemory(None, db_session_factory, other, kind).view("/")
+        assert listed == "No memories under /", f"{kind} of another place sees nothing"
+    with pytest.raises(HostMemoryError, match="No memory"):
+        await HostMemory(None, db_session_factory, bob, "personal").delete("/me.md")
+    assert await HostMemory(None, db_session_factory, alice, "personal").view("/me.md") == "alice"
+
+
+def _fields(place: HostMemoryPlace) -> dict[str, object]:
+    return {name: getattr(place, name) for name in HostMemoryPlace.__dataclass_fields__}

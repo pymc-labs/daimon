@@ -32,7 +32,13 @@ ROOM = "room-thread"
 
 
 def _origin(
-    tenant: uuid.UUID, account: uuid.UUID, thread: str, *, read_only: bool, attended: bool = True
+    tenant: uuid.UUID,
+    account: uuid.UUID,
+    thread: str,
+    *,
+    read_only: bool,
+    attended: bool = True,
+    record: str = "ma_agent",
 ) -> TurnOriginRow:
     return TurnOriginRow(
         id=uuid.uuid4(),
@@ -45,7 +51,7 @@ def _origin(
         platform="discord",
         parent_channel_id="channel",
         thread_id=thread,
-        responder_ma_agent_id="ma_agent",
+        responder_ma_agent_id=record,
         responder_name="Agent",
         configuration_target_ma_agent_id=None,
         configuration_target_name=None,
@@ -73,6 +79,8 @@ async def _open(
     personal: bool = False,
     selfhosted: bool = False,
     chat_personal: bool | None = None,
+    record: str = "ma_agent",
+    keyed: bool = True,
 ) -> HostMemoryPlace:
     tenant, account = uuid.uuid4(), uuid.uuid4()
     auth: AuthIdentity = auth_identity(
@@ -80,7 +88,7 @@ async def _open(
         tenant,
         role=Role.USER,
         platform="discord",
-        chat_agent_id=derive_agent_uuid(tenant_id=tenant, ma_agent_id="ma_agent"),
+        chat_agent_id=derive_agent_uuid(tenant_id=tenant, ma_agent_id=record),
         no_confirmation_surface=not selfhosted,
         anthropic_disabled=selfhosted,
     )
@@ -96,7 +104,7 @@ async def _open(
     monkeypatch.setattr(host_memory, "audience_mode", read_mode)
 
     def configured(_client: object) -> bool:
-        return not selfhosted
+        return keyed
 
     monkeypatch.setattr(tools, "anthropic_configured", configured)
     monkeypatch.setattr(
@@ -104,7 +112,12 @@ async def _open(
         "require_turn_origin",
         AsyncMock(
             return_value=_origin(
-                tenant, account, thread, read_only=read_only, attended=chat_personal is None
+                tenant,
+                account,
+                thread,
+                read_only=read_only,
+                attended=chat_personal is None,
+                record=record,
             )
         ),
     )
@@ -144,15 +157,27 @@ async def test_a_dm_turns_shared_memory_follows_the_mode(
     assert place.read_only is expected
 
 
-async def test_a_self_hosted_turn_opens_daimons_own_memory_with_no_anthropic_key(
+async def test_a_daimon_records_self_hosted_turn_opens_daimons_own_memory_with_no_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A self-hosted credential gets memory without a key, keyed as a self-hosted place."""
-    place = await _open(monkeypatch, mode="off", thread=ROOM, selfhosted=True)
-    assert place.selfhosted, "the turn's memory is Daimon's own store"
+    """A Daimon record's self-hosted turn gets memory without a key, in Daimon's own store."""
+    place = await _open(
+        monkeypatch, mode="off", thread=ROOM, selfhosted=True, record="sh_agent_1", keyed=False
+    )
+    assert place.daimon_memory, "the agent's memory is Daimon's own store"
     resolve = cast("AsyncMock", getattr(tools, "resolve_features"))  # noqa: B009
     assert resolve.await_args is not None, "features were read"
     assert resolve.await_args.args[2].backend == "selfhosted", "features judged as self-hosted"
+
+
+async def test_a_claude_records_self_hosted_turn_opens_its_anthropic_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One memory per agent: the record decides the store, never the reply's model."""
+    place = await _open(monkeypatch, mode="off", thread=ROOM, selfhosted=True)
+    assert not place.daimon_memory, "a Claude record keeps its Anthropic memory"
+    with pytest.raises(ToolError, match="no Anthropic key"):
+        await _open(monkeypatch, mode="off", thread=ROOM, selfhosted=True, keyed=False)
 
 
 async def test_shadow_logs_the_turn_on_would_change_and_never_text(
@@ -224,6 +249,7 @@ async def test_an_agent_chat_reads_personal_memory_only_when_opened_with_it(
             personal=True,
             selfhosted=True,
             chat_personal=True,
+            record="sh_agent_1",
         )
         assert place.read_only, "an agent chat turn has no built-ins to write with"
         assert place.account_id is not None, "the caller's own personal memory"
@@ -236,4 +262,5 @@ async def test_an_agent_chat_reads_personal_memory_only_when_opened_with_it(
             personal=True,
             selfhosted=True,
             chat_personal=False,
+            record="sh_agent_1",
         )

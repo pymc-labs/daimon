@@ -1,18 +1,21 @@
 """One memory store, whoever keeps it: the port behind the memory tools, commands and views.
 
-Claude, OpenAI and Gemini turns keep memory in Managed Agents memory stores
-(`AnthropicMemoryStore`). A self-hosted turn never calls Anthropic, so its memory is
-Daimon's own (`SelfHostedMemoryStore`); the same paths, caps and rules apply to both.
+One memory per agent (`keeps_daimon_memory`): an agent whose record is on Claude keeps its
+memory in Managed Agents memory stores (`AnthropicMemoryStore`) for every reply, on Claude,
+OpenAI, Gemini or a self-hosted model alike. An agent whose record is Daimon's own keeps it in
+Daimon's database (`SelfHostedMemoryStore`) and never calls Anthropic. The same paths and
+rules apply to both.
 """
 
 from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Final, Protocol
 
 import anthropic as anthropic_errors
 from anthropic import AsyncAnthropic
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.mux_compat import (
     create_memory,
     delete_memory,
@@ -24,8 +27,21 @@ from daimon.core.stores import selfhosted_memory
 from mux.contracts.ids import Scope
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+ANTHROPIC_MEMORY_UNAVAILABLE: Final = (
+    "This agent's memory is kept with Anthropic, and this Daimon install has no Anthropic "
+    "key, so its memory can't be read or written."
+)
+
 # 404: already gone. 409/412: changed since it was listed.
 _STALE = (404, 409, 412)
+
+
+def keeps_daimon_memory(ma_agent_id: str) -> bool:
+    """Whether the agent's one memory is Daimon's own: its record is Daimon's, not Claude's.
+
+    The model a reply runs on never changes it, so every path finds the same memory.
+    """
+    return ma_agent_id.startswith(DAIMON_ID_PREFIXES)
 
 
 @dataclass(frozen=True, slots=True)

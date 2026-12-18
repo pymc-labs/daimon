@@ -76,6 +76,17 @@ def without_anthropic() -> Iterator[None]:
         _disabled.reset(token)
 
 
+@contextmanager
+def anthropic_allowed() -> Iterator[None]:
+    """Lift the guard for the one Anthropic use a self-hosted reply keeps: the memory of an
+    agent whose record is on Claude, which stays its one memory on every model."""
+    token = _disabled.set(False)
+    try:
+        yield
+    finally:
+        _disabled.reset(token)
+
+
 @asynccontextmanager
 async def independent_wake_provider_context() -> AsyncIterator[None]:
     """Start a host-owned queued wake outside the draining turn's provider context.

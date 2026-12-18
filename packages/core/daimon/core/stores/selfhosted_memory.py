@@ -1,4 +1,4 @@
-"""Daimon-owned memory stores, for self-hosted turns (`memory_store.SelfHostedMemoryStore`).
+"""Daimon-owned memory stores, for agents whose record is Daimon's (`memory_store`).
 
 A store is one per live (tenant, agent, scope); `scope` is `shared`,
 `personal:<account id>` or `channel:<platform>:<channel id>`. Writes and deletes

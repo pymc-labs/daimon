@@ -185,12 +185,10 @@ async def test_personal_report_scans_memory_kept_by_self_hosted_turns(
     assert "77" not in out, "examples are redacted"
 
 
-async def test_list_and_show_read_a_self_hosted_agents_own_memory(
+async def test_list_and_show_read_a_daimon_records_own_memory(
     db_session, db_session_factory, monkeypatch
 ) -> None:
-    """An agent on the self-hosted backend is read from the memory its turns keep."""
-    from unittest.mock import AsyncMock
-
+    """An agent whose record is Daimon's is read from Daimon's store, never Anthropic's."""
     from daimon.adapters.cli.commands import memory as memory_module
     from daimon.core.memory_store import selfhosted_store
     from daimon.core.stores.selfhosted_memory import SHARED_SCOPE
@@ -206,7 +204,7 @@ async def test_list_and_show_read_a_self_hosted_agents_own_memory(
         create=True,
     )
     assert store is not None and await store.create("/s.md", "beta"), "seeded"
-    monkeypatch.setattr(memory_module, "runs_selfhosted", AsyncMock(return_value=True))
+    monkeypatch.setattr(memory_module, "keeps_daimon_memory", lambda _agent_id: True)
     where = {"platform": "discord", "workspace": "999", "agent": "daimon"}
     listed = Console(record=True)
     await memory_list_impl(rt=rt, console=listed, as_json=False, **where)

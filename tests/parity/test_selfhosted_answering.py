@@ -5,9 +5,9 @@ agent answering (`selfhosted_answering`). The kinds: the setup's own record, ano
 record, a Daimon-owned record of another provider (`dm_agent_`) and a Managed Agents agent, each
 answering by its own choice of backend. Skills load from the answering agent's own record;
 approvals and watches reach only its own conversation; long jobs run on the harness record and
-stay the answering agent's; memory follows its own backend. A Managed Agents agent has no record
-here, so a pin named for it is refused, never loaded from another record: its custom skills are
-declared drops when it moves.
+stay the answering agent's; memory follows its own record (one memory per agent). A Managed
+Agents agent has no record here, so a pin named for it is refused, never loaded from another
+record: its custom skills are declared drops when it moves.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from daimon.adapters.mcp.tools._conversation_calls import journal_calls
 from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.long_jobs_selfhosted import AGENT_KEY, MODEL_KEY, harness_agent
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.memory_view import runs_selfhosted
+from daimon.core.memory_store import keeps_daimon_memory
 from daimon.core.skills.ingest import bundle_from_files
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
@@ -143,17 +143,10 @@ async def test_approvals_watches_and_jobs_are_the_answering_agents_own(
 
 
 @pytest.mark.parametrize("answering", KINDS)
-async def test_memory_follows_the_answering_agents_own_backend(
-    db_session_factory: async_sessionmaker[AsyncSession], answering: str
-) -> None:
-    async with db_session_factory() as db, db.begin():
-        tenant = await make_tenant(db)
-        if answering != SETUP:
-            await _prefers_selfhosted(db, tenant.id, answering)
-    async with db_session_factory() as db:
-        for place in ({}, {"platform": "discord", "channel_id": "unpinned"}):
-            assert await runs_selfhosted(db, tenant_id=tenant.id, ma_agent_id=answering, **place)
-        assert not await runs_selfhosted(db, tenant_id=tenant.id, ma_agent_id="agent_elsewhere")
+def test_memory_follows_the_answering_agents_own_record(answering: str) -> None:
+    """One memory per agent: a Daimon record keeps Daimon's store, a Claude record its
+    Anthropic one, whichever model answers."""
+    assert keeps_daimon_memory(answering) == (answering != "agent_4"), answering
 
 
 def _scope(tenant_id: UUID, account_id: UUID) -> Scope:

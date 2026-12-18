@@ -18,7 +18,8 @@ Command grammar, the same on Discord, Slack and Teams (`parse_memory_args`):
   content hashes), so a stale or guessed code deletes nothing, and a memory
   written or changed meanwhile is kept and reported.
 
-An agent whose turns here run self-hosted shows Daimon's own stores (`memory_store`).
+An agent whose record is Daimon's own shows Daimon's own stores; any other agent its
+Anthropic ones, whatever model its replies run on (`memory_store.keeps_daimon_memory`).
 """
 
 from __future__ import annotations
@@ -31,7 +32,6 @@ from typing import Literal
 from anthropic import AsyncAnthropic
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.channel_audience import settled_audience
-from daimon.core.channel_backend import current_agent_backend, effective_thread_backend
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
@@ -39,6 +39,7 @@ from daimon.core.memory_store import (
     AnthropicMemoryStore,
     MemoryRecord,
     MemoryStore,
+    keeps_daimon_memory,
     selfhosted_store,
 )
 from daimon.core.mux_backend import resource_scope
@@ -70,39 +71,8 @@ class ChannelAgent:
     # The place is held (`daimon.core.turn_hold`): its memory is the channel's
     # own and personal memory is not used there.
     hold: TurnHold | None = None
-    # Its turns here run self-hosted: its memory is Daimon's own store (`runs_selfhosted`).
-    selfhosted: bool = False
-
-
-async def runs_selfhosted(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    ma_agent_id: str,
-    platform: str | None = None,
-    channel_id: str | None = None,
-    thread_id: str | None = None,
-    caller_id: str | None = None,
-) -> bool:
-    """Whether the agent's turns here run self-hosted, so its memory is Daimon's own store: a
-    self-hosted agent, or the backend its turns get here (`effective_thread_backend`), or with
-    no place its own choice of backend."""
-    if ma_agent_id.startswith("sh_agent_"):
-        return True
-    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id)
-    if platform is None or channel_id is None:
-        own = await current_agent_backend(session, tenant_id, agent_id)
-        return own is not None and own.backend == "selfhosted"
-    backend = await effective_thread_backend(
-        session,
-        tenant_id=tenant_id,
-        platform=platform,
-        channel_id=channel_id,
-        thread_id=thread_id,
-        caller_id=caller_id,
-        agent_id=agent_id,
-    )
-    return backend == "selfhosted"
+    # Its record is Daimon's: its memory is Daimon's own store (`keeps_daimon_memory`).
+    daimon_memory: bool = False
 
 
 async def held_place(
@@ -203,23 +173,13 @@ async def resolve_channel_agent(
         parent_channel_id=channel_id if thread_id is not None else None,
     ):
         return None
-    async with sessionmaker() as session:
-        selfhosted = await runs_selfhosted(
-            session,
-            tenant_id=tenant_id,
-            platform=platform,
-            channel_id=channel_id,
-            thread_id=thread_id,
-            caller_id=user_id,
-            ma_agent_id=str(agent.id),
-        )
     return ChannelAgent(
         agent_name=config.agent_name,
         tenant_id=tenant_id,
         agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
         account_id=principal.account_id,
         hold=hold,
-        selfhosted=selfhosted,
+        daimon_memory=keeps_daimon_memory(str(agent.id)),
     )
 
 
@@ -231,7 +191,7 @@ async def get_shared_memory_store(
     scope: Scope | None = None,
 ) -> MemoryStore | None:
     """The store a `memory` command shows: the held channel's own, else the agent-wide one."""
-    if agent.selfhosted:
+    if agent.daimon_memory:
         return await selfhosted_store(
             sessionmaker,
             tenant_id=agent.tenant_id,
@@ -309,7 +269,7 @@ async def get_own_personal_memory_store(
     """
     if agent.hold is not None:
         return None
-    if agent.selfhosted:
+    if agent.daimon_memory:
         return await selfhosted_store(
             sessionmaker,
             tenant_id=agent.tenant_id,

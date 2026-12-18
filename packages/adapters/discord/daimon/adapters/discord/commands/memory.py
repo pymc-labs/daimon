@@ -23,7 +23,7 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
-from daimon.core.memory_store import MemoryStore
+from daimon.core.memory_store import MemoryStore, keeps_daimon_memory
 from daimon.core.memory_view import (
     ChannelAgent,
     PersonalMemoryReply,
@@ -34,7 +34,6 @@ from daimon.core.memory_view import (
     list_memory_paths,
     parse_memory_args,
     personal_memory_reply,
-    runs_selfhosted,
 )
 from daimon.core.mux_backend import resource_scope
 from daimon.core.platform_words import DESCRIPTIONS
@@ -124,23 +123,13 @@ async def _resolve_agent(
         parent_channel_id=str(parent) if parent is not None else None,
     ):
         return None
-    async with runtime.sessionmaker() as session:
-        selfhosted = await runs_selfhosted(
-            session,
-            tenant_id=tenant_id,
-            platform="discord",
-            channel_id=str(parent if parent is not None else interaction.channel_id),
-            thread_id=str(interaction.channel_id) if parent is not None else None,
-            caller_id=str(interaction.user.id),
-            ma_agent_id=str(agent.id),
-        )
     return ChannelAgent(
         agent_name=config.agent_name,
         tenant_id=tenant_id,
         agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
         account_id=principal.account_id,
         hold=hold,
-        selfhosted=selfhosted,
+        daimon_memory=keeps_daimon_memory(str(agent.id)),
     )
 
 

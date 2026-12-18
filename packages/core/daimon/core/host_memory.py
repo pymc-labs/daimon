@@ -1,20 +1,24 @@
 """Daimon-hosted memory tools over the agent's existing memory stores.
 
-A backend without native memory stores (OpenAI, Gemini) reaches the same
-shared, personal and channel stores a Claude session mounts, through the host.
+A backend without native memory stores (OpenAI, Gemini, a self-hosted model) reaches the
+same shared, personal and channel stores a Claude session mounts, through the host.
 The store follows the turn's credential (`choose_store`), never an argument
-that could name another place or person. A self-hosted turn never calls
-Anthropic, so it gets the same stores kept by Daimon (`memory_store`).
+that could name another place or person. One memory per agent
+(`memory_store.keeps_daimon_memory`): an agent whose record is on Claude reaches its
+Anthropic stores on every model, a self-hosted one included; an agent whose record is
+Daimon's own gets the same stores kept by Daimon and never calls Anthropic.
 """
 
 from __future__ import annotations
 
 import uuid
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Final, Literal
 
 import structlog
 from anthropic import AsyncAnthropic
+from daimon.core.anthropic_guard import anthropic_allowed, anthropic_configured
 from daimon.core.channel_audience import audience_mode
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.memory_resource import (
@@ -23,6 +27,7 @@ from daimon.core.memory_resource import (
     ensure_personal_memory_store_and_mount,
 )
 from daimon.core.memory_store import (
+    ANTHROPIC_MEMORY_UNAVAILABLE,
     AnthropicMemoryStore,
     MemoryRecord,
     MemoryStore,
@@ -88,8 +93,8 @@ class HostMemoryPlace:
     read_only: bool
     # A routine fire whose result reaches more than its owner (`mounts_personal_memory`).
     routine_posts: bool = False
-    # A self-hosted turn: its memory is Daimon's own store, never Anthropic's.
-    selfhosted: bool = False
+    # The agent's record is Daimon's: its memory is Daimon's own store, never Anthropic's.
+    daimon_memory: bool = False
 
 
 def choose_store(
@@ -153,7 +158,9 @@ def check_content(content: str) -> str:
 class HostMemory:
     """One turn's memory store, provisioned on first use like a session mount.
 
-    A self-hosted place (`HostMemoryPlace.selfhosted`) keeps it in Daimon's own store.
+    A Daimon record's place (`HostMemoryPlace.daimon_memory`) keeps it in Daimon's own store.
+    Any other agent's is on Anthropic, reached even from a self-hosted turn, whose guard
+    is lifted for these calls only.
     """
 
     def __init__(
@@ -170,7 +177,7 @@ class HostMemory:
 
     async def _store(self) -> MemoryStore:
         place = self._place
-        if place.selfhosted:
+        if place.daimon_memory:
             if self._kind == "channel":
                 assert place.hold is not None  # choose_store
                 scope = channel_scope(place.hold.platform, place.hold.channel_id)
@@ -188,7 +195,8 @@ class HostMemory:
             )
             assert store is not None  # created
             return store
-        assert self._anthropic is not None  # open_host_memory
+        if self._anthropic is None or not anthropic_configured(self._anthropic):
+            raise HostMemoryError(ANTHROPIC_MEMORY_UNAVAILABLE)
         common = (self._anthropic, self._session_factory)
         if self._kind == "channel":
             assert place.hold is not None  # choose_store
@@ -224,6 +232,9 @@ class HostMemory:
             resource_scope(tenant_id=str(place.tenant_id)),
         )
 
+    def _on_store(self) -> AbstractContextManager[None]:
+        return nullcontext() if self._place.daimon_memory else anthropic_allowed()
+
     def _writable(self) -> None:
         if self._place.read_only:
             raise HostMemoryError("Memory is read-only here.")
@@ -237,36 +248,41 @@ class HostMemory:
 
     async def view(self, path: str) -> str:
         """A file's content, or the paths under a directory."""
-        path, store = check_path(path), await self._store()
-        records = await store.records()
-        exact = next((r for r in records if r.path == path), None)
-        if exact is not None:
-            return await store.read(exact)
-        prefix = path if path.endswith("/") else f"{path}/"
-        listed = [r.path for r in records if r.path.startswith(prefix)]
-        return "\n".join(listed) if listed else f"No memories under {prefix}"
+        with self._on_store():
+            path, store = check_path(path), await self._store()
+            records = await store.records()
+            exact = next((r for r in records if r.path == path), None)
+            if exact is not None:
+                return await store.read(exact)
+            prefix = path if path.endswith("/") else f"{path}/"
+            listed = [r.path for r in records if r.path.startswith(prefix)]
+            return "\n".join(listed) if listed else f"No memories under {prefix}"
 
     async def create(self, path: str, content: str) -> str:
         self._writable()
-        path, content, store = check_path(path), check_content(content), await self._store()
-        if any(r.path == path for r in await store.records()) or not await store.create(
-            path, content
-        ):
-            raise HostMemoryError(f"A memory already exists at {path}.")
+        with self._on_store():
+            path, content, store = check_path(path), check_content(content), await self._store()
+            if any(r.path == path for r in await store.records()) or not await store.create(
+                path, content
+            ):
+                raise HostMemoryError(f"A memory already exists at {path}.")
         return f"Saved {path}."
 
     async def str_replace(self, path: str, old: str, new: str) -> str:
         self._writable()
-        path, store = check_path(path), await self._store()
-        record = await self._record(store, path)
-        content = check_content(replace_once(await store.read(record), old, new))
-        if not await store.update(record, content):
-            raise HostMemoryError(f"The memory at {path} changed meanwhile; view it and retry.")
+        changed = f"The memory at {path} changed meanwhile; view it and retry."
+        with self._on_store():
+            path, store = check_path(path), await self._store()
+            record = await self._record(store, path)
+            content = check_content(replace_once(await store.read(record), old, new))
+            if not await store.update(record, content):
+                raise HostMemoryError(changed)
         return f"Updated {path}."
 
     async def delete(self, path: str) -> str:
         self._writable()
-        path, store = check_path(path), await self._store()
-        if not await store.delete(await self._record(store, path)):
-            raise HostMemoryError(f"The memory at {path} changed meanwhile; view it and retry.")
+        with self._on_store():
+            path, store = check_path(path), await self._store()
+            if not await store.delete(await self._record(store, path)):
+                raise HostMemoryError(f"The memory at {path} changed meanwhile; view it and retry.")
         return f"Deleted {path}."

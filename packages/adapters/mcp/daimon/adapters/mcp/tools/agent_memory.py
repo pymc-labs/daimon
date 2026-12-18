@@ -24,6 +24,7 @@ from daimon.core.host_memory import (
     choose_store,
 )
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.memory_store import ANTHROPIC_MEMORY_UNAVAILABLE, keeps_daimon_memory
 from daimon.core.provider_routine import routine_of_scope, workflow_of_scope
 from daimon.core.routines import mounts_personal_memory
 from daimon.core.stores import agent_chat_conversations as conversations
@@ -43,13 +44,14 @@ async def open_host_memory(
     """The turn's memory store, refused where a Claude session would mount none."""
     if auth.routine_id is not None or auth.execution_id is not None or auth.is_external_agent:
         raise ToolError("Memory tools need a conversation.")
-    # A self-hosted turn keeps its memory in Daimon's own store and needs no Anthropic key.
     selfhosted = auth.anthropic_disabled
-    if not selfhosted and (
-        not auth.no_confirmation_surface or not anthropic_configured(runtime.client)
-    ):
+    if not selfhosted and not auth.no_confirmation_surface:
         raise ToolError("Memory is not available for this agent.")
     origin = await require_turn_origin(runtime, auth, origin_context_id)
+    # One memory per agent: its record decides the store, never the reply's model.
+    daimon_memory = keeps_daimon_memory(origin.responder_ma_agent_id)
+    if not daimon_memory and not anthropic_configured(runtime.client):
+        raise ToolError(ANTHROPIC_MEMORY_UNAVAILABLE)
     chat = None
     if (conversation_id := conversation_of_scope(origin.thread_id)) is not None:
         async with runtime.session_factory() as session:
@@ -123,7 +125,7 @@ async def open_host_memory(
         shared_thread=auth.requester_account_id is not None,
         read_only=read_only,
         routine_posts=routine_posts,
-        selfhosted=selfhosted,
+        daimon_memory=daimon_memory,
     )
     try:
         kind = choose_store(
@@ -135,7 +137,7 @@ async def open_host_memory(
         )
     except HostMemoryError as exc:
         raise ToolError(str(exc)) from exc
-    return HostMemory(None if selfhosted else runtime.client, runtime.session_factory, place, kind)
+    return HostMemory(runtime.client, runtime.session_factory, place, kind)
 
 
 async def _open(

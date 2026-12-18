@@ -16,6 +16,7 @@ from daimon.adapters.cli.errors import run_cli
 from daimon.adapters.cli.flags import JSON_OPTION
 from daimon.adapters.cli.output import emit_rows
 from daimon.adapters.cli.runtime import CliRuntime, build_runtime
+from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.config import load_settings
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.errors import DaimonError
@@ -25,9 +26,10 @@ from daimon.core.memory_store import (
     AnthropicMemoryStore,
     MemoryStore,
     SelfHostedMemoryStore,
+    keeps_daimon_memory,
     selfhosted_store,
 )
-from daimon.core.memory_view import get_memory_content, list_memory_paths, runs_selfhosted
+from daimon.core.memory_view import get_memory_content, list_memory_paths
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import retrieve_memory_store
 from daimon.core.stores import selfhosted_memory
@@ -72,11 +74,7 @@ async def _resolve_store(
     if ma_agent is None:
         raise DaimonError(f"agent {agent!r} not found for {platform}/{workspace}")
     agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(ma_agent.id))
-    async with rt.sessionmaker() as session:
-        selfhosted = await runs_selfhosted(
-            session, tenant_id=tenant_id, ma_agent_id=str(ma_agent.id)
-        )
-    if selfhosted:
+    if keeps_daimon_memory(str(ma_agent.id)):
         return await selfhosted_store(
             rt.sessionmaker, tenant_id=tenant_id, agent_id=agent_uuid, scope=SHARED_SCOPE
         )
@@ -209,6 +207,11 @@ async def memory_personal_report_impl(
         bound = await list_memory_stores(session, tenant_id=tenant_id)
         own = await selfhosted_memory.list_shared_stores(session, tenant_id=tenant_id)
     found: list[tuple[uuid.UUID, str, MemoryStore]] = []
+    if bound and not anthropic_configured(rt.anthropic):
+        console.print(
+            f"Skipped {len(bound)} shared memories kept with Anthropic: no Anthropic key."
+        )
+        bound = []
     for store_tenant, agent_id, store_id in bound:
         scope = resource_scope(tenant_id=str(store_tenant))
         named = await retrieve_memory_store(rt.anthropic, store_id, scope=scope)

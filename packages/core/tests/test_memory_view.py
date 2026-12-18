@@ -7,8 +7,10 @@ import uuid
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.memory_store import selfhosted_store
 from daimon.core.memory_view import (
     ChannelAgent,
+    MemoryRequest,
     get_channel_memory_store,
     get_own_personal_memory_store,
     parse_memory_args,
@@ -26,9 +28,10 @@ from daimon.core.stores.identity import (
     get_or_create_platform_principal,
     mark_principal_foreign,
 )
+from daimon.core.stores.selfhosted_memory import personal_scope
 from daimon.core.stores.shared_channels import mark_channel_shared
 from daimon.core.turn_hold import RequesterOrg, TurnHold
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_account, make_tenant
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
@@ -240,3 +243,43 @@ async def test_an_asker_not_proven_a_member_of_an_unshared_channel_never_reads_a
             session, tenant_id=tenant.id, platform="slack", external_id="U-SYN-1"
         )
         assert principal is None, "nothing is recorded about an asker from here"
+
+
+async def test_forget_mine_clears_a_daimon_records_own_store_and_no_one_elses(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """One memory per agent: a Daimon record's `memory mine` and `forget-mine` act on
+    Daimon's store; a Claude record never reads it."""
+    tenant = await make_tenant(db_session)
+    me = await make_account(db_session, tenant=tenant)
+    them = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    agent_id = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="sh_agent_1")
+    for account, path in ((me, "/mine.md"), (them, "/theirs.md")):
+        store = await selfhosted_store(
+            db_session_factory,
+            tenant_id=tenant.id,
+            agent_id=agent_id,
+            scope=personal_scope(account.id),
+            create=True,
+            account_id=account.id,
+        )
+        assert store is not None and await store.create(path, "x"), "seeded"
+    client = build_fake_anthropic(make_fake_memory_store_handler(FakeMemoryStoreState()))
+    agent = ChannelAgent("daimon", tenant.id, agent_id, me.id, daimon_memory=True)
+
+    async def reply(request: MemoryRequest, on: ChannelAgent = agent) -> str:
+        store = await get_own_personal_memory_store(db_session_factory, client, on)
+        answer = await personal_memory_reply(
+            store, agent_name="daimon", request=request, command="/memory"
+        )
+        return " ".join((answer.title, *answer.paths, answer.hint or ""))
+
+    claude = ChannelAgent("daimon", tenant.id, agent_id, me.id)
+    assert "no personal memory" in await reply(MemoryRequest("mine_list"), claude)
+    assert "/mine.md" in await reply(MemoryRequest("mine_list"))
+    code = (await reply(MemoryRequest("forget_ask"))).split()[-1]
+    assert (await reply(MemoryRequest("forget_confirm", code))).startswith("Deleted 1 file")
+    assert "no personal memory" in await reply(MemoryRequest("mine_list"))
+    other = ChannelAgent("daimon", tenant.id, agent_id, them.id, daimon_memory=True)
+    assert "/theirs.md" in await reply(MemoryRequest("mine_list"), other), "theirs is kept"
