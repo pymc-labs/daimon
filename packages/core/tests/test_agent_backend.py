@@ -517,11 +517,19 @@ async def test_downgrade_prior_reader_accepts_real_nondefault_allowlist_write(ow
     assert environment_spec is not None and environment_spec.loader is not None
     environment_module = importlib.util.module_from_spec(environment_spec)
     environment_spec.loader.exec_module(environment_module)
+    no_environment_path = path.with_name("0275_backend_no_environment.py")
+    no_environment_spec = importlib.util.spec_from_file_location(
+        "agent_no_environment_restore", no_environment_path
+    )
+    assert no_environment_spec is not None and no_environment_spec.loader is not None
+    no_environment_module = importlib.util.module_from_spec(no_environment_spec)
+    no_environment_spec.loader.exec_module(no_environment_module)
     async with sessions.begin() as session:
         connection = await session.connection()
 
         def downgrade(sync):
             with Operations.context(MigrationContext.configure(sync)):
+                no_environment_module.downgrade()
                 environment_module.downgrade()
                 effort_module.downgrade()
                 owner_module.downgrade()
@@ -549,6 +557,7 @@ async def test_downgrade_prior_reader_accepts_real_nondefault_allowlist_write(ow
                     owner_module.upgrade()
                     effort_module.upgrade()
                     environment_module.upgrade()
+                    no_environment_module.upgrade()
 
             await connection.run_sync(upgrade)
     async with sessions() as session:
