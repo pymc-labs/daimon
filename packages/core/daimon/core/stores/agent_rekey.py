@@ -106,6 +106,7 @@ KEPT: Final[dict[tuple[str, str], str]] = {
     ("agent_versions", "agent_id"): "the old record's provider versions",
     ("agent_toolset_versions", "agent_id"): "the old record's versions; the new one counts its own",
     ("selfhosted_agent_versions", "agent_id"): "the Daimon record's own history",
+    ("selfhosted_setups", "agent_id"): "the harness's own agent record, not a Daimon agent",
     ("agent_drafts", "agent_id"): "drafts were made against the old version",
     ("thread_model_consents", "agent_id"): "consent covered the old revision; dropped at the move",
     ("agent_tool_rule_history", "agent_id"): "history",
