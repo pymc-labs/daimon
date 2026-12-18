@@ -33,6 +33,7 @@ from daimon.core.features.resolver import (
     Unavailable,
     resolve_feature,
 )
+from daimon.core.memory_store import keeps_daimon_memory
 from daimon.core.stores.domain import FeatureValueRow
 from daimon.core.stores.feature_values import feature_revision, place_values
 from daimon.core.stores.support import get_support_setup
@@ -99,14 +100,13 @@ def _adapter_set_up(settings: Settings, platform: str) -> bool:
     return adapters.get(platform) is not None
 
 
-def _memory_store_set_up(settings: Settings, backend: str | None) -> bool:
-    """Self-hosted turns keep memory in Daimon's own store; every other backend's lives with
-    Anthropic. An unknown backend counts as self-hosted wherever self-hosted turns run."""
-    if backend == "selfhosted" or (
-        backend is None and deployment_on(settings, "selfhosted_harness", "*")
-    ):
-        return True
-    return settings.anthropic.api_key is not None
+def _memory_store_set_up(settings: Settings, agent_id: str | None) -> bool:
+    """One memory per agent, whatever model replies: a Daimon record's is in Daimon's own
+    database, any other agent's with Anthropic, so it needs the Anthropic key. With no agent
+    named, every agent the install can reach has one: without the key, only Daimon records."""
+    return (
+        agent_id is None or keeps_daimon_memory(agent_id) or settings.anthropic.api_key is not None
+    )
 
 
 _SETUP: Final[Mapping[Requirement, Callable[[Settings], bool]]] = {
@@ -183,7 +183,7 @@ def unavailable_reason(
     ]
     if settings is not None and (
         ("platform_adapter" in judged and not _adapter_set_up(settings, place.platform))
-        or ("memory_store" in judged and not _memory_store_set_up(settings, place.backend))
+        or ("memory_store" in judged and not _memory_store_set_up(settings, place.agent_id))
         or not all(
             support_met(need, settings, place.platform, support)
             for need in judged
