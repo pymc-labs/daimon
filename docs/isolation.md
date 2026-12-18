@@ -122,10 +122,15 @@ does not hide what others wrote to the shared store.
 Tightening access replaces an idle writable session. An active session refuses
 the restricted turn instead. The replacement skips the old session's checkpoint
 and uncommitted workspace files, and history supplies the new turn's context.
-An isolated agent-chat session started from an uploaded bundle mounts no
-vault, keys, memory or repo. For an agent that is not on Claude, Daimon keeps
-the bundle itself and the conversation carries it as a file in the agent's
-uploads folder, up to 10 MiB.
+
+An isolated agent's agent-chat conversation runs its own definition alone: no
+vault, keys, connector or MCP server, memory, repository, helper agent or
+platform, feature or channel skill. On Claude this holds for a session started
+from an uploaded bundle; on another provider, for every conversation. A bundle
+needs an isolated agent on every provider. On another provider Daimon keeps it
+and the first message carries it as a file in the agent's uploads folder, up to
+10 MiB. Setting or removing the mark ends the agent's open conversations: a
+follow-up is refused as an agent change.
 
 People manage their own store in chat:
 
