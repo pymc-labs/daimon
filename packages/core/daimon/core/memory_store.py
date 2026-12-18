@@ -61,7 +61,9 @@ class MemoryStore(Protocol):
         """Every memory in the store, sorted by path."""
         ...
 
-    async def read(self, record: MemoryRecord) -> str: ...
+    async def read(self, record: MemoryRecord) -> str | None:
+        """The memory's content; None when it is gone."""
+        ...
 
     async def create(self, path: str, content: str) -> bool:
         """Save a new memory; False when `path` is taken."""
@@ -95,8 +97,11 @@ class AnthropicMemoryStore:
         ]
         return sorted(records, key=lambda record: record.path)
 
-    async def read(self, record: MemoryRecord) -> str:
-        memory = await read_memory(self._client, self.id, record.id, scope=self._scope)
+    async def read(self, record: MemoryRecord) -> str | None:
+        try:
+            memory = await read_memory(self._client, self.id, record.id, scope=self._scope)
+        except anthropic_errors.NotFoundError:
+            return None
         return memory.content or ""
 
     async def create(self, path: str, content: str) -> bool:
@@ -156,15 +161,14 @@ class SelfHostedMemoryStore:
             )
         return [MemoryRecord(id=str(id_), path=path, content_sha256=sha) for id_, path, sha in rows]
 
-    async def read(self, record: MemoryRecord) -> str:
+    async def read(self, record: MemoryRecord) -> str | None:
         async with self._session_factory() as session:
-            content = await selfhosted_memory.read_memory(
+            return await selfhosted_memory.read_memory(
                 session,
                 tenant_id=self._tenant_id,
                 store_id=self._store_id,
                 memory_id=uuid.UUID(record.id),
             )
-        return content or ""
 
     async def create(self, path: str, content: str) -> bool:
         async with self._session_factory() as session, session.begin():

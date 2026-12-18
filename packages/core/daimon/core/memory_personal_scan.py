@@ -121,7 +121,7 @@ async def scan_shared_memory(store: MemoryStore, *, max_examples: int = 3) -> St
     scan = StoreScan(memory_store_id=store.id)
     for record in await store.records():
         scan.memories += 1
-        content = await store.read(record)
+        content = await store.read(record) or ""
         lines = [line for line in content.splitlines() if line.strip()]
         hit = next((line for line in lines if line_looks_personal(line)), None)
         if hit is None and not path_looks_personal(record.path):

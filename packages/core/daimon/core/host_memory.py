@@ -253,7 +253,10 @@ class HostMemory:
             records = await store.records()
             exact = next((r for r in records if r.path == path), None)
             if exact is not None:
-                return await store.read(exact)
+                content = await store.read(exact)
+                if content is None:
+                    raise HostMemoryError(f"No memory at {path}.")
+                return content
             prefix = path if path.endswith("/") else f"{path}/"
             listed = [r.path for r in records if r.path.startswith(prefix)]
             return "\n".join(listed) if listed else f"No memories under {prefix}"
@@ -274,7 +277,9 @@ class HostMemory:
         with self._on_store():
             path, store = check_path(path), await self._store()
             record = await self._record(store, path)
-            content = check_content(replace_once(await store.read(record), old, new))
+            if (current := await store.read(record)) is None:
+                raise HostMemoryError(changed)
+            content = check_content(replace_once(current, old, new))
             if not await store.update(record, content):
                 raise HostMemoryError(changed)
         return f"Updated {path}."

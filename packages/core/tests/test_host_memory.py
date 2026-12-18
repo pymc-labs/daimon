@@ -244,3 +244,22 @@ async def test_host_memory_when_personal_then_unreachable_from_other_people_and_
 
 def _fields(place: HostMemoryPlace) -> dict[str, object]:
     return {name: getattr(place, name) for name in HostMemoryPlace.__dataclass_fields__}
+
+
+async def test_a_vanished_memory_reads_as_gone_not_empty(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    store = await selfhosted_store(
+        db_session_factory,
+        tenant_id=tenant.id,
+        agent_id=uuid.uuid4(),
+        scope=SHARED_SCOPE,
+        create=True,
+    )
+    assert store is not None
+    await store.create("/a.md", "x")
+    [record] = await store.records()
+    assert await store.delete(record)
+    assert await store.read(record) is None, "a deleted memory is gone, not empty"
