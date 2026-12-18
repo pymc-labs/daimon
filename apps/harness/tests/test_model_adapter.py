@@ -186,7 +186,7 @@ async def test_live_azure_responses(tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.parametrize("failure", ["http", "missing_usage", "cancelled"])
-async def test_sdk_unmeasured_request_never_invents_usage(
+async def test_sdk_unmeasured_request_ends_as_an_estimate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     import asyncio
@@ -257,7 +257,8 @@ async def test_sdk_unmeasured_request_never_invents_usage(
         with pytest.raises(HarnessError):
             await task
     assert calls == 1
-    assert not any(kind == "usage" for kind, _ in events)
+    usages = [data for kind, data in events if kind == "usage"]
+    assert [data.get("estimated") for data in usages] == [True], "it ends as an estimate"
     error = next(data for kind, data in events if kind == "error")
     assert error["kind"] == "usage_unavailable"
     start = next(data for kind, data in events if kind == "model_request_started")

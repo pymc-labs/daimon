@@ -28,7 +28,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, InvalidOperation
-from typing import cast
+from typing import Literal, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -37,7 +37,6 @@ from aiohttp import web
 from mux.drivers.selfhosted.wire import EventType
 from pydantic import JsonValue
 
-from .codex_relay import usage_data
 from .errors import HarnessError
 from .providers import ApiStyle, Provider, ProviderRegistry, auth_headers
 from .runtime import Video
@@ -501,6 +500,25 @@ GENERATED = frozenset(
 )
 
 
+def usage_data(usage: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Require actual counts; optional detail fields have the Responses default 0."""
+    values = {
+        "input_tokens": usage.get("input_tokens"),
+        "output_tokens": usage.get("output_tokens"),
+    }
+    for source, destination, name in (
+        ("input_tokens_details", "cached_input_tokens", "cached_tokens"),
+        ("output_tokens_details", "reasoning_tokens", "reasoning_tokens"),
+    ):
+        details = usage.get(source) or {}
+        if not isinstance(details, dict):
+            raise HarnessError("usage_missing", "Invalid provider usage details")
+        values[destination] = details.get(name, 0)
+    if any(type(value) is not int or value < 0 for value in values.values()):
+        raise HarnessError("usage_missing", "Invalid provider usage counts")
+    return values
+
+
 def tokens(size: int) -> int:
     return -(-size // BYTES_PER_TOKEN)
 
@@ -616,7 +634,7 @@ def usage_event(
 
 def unseen_ending(
     started: Mapping[str, JsonValue], message: str
-) -> list[tuple[EventType, dict[str, JsonValue]]]:
+) -> list[tuple[Literal["error", "usage"], dict[str, JsonValue]]]:
     """How a request nobody saw end is closed, from its `model_request_started` data:
     `usage_unavailable`, then its estimate when the start recorded what it sent."""
     request_id, sent = str(started.get("request_id")), started.get("estimated_input_tokens")

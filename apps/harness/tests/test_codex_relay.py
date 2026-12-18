@@ -74,8 +74,10 @@ async def test_actual_provider_usage_and_incomplete_tools(
     relay, events, response = await exercise(tmp_path, respond)
     assert (relay.failure.kind if relay.failure else None) == expected
     assert events[0][0] == "model_request_started"
-    assert sum(kind == "usage" for kind, _ in events) == measured
+    usages = [data for kind, data in events if kind == "usage"]
+    assert [data.get("estimated", False) for data in usages] == [not measured], "else an estimate"
     assert sum(kind == "error" for kind, _ in events) == (not measured)
+    assert events[0][1]["estimated_input_tokens"] > 0
     assert events[-1][1]["request_id"] == events[0][1]["request_id"]
     assert ("function_call" in response.text) == (expected is None)
 
@@ -91,8 +93,8 @@ async def test_unregistered_native_call_refused_but_measured(tmp_path):
 async def test_http_failure_is_one_unknown_observation(tmp_path):
     relay, events, response = await exercise(tmp_path, lambda _: httpx.Response(401))
     assert response.status_code == 502
-    assert [kind for kind, _ in events] == ["model_request_started", "error"]
-    assert events[-1][1]["kind"] == "usage_unavailable"
+    assert [kind for kind, _ in events] == ["model_request_started", "error", "usage"]
+    assert events[1][1]["kind"] == "usage_unavailable" and events[-1][1]["estimated"] is True
     assert relay.failure is not None
 
 
@@ -192,8 +194,8 @@ async def test_cancel_inflight_model_records_unknown_and_closes_handler(tmp_path
             await asyncio.wait_for(started.wait(), 5)
         await asyncio.gather(pending, return_exceptions=True)
         assert not relay.handlers
-    assert [kind for kind, _ in events] == ["model_request_started", "error"]
-    assert events[-1][1]["kind"] == "usage_unavailable"
+    assert [kind for kind, _ in events] == ["model_request_started", "error", "usage"]
+    assert events[1][1]["kind"] == "usage_unavailable" and events[-1][1]["estimated"] is True
     assert events[-1][1]["request_id"] == events[0][1]["request_id"]
 
 
@@ -465,11 +467,8 @@ async def test_repeated_cancel_during_shutdown_joins_outcome_before_terminal(tmp
         with pytest.raises(httpx.ConnectError):
             await caller.post(endpoints[0] + "/responses", json={})
         await asyncio.sleep(0.01)
-    assert [kind for kind, _ in events] == [
-        "model_request_started",
-        "usage" if measured else "error",
-        "turn_ended",
-    ]
+    outcome = ["usage"] if measured else ["error", "usage"]  # unmeasured: then its estimate
+    assert [kind for kind, _ in events] == ["model_request_started", *outcome, "turn_ended"]
     assert events[0][1]["request_id"] == events[1][1]["request_id"]
 
 

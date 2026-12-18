@@ -37,6 +37,7 @@ from .identity import AsyncIdentity, CapturedIdentity
 from .isolation import validate_credential_sources
 from .outputs import outputs_note
 from .providers import upstream_model
+from .relay import input_estimate, unseen_ending
 from .runtime import TurnContext
 from .tools import HarnessTool, harness_tools
 
@@ -156,9 +157,13 @@ class MeteredResponsesModel(OpenAIResponsesModel):
         )
         self.response_error = None
         request_id = str(uuid4())
-        await self.context.emit(
-            "model_request_started", {"request_id": request_id, "model": self.context.request.model}
-        )
+        sent = json.dumps([system_instructions, self.context.model_input]).encode()
+        started: dict[str, JsonValue] = {
+            "request_id": request_id,
+            "model": self.context.request.model,
+            "estimated_input_tokens": input_estimate(sent),
+        }
+        await self.context.emit("model_request_started", started)
         try:
             response = await super().get_response(
                 system_instructions,
@@ -178,29 +183,15 @@ class MeteredResponsesModel(OpenAIResponsesModel):
                 prompt=prompt,
             )
         except (Exception, asyncio.CancelledError) as exc:
-            await self.context.emit(
-                "error",
-                {
-                    "kind": "usage_unavailable",
-                    "message": "Model request ended without usage",
-                    "retryable": False,
-                    "request_id": request_id,
-                },
-            )
+            for kind, data in unseen_ending(started, "Model request ended without usage"):
+                await self.context.emit(kind, data)
             if isinstance(exc, asyncio.CancelledError):
                 raise
             raise HarnessError("usage_unavailable", "Model request ended without usage") from exc
         usage = response.usage
         if usage.requests != 1 or not response.response_id:
-            await self.context.emit(
-                "error",
-                {
-                    "kind": "usage_unavailable",
-                    "message": "Model response did not report usage",
-                    "retryable": False,
-                    "request_id": request_id,
-                },
-            )
+            for kind, data in unseen_ending(started, "Model response did not report usage"):
+                await self.context.emit(kind, data)
             raise HarnessError("usage_missing", "Model response did not report usage")
         await self.context.emit(
             "usage",
