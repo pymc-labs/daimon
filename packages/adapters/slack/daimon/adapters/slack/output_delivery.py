@@ -255,7 +255,7 @@ def _build_skip_notice(
     web_client: AsyncWebClient,
     *,
     channel_id: str,
-    thread_ts: str,
+    thread_ts: str | None,
     max_bytes: int,
     mention: _SweepMention | None = None,
 ) -> Callable[[SkippedFile], Awaitable[None]]:
@@ -280,7 +280,7 @@ async def deliver_session_outputs(
     web_client: AsyncWebClient,
     *,
     channel_id: str,
-    thread_ts: str,
+    thread_ts: str | None,
     notice_keys: NoticeKeys,
     team_id: str,
     noticed_files: NoticedFiles | None = None,
@@ -288,6 +288,7 @@ async def deliver_session_outputs(
     requester_label: str | None = None,
     sessions: async_sessionmaker[AsyncSession] | None = None,
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    may_post: Callable[[], Awaitable[bool]] | None = None,
 ) -> None:
     """Sweep the session's outputs into the thread, degrading on abort codes.
 
@@ -300,6 +301,8 @@ async def deliver_session_outputs(
     keyed per thread for notices and per workspace for the warning log.
     ``noticed_files`` records the kept oversize outputs already announced, so
     a file over the limit gets one notice rather than one per sweep.
+    ``thread_ts`` None posts in the channel itself, as a direct message's answer is.
+    ``may_post`` is asked again before each file; a False stops the sweep, deleting nothing.
     """
     session_id = runtime.session_id
     mention = _SweepMention(requester_user_id, requester_label)
@@ -309,17 +312,23 @@ async def deliver_session_outputs(
         tenant_id=tenant_id,
         platform="slack",
         # A thread is its channel and root ts, as the stores key Slack threads.
-        channel_id=f"{channel_id}:{thread_ts}",
+        channel_id=channel_id if thread_ts is None else f"{channel_id}:{thread_ts}",
         session_id=session_id,
         requester_id=requester_user_id,
     )
-    post = build_output_poster(
+    poster = build_output_poster(
         web_client,
         channel_id=channel_id,
         thread_ts=thread_ts,
         mention=mention,
         deliveries=deliveries,
     )
+
+    async def post(file: DeliverableFile) -> None:
+        if may_post is not None and not await may_post():
+            raise OutputPostingUnavailable("recipient_revoked")
+        await poster(file)
+
     on_skip = _build_skip_notice(
         web_client,
         channel_id=channel_id,
@@ -361,7 +370,7 @@ async def _notify_abort(
     session_id: str,
     team_id: str,
     channel_id: str,
-    thread_ts: str,
+    thread_ts: str | None,
     notice_keys: NoticeKeys,
 ) -> None:
     """One notice per thread, and one log line per workspace, for a workspace-wide abort."""

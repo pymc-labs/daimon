@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 from collections.abc import AsyncIterator
 from functools import partial
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -30,6 +31,12 @@ from .conftest import shown_text
 
 _TEAM = "T_DM_BUDGET"
 _CHANNEL = "C_SOURCE"
+
+
+def _said(text: str) -> SimpleNamespace:
+    """A finished private answer with no saved files."""
+    return SimpleNamespace(text=text, outputs=None)
+
 
 _dm_conversation = partial(
     make_dm_conversation, external_user_id="U1", workspace_id=_TEAM, source_channel_id=_CHANNEL
@@ -80,7 +87,7 @@ async def test_reply_in_dm_thread_stays_in_that_thread(
     client.chat_postMessage = AsyncMock(return_value={"ok": True, "ts": "3.1"})
     monkeypatch.setattr(dm_module, "resolve_web_client", AsyncMock(return_value=client))
     monkeypatch.setattr(dm_module, "_live_role", AsyncMock(return_value=Role.USER))
-    monkeypatch.setattr(dm_module, "reply_to_dm", AsyncMock(return_value="A" * 7001))
+    monkeypatch.setattr(dm_module, "reply_to_dm_result", AsyncMock(return_value=_said("A" * 7001)))
     runtime = MagicMock()
     runtime.dm_bursts = new_dm_bursts()
     runtime.sessionmaker = db_session_factory
@@ -122,7 +129,7 @@ async def test_error_in_dm_thread_stays_in_that_thread(
     monkeypatch.setattr(dm_module, "_live_role", AsyncMock(return_value=Role.USER))
     monkeypatch.setattr(
         dm_module,
-        "reply_to_dm",
+        "reply_to_dm_result",
         AsyncMock(side_effect=AdmissionDenied(reason="channel_budget_exceeded")),
     )
     runtime = MagicMock()
@@ -209,7 +216,7 @@ async def test_a_later_dm_turn_over_its_source_budget_tells_the_member(
     monkeypatch.setattr(dm_module, "_live_role", AsyncMock(return_value=Role.USER))
     monkeypatch.setattr(
         dm_module,
-        "reply_to_dm",
+        "reply_to_dm_result",
         AsyncMock(side_effect=AdmissionDenied(reason="channel_budget_exceeded")),
     )
     runtime = MagicMock()
@@ -243,11 +250,11 @@ async def test_excluded_workspace_dm_skips_agent_identity_lookup(
     find_agent = AsyncMock()
     monkeypatch.setattr(dm_module, "find_agent_by_daimon_tag", find_agent)
 
-    async def reply(*_args: Any, **kwargs: Any) -> str:
+    async def reply(*_args: Any, **kwargs: Any) -> SimpleNamespace:
         await kwargs["on_agent"]("analyst")
-        return "done"
+        return _said("done")
 
-    monkeypatch.setattr(dm_module, "reply_to_dm", reply)
+    monkeypatch.setattr(dm_module, "reply_to_dm_result", reply)
     runtime = MagicMock()
     runtime.dm_bursts = new_dm_bursts()
     runtime.sessionmaker = db_session_factory
@@ -295,7 +302,7 @@ async def test_a_failed_dm_turn_never_shows_the_provider_text(
     monkeypatch.setattr(dm_module, "_live_role", AsyncMock(return_value=Role.USER))
     monkeypatch.setattr(
         dm_module,
-        "reply_to_dm",
+        "reply_to_dm_result",
         AsyncMock(side_effect=TurnError(kind="upstream", cause=provider_error)),
     )
     runtime = MagicMock()
@@ -341,8 +348,8 @@ async def _burst_setup(
     monkeypatch.setattr(dm_module, "resolve_web_client", AsyncMock(return_value=client))
     monkeypatch.setattr(dm_module, "_live_role", AsyncMock(return_value=Role.USER))
     monkeypatch.setattr(dm_module, "debounce_seconds", AsyncMock(return_value=seconds))
-    reply = AsyncMock(return_value="done")
-    monkeypatch.setattr(dm_module, "reply_to_dm", reply)
+    reply = AsyncMock(return_value=_said("done"))
+    monkeypatch.setattr(dm_module, "reply_to_dm_result", reply)
     runtime = MagicMock()
     runtime.dm_bursts = new_dm_bursts()
     runtime.sessionmaker = db_session_factory
@@ -457,11 +464,11 @@ async def test_messages_sent_during_a_turn_are_answered_together_by_the_next(
     runtime, client, reply = await _burst_setup(db_session_factory, monkeypatch, 0.05)
     gate, started = asyncio.Event(), asyncio.Event()
 
-    async def first_waits(*args: Any, **kwargs: Any) -> str:
+    async def first_waits(*args: Any, **kwargs: Any) -> SimpleNamespace:
         if reply.await_count == 1:
             started.set()
             await gate.wait()
-        return "done"
+        return _said("done")
 
     reply.side_effect = first_waits
     first = asyncio.create_task(
@@ -487,11 +494,11 @@ async def test_a_group_queued_behind_a_turn_runs_on_the_role_read_when_it_starts
     monkeypatch.setattr(dm_module, "_live_role", live)
     gate, started = asyncio.Event(), asyncio.Event()
 
-    async def first_waits(*args: Any, **kwargs: Any) -> str:
+    async def first_waits(*args: Any, **kwargs: Any) -> SimpleNamespace:
         if reply.await_count == 1:
             started.set()
             await gate.wait()
-        return "done"
+        return _said("done")
 
     reply.side_effect = first_waits
     first = asyncio.create_task(
@@ -618,3 +625,101 @@ async def test_with_the_wait_off_a_message_sent_during_the_lookup_gets_its_own_t
     assert [call.kwargs["text"] for call in reply.await_args_list] == ["one", "two"]
     assert _marks(client.reactions_add) == ["9.2"], "only the one that was held is marked"
     assert _marks(client.reactions_remove) == ["9.2"], "and its mark comes off"
+
+
+class _SavedFiles:
+    """A self-hosted session's saved files, through the neutral artifacts port."""
+
+    def __init__(self) -> None:
+        self.deleted: list[str] = []
+
+    async def list(self, scope: Any, session: Any, *, page: Any) -> SimpleNamespace:
+        ref = SimpleNamespace(id="out_1")
+        report = SimpleNamespace(
+            ref=ref,
+            filename="report.csv",
+            media_type="text/csv",
+            size_bytes=3,
+            max_download_bytes=None,
+        )
+        return SimpleNamespace(data=[] if self.deleted else [report], has_more=False)
+
+    async def download(self, scope: Any, ref: Any) -> AsyncIterator[bytes]:
+        yield b"a,b"
+
+    async def delete(self, scope: Any, ref: Any, *, key: str) -> None:
+        self.deleted.append(ref.id)
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+async def test_a_dm_turn_takes_the_files_sent_and_delivers_the_files_saved(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    revoked: bool,
+) -> None:
+    """A file-only message reaches the turn; a self-hosted turn's saved file is uploaded to
+    the private chat through the shared sweep, unless access was revoked meanwhile."""
+    from daimon.core.direct_messages import DirectMessageAccessRevoked
+    from daimon.core.output_runtime import ArtifactOutputRuntime
+    from mux.contracts.ids import ResourceRef
+
+    async with db_session_factory.begin() as session:
+        tenant = await make_tenant(session, platform="slack")
+        account = await make_account(session, tenant=tenant)
+        await _dm_conversation(
+            session, tenant=tenant, account_id=account.id, route_key=f"{_TEAM}:D_FILES"
+        )
+    client = MagicMock()
+    client.token = "xoxb-test"
+    client.reactions_add = client.reactions_remove = AsyncMock()
+    client.chat_postMessage = AsyncMock(return_value={"ok": True, "ts": "5.1"})
+    client.files_upload_v2 = AsyncMock(return_value={"ok": True, "files": [{"id": "F1"}]})
+    monkeypatch.setattr(dm_module, "resolve_web_client", AsyncMock(return_value=client))
+    monkeypatch.setattr(dm_module, "_live_role", AsyncMock(return_value=Role.USER))
+    saved = _SavedFiles()
+    run = ResourceRef(provider="selfhosted", kind="session", id="s1", account_scope_id="t")
+    outputs = ArtifactOutputRuntime(saved, run, scope=MagicMock())  # type: ignore[arg-type]
+    reply = AsyncMock(return_value=SimpleNamespace(text="done", outputs=outputs))
+    monkeypatch.setattr(dm_module, "reply_to_dm_result", reply)
+    check = AsyncMock(
+        side_effect=DirectMessageAccessRevoked("recipient_revoked", message="x")
+        if revoked
+        else None
+    )
+    monkeypatch.setattr(dm_module, "require_dm_delivery", check)
+    runtime = MagicMock()
+    runtime.dm_bursts = new_dm_bursts()
+    runtime.sessionmaker = db_session_factory
+    attached = {
+        "id": "F9",
+        "name": "notes.txt",
+        "mimetype": "text/plain",
+        "size": 4,
+        "url_private": "https://files.slack.example/notes.txt",
+    }
+    await dm_module.handle_direct_message(
+        runtime,
+        {
+            "type": "message",
+            "channel_type": "im",
+            "channel": "D_FILES",
+            "user": "U1",
+            "ts": "4.1",
+            "text": "",
+            "files": [attached],
+        },
+        team_id=_TEAM,
+    )
+    assert reply.await_args is not None
+    sent = reply.await_args.kwargs
+    assert [f.name for f in sent["workspace_files"]] == ["notes.txt"], "the file goes in"
+    assert sent["history_notes"] == ["[attachment: notes.txt]"]
+    check.assert_awaited()
+    if revoked:
+        client.files_upload_v2.assert_not_awaited()
+        assert saved.deleted == [], "a refused file stays saved"
+    else:
+        upload = client.files_upload_v2.await_args.kwargs
+        assert (upload["channel"], upload["thread_ts"]) == ("D_FILES", None), "in the chat"
+        assert (upload["filename"], upload["content"]) == ("report.csv", b"a,b")
+        assert saved.deleted == ["out_1"], "posted once, then cleared"

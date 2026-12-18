@@ -19,8 +19,15 @@ from daimon.adapters.slack.blockkit import notice_fields
 from daimon.adapters.slack.errors import bound_request_id, render_error
 from daimon.adapters.slack.gating import is_slack_connect_external
 from daimon.adapters.slack.interactions import resolve_web_client
+from daimon.adapters.slack.output_delivery import NoticeKeys, deliver_session_outputs
 from daimon.adapters.slack.runtime import SlackRuntime, admission_refusal_message
 from daimon.adapters.slack.user_groups import user_group_lookup
+from daimon.adapters.slack.vision import (
+    SlackFile,
+    download_as_image_blocks,
+    is_vision_image,
+    workspace_files,
+)
 from daimon.adapters.slack.workflow_asks import claim_event
 from daimon.core.agent_identity import (
     AgentIdentity,
@@ -36,10 +43,13 @@ from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.direct_messages import (
     DM_AGENT_REFUSED,
     ColdDmNotices,
+    DirectMessageAccessRevoked,
+    DirectMessageReply,
     admit_cold_dm,
     cold_dm_text,
     is_sealed_slack_message,
-    reply_to_dm,
+    reply_to_dm_result,
+    require_dm_delivery,
     require_dm_enabled,
     require_unsealed_source,
     sealed_channel_ids,
@@ -575,12 +585,19 @@ def _answerer(
 
     async def answer(group: list[dict[str, Any]]) -> None:
         content = "\n\n".join(t for e in group if (t := str(e.get("text") or "")).strip())
-        if not content:
+        files = [cast("SlackFile", f) for e in group for f in e.get("files") or ()]
+        if not content and not files:
             return
         try:
             # Read per group: one queued behind a running turn must not run on a stale role.
             role = await _live_role(client, user_id=user_id, team_id=team_id)
-            said = await reply_to_dm(
+            token = client.token or ""
+            images, _ = await download_as_image_blocks(
+                [f for f in files if is_vision_image(f)],
+                token=token,
+                http_client=runtime.http_client,
+            )
+            reply = await reply_to_dm_result(
                 runtime.turn_deps,
                 platform="slack",
                 route_key=f"{team_id}:{channel_id}",
@@ -593,9 +610,19 @@ def _answerer(
                 role=role,
                 on_agent=on_agent,
                 groups=groups,
+                image_blocks=images or None,
+                workspace_files=workspace_files(
+                    files, token=token, http_client=runtime.http_client
+                ),
+                history_notes=[f"[attachment: {f['name']}]" for f in files],
             )
-            if said is not None:
-                await _post_answer(client, identity, said, channel_id=channel_id, thread=thread)
+            if reply is not None:
+                await _post_answer(
+                    client, identity, reply.text, channel_id=channel_id, thread=thread
+                )
+                await _deliver_files(
+                    runtime, client, reply, team_id=team_id, channel_id=channel_id, thread=thread
+                )
         except _ERRORS as exc:
             await _tell_failure(
                 runtime, client, exc, team_id=team_id, channel_id=channel_id, thread=thread
@@ -622,6 +649,42 @@ async def _post_answer(
             unfurl_links=False,
             **thread,
         )
+
+
+async def _deliver_files(
+    runtime: SlackRuntime,
+    client: AsyncWebClient,
+    reply: DirectMessageReply,
+    *,
+    team_id: str,
+    channel_id: str,
+    thread: dict[str, Any],
+) -> None:
+    """Send the files the turn saved to the private chat, rechecking access before each."""
+    if reply.outputs is None:
+        return
+
+    async def may_post() -> bool:
+        try:
+            await require_dm_delivery(runtime.turn_deps, reply)
+        except DirectMessageAccessRevoked as exc:
+            log.info("slack.dm.output_suppressed", reason=exc.reason)
+            return False
+        return True
+
+    try:
+        await deliver_session_outputs(
+            reply.outputs,
+            client,
+            channel_id=channel_id,
+            thread_ts=thread.get("thread_ts"),
+            notice_keys=NoticeKeys(),
+            team_id=team_id,
+            sessions=runtime.sessionmaker,
+            may_post=may_post,
+        )
+    except Exception:  # named boundary: the answer is posted; a failed sweep is only logged
+        log.warning("slack.dm.output_delivery_failed", exc_info=True)
 
 
 async def _tell_failure(
