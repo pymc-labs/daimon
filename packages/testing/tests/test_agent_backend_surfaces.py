@@ -161,6 +161,8 @@ def seam(monkeypatch):
     )
     service.tenant_policy = AsyncMock(return_value=policy)
     service.model_offer = AsyncMock(return_value=ModelOffer(policy, None))
+    # Nothing here is self-hosted, so a model is stored as given.
+    service.selection_model = AsyncMock(side_effect=lambda tenant, target, model: model)
     service.read_selection = cb.AgentBackendService.read_selection.__get__(service)
     service.refused = None
 
