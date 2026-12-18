@@ -314,7 +314,7 @@ def resolve_one(
         spec, values, unavailable=reason, fixed=fixed, default=spec.default_for(place.platform)
     )
     if found.value == DYNAMIC and not loads_skills_on(place.backend):
-        return replace(found, value="on")
+        return replace(found, value="on", fallback="backend")
     return found
 
 
