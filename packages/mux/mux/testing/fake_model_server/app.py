@@ -57,11 +57,14 @@ class FakeModelServer:
     A request picks its script from the ``x-fake-conversation`` header, else from the body's
     ``model`` field when a script exists under that name, else from the default conversation.
     An exhausted script answers HTTP 500 and records ``answered_with="exhausted"``.
+    ``generations`` holds what a gateway records of each generation, by id: a ``GET`` of a
+    path ending in ``/generation`` answers ``?id=`` with it, as OpenRouter's does, else 404.
     """
 
     def __init__(self) -> None:
         self.book = ScriptBook()
         self._ids = Ids()
+        self.generations: dict[str, dict[str, Any]] = {}
 
     def script(self, steps: Sequence[Step], *, conversation: str = DEFAULT_CONVERSATION) -> None:
         self.book.script(steps, conversation=conversation)
@@ -103,6 +106,11 @@ class FakeModelServer:
         path = scope["path"]
         if path.startswith(CONTROL_PREFIX):
             await self._control(scope, body, send)
+            return
+        if scope["method"] == "GET" and path.endswith("/generation"):
+            asked = dict(parse_qsl(scope["query_string"].decode())).get("id", "")
+            found = self.generations.get(asked)
+            await _json(send, 404 if found is None else 200, {"data": found})
             return
         api = route_api(path)
         if api is None:
