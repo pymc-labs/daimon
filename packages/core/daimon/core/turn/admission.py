@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import cache, partial
@@ -78,6 +78,7 @@ from daimon.core.channel_skills import (
     SkillLeaves,
     feature_skill_refs,
     fit_skills,
+    remember_seeded_skills,
     turn_channel_skills,
     turn_platform_skills,
 )
@@ -102,7 +103,13 @@ from daimon.core.features.model_input import (
     builtins_of,
     turn_limit_minutes,
 )
-from daimon.core.features.registry import DYNAMIC, FEATURES, SKILL_FEATURES, WORKSPACE_SKILLS
+from daimon.core.features.registry import (
+    DYNAMIC,
+    FEATURES,
+    GUIDE_SKILLS,
+    SKILL_FEATURES,
+    WORKSPACE_SKILLS,
+)
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.session_identity import IDENTITY_KEYS, SessionIdentity
 from daimon.core.features.snapshot import (
@@ -150,7 +157,7 @@ from daimon.core.scope import HelperTarget, ResolvedConfig, ScopeContext
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.session_snapshot import MaSkill
 from daimon.core.setup_conversations import get_setup_agent, get_setup_responder
-from daimon.core.skill_loading import session_identity
+from daimon.core.skill_loading import admission_reaches_loader, session_identity
 from daimon.core.spend_gate import (
     AFTER_QUEUE_CHECKS,
     SpendPerson,
@@ -2292,6 +2299,7 @@ async def _admit_gates(
     )
     result = replace(result, features=await features_at(result))
     if not daimon_record:
+        result = await _with_guide_skills(deps, result, tenant_id=tenant_id)
         # Gathered again only where a skill feature is Dynamic and the session can load:
         # a skill left to the loader takes no attached slot, so more of them fit.
         preview = session_identity(result, deps.mcp)
@@ -3475,15 +3483,9 @@ async def _with_feature_skills(
     a platform skill (`feature_skill_refs`): read from the turn's own features, under the
     caps (`fit_skills`), a skill the session leaves to the loader in no attached slot."""
     refs = feature_skill_refs(admission.features)
-    revision = admission.backend_revision
-    if not refs or (revision is not None and revision.profile != MANAGED_AGENTS.profile_id):
+    if not refs or not _managed(admission):
         return admission
-    features = admission.features
-    names = [
-        name
-        for name, key in WORKSPACE_SKILLS.items()
-        if features is not None and key in features.features and features.get(key).value == DYNAMIC
-    ]
+    names = _dynamic_here(admission, WORKSPACE_SKILLS)
     memory = deps.platform_skill_memory
 
     @cache
@@ -3491,7 +3493,8 @@ async def _with_feature_skills(
         """Read first when trimming, once `turn_platform_skills` has found the ids."""
         found = (memory.found.get((tenant_id, name)) for name in names)
         dynamic = frozenset(skill_id for skill_id in found if skill_id is not None)
-        return session_identity(replace(admission, dynamic_skill_ids=dynamic), deps.mcp)
+        held = admission.dynamic_skill_ids
+        return session_identity(replace(admission, dynamic_skill_ids=held | dynamic), deps.mcp)
 
     def leaves(skill: MaSkill, key: str) -> bool:
         return identity().leaves(skill, key)
@@ -3524,8 +3527,45 @@ async def _with_feature_skills(
         admission,
         channel_skills=(*added, *admission.channel_skills),
         platform_skill_ids=platform_ids | {skill.skill_id for skill in added},
-        dynamic_skill_ids=frozenset(s.skill_id for s in added) & built.dynamic_skills,
+        dynamic_skill_ids=admission.dynamic_skill_ids
+        | (frozenset(s.skill_id for s in added) & built.dynamic_skills),
     )
+
+
+async def _with_guide_skills(
+    deps: TurnDeps, admission: Admission, *, tenant_id: uuid.UUID
+) -> Admission:
+    """`admission` with the ids of the guide skills (`GUIDE_SKILLS`) whose capability is
+    Dynamic here, which a session leaves to the loader from whichever list brings them. The
+    skills list is read only when one is Dynamic and the session reaches the loader."""
+    names = _dynamic_here(admission, GUIDE_SKILLS)
+    if not names or not _managed(admission) or not admission_reaches_loader(admission, deps.mcp):
+        return admission
+    memory = deps.platform_skill_memory
+    await remember_seeded_skills(
+        deps.anthropic, tenant_id=tenant_id, names=names, memory=memory, cache=deps.resolver_cache
+    )
+    found = (memory.found.get((tenant_id, name)) for name in names)
+    ids = frozenset(skill_id for skill_id in found if skill_id is not None)
+    return replace(admission, dynamic_skill_ids=admission.dynamic_skill_ids | ids)
+
+
+def _managed(admission: Admission) -> bool:
+    """The turn runs on Managed Agents, which attaches seeded skills by id."""
+    revision = admission.backend_revision
+    return revision is None or revision.profile == MANAGED_AGENTS.profile_id
+
+
+def _dynamic_here(admission: Admission, skills: Mapping[str, str]) -> list[str]:
+    """The seeded skills in `skills` whose capability is Dynamic where `admission` runs."""
+    features = admission.features
+    if features is None:
+        return []
+    return [
+        name
+        for name, key in skills.items()
+        if key in features.features and features.get(key).value == DYNAMIC
+    ]
 
 
 async def place_features(

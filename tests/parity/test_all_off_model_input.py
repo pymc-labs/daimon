@@ -98,7 +98,7 @@ def test_every_model_feature_off_leaves_only_the_base_input(backend: str) -> Non
 
     identity = SessionIdentity.of(features)
     assert identity.extra_skills((_SKILL, _CHANNEL), frozenset({"skill_platform"})) == ()
-    own = session_skills(agent, (), agent_skills=identity.agent_skills)
+    own = session_skills(agent, (), identity=identity)
     assert [s.skill_id for s in own] == (["skill_own"] if fixed else []), "no agent skills"
     assert identity.system(SYSTEM, "slack") is None, "the agent's own prompt, unframed"
     guided = apply_credential_guidance(

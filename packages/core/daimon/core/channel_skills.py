@@ -587,7 +587,7 @@ def fit_attached(identity: SessionIdentity, admission: Admission) -> tuple[MaSki
     `AGENT_SKILL_CAP`. Admission fit them so already, unless it left some to the loader for
     a session that, built, attaches them (a shared thread, a rule, recorded On values)."""
     skills = admission.channel_skills
-    own = session_skills(admission.agent, (), agent_skills=identity.agent_skills)
+    own = session_skills(admission.agent, (), identity=identity)
     attached = identity.extra_skills(skills, admission.platform_skill_ids)
     fit = fit_skills(((s, "agent_skills") for s in own), attached, "channel_skills")
     if not fit.over:
@@ -703,6 +703,41 @@ def _built_in_names(skills: Iterable[MaSkill]) -> set[str]:
     }
 
 
+async def remember_seeded_skills(
+    client: AsyncAnthropic,
+    *,
+    tenant_id: uuid.UUID,
+    names: Sequence[str],
+    memory: PlatformSkillMemory,
+    cache: ResolverCache | None = None,
+) -> None:
+    """Find each seeded skill in `names` by its seeded title in the skills list (shared
+    through `cache`) and keep its id in `memory`. A failed or incomplete read keeps the id
+    `memory` last saw; no names, no read."""
+    if not names:
+        return
+    listed: list[SkillListResponse] = []
+    complete = False
+    try:
+        listed, truncated = await (
+            list_skills_lenient(client)
+            if cache is None
+            else list_skills_lenient_cached(client, cache)
+        )
+        complete = not truncated
+    except (anthropic.APIError, SkillsListTruncatedError) as error:
+        _log.warning(
+            "channel_skills.list_failed",
+            tenant_id=str(tenant_id),
+            causes=backend_refusal_causes(error),
+        )
+    for name in names:
+        title = tenant_scoped_display_title(tenant_id=tenant_id, name=name)
+        matches = match_skills_by_display_title(listed, title)
+        if matches or complete:
+            memory.remember(tenant_id, name, matches[0].id if matches else None)
+
+
 async def turn_platform_skills(
     client: AsyncAnthropic,
     *,
@@ -732,32 +767,16 @@ async def turn_platform_skills(
     if not refs:
         return ()
     memory = memory if memory is not None else PlatformSkillMemory()
-    listed: list[SkillListResponse] = []
-    complete = False
-    if any(_built_in(ref) is None for ref in refs):
-        try:
-            listed, truncated = await (
-                list_skills_lenient(client)
-                if cache is None
-                else list_skills_lenient_cached(client, cache)
-            )
-            complete = not truncated
-        except (anthropic.APIError, SkillsListTruncatedError) as error:
-            _log.warning(
-                "channel_skills.list_failed",
-                tenant_id=str(tenant_id),
-                causes=backend_refusal_causes(error),
-            )
+    custom = [ref.skill_id for ref in refs if _built_in(ref) is None]
+    await remember_seeded_skills(
+        client, tenant_id=tenant_id, names=custom, memory=memory, cache=cache
+    )
     held = {skill.skill_id for skill in agent.skills}
     picked: list[MaSkill] = []
     missing: list[str] = []
     for ref in refs:
         skill: MaSkill | None = _built_in(ref)
         if skill is None:
-            title = tenant_scoped_display_title(tenant_id=tenant_id, name=ref.skill_id)
-            matches = match_skills_by_display_title(listed, title)
-            if matches or complete:
-                memory.remember(tenant_id, ref.skill_id, matches[0].id if matches else None)
             skill_id = memory.found.get((tenant_id, ref.skill_id))
             if skill_id is None:
                 missing.append(ref.skill_id)

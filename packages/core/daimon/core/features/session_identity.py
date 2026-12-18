@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final
 
 from daimon.core.features.registry import DYNAMIC, FEATURES
 from daimon.core.features.snapshot import FeatureSnapshot
@@ -25,8 +25,6 @@ IDENTITY_KEYS: Final[tuple[str, ...]] = (
     "memory_shared",
     "memory_channel",
 )
-AgentSkills = Literal["all", "built_in", "none"]
-"""Which of the agent's own skills a session attaches: Dynamic loads its custom ones."""
 IDENTITY_RESOLVE_KEYS: Final[tuple[str, ...]] = (*IDENTITY_KEYS, "tool.read")
 """What to resolve for `SessionIdentity.of`: `channel_skills` depends on the read tool."""
 
@@ -37,7 +35,7 @@ class SessionIdentity:
     features existed reads as everything on, as it ran. `loads_skills`: the session can
     reach the skill loader (`skill_loading`), so Dynamic leaves its custom skills to it;
     without it Dynamic attaches them as On. `dynamic_skills`: the capability skills
-    (`WORKSPACE_SKILLS`) whose capability is Dynamic at the place."""
+    (`WORKSPACE_SKILLS`, `GUIDE_SKILLS`) whose capability is Dynamic at the place."""
 
     values: Mapping[str, str] = field(default_factory=dict[str, str])
     loads_skills: bool = False
@@ -74,9 +72,9 @@ class SessionIdentity:
 
     def leaves(self, skill: MaSkill, key: str) -> bool:
         """Whether `skill`, which the skill feature `key` adds, goes to the loader instead of
-        an attached slot: a custom skill whose feature, or capability, is Dynamic. The agent's
-        own go only by `agent_skills`, as `loadable_skills` takes them."""
-        capability = key != "agent_skills" and skill.skill_id in self.dynamic_skills
+        an attached slot: a custom skill whose feature, or capability, is Dynamic, whichever
+        list (the agent's own, the platform's, the channel's) brings it."""
+        capability = skill.skill_id in self.dynamic_skills
         loads = self._loads(key) or (self.loads_skills and capability)
         return loads and skill.type == "custom" and self.on(key)
 
@@ -100,20 +98,17 @@ class SessionIdentity:
         platform_skill_ids: Collection[str],
     ) -> tuple[MaSkill, ...]:
         """The custom skills these values leave to the loader instead of attaching: exactly
-        what On would attach and `extra_skills` and `agent_skills` leave out."""
-        own = (
-            tuple(s for s in agent_skills if s.type == "custom")
-            if self._loads("agent_skills")
-            else ()
-        )
+        what On would attach and `extra_skills` and `own_skills` leave out."""
+        own = (s for s in agent_skills if self.leaves(s, "agent_skills"))
         extra = (s for s in channel_skills if self._mode(s, platform_skill_ids) == DYNAMIC)
         return tuple({s.skill_id: s for s in (*own, *extra)}.values())
 
-    @property
-    def agent_skills(self) -> AgentSkills:
+    def own_skills(self, skills: Sequence[MaSkill]) -> list[MaSkill] | None:
+        """The agent's own `skills` a session attaches, or None for all of them as they are."""
         if not self.on("agent_skills"):
-            return "none"
-        return "built_in" if self._loads("agent_skills") else "all"
+            return []
+        kept = [s for s in skills if not self.leaves(s, "agent_skills")]
+        return None if len(kept) == len(skills) else kept
 
     @property
     def personal_memory(self) -> bool:

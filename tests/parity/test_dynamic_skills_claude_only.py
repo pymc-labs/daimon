@@ -95,14 +95,21 @@ def test_a_session_without_the_loader_attaches_dynamic_skills_as_on() -> None:
     }
     assert not any(without.values()), without
     values = {key: DYNAMIC for key in DYNAMIC_KEYS if key.endswith("_skills")}
-    identity = SessionIdentity(values, dynamic_skills=frozenset({"skill_x"}))
-    own = ma_agent(id="a", skills=[{"type": "custom", "skill_id": "skill_own", "version": "1"}])
+    # `skill_guide`: a guide skill (`GUIDE_SKILLS`) on the agent's own list, Dynamic here.
+    identity = SessionIdentity(values, dynamic_skills=frozenset({"skill_x", "skill_guide"}))
+    own = ma_agent(
+        id="a",
+        skills=[
+            {"type": "custom", "skill_id": "skill_own", "version": "1"},
+            {"type": "custom", "skill_id": "skill_guide", "version": "1"},
+        ],
+    )
     channel = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_x", version="1")
-    assert identity.agent_skills == "all", "no loader: the agent's own attach"
+    assert identity.own_skills(own.skills) is None, "no loader: the agent's own attach, guide too"
     assert identity.extra_skills((channel,), frozenset()) == (channel,), "the channel's too"
     assert not identity.loadable_skills(own.skills, (channel,), frozenset()), "none loadable"
     served = replace(identity, loads_skills=True)
-    assert len(served.loadable_skills(own.skills, (channel,), frozenset())) == 2, "vs a loader"
+    assert len(served.loadable_skills(own.skills, (channel,), frozenset())) == 3, "vs a loader"
 
 
 def test_the_docs_state_what_the_loader_can_load() -> None:

@@ -57,9 +57,10 @@ def test_skill_features_pick_platform_channel_and_agent_skills() -> None:
     assert no_platform.extra_skills(extra, ids) == (_CHANNEL,), "platform skills off"
     assert no_channel.extra_skills(extra, ids) == (_PLATFORM,), "channel skills off"
     agent = ma_agent(id="a", skills=[{"type": "custom", "skill_id": "skill_own", "version": "1"}])
-    own = session_skills(agent, (), agent_skills="all")
+    own = session_skills(agent, (), identity=SessionIdentity())
     assert [skill.skill_id for skill in own] == ["skill_own"], "the agent's own by default"
-    assert session_skills(agent, (), agent_skills="none") == [], "agent skills off"
+    off = SessionIdentity({"agent_skills": "off"})
+    assert session_skills(agent, (), identity=off) == [], "agent skills off"
 
 
 def test_platform_prompt_off_sends_the_agents_own_prompt() -> None:
@@ -92,43 +93,45 @@ _FEATURE = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_artifacts
 
 def test_dynamic_leaves_custom_skills_to_the_loader_and_never_drops_one() -> None:
     """Every skill On would attach is attached or loadable, never neither, never both;
-    built-ins always attach, and a session that can't reach the loader attaches as On."""
+    built-ins always attach, and a session that can't reach the loader attaches as On. A
+    guide skill (`GUIDE_SKILLS`) leaves whichever list brings it: the agent's own here, or
+    the platform's."""
     agent = ma_agent(
         id="a",
         skills=[
             {"type": "custom", "skill_id": "skill_own", "version": "1"},
+            {"type": "custom", "skill_id": "skill_guide", "version": "1"},
             {"type": "anthropic", "skill_id": "xlsx", "version": "1"},
         ],
     )
     extra = (_PLATFORM, _FEATURE, _BUILT_IN, _CHANNEL)
     ids = frozenset({"skill_platform", "skill_artifacts", "pdf"})
-    for values in product(("on", DYNAMIC, "off"), repeat=4):
-        *skills, artifacts = values
+    for values in product(("on", DYNAMIC, "off"), repeat=5):
+        *skills, artifacts, guides = values
         identity = SessionIdentity.of(_snapshot(**dict(zip(SKILL_FEATURES, skills, strict=True))))
-        dynamic = frozenset({"skill_artifacts"} if artifacts == DYNAMIC else ())
+        dynamic = frozenset(
+            ({"skill_artifacts"} if artifacts == DYNAMIC else set[str]())
+            | ({"skill_guide", "skill_platform"} if guides == DYNAMIC else set[str]())
+        )
         on = replace(
             identity, values={k: v.replace(DYNAMIC, "on") for k, v in identity.values.items()}
         )
         served = replace(identity, loads_skills=True, dynamic_skills=dynamic)
-        want = {
-            s.skill_id
-            for s in session_skills(
-                agent, on.extra_skills(extra, ids), agent_skills=on.agent_skills
-            )
-        }
+        want = {s.skill_id for s in session_skills(agent, on.extra_skills(extra, ids), identity=on)}
         native = [
             s.skill_id
-            for s in session_skills(
-                agent, served.extra_skills(extra, ids), agent_skills=served.agent_skills
-            )
+            for s in session_skills(agent, served.extra_skills(extra, ids), identity=served)
         ]
         loadable = [s.skill_id for s in served.loadable_skills(agent.skills, extra, ids)]
         assert set(native) | set(loadable) == want, f"never neither: {values}"
         assert not set(native) & set(loadable), f"never both: {values}"
         assert {"pdf", "xlsx"} & want <= set(native), f"built-ins attach: {values}"
+        guided = {"skill_guide", "skill_platform"} & want if guides == DYNAMIC else set[str]()
+        assert guided <= set(loadable), f"a Dynamic guide loads from either list: {values}"
         unserved = replace(identity, dynamic_skills=dynamic)
         assert not unserved.loadable_skills(agent.skills, extra, ids), "no loader, nothing loads"
         assert unserved.extra_skills(extra, ids) == on.extra_skills(extra, ids), f"as On: {values}"
+        assert unserved.own_skills(agent.skills) == on.own_skills(agent.skills), f"own: {values}"
 
 
 def test_with_nothing_dynamic_a_session_is_built_as_before() -> None:
@@ -146,7 +149,8 @@ def test_with_nothing_dynamic_a_session_is_built_as_before() -> None:
             for s in extra
             if before.on("platform_skills" if s in (_PLATFORM,) else "channel_skills")
         ), values
-        assert after.agent_skills == ("all" if before.on("agent_skills") else "none"), values
+        own = after.own_skills(agent.skills)
+        assert own == (None if before.on("agent_skills") else []), f"own as before: {values}"
         assert after.loadable_skills(agent.skills, extra, ids) == (), values
         for key in ("platform_skills", "channel_skills"):
             fit = fit_skills(held, many, key, after.leaves)

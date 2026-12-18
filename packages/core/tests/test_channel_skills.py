@@ -259,7 +259,7 @@ def test_skills_left_to_the_loader_take_no_attached_slot() -> None:
     assert as_on.kept == tuple(wanted[:1]), "one attached slot left"
     own = ma_agent(id="a").model_copy(update={"skills": [s for s, _ in held]})
     capability = replace(identity, dynamic_skills=frozenset({own.skills[0].skill_id}))
-    assert not capability.leaves(own.skills[0], "agent_skills"), "the agent's own: by its feature"
+    assert capability.leaves(own.skills[0], "agent_skills"), "a guide on the agent's own list"
 
 
 def test_a_session_built_without_the_loader_attaches_within_the_cap() -> None:

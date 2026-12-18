@@ -478,7 +478,7 @@ async def desired_snapshot_for(
         ),
         channel_skills=channel_skills,
         system_override=system_override,
-        agent_skills=identity.agent_skills,
+        identity=identity,
         identity_features=identity.stored(),
         loadable_skills=loadable_skills,
         mcp_hold=mcp_hold,

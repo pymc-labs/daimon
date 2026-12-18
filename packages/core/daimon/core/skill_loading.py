@@ -114,15 +114,18 @@ def session_identity(
         identity = replace(identity, values=dict(recorded))
     if not identity.dynamic_skills and DYNAMIC not in identity.values.values():
         return identity
-    account = None if admission.shared_owner is not None else admission.account_id
-    reaches = loader_reaches(
+    return replace(identity, loads_skills=admission_reaches_loader(admission, mcp))
+
+
+def admission_reaches_loader(admission: Admission, mcp: McpSettings | None) -> bool:
+    """`loader_reaches` for a chat session of `admission`: a shared thread has no account."""
+    return loader_reaches(
         admission.agent,
         mcp,
-        account_id=account,
+        account_id=None if admission.shared_owner is not None else admission.account_id,
         toolset=admission.toolset,
         rule_tools=admission.daimon_rule_tools,
     )
-    return replace(identity, loads_skills=reaches)
 
 
 _DESCRIBED: OrderedDict[tuple[Scope, str, str], LoadableSkill] = OrderedDict()

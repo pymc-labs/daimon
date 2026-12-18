@@ -404,7 +404,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         binds="session_identity",
         doc=(
             "The skills Daimon adds for the chat app, such as its formatting; Dynamic loads them "
-            f"only when needed. They need the read tool. {_KEPT} Claude agents only."
+            f"when needed. They need the read tool. {_KEPT} Claude agents only."
         ),
         backend_tiers=_MANAGED_AGENTS_ONLY,
         platforms=EVERY_PLATFORM,
@@ -423,7 +423,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         binds="session_identity",
         doc=(
             "The skills listed on the agent. Off leaves them out of new conversations; Dynamic "
-            "loads them only when needed. Skills need the read tool. "
+            "loads them when needed. Skills need the read tool. "
             f"{_KEPT} Always on for Gemini and OpenAI agents."
         ),
         backend_fixed=_FIXED_ON,
@@ -442,7 +442,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "The skills added to a channel; Dynamic loads them only when needed. They need the "
+            "The skills added to a channel; Dynamic loads them when needed. They need the "
             f"read tool. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
@@ -1230,6 +1230,14 @@ WORKSPACE_SKILLS: Final[Mapping[str, str]] = {"artifacts": "artifacts"}
 """A seeded skill (`defaults/skills/<name>`) by the capability it guides. Never on an agent: a
 session gets it where the capability is On or Dynamic at its place (`feature_skill_refs`), and
 a workspace where the capability does not exist (`in_workspace`) is seeded without it."""
+GUIDE_SKILLS: Final[Mapping[str, str]] = {
+    "marimo_notebooks": "notebooks",
+    "microsoft-365": "microsoft_365",
+    "workflow-authoring": "workflows",
+}
+"""A seeded skill (`defaults/skills/<name>`) by the capability it guides, delivered as
+`defaults/` lists it (the agent's own or a platform skill) whatever the capability's value.
+Dynamic leaves it to the loader where a session carries it; On and Off do not move it."""
 DYNAMIC: Final = "dynamic"
 """On, but the session's skills are loaded on demand (`skill_loading`), not attached."""
 SKILL_FEATURES: Final[tuple[str, ...]] = ("platform_skills", "agent_skills", "channel_skills")
@@ -1238,7 +1246,7 @@ SKILL_FEATURES: Final[tuple[str, ...]] = ("platform_skills", "agent_skills", "ch
 def _dynamic(spec: FeatureSpec) -> FeatureSpec:
     """A feature whose On attaches skill files also takes Dynamic, between On and Off
     (`how-daimon-works.md#skills` explains it)."""
-    if spec.key not in SKILL_FEATURES and spec.key not in WORKSPACE_SKILLS.values():
+    if spec.key not in (*SKILL_FEATURES, *WORKSPACE_SKILLS.values(), *GUIDE_SKILLS.values()):
         return spec
     values = {"on": spec.values["on"], DYNAMIC: "Dynamic", "off": spec.values["off"]}
     return replace(spec, values=values)
@@ -1398,7 +1406,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _capability(
         "notebooks",
         "Notebooks",
-        "The agent can publish and manage notebooks. Off removes the notebook tools here.",
+        "The agent publishes notebooks. Off removes their tools; Dynamic loads their skill "
+        "when needed.",
         requires=("notebook_host",),
         page="features.md#notebooks",
     ),
@@ -1414,7 +1423,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
         "artifacts",
         "Artifacts",
         "Web pages the agent publishes. Off by default and takes them offline; Dynamic loads "
-        "its skill only when needed.",
+        "its skill when needed.",
         requires=("web_public_url", "artifact_workspace"),
         page="artifacts.md#before-you-start",
         default="off",
@@ -1429,8 +1438,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _capability(
         "microsoft_365",
         "Microsoft 365",
-        "People can connect a Microsoft account and the agent can search, read, write and "
-        "send with it. Off removes the Microsoft tools here.",
+        "People connect a Microsoft account the agent uses to search, read, write and send. "
+        "Off removes its tools; Dynamic loads its skill when needed.",
         requires=("microsoft_accounts",),
         page="teams.md#microsoft-account-optional",
     ),
@@ -1530,7 +1539,7 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _capability(
         "workflows",
         "Workflows",
-        "Run workflows.",
+        "Run workflows; Dynamic loads their skill when needed.",
         page="workflows.md#turn-workflows-on",
         tiers=_WORKFLOW_TIERS,
         authority=_ADMIN,

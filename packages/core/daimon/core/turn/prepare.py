@@ -607,7 +607,7 @@ async def create_ma_session(
             sent_skills=session_skills(
                 admission.agent,
                 identity.extra_skills(admission.channel_skills, admission.platform_skill_ids),
-                agent_skills=identity.agent_skills,
+                identity=identity,
             ),
             loadable_skills=loadable,
             sent_system=identity.system(admission.agent.system, platform),

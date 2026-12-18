@@ -1318,9 +1318,7 @@ async def create_session(
             confirmed_tools=confirmed_tools,
             daimon_rule_tools=daimon_rule_tools,
             toolset=toolset,
-            has_skills=bool(
-                session_skills(agent, channel_skills, agent_skills=identity.agent_skills)
-            ),
+            has_skills=bool(session_skills(agent, channel_skills, identity=identity)),
         )
         if session_factory is not None and tenant_id is not None and agent_uuid is not None:
             await record_enabled_daimon_tools(
@@ -1347,7 +1345,7 @@ async def create_session(
             or gated
             or healed
             or channel_skills
-            or (agent.skills and identity.agent_skills != "all")
+            or (agent.skills and identity.own_skills(agent.skills) is not None)
             or model_override is not None
             or system_override is not None
         ):
@@ -1388,13 +1386,11 @@ async def create_session(
                 )
             if system_override is not None:
                 overrides["system"] = system_override
-            if channel_skills or identity.agent_skills != "all":
+            if channel_skills or identity.own_skills(agent.skills) is not None:
                 # A full replacement too: the agent's own at the versions it pins.
                 overrides["skills"] = [
                     cast(BetaManagedAgentsSkillParams, skill.model_dump(mode="json"))
-                    for skill in session_skills(
-                        agent, channel_skills, agent_skills=identity.agent_skills
-                    )
+                    for skill in session_skills(agent, channel_skills, identity=identity)
                 ]
                 _log.info("session.channel_skills_applied", agent_id=agent.id)
             agent_argument = overrides
@@ -1547,9 +1543,7 @@ async def create_session(
                         env_file_id=None,
                         repo_token_issued_at=None,
                         vault_id=vault_id,
-                        sent_skills=session_skills(
-                            agent, channel_skills, agent_skills=identity.agent_skills
-                        ),
+                        sent_skills=session_skills(agent, channel_skills, identity=identity),
                         github_mode="app",
                         mcp_hold=hold_key(hold) if account_id is not None else None,
                         memory_scope=memory_scope(memory_hold),
