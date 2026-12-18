@@ -204,7 +204,7 @@ def test_pi_models_points_pi_at_the_relay_with_the_capability(api, pi_api):
 
 
 def test_pi_models_falls_back_to_provider_defaults_then_a_small_window():
-    """Unknown window: the provider's default, else 32768; unknown output limit: pi's own."""
+    """Unknown window: the provider's default, else 32768; unknown output limit: the window."""
     plain = pi_models(PROVIDER, ENTRY, "http://relay", CAPABILITY)
     defaulted = pi_models(
         replace(PROVIDER, defaults=ModelFields(context_window=64000, supports=["effort"])),
@@ -214,7 +214,7 @@ def test_pi_models_falls_back_to_provider_defaults_then_a_small_window():
     )
     model = plain["providers"]["proof"]["models"][0]  # type: ignore[index]
     assert (model["contextWindow"], model["reasoning"]) == (32768, False), "no window known"
-    assert "maxTokens" not in model, "pi keeps its default when the limit is unknown"
+    assert model["maxTokens"] == 32768, "the window, never pi's 16384, when the limit is unknown"
     model = defaulted["providers"]["proof"]["models"][0]  # type: ignore[index]
     assert (model["contextWindow"], model["reasoning"]) == (64000, True), "provider defaults"
 
@@ -246,6 +246,7 @@ def test_process_directory_without_uid_switching_is_private_and_removed(tmp_path
     assert manifest["tools"][0]["parameters"]["required"] == ["text"], "JSON Schema parameters"
     assert settings["retry"] == {"enabled": False, "provider": {"maxRetries": 0}}, "no retries"
     assert settings["cacheWarming"] == "off", "no hidden cache-warming requests"
+    assert settings["httpIdleTimeoutMs"] == 0, "a silent reasoning model waits on the deadline"
     assert session == [{**header, "cwd": str(directory)}], "the header names this directory"
     assert list((tmp_path / "pi").iterdir()) == [], "the directory is removed after the process"
 

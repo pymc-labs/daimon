@@ -62,11 +62,13 @@ PI_API: Mapping[ApiStyle, str] = {
     "responses": "openai-responses",
     "messages": "anthropic-messages",
 }
-# No hidden or unmetered model calls: no cache warming, no retries, plain HTTP streams.
+# No hidden or unmetered model calls: no cache warming, no retries, plain HTTP streams. No
+# idle timeout: a reasoning model can be silent for minutes, and the turn's deadline bounds it.
 PI_SETTINGS: dict[str, JsonValue] = {
     "cacheWarming": "off",
     "retry": {"enabled": False, "provider": {"maxRetries": 0}},
     "transport": "sse",
+    "httpIdleTimeoutMs": 0,
     "compaction": {"enabled": True},
 }
 
@@ -149,20 +151,22 @@ def pi_models(
 ) -> dict[str, JsonValue]:
     """`agent/models.json`: one provider at the relay, keyed by the capability, one model.
 
-    Prices are zero because the relay meters; pi's own cost figures are never used.
+    Prices are zero because the relay meters; pi's own cost figures are never used. pi
+    always asks for at most `maxTokens`, trimmed to the room the window has left; with no
+    known output limit that is the window, since pi's own 16384 cuts reasoning models short.
     """
     defaults = provider.defaults
     upstream = upstream_model(entry.id)
+    window = entry.context_window or defaults.context_window or DEFAULT_CONTEXT_WINDOW
     model: dict[str, JsonValue] = {
         "id": upstream,
         "name": entry.name or upstream,
         "reasoning": "effort" in (entry.supports or defaults.supports or []),
         "input": ["text", "image"] if "image" in entry.input else ["text"],
-        "contextWindow": entry.context_window or defaults.context_window or DEFAULT_CONTEXT_WINDOW,
+        "contextWindow": window,
+        "maxTokens": entry.max_output_tokens or defaults.max_output_tokens or window,
         "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
     }
-    if max_tokens := entry.max_output_tokens or defaults.max_output_tokens:
-        model["maxTokens"] = max_tokens
     return {
         "providers": {
             provider.id: {
