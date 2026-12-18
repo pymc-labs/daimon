@@ -179,6 +179,9 @@ class FilePart(WireModel):
     media_type: str
     filename: str = Field(pattern=r"^[A-Za-z0-9_ -][A-Za-z0-9._ -]{0,127}$")
     data_b64: str = Field(max_length=base64_length(FILE_PART_MAX_BYTES))
+    # A video for the model to watch with this message only; the person's own file arrives as a
+    # part of its own. Left out while unset, so request bytes stay as an older harness reads them.
+    watch: bool = Field(default=False, exclude_if=lambda v: not v)
 
     def decoded(self) -> bytes:
         try:

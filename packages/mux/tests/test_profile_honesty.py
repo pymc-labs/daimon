@@ -762,7 +762,7 @@ class Harness:
                     "ok": True,
                     "protocol": "daimon-harness/0",
                     "version": "test",
-                    "capabilities": ["steer"],
+                    "capabilities": ["file_parts", "steer"],
                 },
             )
         if path.endswith("/events"):
@@ -952,6 +952,21 @@ async def _selfhosted_skills(rig: Rig) -> object:
     return body
 
 
+async def _selfhosted_video(rig: Rig) -> object:
+    """A clip goes out as a file part the model watches."""
+    clip = VideoPart(media_type="video/mp4", data_base64="AAAAGGZ0eXBpc29t")
+    await _selfhosted_send(rig, UserMessage(content=(TextPart(text="watch"), clip)))
+    (body,) = rig.harness.requests.values()
+    assert body["input"][1] == {
+        "type": "file",
+        "media_type": "video/mp4",
+        "filename": "video-1.mp4",
+        "data_b64": "AAAAGGZ0eXBpc29t",
+        "watch": True,
+    }
+    return body
+
+
 SELFHOSTED_PROBES: dict[Capability, Probe] = {
     "thread_workspace_persistence": _selfhosted_persistence,
     "skills_bundle": _selfhosted_skills,
@@ -967,6 +982,7 @@ SELFHOSTED_PROBES: dict[Capability, Probe] = {
     "event_previews": _selfhosted_previews,
     "tool_confirmation": _selfhosted_confirmation,
     "artifacts": _selfhosted_outputs,
+    "video_input": _selfhosted_video,
 }
 
 # The rig a profile's probes run against; approval-mode probes pick their own harness.

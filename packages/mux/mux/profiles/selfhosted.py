@@ -42,7 +42,7 @@ LOOP = Profile(
         "artifacts": "native",
         "tool_confirmation": "native",
         "steer": "native",
-        "video_input": "unsupported",
+        "video_input": "native",  # only for a model that lists video; others get a line of text
         "multiagent": "unsupported",
         "vaults": "unsupported",
         "memory_stores": "unsupported",

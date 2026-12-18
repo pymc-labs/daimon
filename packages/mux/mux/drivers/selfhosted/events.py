@@ -424,11 +424,8 @@ class SelfHostedEvents:
                 parts.append(_unread("A video", "videos"))
             elif isinstance(part, VideoPart):
                 subtype = re.sub(r"[^A-Za-z0-9]", "", part.media_type.partition("/")[2])[:16]
-                parts.append(
-                    self._file(
-                        part.media_type, f"video-{len(parts)}.{subtype or 'bin'}", part.data_base64
-                    )
-                )
+                name = f"video-{len(parts)}.{subtype or 'bin'}"
+                parts.append(self._file(part.media_type, name, part.data_base64, watch=True))
             elif (
                 isinstance(part, NativePart)
                 and part.namespace == FILE_NAMESPACE
@@ -444,9 +441,13 @@ class SelfHostedEvents:
                 raise self._c.unsupported("input_part")
         return parts
 
-    def _file(self, media_type: str, filename: str, data_b64: str) -> wire.FilePart:
+    def _file(
+        self, media_type: str, filename: str, data_b64: str, *, watch: bool = False
+    ) -> wire.FilePart:
         try:
-            return wire.FilePart(media_type=media_type, filename=filename, data_b64=data_b64)
+            return wire.FilePart(
+                media_type=media_type, filename=filename, data_b64=data_b64, watch=watch
+            )
         except ValidationError:  # its message would quote the file
             raise self._c.unsupported("input_part") from None
 

@@ -338,17 +338,18 @@ async def test_a_search_tool_the_harness_does_not_list_is_refused() -> None:
     assert refused.value.missing == ("search_tools",)
 
 
-async def test_video_is_sent_as_a_file_with_a_made_up_name() -> None:
-    body = await send(ALL, message=UserMessage(content=(VIDEO,)))
+async def test_video_is_sent_as_a_file_to_watch_with_a_made_up_name() -> None:
+    """A video goes out as a watch part; any other file leaves `watch` out of its bytes."""
+    body = await send(ALL, message=UserMessage(content=(VIDEO, PDF)))
     assert body is not None
-    assert body["input"] == [
-        {
-            "type": "file",
-            "media_type": "video/mp4",
-            "filename": "video-0.mp4",
-            "data_b64": VIDEO.data_base64,
-        }
-    ]
+    assert body["input"][0] == {
+        "type": "file",
+        "media_type": "video/mp4",
+        "filename": "video-0.mp4",
+        "data_b64": VIDEO.data_base64,
+        "watch": True,
+    }
+    assert "watch" not in body["input"][1], "a file to save keeps the bytes an older harness reads"
 
 
 async def test_read_only_runs_no_built_in_and_asks_the_host_for_every_server_tool() -> None:
