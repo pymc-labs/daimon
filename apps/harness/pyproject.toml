@@ -16,7 +16,7 @@ data = [
     "pymc",
     "pymc-extras==0.7.0",
     "pymc-marketing",
-    "pypdf",
+    "pypdf>=7.4,<8",
 ]
 
 [build-system]

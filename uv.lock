@@ -1735,7 +1735,7 @@ requires-dist = [
     { name = "pymc", marker = "extra == 'data'" },
     { name = "pymc-extras", marker = "extra == 'data'", specifier = "==0.7.0" },
     { name = "pymc-marketing", marker = "extra == 'data'" },
-    { name = "pypdf", marker = "extra == 'data'" },
+    { name = "pypdf", marker = "extra == 'data'", specifier = ">=7.4,<8" },
     { name = "uvicorn", specifier = ">=0.34" },
     { name = "zstandard", specifier = ">=0.23,<1" },
 ]
