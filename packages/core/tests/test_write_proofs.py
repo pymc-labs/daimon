@@ -765,23 +765,6 @@ async def test_sweep_and_settlement_commit_or_rollback(
     assert states[original.id].status == ("unconfirmed" if not sweep_first and rollback else "done")
 
 
-async def test_retention_ages_latest_finish_and_requires_closed_run(case: Case) -> None:
-    await case.answered()
-    claimed = await case.claimed()
-    await case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=4)
-    await case.commit(settlement(claimed, proofs.Success("created 42")), seconds=25)
-    month = 30 * 24 * 60 * 60
-    await proofs.sweep(case.factory, clock=fixed_clock(at(month + 26)))
-    assert set(await case.rows()) == {claimed.id}
-    assert (
-        await case.commit(proofs.PruneClosedRun(case.run), seconds=month + 24)
-    ).outcome is proofs.Outcome.UNCHANGED
-    assert (
-        await case.commit(proofs.PruneClosedRun(case.run), seconds=month + 25)
-    ).outcome is proofs.Outcome.PRUNED
-    assert await case.rows() == {}
-
-
 @pytest.mark.parametrize("expires", ["arrival", "proof"])
 async def test_locked_lease_expires_before_mutation(case: Case, expires: str) -> None:
     row = await case.answered()
@@ -923,7 +906,6 @@ async def test_exact_native_decision_refuses_different_immutable_inputs(case: Ca
         "expiry",
         "settlement",
         "abandonment",
-        "retention",
     ],
 )
 @pytest.mark.parametrize("route", ["account", "principal"])
@@ -939,12 +921,10 @@ async def test_principal_purge_fences_proof_writers(
     principal_id = UUID(subject.evidence.source.principal_id)
     row = await case.issue_row()
     await case.post(row)
-    if writer in ("claim", "settlement", "abandonment", "retention"):
+    if writer in ("claim", "settlement", "abandonment"):
         await case.commit(press(row), seconds=2)
-    if writer in ("settlement", "abandonment", "retention"):
+    if writer in ("settlement", "abandonment"):
         row = await case.claimed()
-    if writer == "retention":
-        await case.commit(settlement(row, proofs.Success("created 42")), seconds=4)
 
     other = await make_neighbor(case)
     neighbor = await other.issue_row()
@@ -980,9 +960,6 @@ async def test_principal_purge_fences_proof_writers(
         case "abandonment":
             mutation = settlement(row, proofs.WriteResolution.ABANDONED)
             when = 33
-        case "retention":
-            mutation = proofs.PruneClosedRun(case.run)
-            when = 31 * 86400
         case _:
             pytest.fail(f"unhandled writer {writer}")
 
@@ -1005,9 +982,7 @@ async def test_principal_purge_fences_proof_writers(
             return statement.startswith("SELECT pg_advisory_xact_lock(")
         return "FROM platform_principals" in statement and "FOR UPDATE" in statement
 
-    erased_outcome = (
-        proofs.Outcome.UNCHANGED if writer in ("stop", "retention") else proofs.Outcome.REFUSED
-    )
+    erased_outcome = proofs.Outcome.UNCHANGED if writer == "stop" else proofs.Outcome.REFUSED
     if order == "erase_first":
         async with asyncio.timeout(4), asyncio.TaskGroup() as tasks, case.factory() as holder:
             await holder.begin()
@@ -1039,7 +1014,7 @@ async def test_principal_purge_fences_proof_writers(
                     await holder.rollback()
         expected = 2 if writer == "post" else 1
         if order == "writer_commit":
-            expected += {"retention": -1, "issue": 1}.get(writer, 0)
+            expected += int(writer == "issue")
         assert purged.result() == expected
         assert await case.commit(mutation, seconds=when) == proofs.Result(erased_outcome)
     assert await case.rows() == {}

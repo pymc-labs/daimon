@@ -31,12 +31,11 @@ from daimon.core.stores.mux_state import Clock, database_clock
 from daimon_door import strict_json
 from mux.errors import ScopeViolation
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import ColumnElement, delete, func, or_, select, text, update
+from sqlalchemy import ColumnElement, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 _UNUSED = ("pending", "approved")
 _ABANDON_AFTER = timedelta(seconds=30)
-_KEEP_FOR = timedelta(days=30)
 _BATCH_SIZE = 100
 _UUID: TypeAdapter[UUID] = TypeAdapter(UUID)
 _IDENTIFIER: TypeAdapter[str] = TypeAdapter(ProofIdentifier)
@@ -187,13 +186,6 @@ class Settlement(_ForProof):
 
 
 @dataclass(frozen=True)
-class PruneClosedRun:
-    """The execution owner has established under its locks that the run cannot resume."""
-
-    run_id: UUID
-
-
-@dataclass(frozen=True)
 class _Sweep(_ForProof):
     """Reconsider a candidate found without locks."""
 
@@ -211,7 +203,6 @@ type Event = (
     | Stop
     | Expire
     | Settlement
-    | PruneClosedRun
     | _Sweep
 )
 
@@ -232,7 +223,6 @@ class Outcome(StrEnum):
     EXPIRED = "expired"
     RETIRED = "retired"
     SETTLED = "settled"
-    PRUNED = "pruned"
 
 
 @dataclass(frozen=True)
@@ -479,8 +469,6 @@ async def _transition(session: AsyncSession, event: Event, facts: _Facts) -> Res
             return await _claim(session, event, facts)
         case Stop():
             return await _stop(session, event, facts)
-        case PruneClosedRun():
-            return await _prune(session, event, facts)
         case _:
             pass
 
@@ -947,26 +935,6 @@ async def _definitive(
         Outcome.SETTLED,
         await _finish(session, row, status, facts.now, receipt=receipt.model_dump()),
     )
-
-
-async def _prune(session: AsyncSession, event: PruneClosedRun, facts: _Facts) -> Result:
-    if event.run_id != facts.run:
-        return Result(Outcome.REFUSED)
-    pruned = False
-    for row in facts.rows:
-        if (
-            row.finished_at is not None
-            and facts.now >= max(row.finished_at, row.expires_at) + _KEEP_FOR
-        ):
-            (
-                await session.scalars(
-                    delete(WriteProof)
-                    .where(WriteProof.id == row.id, WriteProof.status == row.status)
-                    .returning(WriteProof.id)
-                )
-            ).one()
-            pruned = True
-    return Result(Outcome.PRUNED if pruned else Outcome.UNCHANGED)
 
 
 async def _sweep_one(session: AsyncSession, facts: _Facts, row: WriteProofRow) -> Result:
