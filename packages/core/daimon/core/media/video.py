@@ -18,7 +18,12 @@ from typing import Literal, TypedDict
 
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
-from daimon.core.media.files import FileBlockParam, safe_filename
+from daimon.core.media.files import (
+    FileBlockParam,
+    WorkspaceFile,
+    safe_filename,
+    workspace_file_blocks,
+)
 from mux.contracts.profile import SUPPORTED
 from mux.profiles import get_profile
 
@@ -179,3 +184,20 @@ async def with_native_videos(
     native = await native_video_blocks(profile, videos, model_input)
     media: list[MediaBlockParam] = [*(image_blocks or []), *native.blocks]
     return (f"{user_message}\n\n{native.note()}" if native.blocks else user_message), media
+
+
+async def turn_media(
+    profile: str,
+    user_message: str,
+    image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None,
+    videos: Sequence[VideoAttachment],
+    files: Sequence[WorkspaceFile],
+    model_input: frozenset[str] | None = None,
+) -> tuple[str, list[MediaBlockParam]]:
+    """A message's text and media blocks, for a new reply or one it steers into a running
+    reply: `with_native_videos`, then the files a self-hosted agent saves in its workspace."""
+    user_message, media = await with_native_videos(
+        profile, user_message, image_blocks, videos, model_input
+    )
+    media.extend(await workspace_file_blocks(profile, files))
+    return user_message, media

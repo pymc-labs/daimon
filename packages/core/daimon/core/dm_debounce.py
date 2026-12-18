@@ -182,12 +182,14 @@ class DmBurst[T]:
                     self.unanswered = [i for i in self.unanswered if id(i) not in taken]
                 await self._unmark()
 
-    async def offer(self, person: str, item: T) -> bool:
-        """Steer a joined message into the running reply; call right after `join`, with no
-        await between. True shows it was taken."""
+    async def offer(self, person: str, item: T, load: steering.Load | None = None) -> bool:
+        """Steer a joined message, and the files `load` reads, into the running reply; call
+        right after `join`, with no await between. True shows it was taken."""
         if self._key_of is None:
             return False
-        return await steering.offer(self.reply, person, self._text_of(item), self._key_of(item))
+        return await steering.offer(
+            self.reply, person, self._text_of(item), self._key_of(item), load
+        )
 
     async def close(self) -> list[T]:
         """Close the burst and unmark it; the messages it never answered."""

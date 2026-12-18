@@ -26,6 +26,7 @@ from anthropic.types.beta.sessions import (
 )
 from daimon.core.errors import TurnError
 from daimon.core.ma import REPLAY_TIMEOUT_S
+from daimon.core.media.video import MediaBlockParam
 from daimon.core.turn import openai_state, selfhosted_state, steering
 from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.hosted_codec import (
@@ -980,11 +981,15 @@ class SelfHostedTurnIO(HostedTurnIO):
             self._scope, self._session, turn_id=self._root, key="steer-end-" + self._root
         )
 
-    async def _steer(self, text: str, key: str) -> str:
-        """Steer a person's message into this reply's own turn, through its own admission."""
+    async def _steer(self, text: str, key: str, media: Sequence[MediaBlockParam]) -> str:
+        """Steer a person's message into this reply's own turn, through its own admission;
+        its media read as a new reply's input (`_inputs`)."""
         if self._root is None:
             raise ProviderError("conflict", retryable=False, native_code="turn_not_running")
-        message = UserMessage(content=(TextPart(text=text),), mode="steer")
+        content = [*media, *([{"type": "text", "text": text}] if text else [])]
+        event = cast(BetaManagedAgentsEventParams, {"type": "user.message", "content": content})
+        (read,) = _inputs((event,), self.codec, host_calls=False)
+        message = cast(UserMessage, read).model_copy(update={"mode": "steer"})
         receipt = await self._backend.events.send(
             self._scope, self._session, (message,), key=key, expected_turn=self._root
         )

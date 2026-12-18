@@ -6,6 +6,7 @@ from typing import Any, cast
 
 import pytest
 from daimon.core.dm_debounce import DmBurst
+from daimon.core.media.files import WorkspaceFile, kept
 from daimon.core.turn import steering
 from daimon.core.turn.hosted_io import HostedTurnIO, SelfHostedTurnIO
 from daimon.core.turn.thread_queue import HeldThreads, ThreadQueue
@@ -14,6 +15,12 @@ from mux.contracts.receipts import SendReceipt
 from mux.errors import ProviderError, UnsupportedCapability
 
 ENDED = ProviderError("conflict", retryable=False, native_code="turn_not_running")
+# The harness refused a steered file, as it refuses a new reply's: "Files sent with this
+# message were not saved." The next reply takes the message and says so.
+FILES_REFUSED = ProviderError(
+    "upstream", retryable=True, native_code="503", native_error_code="workspace_setup_failed"
+)
+IMAGE = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aW1n"}}
 
 
 @pytest.fixture(autouse=True)
@@ -26,11 +33,11 @@ class Harness:
 
     def __init__(self, *answers: str | Exception) -> None:
         self.answers = list(answers)
-        self.posts: list[tuple[str, str]] = []
+        self.posts: list[tuple[str, str, Any]] = []
         self.ends = 0
 
-    async def __call__(self, text: str, key: str) -> str:
-        self.posts.append((text, key))
+    async def __call__(self, text: str, key: str, media: Any) -> str:
+        self.posts.append((text, key, media))
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         if isinstance(answer, Exception):
             raise answer
@@ -42,7 +49,7 @@ class Harness:
 
 def running(harness: Harness, person: str = "ann") -> steering.Reply:
     reply = steering.begin()
-    assert steering.bind(person, "s") is reply
+    assert steering.bind(person, "s", profile="selfhosted.loop") is reply
     reply.open("s", harness, harness.end)
     return reply
 
@@ -58,6 +65,7 @@ def running(harness: Harness, person: str = "ann") -> steering.Reply:
         ((ConnectionError(), ConnectionError()), False, False),
         ((ENDED,), False, False),
         ((UnsupportedCapability(("steer",), "selfhosted.loop"),), False, False),
+        ((FILES_REFUSED,), False, False),  # nothing queued: the turn runs on
     ],
 )
 async def test_each_offer_is_taken_or_left_for_the_next_reply(answers, shown, taken):
@@ -89,6 +97,39 @@ async def test_an_offer_undecided_when_settling_ends_is_decided_before_the_next_
     assert not await steering.took("m1")
 
 
+async def test_a_message_with_files_is_read_once_and_resent_as_first_posted():
+    reads: list[str] = []
+
+    async def load() -> steering.Attached:
+        reads.append("read")
+        notes = WorkspaceFile("notes.txt", 5, kept(b"hello"), "text/plain")
+        return steering.Attached(
+            "[attachment] notes.txt\nalso this", [cast(Any, IMAGE)], (), [notes]
+        )
+
+    harness = Harness("queued", "processed")
+    reply = running(harness)
+    assert await steering.offer(reply, "ann", "also this", "m1", load)
+    await steering.settle(reply)
+    assert await steering.took("m1")
+    assert reads == ["read"], "the files are read once per offer"
+    first, again = harness.posts
+    assert first == again, "a resend posts what was first posted"
+    text, _, (image, file) = first
+    assert text.startswith("[attachment] notes.txt") and image == IMAGE
+    assert (file["filename"], file["source"]["data"]) == ("notes.txt", "aGVsbG8=")
+    unbound = steering.begin()
+    steering.bind("ann", "s")
+    unbound.open("s", harness, harness.end)
+    assert not await steering.offer(unbound, "ann", "", "m2", load), "no profile: files wait"
+    failing = running(Harness("processed"))
+
+    async def unreadable() -> steering.Attached:
+        raise ConnectionError
+
+    assert not await steering.offer(failing, "ann", "also", "m3", unreadable), "the next takes it"
+
+
 class PausedTurn:
     """A harness turn paused for an approval: it holds a steered message until it continues
     (delivered) or ends (undelivered)."""
@@ -97,7 +138,7 @@ class PausedTurn:
         self.inputs: dict[str, str] = {}
         self.cancels = 0
 
-    async def steer(self, text: str, key: str) -> str:
+    async def steer(self, text: str, key: str, media: Any) -> str:
         state = self.inputs.setdefault(key, "queued")
         if state == "undelivered":
             raise ENDED
@@ -253,7 +294,7 @@ async def test_a_selfhosted_reply_steers_into_its_own_turn_only(monkeypatch):
         )
 
     reply = steering.begin()
-    steering.bind("ann", "s")
+    steering.bind("ann", "s", profile="selfhosted.loop")
     await turn("helper").send([])  # a helper's turn started inside this reply
     assert not await steering.offer(reply, "ann", "early", "m0"), "only its own turn opens it"
     io = turn("s")
@@ -264,6 +305,21 @@ async def test_a_selfhosted_reply_steers_into_its_own_turn_only(monkeypatch):
     # The harness reports a steered input without its text: the record keeps it.
     ((message,),) = [[e.typed_payload() for e in recorded if e.type == "user.message"]]
     assert (message.mode, message.content[0].text) == ("steer", "also this")
+
+    async def files() -> steering.Attached:
+        notes = WorkspaceFile("notes.txt", 5, kept(b"hello"), "text/plain")
+        return steering.Attached("[attachment] notes.txt", [cast(Any, IMAGE)], files=[notes])
+
+    assert await steering.offer(reply, "ann", "", "m2", files), "files ride as a new reply's"
+    image, file, text = sent[-1][0][0].content
+    assert (image.media_type, file.payload["filename"], text.text) == (
+        "image/png",
+        "notes.txt",
+        "[attachment] notes.txt",
+    )
+    assert sent[-1][0][0].mode == "steer"
+    kept_text = [e.typed_payload().content for e in recorded if e.type == "user.message"][-1]
+    assert [part.text for part in kept_text] == ["[attachment] notes.txt"], "no bytes kept"
     await io._end()
     await io.interrupt(timeout_s=1)
     await io._end()

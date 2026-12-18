@@ -63,7 +63,7 @@ class Harness:
         await request.on_session("session-1")
         reply = steering.bind(request.caller.external_user_id, "session-1")
 
-        async def steer(text: str, key: str) -> str:
+        async def steer(text: str, key: str, media: object) -> str:
             if not self.take:
                 return "queued"
             self.steered.append(text)

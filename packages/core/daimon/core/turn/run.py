@@ -53,8 +53,8 @@ from daimon.core.mcp_tool_annotations import (
     session_relay_token,
     tenant_relay_catalogues,
 )
-from daimon.core.media.files import WorkspaceFile, workspace_file_blocks
-from daimon.core.media.video import MediaBlockParam, VideoAttachment, with_native_videos
+from daimon.core.media.files import WorkspaceFile
+from daimon.core.media.video import MediaBlockParam, VideoAttachment, turn_media
 from daimon.core.model_presets import model_choice_id
 from daimon.core.monitoring import (
     KeptQuestion,
@@ -1478,7 +1478,12 @@ async def run_prepared_turn(
     )
     # A person waits on a chat reply: what they send meanwhile may be steered into it.
     reply = (
-        steering.bind(external_user_id, prepared.ma_session_id)
+        steering.bind(
+            external_user_id,
+            prepared.ma_session_id,
+            profile=profile,
+            model_input=prepared.model_input,
+        )
         if steerable
         or (
             origin in _CHAT_RENDERED_ORIGINS
@@ -1495,13 +1500,15 @@ async def run_prepared_turn(
         # them; elsewhere the link already in the message is all the agent gets
         # (`daimon.core.media.video`). Read inside the `try`, so a cancelled or stalled read
         # still runs the cleanup.
-        user_message, media = await with_native_videos(
-            profile, user_message, image_blocks, video_attachments, prepared.model_input
-        )
         # A self-hosted agent gets files as bytes for its workspace: those that came with the
         # message, and a moved conversation's own (`daimon.core.media.files`).
-        media.extend(
-            await workspace_file_blocks(profile, [*prepared.continuity.files, *workspace_files])
+        user_message, media = await turn_media(
+            profile,
+            user_message,
+            image_blocks,
+            video_attachments,
+            [*prepared.continuity.files, *workspace_files],
+            prepared.model_input,
         )
         with observation.activate(), deps.running_turns.track():
             async with serve_helpers(

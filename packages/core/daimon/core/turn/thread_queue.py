@@ -46,12 +46,20 @@ class HeldThreads[Key: Hashable](set[Key]):
         self._notified.discard(element)
         self._replies.pop(element, None)
 
-    async def offer(self, key: Key, person: str, text: str, message_key: str) -> bool:
-        """Steer a queued message into the thread's running reply (`steering`).
+    async def offer(
+        self,
+        key: Key,
+        person: str,
+        text: str,
+        message_key: str,
+        load: steering.Load | None = None,
+    ) -> bool:
+        """Steer a queued message, and the files `load` reads, into the thread's running
+        reply (`steering`).
 
         Call it right after queueing, with no await between; True shows it was taken.
         """
-        return await steering.offer(self._replies.get(key), person, text, message_key)
+        return await steering.offer(self._replies.get(key), person, text, message_key, load)
 
     def generation(self, key: Key) -> object | None:
         return self._generations.get(key)
