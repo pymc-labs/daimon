@@ -437,7 +437,7 @@ class Pool:
             resolved = self.registry.resolve(model) if isinstance(model, str) else None
         except UnknownModelError:
             resolved = None  # the container refuses the turn
-        models = set() if resolved is None else {resolved.qualified_id}
+        models: set[str] = set() if resolved is None else {resolved.qualified_id}
         self.name(conversation, models, busy_until=busy_until)
 
     def connect(self, conversation: Conversation, nonce: str) -> None:

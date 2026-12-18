@@ -614,13 +614,14 @@ class TurnEndedData(ResponseModel):
     @classmethod
     def read_new_outcome(cls, data: object) -> object:
         """An outcome a newer harness adds reads as errored, with that outcome as its kind."""
-        if isinstance(data, dict):
-            fields = cast(dict[str, object], data)
-            outcome = fields.get("outcome")
-            if isinstance(outcome, str) and outcome not in get_args(TurnOutcome):
-                error = fields.get("error") or {"kind": outcome, "message": outcome}
-                return {**fields, "outcome": "errored", "error": error}
-        return data
+        if not isinstance(data, dict):
+            return data
+        fields = cast(dict[str, object], data)
+        outcome = fields.get("outcome")
+        if isinstance(outcome, str) and outcome not in get_args(TurnOutcome):
+            error = fields.get("error") or {"kind": outcome, "message": outcome}
+            return {**fields, "outcome": "errored", "error": error}
+        return fields
 
     @model_validator(mode="after")
     def require_error(self) -> TurnEndedData:
