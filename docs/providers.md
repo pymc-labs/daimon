@@ -51,7 +51,7 @@ pypdf) instead.
   OpenAI's size limit cannot hold, or whose tool names clash with Gemini's own,
   is off there, as is a web search that must ask first. They lack
   repository checkouts.
-- **Without an Anthropic key:** memory, except on self-hosted agents.
+- **Without an Anthropic key:** memory, except when self-hosted.
 
 ## Route channels to a backend
 

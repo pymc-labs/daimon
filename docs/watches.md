@@ -60,7 +60,7 @@ A firing queues a turn that may only read and report. Shell, built-in tools,
 skills, management tools and writes are unavailable. Every model call,
 approval card and report rechecks the owner's access, balance, spend allowance
 and channel budget. Anthropic enforces this on the session, and Daimon on each
-call of a self-hosted agent. An agent on OpenAI or Gemini has its reports refused.
+call of a self-hosted reply. A report in an OpenAI or Gemini conversation is refused.
 
 ## Where a watch reports
 

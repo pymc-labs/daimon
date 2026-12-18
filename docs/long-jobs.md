@@ -1,7 +1,7 @@
 # Long jobs
 
 Long jobs run a human-approved shell command in a separate worker: a Managed
-Agents session, or one turn on a self-hosted agent's harness. The parent
+Agents session, or one turn on a self-hosted conversation's harness. The parent
 conversation ends its turn normally and can be used while the job runs.
 Completion queues a durable wake in that same thread to read the job and report
 its outcome.
