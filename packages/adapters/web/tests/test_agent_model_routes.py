@@ -31,10 +31,16 @@ async def _moved_draft(client: httpx.AsyncClient, agents: Agents) -> None:
 async def test_the_web_catalog_is_the_core_catalog(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    """Every model the editor lists is one core offers this workspace, and no other."""
+    """Every model the editor lists is one core offers this workspace, and no other,
+    self-hosted ones included."""
+    from . import test_admin_routes
+
     agents, owner, _other = await _people(db_session)
     await _admin(db_session_factory, owner)
-    settings = await provider_choice(db_session_factory, owner, ("anthropic", "openai"))
+    await test_admin_routes._seed_selfhosted(db_session_factory, owner.tenant_id, "gw/a")  # pyright: ignore[reportPrivateUsage]
+    settings = await provider_choice(
+        db_session_factory, owner, ("anthropic", "openai", "selfhosted")
+    )
     offer = await make_backend_service(
         db_session_factory, settings.turn, capture_source=NO_CAPTURE
     ).model_offer(owner.tenant_id)
@@ -47,6 +53,7 @@ async def test_the_web_catalog_is_the_core_catalog(
     assert {(m["backend"], m["id"]) for m in web} == {(c.provider, c.id) for c in core}, (
         "the web catalog is core's catalog"
     )
+    assert ("selfhosted", "gw/a") in {(m["backend"], m["id"]) for m in web}
 
 
 async def test_a_provider_apply_lands_with_no_consent(
