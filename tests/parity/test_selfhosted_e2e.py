@@ -499,3 +499,41 @@ async def test_a_stopped_requests_shown_cost_waits_for_its_late_report(
         assert shown == cost(1000, 200)
         assert -sum(row.delta_usd for row in await e2e.ledger()) == cost(1000, 200) * MARKUP
     assert await e2e.estimated() is not recorded
+
+
+async def test_a_record_that_appears_after_the_quick_lookups_settles_the_estimate(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(relay, "LOOKUP_DELAYS_S", (0.0,))
+    recorded, look_up = asyncio.Event(), relay.look_up
+
+    async def slow_record(
+        provider: Any, auth: Any, generation_id: str, delays: Any = None
+    ) -> relay.Usage | None:
+        if delays is not None:  # a later ask, once the gateway has recorded it
+            await recorded.wait()
+            delays = (0.0,)
+        return await look_up(provider, auth, generation_id, delays)
+
+    monkeypatch.setattr(relay, "look_up", slow_record)
+    e2e.pi.script(replying("Partly", stream=True))
+    cut = Usage(input_tokens=1000, output_tokens=200, id="gen-cut")
+    e2e.gateway.script([say("Partly", usage=cut, shape="cut_short")])
+
+    await e2e.reply("Work")
+    await e2e.late_usage()
+    [estimate] = await e2e.ledger()
+    assert await e2e.estimated() and estimate.delta_usd < 0
+
+    e2e.gateway.generations["gen-cut"] = {
+        "native_tokens_prompt": 1000,
+        "native_tokens_completion": 200,
+        "total_cost": 0.004,
+    }
+    recorded.set()
+    await asyncio.gather(*relay.settling.values())
+    await e2e.late_usage()
+
+    assert len(await e2e.ledger()) == 2, "the record bills the difference"
+    assert await e2e.paid() == cost(1000, 200) * MARKUP
+    assert not await e2e.estimated()
