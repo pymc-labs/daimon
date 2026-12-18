@@ -33,6 +33,7 @@ from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.state.lease import Slot
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 12, 18, 12, tzinfo=UTC)
@@ -361,10 +362,17 @@ async def test_an_agents_threads_are_the_sessions_its_revisions_bind(
             ),
             expected_generation=0,
         )
+    async with db_session_factory.begin() as db:
+        await db.execute(
+            text(
+                'UPDATE journal_session SET projection = \'{"state": "running"}\'::jsonb'
+                " WHERE session_id = 'session-T1'"
+            )
+        )
     async with db_session_factory() as db:
         found = await mux_state.agent_threads(db, tenant_id=tenant_id, agent_id=agent_id)
         other = await mux_state.agent_threads(db, tenant_id=tenant_id, agent_id=uuid.uuid4())
-    assert [(t.session_id, t.channel_id, t.thread_id) for t in found] == [
-        ("session-T1", "C1", "T1")
-    ], "only the thread bound to the agent's revision"
+    assert [(t.session_id, t.channel_id, t.thread_id, t.state) for t in found] == [
+        ("session-T1", "C1", "T1", "running")
+    ], "only the thread bound to the agent's revision, as its journal last stood"
     assert other == [], "another agent's threads are not its own"

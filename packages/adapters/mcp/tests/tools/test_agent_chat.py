@@ -4326,12 +4326,15 @@ async def test_a_chat_handle_serves_every_tool_on_the_agents_provider(
         _journal_event(
             2, "agent.message", {"item_id": "a", "content": [{**text[0], "text": "yo"}]}
         ),
-        _journal_event(3, "session.turn_ended", {"root_turn_id": "t", "outcome": "completed"}),
+        _journal_event(3, "usage.observed", {"observation_id": "r1", "revision": 1}),
+        _journal_event(4, "usage.observed", {"observation_id": "r1", "revision": 2}),
+        _journal_event(5, "usage.observed", {"observation_id": "r2", "revision": 1}),
+        _journal_event(6, "session.turn_ended", {"root_turn_id": "t", "outcome": "completed"}),
     ]
     info = await _get_session_impl(runtime, auth, handle)
     assert (info.id, info.status) == (handle, "idle"), "the ended turn reads idle"
     events = await _list_events_impl(runtime, auth, handle, None, None, "asc")
-    assert [e.type for e in events.items] == [
+    assert [e.type for e in events.items if e.type != "usage.observed"] == [
         "user.message",
         "agent.message",
         "session.status_idle",
@@ -4340,8 +4343,11 @@ async def test_a_chat_handle_serves_every_tool_on_the_agents_provider(
     assert (news.status, news.messages) == ("idle", ("yo",)), "await returns the final answer"
     listed = await _list_sessions_impl(runtime, auth)
     assert [s.id for s in listed] == [handle], "the caller's conversation is listed"
-    cost = await _get_turn_cost_impl(runtime, auth, handle, "", "")
-    assert cost["cost_usd"] is not None, "the turn's cost before markup is kept"
+    turn = (started["turn_started_at"], started["turn_event_id"])
+    cost = await _get_turn_cost_impl(runtime, auth, handle, *turn)
+    assert cost == {"cost_usd": "3.000000", "event_count": 2}, "its cost and two model requests"
+    with pytest.raises(ToolError, match="keeps the cost of its latest turn only"):
+        await _get_turn_cost_impl(runtime, auth, handle, turn[0], "turn_other")
     with pytest.raises(ToolError, match="did not finish a reply within 0 seconds"):
         await _ask_impl(runtime, auth, "more", handle=handle, timeout_seconds=0)
     await engine.wait()
@@ -4445,6 +4451,7 @@ async def test_a_hub_read_opens_another_members_provider_thread_as_a_claude_sess
         account_id=str(uuid.uuid4()),
         created_at=at,
         last_appended_at=at,
+        state="running",
     )
     # The bindings query itself is a core store read; here only who may read what.
     monkeypatch.setattr(mux_state, "agent_threads", AsyncMock(return_value=[thread]))
@@ -4453,7 +4460,9 @@ async def test_a_hub_read_opens_another_members_provider_thread_as_a_claude_sess
         listed = [s.id for s in await _list_sessions_impl(runtime, auth)]
         if seen:
             info = await _get_session_impl(runtime, auth, "thread_s9")
-            assert info.id == "thread_s9", "the thread reads under its own handle"
+            assert (info.id, info.status) == ("thread_s9", "running"), "as its journal stands"
+            with pytest.raises(ToolError, match="costs are not kept here"):
+                await _get_turn_cost_impl(runtime, auth, "thread_s9", "", "")
         else:
             with pytest.raises(ToolError):
                 await _get_session_impl(runtime, auth, "thread_s9")

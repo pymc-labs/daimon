@@ -51,6 +51,12 @@ READ_ONLY = (
     "This conversation runs in chat: it can be read here, not continued. "
     "Answer it in chat. Nothing was sent."
 )
+EARLIER_TURN = (
+    "This conversation keeps the cost of its latest turn only. "
+    "Pass the turn_event_id its last start_turn or continue_turn returned."
+)
+STILL_RUNNING = "This turn is still running: its cost is known once it ends. Ask again then."
+NO_THREAD_COST = "A chat thread's turn costs are not kept here. Nothing was read."
 # Enough for any one conversation a caller pages through; older events are not listed.
 _MAX_EVENTS = 5000
 
@@ -197,7 +203,8 @@ def thread_info(thread: AgentThread, agent_id: str, agent_name: str) -> SessionI
         agent_id=agent_id,
         agent_name=agent_name,
         title=None,
-        status="idle",
+        # As the journal last projected it; a turn waiting on an action reads idle, as on Claude.
+        status=thread.state if thread.state in ("running", "terminated") else "idle",
         created_at=thread.created_at,
         updated_at=thread.last_appended_at,
         archived_at=None,
@@ -283,14 +290,19 @@ def _when(value: object) -> datetime | None:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
-def newest_turn(events: list[SessionEventOut]) -> tuple[tuple[str, str], ...]:
-    """(event id, text) of what the agent said since the newest turn's own message."""
+def _since_newest_turn(events: list[SessionEventOut]) -> list[SessionEventOut]:
+    """The events after the newest turn's own message (a steered message joins its turn)."""
     start = 0
     for index, event in enumerate(events):
         if event.type == "user.message" and (event.model_extra or {}).get("mode") != "steer":
             start = index + 1
+    return events[start:]
+
+
+def newest_turn(events: list[SessionEventOut]) -> tuple[tuple[str, str], ...]:
+    """(event id, text) of what the agent said since the newest turn's own message."""
     said: list[tuple[str, str]] = []
-    for event in events[start:]:
+    for event in _since_newest_turn(events):
         if event.type != "agent.message":
             continue
         text = "\n".join(
@@ -301,6 +313,24 @@ def newest_turn(events: list[SessionEventOut]) -> tuple[tuple[str, str], ...]:
         if text:
             said.append((event.id, text))
     return tuple(said)
+
+
+async def turn_cost(
+    runtime: McpRuntime, row: AgentChatConversationRow, turn_event_id: str
+) -> dict[str, object]:
+    """`get_turn_cost` for the conversation's latest, ended turn, as Claude's: its cost before
+    markup (None when unpriced) and its model requests, one usage report each in the journal."""
+    if turn_event_id != row.turn_id:
+        raise ToolError(EARLIER_TURN)
+    if row.status == "running":
+        raise ToolError(STILL_RUNNING)
+    reports = {
+        (event.model_extra or {}).get("observation_id")
+        for event in _since_newest_turn(await journal(runtime, row.session_id))
+        if event.type == "usage.observed"
+    }
+    cost = str(row.cost_usd) if row.cost_usd is not None else None
+    return {"cost_usd": cost, "event_count": len(reports)}
 
 
 def seal_of(row: AgentChatConversationRow) -> frozenset[str]:

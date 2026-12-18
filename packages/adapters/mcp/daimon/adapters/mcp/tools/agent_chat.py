@@ -1425,10 +1425,11 @@ async def _get_turn_cost_impl(
     pricing lookup rather than retrieved twice.
     """
     if conversation_of(handle) is not None:
-        # A provider turn's cost is its usage before markup, kept on the conversation.
         row = await _provider_chat.conversation(runtime, auth, handle)
-        cost = str(row.cost_usd) if row.cost_usd is not None else None
-        return {"cost_usd": cost, "event_count": 0}
+        return await _provider_chat.turn_cost(runtime, row, turn_event_id)
+    if handle.startswith(_provider_chat.THREAD_PREFIX):
+        await _provider_chat.thread(runtime, auth, handle)
+        raise ToolError(_provider_chat.NO_THREAD_COST)
     session = await _verify_agent_owns_session(runtime, auth, handle)
     model_id = session.agent.model.id
     pricing = MODEL_PRICING.get(model_id)

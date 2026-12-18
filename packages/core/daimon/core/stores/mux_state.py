@@ -1068,6 +1068,8 @@ class AgentThread:
     account_id: str | None
     created_at: datetime
     last_appended_at: datetime
+    # The journal's projected state (`ProjectionSnapshot.state`): idle, running, ...
+    state: str = "idle"
 
 
 async def agent_threads(
@@ -1083,6 +1085,7 @@ async def agent_threads(
         select(
             JournalSession.session_id,
             JournalSession.last_appended_at,
+            JournalSession.projection["state"].astext.label("state"),
             ProviderBindingSlot.platform,
             ProviderBindingSlot.channel_id,
             ProviderBindingSlot.thread_id,
@@ -1125,6 +1128,7 @@ async def agent_threads(
             account_id=row.account_id,
             created_at=row.created_at,
             last_appended_at=row.last_appended_at,
+            state=row.state or "idle",
         )
         for row in (await session.execute(statement)).all()
     ]
