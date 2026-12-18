@@ -23,21 +23,34 @@ from daimon.adapters.teams.card_actions import (
     toast,
 )
 from daimon.adapters.teams.commands import CommandContext
+from daimon.adapters.teams.model_search import SEARCH_LIMIT, THREAD_DATASET, results, typeahead
 from daimon.adapters.teams.runtime import TeamsRuntime
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.errors import DaimonError
 from daimon.core.thread_model_flow import (
     NOTHING_CHANGED,
-    ThreadOption,
+    ThreadOptions,
     build_thread_pick,
     confirm_thread_pick,
     pick_thread_model,
     thread_options,
 )
 from daimon.core.thread_models import may_choose_thread_model
-from microsoft_teams.api import AdaptiveCardInvokeActivity, AdaptiveCardInvokeResponse
+from microsoft_teams.api import (
+    AdaptiveCardInvokeActivity,
+    AdaptiveCardInvokeResponse,
+    SearchInvokeActivity,
+    SearchInvokeResponse,
+)
 from microsoft_teams.apps import ActivityContext
-from microsoft_teams.cards import Action, ActionSet, AdaptiveCard, CardElement
+from microsoft_teams.cards import (
+    Action,
+    ActionSet,
+    AdaptiveCard,
+    CardElement,
+    Choice,
+    ChoiceSetInput,
+)
 from sqlalchemy.exc import SQLAlchemyError
 
 log = structlog.get_logger()
@@ -52,14 +65,26 @@ FAILED: Final = "That didn't work. Try again."
 _BUTTONS_PER_ROW: Final = 3
 _THREAD_MARK: Final = ";messageid="
 _PICK: Final = "pick:"
+_SELECTED: Final = "selected"
+_FIELD: Final = "model_pick"
 
 
-def options_card(options: tuple[ThreadOption, ...]) -> AdaptiveCard:
-    """The choices, one button each."""
-    buttons: list[Action] = [
-        button(VERB, option.label, f"{_PICK}{option.value}") for option in options
-    ]
+def options_card(options: ThreadOptions) -> AdaptiveCard:
+    """The choices: one button each, or a searchable list with Switch past what a card lists."""
     body: list[CardElement] = [heading(TITLE), *text_lines(PICK_PROMPT)]
+    if options.more:
+        pick = ChoiceSetInput(
+            id=_FIELD,
+            choices=[Choice(title=o.label, value=o.value) for o in options.options],
+        )
+        body += [
+            typeahead(pick, THREAD_DATASET),
+            ActionSet(actions=[button(VERB, "Switch", _SELECTED)]),
+        ]
+        return AdaptiveCard(body=body, fallback_text=TITLE)
+    buttons: list[Action] = [
+        button(VERB, option.label, f"{_PICK}{option.value}") for option in options.options
+    ]
     body += [
         ActionSet(actions=buttons[start : start + _BUTTONS_PER_ROW])
         for start in range(0, len(buttons), _BUTTONS_PER_ROW)
@@ -198,6 +223,8 @@ class ThreadModelActions:
                 channel_id=channel_id,
                 conversation_id=conversation_id,
             )
+            if op == _SELECTED:
+                op = _PICK + str(data.get(_FIELD) or "")
             if op.startswith(_PICK):
                 note = await pick_thread_model(
                     sessionmaker=self.runtime.sessionmaker,
@@ -222,6 +249,33 @@ class ThreadModelActions:
             log.warning("teams.thread_model.press_failed", exc_info=exc)
             return toast(FAILED)
         return toast(CANNOT_VERIFY)
+
+    async def on_search(self, ctx: ActivityContext[SearchInvokeActivity]) -> SearchInvokeResponse:
+        """The models matching what was typed; none unless the asker is verified and may pick."""
+        actor = await card_actor(self.runtime, ctx.activity, remember_name=False)
+        if actor is None or actor.foreign:
+            return results(())
+        found = where(actor.conversation_id, ctx.activity.conversation.conversation_type)
+        if found is None:
+            return results(())
+        channel_id, conversation_id = found
+        try:
+            admin = actor.admin_for(DelegatedAction.AGENT_SETTINGS)
+            pick = await _pick_for(
+                self.runtime,
+                tenant_id=actor.tenant_id,
+                user_id=actor.user_id,
+                admin=admin,
+                channel_id=channel_id,
+                conversation_id=conversation_id,
+            )
+            options = await thread_options(
+                self.runtime.settings, pick, limit=SEARCH_LIMIT, query=ctx.activity.value.query_text
+            )
+        except (DaimonError, SQLAlchemyError) as exc:
+            log.warning("teams.thread_model.search_failed", exc_info=exc)
+            return results(())
+        return results((o.label, o.value) for o in options.options)
 
 
 def _read_confirm(data: object) -> str | None:

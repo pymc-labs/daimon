@@ -12,7 +12,7 @@ import pytest
 from daimon.adapters.slack import thread_model as module
 from daimon.adapters.slack.app import SlackApp
 from daimon.adapters.slack.runtime import SlackRuntime
-from daimon.core.thread_model_flow import ThreadOption
+from daimon.core.thread_model_flow import ThreadOption, ThreadOptions
 from daimon.testing.shared_helpers import drain as _drain
 from daimon.testing.turn_fakes import deps_for
 from slack_sdk.socket_mode.request import SocketModeRequest
@@ -43,7 +43,12 @@ def seams(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     monkeypatch.setattr(module, "resolve_is_admin", AsyncMock(return_value=True))
     monkeypatch.setattr(module, "may_choose_thread_model", AsyncMock(return_value=True))
     monkeypatch.setattr(module, "build_thread_pick", AsyncMock(return_value=MagicMock()))
-    options = (ThreadOption("GPT-6 ($2)", "openai:gpt-6"), ThreadOption("Agent default", "default"))
+    options = ThreadOptions(
+        (
+            ThreadOption("GPT-6 ($2)", "openai:gpt-6", "OpenAI"),
+            ThreadOption("Agent default", "default"),
+        )
+    )
     monkeypatch.setattr(module, "thread_options", AsyncMock(return_value=options))
     sent = AsyncMock()
     monkeypatch.setattr(
@@ -286,3 +291,41 @@ async def test_an_external_member_cannot_open_the_shortcut() -> None:
 
     assert calls == []
     refused.assert_awaited_once()
+
+
+def _select(options: ThreadOptions) -> dict[str, Any]:
+    return module._select_blocks(options, THREAD)[1]["elements"][0]  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_long_list_is_an_external_select_and_a_short_one_is_as_before(
+    seams: MagicMock,
+) -> None:
+    """Past the limit the select searches; at or under it, it lists the options."""
+    options = module.thread_options.return_value  # type: ignore[attr-defined]
+    assert _select(options)["type"] == "static_select"
+    assert _select(replace(options, more=True))["type"] == "external_select"
+
+
+async def test_a_thread_search_answers_in_provider_groups_for_the_signed_workspace(
+    seams: MagicMock,
+) -> None:
+    """The matches come from the shared flow, grouped, for the payload's own workspace."""
+    payload = {
+        "team": {"id": "T1"},
+        "user": {"id": "U1"},
+        "channel": {"id": "C1"},
+        "block_id": f"thread_model:{THREAD}",
+        "value": "gpt",
+    }
+    answer = await module.thread_model_suggestions(_runtime(), payload)
+    labels = [g["label"]["text"] for g in answer["option_groups"]]
+    assert labels == ["OpenAI", "Other"], "by provider, the agent's own last"
+    kwargs = module.thread_options.await_args.kwargs  # type: ignore[attr-defined]
+    assert (kwargs["limit"], kwargs["query"]) == (100, "gpt")
+    assert module.build_thread_pick.await_args.kwargs["tenant_id"] is not None  # type: ignore[attr-defined]
+
+
+async def test_a_thread_search_without_its_conversation_lists_nothing(seams: MagicMock) -> None:
+    """A suggestion that names no thread of ours is answered with no options."""
+    payload = {"team": {"id": "T1"}, "user": {"id": "U1"}, "channel": {"id": "C1"}, "value": "x"}
+    assert await module.thread_model_suggestions(_runtime(), payload) == {"options": []}

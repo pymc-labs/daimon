@@ -86,10 +86,9 @@ stop.
 ## Switch with a model pick
 
 Picking a model on another provider is the switch. `/model` on Discord, the
-Model shortcut on Slack, the `model` command on Teams and the agent panels all list
-every model your workspace offers with its price. A pick applies at once, like any
-model change. What the new
-provider can't carry is off there and named after the pick, until you switch
+Model shortcut on Slack, the `model` command on Teams and the agent panels all
+list your workspace's models with prices, and search a long list. A pick applies
+at once. What the new provider can't carry is off there and named after the pick, until you switch
 back. Earlier messages carry over, and so do saved files where the new provider
 keeps a workspace. A refusal names its cause and changes nothing.
 
