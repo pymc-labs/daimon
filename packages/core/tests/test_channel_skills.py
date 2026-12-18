@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
 
 import httpx
 import pytest
@@ -24,6 +27,7 @@ from daimon.core.channel_skills import (
     PlatformSkillMemory,
     applicable_skills,
     choose_channel_skill,
+    fit_attached,
     fit_skills,
     may_set_channel_skills,
     platform_skill_refs,
@@ -55,6 +59,9 @@ from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
+
+if TYPE_CHECKING:
+    from daimon.core.turn.admission import Admission
 
 _choose_channel_skill = partial(choose_channel_skill, channel_id="C1", current=(), platform="slack")
 
@@ -244,6 +251,27 @@ def test_skills_left_to_the_loader_take_no_attached_slot() -> None:
     as_on = fit_skills(held, wanted, "channel_skills", unserved)
     assert as_on == fit_skills(held, wanted, "channel_skills"), "as On"
     assert as_on.kept == tuple(wanted[:1]), "one attached slot left"
+    own = ma_agent(id="a").model_copy(update={"skills": [s for s, _ in held]})
+    capability = replace(identity, dynamic_skills=frozenset({own.skills[0].skill_id}))
+    assert not capability.leaves(own.skills[0], "agent_skills"), "the agent's own: by its feature"
+
+
+def test_a_session_built_without_the_loader_attaches_within_the_cap() -> None:
+    """Admission left 60 Dynamic channel skills to the loader; the session, built as a shared
+    thread, can't reach it and attaches them as On: 40 fit beside the agent's 10."""
+    skills = [
+        BetaManagedAgentsCustomSkill(type="custom", skill_id=f"skill_{i}", version="1")
+        for i in range(70)
+    ]
+    agent = ma_agent(id="a").model_copy(update={"skills": skills[:10]})
+    fields = {"agent": agent, "channel_skills": tuple(skills[10:]), "platform_skill_ids": ()}
+    admission = cast("Admission", SimpleNamespace(**fields))
+    built = SessionIdentity({"channel_skills": DYNAMIC})
+    kept = fit_attached(built, admission)
+    assert kept == tuple(skills[10:AGENT_SKILL_CAP])
+    assert fit_attached(replace(built, loads_skills=True), admission) == tuple(skills[10:])
+    trimmed = cast("Admission", SimpleNamespace(**{**fields, "channel_skills": kept}))
+    assert fit_attached(SessionIdentity(), trimmed) == kept, "already within: unchanged"
 
 
 async def test_a_turn_reads_the_channels_rows_and_drops_a_clash_with_the_agent(

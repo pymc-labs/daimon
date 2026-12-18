@@ -39,7 +39,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_github_repository_resourc
     BetaManagedAgentsGitHubRepositoryResource,
 )
 from daimon.core.channel_backend import BackendUnsupported, backend_refusal_causes
-from daimon.core.channel_skills import PLATFORM_SKILL_RETRY_AFTER
+from daimon.core.channel_skills import PLATFORM_SKILL_RETRY_AFTER, fit_attached
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.confirmation import confirmed_tools_for_tenant
 from daimon.core.features.eval_key import EvalKey
@@ -460,6 +460,7 @@ async def create_ma_session(
 
     # A new session takes this place's current identity features and keeps them.
     identity = session_identity(admission, deps.mcp)
+    admission = replace(admission, channel_skills=fit_attached(identity, admission))
 
     async def create(skills: tuple[MaSkill, ...]) -> BetaManagedAgentsSession:
         return await create_session(

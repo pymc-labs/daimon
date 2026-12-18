@@ -45,6 +45,7 @@ from anthropic._models import construct_type_unchecked
 from anthropic.types.beta import BetaManagedAgentsSession
 from daimon.core.authz import build_agent_ref
 from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.channel_skills import fit_attached
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.confirmation import confirmed_tools_for_tenant
 from daimon.core.defaults.metadata import MA_METADATA_KEY_BUDGET_CHANNEL
@@ -1012,12 +1013,10 @@ async def _prepare_session_for_turn_locked(
             fresh_start = True
         # A live session keeps the identity features it was created with; a new one
         # (`/new`, a hand-over) is built with this place's current values.
-        current = session_identity(admission, deps.mcp)
-        built_with = (
-            replace(current, values=dict(recorded.identity_features))
-            if recorded is not None and not fresh_start and not handed_over
-            else current
-        )
+        keeps = not fresh_start and not handed_over
+        values = recorded.identity_features if recorded is not None and keeps else None
+        built_with = session_identity(admission, deps.mcp, values)
+        admission = replace(admission, channel_skills=fit_attached(built_with, admission))
         desired = await desired_snapshot_for(
             deps.sessionmaker,
             agent=admission.agent,

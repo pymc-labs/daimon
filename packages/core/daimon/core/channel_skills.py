@@ -59,7 +59,7 @@ from daimon.core.features.registry import WORKSPACE_SKILLS
 from daimon.core.ma_resolver import ResolverCache, list_skills_lenient_cached
 from daimon.core.permissions import agent_permissions, ruled_agents
 from daimon.core.scope import DeploymentDefault, ScopeContext
-from daimon.core.session_snapshot import MaSkill
+from daimon.core.session_snapshot import MaSkill, session_skills
 from daimon.core.specs import SkillRef
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.channel_changes import record_change
@@ -76,7 +76,9 @@ from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
+    from daimon.core.features.session_identity import SessionIdentity
     from daimon.core.features.snapshot import FeatureSnapshot
+    from daimon.core.turn.admission import Admission
 
 _log = structlog.get_logger(__name__)
 
@@ -497,6 +499,20 @@ def fit_skills(
     return FitSkills(tuple(kept), tuple(over[False]), tuple(over[True]))
 
 
+def fit_attached(identity: SessionIdentity, admission: Admission) -> tuple[MaSkill, ...]:
+    """`admission.channel_skills` with what `identity` attaches beside the agent's own under
+    `AGENT_SKILL_CAP`. Admission fit them so already, unless it left some to the loader for
+    a session that, built, attaches them (a shared thread, a rule, recorded On values)."""
+    skills = admission.channel_skills
+    own = session_skills(admission.agent, (), agent_skills=identity.agent_skills)
+    attached = identity.extra_skills(skills, admission.platform_skill_ids)
+    fit = fit_skills(((s, "agent_skills") for s in own), attached, "channel_skills")
+    if not fit.over:
+        return skills
+    _log.warning("channel_skills.attached_over_cap", dropped=list(fit.over), cap=AGENT_SKILL_CAP)
+    return tuple(s for s in skills if s.skill_id not in fit.over)
+
+
 def _log_over_cap(event: str, key: tuple[str, ...], fit: FitSkills, **fields: object) -> None:
     """The existing trim's warning, once per cap a turn went past."""
     for dropped, cap in ((fit.over, AGENT_SKILL_CAP), (fit.over_loadable, LOADABLE_SKILL_CAP)):
@@ -799,6 +815,7 @@ __all__ = [
     "applicable_skills",
     "choose_channel_skill",
     "feature_skill_refs",
+    "fit_attached",
     "fit_skills",
     "may_set_channel_skills",
     "platform_skill_refs",

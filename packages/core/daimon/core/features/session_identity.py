@@ -74,8 +74,10 @@ class SessionIdentity:
 
     def leaves(self, skill: MaSkill, key: str) -> bool:
         """Whether `skill`, which the skill feature `key` adds, goes to the loader instead of
-        an attached slot: a custom skill whose feature, or capability, is Dynamic."""
-        loads = self._loads(key) or (self.loads_skills and skill.skill_id in self.dynamic_skills)
+        an attached slot: a custom skill whose feature, or capability, is Dynamic. The agent's
+        own go only by `agent_skills`, as `loadable_skills` takes them."""
+        capability = key != "agent_skills" and skill.skill_id in self.dynamic_skills
+        loads = self._loads(key) or (self.loads_skills and capability)
         return loads and skill.type == "custom" and self.on(key)
 
     def _mode(self, skill: MaSkill, platform_skill_ids: Collection[str]) -> str:

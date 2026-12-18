@@ -11,6 +11,7 @@ from typing import cast
 
 import httpx
 import pytest
+from anthropic.types.beta import BetaManagedAgentsCustomSkill
 from daimon.core import skill_loading
 from daimon.core.features.registry import DYNAMIC
 from daimon.core.features.session_identity import SessionIdentity
@@ -45,7 +46,7 @@ async def test_a_described_version_is_read_once(monkeypatch: pytest.MonkeyPatch)
     """`latest` resolves to a concrete version, and each version is described once per
     process, so a warm conversation's loader and first message ask nothing."""
     monkeypatch.setattr(session_skills, "LATEST_VERSIONS", LatestVersionCache())
-    monkeypatch.setattr(skill_loading, "_DESCRIBED", OrderedDict())
+    monkeypatch.setattr(skill_loading, "_DESCRIBED", OrderedDict[object, object]())
     latest, hits = ["1"], list[str]()
 
     def retrieve(request: httpx.Request, match: re.Match[str]) -> httpx.Response:
@@ -103,23 +104,36 @@ def test_a_query_ranks_name_matches_first() -> None:
     found = search_loadable_skills(skills, "Reports")
     assert [s.skill_id for s in found] == ["b", "a"], "name twice, description once, no c"
     assert search_loadable_skills(skills, "spreadsheet") == ()
+    assert [s.skill_id for s in search_loadable_skills(skills, "a rep")] == ["b", "a"], "prefix"
+    assert search_loadable_skills(skills, "a port") == (), "words, not any letters in them"
 
 
-def test_with_nothing_dynamic_the_loader_is_not_looked_for(
+def test_the_loader_is_looked_for_only_by_the_values_a_session_uses(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Inert: no Dynamic value, no read of the agent's tools for the loader."""
+    """Inert: nothing Dynamic in the values a session is built with, no read of the agent's
+    tools. A live session recorded Dynamic keeps its loader after its place turns On, so it
+    is not replaced; one recorded On is not looked up for its place's Dynamic."""
+    looked: list[bool] = []
 
     def reaches(*_a: object, **_k: object) -> bool:
-        raise AssertionError("looked for the loader")
+        looked.append(True)
+        return True
 
     monkeypatch.setattr(skill_loading, "loader_reaches", reaches)
-    identity = SessionIdentity({"channel_skills": "on"})
-    admission = cast(Admission, SimpleNamespace(identity=identity))
-    assert session_identity(admission, None) is identity
-    dynamic = SessionIdentity({"channel_skills": DYNAMIC})
     fields = dict(
         shared_owner=None, account_id=None, agent=None, toolset=None, daimon_rule_tools=()
     )
-    with pytest.raises(AssertionError, match="looked for"):
-        session_identity(cast(Admission, SimpleNamespace(identity=dynamic, **fields)), None)
+
+    def admission(value: str) -> Admission:
+        identity = SessionIdentity({"channel_skills": value})
+        return cast(Admission, SimpleNamespace(identity=identity, **fields))
+
+    on, dynamic = admission("on"), admission(DYNAMIC)
+    assert session_identity(on, None) is on.identity and not looked, "nothing Dynamic"
+    assert session_identity(dynamic, None, (("channel_skills", "on"),)).loads_skills is False
+    assert not looked, "recorded On: not looked for"
+    kept = session_identity(on, None, (("channel_skills", DYNAMIC),))
+    channel = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_c", version="1")
+    assert kept.loadable_skills((), (channel,), frozenset()) == (channel,), "still loadable"
+    assert kept == session_identity(dynamic, None), "as it was created: no replacement"

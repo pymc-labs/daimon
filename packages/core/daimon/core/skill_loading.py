@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final
@@ -85,10 +85,17 @@ def loader_reaches(
     )
 
 
-def session_identity(admission: Admission, mcp: McpSettings | None) -> SessionIdentity:
-    """What a chat session created now for `admission` is built with, the loader included.
-    With nothing Dynamic the loader is not looked for: `loader_reaches` reads every tool."""
+def session_identity(
+    admission: Admission,
+    mcp: McpSettings | None,
+    recorded: Collection[tuple[str, str]] | None = None,
+) -> SessionIdentity:
+    """What a chat session for `admission` is built with, the loader included: created now,
+    or live with the values it `recorded` (`identity_features`). With nothing Dynamic in
+    those the loader is not looked for: `loader_reaches` reads every tool."""
     identity = admission.identity
+    if recorded is not None:
+        identity = replace(identity, values=dict(recorded))
     if not identity.dynamic_skills and DYNAMIC not in identity.values.values():
         return identity
     account = None if admission.shared_owner is not None else admission.account_id
@@ -174,13 +181,15 @@ async def fetch_loadable_skills_within(
 def search_loadable_skills(
     skills: Sequence[LoadableSkill], query: str
 ) -> tuple[LoadableSkill, ...]:
-    """The skills whose name or description holds a word of `query`, most words first
-    (a word in the name counts twice), else in their order. Pure."""
-    words = set(re.findall(r"\w+", query.lower()))
+    """The skills with a word in their name or description that starts with a word of
+    `query` (two letters or more), most first (the name counts twice), else in order. Pure."""
+    words = {word for word in re.findall(r"\w+", query.lower()) if len(word) > 1}
+
+    def has(text: str, word: str) -> bool:
+        return any(found.startswith(word) for found in re.findall(r"\w+", text.lower()))
 
     def score(skill: LoadableSkill) -> int:
-        name, about = skill.name.lower(), skill.description.lower()
-        return sum(2 * (word in name) + (word in about) for word in words)
+        return sum(2 * has(skill.name, w) + has(skill.description, w) for w in words)
 
     scored = [(score(skill), skill) for skill in skills]
     ranked = sorted(scored, key=lambda pair: -pair[0])
