@@ -52,7 +52,7 @@ async def test_catalog_migration_upgrade_downgrade_upgrade_preserves_legacy(
     module = migration()
     # 0204 drops the account keys (a shared thread's owner has no account row).
     keyless = migration("0204_shared_agent_copies")
-    # 0278 adds the version's creation time.
+    # 0279 adds the version's creation time.
     stamped = migration("0279_skill_version_created_at")
 
     def cycle(sync: Connection) -> None:
