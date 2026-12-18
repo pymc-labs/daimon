@@ -78,7 +78,7 @@ PUBLIC = {
     "ObserverCaller", "AgentCaller", "Entry", "Person", "Operation", "Read", "CardWrite",
     "GateOff", "Place", "Off", "Unreadable", "Unplaced", "Placed", "PlaceKind", "Evidence",
     "Space", "History", "Own", "PrivateCoverage", "read_document", "document_text", "JsonValue",
-    "__version__",
+    "__version__", "digest", "strict_json", "validate_tools",
 }  # fmt: skip
 """Every public name of the package, written out: one added or removed changes the release."""
 
