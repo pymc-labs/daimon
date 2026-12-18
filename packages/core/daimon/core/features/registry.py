@@ -403,9 +403,8 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "The skills Daimon adds for the chat app, such as its formatting. They need the read "
-            "tool, so they are off wherever it is. A conversation keeps what it started with "
-            "until /new. Claude agents only."
+            "The skills Daimon adds for the chat app, such as its formatting; Dynamic loads them "
+            f"only when needed. They need the read tool. {_KEPT} Claude agents only."
         ),
         backend_tiers=_MANAGED_AGENTS_ONLY,
         platforms=EVERY_PLATFORM,
@@ -423,8 +422,8 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "The skills listed on the agent. Off leaves them out of new conversations; "
-            "the agent keeps its list. Skills need the read tool. "
+            "The skills listed on the agent. Off leaves them out of new conversations; Dynamic "
+            "loads them only when needed. Skills need the read tool. "
             f"{_KEPT} Always on for Gemini and OpenAI agents."
         ),
         backend_fixed=_FIXED_ON,
@@ -443,8 +442,8 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "The skills added to a channel. They need the read tool, so they are off wherever it "
-            "is. A conversation keeps what it started with until /new."
+            "The skills added to a channel; Dynamic loads them only when needed. They need the "
+            f"read tool. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
@@ -1229,8 +1228,8 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
 
 WORKSPACE_SKILLS: Final[Mapping[str, str]] = {"artifacts": "artifacts"}
 """A seeded skill (`defaults/skills/<name>`) by the capability it guides. Never on an agent: a
-session gets it where the capability is On at its place (`feature_skill_refs`), and a workspace
-where the capability does not exist (`in_workspace`) is seeded without it."""
+session gets it where the capability is On or Dynamic at its place (`feature_skill_refs`), and
+a workspace where the capability does not exist (`in_workspace`) is seeded without it."""
 DYNAMIC: Final = "dynamic"
 """On, but the session's skills are loaded on demand (`skill_loading`), not attached."""
 SKILL_FEATURES: Final[tuple[str, ...]] = ("platform_skills", "agent_skills", "channel_skills")
@@ -1414,8 +1413,8 @@ _CAPABILITIES: Final[tuple[FeatureSpec, ...]] = (
     _capability(
         "artifacts",
         "Artifacts",
-        "Web pages the agent publishes. Off until turned on, per agent or below; Off takes "
-        "them offline.",
+        "Web pages the agent publishes. Off by default and takes them offline; Dynamic loads "
+        "its skill only when needed.",
         requires=("web_public_url", "artifact_workspace"),
         page="artifacts.md#before-you-start",
         default="off",
