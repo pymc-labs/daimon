@@ -19,7 +19,7 @@ from daimon.core.turn.prepare import ProviderPreparationRequest
 from daimon.core.turn.selfhosted_host import HOST, SelfHostedHostRuntime
 from daimon.core.turn.web_search_sources import claude_searches, selfhosted_searches
 from mux.contracts.config import ConfigRevision
-from mux.contracts.ids import ResourceRef, Scope, SkillRef
+from mux.contracts.ids import ResourceRef, Revision, Scope, SkillRef
 from mux.contracts.resources import Agent, AgentSpec, SessionSpec
 from mux.drivers.selfhosted import DirectTransport, ModelAbilities, carries_mcp_authorization
 from mux.drivers.selfhosted.wire import Workers
@@ -35,6 +35,13 @@ if TYPE_CHECKING:
     from mux.drivers.selfhosted import HarnessConfig
 
 PROFILE = SELFHOSTED.profile
+
+
+def pins_holder(served: Agent, agent_id: str, version: int) -> Agent:
+    """The served agent as the answering agent's own record at its admitted version: the
+    record whose pins, through their recorded uploaders, a reply's skills load from."""
+    ref = served.ref.model_copy(update={"id": agent_id})
+    return served.model_copy(update={"ref": ref, "revision": Revision(local=version)})
 
 
 def host_tool_policy(
@@ -193,7 +200,6 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     prepared_spec: AgentSpec | None = None
     minted: MintedMcpAuthorization | None = None
     client: httpx.AsyncClient | None = None
-    from mux.contracts.ids import Revision
 
     transport_impl: DirectTransport | None = None
     environment_pin: Revision | None = None
@@ -308,7 +314,11 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             channel_id=revision.channel.channel_id,
             agent_names=names,
             channel_skills=channel_rows,
-            agent=agent,
+            agent=pins_holder(
+                agent, preparation.admission.agent.id, preparation.admission.agent.version
+            )
+            if agent_origin
+            else agent,
         )
         from daimon.core.connector_relay import harness_connectors
         from daimon.core.features.snapshot import deployment_on
