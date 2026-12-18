@@ -5,10 +5,10 @@ agent from outside chat, and a person hands a thread to another agent. Every pat
 keeps the requester's rules, budget and approvals. For the single-agent picture, start
 with [How Daimon works](how-daimon-works.md).
 
-## Helper agents
+## Ask other agents
 
-An agent has a **roster**: the other agents it may ask for help during a turn. The
-agent calls three tools, which work on every model provider:
+An agent may ask any other agent the person may use in that place, with no setup and
+no approval. It does this with three tools, which work on every model provider:
 
 | Tool | What it does |
 | --- | --- |
@@ -16,13 +16,11 @@ agent calls three tools, which work on every model provider:
 | `ask_helper` | Gives one helper a task and returns its reply. |
 | `wait_for_helpers` | Waits for replies, for about a minute at a time. |
 
-Admins set a roster from chat with `set_agent_helpers`, behind a Confirm card.
-When a person names a helper the agent lacks, `list_helpers` tells the agent to add it
-with `set_agent_helpers` before it starts, or to say in its first reply that it can't.
-
-<!-- knowledge: web -->
-An admin can also pick helpers on the agent's canvas in the web app.
-<!-- /knowledge -->
+Admins turn **Ask other agents** (`ask_agents`) off or on for the workspace, an agent
+or a channel; it is on by default. When it is off, the agent asks no other agents,
+but it can still ask copies of itself. To ask a copy of an agent on another model,
+the agent calls `fork_agent` with `as_helper` set. Switching that copy's model never
+moves the conversation to it.
 
 A helper runs for the same person, in the same channel and thread, as if that person
 had asked it there. Its tools, keys, rules, budget and approval cards all apply. It
@@ -32,7 +30,7 @@ reply to the asking agent, and the person never sees it.
 ## Run helpers in parallel
 
 Pass `wait=false` to `ask_helper` to start a helper and ask others before waiting. A
-roster entry of `self` gives a fresh copy of the asking agent for each ask, so one
+helper `self` gives a fresh copy of the asking agent for each ask, so one
 agent can fan out. Copies share no files with it. Files go both ways by link: the agent
 uploads with `create_file_upload_url`, and a helper's files return as download links
 that expire after an hour.
@@ -46,8 +44,9 @@ Limits keep a turn bounded:
 - Copies of self share a $10 budget per turn.
 
 Only a person's own message or a handoff starts a turn that may serve helpers. A
-routine, a watch or a relay turn asks none. Approvals for a helper's writes follow
-the asking agent's own value ([Approvals](approvals.md#approvals-per-agent)).
+routine, a watch or a relay turn asks none. A helper's write skips its approval card
+only when both the asking agent's and the helper's Approvals allow writes
+([Approvals](approvals.md#approvals-per-agent)).
 
 ## Agent-to-agent requests
 
