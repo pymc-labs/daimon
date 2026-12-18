@@ -11,7 +11,7 @@ from uuid import UUID
 
 from daimon.core._models import ThreadSession, TurnOutcome, UsageEvent
 from daimon.core.context_prompt import TurnContext
-from daimon.core.stores.turn_usage import marked_calls
+from daimon.core.stores.turn_usage import marked_calls, turn_cost
 
 if TYPE_CHECKING:
     from daimon.core.turn.termination import TerminationReason
@@ -187,12 +187,12 @@ async def answer_stats(
                 func.count().filter(TurnOutcome.recovered),
                 func.percentile_cont(0.5).within_group(TurnOutcome.duration_ms).filter(completed),
                 func.percentile_cont(0.95).within_group(TurnOutcome.duration_ms).filter(completed),
-                func.coalesce(func.sum(TurnOutcome.cost_usd).filter(completed), 0),
-                func.count().filter(and_(completed, TurnOutcome.cost_usd.is_not(None))),
+                func.coalesce(func.sum(turn_cost()).filter(completed), 0),
+                func.count().filter(and_(completed, turn_cost().is_not(None))),
                 func.count().filter(
                     and_(
                         completed,
-                        TurnOutcome.cost_usd.is_not(None),
+                        turn_cost().is_not(None),
                         marked_calls(UsageEvent.estimated) > 0,
                     )
                 ),

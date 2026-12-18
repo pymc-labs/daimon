@@ -459,6 +459,47 @@ async def test_a_long_jobs_stored_cost_is_marked_until_its_report_is_read(sessio
     assert await cost() == (Decimal("0.001"), False)
 
 
+async def test_a_turns_stored_cost_is_marked_until_its_report_is_read(sessions):
+    """A turn's cost follows its requests once it has ended: an estimate marks it, and the
+    report, read by whichever process, makes it exact and unmarked."""
+    from daimon.core._models import UsageEvent
+    from daimon.core.stores import turn_outcomes, turn_usage
+    from daimon.core.turn.termination import TerminationReason
+    from sqlalchemy import select
+
+    await admit(sessions, tariff=REPORTED, key="estimate")
+    assert await record(sessions, observation(revision=2, estimated=True), admission_key="estimate")
+    async with sessions.begin() as db:
+        event_id = await db.scalar(select(UsageEvent.event_id))
+        # Stored at the turn's end, before the estimate was read.
+        await turn_outcomes.record(
+            db,
+            turn_outcomes.OutcomeRecord(
+                id=uuid.uuid4(), tenant_id=TENANT, account_id=None, platform="discord",
+                channel_id="channel", thread_id=None, agent_id="agent", session_id="session",
+                origin="chat", reason=TerminationReason.COMPLETED, started_at=NOW,
+                ended_at=NOW, duration_ms=1, recovered=False, error_class=None, release="test",
+                usage_refs=[{"session_id": "session", "event_id": event_id}], model_calls=1,
+                cost_usd=None, unpriced_calls=1,
+            ),
+        )  # fmt: skip
+
+    async def cost() -> tuple[Decimal | None, int, int | None, bool]:
+        async with sessions.begin() as db:
+            [row] = await turn_usage.list_turn_usage(db, tenant_id=TENANT, since=NOW)
+            stats = await turn_outcomes.answer_stats(
+                db, tenant_id=TENANT, since=NOW, until=NOW + timedelta(seconds=1)
+            )
+        assert stats.cost_usd == (row.cost_usd or 0)
+        return row.cost_usd, row.estimated_calls, row.unpriced_calls, stats.estimated
+
+    usd, estimated, unpriced, marked = await cost()
+    assert usd and usd > 0 and estimated == 1 and unpriced == 0 and marked
+    exact = observation(revision=3, reported_cost_usd=Decimal("0.001"))
+    assert await record(sessions, exact, admission_key="estimate")
+    assert await cost() == (Decimal("0.001"), 0, 0, False)
+
+
 async def test_a_workflow_runs_stored_cost_is_marked_until_its_report_is_read(sessions):
     """A workflow run's and attempt's costs follow their lane's requests: an estimate marks
     them, and the report, read by whichever process, makes them exact and unmarked."""
