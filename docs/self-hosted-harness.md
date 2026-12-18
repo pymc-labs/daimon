@@ -164,6 +164,10 @@ These variables of the `harness` service tune it; set one in
 - **No spend limit.** A reply is bounded by the
   row's `max_tool_calls` and `deadline_s`. Routines do not run on it.
   Daimon's page-reading tool is available.
+- **Commands.** A command runs for 300 seconds at most, unless its turn sets
+  another limit on a harness that lists `command_limit`, and never past the
+  turn's deadline. Its CPU limit never stops it sooner. When the call ends,
+  every process it started is killed, background ones included.
 - **Connectors.** The agent's own connectors run through Daimon's relay, with
   the person's sign-in, and `github` with App tokens for that reply. The harness
   sees neither. The agent's working repo is cloned into `~/workspace/<owner>/<repo>`
