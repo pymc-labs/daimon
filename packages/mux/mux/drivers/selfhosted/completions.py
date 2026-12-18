@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from decimal import Decimal
 
@@ -15,6 +16,8 @@ from mux.drivers.selfhosted.events import refusal
 from mux.drivers.selfhosted.transport import DirectTransport
 from mux.errors import ProviderError
 
+log = logging.getLogger(__name__)
+
 # A call cut off on the way, or still running, is read back by its id for this long:
 # longer than the harness gives one side call, so a call it ran is always seen ending.
 FOLLOW_UP_SECONDS = 300.0
@@ -23,6 +26,7 @@ POLL_SECONDS = (0.5, 5.0)  # first and longest wait between reads
 
 class SelfHostedCompletions:
     """Refuses unless the live harness lists `complete`; its list is read once per instance.
+    An effort the harness does not take is dropped, as on a turn.
 
     Each call sends a new request id, so a retry is a new, separately billed request. A send
     cut off on the way is followed up by that id, so a call the harness ran is billed."""
@@ -49,6 +53,9 @@ class SelfHostedCompletions:
                 raise ProviderError(
                     "upstream", retryable=False, native_code="malformed_health"
                 ) from None
+        if effort is not None and "effort" not in self._capabilities:
+            log.info("selfhosted.effort_dropped", extra={"model": model, "effort": effort})
+            effort = None
         request = wire.CompleteRequest(
             request_id=uuid.uuid4().hex,
             model=model,

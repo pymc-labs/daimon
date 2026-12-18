@@ -132,3 +132,14 @@ async def test_a_call_that_never_ends_is_not_retried(monkeypatch: pytest.MonkeyP
     with pytest.raises(ProviderError) as raised:
         await _calls(Harness(["complete", "providers"], cut="after", running=10**6))
     assert (raised.value.native_code, raised.value.retryable) == ("complete_running", False)
+
+
+async def test_an_effort_the_harness_does_not_take_is_dropped_as_on_a_turn() -> None:
+    sent = []
+    for listed in (["complete", "providers"], ["complete", "providers", "effort"]):
+        harness = Harness(listed)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(harness.handle)) as client:
+            calls = SelfHostedCompletions(DirectTransport(client, base_url="https://h", token="t"))
+            await calls.complete(SCOPE, "m/x", "sys", "hi", 64, effort="high")
+        sent.append(harness.requests[0]["effort"])
+    assert sent == ["none", "high"]
