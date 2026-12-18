@@ -1146,3 +1146,19 @@ def test_pool_settings_come_from_the_environment() -> None:
     for bad in bad_settings:
         with pytest.raises(RuntimeError):
             PoolConfig.from_env(bad)
+
+
+async def test_working_files_are_read_and_written_in_each_conversations_container(
+    setup: Setup,
+) -> None:
+    source = "/v0/sessions/session-1/workspace?session_id=session-1"
+    exported = await setup.client.get(source)
+    assert exported.status_code == 200, exported.text
+    body = {k: exported.json()[k] for k in ("content_b64", "sha256")}
+    target = "/v0/sessions/session-2/workspace?session_id=session-2"
+    assert (await setup.client.post(target, json=body)).json() == {"restored": True}
+    seen = [(s.key, s.path) for s in setup.containers.seen if s.path.endswith("/workspace")]
+    assert seen == [
+        (key(1), "/v0/sessions/session-1/workspace"),
+        (key(2), "/v0/sessions/session-2/workspace"),
+    ]

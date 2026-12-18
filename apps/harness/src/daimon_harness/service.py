@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import fcntl
 import hashlib
 import json
@@ -31,6 +33,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from mux.drivers.selfhosted.wire import (
     CLEANUP_EXHAUSTED,
     OPEN_EVENT_TYPES,
+    WORKSPACE_TOO_LARGE,
     ActionRequest,
     CancelResponse,
     CompleteRequest,
@@ -50,6 +53,9 @@ from mux.drivers.selfhosted.wire import (
     TurnAccepted,
     TurnRequest,
     URLSkill,
+    WorkspaceArchive,
+    WorkspaceRestore,
+    WorkspaceRestored,
     output_route,
     required_capabilities,
 )
@@ -59,6 +65,7 @@ from starlette.requests import Request
 from .auth import Authenticator
 from .budget import spent
 from .catalog import Catalog, ModelsUnavailableError
+from .checkpoint_archive import OverLimit
 from .checkpoints import Checkpoints, Snapshot, configured_checkpoints, sync_directory
 from .codex_adapter import CodexModelAdapter
 from .completions import CompleteRefused, Completions
@@ -109,9 +116,11 @@ from .runtime import (
     Video,
     current_thread,
     discard_event,
+    disk_limit,
     thread_emit,
 )
 from .storage_worker import StorageWorker
+from .workspace_archive import export_workspace, import_workspace
 from .workspace_setup import (
     prepare_workspace,
     resume_workspace,
@@ -125,7 +134,15 @@ LOOPS = ("agents_sdk", "codex", "pi")
 # What every loop lists; `capabilities` adds what a loop and its providers bring.
 # Every loop runs its commands through the harness's own Bash, so every loop has `command_limit`.
 CAPABILITIES = frozenset(
-    {"command_limit", "file_parts", "keys_file", "open_events", "repositories", "search_tools"}
+    {
+        "command_limit",
+        "file_parts",
+        "keys_file",
+        "open_events",
+        "repositories",
+        "search_tools",
+        "workspace",
+    }
 )
 MODELS_TIMEOUT_S = 15.0
 COMPLETE_TIMEOUT = httpx.Timeout(120.0, connect=10.0)
@@ -1886,6 +1903,61 @@ def create_app(
             raise HTTPException(status_code=503, detail="Checkpoint unavailable")
         return OutputDeleted(id=output_id)
 
+    def unfinished(session_id: str) -> bool:
+        journal = supervisor.journal
+        return any(not journal.ended(turn.turn_id) for turn in journal.turns(session_id))
+
+    def fresh_sandbox(session_id: str) -> tuple[Path, int] | None:
+        """The sandbox of a session no turn has used yet, else None."""
+        if supervisor.journal.turns(session_id):
+            return None
+        sandbox, uid = supervisor.journal.sandbox(session_id)
+        work = sandbox / "work"
+        return None if work.is_dir() and any(work.iterdir()) else (sandbox, uid)
+
+    async def workspace(
+        session_id: str,
+        after_seq: int = Query(default=0, ge=0, le=MAX_CURSOR),
+        context_session_id: Annotated[str | None, Query(alias="session_id")] = None,
+    ) -> WorkspaceArchive:
+        """The session's working files, from its volume (restored from its newest checkpoint
+        when the volume is gone), for a new session that continues its conversation."""
+        sandbox = await output_sandbox(session_id, context_session_id, after_seq)
+        if await supervisor.io(unfinished, session_id):
+            raise HTTPException(status_code=409, detail="turn_running")
+        try:
+            return await asyncio.to_thread(export_workspace, supervisor.home, sandbox)
+        except OverLimit:
+            raise HTTPException(status_code=413, detail=WORKSPACE_TOO_LARGE) from None
+
+    async def restore_workspace(
+        session_id: str,
+        body: WorkspaceRestore,
+        after_seq: int = Query(default=0, ge=0, le=MAX_CURSOR),
+        context_session_id: Annotated[str | None, Query(alias="session_id")] = None,
+    ) -> WorkspaceRestored:
+        """Write another session's working files into this one, before its first turn."""
+        try:
+            data = base64.b64decode(body.content_b64, validate=True)
+        except binascii.Error:
+            raise HTTPException(status_code=422, detail="invalid_workspace") from None
+        if hashlib.sha256(data).hexdigest() != body.sha256:
+            raise HTTPException(status_code=422, detail="digest_mismatch")
+        await output_sandbox(session_id, context_session_id, after_seq)
+        async with supervisor.submissions:  # no turn starts while the files land
+            sandbox = await supervisor.io(fresh_sandbox, session_id)
+            if sandbox is None:
+                raise HTTPException(status_code=409, detail="session_used")
+            try:
+                await asyncio.to_thread(
+                    import_workspace, supervisor.home, sandbox, data, disk_limit()
+                )
+            except OverLimit:
+                raise HTTPException(status_code=413, detail=WORKSPACE_TOO_LARGE) from None
+            except ValueError:
+                raise HTTPException(status_code=422, detail="invalid_workspace") from None
+        return WorkspaceRestored()
+
     async def invoke(
         envelope: InvocationEnvelope,
         caller: str = Depends(authenticate),
@@ -1984,6 +2056,14 @@ def create_app(
                 else:
                     raise HTTPException(status_code=404, detail="Unknown C3 route")
                 return JSONResponse(result.model_dump(mode="json"))
+            if match := re.fullmatch(r"/v0/sessions/([^/]+)/workspace", path):
+                if method == "GET":
+                    archive = await workspace(match[1], cursor, context_id)
+                    return JSONResponse(archive.model_dump(mode="json"))
+                if method == "POST":
+                    body = WorkspaceRestore.model_validate(route.body)
+                    restored = await restore_workspace(match[1], body, cursor, context_id)
+                    return JSONResponse(restored.model_dump(mode="json"))
         except (ValidationError, ValueError) as exc:
             raise HTTPException(status_code=422, detail="Invalid C3 invocation") from exc
         raise HTTPException(status_code=404, detail="Unknown C3 route")
@@ -2020,6 +2100,15 @@ def create_app(
     app.add_api_route(
         "/v0/sessions/{session_id}/outputs/{output_id}/delete",
         delete_output,
+        methods=["POST"],
+        dependencies=secured,
+    )
+    app.add_api_route(
+        "/v0/sessions/{session_id}/workspace", workspace, methods=["GET"], dependencies=secured
+    )
+    app.add_api_route(
+        "/v0/sessions/{session_id}/workspace",
+        restore_workspace,
         methods=["POST"],
         dependencies=secured,
     )

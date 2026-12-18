@@ -790,6 +790,32 @@ async def disk_limit(fake: FakeModelServer) -> None:
     await start_manager(IDLE_S)
 
 
+async def workspace_carry(fake: FakeModelServer) -> None:
+    """Working files go from one conversation's container to a new one's, and its agent can
+    change them."""
+    source, target = (f"pool-{uuid4().hex[:10]}" for _ in range(2))
+    async with conversation(fake, "carry-from", source) as ctx:
+        write = {"command": "mkdir -p notes && echo kept > notes/plan.txt"}
+        ctx.script(call_tool(ctx.tool("bash"), write, call_id="write"), say("written"))
+        need((await ctx.run_turn()).outcome == "completed", "the writing turn did not complete")
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    async with httpx.AsyncClient(
+        base_url=MANAGER, headers=headers, timeout=90, transport=SessionTransport(source)
+    ) as http:
+        exported = await http.get(f"/v0/sessions/{source}/workspace")
+        need(exported.status_code == 200, f"the export answered {exported.status_code}")
+        body = {k: exported.json()[k] for k in ("content_b64", "sha256")}
+        restored = await http.post(f"/v0/sessions/{target}/workspace", json=body)
+        need(restored.status_code == 200, f"the restore answered {restored.status_code}")
+    async with conversation(fake, "carry-to", target) as ctx:
+        edit = {"command": "echo changed >> notes/plan.txt && cat notes/plan.txt"}
+        ctx.script(call_tool(ctx.tool("bash"), edit, call_id="edit"), say("edited"))
+        run = await ctx.run_turn()
+        need(run.outcome == "completed", f"the editing turn ended {run.outcome}")
+        shown = text_of(tool_result(run.events, "edit").data["output"])
+        need("kept\\nchanged" in shown, f"the carried file was not the agent's to change: {shown}")
+
+
 async def second_manager() -> None:
     """A second manager on the same run volume refuses to start, so it removes nothing."""
     try:
@@ -887,6 +913,10 @@ async def main() -> int:
                 "a manager killed mid-reply is replaced and the reply finishes", recovery(fake)
             )
             await phase("a conversation's files stay under its disk limit", disk_limit(fake))
+            await phase(
+                "working files move to a new conversation and stay its agent's",
+                workspace_carry(fake),
+            )
             await phase("a second manager on the same volume is refused", second_manager())
             await phase("a manager on another image replaces old containers", upgrade(fake))
             await phase("an idle container is evicted and a busy one is not", eviction(fake))

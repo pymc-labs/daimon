@@ -49,7 +49,8 @@ async def capabilities(ctx: CaseContext) -> None:
 
     Accepted means the answer the protocol gives a request it serves: 202 for a turn, 404
     for a steer of a turn it does not know, 422 ``unknown_model`` for a model it does not
-    know (the ``providers`` and ``complete`` probes name one)."""
+    know (the ``providers`` and ``complete`` probes name one), 200 for a session's working
+    files."""
     listed = set((await ctx.client.health()).capabilities)
     part = FilePart(
         media_type="text/plain", filename="probe.txt", data_b64=base64.b64encode(b"x").decode()
@@ -82,12 +83,16 @@ async def capabilities(ctx: CaseContext) -> None:
             request_id=f"probe-{uuid4().hex[:8]}", model=unknown_model, prompt="x", max_tokens=8
         )
     )
+    probes["workspace"] = lambda: ctx.client.request(
+        "GET", f"/v0/sessions/{ctx.session_id}/workspace"
+    )
     check(
         set(probes) == set(CAPABILITIES),
         f"the kit has no probe for {sorted(set(CAPABILITIES) ^ set(probes))}",
     )
     served = {"steer": (404, None), "providers": (422, "unknown_model")}
     served["complete"] = served["providers"]
+    served["workspace"] = (200, None)
     for name, send in probes.items():
         response = await send()
         if name in listed:

@@ -194,7 +194,7 @@ def _backup(source: sqlite3.Connection, target: Path) -> None:
 
 
 @contextmanager
-def _scratch(home: Path) -> Iterator[Path]:
+def scratch(home: Path) -> Iterator[Path]:
     # The parent is service-owned, so tool UIDs cannot discover or read snapshots.
     root = home / ".daimon" / "checkpoints"
     root.mkdir(mode=0o700, exist_ok=True)
@@ -272,6 +272,67 @@ def merge_write_ahead(remote: WriteAhead, local: WriteAhead) -> WriteAhead:
             "inventory": events,
         }
     )
+
+
+def export_archive(
+    sandbox: Path, user: int | None, group: int | None, groups: list[int] | None, stage: Path
+) -> dict[str, object]:
+    """Write `stage/work.tar` from the session's work directory with the isolated exporter,
+    and return its report of what was left out. The service never reads tool files itself."""
+    with (
+        (stage / "work.tar").open("wb") as output,
+        (stage / "file.stage").open("w+b") as staged,
+    ):
+        command = [
+            sys.executable,
+            "-I",
+            str(Path(__file__).with_name("checkpoint_archive.py")),
+            str(sandbox / "work"),
+            str(staged.fileno()),
+        ]
+        if user is not None:
+            command.extend((str(user), str(EXPORT_UID)))
+        for attempt in range(2):
+            try:
+                output.seek(0)
+                output.truncate()
+                exported = subprocess.run(
+                    command,
+                    stdout=output,
+                    pass_fds=(staged.fileno(),),
+                    stderr=subprocess.PIPE,
+                    check=True,
+                    timeout=60,
+                    user=0 if user is not None else None,
+                    group=0 if group is not None else None,
+                    extra_groups=groups,
+                    env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                )
+                return json.loads(exported.stderr)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                if attempt:
+                    raise
+    raise AssertionError("unreachable")
+
+
+def place_work(incoming: Path, sandbox: Path, user: int | None) -> None:
+    """Replace the session's work directory with `incoming` (on the same filesystem), durably,
+    owned by the tool user. No tool runs meanwhile; links in the old one are never followed."""
+    work = sandbox / "work"
+    _remove_work(work)
+    paths = sorted(incoming.rglob("*"), key=lambda p: len(p.parts), reverse=True)
+    for path in [*paths, incoming]:
+        if path.is_file():
+            with path.open("rb") as source:
+                os.fsync(source.fileno())
+        else:
+            sync_directory(path)
+    incoming.replace(work)
+    if user is not None:
+        for path in [*sorted(work.rglob("*"), key=lambda p: len(p.parts), reverse=True), work]:
+            os.chown(path, user, user)
+    sync_directory(sandbox)
+    sync_directory(sandbox.parent)
 
 
 class Checkpoints:
@@ -511,42 +572,7 @@ class Checkpoints:
             snapshot.groups,
         )
         try:
-            with (
-                (stage / "work.tar").open("wb") as output,
-                (stage / "file.stage").open("w+b") as staged,
-            ):
-                command = [
-                    sys.executable,
-                    "-I",
-                    str(Path(__file__).with_name("checkpoint_archive.py")),
-                    str(sandbox / "work"),
-                    str(staged.fileno()),
-                ]
-                if user is not None:
-                    command.extend((str(user), str(EXPORT_UID)))
-                exported = None
-                for attempt in range(2):
-                    try:
-                        output.seek(0)
-                        output.truncate()
-                        exported = subprocess.run(
-                            command,
-                            stdout=output,
-                            pass_fds=(staged.fileno(),),
-                            stderr=subprocess.PIPE,
-                            check=True,
-                            timeout=60,
-                            user=0 if user is not None else None,
-                            group=0 if group is not None else None,
-                            extra_groups=groups,
-                            env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
-                        )
-                        break
-                    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                        if attempt:
-                            raise
-            assert exported is not None
-            report = json.loads(exported.stderr)
+            report = export_archive(sandbox, user, group, groups, stage)
             files = ("turns.sqlite3", "journal.sqlite3", "work.tar")
             if (
                 sum((stage / filename).stat().st_size for filename in files)
@@ -558,7 +584,7 @@ class Checkpoints:
                     degraded=True,
                     included_bytes=0,
                     included_files=0,
-                    skipped_count=int(report["skipped_count"]) + 1,
+                    skipped_count=int(str(report["skipped_count"])) + 1,
                     skipped=[{"path": ".", "reason": "combined_archive_cap"}],
                 )
             digests: dict[str, str] = {}
@@ -576,8 +602,9 @@ class Checkpoints:
                 "workspace": report,
             }
             encoded = json.dumps(manifest).encode("utf-8")
-            while len(encoded) > MAX_MANIFEST_BYTES and report["skipped"]:
-                report["skipped"].pop()
+            skipped = cast(list[object], report["skipped"])
+            while len(encoded) > MAX_MANIFEST_BYTES and skipped:
+                skipped.pop()
                 encoded = json.dumps(manifest).encode("utf-8")
             if len(encoded) > MAX_MANIFEST_BYTES:
                 raise ValueError("checkpoint metadata exceeds manifest budget")
@@ -646,7 +673,7 @@ class Checkpoints:
             os.fsync(output.fileno())
         cursor_stage.replace(cursor_file)
         sync_directory(journal.root)
-        with _scratch(home) as stage:
+        with scratch(home) as stage:
             archive = stage / "checkpoint.tar.zst"
             with archive.open("wb") as target:
                 self.store.download(name, target)
@@ -733,29 +760,9 @@ class Checkpoints:
                 sync_directory(path.parent)
             restored = Journal(home)
             sandbox, uid = restored.sandbox(session_id)
-            tool_identity(sandbox, uid)
-            work = sandbox / "work"
             # No tool is running during restore. Reclaim any partial publication
             # before replacing it, without following workspace links.
-            _remove_work(work)
-            incoming = stage / "work"
-            user = tool_identity(sandbox, uid)[0]
-            paths = sorted(incoming.rglob("*"), key=lambda p: len(p.parts), reverse=True)
-            for path in [*paths, incoming]:
-                if path.is_file():
-                    with path.open("rb") as source:
-                        os.fsync(source.fileno())
-                else:
-                    sync_directory(path)
-            incoming.replace(work)
-            if user is not None:
-                for path in [
-                    *sorted(work.rglob("*"), key=lambda p: len(p.parts), reverse=True),
-                    work,
-                ]:
-                    os.chown(path, user, user)
-            sync_directory(sandbox)
-            sync_directory(sandbox.parent)
+            place_work(stage / "work", sandbox, tool_identity(sandbox, uid)[0])
             sync_directory(journal.root / "sessions")
             sync_directory(home)
             workspace_report = manifest.get("workspace", {})

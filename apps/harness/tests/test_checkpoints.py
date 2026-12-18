@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import gzip
 import io
 import shutil
 import tarfile
@@ -2188,3 +2190,21 @@ def test_checkpoint_directory_selects_the_file_store(tmp_path, monkeypatch):
     monkeypatch.setenv("HARNESS_CHECKPOINT_CONTAINER", "c")
     with pytest.raises(ValueError, match="not both"):
         configured_checkpoints()
+
+
+async def test_working_files_are_read_from_the_newest_checkpoint_when_the_volume_is_gone(
+    tmp_path,
+):
+    blobs = MemoryBlobs()
+    home = tmp_path / "home"
+    async with harness(home, blobs) as (supervisor, client):
+        assert (await client.post("/v0/turns", json=turn("tool"))).status_code == 202
+        await supervisor.tasks["turn-1"]
+        await supervisor.flush_checkpoints()
+    shutil.rmtree(home)
+    async with harness(home, blobs) as (_, client):
+        reply = await client.get("/v0/sessions/session-1/workspace")
+        assert reply.status_code == 200, reply.text
+        data = gzip.decompress(base64.b64decode(reply.json()["content_b64"]))
+        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+            assert archive.extractfile("result.txt").read() == b"durable"

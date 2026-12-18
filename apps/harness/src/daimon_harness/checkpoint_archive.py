@@ -22,6 +22,10 @@ MAX_REPORT_BYTES = 32 * 1024
 SECRET_FILES = frozenset({".daimon/.env", ".git-credentials"})
 
 
+class OverLimit(ValueError):
+    """An archive holds more than its limit allows."""
+
+
 def isolate_exporter(tool_uid: int, export_uid: int, helper: str) -> None:
     """Distinct signal/ptrace identity; filesystem access stays that of the tool.
 
@@ -197,7 +201,7 @@ def export_work(root: Path, output: BinaryIO, staged: BinaryIO | None = None) ->
         return _export_work(root, output, scratch)
 
 
-def restore_work(source: BinaryIO, target: Path) -> None:
+def restore_work(source: BinaryIO, target: Path, limit: int = MAX_BYTES) -> None:
     """Extract only bounded regular files and directories into a private empty dir."""
     size = 0
     seen: set[str] = set()
@@ -216,8 +220,8 @@ def restore_work(source: BinaryIO, target: Path) -> None:
                 raise ValueError("unsafe workspace checkpoint entry")
             seen.add(member.name)
             size += member.size
-            if size > MAX_BYTES or len(seen) > MAX_ENTRIES:
-                raise ValueError("workspace checkpoint exceeds limits")
+            if size > limit or len(seen) > MAX_ENTRIES:
+                raise OverLimit("workspace checkpoint exceeds limits")
             path = target.joinpath(*parts)
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             if member.isdir():

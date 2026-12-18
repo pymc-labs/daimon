@@ -52,6 +52,8 @@ __all__ = [
     "PROTOCOL",
     "SKILL_MAX_BYTES",
     "TURN_SKILLS_MAX_BYTES",
+    "WORKSPACE_MAX_BYTES",
+    "WORKSPACE_TOO_LARGE",
     "ActionRequest",
     "AgentMessageData",
     "AgentMessageDeltaData",
@@ -109,6 +111,9 @@ __all__ = [
     "UserInputData",
     "WireModel",
     "Workers",
+    "WorkspaceArchive",
+    "WorkspaceRestore",
+    "WorkspaceRestored",
     "output_id",
     "output_route",
     "required_capabilities",
@@ -510,6 +515,7 @@ CAPABILITIES = (
     "video",
     "web_search",
     "workers",
+    "workspace",
 )
 
 
@@ -934,3 +940,27 @@ class OutputContent(ResponseModel):
 class OutputDeleted(ResponseModel):
     deleted: Literal[True] = True
     id: str
+
+
+# A session's working files (`workspace`): a gzipped tar of its work directory, read before
+# its conversation moves to a new session and written into that one before its first turn.
+WORKSPACE_MAX_BYTES = 20 * 1024 * 1024  # compressed, as a Claude conversation's own carry
+WORKSPACE_TOO_LARGE = "workspace_too_large"  # the 413 detail over that size or the disk limit
+
+
+class WorkspaceArchive(ResponseModel):
+    """`left_out` names at most 100 of the `left_out_count` files that were not archived."""
+
+    content_b64: str
+    sha256: str
+    left_out: list[str] = Field(default_factory=list[str])
+    left_out_count: int = Field(default=0, ge=0)
+
+
+class WorkspaceRestore(WireModel):
+    content_b64: str = Field(max_length=-(-WORKSPACE_MAX_BYTES // 3) * 4)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class WorkspaceRestored(ResponseModel):
+    restored: Literal[True] = True

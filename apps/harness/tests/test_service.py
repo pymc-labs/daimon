@@ -532,7 +532,7 @@ def test_capabilities_are_decided_per_loop_and_registry() -> None:
     both = ProviderRegistry({"azure": azure("http://a"), "openrouter": openrouter()}, None)
     only_openrouter = ProviderRegistry({"openrouter": openrouter()}, None)
     base = {"command_limit", "file_parts", "keys_file", "open_events", "repositories"}
-    base |= {"search_tools"}
+    base |= {"search_tools", "workspace"}
     pi = base | {
         "cost_limit",
         "effort",

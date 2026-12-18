@@ -927,8 +927,8 @@ def create_pool_apps(
     host.add_api_route(
         "/v0/complete/{request_id}", complete_state, methods=["GET"], dependencies=secured
     )
-    # Each starts the container, reads too: events, outputs and cancels need the journal in
-    # its volume, and Daimon reads a stopped reply's late usage from those events.
+    # Each starts the container, reads too: events, outputs, working files and cancels need
+    # the journal in its volume, and Daimon reads a stopped reply's late usage from those events.
     for path, method in (
         ("/v0/turns", "POST"),
         ("/v0/turns/{turn_id}/actions", "POST"),
@@ -938,6 +938,8 @@ def create_pool_apps(
         ("/v0/sessions/{session_id}/outputs", "GET"),
         ("/v0/sessions/{session_id}/outputs/{output_id}", "GET"),
         ("/v0/sessions/{session_id}/outputs/{output_id}/delete", "POST"),
+        ("/v0/sessions/{session_id}/workspace", "GET"),
+        ("/v0/sessions/{session_id}/workspace", "POST"),
     ):
         host.add_api_route(path, conversation_route, methods=[method], dependencies=secured)
     host.add_api_route("/readiness", readiness, methods=["GET"])
