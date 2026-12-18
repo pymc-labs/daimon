@@ -361,12 +361,13 @@ def test_every_chat_footer_takes_the_late_debit_and_every_recording_settles_it()
     """Found from the code: each lifecycle pricing a turn reads the one core rule."""
     packages = _ROOT / "packages"
     readers = {
-        parts[1] if parts[0] == "adapters" else parts[0]
+        parts[1] if parts[0] == "adapters" else path.stem
         for path in packages.rglob("*.py")
         if "tests" not in (parts := path.relative_to(packages).parts)
         and _calls(path.read_text(), "turn_debit")
     }
-    assert readers == set(_PLATFORMS), f"footers reading the late debit: {readers}"
+    # An agent chat conversation's cost is its footer: a late GPT debit is written into it.
+    assert readers == {*_PLATFORMS, "agent_chat_turns"}, f"readers of the late debit: {readers}"
     for recorder in (usage_recording.record_provider_usage, record_selfhosted_usage):
         assert _calls(inspect.getsource(recorder), "settle"), (
             f"every revision {recorder.__name__} records must reach the waiting footer"
