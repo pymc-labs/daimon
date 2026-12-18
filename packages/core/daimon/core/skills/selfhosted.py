@@ -16,6 +16,7 @@ from collections.abc import Iterable, Sequence
 from anthropic import AsyncAnthropic
 from daimon.core.anthropic_guard import require_anthropic
 from daimon.core.defaults.ma_index import download_skill_version
+from daimon.core.defaults.metadata import strip_tenant_prefix
 from daimon.core.mux_backend import resource_scope
 from daimon.core.neutral_resources import AgentGate, add_catalog_skill
 from daimon.core.skills.ingest import (
@@ -26,10 +27,12 @@ from daimon.core.skills.ingest import (
 )
 from daimon.core.skills.service import AddedSkill, UploadedSkill
 from daimon.core.stores.neutral_catalog import (
+    LIBRARY_AGENT_NAME,
     AgentRevision,
     CatalogConflict,
     PostgresNeutralCatalog,
     SkillVersion,
+    list_tenant_skills,
 )
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from mux.contracts.ids import PageRequest, Revision, Scope, SkillRef
@@ -249,6 +252,33 @@ async def copy_library_version(
         anthropic, tenant_id=scope.tenant_id, skill_id=skill_id, version=version
     )
     return await catalog.put_library_skill(scope, skill_id=skill_id, bundle=bundle, version=version)
+
+
+async def add_library_skill(
+    sessions: async_sessionmaker[AsyncSession], scope: Scope, bundle: SkillBundle
+) -> UploadedSkill:
+    """A new skill in the team's catalog library, for an install with no Anthropic key."""
+    refuse_oversize([bundle.preview.total_bytes])
+    catalog = PostgresNeutralCatalog(
+        sessions, provider=LOOP.provider, account_scope_id=scope.tenant_id
+    )
+    skill_id = f"{SKILL_ID_PREFIX}{ULID()}"
+    stored = await catalog.put_library_skill(scope, skill_id=skill_id, bundle=bundle, version="1")
+    return UploadedSkill(skill_id, stored.version)
+
+
+async def library_skill_names(
+    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
+) -> frozenset[str]:
+    """The names the team's catalog library skills hold."""
+    async with sessions() as session:
+        rows = await list_tenant_skills(session, tenant_id=tenant_id, provider=LOOP.provider)
+    names = (
+        strip_tenant_prefix(tenant_id=tenant_id, display_title=row.display_title)
+        for row in rows
+        if row.agent_name == LIBRARY_AGENT_NAME
+    )
+    return frozenset(name for name in names if name is not None)
 
 
 async def pin_library_skills(

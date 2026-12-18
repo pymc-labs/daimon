@@ -2,8 +2,8 @@
 
 An agent switched to OpenAI or Gemini runs from this record too, so a repin reaches it on
 its next turn. Those providers run without custom skills unless an operator's source
-representation maps them; self-hosted channels run their own spec. `tests/parity` records
-both. Agents the defaults manage are never repinned.
+representation maps them. `tests/parity` records both. Self-hosted agents are repinned
+through `server_skills.selfhosted`. Agents the defaults manage are never repinned.
 """
 
 from __future__ import annotations
@@ -19,24 +19,26 @@ from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSkillP
 from daimon.core.agent_editing import system_agent_rejection
 from daimon.core.channel_backend import AgentBackendRefused, backend_refusal_causes
 from daimon.core.defaults.ma_index import download_skill_version, list_agents_by_tenant
-from daimon.core.defaults.metadata import MA_METADATA_KEY_TENANT
+from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
 from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import list_skill_versions, publish_skill_version, update_agent
 from daimon.core.server_skills.gate import AttachedAgent, manifest_digest
 from daimon.core.server_skills.sync import TargetError
 from daimon.core.skills.ingest import SkillBundle, SkillIngestError, retained_archive_files
+from daimon.core.skills.selfhosted import is_selfhosted_skill
 from daimon.core.stores.domain import ServerSkillRow
 from mux.contracts.errors import ProviderError, ScopeViolation
 from mux.contracts.ids import Scope
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-__all__ = ["PROVIDER", "ManagedAgentsTarget"]
+__all__ = ["FAILURES", "PROVIDER", "ManagedAgentsTarget", "pin_skill"]
 
 log = structlog.get_logger(__name__)
 
 PROVIDER: Final = "managed_agents"
 # An agent the backend service can't read is gone or moved: retried, never held.
-_FAILURES = (anthropic.APIError, ProviderError, ScopeViolation, AgentBackendRefused)
+FAILURES = (anthropic.APIError, ProviderError, ScopeViolation, AgentBackendRefused)
 
 
 def _params(
@@ -50,6 +52,44 @@ def _params(
         else:
             out.append({"type": skill.type, "skill_id": skill.skill_id, "version": skill.version})
     return out
+
+
+async def pin_skill(
+    client: AsyncAnthropic,
+    mirror: ServerSkillRow,
+    agent_id: str,
+    version: str,
+    *,
+    records: async_sessionmaker[AsyncSession] | None = None,
+) -> None:
+    """Pin the agent's copy of the skill to `version`; `records` serves a Daimon-owned agent.
+
+    A Daimon-owned record is written as the account that owns it, as its store requires.
+    """
+    scope = resource_scope(tenant_id=str(mirror.tenant_id))
+
+    async def apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
+        if fresh.archived_at is not None or (fresh.metadata or {}).get(
+            MA_METADATA_KEY_TENANT
+        ) != str(mirror.tenant_id):
+            raise TargetError("agent is archived or outside the tenant")
+        if system_agent_rejection(fresh) is not None:
+            raise TargetError("agent is managed by settings")
+        if not any(s.skill_id == mirror.skill_id for s in fresh.skills):
+            return fresh
+        owner = fresh.metadata.get(MA_METADATA_KEY_ACCOUNT)
+        return await update_agent(
+            client,
+            fresh.id,
+            version=fresh.version,
+            payload={"skills": _params(fresh, mirror.skill_id, version)},
+            scope=scope
+            if records is None or owner is None
+            else resource_scope(tenant_id=str(mirror.tenant_id), account_id=owner),
+            records=records,
+        )
+
+    await update_agent_with_version_retry(client, agent_id, apply, scope=scope, records=records)
 
 
 @dataclass(frozen=True)
@@ -68,7 +108,7 @@ class ManagedAgentsTarget:
             published = await publish_skill_version(
                 self.client, mirror.skill_id, data=bundle.zip_bytes, scope=scope
             )
-        except _FAILURES as err:
+        except FAILURES as err:
             raise TargetError(f"publish refused ({type(err).__name__})") from err
         if published.version in ("", "latest"):
             raise TargetError("publish returned no concrete version")
@@ -94,7 +134,7 @@ class ManagedAgentsTarget:
                 self.client, skill_id=mirror.skill_id, version=newest, scope=scope
             )
             files = retained_archive_files(data)
-        except (*_FAILURES, SkillIngestError) as err:
+        except (*FAILURES, SkillIngestError) as err:
             log.warning(
                 "server_skill.published_unreadable",
                 causes=backend_refusal_causes(err),
@@ -108,7 +148,7 @@ class ManagedAgentsTarget:
     async def attached(self, mirror: ServerSkillRow) -> list[AttachedAgent]:
         try:
             agents = await list_agents_by_tenant(self.client, tenant_id=mirror.tenant_id)
-        except _FAILURES as err:
+        except FAILURES as err:
             raise TargetError(f"agents unreadable ({type(err).__name__})") from err
         return [
             AttachedAgent(agent.id, skill.version)
@@ -118,31 +158,12 @@ class ManagedAgentsTarget:
             if skill.type == "custom" and skill.skill_id == mirror.skill_id
         ]
 
-    async def _pin(self, mirror: ServerSkillRow, agent_id: str, version: str) -> None:
-        """Pin the agent's copy of the skill to `version`."""
-        scope = resource_scope(tenant_id=str(mirror.tenant_id))
-
-        async def apply(fresh: BetaManagedAgentsAgent) -> BetaManagedAgentsAgent:
-            if fresh.archived_at is not None or (fresh.metadata or {}).get(
-                MA_METADATA_KEY_TENANT
-            ) != str(mirror.tenant_id):
-                raise TargetError("agent is archived or outside the tenant")
-            if system_agent_rejection(fresh) is not None:
-                raise TargetError("agent is managed by settings")
-            if not any(s.skill_id == mirror.skill_id for s in fresh.skills):
-                return fresh
-            return await update_agent(
-                self.client,
-                fresh.id,
-                version=fresh.version,
-                payload={"skills": _params(fresh, mirror.skill_id, version)},
-                scope=scope,
-            )
-
-        await update_agent_with_version_retry(self.client, agent_id, apply, scope=scope)
+    def serves(self, mirror: ServerSkillRow) -> bool:
+        """A skill Daimon keeps itself (`sh_skill_`) is not in the Anthropic library."""
+        return not is_selfhosted_skill(mirror.skill_id)
 
     async def repin(self, mirror: ServerSkillRow, agent_id: str, version: str) -> None:
         try:
-            await self._pin(mirror, agent_id, version)
-        except _FAILURES as err:
+            await pin_skill(self.client, mirror, agent_id, version)
+        except FAILURES as err:
             raise TargetError(f"repin refused ({type(err).__name__})") from err

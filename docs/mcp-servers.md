@@ -281,7 +281,7 @@ apply without approval.
 An agent switched to OpenAI or Gemini follows updates too. OpenAI uploads each
 version of a custom or channel skill, and a skill over its size limit is off
 there. Gemini carries the default skills only.
-Self-hosted channels use their deployment's own skills.
+Self-hosted agents follow too, from Daimon's own library.
 <!-- /knowledge -->
 
 ## Give an agent Google Workspace access

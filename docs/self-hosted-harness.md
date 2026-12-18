@@ -191,7 +191,7 @@ These variables of the `harness` service tune it; set one in
 - **Skills.** Custom, channel and pinned library skills (copied once) stay in
   Daimon's catalog, never at a provider. A skill is up to 28 MiB and a reply's
   skills 56 MiB, unpacked; more is refused or left out. A skill is read only
-  inside its workspace. Server skills stay Anthropic only. Office skills are
+  inside its workspace. Server skills are kept there too. Office skills are
   Daimon's open copies; skill settings apply.
 - **Agent edits.** Editing an agent applies to an open thread at its next
   message, on the same harness session. A reply already running finishes on its
