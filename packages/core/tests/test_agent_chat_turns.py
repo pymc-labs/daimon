@@ -26,7 +26,9 @@ from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.state import TurnState
 from daimon.core.turn.unattended import SHELL_UNATTENDED
 from daimon.testing.factories import make_account
+from daimon.testing.images import png_bytes
 from daimon.testing.ma_models import ma_agent, ma_environment
+from daimon.testing.session_outputs import SessionOutputs
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
@@ -52,6 +54,7 @@ class Harness:
         self.started = asyncio.Event()
         self.take = True
         self.steered: list[str] = []
+        self.outputs: SessionOutputs | None = None
 
     async def __call__(self, deps: TurnDeps, request: DriveRequest) -> TurnState:
         self.requests.append(request)
@@ -77,6 +80,7 @@ class Harness:
         released.cancel()
         await steering.settle(reply)
         self.started.clear()
+        await request.on_outputs(self.outputs)
         return TurnState()
 
 
@@ -154,6 +158,23 @@ async def test_a_conversation_runs_its_turns_on_one_session_and_keeps_their_cost
     with pytest.raises(ConversationRefused) as stranger:
         await agent_chats.continue_(row.tenant_id, row.id, account_id=row.tenant_id, message="x")
     assert stranger.value.reason == "not_found", "only its own account continues it"
+
+
+async def test_a_replys_charts_stay_with_the_conversation_until_the_next_reply(world) -> None:
+    harness = Harness()
+    harness.release.set()
+    chart = png_bytes()
+    harness.outputs = SessionOutputs({"chart.png": chart, "data.csv": b"a,b"})
+    agent_chats = AgentChats(world.deps, drive=harness)
+    row = await agent_chats.start(world.caller, agent_name="helper", message="hi", wait=True)
+    kept = [(c.display_filename, c.content) for c in await agent_chats.charts(row)]
+    assert kept == [("chart.png", chart)], "the reply's chart is kept with the conversation"
+    assert list(harness.outputs.files) == ["data.csv"], "any other file stays with the agent"
+    harness.outputs = None
+    row = await agent_chats.continue_(
+        row.tenant_id, row.id, account_id=world.account.id, message="more", wait=True
+    )
+    assert await agent_chats.charts(row) == [], "the next reply has none of the last one's"
 
 
 async def test_a_message_sent_meanwhile_is_steered_or_runs_next(world) -> None:

@@ -100,7 +100,9 @@ from daimon.core.turn.admission import Admission
 from daimon.core.turn.state import TurnState
 from daimon.testing.asgi import call_mcp_tool, mcp_session
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.images import png_bytes
 from daimon.testing.ma_models import ma_agent, ma_agent_payload, ma_environment
+from daimon.testing.session_outputs import SessionOutputs
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
@@ -4234,9 +4236,12 @@ def _journal_event(sequence: int, kind: str, payload: dict[str, Any]) -> Event:
 
 
 async def _chat_world(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    outputs: SessionOutputs | None = None,
 ) -> tuple[McpRuntime, AuthIdentity, dict[str, list[Event]]]:
-    """A self-hosted agent, its member's identity and the journal its turns read."""
+    """A self-hosted agent, its member's identity and the journal its turns read; each
+    turn leaves `outputs` in its session."""
     async with db_session_factory.begin() as db:
         account = await make_account(db)
         agent_uuid = derive_agent_uuid(tenant_id=account.tenant_id, ma_agent_id=_MA_AGENT_ID)
@@ -4274,6 +4279,7 @@ async def _chat_world(
 
     async def drive(deps: Any, request: Any) -> TurnState:
         await request.on_session("session-1")
+        await request.on_outputs(outputs)
         return TurnState()
 
     journal: dict[str, list[Event]] = {}
@@ -4349,6 +4355,33 @@ async def test_a_chat_handle_serves_every_tool_on_the_agents_provider(
     assert archived["archived"] == "true", "the conversation is archived"
     with pytest.raises(ToolError, match="This conversation is archived."):
         await _continue_turn_impl(runtime, auth, handle, "again")
+
+
+async def test_a_chat_reply_brings_its_charts_as_a_claude_sessions_does(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outputs = SessionOutputs({"chart.png": png_bytes(40, 20), "notes.txt": b"x"})
+    runtime, auth, journal = await _chat_world(db_session_factory, monkeypatch, outputs)
+    runtime.settings.artifacts = None
+    engine = runtime.agent_chats
+    assert engine is not None, "the world installs an engine"
+    handle = (await _start_turn_impl(runtime, auth, "plot it"))["handle"]
+    await engine.wait()
+    text = [{"type": "text", "text": "plot it"}]
+    journal["session-1"] = [
+        _journal_event(1, "user.message", {"input_id": "i1", "content": text}),
+        _journal_event(
+            2, "agent.message", {"item_id": "a", "content": [{**text[0], "text": "here"}]}
+        ),
+        _journal_event(3, "session.turn_ended", {"root_turn_id": "t", "outcome": "completed"}),
+    ]
+    news = await _await_turn_impl(runtime, auth, handle, wait_seconds=0)
+    delivered = await _deliver_turn_charts_impl(runtime, auth, handle)
+    for name, result in (("await_turn", news), ("deliver_turn_charts", delivered)):
+        assert [block.mimeType for block in result.image_blocks] == ["image/png"], (
+            f"{name} carries the reply's chart as an image"
+        )
+    assert news.messages == ("here",), "the reply's text is unchanged without a chart store"
 
 
 @pytest.mark.parametrize(

@@ -8,7 +8,9 @@ row current: status, the turn's cost before markup, a heartbeat, and a stop aske
 process. A message sent while a turn runs is offered to it (`daimon.core.turn.steering`); one
 it does not take is queued and runs next. A runner whose process stopped is claimed by the
 next reader: a self-hosted turn is re-attached under its own key, as the harness keeps
-running it; any other provider's fails with `RESTARTED`.
+running it; any other provider's fails with `RESTARTED`. The charts a turn leaves in its
+session's outputs are kept with the conversation, as a chat surface's reply keeps its files,
+until the next turn replaces them.
 """
 
 from __future__ import annotations
@@ -16,21 +18,29 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import uuid
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from pathlib import PurePosixPath
 from typing import Literal, cast, get_args
 
 import structlog
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from daimon.core.authz import Surface
+from daimon.core.output_delivery import (
+    CHART_MAX_BYTES,
+    CHART_SUFFIXES,
+    DeliverableFile,
+    sweep_outputs,
+)
+from daimon.core.output_runtime import OutputRuntime
 from daimon.core.provider_turn_cost import LATE_TURN_COSTS
 from daimon.core.session_seal import format_seal_ids
 from daimon.core.stores import agent_chat_conversations as conversations
-from daimon.core.stores import mux_state
+from daimon.core.stores import file_uploads, mux_state
 from daimon.core.stores.agent_chat_conversations import AgentChatConversationRow
-from daimon.core.stores.domain import Role
+from daimon.core.stores.domain import FileUploadRow, Role
 from daimon.core.thread_release import release_ended
 from daimon.core.turn import steering
 from daimon.core.turn.admission import Admission, admit
@@ -45,6 +55,7 @@ from daimon.core.turn.state import TurnState
 from daimon.core.turn.unattended import is_provider_turn, require_explicit_execution
 from daimon.core.turn_hold import RequesterOrg
 from mux.contracts.events import Event
+from mux.errors import MuxError
 from mux.profiles import get_profile
 
 log = structlog.get_logger(__name__)
@@ -170,6 +181,7 @@ class DriveRequest:
     cancel: asyncio.Event
     lifecycle: TurnLifecycle
     on_session: Callable[[str], Awaitable[None]]
+    on_outputs: Callable[[OutputRuntime | None], Awaitable[None]]
 
 
 type Drive = Callable[[TurnDeps, DriveRequest], Awaitable[TurnState]]
@@ -214,6 +226,7 @@ async def drive_turn(deps: TurnDeps, request: DriveRequest) -> TurnState:
         operation_key=request.operation_key,
         steerable=True,
     )
+    await request.on_outputs(outcome.outputs)
     return outcome.state
 
 
@@ -483,6 +496,11 @@ class AgentChats:
                     db, tenant_id=row.tenant_id, conversation_id=row.id, session_id=session_id
                 )
 
+        async def on_outputs(outputs: OutputRuntime | None) -> None:
+            await self._keep_charts(row, outputs)
+
+        await self._drop_charts(row.tenant_id, row.id)
+
         request = DriveRequest(
             admission=admission,
             caller=_caller_of(row),
@@ -493,6 +511,7 @@ class AgentChats:
             cancel=runner.cancel,
             lifecycle=lifecycle,
             on_session=on_session,
+            on_outputs=on_outputs,
         )
         try:
             state = await self._drive(self._deps, request)
@@ -500,6 +519,62 @@ class AgentChats:
             log.warning("agent_chat.turn_failed", conversation_id=str(row.id), exc_info=True)
             return _described(error), None
         return (None if state.error is None else _described(state.error)), state
+
+    async def _keep_charts(
+        self, row: AgentChatConversationRow, outputs: OutputRuntime | None
+    ) -> None:
+        """Move the charts the turn left in its session's outputs to the conversation, as a
+        chat surface's reply takes its files; other files stay with the agent."""
+        if outputs is None:
+            return
+        title = file_uploads.agent_chat_output_title(row.id)
+
+        async def keep(file: DeliverableFile) -> None:
+            async with self._deps.sessionmaker.begin() as db:
+                await file_uploads.stage_upload(
+                    db,
+                    tenant_id=row.tenant_id,
+                    title=title,
+                    display_filename=file.filename,
+                    content_type=file.mime_type,
+                    content=file.content,
+                    now=self._clock(),
+                )
+
+        def charts(names: Sequence[str]) -> list[int]:
+            return [
+                i
+                for i, name in enumerate(names)
+                if PurePosixPath(name).suffix.lower() in CHART_SUFFIXES
+            ]
+
+        try:
+            await sweep_outputs(
+                outputs,
+                post=keep,
+                max_bytes=CHART_MAX_BYTES,
+                order=charts,
+                tenant_id=row.tenant_id,
+                platform=row.platform,
+                sessions=self._deps.sessionmaker,
+            )
+        except MuxError:  # the reply stands without its charts; they stay with the agent
+            log.warning("agent_chat.charts_unkept", conversation_id=str(row.id), exc_info=True)
+
+    async def _drop_charts(self, tenant_id: uuid.UUID, conversation_id: uuid.UUID) -> None:
+        async with self._deps.sessionmaker.begin() as db:
+            await file_uploads.delete_uploads(
+                db,
+                title=file_uploads.agent_chat_output_title(conversation_id),
+                tenant_id=tenant_id,
+            )
+
+    async def charts(self, row: AgentChatConversationRow) -> list[FileUploadRow]:
+        """The charts of the conversation's newest reply, oldest first."""
+        async with self._deps.sessionmaker() as db:
+            return await file_uploads.list_titled_uploads(
+                db, tenant_id=row.tenant_id, title=file_uploads.agent_chat_output_title(row.id)
+            )
 
     def _cost(
         self, state: TurnState, row: AgentChatConversationRow, turn_id: str
@@ -623,6 +698,7 @@ class AgentChats:
                 db, tenant_id=tenant_id, thread_id=agent_chat_scope(row.id)
             )
         await self.cancel(tenant_id, conversation_id)
+        await self._drop_charts(tenant_id, conversation_id)
         store = self._deps.state_store or mux_state.PostgresStateStore(self._deps.sessionmaker)
         for slot, generation in slots:
             await release_ended(

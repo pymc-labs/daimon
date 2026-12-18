@@ -56,7 +56,7 @@ import asyncio
 import contextlib
 import datetime as dt
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
@@ -73,7 +73,7 @@ from anthropic.types.beta import (
 from anthropic.types.beta.session_create_params import Resource
 from anthropic.types.beta.sessions import BetaManagedAgentsSendSessionEvents
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
-from daimon.adapters.mcp.hosted_artifacts import ChartUrl, deliver_hosted_charts
+from daimon.adapters.mcp.hosted_artifacts import ChartUrl, KeptChart, deliver_hosted_charts
 from daimon.adapters.mcp.resource_ports import (
     list_session_events as list_events_page,
 )
@@ -1579,7 +1579,7 @@ async def _deliver_turn_charts_impl(
         news = await _chat_news(runtime, auth, handle, after=None)
         if news.status == "running" or not news.messages:
             raise ToolError(f"no finished reply found for conversation {handle}")
-        return AskResult(handle=handle, message=news.messages[-1])
+        return _asked(news)
     session = await _get_session_impl(runtime, auth, handle)
     if session.status not in {"idle", "terminated"}:
         raise ToolError(
@@ -1804,8 +1804,10 @@ async def _delivered_reply(
     *,
     turn_started_at: dt.datetime,
     final_text: str,
+    kept: Sequence[KeptChart] | None = None,
 ) -> AskResult:
-    """A finished turn's reply with its charts, delivered once per turn boundary."""
+    """A finished turn's reply with its charts (the session's, or the `kept` ones of a
+    conversation on another provider), delivered once per turn boundary."""
     cache_key = (handle, turn_started_at.isoformat())
     cached = _delivery_cache.get(cache_key)
     if cached is not None:
@@ -1819,6 +1821,7 @@ async def _delivered_reply(
         turn_started_at=turn_started_at,
         message=final_text,
         store=runtime.artifact_store,
+        kept=kept,
     )
     result = AskResult(
         handle=handle,
@@ -2263,8 +2266,38 @@ async def _chat_news(
     if not said:
         return _news(handle, new, after, "idle", _ENDED_SILENT_HINT)
     final_id, final_text = said[-1]
+    kept = [
+        KeptChart(chart.id, chart.display_filename, chart.content)
+        for chart in await chats.charts(row)
+        if chart.content is not None
+    ]
+    reply = await _delivered_reply(
+        runtime,
+        auth,
+        handle,
+        turn_started_at=row.turn_started_at or row.updated_at,
+        final_text=final_text,
+        kept=kept,
+    )
     earlier = tuple(text for event_id, text in new if event_id != final_id)
-    return TurnNews(handle=handle, status="idle", messages=(*earlier, final_text), cursor=final_id)
+    return TurnNews(
+        handle=handle,
+        status="idle",
+        messages=(*earlier, reply.message),
+        cursor=final_id,
+        chart_urls=reply.chart_urls,
+        image_blocks=reply.image_blocks,
+    )
+
+
+def _asked(news: TurnNews) -> AskResult:
+    """A conversation's final reply with its charts, as `ask` returns a session's."""
+    return AskResult(
+        handle=news.handle,
+        message=news.messages[-1],
+        chart_urls=news.chart_urls,
+        image_blocks=news.image_blocks,
+    )
 
 
 async def _await_chat(
@@ -2306,7 +2339,7 @@ async def _ask_chat(
             if news.hint is not None or not news.messages:
                 raise ToolError(news.hint or _ENDED_SILENT_HINT)
             await _require_live_result_access(runtime, auth)
-            return AskResult(handle=handle, message=news.messages[-1])
+            return _asked(news)
         if clock() >= deadline:
             raise ToolError(
                 f"Daimon did not finish a reply within "

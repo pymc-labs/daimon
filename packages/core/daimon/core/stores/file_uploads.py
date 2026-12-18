@@ -290,13 +290,14 @@ async def delete_stale_unowned_uploads(
 
     A file a message still carries stays, so with a `cursor` a batch starts after
     the last one deleted instead of reading those again. A workflow step's files live
-    as long as their run.
+    as long as their run, and an agent chat reply's charts as long as its conversation.
     """
     stale = select(FileUpload.id).where(
         FileUpload.person_id.is_(None),
         FileUpload.created_at < created_before,
         FileUpload.title.is_distinct_from(ROUTINE_OUTPUT_TITLE),
         FileUpload.title.not_like(f"{WORKFLOW_OUTPUT_PREFIX}%"),
+        FileUpload.title.not_like(f"{AGENT_CHAT_OUTPUT_PREFIX}%"),
         ~_carrying_message().exists(),
     )
     if cursor is not None and cursor.after is not None:
@@ -320,6 +321,31 @@ WORKFLOW_OUTPUT_PREFIX = "workflow-output:"
 
 def workflow_output_title(run_id: uuid.UUID) -> str:
     return f"{WORKFLOW_OUTPUT_PREFIX}{run_id}"
+
+
+#: The charts of an agent chat conversation's newest reply on a provider other than Claude:
+#: the prefix and the conversation's id, replaced by each turn and deleted on archive.
+AGENT_CHAT_OUTPUT_PREFIX = "agent-chat-output:"
+
+
+def agent_chat_output_title(conversation_id: uuid.UUID) -> str:
+    return f"{AGENT_CHAT_OUTPUT_PREFIX}{conversation_id}"
+
+
+async def list_titled_uploads(
+    session: AsyncSession, *, tenant_id: uuid.UUID, title: str
+) -> list[FileUploadRow]:
+    """The tenant's agent uploads with `title`, with their bytes, oldest first."""
+    rows = await session.scalars(
+        select(FileUpload)
+        .where(
+            FileUpload.tenant_id == tenant_id,
+            FileUpload.title == title,
+            FileUpload.person_id.is_(None),
+        )
+        .order_by(FileUpload.created_at, FileUpload.id)
+    )
+    return [FileUploadRow.model_validate(row) for row in rows]
 
 
 def is_staged_output(title: str) -> bool:
