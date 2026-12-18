@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
+from mux.drivers.selfhosted.wire import SteerRequest, TextPart
 from mux.testing.fake_model_server import FakeModelServer
 from mux.testing.harness_conformance import (
     CASES,
@@ -284,3 +285,25 @@ async def test_run_turn_waits_on_the_session_the_request_names() -> None:
     turn = request.turn_id
     run = await context.run_turn(request)
     assert run.types == ["turn_ended"]
+
+
+async def test_a_call_about_a_turn_names_its_session_as_the_driver_does() -> None:
+    from mux.testing.harness_conformance.client import HarnessClient
+    from mux.testing.harness_conformance.target import CaseContext
+
+    seen: list[httpx.URL] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url)
+        return httpx.Response(202, json={})
+
+    target = target_with(handle, session_id="own")
+    client = HarnessClient("http://h", "t", transport=target.http_transport)
+    request = CaseContext(target, client, "x").turn_request(session_id="other")
+    steer = SteerRequest(input_id="i", input=[TextPart(text="x")])
+    await client.submit(request, after_seq=3)
+    await client.steer(request.turn_id, steer)
+    await client.cancel(request.turn_id)
+    await client.steer("unknown", steer, session_id="own")
+    assert [url.params.get("session_id") for url in seen] == ["other", "other", "other", "own"]
+    assert seen[0].params["after_seq"] == "3"

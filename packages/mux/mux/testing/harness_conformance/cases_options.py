@@ -73,7 +73,9 @@ async def capabilities(ctx: CaseContext) -> None:
         name: partial(_turn_probe, ctx, request) for name, request in turns.items()
     }
     probes["steer"] = lambda: ctx.client.steer(
-        "no-such-turn", SteerRequest(input_id="probe", input=[TextPart(text="probe")])
+        "no-such-turn",
+        SteerRequest(input_id="probe", input=[TextPart(text="probe")]),
+        session_id=ctx.session_id,
     )
     probes["complete"] = lambda: ctx.client.complete(
         CompleteRequest(
