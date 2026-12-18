@@ -86,6 +86,8 @@ from daimon.core.features.toolset import place_session
 from daimon.core.github_app_session import prepare_app_access as mint_app_access
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mux_backend import resource_scope
+from daimon.core.mux_compat import create_owned_agent
 from daimon.core.outside_access import KEEP_GITHUB
 from daimon.core.pricing import MODEL_PRICING, cost_of
 from daimon.core.scope import ChannelScopeRef, DeploymentDefault, ResolvedConfig
@@ -113,7 +115,8 @@ from fastmcp.tools import ToolResult
 from mcp.types import ImageContent
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.contracts.events import Event, NativeProvenance
-from mux.contracts.ids import ChannelRef
+from mux.contracts.ids import ChannelRef, ModelRef
+from mux.contracts.resources import AgentSpec
 from mux.testing.drivers.anthropic.ma import (
     MARouter,
     build_fake_anthropic,
@@ -1831,6 +1834,33 @@ async def test_describe_agent_returns_none_repo_url_for_unbound_agent(
     )
 
 
+async def test_describe_agent_reads_an_agent_kept_only_by_daimon(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with db_session_factory.begin() as session:
+        account = await make_account(session)
+    owned = await create_owned_agent(
+        None,
+        AgentSpec(name="helper", model=ModelRef(provider="openai", id="gpt-5"), system="Helps."),
+        scope=resource_scope(tenant_id=str(account.tenant_id), account_id=str(account.id)),
+        records=db_session_factory,
+    )
+    client = build_fake_anthropic(_describe_agent_router().dispatch)
+    runtime = _runtime(client, session_factory=db_session_factory, environment_name=_ENV_NAME)
+    auth = auth_identity(
+        account.id,
+        account.tenant_id,
+        role=Role.USER,
+        agent_id=derive_agent_uuid(tenant_id=account.tenant_id, ma_agent_id=owned.id),
+    )
+
+    description = await _describe_agent_impl(runtime, auth)
+
+    assert (description.name, description.role_summary) == ("helper", "Helps."), (
+        "a Daimon record is described as a Managed Agents one is"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Test 3: list_events output schema admits session.thread_status_* events
 # ---------------------------------------------------------------------------
@@ -2776,6 +2806,37 @@ async def test_continue_turn_returns_boundary_from_its_own_send(
     )
     assert touch_app.await_args is not None
     assert touch_app.await_args.kwargs == {"session_id": "ses_test001"}
+
+
+async def test_continue_turn_on_a_claude_session_whose_agent_moved_answers_agent_changed(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    async with db_session_factory.begin() as db:
+        tenant = await make_tenant(db, id=_TENANT_ID, workspace_id="moved-agent")
+        await make_account(db, tenant=tenant, id=_ACCOUNT_ID)
+        await agent_backends.put_revision(
+            db,
+            tenant_id=_TENANT_ID,
+            agent_id=_AGENT_UUID,
+            local=1,
+            backend="selfhosted",
+            digest="d",
+            previous_local=None,
+            agent_name="test-agent",
+            preview_digest="d",
+        )
+    sends: list[str] = []
+    router = MARouter()
+    router.add_agent(ma_agent(id=_MA_AGENT_ID, tenant_id=_TENANT_ID))
+    router.add(
+        "GET", r"/v1/sessions/([^/]+)", lambda _r, _m: httpx.Response(200, json=_session_json())
+    )
+    router.add("POST", r"/v1/sessions/([^/]+)/events", lambda _r, _m: sends.append("send"))
+    runtime = _runtime(build_fake_anthropic(router.dispatch), session_factory=db_session_factory)
+
+    with pytest.raises(ToolError, match="This agent changed since this conversation started"):
+        await _continue_turn_impl(runtime, _auth(), "ses_test001", "again")
+    assert sends == [], "nothing is sent to the session it left"
 
 
 async def test_continue_turn_rejects_a_closed_app_vault_before_send() -> None:
