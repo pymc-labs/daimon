@@ -36,7 +36,7 @@ LOOP = Profile(
         "event_previews": "native",
         "artifacts": "native",
         "tool_confirmation": "native",
-        "steer": "unsupported",
+        "steer": "native",
         "video_input": "unsupported",
         "multiagent": "unsupported",
         "vaults": "unsupported",

@@ -51,7 +51,6 @@ def test_selfhosted_refuses_profiles_without_usage() -> None:
     profile = get_profile("selfhosted.loop")
     assert profile.core
     for capability in (
-        "steer",
         "multiagent",
         "vaults",
         "memory_stores",

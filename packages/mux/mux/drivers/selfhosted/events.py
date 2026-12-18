@@ -434,7 +434,8 @@ class SelfHostedEvents:
         turn_id: str | None,
         expected_turn: str | None,
     ) -> SendReceipt:
-        """Queue `message` for the running turn; a retry keeps the first attempt's turn."""
+        """Queue `message` for the running turn; a retry keeps the first attempt's turn and,
+        until the input is delivered, asks the harness again for its state."""
         if not message.content:
             raise ProviderError("invalid_request", retryable=False, native_code="empty_input")
         input_id = (
@@ -469,9 +470,9 @@ class SelfHostedEvents:
             return receipt
         if state == "undelivered":
             raise ProviderError("conflict", retryable=False, native_code="turn_not_running")
-        receipt = receipt.model_copy(
-            update={"status": "processed" if state == "delivered" else "queued"}
-        )
+        if state == "queued":
+            return receipt.model_copy(update={"status": "queued"})
+        receipt = receipt.model_copy(update={"status": "processed"})
         self._sends[session, key] = digest, receipt
         return receipt
 

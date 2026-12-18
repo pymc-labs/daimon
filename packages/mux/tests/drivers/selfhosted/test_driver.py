@@ -53,6 +53,7 @@ class Harness:
         self.calls = []
         self.request = None
         self.inputs = []
+        self.states = {}
 
     def emit(self, type_, data):
         if type_ in ("agent_message", "agent_message_delta"):
@@ -71,6 +72,7 @@ class Harness:
     def finish(self, outcome="completed"):
         self.emit("agent_message", {"parts": [{"type": "text", "text": "done"}]})
         self.emit("turn_ended", {"outcome": outcome})
+        self.states = {k: "undelivered" if v == "queued" else v for k, v in self.states.items()}
 
     def handle(self, request):
         assert request.headers["authorization"] == "Bearer test-token"
@@ -159,8 +161,11 @@ class Harness:
             return httpx.Response(200, json={"ok": True})
         if path.endswith("/input"):
             self.inputs.append((path, body))
-            self.emit("user_input", {"input_id": body["input_id"]})
-            return httpx.Response(202, json={"input_id": body["input_id"], "state": "queued"})
+            if body["input_id"] not in self.states:
+                self.states[body["input_id"]] = "queued"
+                self.emit("user_input", {"input_id": body["input_id"]})
+            state = self.states[body["input_id"]]
+            return httpx.Response(202, json={"input_id": body["input_id"], "state": state})
         if path.endswith("/cancel"):
             self.finish("interrupted")
             return httpx.Response(200, json={"cancelled": True})
@@ -322,24 +327,33 @@ async def test_steer_is_refused_unless_the_harness_lists_it():
     assert fake.inputs == [], "nothing was sent"
 
 
-async def test_steer_reaches_the_running_turn_once_and_reads_as_a_user_message():
+async def test_steer_reaches_the_running_turn_and_a_retry_asks_its_state():
     fake = Harness("running", capabilities=("open_events", "steer"))
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
         driver, session = await setup(client, fake)
         turn = await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
         receipt = await driver.events.send(SCOPE, session.ref, [STEER], key="steer-1")
         again = await driver.events.send(SCOPE, session.ref, [STEER], key="steer-1")
+        fake.states["steer-1"] = "delivered"
+        taken = await driver.events.send(SCOPE, session.ref, [STEER], key="steer-1")
+        cached = await driver.events.send(SCOPE, session.ref, [STEER], key="steer-1")
+        await driver.events.send(SCOPE, session.ref, [STEER], key="steer-3")
         events, _ = await driver.events.replay(SCOPE, session.ref)
         fake.finish()
         with pytest.raises(ProviderError) as ended:
             await driver.events.send(SCOPE, session.ref, [STEER], key="steer-2")
+        with pytest.raises(ProviderError) as untaken:
+            await driver.events.send(SCOPE, session.ref, [STEER], key="steer-3")
     assert receipt == again and receipt.status == "queued"
+    assert taken == cached and taken.status == "processed"
     assert (receipt.turn_id, receipt.input_ids) == (turn.turn_id, ("steer-1",))
     body = {"input_id": "steer-1", "input": [{"type": "text", "text": "more"}]}
-    assert fake.inputs == [(f"/v0/turns/{turn.turn_id}/input", body)], "posted once"
-    (delivered,) = [event for event in events if event.type == "user.message"]
+    path = f"/v0/turns/{turn.turn_id}/input"
+    assert fake.inputs[:3] == [(path, body)] * 3, "asked again until delivered, then cached"
+    assert [p for p, b in fake.inputs[3:]] == [path, path], "the ended turn's own input asked"
+    (delivered, _) = [event for event in events if event.type == "user.message"]
     assert delivered.payload == {"input_id": "steer-1", "content": [], "mode": "steer"}
-    assert ended.value.native_code == "turn_not_running"
+    assert ended.value.native_code == untaken.value.native_code == "turn_not_running"
 
 
 async def test_approval_and_reconcile_after_lost_reader():

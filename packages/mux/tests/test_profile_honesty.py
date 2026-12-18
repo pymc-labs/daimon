@@ -757,7 +757,13 @@ class Harness:
         body = json.loads(request.content) if request.content else None
         if path == "/v0/healthz":
             return httpx.Response(
-                200, json={"ok": True, "protocol": "daimon-harness/0", "version": "test"}
+                200,
+                json={
+                    "ok": True,
+                    "protocol": "daimon-harness/0",
+                    "version": "test",
+                    "capabilities": ["steer"],
+                },
             )
         if path.endswith("/events"):
             session_id = path.split("/")[-2]
@@ -782,6 +788,8 @@ class Harness:
         if path.endswith("/cancel"):
             self.finish("interrupted")
             return httpx.Response(200, json={"cancelled": True})
+        if path.endswith("/input"):
+            return httpx.Response(202, json={"input_id": body["input_id"], "state": "queued"})
         if path.endswith("/outputs"):
             output = {"id": "out", "path": "report.txt", "size_bytes": 2, "modified_at": _NOW}
             return httpx.Response(200, json={"outputs": [output], "truncated": False})
@@ -899,6 +907,13 @@ async def _selfhosted_cancel(rig: Rig) -> object:
     return await rig.driver.events.cancel(rig.scope, rig.session, turn_id=sent.turn_id, key="c")
 
 
+async def _selfhosted_steer(rig: Rig) -> object:
+    sent = await _selfhosted_send(rig, MESSAGE)
+    receipt = await rig.driver.events.send(rig.scope, rig.session, (STEER,), key="steer")
+    assert (receipt.status, receipt.turn_id) == ("queued", sent.turn_id), receipt
+    return receipt
+
+
 async def _selfhosted_required_action(rig: Rig) -> object:
     await _selfhosted_send(rig, MESSAGE)
     snapshot = await rig.driver.events.reconcile(rig.scope, rig.session)
@@ -942,6 +957,7 @@ SELFHOSTED_PROBES: dict[Capability, Probe] = {
     "skills_bundle": _selfhosted_skills,
     "turn_lifecycle": lambda r: _selfhosted_send(r, MESSAGE),
     "cancel": _selfhosted_cancel,
+    "steer": _selfhosted_steer,
     "tool_loop": _selfhosted_tool_loop,
     "required_actions": _selfhosted_required_action,
     "usage_observations": _selfhosted_usage,
@@ -965,6 +981,7 @@ RIG_OVERRIDES: dict[tuple[str, Capability], RigFactory] = {
     ("selfhosted.loop", "required_actions"): selfhosted_rig_for("approval"),
     ("selfhosted.loop", "tool_confirmation"): selfhosted_rig_for("approval"),
     ("selfhosted.loop", "cancel"): selfhosted_rig_for("running"),
+    ("selfhosted.loop", "steer"): selfhosted_rig_for("running"),
 }
 REFUSED: dict[str, dict[Capability, Probe]] = {"anthropic.managed_agents": ANTHROPIC_REFUSED}
 PROBES: dict[str, dict[Capability, Probe]] = {
