@@ -141,58 +141,69 @@ def agent_rule_lookup(
 
     async def _lookup(call: ToolCall) -> ResolvedAgentToolRule | None:
         name = call.server_name or ""
-        urls = [
-            url
-            for url in dict.fromkeys((server_urls.get(name), (also_urls or {}).get(name)))
-            if url is not None
-        ]
-        if not urls:
+        if name not in server_urls and name not in (also_urls or {}):
             return None
-        resolved: ResolvedAgentToolRule | None = None
-        # Only the deployment's own daimon server has a wildcard, and only when
-        # the caller named its endpoint (`also_urls`), as the session does.
-        wildcard = name == DAIMON_SERVER_NAME and name in (also_urls or {})
         async with factory() as session:
-            for url in urls:
-                resolved = stricter_agent_tool_rule(
-                    resolved,
-                    await agent_tool_rules.get_for_call(
-                        session,
-                        tenant_id=tenant_id,
-                        agent_id=agent_id,
-                        tool_key=call.key,
-                        server_url=url,
-                        channel_id=channel_id,
-                    ),
+
+            async def read_key(tool_key: str, url: str, channel: str | None) -> RuleRead[None]:
+                rule = await agent_tool_rules.get_for_call(
+                    session,
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    tool_key=tool_key,
+                    server_url=url,
+                    channel_id=channel,
                 )
-                if name == DAIMON_SERVER_NAME:
-                    # A new own tool keeps the rules of the older tools the call stands for.
-                    for old in candidate_old_names(call.tool_name, call.input):
-                        resolved = stricter_agent_tool_rule(
-                            resolved,
-                            await agent_tool_rules.get_for_call(
-                                session,
-                                tenant_id=tenant_id,
-                                agent_id=agent_id,
-                                tool_key=f"{name}/{old}",
-                                server_url=url,
-                                channel_id=channel_id,
-                            ),
-                        )
-                if wildcard:
-                    # `daimon-mcp/*`: only an agent-wide deny means anything.
-                    sweeping = await agent_tool_rules.get_for_call(
-                        session,
-                        tenant_id=tenant_id,
-                        agent_id=agent_id,
-                        tool_key=f"{name}/{WILDCARD_TOOL}",
-                        server_url=url,
-                    )
-                    if sweeping is not None and sweeping.rule == "deny":
-                        resolved = stricter_agent_tool_rule(resolved, sweeping)
-        return resolved
+                return rule, ()
+
+            rule, _ = await resolve_bound_rule(
+                call,
+                read_key,
+                server_urls=server_urls,
+                channel_id=channel_id,
+                also_urls=also_urls,
+            )
+            return rule
 
     return _lookup
+
+
+type RuleRead[Match] = tuple[ResolvedAgentToolRule | None, tuple[Match, ...]]
+
+
+async def resolve_bound_rule[Match](
+    call: ToolCall,
+    read_key: Callable[[str, str, str | None], Awaitable[RuleRead[Match]]],
+    *,
+    server_urls: Mapping[str, str],
+    channel_id: str | None = None,
+    also_urls: Mapping[str, str] | None = None,
+) -> RuleRead[Match]:
+    name = call.server_name or ""
+    additional = also_urls or {}
+    urls = dict.fromkeys((server_urls.get(name), additional.get(name)))
+    resolved: ResolvedAgentToolRule | None = None
+    matches: list[Match] = []
+
+    async def read(key: str, url: str, channel: str | None, *, wildcard: bool = False) -> None:
+        nonlocal resolved
+        rule, rows = await read_key(key, url, channel)
+        if wildcard and (rule is None or rule.rule != "deny"):
+            return
+        resolved = stricter_agent_tool_rule(resolved, rule)
+        matches.extend(rows)
+
+    for url in urls:
+        if url is None:
+            continue
+        await read(call.key, url, channel_id)
+        if name == DAIMON_SERVER_NAME:
+            for old in candidate_old_names(call.tool_name, call.input):
+                await read(f"{name}/{old}", url, channel_id)
+            if name in additional:
+                # A wildcard on the deployment's own server means an agent-wide deny.
+                await read(f"{name}/{WILDCARD_TOOL}", url, None, wildcard=True)
+    return resolved, tuple(matches)
 
 
 def origin_rule_lookup(
