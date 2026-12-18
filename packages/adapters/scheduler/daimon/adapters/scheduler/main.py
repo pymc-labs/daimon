@@ -87,6 +87,7 @@ from daimon.core.legacy_workspace import open_legacy_client
 from daimon.core.logging_setup import configure_logging, mark_shutting_down
 from daimon.core.long_jobs import LongJobExecutor
 from daimon.core.long_jobs_ma import ManagedLongJobPort
+from daimon.core.long_jobs_selfhosted import RoutedLongJobPort, SelfHostedLongJobPort
 from daimon.core.ma_resolver import (
     ResolverCache,
     new_resolver_cache,
@@ -1676,7 +1677,9 @@ async def run(
     compute = ComputeSessions(sm, settings.compute, compute_provider_for(settings.compute))
     long_jobs = LongJobExecutor(
         sm,
-        ManagedLongJobPort(client, sm, settings),
+        RoutedLongJobPort(
+            ManagedLongJobPort(client, sm, settings), SelfHostedLongJobPort(sm, settings)
+        ),
         settings.long_jobs,
         settings=settings,
         markup=settings.billing.markup,
