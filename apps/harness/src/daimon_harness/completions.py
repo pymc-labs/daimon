@@ -36,6 +36,7 @@ from .errors import HarnessError
 from .journal import connect
 from .providers import Provider, ProviderRegistry, UnknownModelError
 from .relay import (
+    REFUSED,
     Emit,
     EventStream,
     Usage,
@@ -348,7 +349,8 @@ class Completions:
             )
         if unknown and (lookup := lookups.get(request.request_id)) is not None:
             await lookup
-        if len(records) != 1 or (failed and not unknown):  # never sent, refused or unreported
+        never_billed = usage_record(request.request_id, request.model, REFUSED)
+        if len(records) != 1 or (failed and records[0] == never_billed):  # unsent or refused
             response = CompleteResponse(request_id=request.request_id, state="lost")
         elif failed:  # sent and paid for: billed with no answer
             response = answered(request.request_id, request.model, records[0])

@@ -313,6 +313,29 @@ async def test_a_cut_answer_is_billed_by_the_gateway_record(
     await completions.close()
 
 
+@pytest.mark.parametrize("failure", ["failed_stream", "unreadable_answer"])
+async def test_a_call_that_fails_after_a_measured_reply_is_billed_with_no_answer(
+    tmp_path: Path, failure: str
+) -> None:
+    usage = {"input_tokens": 7, "output_tokens": 3}
+
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        if failure == "unreadable_answer":  # the reader raises on an answer it cannot read
+            return httpx.Response(
+                200, json={"id": "r", "object": "response", "output": 5, "usage": usage}
+            )
+        failed = {"type": "response.failed", "response": {"id": "r", "usage": usage}}
+        stream = b"data: " + json.dumps(failed).encode() + b"\n\n"
+        return httpx.Response(200, content=stream, headers={"content-type": "text/event-stream"})
+
+    completions = store(tmp_path, httpx.MockTransport(upstream), style="responses")
+    answer = await completions.complete(request())
+    assert (answer.state, answer.text) == ("completed", ""), "billed, never lost"
+    assert answer.usage is not None and not answer.usage.estimated, answer.usage
+    assert (answer.usage.input_tokens, answer.usage.output_tokens) == (7, 3)
+    await completions.close()
+
+
 async def test_a_cut_post_leaves_the_call_to_finish_and_be_read_by_id(tmp_path: Path) -> None:
     started, release = asyncio.Event(), asyncio.Event()
 
