@@ -157,9 +157,12 @@ These variables of the `harness` service tune it; set one in
   message, on the same harness session. A reply already running finishes on its
   old configuration, and a message sent meanwhile is told to wait. A different
   environment, account scope or archived agent needs a new session.
-- **Files.** Files the agent saves in its `outputs` folder are attached to
-  its reply, then removed from the harness. A file over 32 MB
-  stays on the harness, and the reply says it was too large to attach.
+- **Files.** Files a person attaches, and the files of a conversation that moves
+  here, are saved in `~/uploads`: up to 20 files, 10 MB each and 50 MB in all per
+  message. A larger one stays a download link. The agent's saved keys arrive as
+  `~/.daimon/.env`, unless the `provider_keys_file` feature is off. Files the agent saves in its
+  `outputs` folder are attached to its reply, then removed from the harness. A file
+  over 32 MB stays on the harness, and the reply says it was too large to attach.
 
 The pool adds these limits:
 

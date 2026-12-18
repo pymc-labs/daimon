@@ -7,6 +7,7 @@ module and the Managed Agents bind path are checked for the one core helper.
 from __future__ import annotations
 
 import ast
+import base64
 import contextlib
 import inspect
 import uuid
@@ -18,12 +19,13 @@ from typing import cast
 
 import pytest
 from daimon.core.channel_backend import channel_ref
+from daimon.core.media.files import UPLOADS_DIR, workspace_file_blocks
 from daimon.core.turn import carry_over, gemini_prepare
 from daimon.core.turn import prepare as preparation
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.carry_over import CarriedOver, carry_on_adoption
 from daimon.core.turn.prepare import ContinuityOutcome, ProviderPreparationRequest
-from daimon.core.turn.replace_binding import OldSession
+from daimon.core.turn.replace_binding import HeldFiles, OldSession
 from daimon.core.turn.runtimes import hosted_backend
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.contracts.ids import ResourceRef
@@ -314,6 +316,47 @@ async def test_openai_to_claude_default_when_created_then_carries_transcript_and
         assert continuity.state == "replaced_after_loss", continuity.state
         assert "was lost" in continuity.user_prefix, "loss framing missing"
         assert backend.mounted == [], "nothing is mounted from an unreadable session"
+
+
+class _StreamingFilesBackend(_FilesBackend):
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.artifacts.download = self._download
+
+    async def _download(self, *_: object) -> AsyncIterator[bytes]:
+        yield b"a"
+        yield b"bc"
+
+
+async def test_a_move_to_a_selfhosted_agent_brings_the_files_as_file_parts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No upload port exists there: the files are held, named in the framing at the
+    workspace's uploads folder, and sent with the first message within the shared caps."""
+    store = MemoryStateStore()
+    await _released(store, "openai.persistent_workspace")
+    request = await _request(
+        monkeypatch,
+        store,
+        target="gemini.inline_reuse",  # only the slot matters; carrying is the host's call
+        rows=[],
+        backend=_StreamingFilesBackend(),
+    )
+    carried = await carry_on_adoption(
+        request,
+        store=store,
+        slot=SLOT,
+        model_id="model-1",
+        agent_name="Daimon",
+        target_artifacts=HeldFiles(),
+        files_dir=UPLOADS_DIR,
+    )
+    assert carried is not None
+    assert "~/uploads/notes.txt" in carried.continuity.user_prefix
+    [block] = await workspace_file_blocks("selfhosted.loop", carried.continuity.files)
+    assert block["filename"] == "notes.txt"
+    assert base64.b64decode(block["source"]["data"]) == b"abc"
+    assert "abc" not in repr(carried.continuity), "file bytes stay out of every repr"
 
 
 async def test_bound_slot_when_host_prepares_then_carries_nothing(
