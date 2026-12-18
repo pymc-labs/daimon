@@ -487,8 +487,8 @@ async def decide_continuation(
         if not _selfhosted_runtime_ready():
             return ContinuationDecision(
                 action="blocked_preparation_failed",
-                message="Self-hosted follow-up replies are not available yet. "
-                "Send a message in this conversation to continue.",
+                message="This follow-up can't run: self-hosted models aren't set up on "
+                "this Daimon. Ask an admin to set them up.",
             )
         from daimon.core.mux_backend import resource_scope
         from daimon.core.stores.selfhosted_resources import SelfHostedAgents

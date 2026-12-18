@@ -279,7 +279,7 @@ async def test_selfhosted_timer_dispatch_never_resolves_at_anthropic(
     assert bool(seeds) == ready
     if not ready:
         assert after.skip_reason == "blocked_preparation_failed"
-        assert "not available yet" in str(notices)
+        assert "set up on this Daimon" in str(notices)
     require_anthropic_allowed()
 
 
