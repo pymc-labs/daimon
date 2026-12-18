@@ -67,8 +67,8 @@ _NOT_SET_UP = "Connections are not set up on this Daimon yet. Ask whoever runs D
 _NOT_HERE = "Connections can only be managed from Discord by a person."
 _UNKNOWN = "Daimon does not know that person. Check their Discord user id."
 _NOT_A_MEMBER = (
-    "That person is not a member of this workspace, so it cannot be shared with them. "
-    "Check their Discord user id, or ask them to join the workspace first."
+    "That person is not a member of this server, so it cannot be shared with them. "
+    "Check their Discord user id, or ask them to join the server first."
 )
 _CODING_TOOL = "Add this address to a coding tool to use these connections there."
 _CHOOSE = "Choose who to share with."

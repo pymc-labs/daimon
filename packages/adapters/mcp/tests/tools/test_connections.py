@@ -192,7 +192,7 @@ async def test_sharing_reaches_a_member_who_has_not_used_daimon_but_no_one_else(
 ) -> None:
     handle = await _added_by(scene, scene.admin)
     kwargs: dict[str, Any] = {"connection": handle, "everyone": False, "space": None}
-    with pytest.raises(ToolError, match="not a member of this workspace"):
+    with pytest.raises(ToolError, match="not a member of this server"):
         await tool.share_connection_impl(scene.runtime, scene.admin, people=("999",), **kwargs)
     async with scene.runtime.session_factory.begin() as session:
         await members.upsert_member(
