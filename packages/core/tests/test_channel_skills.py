@@ -22,12 +22,14 @@ from anthropic.types.beta import (
 )
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import build_subject
+from daimon.core.channel_backend import channel_ref, clear_channel_backend, set_channel_backend
 from daimon.core.channel_skills import (
     PLATFORM_SKILL_RETRY_AFTER,
     REFUSALS,
     ChannelSkillChoice,
     PlatformSkillMemory,
     applicable_skills,
+    channel_skill_leaves,
     choose_channel_skill,
     fit_attached,
     fit_skills,
@@ -44,7 +46,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
     tenant_scoped_display_title,
 )
-from daimon.core.features.registry import DYNAMIC
+from daimon.core.features.registry import DYNAMIC, loads_skills_on
 from daimon.core.features.session_identity import SessionIdentity
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.session_snapshot import MaSkill
@@ -60,6 +62,9 @@ from daimon.core.stores.domain import ChannelSkillRow, FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
+from mux.contracts.config import BackendConfig
+from mux.contracts.ids import PROVIDERS
+from mux.profiles import backend_selection
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog.testing import capture_logs
@@ -674,7 +679,7 @@ def _held(own: int, platform: int, rows: int, shared: int = 0) -> list[tuple[MaS
 
 def test_the_add_check_is_todays_without_dynamic_and_the_loaders_with_it() -> None:
     """Without Dynamic, a skill is refused exactly when held plus other channel skills plus it
-    pass `AGENT_SKILL_CAP`, as `choose_channel_skill` once counted; with the channel's skills
+    pass `AGENT_SKILL_CAP`, as `choose_channel_skill` once counted; with anything
     Dynamic and the loader reachable it is refused only past `LOADABLE_SKILL_CAP`.
 
     The agent's own skills stay at `AGENT_SKILL_CAP` everywhere (`skills/add.py`,
@@ -699,6 +704,8 @@ def test_the_add_check_is_todays_without_dynamic_and_the_loaders_with_it() -> No
     assert skill_refusal(_held(50, 0, LOADABLE_SKILL_CAP), _NEW, dynamic) == "too_many_loadable"
     off = SessionIdentity({"channel_skills": "off"}, loads_skills=True).leaves
     assert skill_refusal(_held(0, 0, AGENT_SKILL_CAP), _NEW, off) == "too_many", "Off attaches"
+    agent_dynamic = SessionIdentity({"agent_skills": DYNAMIC}, loads_skills=True).leaves
+    assert skill_refusal(_held(50, 0, 0), _NEW, agent_dynamic) is None, "the agent's own free slots"
     assert "50" in REFUSALS["too_many"] and "200" in REFUSALS["too_many_loadable"]
 
 
@@ -751,3 +758,50 @@ async def test_a_channel_with_dynamic_skills_takes_more_than_fifty_when_the_agen
     )
     assert refused == "too_many_loadable", "the 201st"
     assert await choose(ma_agent(name="shared"), 60) == "too_many", "no loader: attached as On"
+    for backend in PROVIDERS:
+        if loads_skills_on(backend):
+            continue
+        place = channel_ref(tenant.id, "slack", "C1")
+        selected = backend_selection(backend)
+        await set_channel_backend(
+            db_session,
+            place,
+            BackendConfig(backend=backend, profile=selected.profile, model=selected.model),
+        )
+        assert await choose(loads, 60) == "too_many", f"{backend} attaches everything"
+        await clear_channel_backend(db_session, place)
+        assert not isinstance(await choose(loads, 60), str), "a cleared pin runs on Claude again"
+
+
+async def test_the_add_check_leaves_skills_to_the_loader_when_anything_is_dynamic(
+    db_session: AsyncSession,
+) -> None:
+    """`channel_skill_leaves` is None with nothing Dynamic (today's check) and the loader's rule
+    once any value is, `agent_skills` included: it frees the slots a channel's On skills use."""
+    tenant = await make_tenant(db_session)
+    loads = ma_agent(
+        name="shared",
+        mcp_servers=[{"type": "url", "name": "daimon-mcp", "url": "https://mcp.example/mcp"}],
+    )
+
+    async def leaves() -> object:
+        return await channel_skill_leaves(
+            db_session,
+            None,
+            tenant_id=tenant.id,
+            platform="slack",
+            channel_id="C1",
+            agent=loads,
+        )
+
+    assert await leaves() is None, "nothing at Dynamic"
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("channel", channel_id="C1"),
+        key="agent_skills",
+        value=DYNAMIC,
+        set_by=None,
+        surface="chat",
+    )
+    assert await leaves() is not None, "agent_skills Dynamic"

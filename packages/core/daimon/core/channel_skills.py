@@ -40,7 +40,12 @@ from anthropic.types.beta.skill_list_response import SkillListResponse
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.authz import Action, Decision, Place, Subject, authorize
-from daimon.core.channel_backend import backend_refusal_causes
+from daimon.core.channel_backend import (
+    agent_native_provider,
+    backend_refusal_causes,
+    channel_ref,
+    current_backend,
+)
 from daimon.core.constants import AGENT_SKILL_CAP, LOADABLE_SKILL_CAP
 from daimon.core.defaults.ma_index import (
     find_agent_by_daimon_tag,
@@ -65,6 +70,7 @@ from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.session_snapshot import MaSkill, session_skills
 from daimon.core.skill_loading import agent_reaches_loader
 from daimon.core.specs import SkillRef
+from daimon.core.stores import mux_state
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.channel_changes import record_change
 from daimon.core.stores.channel_skills import add_channel_skill, list_channel_skills
@@ -548,10 +554,10 @@ async def channel_skill_leaves(
     agent: BetaManagedAgentsAgent | None,
 ) -> SkillLeaves | None:
     """Which skills a conversation in `channel_id` would leave to the loader, None when none:
-    the channel's skills are Dynamic there and the agent can reach the loader. Only the agent
-    is known before a conversation exists, so the place's and person's part of
-    `loader_reaches` is assumed to hold; a conversation without it attaches them as On, and
-    `fit_attached` and its notice cover that."""
+    something in its identity is Dynamic there, on the backend the agent runs on, and the
+    agent can reach the loader. Only the agent is known before a conversation exists, so the
+    place's and person's part of `loader_reaches` is assumed to hold; a conversation without
+    it attaches them as On, and `fit_attached` and its notice cover that."""
     if agent is None or not agent_reaches_loader(agent):
         return None
 
@@ -559,14 +565,28 @@ async def channel_skill_leaves(
     async def same() -> AsyncIterator[AsyncSession]:
         yield session
 
+    place = channel_ref(tenant_id, platform, channel_id)
+    pinned = await current_backend(session, place)
+    # A cleared pin configures nothing, as admission reads it.
+    if pinned is not None and await mux_state.config_origin(session, place, pinned.local) == (
+        "channel_clear"
+    ):
+        pinned = None
+    backend = (
+        pinned.backend
+        if pinned is not None
+        else await agent_native_provider(
+            session, tenant_id=tenant_id, agent_id=agent.id, agent_name=agent.name
+        )
+    )
     features = await resolve_features(
         cast("Sessions", same),
         settings,
-        FeaturePlace.of(tenant_id, platform, channel_id, agent_id=agent.id),
+        FeaturePlace.of(tenant_id, platform, channel_id, agent_id=agent.id, backend=backend),
         keys=IDENTITY_RESOLVE_KEYS,
     )
     identity = replace(SessionIdentity.of(features), loads_skills=True)
-    return identity.leaves if identity.values.get("channel_skills") == DYNAMIC else None
+    return identity.leaves if DYNAMIC in identity.values.values() else None
 
 
 def skill_refusal(
