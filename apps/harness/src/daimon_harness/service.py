@@ -300,7 +300,12 @@ class Supervisor:
         if limit is None:
             return False
         usages, unmeasured = self.journal.usages(request), self.journal.unmeasured(request)
-        return spent(usages, price, unmeasured) >= Decimal(limit)
+        # An unpriced model whose provider sent no cost leaves the limit blind: stop there.
+        blind = price is None and any(
+            not isinstance(usage.get("cost_usd"), str) and not usage.get("estimated")
+            for usage in usages
+        )
+        return blind or spent(usages, price, unmeasured) >= Decimal(limit)
 
     def attach_durability(self) -> None:
         if self.checkpoints is not None:

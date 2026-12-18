@@ -205,6 +205,14 @@ async def test_a_limit_nothing_can_measure_is_refused(tmp_path, monkeypatch):
     assert reported.status_code == 200, "a reported cost measures it"
 
 
+async def test_a_reported_cost_that_never_comes_stops_the_turn(tmp_path, monkeypatch):
+    model = Spender([None, None])
+    async with serving(tmp_path / "home", monkeypatch, model) as client:
+        events = await run(client, limited("1", "rep/other"))
+    assert model.started == 1, "nothing measures the first, so no second starts"
+    assert ended(events) == {"outcome": "interrupted", "reason": "budget"}
+
+
 async def test_cost_limit_is_listed_for_pi_only(tmp_path, monkeypatch, harness):
     async with serving(tmp_path / "home", monkeypatch, Spender([])) as client:
         pi = (await client.get("/v0/healthz")).json()["capabilities"]
