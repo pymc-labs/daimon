@@ -764,15 +764,6 @@ def _side_call_completions(project: str | None) -> Completions:
     )
 
 
-def _reaches_loader(request: ProviderPreparationRequest) -> bool:
-    """A template's copy mounts Daimon's tools under the turn's own credential."""
-    try:
-        plan = select_runtime_manifest(request, OpenAIDeployment)
-    except AdmissionDenied:
-        return False
-    return plan.root_materialization and plan.template_capabilities == "mcp"
-
-
 BACKEND = replace(
     HOST,
     runtime=build_openai_runtime,
@@ -781,5 +772,5 @@ BACKEND = replace(
     prepare_runtime=prepare_tenant_environment,
     shares_agent_threads=True,
     completions=_side_call_completions,
-    reaches_loader=_reaches_loader,
+    reaches_loader=True,
 )

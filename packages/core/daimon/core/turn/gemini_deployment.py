@@ -768,15 +768,6 @@ def _side_call_completions(project: str | None) -> Completions:
     )
 
 
-def _reaches_loader(request: ProviderPreparationRequest) -> bool:
-    """A template's copy mounts Daimon's tools under the turn's own credential."""
-    try:
-        plan = select_runtime_manifest(request, GeminiPlan)
-    except AdmissionDenied:
-        return False
-    return plan.root_materialization and plan.template_capabilities == "mcp"
-
-
 BACKEND = HostedBackend(
     runtime=build_gemini_runtime,
     backend=compose_gemini_backend,
@@ -785,5 +776,5 @@ BACKEND = HostedBackend(
     reader=old_gemini_session,
     tariffs=partial(pricing.provider_prices, PROFILE),
     completions=_side_call_completions,
-    reaches_loader=_reaches_loader,
+    reaches_loader=True,
 )

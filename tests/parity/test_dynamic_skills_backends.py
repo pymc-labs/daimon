@@ -11,6 +11,7 @@ sees Dynamic and no skill is left out. On a loading backend a conversation with 
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import Mapping
 from dataclasses import replace
@@ -75,7 +76,7 @@ REACH: Mapping[str, str] = {
     "a shared thread": "its conversation carries no caller's credential (`loader_reaches`)",
     "an agent with Daimon tools picked or ruled": "the loader may be off its list",
     "a pinned or channel's own deployment": (
-        "its credential lists its tools by name or is no caller's (`reaches_loader`)"
+        "its credential lists its tools by name or is no caller's (`template_reaches_loader`)"
     ),
 }
 """Conversations on a loading backend that cannot call the loader, so attach as On."""
@@ -250,19 +251,26 @@ def test_a_session_without_the_loader_attaches_dynamic_skills_as_on() -> None:
     [("gemini", "gemini.inline_reuse"), ("openai", "openai.persistent_workspace")],
 )
 def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
-    monkeypatch: pytest.MonkeyPatch, backend: str, profile: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str, profile: str
 ) -> None:
     """`session_channel_skills`, the one split every provider path reads: an agent's own
     template copy leaves Dynamic skills to the loader; a pinned or channel's own deployment
     and a workflow step attach them as On."""
     from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
-    from daimon.core.turn import runtimes
+    from daimon.core.provider_keys import DEFAULT_KEY_ENV
+    from daimon.core.turn.runtime_defaults import capture_template_rows
     from daimon.core.turn.session_skills import session_channel_skills
+    from mux.contracts.config import ConfigRevision
+    from mux.contracts.ids import ChannelRef
+    from mux.profiles import backend_selection
 
-    reaches = {"template": True}
-    hosted = runtimes.HostedBackend(reaches_loader=lambda _r: reaches["template"])
-    monkeypatch.setitem(runtimes._BACKENDS, profile, hosted)  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setenv(DEFAULT_KEY_ENV[cast(Any, backend)], "key")
+    monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", raising=False)
+    tenant = uuid.uuid4()
+    channel = ChannelRef(tenant_id=str(tenant), platform="discord", channel_id="c1")
+    revision = ConfigRevision.create(channel, 1, backend_selection(cast(Any, backend)))
     identity = SessionIdentity.of(_found("channel_skills", backend, DYNAMIC))
+    assert revision.profile == profile, "the backend's own selection"
 
     def split(origin: str) -> tuple[tuple[object, ...], tuple[object, ...]]:
         admission = SimpleNamespace(
@@ -273,24 +281,33 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
             agent=ma_agent(id="a", mcp_servers=[_SERVER]),
             toolset=_TOOLSET,
             daimon_rule_tools=frozenset[str](),
-            backend_revision=SimpleNamespace(profile=profile),
+            backend_revision=revision,
             backend_revision_origin=origin,
             channel_skills=(_CHANNEL,),
             skills_left_out=(),
             platform_skill_ids=frozenset[str](),
         )
-        deps = SimpleNamespace(mcp=_MCP)
         request = SimpleNamespace(
-            admission=admission, deps=deps, reuse_existing=True, transfer=None
+            admission=admission,
+            deps=SimpleNamespace(mcp=_MCP, openai_project=None),
+            scope=SimpleNamespace(tenant_id=str(tenant), account_id=str(_ACCOUNT)),
+            tenant_id=tenant,
+            openai_environment_id="env_1",
+            reuse_existing=True,
+            transfer=None,
         )
         found = session_channel_skills(cast(Any, request))
         return found.attached, found.loadable
 
     assert split("agent") == ((), (_CHANNEL,)), "a template copy loads"
     assert split("channel") == ((_CHANNEL,), ()), "a channel's own deployment: On"
-    reaches["template"] = False
-    assert split("agent") == ((_CHANNEL,), ()), "a pinned deployment: On"
-    reaches["template"] = True
+    # An operator's template without Daimon's tools, as a pinned deployment lists them by name.
+    rows = capture_template_rows(str(tenant), openai_project=None)
+    bare = [{k: v for k, v in r.items() if k != "template_capabilities"} for r in rows]
+    (tmp_path / "runtime.json").write_text(json.dumps(bare))
+    monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(tmp_path / "runtime.json"))
+    assert split("agent") == ((_CHANNEL,), ()), "a template without Daimon's tools: On"
+    monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE")
     step = current_intake_execution.set(WorkflowExecution(uuid.uuid4(), uuid.uuid4()))
     try:
         assert split("agent") == ((_CHANNEL,), ()), "a workflow step: On"

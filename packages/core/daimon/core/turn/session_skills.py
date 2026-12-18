@@ -708,10 +708,11 @@ class ChannelSkills:
 def session_channel_skills(request: ProviderPreparationRequest) -> ChannelSkills:
     """The split for `request`'s conversation. A live one keeps the values it recorded
     (`Admission.recorded_identity`); a new one (a fresh start, a hand-over) takes the place's.
-    The loader is reached only by an agent's own template copy (`HostedBackend.reaches_loader`)."""
+    The loader is reached only by an agent's own template copy (`template_reaches_loader`)."""
     from daimon.core.channel_skills import fit_attached
     from daimon.core.skill_loading import session_identity
-    from daimon.core.turn.runtimes import hosted_backend
+    from daimon.core.turn.runtime_defaults import default_rows
+    from daimon.core.turn.runtime_manifest import RuntimePlace, template_reaches_loader
 
     admission = request.admission
     keeps = request.reuse_existing and request.transfer is None
@@ -720,12 +721,10 @@ def session_channel_skills(request: ProviderPreparationRequest) -> ChannelSkills
     )
     if identity.loads_skills:
         revision = admission.backend_revision
-        backend = None if revision is None else hosted_backend(revision.profile)
-        reaches = (
-            admission.backend_revision_origin == "agent"
-            and backend is not None
-            and backend.reaches_loader is not None
-            and backend.reaches_loader(request)
+        reaches = revision is not None and template_reaches_loader(
+            revision,
+            RuntimePlace.of(request),
+            lambda: default_rows(request.scope.tenant_id, request),
         )
         identity = replace(identity, loads_skills=reaches)
     ids = admission.platform_skill_ids
