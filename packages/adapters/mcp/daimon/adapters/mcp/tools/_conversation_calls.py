@@ -22,6 +22,7 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.stores import mux_state
 from daimon.core.stores.domain import TurnOriginRow
+from daimon.core.stores.selfhosted_answering import answering_binding
 from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.thread_release import caller_slot
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, PROXY_TOOL_NAME
@@ -49,8 +50,9 @@ class ConversationCalls:
     calls: tuple[RecordedCall, ...]
     late_auto_calls: bool = False
     """A call that runs without a pause can reach Daimon before the record shows it."""
+    agent_id: str | None = None
     agent_version: int | None = None
-    """The version of the agent the conversation runs, and its environment and model."""
+    """The agent record the conversation runs on, its version, environment and model."""
     environment_id: str | None = None
     model: str | None = None
 
@@ -103,6 +105,7 @@ async def get_conversation_calls(
         parent.id,
         dict(parent.metadata),
         calls,
+        agent_id=parent.agent.id,
         agent_version=parent.agent.version,
         environment_id=parent.environment_id,
     )
@@ -120,16 +123,18 @@ async def journal_calls(
         account_id=auth.account_id,
     )
     async with runtime.session_factory() as db:
-        binding = await mux_state.get_binding(
-            db, slot.model_copy(update={"account_id": None})
-        ) or await mux_state.get_binding(db, slot)
-        if binding is None or binding.provider != "selfhosted":
+        binding, answered = await answering_binding(
+            db, slot.thread, str(auth.account_id), origin.responder_ma_agent_id
+        )
+        if binding is None:
             return None
-        return await _journal_calls(db, auth, origin, binding)
+        if not answered:
+            raise ToolError("The conversation's agent changed. Try again there.")
+        return await _journal_calls(db, auth, binding)
 
 
 async def _journal_calls(
-    db: AsyncSession, auth: AuthIdentity, origin: TurnOriginRow, binding: ProviderBinding
+    db: AsyncSession, auth: AuthIdentity, binding: ProviderBinding
 ) -> ConversationCalls:
     """The calls still running in a self-hosted conversation, in journal order.
 
@@ -137,8 +142,6 @@ async def _journal_calls(
     after that call; an allow the host gave alone is none. A call with a result is
     over, so neither proves another launch.
     """
-    if binding.native_refs.get("agent") != origin.responder_ma_agent_id:
-        raise ToolError("The conversation's agent changed. Try again there.")
     session_id = binding.native_refs["session"]
     running: dict[str, RecordedCall] = {}
     after = -1
@@ -182,6 +185,7 @@ async def _journal_calls(
         metadata,
         tuple(running.values()),
         late_auto_calls=True,
+        agent_id=refs.get("agent"),
         agent_version=int(refs["agent_revision"]) if "agent_revision" in refs else None,
         environment_id=refs.get("environment"),
         model=refs.get("model"),

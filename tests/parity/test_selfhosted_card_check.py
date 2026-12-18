@@ -108,9 +108,14 @@ async def _gap(
     **check: Any,
 ) -> str | None:
     """The gap for a self-hosted reply whose conversation's journal is ``journal``."""
+    # A channel-pinned conversation: its harness record's agent is the one answering.
     binding = SimpleNamespace(
-        provider="selfhosted", native_refs={"session": session, "agent": agent}
+        provider="selfhosted",
+        native_refs={"session": session, "agent": agent},
+        thread=SimpleNamespace(channel=None),
+        config_revision=1,
     )
+    monkeypatch.setattr(mux_state, "config_agent_id", AsyncMock(return_value=None))
     journals = {SESSION.id: journal}
 
     async def read_events(db: object, session_id: str, *, after: int = -1) -> list[Event]:

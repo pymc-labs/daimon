@@ -102,8 +102,12 @@ def _use(call_id: str, thread_id: str | None) -> Event:
 
 async def _record(monkeypatch: pytest.MonkeyPatch, journal: list[Event]) -> list[tuple[str, bool]]:
     binding = SimpleNamespace(
-        provider="selfhosted", native_refs={"session": SESSION.id, "agent": "agent"}
+        provider="selfhosted",
+        native_refs={"session": SESSION.id, "agent": "agent"},
+        thread=SimpleNamespace(channel=None),
+        config_revision=1,
     )
+    monkeypatch.setattr(mux_state, "config_agent_id", AsyncMock(return_value=None))
 
     async def read_events(db: object, session_id: str, *, after: int = -1) -> list[Event]:
         return [e.model_copy(update={"sequence": i}) for i, e in enumerate(journal) if i > after]

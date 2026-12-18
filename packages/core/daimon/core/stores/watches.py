@@ -34,7 +34,7 @@ from daimon.core.continuity.watch_projection import projection_path
 from daimon.core.errors import WatchFeatureUnreadable
 from daimon.core.features.registry import limit_int
 from daimon.core.features.snapshot import FeaturePlace, feature_in, feature_in_or_none
-from daimon.core.stores import mux_state, watch_credentials
+from daimon.core.stores import watch_credentials
 from daimon.core.stores.direct_messages import DM_SCOPE_PREFIX
 from daimon.core.stores.domain import (
     TaskContinuationRow,
@@ -45,11 +45,11 @@ from daimon.core.stores.domain import (
     WatchRow,
 )
 from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
+from daimon.core.stores.selfhosted_answering import answering_binding
 from daimon.core.stores.tenants import background_tenant_ids, get_tenant
 from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.untrusted import render_untrusted
 from mux.contracts.ids import ChannelRef, ThreadRef
-from mux.state.lease import Slot
 from pydantic import JsonValue
 from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -219,21 +219,20 @@ async def live_conversation(
     agent_id: str,
 ) -> LiveConversation | None:
     """The live conversation a watch for `agent_id` binds to, or None."""
-    if agent_id.startswith("sh_agent_"):
-        channel = ChannelRef(tenant_id=str(tenant_id), platform=platform, channel_id=channel_id)
-        slot = Slot(thread=ThreadRef(channel=channel, thread_id=thread_id))
-        # A shared thread's binding first, then the owner's own (`get_conversation_calls`).
-        binding = await mux_state.get_binding(session, slot) or await mux_state.get_binding(
-            session, slot.model_copy(update={"account_id": str(account_id)})
-        )
-        if binding is None or binding.provider != "selfhosted":
-            return None
+    channel = ChannelRef(tenant_id=str(tenant_id), platform=platform, channel_id=channel_id)
+    # Any agent may answer on the self-hosted harness (`answering_binding`).
+    binding, answered = await answering_binding(
+        session, ThreadRef(channel=channel, thread_id=thread_id), str(account_id), agent_id
+    )
+    if binding is not None:
         return LiveConversation(
             binding.native_refs["session"],
-            binding.native_refs.get("agent"),
+            agent_id if answered else None,
             channel_id,
             selfhosted=True,
         )
+    if agent_id.startswith("sh_agent_"):
+        return None
     live = await get_live_thread_session(
         session, tenant_id=tenant_id, platform=platform, thread_id=thread_id, account_id=account_id
     )
