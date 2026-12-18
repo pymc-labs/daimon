@@ -3,13 +3,15 @@
 Shared memory is for an admin or the agent's owner. Channel memory is for admins only,
 as a channel's own memory may come from a place the owner cannot see. A store is named
 here by a key, never by its id, and is always looked up from the agent, so no request
-can read another agent's memory.
+can read another agent's memory. Memory kept by self-hosted turns is Daimon's own store,
+shown where the agent has no Anthropic one.
 """
 
 from __future__ import annotations
 
 from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_target import AgentTarget, load_target, require_setup
+from daimon.core.memory_store import AnthropicMemoryStore, MemoryStore, selfhosted_store
 from daimon.core.memory_view import get_memory_content, list_memory_paths
 from daimon.core.permissions import SEALED_REFUSAL, sealed_outside
 from daimon.core.stores.access_policy import load_access_policy
@@ -19,6 +21,12 @@ from daimon.core.stores.agent_memory_stores import (
     list_channel_memory_stores_for_agent,
 )
 from daimon.core.stores.platform_names import get_channel_names
+from daimon.core.stores.selfhosted_memory import (
+    SHARED_SCOPE,
+    channel_scope,
+    get_store_id,
+    list_channel_stores_for_agent,
+)
 from pydantic import BaseModel, ConfigDict
 
 SHARED = "shared"
@@ -43,10 +51,13 @@ def channel_key(platform: str, channel_id: str) -> str:
     return f"{platform}/{channel_id}"
 
 
-async def _store_id(deps: AgentEditDeps, target: AgentTarget, actor: AgentActor, store: str) -> str:
-    """The memory store id `store` names on this agent, or not found."""
+async def _store(
+    deps: AgentEditDeps, target: AgentTarget, actor: AgentActor, store: str
+) -> MemoryStore:
+    """The memory store `store` names on this agent, or not found."""
     async with deps.session_factory() as session:
         if store == SHARED:
+            scope = SHARED_SCOPE
             found = await get_memory_store_id(
                 session, tenant_id=actor.tenant_id, agent_id=target.agent_id
             )
@@ -66,6 +77,7 @@ async def _store_id(deps: AgentEditDeps, target: AgentTarget, actor: AgentActor,
                 operator=actor.subject.operator,
             ):
                 raise AgentEditError(SEALED_REFUSAL, kind="forbidden")
+            scope = channel_scope(platform, channel_id)
             found = await get_channel_memory_store_id(
                 session,
                 tenant_id=actor.tenant_id,
@@ -73,9 +85,14 @@ async def _store_id(deps: AgentEditDeps, target: AgentTarget, actor: AgentActor,
                 platform=platform,
                 channel_id=channel_id,
             )
-    if found is None:
+    if found is not None:
+        return AnthropicMemoryStore(deps.client, found, actor.scope())
+    daimon = await selfhosted_store(
+        deps.session_factory, tenant_id=actor.tenant_id, agent_id=target.agent_id, scope=scope
+    )
+    if daimon is None:
         raise AgentEditError("No such memory.", kind="not_found")
-    return found
+    return daimon
 
 
 async def list_stores(
@@ -85,17 +102,23 @@ async def list_stores(
     target = await load_target(deps, actor=actor, ma_agent_id=ma_agent_id)
     require_setup(target, "Memory", read_only=True)  # names only; the text is `read`
     channels: list[MemoryPlace] = []
+    tenant_id, agent_id = actor.tenant_id, target.agent_id
     async with deps.session_factory() as session:
         shared = (
-            await get_memory_store_id(session, tenant_id=actor.tenant_id, agent_id=target.agent_id)
-            is not None
-        )
-        if actor.subject.is_admin:
-            rows = await list_channel_memory_stores_for_agent(
-                session, tenant_id=actor.tenant_id, agent_id=target.agent_id
+            await get_memory_store_id(session, tenant_id=tenant_id, agent_id=agent_id)
+            or await get_store_id(
+                session, tenant_id=tenant_id, agent_id=agent_id, scope=SHARED_SCOPE
             )
-            for platform in sorted({p for p, _, _ in rows}):
-                ids = [c for p, c, _ in rows if p == platform]
+        ) is not None
+        if actor.subject.is_admin:
+            claude = await list_channel_memory_stores_for_agent(
+                session, tenant_id=tenant_id, agent_id=agent_id
+            )
+            rows = {(p, c) for p, c, _ in claude} | set(
+                await list_channel_stores_for_agent(session, tenant_id=tenant_id, agent_id=agent_id)
+            )
+            for platform in sorted({p for p, _ in rows}):
+                ids = [c for p, c in rows if p == platform]
                 names = await get_channel_names(
                     session, tenant_id=actor.tenant_id, platform=platform, channel_ids=ids
                 )
@@ -114,8 +137,7 @@ async def list_paths(
     """The paths of every memory in `store`."""
     target = await load_target(deps, actor=actor, ma_agent_id=ma_agent_id)
     require_setup(target, "Memory")
-    store_id = await _store_id(deps, target, actor, store)
-    return await list_memory_paths(deps.client, store_id, scope=actor.scope())
+    return await list_memory_paths(await _store(deps, target, actor, store))
 
 
 async def read(
@@ -124,8 +146,7 @@ async def read(
     """The text of the memory at `path` in `store`."""
     target = await load_target(deps, actor=actor, ma_agent_id=ma_agent_id)
     require_setup(target, "Memory")
-    store_id = await _store_id(deps, target, actor, store)
-    content = await get_memory_content(deps.client, store_id, path, scope=actor.scope())
+    content = await get_memory_content(await _store(deps, target, actor, store), path)
     if content is None:
         raise AgentEditError("No such memory.", kind="not_found")
     return content

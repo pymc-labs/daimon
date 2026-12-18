@@ -4,7 +4,11 @@ HTTP driver tests cover turn lifecycle, approvals, cancellation and durable repl
 Usage remains unwaivable at admission; missing measurements never become zero.
 """
 
-from mux.contracts.profile import AccountingMode, Profile
+from __future__ import annotations
+
+from mux.contracts.profile import AccountingMode, Effort, Profile
+
+_EFFORT: dict[Effort, str] = {"low": "low", "medium": "medium", "high": "high"}
 
 LOOP = Profile(
     provider="selfhosted",
@@ -12,11 +16,15 @@ LOOP = Profile(
     carries_caller_resources=True,
     schema_version="1",
     sdk_pin="daimon-harness/0",
-    core=False,
+    core=True,
     accounting_mode=AccountingMode.NATIVE_REQUESTS,
     execution_tool="bash",
     implicit_execution=True,
+    model_controls=("effort",),
+    effort_map=_EFFORT,
     support={
+        "thread_workspace_persistence": "native",
+        "skills_bundle": "native",  # bundles ride each turn; the Skills port stays refused
         "turn_lifecycle": "native",
         "cancel": "native",
         "tool_loop": "native",
@@ -28,7 +36,7 @@ LOOP = Profile(
         "event_previews": "native",
         "artifacts": "native",
         "tool_confirmation": "native",
-        "steer": "unsupported",
+        "steer": "native",
         "video_input": "unsupported",
         "multiagent": "unsupported",
         "vaults": "unsupported",

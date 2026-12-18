@@ -6,11 +6,14 @@ from pathlib import Path
 
 import httpx
 import pytest
+from daimon_harness.codex_adapter import CodexModelAdapter
 from daimon_harness.journal import Journal
-from daimon_harness.service import create_app
-from mux.drivers.selfhosted.wire import Event, TurnRequest
+from daimon_harness.pi_adapter import PiModelAdapter
+from daimon_harness.providers import ProviderRegistry, azure, openrouter
+from daimon_harness.service import capabilities, create_app, loop_adapter
+from mux.drivers.selfhosted.wire import Event, TurnRequest, required_capabilities
 
-from .conftest import FakeModelAdapter, turn
+from .conftest import FakeModelAdapter, serve_harness, turn
 
 
 def stream_events(response: httpx.Response) -> list[Event]:
@@ -30,6 +33,59 @@ async def test_health_and_auth(harness: tuple[httpx.AsyncClient, FakeModelAdapte
         await client.get("/v0/healthz", headers={"Authorization": "Bearer wrong"})
     ).status_code == 401
     assert (await client.post("/v0/turns", json={"bad": True})).status_code == 422
+
+
+async def test_health_lists_only_working_capabilities(
+    harness: tuple[httpx.AsyncClient, FakeModelAdapter, Path],
+) -> None:
+    client, _, _ = harness
+    assert (await client.get("/v0/healthz")).json()["capabilities"] == [
+        "file_parts",
+        "keys_file",
+        "open_events",
+        "repositories",
+        "search_tools",
+    ]
+
+
+async def test_search_tool_policy_is_accepted_because_the_capability_is_listed(
+    harness: tuple[httpx.AsyncClient, FakeModelAdapter, Path],
+) -> None:
+    client, model, _ = harness
+    request = {**turn(), "tool_policy": {"glob": "deny", "grep": "ask"}}
+    assert required_capabilities(TurnRequest.model_validate(request)) == {"search_tools"}
+    response = await client.post("/v0/turns", json=request)
+    assert response.status_code == 200
+    assert model.calls == 1
+
+
+async def test_request_needing_an_unlisted_capability_is_422_and_not_run(
+    harness: tuple[httpx.AsyncClient, FakeModelAdapter, Path],
+) -> None:
+    client, model, _ = harness
+    for extra in ({"effort": "low"}, {"model": "fake/m"}, {"workers": {"max_parallel": 2}}):
+        response = await client.post("/v0/turns", json={**turn(), **extra})
+        assert response.status_code == 422, extra
+        assert response.json()["detail"] == "unsupported_capability"
+    assert model.calls == 0, "a refused request never reaches the loop"
+
+
+async def test_worker_events_only_reach_a_turn_that_asked_for_them(
+    harness: tuple[httpx.AsyncClient, FakeModelAdapter, Path],
+) -> None:
+    client, _, _ = harness
+    plain = stream_events(await client.post("/v0/turns", json=turn("worker")))
+    asked = stream_events(
+        await client.post(
+            "/v0/turns",
+            json={**turn("worker", turn_id="turn-2", key="key-2"), "open_events": True},
+        )
+    )
+    assert "thread_started" not in {e.type for e in plain}
+    assert [e.type for e in asked if e.type.startswith("thread_")] == [
+        "thread_started",
+        "thread_ended",
+    ]
 
 
 async def test_tool_stream_replay_history_and_conflicts(
@@ -218,7 +274,10 @@ async def test_invocation_json_accept_poll_cancel_and_validation(
     assert (
         await client.post("/invocations", json={"c3": {"method": "POST", "path": "/invocations"}})
     ).status_code == 404
-    assert (await client.get("/readiness", headers={"Authorization": ""})).json() == {"ready": True}
+    assert (await client.get("/readiness", headers={"Authorization": ""})).json() == {
+        "ready": True,
+        "busy": False,
+    }
 
 
 async def test_invocation_sse_and_direct_json_acceptance(
@@ -335,3 +394,133 @@ async def test_multi_session_fake_mode_accepts_two_sessions(tmp_path, monkeypatc
     monkeypatch.setenv("HARNESS_SESSION_MODE", "single")
     with pytest.raises(RuntimeError, match="multi-session state"):
         create_app(home=tmp_path, token="test", adapter=FakeModelAdapter())
+
+
+def models_client(*, failing: bool = False) -> httpx.AsyncClient:
+    def answer(_request: httpx.Request) -> httpx.Response:
+        if failing:
+            return httpx.Response(500)
+        return httpx.Response(200, json={"data": [{"id": "m1"}]})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(answer))
+
+
+async def test_models_are_served_and_providers_listed_only_with_a_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with serve_harness(tmp_path / "none", FakeModelAdapter()) as (client, _, _):
+        assert (await client.get("/v0/healthz")).json()["capabilities"] == [
+            "file_parts",
+            "keys_file",
+            "open_events",
+            "repositories",
+            "search_tools",
+        ]
+        assert (await client.get("/v0/models")).status_code == 404
+
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    async with serve_harness(tmp_path / "other", FakeModelAdapter()) as (client, _, _):
+        assert "providers" not in (await client.get("/v0/healthz")).json()["capabilities"], (
+            "the agents_sdk loop cannot reach OpenRouter"
+        )
+        assert (await client.get("/v0/models")).status_code == 404
+
+    monkeypatch.setenv("HARNESS_LOOP", "pi")
+    async with serve_harness(tmp_path / "one", FakeModelAdapter(), models_client()) as (
+        client,
+        _,
+        _,
+    ):
+        assert "providers" in (await client.get("/v0/healthz")).json()["capabilities"]
+        listed = await client.get("/v0/models")
+        assert [m["id"] for m in listed.json()["models"]] == ["openrouter/m1"]
+        assert listed.json()["stale"] is False
+        assert (await client.get("/v0/models", headers={"Authorization": "x"})).status_code == 401
+        envelope = {"c3": {"method": "GET", "path": "/v0/models", "query": {}, "body": None}}
+        assert (await client.post("/invocations", json=envelope)).json() == listed.json()
+
+
+async def test_models_unavailable_when_nothing_was_ever_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setenv("HARNESS_LOOP", "pi")
+    async with serve_harness(tmp_path, FakeModelAdapter(), models_client(failing=True)) as (
+        client,
+        _,
+        _,
+    ):
+        response = await client.get("/v0/models")
+
+    assert (response.status_code, response.json()["detail"]) == (503, "models_unavailable")
+
+
+async def test_qualified_turn_ids_reach_azure_only_on_these_loops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    file = tmp_path / "providers.toml"
+    file.write_text(
+        '[[provider]]\nid = "azure"\napi = "responses"\nbase_url = "http://azure.example/v1"\n'
+        '[[provider]]\nid = "other"\napi = "responses"\nbase_url = "http://other.example/v1"\n'
+    )
+    monkeypatch.setenv("HARNESS_PROVIDERS_FILE", str(file))
+    async with serve_harness(tmp_path / "home", FakeModelAdapter()) as (client, model, _):
+        refused = [
+            await client.post("/v0/turns", json={**turn(), "model": name})
+            for name in ("other/m", "nowhere/m")
+        ]
+        accepted = await client.post("/v0/turns", json={**turn(), "model": "azure/gpt-x"})
+
+        assert [r.status_code for r in refused] == [422, 422]
+        assert {r.json()["detail"] for r in refused} == {"unknown_model"}
+        assert {e.data.get("model") for e in stream_events(accepted) if e.type == "usage"} == {
+            "azure/gpt-x"
+        }, "events carry the id as requested"
+        assert model.calls == 1
+
+
+def test_capabilities_are_decided_per_loop_and_registry() -> None:
+    """pi serves every provider and offers effort, routing, search, steering and workers; the
+    other loops reach Azure only."""
+    both = ProviderRegistry({"azure": azure("http://a"), "openrouter": openrouter()}, None)
+    only_openrouter = ProviderRegistry({"openrouter": openrouter()}, None)
+    base = {"file_parts", "keys_file", "open_events", "repositories", "search_tools"}
+    pi = base | {
+        "command_limit",
+        "cost_limit",
+        "effort",
+        "routing",
+        "steer",
+        "web_search",
+        "workers",
+        "providers",
+        "complete",
+    }
+    assert capabilities("pi", only_openrouter) == pi
+    assert capabilities("pi", ProviderRegistry({}, None)) == pi - {"providers", "complete"}
+    for loop in ("agents_sdk", "codex"):
+        assert capabilities(loop, both) == base | {"providers", "complete"}
+        assert capabilities(loop, only_openrouter) == base
+
+
+def test_pi_loop_selects_the_pi_adapter_with_its_provider_keys(tmp_path: Path) -> None:
+    served = ProviderRegistry({"openrouter": openrouter()}, None)
+    adapter = loop_adapter("pi", served, {"OPENROUTER_API_KEY": "k"}, "pi", tmp_path)
+    assert isinstance(adapter, PiModelAdapter)
+    assert (adapter.registry, adapter.root) == (served, tmp_path / "pi")
+    assert adapter.auth == {"openrouter": {"Authorization": "Bearer k"}}, "read at startup"
+
+
+def test_codex_loop_refuses_an_image_without_the_codex_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AZURE_OPENAI_API_KEY", "k")
+    served = ProviderRegistry({}, None)
+    missing = {"HARNESS_CODEX_BINARY": str(tmp_path / "no-codex")}
+    with pytest.raises(RuntimeError, match="lacks"):
+        loop_adapter("codex", served, missing, "pi", tmp_path)
+    present = tmp_path / "codex"
+    present.write_text("#!/bin/sh\n")
+    present.chmod(0o755)
+    adapter = loop_adapter("codex", served, {"HARNESS_CODEX_BINARY": str(present)}, "pi", tmp_path)
+    assert isinstance(adapter, CodexModelAdapter)

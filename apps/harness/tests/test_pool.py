@@ -1,0 +1,848 @@
+"""The pool manager on `FakeRuntime`: auth, routing, lifecycle, limits, adoption, orphans, retention,
+and the provider keys it keeps from the containers.
+
+Each started "container" is the real harness app served on the conversation's Unix socket.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shutil
+import stat
+import tempfile
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+import pytest
+import uvicorn
+from daimon_harness.auth import Authenticator
+from daimon_harness.catalog import Catalog
+from daimon_harness.completions import Completions
+from daimon_harness.model_adapter import ModelAdapter
+from daimon_harness.pi_adapter import PiModelAdapter
+from daimon_harness.pool import (
+    Pool,
+    PoolConfig,
+    container_env,
+    create_pool_apps,
+    passed_environment,
+    socket_groups,
+)
+from daimon_harness.pool_keys import derive, load_secret
+from daimon_harness.pool_runtime import CONV_TARGET, FakeRuntime, Limits
+from daimon_harness.providers import ProviderRegistry, load_registry
+from daimon_harness.relay import MAX_BODY_BYTES, provider_auth
+from daimon_harness.service import capabilities, create_app
+from mux.drivers.selfhosted.transport import sandbox_id
+from mux.drivers.selfhosted.wire import ModelEntry
+from mux.testing.fake_model_server import say
+from mux.testing.fake_model_server.runner import serve
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from .conftest import FakeModelAdapter, turn
+from .test_pi_turns import REQUEST, SETTLED, Fake, of, session
+from .test_pi_turns import reply as pi_reply
+from .test_service import stream_events
+
+HOST_TOKEN = "host-token-0123"
+OPERATOR_CREDENTIAL = "operator-credential-4567"
+UPSTREAM_KEY = "sk-upstream-key-89ab"
+EXTRA_HEADER = "operator-header-cdef"
+SECRET = bytes(range(32))
+KEY = sandbox_id("session-1")
+JSON = {"Accept": "application/json"}
+SSE = {"Accept": "text/event-stream"}
+PROVIDERS = """
+[[provider]]
+id = "local"
+api = "chat_completions"
+base_url = "http://upstream.test/v1"
+key_env = "LOCAL_KEY"
+headers = { x-extra = "operator-header-cdef" }
+price = "free"
+[[provider.model]]
+id = "tiny"
+[[provider]]
+id = "msgs"
+api = "messages"
+base_url = "http://upstream.test"
+key_env = "LOCAL_KEY"
+auth = "x_api_key"
+[[provider.model]]
+id = "m"
+[[provider]]
+id = "resp"
+api = "responses"
+base_url = "http://upstream.test/openai/v1"
+key_env = "LOCAL_KEY"
+auth = "api_key"
+[[provider.model]]
+id = "m"
+"""
+CHAT_REPLY = {
+    "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 7, "completion_tokens": 3},
+}
+
+
+def key(n: int) -> str:
+    return sandbox_id(f"session-{n}")
+
+
+def events(n: int = 1) -> str:
+    return f"/v0/sessions/session-{n}/events?session_id=session-{n}"
+
+
+def turn_for(n: int, mode: str) -> dict[str, object]:
+    return {**turn(mode), "session_id": f"session-{n}"}
+
+
+@dataclass
+class Seen:
+    key: str
+    path: str
+    headers: dict[str, str]
+
+
+@dataclass
+class Containers:
+    """The launcher: serves the harness app on the conversation's socket, recording requests."""
+
+    root: Path
+    seen: list[Seen] = field(default_factory=list[Seen])
+    started: list[str] = field(default_factory=list[str])
+    broken: bool = False
+    adapter: Callable[[Mapping[str, str]], ModelAdapter] = lambda env: FakeModelAdapter()
+
+    async def launch(self, key: str, env: Mapping[str, str]) -> Callable[[], Awaitable[None]]:
+        self.started.append(key)
+        if self.broken:
+
+            async def nothing() -> None: ...
+
+            return nothing
+        app = create_app(
+            home=self.root / "homes" / key, token=env["HARNESS_TOKEN"], adapter=self.adapter(env)
+        )
+        path = self.root / "run" / "conv" / key / "harness.sock"
+        path.unlink(missing_ok=True)
+        server = uvicorn.Server(
+            uvicorn.Config(self.recording(app, key), uds=str(path), log_level="error")
+        )
+        task = asyncio.create_task(server.serve())
+        async with asyncio.timeout(10):
+            while not server.started:
+                if task.done():
+                    await task
+                await asyncio.sleep(0.01)
+
+        async def stop() -> None:
+            server.should_exit = True
+            await asyncio.wait_for(task, timeout=10)
+
+        return stop
+
+    def recording(self, app: ASGIApp, key: str) -> ASGIApp:
+        async def wrapped(scope: Scope, receive: Receive, send: Send) -> None:
+            if scope["type"] == "http":
+                headers = {k.decode(): v.decode() for k, v in scope["headers"]}
+                self.seen.append(Seen(key, scope["path"], headers))
+            await app(scope, receive, send)
+
+        return wrapped
+
+
+@dataclass
+class Upstream:
+    """The real providers, as the manager reaches them."""
+
+    seen: list[httpx.Request] = field(default_factory=list[httpx.Request])
+    answer: Callable[[httpx.Request], httpx.Response] = lambda _: httpx.Response(
+        200, json=CHAT_REPLY
+    )
+    live: bool = False  # reach real servers (on loopback) instead
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        self.seen.append(request)
+        return self.answer(request)
+
+    def client(self) -> httpx.AsyncClient:
+        if self.live:
+            return httpx.AsyncClient()
+        return httpx.AsyncClient(transport=httpx.MockTransport(self.handle))
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = time.time()
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@dataclass
+class Setup:
+    pool: Pool
+    runtime: FakeRuntime
+    containers: Containers
+    clock: Clock
+    client: httpx.AsyncClient
+    conversations: httpx.AsyncClient
+    upstream: Upstream
+    registry: ProviderRegistry
+    root: Path
+
+    def nonce(self, key: str) -> str:
+        return self.runtime.containers[key].nonce
+
+    def token(self, key: str, purpose: Literal["pool", "harness"] = "harness") -> str:
+        return derive(SECRET, purpose, key, self.nonce(key))
+
+
+@pytest.fixture
+def root() -> Iterator[Path]:
+    # Short: a Unix socket path must fit in 108 bytes.
+    path = Path(tempfile.mkdtemp(prefix="pool", dir="/tmp"))
+    for name in ("run/shared", "run/conv", "checkpoints"):
+        (path / name).mkdir(parents=True)
+    (path / "providers.toml").write_text(PROVIDERS)
+    yield path
+    shutil.rmtree(path)
+
+
+@pytest.fixture(autouse=True)
+def no_secret_logged(caplog: pytest.LogCaptureFixture) -> Iterator[None]:
+    caplog.set_level("DEBUG")
+    yield
+    stages = ("setup", "call", "teardown")
+    text = "\n".join(r.getMessage() for stage in stages for r in caplog.get_records(stage))
+    for secret in (HOST_TOKEN, OPERATOR_CREDENTIAL, SECRET.hex(), UPSTREAM_KEY, EXTRA_HEADER):
+        assert secret not in text, "a secret reached a log line"
+    assert not re.search(r"[0-9a-f]{64}", text), "a derived token reached a log line"
+
+
+def refuse(request: httpx.Request) -> httpx.Response:
+    raise AssertionError("the pool made a network call")
+
+
+def make_pool(
+    setup_root: Path, runtime: FakeRuntime, clock: Clock, upstream: Upstream, **config: Any
+) -> Pool:
+    keys = {"LOCAL_KEY": UPSTREAM_KEY, "PROOF_KEY": UPSTREAM_KEY}
+    registry = load_registry({"HARNESS_PROVIDERS_FILE": str(setup_root / "providers.toml"), **keys})
+    environ = {"HARNESS_MCP_CRED_GITHUB": OPERATOR_CREDENTIAL, "HARNESS_TOKEN": HOST_TOKEN}
+    catalog = Catalog(
+        registry,
+        setup_root / "run" / "models-cache.json",
+        httpx.AsyncClient(transport=httpx.MockTransport(refuse)),
+        environ={},
+    )
+    return Pool(
+        runtime,
+        PoolConfig(
+            run_root=setup_root / "run",
+            checkpoint_root=setup_root / "checkpoints",
+            start_timeout_s=0.3,
+            poll_s=0.01,
+            **config,
+        ),
+        SECRET,
+        catalog,
+        passed_environment(environ),
+        clock,
+        upstream.client(),
+        provider_auth(registry, keys),
+    )
+
+
+@asynccontextmanager
+async def serve_pool(
+    pool: Pool, upstream: Upstream
+) -> AsyncIterator[tuple[httpx.AsyncClient, httpx.AsyncClient]]:
+    """Clients for the host app and the conversation app. The conversation app is also served
+    on `shared/pool.sock`, where the containers reach it."""
+    completions = Completions(
+        pool.config.run_root.parent / "manager",
+        pool.registry,
+        upstream.client(),
+        pool.keys,
+        capabilities("pi", pool.registry),
+    )
+    host, conversations = create_pool_apps(pool, completions, Authenticator(HOST_TOKEN), "test")
+    socket_path = pool.config.run_root / "shared" / "pool.sock"
+    socket_path.unlink(missing_ok=True)
+    server = uvicorn.Server(uvicorn.Config(conversations, uds=str(socket_path), log_level="error"))
+    task = asyncio.create_task(server.serve())
+    try:
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=host),
+                base_url="http://pool",
+                headers={"Authorization": f"Bearer {HOST_TOKEN}"},
+                timeout=30,
+            ) as client,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=conversations), base_url="http://pool"
+            ) as direct,
+        ):
+            yield client, direct
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(task, timeout=10)
+        await completions.close()
+
+
+@asynccontextmanager
+async def running(
+    root: Path, upstream: Upstream | None = None, **config: Any
+) -> AsyncIterator[Setup]:
+    containers = Containers(root)
+    runtime = FakeRuntime(launcher=containers.launch)
+    clock = Clock()
+    upstream = upstream or Upstream()
+    pool = make_pool(root, runtime, clock, upstream, **config)
+    try:
+        async with serve_pool(pool, upstream) as (client, direct):
+            yield Setup(
+                pool, runtime, containers, clock, client, direct, upstream, pool.registry, root
+            )
+    finally:
+        await pool.stop()
+        await pool.catalog.close()
+        await pool.upstream.aclose()
+
+
+@pytest.fixture
+async def setup(root: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Setup]:
+    monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
+    async with running(root) as started:
+        yield started
+
+
+async def until_state(setup: Setup, key: str, expected: str) -> None:
+    async with asyncio.timeout(5):
+        while await setup.pool.state(setup.pool.conversations[key]) != expected:
+            await asyncio.sleep(0.01)
+
+
+async def test_routes_need_the_harness_token_and_nothing_else(setup: Setup) -> None:
+    await setup.client.get(events())
+    derived = setup.token(KEY)
+    for headers in ({"Authorization": ""}, {"Authorization": f"Bearer {derived}"}):
+        for method, path in (("GET", "/v0/healthz"), ("GET", events()), ("GET", "/v0/models")):
+            reply = await setup.client.request(method, path, headers=headers)
+            assert reply.status_code == 401, f"{path} must refuse a caller without the host token"
+            assert HOST_TOKEN not in reply.text and derived not in reply.text
+    assert (await setup.client.get("/readiness", headers={"Authorization": ""})).json() == {
+        "ready": True
+    }
+    assert (await setup.client.post("/invocations", json={})).status_code == 404
+
+
+async def test_session_routes_need_one_session_id_that_matches_the_path(setup: Setup) -> None:
+    cases = [
+        ("GET", "/v0/sessions/session-1/events", "session_required"),
+        ("GET", "/v0/sessions/session-1/events?session_id=session-2", "session_mismatch"),
+        ("POST", "/v0/turns?session_id=session-1&session_id=session-2", "session_required"),
+        ("POST", "/v0/turns/turn-1/cancel", "session_required"),
+    ]
+    for method, path, detail in cases:
+        reply = await setup.client.request(method, path)
+        assert (reply.status_code, reply.json()["detail"]) == (400, detail), path
+    assert setup.containers.started == [], "a refused request must not start a container"
+
+
+async def test_a_turn_runs_in_its_own_container_behind_a_derived_bearer(setup: Setup) -> None:
+    reply = await setup.client.post(
+        "/v0/turns?session_id=session-1",
+        json=turn("hello"),
+        headers={**SSE, "X-Daimon-MCP-Authorization": "Bearer mcp-grant"},
+    )
+    assert reply.status_code == 200 and reply.headers["content-type"].startswith(
+        "text/event-stream"
+    ), "the event stream passes through"
+    assert "turn_ended" in reply.text
+    assert setup.containers.started == [KEY], "the key is the manager's digest of the session"
+    (seen,) = [s for s in setup.containers.seen if s.path == "/v0/turns"]
+    assert seen.headers["authorization"] == f"Bearer {setup.token(KEY)}"
+    assert seen.headers["x-daimon-mcp-authorization"] == "Bearer mcp-grant"
+    assert not any(HOST_TOKEN in v for s in setup.containers.seen for v in s.headers.values())
+    env = setup.runtime.containers[KEY].env
+    assert env == container_env(
+        SECRET,
+        KEY,
+        setup.nonce(KEY),
+        {"HARNESS_MCP_CRED_GITHUB": OPERATOR_CREDENTIAL},
+    ) | {"HARNESS_PROVIDERS_FILE": f"{CONV_TARGET}/providers.json"}, (
+        "the container environment is the fixed template"
+    )
+    assert not any(
+        part in value for value in env.values() for part in (HOST_TOKEN, "session-1", "Help")
+    ), "neither the host token nor a request field reaches the container"
+    reply = await setup.client.get(events())
+    assert [e["type"] for e in reply.json()["events"]][-1] == "turn_ended"
+    assert setup.containers.started == [KEY], "a running conversation is reused"
+
+
+async def test_healthz_answers_without_starting_and_forwards_when_running(setup: Setup) -> None:
+    expected = sorted(capabilities("pi", setup.registry))
+    assert {"providers", "effort", "complete"} <= set(expected)
+    for path in ("/v0/healthz", "/v0/healthz?session_id=session-1"):
+        assert (await setup.client.get(path)).json()["capabilities"] == expected
+    assert setup.containers.started == []
+    await setup.client.get(events())
+    reply = await setup.client.get("/v0/healthz?session_id=session-1")
+    assert reply.json()["capabilities"] == sorted(reply.json()["capabilities"])
+    assert [s.path for s in setup.containers.seen].count("/v0/healthz") == 1
+
+
+async def test_models_and_completions_run_in_the_manager_with_the_real_key(setup: Setup) -> None:
+    models = (await setup.client.get("/v0/models")).json()["models"]
+    assert [m["id"] for m in models] == ["local/tiny", "msgs/m", "resp/m"]
+    body = {"request_id": "c1", "model": "local/tiny", "prompt": "hi", "max_tokens": 50}
+    answer = (await setup.client.post("/v0/complete", json=body)).json()
+    assert (answer["state"], answer["text"], answer["usage"]["input_tokens"]) == (
+        "completed",
+        "hi",
+        7,
+    )
+    assert (await setup.client.get("/v0/complete/c1")).json() == answer, "the lookup route"
+    (sent,) = setup.upstream.seen
+    assert sent.headers["authorization"] == f"Bearer {UPSTREAM_KEY}"
+    assert sent.headers["x-extra"] == EXTRA_HEADER
+    assert setup.containers.started == []
+
+
+async def test_one_conversations_token_never_opens_another(setup: Setup) -> None:
+    await setup.client.get(events(1))
+    await setup.client.get(events(2))
+    assert setup.token(key(1)) != setup.token(key(2))
+    other = setup.root / "run" / "conv" / key(2) / "harness.sock"
+    async with httpx.AsyncClient(
+        transport=httpx.AsyncHTTPTransport(uds=str(other)), base_url="http://c"
+    ) as direct:
+        for token in (setup.token(key(1)), HOST_TOKEN):
+            reply = await direct.get(events(2), headers={"Authorization": f"Bearer {token}"})
+            assert reply.status_code == 401, "only the conversation's own token opens it"
+
+
+async def test_a_container_gets_its_providers_with_no_key_and_loads_them(setup: Setup) -> None:
+    conv = setup.root / "run" / "conv" / KEY
+    conv.mkdir()
+    (setup.root / "victim").write_text("kept")
+    (conv / "providers.json").symlink_to(setup.root / "victim")
+    await setup.client.get(events())
+    path = conv / "providers.json"
+    assert not path.is_symlink() and (setup.root / "victim").read_text() == "kept", (
+        "the file is never written through a link the container left"
+    )
+    env = setup.runtime.containers[KEY].env
+    text = path.read_text()
+    for secret in (UPSTREAM_KEY, EXTRA_HEADER, "x-extra", HOST_TOKEN, SECRET.hex()):
+        assert secret not in text and not any(secret in value for value in env.values())
+    container = {"HARNESS_PROVIDERS_FILE": str(path), "HARNESS_POOL_TOKEN": "t"}
+    registry = load_registry(container)
+    local = registry.providers["local"]
+    assert (local.base_url, local.key_env, local.auth, dict(local.headers)) == (
+        f"http://pool/p/{KEY}/local/upstream.test/v1",
+        "HARNESS_POOL_TOKEN",
+        "bearer",
+        {},
+    ), "the pass-through, the conversation's pool token and no extra header"
+    assert registry.default == setup.registry.default
+
+    def dated_aside(entry: ModelEntry) -> dict[str, object]:
+        return entry.model_dump(mode="json", exclude={"price": {"as_of"}})
+
+    listed = [
+        dated_aside(e)
+        for p in registry.providers.values()
+        for e in p.models
+        if not isinstance(e, str)
+    ]
+    served = (await setup.client.get("/v0/models")).json()["models"]
+    assert listed == [dated_aside(ModelEntry.model_validate(m)) for m in served], (
+        "the manager's model list, discovery not repeated"
+    )
+
+
+async def test_the_pass_through_takes_only_the_conversations_token_and_route(setup: Setup) -> None:
+    await setup.client.get(events(1))
+    await setup.client.get(events(2))
+    route = f"/p/{key(1)}/local/upstream.test/v1/chat/completions"
+    body: dict[str, object] = {"model": "tiny", "messages": []}
+    others = (
+        None,
+        setup.token(key(2), "pool"),  # another conversation's
+        setup.token(key(1)),  # the container's harness token
+        derive(SECRET, "pool", key(1), "an-earlier-start"),
+        HOST_TOKEN,
+    )
+    for token in others:
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        reply = await setup.conversations.post(route, json=body, headers=headers)
+        assert reply.status_code == 401, "only the conversation's own pool token opens it"
+        assert (token or "-") not in reply.text
+    own = {"Authorization": f"Bearer {setup.token(key(1), 'pool')}"}
+    for path in (
+        f"/p/{key(1)}/local/upstream.test/v1/models",
+        f"/p/{key(1)}/local/upstream.test/v1/responses",
+        f"/p/{key(1)}/local/upstream.test/v1/chat/completions/x",
+        f"/p/{key(1)}/local/elsewhere.test/v1/chat/completions",
+        f"/p/{key(1)}/msgs/upstream.test/v1/chat/completions",
+        f"/p/{key(1)}/absent/upstream.test/v1/chat/completions",
+    ):
+        reply = await setup.conversations.post(path, json=body, headers=own)
+        assert reply.status_code == 404, f"{path}: only the provider's own route"
+    oversized = b"x" * (MAX_BODY_BYTES + 1)
+    reply = await setup.conversations.post(route, content=oversized, headers=own)
+    assert reply.status_code == 413
+    assert (await setup.conversations.get(route, headers=own)).status_code == 404, "no GET"
+    assert setup.upstream.seen == [], "nothing refused reached a provider"
+
+
+async def test_the_usage_lookup_takes_only_the_conversations_token_path_and_one_id(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await setup.client.get(events(1))
+    await setup.client.get(events(2))
+    local = setup.registry.providers["local"]
+    monkeypatch.setitem(
+        setup.registry.providers, "local", replace(local, usage_lookup="generation")
+    )
+    route = f"/p/{key(1)}/local/upstream.test/v1/generation"
+    own = {"Authorization": f"Bearer {setup.token(key(1), 'pool')}"}
+    other = {"Authorization": f"Bearer {setup.token(key(2), 'pool')}"}
+    assert (await setup.conversations.get(f"{route}?id=g", headers=other)).status_code == 401
+    for path in (
+        route,
+        f"{route}?id=",
+        f"{route}?id=g&id=h",
+        f"/p/{key(1)}/local/upstream.test/v1/models?id=g",
+        f"/p/{key(1)}/msgs/upstream.test/generation?id=g",  # a provider without a lookup
+    ):
+        reply = await setup.conversations.get(path, headers=own)
+        assert reply.status_code == 404, f"{path}: only one id on the provider's own lookup"
+    assert setup.upstream.seen == [], "nothing refused reached a provider"
+    record = {"total_cost": 0.5, "native_tokens_prompt": 4, "app_id": "account-77"}
+    setup.upstream.answer = lambda _: httpx.Response(200, json={"data": record})
+    reply = await setup.conversations.get(f"{route}?id=gen-1", headers=own)
+    assert reply.json() == {"data": {"total_cost": "0.5", "native_tokens_prompt": 4}}
+    (sent,) = setup.upstream.seen
+    assert str(sent.url) == "http://upstream.test/v1/generation?id=gen-1"
+    assert sent.headers["authorization"] == f"Bearer {UPSTREAM_KEY}"
+    setup.upstream.answer = lambda _: httpx.Response(404, json={"error": "account-77"})
+    reply = await setup.conversations.get(f"{route}?id=gen-2", headers=own)
+    assert reply.status_code == 404 and "account-77" not in reply.text
+
+
+@pytest.mark.parametrize(
+    ("provider", "rest", "auth"),
+    [
+        ("local", "upstream.test/v1/chat/completions", ("authorization", f"Bearer {UPSTREAM_KEY}")),
+        ("msgs", "upstream.test/v1/messages", ("x-api-key", UPSTREAM_KEY)),
+        ("resp", "upstream.test/openai/v1/responses", ("api-key", UPSTREAM_KEY)),
+    ],
+)
+async def test_the_pass_through_adds_the_key_in_the_providers_style(
+    setup: Setup, provider: str, rest: str, auth: tuple[str, str]
+) -> None:
+    await setup.client.get(events())
+    sent_headers = {
+        "Authorization": f"Bearer {setup.token(KEY, 'pool')}",
+        "anthropic-version": "2023-06-01",
+        "anthropic-beta": "b1",
+        "accept": "application/json",
+        "cookie": "c=1",
+        "x-forwarded-for": "10.0.0.1",
+    }
+    reply = await setup.conversations.post(
+        f"/p/{KEY}/{provider}/{rest}?beta=true", json={"model": "m"}, headers=sent_headers
+    )
+    assert reply.status_code == 200
+    (sent,) = setup.upstream.seen
+    assert str(sent.url) == f"http://{rest}?beta=true", "the real base URL, the query kept"
+    expected = {"anthropic-version", "anthropic-beta", "accept", "content-type", auth[0]}
+    if provider == "local":
+        expected.add("x-extra")
+    plumbing = {"host", "accept-encoding", "connection", "user-agent", "content-length"}
+    assert set(sent.headers) - plumbing == expected, "the fixed list, plus the provider's own"
+    assert sent.headers[auth[0]] == auth[1]
+    assert setup.token(KEY, "pool") not in str(sent.headers)
+
+
+async def test_the_pass_through_streams_unchanged_and_logs_one_line_without_secrets(
+    setup: Setup, caplog: pytest.LogCaptureFixture
+) -> None:
+    await setup.client.get(events())
+    route = f"/p/{KEY}/local/upstream.test/v1/chat/completions"
+    own = {"Authorization": f"Bearer {setup.token(KEY, 'pool')}"}
+    body = {"model": "tiny", "stream": True, "messages": [{"role": "user", "content": "private"}]}
+    stream = (
+        b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
+        b'data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    sse = {"content-type": "text/event-stream"}
+    setup.upstream.answer = lambda _: httpx.Response(200, content=stream, headers=sse)
+    reply = await setup.conversations.post(route, json=body, headers=own)
+    assert (reply.status_code, reply.content) == (200, stream), "streamed unchanged"
+    refusal = {"error": {"message": "bad request"}, "user_id": "account-77"}
+    setup.upstream.answer = lambda _: httpx.Response(400, json=refusal)
+    reply = await setup.conversations.post(route, json=body, headers=own)
+    assert (reply.status_code, reply.json()) == (400, {"error": {"message": "bad request"}})
+
+    def unreachable(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"cannot reach {request.url}")
+
+    setup.upstream.answer = unreachable
+    reply = await setup.conversations.post(route, json=body, headers=own)
+    assert (reply.status_code, reply.json()) == (502, {"detail": "upstream_unavailable"})
+    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("pool.model_")]
+    assert len(lines) == 3, "one audit line per request"
+    assert f"key={KEY} provider=local model='tiny' status=200 input_tokens=4" in lines[0]
+    assert "output_tokens=2 cost_usd=0" in lines[0]
+    assert "status=400 input_tokens=0" in lines[1] and "status=502" in lines[2]
+    for line in lines:
+        for secret in ("private", "account-77", "upstream.test", setup.token(KEY, "pool")):
+            assert secret not in line
+
+
+async def test_a_whole_turn_reaches_the_model_only_through_the_pass_through(
+    root: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """pi in a container, with the derived registry, posts to its relay; the relay posts over
+    the manager's socket, which adds the key. The container's usage event is what the host
+    bills, and the manager's audit line agrees with it."""
+    monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
+    fake = Fake(root / "bin")
+    fake.script(
+        [{"expect": "prompt"}, REQUEST, *pi_reply("Hello"), session("hi", "Hello"), SETTLED]
+    )
+
+    def pi(env: Mapping[str, str]) -> ModelAdapter:
+        conv = str(root / "run" / "conv" / KEY)
+        container = {
+            "HARNESS_PROVIDERS_FILE": env["HARNESS_PROVIDERS_FILE"].replace(CONV_TARGET, conv),
+            "HARNESS_POOL_TOKEN": env["HARNESS_POOL_TOKEN"],
+        }
+        socket_path = str(root / "run" / "shared" / "pool.sock")
+        for name, value in {
+            **container,
+            "HARNESS_LOOP": "pi",
+            "HARNESS_POOL_SOCKET": socket_path,
+        }.items():
+            monkeypatch.setenv(name, value)
+        registry = load_registry(container)
+        auth = provider_auth(registry, container)
+        return PiModelAdapter(registry, auth, str(fake.binary), root / "pi", None)
+
+    async with serve() as (url, server):
+        server.script([say("Hello")])
+        (root / "providers.toml").write_text(
+            f'[[provider]]\nid = "proof"\napi = "chat_completions"\nbase_url = "{url}/v1"\n'
+            'key_env = "PROOF_KEY"\nheaders = { x-extra = "operator-header-cdef" }\n'
+            '[[provider.model]]\nid = "up-model"\nprice = { input = "1", output = "2" }\n'
+        )
+        async with running(root, Upstream(live=True)) as setup:
+            setup.containers.adapter = pi
+            answer = await setup.client.post(
+                "/v0/turns?session_id=session-1",
+                json={**turn("hi"), "model": "proof/up-model"},
+                headers=SSE,
+            )
+            events = stream_events(answer)
+            env = setup.runtime.containers[KEY].env
+        (start,) = fake.records("start")
+    assert of(events, "turn_ended") == [{"outcome": "completed"}]
+    (usage,) = of(events, "usage")
+    assert (usage["model"], usage["input_tokens"], usage["output_tokens"]) == (
+        "proof/up-model",
+        10,
+        5,
+    ), "the usage the host bills: the fake server's counts, metered in the container"
+    (sent,) = server.requests
+    assert sent.headers["x-extra"] == EXTRA_HEADER and "authorization" in sent.headers
+    for secret in (UPSTREAM_KEY, EXTRA_HEADER, env["HARNESS_POOL_TOKEN"]):
+        assert secret not in json.dumps(start), "pi sees neither key nor token"
+    (line,) = [r.getMessage() for r in caplog.records if r.getMessage().startswith("pool.model_")]
+    assert "provider=proof model='up-model' status=200 input_tokens=10" in line
+    assert "output_tokens=5" in line
+
+
+async def test_concurrent_requests_start_one_container(setup: Setup) -> None:
+    replies = await asyncio.gather(*(setup.client.get(events()) for _ in range(3)))
+    assert [r.status_code for r in replies] == [200, 200, 200]
+    assert setup.containers.started == [KEY]
+
+
+async def test_a_container_that_never_gets_ready_is_removed(setup: Setup) -> None:
+    setup.containers.broken = True
+    reply = await setup.client.get(events())
+    assert (reply.status_code, reply.json()["detail"]) == (503, "pool_start_failed")
+    assert setup.runtime.containers == {} and setup.pool.running() == []
+    setup.containers.broken = False
+    assert (await setup.client.get(events())).status_code == 200, "the next request retries"
+
+
+async def test_an_idle_container_is_removed_and_the_conversation_resumes(setup: Setup) -> None:
+    await setup.client.post("/v0/turns?session_id=session-1", json=turn("hello"), headers=SSE)
+    first = setup.nonce(KEY)
+    await until_state(setup, KEY, "idle")
+    await setup.pool.reap()
+    assert KEY in setup.runtime.containers, "recently used: kept"
+    setup.clock.now += 901
+    await setup.pool.reap()
+    assert KEY not in setup.runtime.containers and KEY in setup.runtime.volume_keys
+    reply = await setup.client.get(events())
+    assert "turn_ended" in [e["type"] for e in reply.json()["events"]], "the home survived"
+    assert setup.nonce(KEY) != first, "a fresh container, with fresh tokens"
+
+
+async def test_a_busy_container_is_kept_and_a_crashed_one_removed(setup: Setup) -> None:
+    accepted = await setup.client.post(
+        "/v0/turns?session_id=session-1", json=turn("wait"), headers=JSON
+    )
+    assert accepted.status_code == 202
+    await until_state(setup, KEY, "busy")
+    setup.clock.now += 10_000
+    await setup.pool.reap()
+    assert KEY in setup.runtime.containers, "a running turn is never idle"
+    await setup.client.post("/v0/turns/turn-1/cancel?session_id=session-1")
+    await setup.runtime.crash(KEY)
+    await setup.pool.reap()
+    assert KEY not in setup.runtime.containers and setup.pool.running() == []
+
+
+async def test_the_cap_evicts_the_least_recently_used_idle_container(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
+    async with running(root, max_running=2) as setup:
+        await setup.client.get(events(1))
+        setup.clock.now += 1
+        await setup.client.get(events(2))
+        setup.clock.now += 1
+        await setup.client.get(events(3))
+        assert set(setup.runtime.containers) == {key(2), key(3)}
+        for n in (2, 3):
+            body = turn_for(n, "wait")
+            await setup.client.post(f"/v0/turns?session_id=session-{n}", json=body, headers=JSON)
+            await until_state(setup, key(n), "busy")
+        reply = await setup.client.get(events(4))
+        assert (reply.status_code, reply.json()["detail"]) == (503, "pool_full")
+        assert reply.headers["retry-after"] == "30"
+        assert set(setup.runtime.containers) == {key(2), key(3)}
+        for n in (2, 3):
+            await setup.client.post(f"/v0/turns/turn-1/cancel?session_id=session-{n}")
+
+
+async def test_a_restarted_manager_adopts_running_containers(setup: Setup) -> None:
+    await setup.client.get(events(1))
+    await setup.client.get(events(2))
+    await setup.runtime.crash(key(2))
+    successor = make_pool(setup.root, setup.runtime, setup.clock, setup.upstream)
+    await successor.adopt()
+    assert set(setup.runtime.containers) == {key(1)}, "a stopped container is removed"
+    async with serve_pool(successor, setup.upstream) as (client, _):
+        assert (await client.get(events(1))).status_code == 200
+    assert setup.containers.started == [key(1), key(2)], "adopted, not restarted"
+    setup.pool.conversations.clear()
+    await successor.stop()
+
+
+async def test_stop_removes_every_container_and_keeps_volumes(setup: Setup) -> None:
+    await setup.client.get(events(1))
+    await setup.client.get(events(2))
+    await setup.pool.stop()
+    assert setup.runtime.containers == {}
+    assert setup.runtime.volume_keys == {key(1), key(2)}
+
+
+async def test_the_sweep_removes_what_no_conversation_owns(setup: Setup) -> None:
+    await setup.client.get(events(1))
+    conv = setup.root / "run" / "conv"
+    os.utime(conv / key(1), (0, 0))
+    setup.containers.broken = True
+    await setup.runtime.start(key(2), "n1", {}, Limits(1, 1.0, 1))
+    setup.runtime.volume_keys.add(key(3))
+    (conv / key(4)).mkdir()
+    await setup.pool.sweep()
+    assert set(setup.runtime.containers) == {key(1)}, "an untracked container is removed"
+    assert setup.runtime.volume_keys == {key(1)}, "a volume without a run directory is dropped"
+    assert not (conv / key(4)).exists(), "a run directory without a volume is removed"
+    assert (conv / key(1)).stat().st_mtime > 0, "a running conversation is touched"
+
+
+async def test_retention_deletes_conversations_unused_for_keep_days(setup: Setup) -> None:
+    await setup.client.get(events(1))
+    day = 86400
+    for n, age in ((1, 40 * day), (2, 31 * day), (3, 29 * day)):
+        setup.runtime.volume_keys.add(key(n))
+        for directory in (setup.root / "run" / "conv", setup.root / "checkpoints"):
+            (directory / key(n)).mkdir(exist_ok=True)
+            os.utime(directory / key(n), (setup.clock.now - age, setup.clock.now - age))
+    await setup.pool.retain()
+    assert setup.runtime.volume_keys == {key(1), key(3)}, "running and recent ones stay"
+    for directory in (setup.root / "run" / "conv", setup.root / "checkpoints"):
+        assert {p.name for p in directory.iterdir()} == {key(1), key(3)}
+
+
+def test_the_pool_secret_is_made_once_and_tokens_are_scoped(root: Path) -> None:
+    path = root / "pool" / "secret"
+    secret = load_secret(path)
+    assert len(secret) == 32 and load_secret(path) == secret
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    tokens = {
+        derive(secret, "harness", KEY, "n1"),
+        derive(secret, "pool", KEY, "n1"),
+        derive(secret, "harness", key(2), "n1"),
+        derive(secret, "harness", KEY, "n2"),
+    }
+    assert len(tokens) == 4, "purpose, key and nonce each change the token"
+
+
+class _Socket(type(Path())):  # pyright: ignore[reportUntypedBaseClass]
+    """A Docker socket path whose group is `gid`."""
+
+    gid = 0
+
+    def stat(self, **_: bool) -> os.stat_result:  # pyright: ignore[reportIncompatibleMethodOverride]
+        return os.stat_result((0o140660, 1, 1, 1, 0, self.gid, 0, 0, 0, 0))
+
+
+def test_the_manager_keeps_the_docker_sockets_group_unless_it_is_root() -> None:
+    socket = _Socket("/var/run/docker.sock")
+    socket.gid = 998
+    assert socket_groups(socket) == [998] and socket_groups(None) == []
+    socket.gid = 0
+    with pytest.raises(RuntimeError, match="group 0"):
+        socket_groups(socket)
+
+
+def test_pool_settings_come_from_the_environment() -> None:
+    config = PoolConfig.from_env(
+        {
+            "HARNESS_POOL_MAX_RUNNING": "8",
+            "HARNESS_POOL_CPUS": "0.5",
+            "HARNESS_POOL_EGRESS_ALLOW": "models.internal:8443",
+        }
+    )
+    assert (config.max_running, config.cpus, config.idle_s) == (8, 0.5, 900)
+    assert config.egress_allow == {("models.internal", 8443)}
+    bad_settings = (
+        {"HARNESS_POOL_PIDS": "1.5"},
+        {"HARNESS_POOL_IDLE_S": "-1"},
+        {"HARNESS_POOL_EGRESS_ALLOW": "no-port"},
+    )
+    for bad in bad_settings:
+        with pytest.raises(RuntimeError):
+            PoolConfig.from_env(bad)

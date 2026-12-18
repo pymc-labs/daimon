@@ -4,14 +4,12 @@
 from __future__ import annotations
 
 import statistics
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import datetime
 from typing import Final
 
-from daimon.core.config import load_billing_settings
 from daimon.core.evals.format import Arm, Case, Estimate, EstimateLine, JudgeConfig, LiveArm
 from daimon.core.pricing import side_call_rates
-from daimon.core.selfhosted_usage import selfhosted_prices
 
 AGENT_TOKENS: Final = (60_000, 3_000)
 """Input and output tokens of one item's turns when nothing better is known."""
@@ -41,12 +39,13 @@ def call_usd(model: str | None, tokens: tuple[int, int]) -> float:
     return (tokens[0] * rates.input + tokens[1] * rates.output) / 1_000_000
 
 
-def priced(live: LiveArm) -> bool:
-    """Whether Daimon knows the arm's model's price, so a cap can hold its spend."""
+def priced(live: LiveArm, harness: Collection[str] = ()) -> bool:
+    """Whether Daimon knows the arm's model's price, so a cap can hold its spend. A harness
+    arm's model is priced when it is in `harness` (see `runner.harness.harness_price`)."""
     if live.backend == PROBE:
         return True
     if live.backend == "harness":
-        return ("selfhosted", live.model) in selfhosted_prices(load_billing_settings().selfhosted)
+        return live.model in harness
     try:
         side_call_rates(live.model)
     except KeyError:

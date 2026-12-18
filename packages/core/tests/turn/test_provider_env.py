@@ -106,3 +106,52 @@ def test_a_changed_keys_file_replaces_an_openai_session() -> None:
     assert not isinstance(binding_decision(facts, facts), ReplaceSession)
     changed = binding_decision(facts, replace(facts, env_sha256="new"))
     assert isinstance(changed, ReplaceSession)
+
+
+def sh_request(*, thread: str = "th") -> Any:
+    built = request(thread=thread)
+    built.tenant_id = TENANT
+    built.admission.agent = SimpleNamespace(id="agent-1")
+    built.deps = SimpleNamespace(settings=object(), sessionmaker=Sessions)
+    return built
+
+
+@pytest.mark.asyncio
+async def test_a_selfhosted_reply_carries_only_its_agents_keys_in_its_own_tenant(
+    monkeypatch,
+) -> None:
+    from daimon.core.ma_identity import derive_agent_uuid
+    from daimon.core.turn.selfhosted_host import _keys_file  # pyright: ignore[reportPrivateUsage]
+
+    asked: list[tuple[uuid.UUID, uuid.UUID]] = []
+
+    async def listed(_session, *, tenant_id, agent_id):
+        asked.append((tenant_id, agent_id))
+        return [row("API_KEY", "s3cret")]
+
+    monkeypatch.setattr(provider_env, "list_agent_files", listed)
+    monkeypatch.setattr(snapshot, "deployment_on_everywhere", lambda _s, _k, _p: True)
+    text = await _keys_file(sh_request())
+    assert text == "API_KEY=s3cret\n"
+    assert asked == [(TENANT, derive_agent_uuid(tenant_id=TENANT, ma_agent_id="agent-1"))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["feature_off", "self_helper", "env_file_off", "no_keys", "huge"])
+async def test_a_selfhosted_reply_carries_no_keys_where_openai_carries_none(
+    monkeypatch, case
+) -> None:
+    from daimon.core.turn.selfhosted_host import _keys_file  # pyright: ignore[reportPrivateUsage]
+
+    big = "x" * (64 * 1024)
+
+    async def listed(_session, *, tenant_id, agent_id):
+        return [] if case == "no_keys" else [row("API_KEY", big if case == "huge" else "s3cret")]
+
+    monkeypatch.setattr(provider_env, "list_agent_files", listed)
+    monkeypatch.setattr(
+        snapshot, "deployment_on_everywhere", lambda _s, _k, _p: case != "feature_off"
+    )
+    built = sh_request(thread=self_helper_thread_key("th", "a") if case == "self_helper" else "th")
+    built.admission.toolset.env_file = case != "env_file_off"
+    assert await _keys_file(built) is None

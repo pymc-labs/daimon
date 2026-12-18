@@ -21,7 +21,6 @@ from daimon.core.pricing import (
     uncached_input_tokens,
     unreported_cache_writes,
     usage_tokens,
-    web_search_cost,
 )
 from daimon.core.stores import (
     accounting_outbox,
@@ -159,6 +158,8 @@ async def apply_usage_outbox(
     actual: Decimal | None = None
     settled = Decimal(0)
     exact_amount: Decimal | None = None
+    # A host-admitted tariff lives only in its receipt: the row keeps what it settled at.
+    settled_usd: Decimal | None = None
     searches = usage_events.SearchTally()
     first_exact_settlement = False
     if (
@@ -191,11 +192,19 @@ async def apply_usage_outbox(
             await mux_state.close_superseded_outbox(session, row)
         assert provider_price is not None
         searches = await _search_tally(session, observation, provider_price)
-        search_usd = web_search_cost(observation, provider_price, searches.paid)
-        assert search_usd is not None
+        # Priced whole: a reported cost already includes the searches it caps.
+        billed = provider_cost_of(
+            observation,
+            provider_price,
+            infrastructure_usd=infrastructure_usd,
+            paid_web_searches=searches.paid,
+        )
+        assert billed is not None
+        if provider_price.admitted_on is not None:
+            settled_usd = billed
         with localcontext() as context:
             context.prec = 80
-            exact_amount = ((actual + search_usd) * markup).quantize(Decimal("0.000001")) - settled
+            exact_amount = (billed * markup).quantize(Decimal("0.000001")) - settled
     if observation.covers:
         return True
     if observation.model is None:
@@ -223,6 +232,7 @@ async def apply_usage_outbox(
         searches=searches,
         workflow_run_id=work[0] if work else None,
         workflow_step_id=work[1] if work else None,
+        settled_usd=settled_usd,
     )
     amount = (
         exact_amount

@@ -134,10 +134,12 @@ the server's own read-only and destructive hints decide instead.
 A rule on a publish tool makes it ask in every channel and refuse in routines,
 even where the rule does not name the channel.
 
-> **Warning:** OpenAI, Gemini and self-hosted agents cannot ask first on
-> Daimon's tools. Their turn is refused when the agent has an `ask` rule or a
-> channel-scoped `deny` on one. Agent-wide `deny` rules still work.
-> The operator log records `turn.backend_unsupported`.
+> **Warning:** OpenAI and Gemini agents cannot ask first on Daimon's tools.
+> Their turn is refused when the agent has an `ask` rule or a channel-scoped
+> `deny` on one. Agent-wide `deny` rules still work. The operator log records
+> `turn.backend_unsupported`. A self-hosted agent's harness pauses those calls
+> for Daimon to decide, as a Claude agent's session does: an `ask` waits for the
+> Approve card and a `deny` refuses.
 
 ## Approval overrides
 

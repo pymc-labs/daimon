@@ -186,6 +186,25 @@ def test_effort_on_a_model_without_one_is_refused_unless_carried() -> None:
     ), "a level chosen on a model without one is refused at save"
 
 
+def test_a_selfhosted_models_own_efforts_decide_the_effort() -> None:
+    """The catalog entry's levels, not the provider's, say what saves, and a carried level is
+    dropped where the entry lists none."""
+    base = _config(
+        model=ModelChoice(id="gw/a", backend="selfhosted", speed="standard", effort="high")
+    )
+    moved = _on(base, id="gw/b")
+    changes = agent_changes.diff_config(base, moved)
+    assert agent_changes.unsupported(changes, a=base, b=moved, offered=()) is None, (
+        "carried: dropped"
+    )
+    assert agent_changes._stated_effort(base, moved, ()) is None, "nothing stated"
+    picked = _on(moved, effort="low")
+    picks = agent_changes.diff_config(moved, picked)
+    assert agent_changes.unsupported(picks, a=moved, b=picked, offered=()) is not None, "refused"
+    assert agent_changes.unsupported(picks, a=moved, b=picked, offered=("low",)) is None
+    assert agent_changes._stated_effort(moved, picked, ("low",)) == "low"
+
+
 def test_patch_for_writes_only_what_changed() -> None:
     agent = ma_agent(
         id="ag_x",

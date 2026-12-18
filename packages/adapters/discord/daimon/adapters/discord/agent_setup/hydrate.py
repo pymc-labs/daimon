@@ -460,13 +460,14 @@ async def load_details_for(
                 background_sessionmaker=runtime.sessionmaker,
             )
             state.avatar_urls[agent.name] = identity.avatar_url
-    state.model_picker = None
+    state.model_picker, state.model_query = None, ""
     if state.is_admin or agent.ma_agent_id in state.owned_agent_ids:
         state.model_picker = await read_picker(
             channel_backend.make_backend_service(
                 runtime.sessionmaker,
                 runtime.settings.turn,
                 capture_source=channel_backend.NO_CAPTURE,
+                deployment=runtime.settings,
             ),
             panel_edit_deps(
                 runtime.settings,

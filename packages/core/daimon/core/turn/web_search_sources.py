@@ -38,6 +38,17 @@ def claude_searches(tools: Sequence[Any], toolset: SessionToolset | None = None)
     return builtin_enabled(cast(Any, dumped), "web_search") is True
 
 
+def selfhosted_searches(*, asked: bool, unattended: bool) -> bool:
+    """Whether a self-hosted reply carries the gateway's web search.
+
+    The gateway runs it inside the model request, where nobody can pause or refuse it, so an
+    unattended reply, whose built-ins the entry point's policy may turn off, carries none.
+    `asked` is the agent's tools wanting it and its model listing it. The request and the
+    sources note both follow this.
+    """
+    return asked and not unattended
+
+
 def native_searches(spec: AgentSpec | None) -> bool:
     """Whether an OpenAI or Gemini agent spec offers search without asking first.
 

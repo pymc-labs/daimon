@@ -1,0 +1,639 @@
+"""Run the pool manager of the self-hosted harness against a real Docker Engine.
+
+CI's `harness-pool` job runs it from the repository root, with the harness image built as
+`$POOL_IMAGE` (default `daimon-harness:pool-test`) and the locked environment of the harness
+package:
+
+    uv run --no-sync python apps/harness/tests/pool_probe.py
+
+It starts the repository's own `harness` Compose service on a throwaway project. The only model
+provider is a scripted fake server on this machine, which the manager reaches as
+`host.docker.internal`; no key is real and nothing leaves the machine. Each phase prints what it
+checks and stops at the first failure with a message naming it, followed by the containers' logs.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import secrets
+import sys
+import tempfile
+import traceback
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, MutableMapping
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import httpx
+import uvicorn
+from mux.drivers.selfhosted.transport import sandbox_id
+from mux.testing.fake_model_server import FakeModelServer, call_tool, say
+from mux.testing.harness_conformance import (
+    CASES,
+    FakeProvider,
+    HarnessClient,
+    HarnessTarget,
+    format_report,
+    run_conformance,
+)
+from mux.testing.harness_conformance.target import CaseContext, text_of, tool_result
+
+ROOT = Path.cwd()
+PROJECT = "daimonpool"
+IMAGE = os.environ.get("POOL_IMAGE", "daimon-harness:pool-test")
+MANAGER = "http://127.0.0.1:8088"
+FAKE_HOST = "host.docker.internal"
+FAKE_PORT = 18090
+IDLE_S = 20  # idle removal, checked every 30 s
+TOKEN = secrets.token_hex(24)
+PROVIDER_KEY = "fake-provider-key"  # the fake never checks it
+# CHOWN, DAC_OVERRIDE, FOWNER, KILL, SETGID, SETUID: capability numbers 0, 1, 3, 5, 6, 7.
+CAPABILITIES = {"CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETGID", "SETUID"}
+CAPABILITY_MASK = 0xEB
+# The kit's MCP case serves on this machine's loopback, which a conversation cannot reach by design.
+NOT_IN_A_POOL = {"mcp_delivery"}
+MUST_RUN = {"models", "complete", "isolation", "restart_without_rerun", "complete_restart"}
+WORK = Path(tempfile.mkdtemp(prefix="pool-probe-"))
+
+OVERRIDE = f"""\
+services:
+  harness:
+    image: {IMAGE}
+    pull_policy: never
+    restart: "no"
+    extra_hosts:
+      - "{FAKE_HOST}:host-gateway"
+    ports:
+      - "127.0.0.1:8088:8088"
+    environment:
+      HARNESS_POOL_IDLE_S: ${{POOL_IDLE_S:-900}}
+      HARNESS_PROVIDERS_FILE: /etc/pool-probe/providers.json
+      FAKE_PROVIDER_KEY: {PROVIDER_KEY}
+    volumes:
+      - {WORK}/providers.json:/etc/pool-probe/providers.json:ro
+"""
+# Values the other services of the Compose file require to be set; none is used.
+COMPOSE_ENV = {
+    "DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY": TOKEN,
+    "HARNESS_POOL_EGRESS_ALLOW": f"{FAKE_HOST}:{FAKE_PORT}",
+    "POSTGRES_PASSWORD": "synthetic",
+    "DAIMON_MCP__JWT_SECRET": "synthetic",
+    "DAIMON_MCP__PUBLIC_URL": "https://daimon.invalid",
+}
+
+IDENTITY = r"""
+import json, os
+
+def status(pid):
+    fields = {}
+    with open(f"/proc/{pid}/status") as file:
+        for line in file:
+            name, _, value = line.partition(":")
+            fields[name] = value.split()
+    return fields
+
+service = {}
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        with open(f"/proc/{pid}/cmdline") as file:
+            argv = file.read().split("\0")[:-1]
+    except OSError:
+        continue
+    if argv[-3:] == ["-m", "daimon_harness", "pool"]:
+        service = status(pid)
+print(json.dumps({
+    "init": status(1)["Uid"],
+    "service": {k: service.get(k) for k in ("Uid", "Gid", "Groups", "CapEff", "CapPrm")},
+    "socket_gid": os.stat("/var/run/docker.sock").st_gid,
+}))
+"""
+
+# Raw requests to the loopback forwarder, as a tool process sends them; one line of JSON out.
+EGRESS = r"""
+import json, os, socket
+
+out = []
+for name, method, host, port in json.loads(os.environ["SPEC"]):
+    target = f"{host}:{port}"
+    first = f"CONNECT {target} HTTP/1.1" if method == "CONNECT" else f"GET http://{target}/ping HTTP/1.1"
+    with socket.create_connection(("127.0.0.1", 3128), timeout=20) as conn:
+        conn.sendall(f"{first}\r\nHost: {target}\r\nConnection: close\r\n\r\n".encode())
+        data = b""
+        while chunk := conn.recv(65536):
+            data += chunk
+    head, _, body = data.partition(b"\r\n\r\n")
+    out.append([name, int(head.split()[1]) if head else 0, body.decode(errors="replace")[:80]])
+print(json.dumps(out))
+"""
+
+
+class ProbeFailed(Exception):
+    """A check failed; the message says which and what was seen."""
+
+
+def need(condition: bool, message: str) -> None:
+    if not condition:
+        raise ProbeFailed(message)
+
+
+async def run(
+    *args: str,
+    stdin: str | None = None,
+    env: Mapping[str, str] | None = None,
+    check_exit: bool = True,
+    merge: bool = False,
+) -> str:
+    process = await asyncio.create_subprocess_exec(
+        *args,
+        stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT if merge else asyncio.subprocess.PIPE,
+        env={**os.environ, **(env or {})},
+    )
+    out, err = await asyncio.wait_for(
+        process.communicate(stdin.encode() if stdin is not None else None), 600
+    )
+    if check_exit and process.returncode:
+        raise ProbeFailed(
+            f"`{' '.join(args[:5])}` exited {process.returncode}: "
+            f"{(err or out).decode(errors='replace').strip()[-600:]}"
+        )
+    return out.decode(errors="replace")
+
+
+async def until(done: Callable[[], Awaitable[bool]], seconds: float, what: str) -> None:
+    try:
+        async with asyncio.timeout(seconds):
+            while not await done():
+                await asyncio.sleep(1)
+    except TimeoutError:
+        raise ProbeFailed(f"{what} (waited {seconds:.0f} s)") from None
+
+
+async def compose(*args: str, idle: int | None = None) -> str:
+    env = {**COMPOSE_ENV, "POOL_IDLE_S": str(idle if idle is not None else 900)}
+    return await run(
+        "docker", "compose", "-p", PROJECT, "-f", "docker-compose.yml",
+        "-f", str(WORK / "override.yml"), "--profile", "harness", *args,
+        env=env,
+    )  # fmt: skip
+
+
+async def containers(key: str | None = None, *, running: bool = False) -> list[str]:
+    """Ids of this project's conversation containers, of one conversation when `key` is given."""
+    filters = ["--filter", f"label=daimon.pool={PROJECT}"]
+    if key:
+        filters += ["--filter", f"label=daimon.pool.key={key}"]
+    listing = await run("docker", "ps", *([] if running else ["-a"]), "-q", "--no-trunc", *filters)
+    return sorted(listing.split())
+
+
+def container_name(key: str) -> str:
+    return f"{PROJECT}-conv-{key}"
+
+
+async def manager_id() -> str:
+    found = (
+        await run(
+            "docker",
+            "ps",
+            "-q",
+            "--no-trunc",
+            "--filter",
+            f"label=com.docker.compose.project={PROJECT}",
+            "--filter",
+            "label=com.docker.compose.service=harness",
+        )  # fmt: skip
+    ).split()
+    need(len(found) == 1, f"expected one running harness service, found {len(found)}")
+    return found[0]
+
+
+async def start_manager(idle: int | None = None) -> None:
+    """Start the Compose service and wait until the manager answers."""
+    await compose("up", "-d", "--no-build", "harness", idle=idle)
+
+    async def ready() -> bool:
+        exited = await run(
+            "docker", "ps", "-a", "-q", "--filter", f"label=com.docker.compose.project={PROJECT}",
+            "--filter", "label=com.docker.compose.service=harness", "--filter", "status=exited",
+        )  # fmt: skip
+        need(not exited.strip(), "the manager exited at start-up; its log follows")
+        try:
+            async with httpx.AsyncClient(timeout=3) as http:
+                return (await http.get(f"{MANAGER}/readiness")).status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    await until(ready, 120, "the manager did not answer /readiness; its log follows")
+
+
+async def diagnose() -> None:
+    for label in (f"com.docker.compose.project={PROJECT}", f"daimon.pool={PROJECT}"):
+        names = await run(
+            "docker", "ps", "-a", "--format", "{{.Names}}", "--filter", f"label={label}",
+            check_exit=False,
+        )  # fmt: skip
+        for name in names.split():
+            print(f"--- docker logs {name}", flush=True)
+            print(await run("docker", "logs", "--tail", "150", name, check_exit=False, merge=True))
+
+
+class SessionTransport(httpx.AsyncBaseTransport):
+    """Adds the `session_id` query the pool routes by, as Daimon's driver does on every call."""
+
+    def __init__(self, default: str) -> None:
+        self.default = default
+        self.turns: dict[str, str] = {}
+        self.inner = httpx.AsyncHTTPTransport()
+
+    def session_of(self, request: httpx.Request) -> str | None:
+        parts = request.url.path.strip("/").split("/")
+        if parts[:2] == ["v0", "sessions"] and len(parts) > 2:
+            return parts[2]
+        if parts == ["v0", "turns"] and request.method == "POST":
+            try:
+                body = json.loads(request.content)
+            except ValueError:
+                return self.default
+            session = body.get("session_id", self.default)
+            self.turns[str(body.get("turn_id"))] = session
+            return session
+        if parts[:2] == ["v0", "turns"] and len(parts) > 2:
+            return self.turns.get(parts[2], self.default)
+        return None  # health, models and completions belong to the manager
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if (session := self.session_of(request)) is not None:
+            request.url = request.url.copy_merge_params({"session_id": session})
+        return await self.inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self.inner.aclose()
+
+
+class Listing:
+    """The fake model server, plus the model list a discovering provider reads and a `/ping`."""
+
+    def __init__(self, fake: FakeModelServer) -> None:
+        self.fake = fake
+
+    async def __call__(
+        self,
+        scope: MutableMapping[str, Any],
+        receive: Callable[..., Any],
+        send: Callable[..., Any],
+    ) -> None:
+        if scope["type"] == "http" and scope["method"] == "GET":
+            body = None
+            if scope["path"].endswith("/models"):
+                body = json.dumps({"data": [{"id": "fake-model"}]}).encode()
+            elif scope["path"] == "/ping":
+                body = b"pong"
+            if body is not None:
+                # A stated length, not chunks: the probe's raw socket client reads the body as is.
+                length = [(b"content-length", str(len(body)).encode())]
+                head = {"type": "http.response.start", "status": 200, "headers": length}
+                await send(head)
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self.fake(scope, receive, send)
+
+
+@asynccontextmanager
+async def serve_fake(app: Listing) -> AsyncIterator[None]:
+    """Serve on every interface: the manager's container reaches it through the host gateway."""
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="0.0.0.0", port=FAKE_PORT, log_level="error", lifespan="on")
+    )
+    task = asyncio.create_task(server.serve())
+    try:
+        async with asyncio.timeout(15):
+            while not server.started:
+                if task.done():
+                    await task
+                await asyncio.sleep(0.05)
+        yield
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(task, 20)
+
+
+def providers() -> tuple[FakeProvider, ...]:
+    return (
+        FakeProvider(
+            "fake-chat",
+            routing={"fast": {"x_route": {"order": ["fast"]}}},
+            web_search_tool={"type": "fake_web_search"},
+        ),
+        FakeProvider("fake-chat-free", price="free"),
+    )
+
+
+def write_files() -> None:
+    entries = [
+        {
+            "id": provider.id,
+            "api": "chat_completions",
+            "base_url": f"http://{FAKE_HOST}:{FAKE_PORT}/v1",
+            "key_env": "FAKE_PROVIDER_KEY",
+            "auth": "bearer",
+            "price": provider.price,
+            "defaults": {"supports": ["effort"]},
+            "routing": {name: dict(part) for name, part in provider.routing.items()},
+            "web_search_tool": dict(provider.web_search_tool) if provider.web_search_tool else None,
+        }
+        for provider in providers()
+    ]
+    (WORK / "providers.json").write_text(json.dumps({"default": "fake-chat", "provider": entries}))
+    (WORK / "override.yml").write_text(OVERRIDE)
+
+
+def make_target(fake: FakeModelServer, session: str, **options: Any) -> HarnessTarget:
+    return HarnessTarget(
+        base_url=MANAGER,
+        token=TOKEN,
+        model=fake,
+        session_id=session,
+        timeout_s=90,  # a request that starts a container waits for it
+        http_transport=SessionTransport(session),
+        **options,
+    )
+
+
+@asynccontextmanager
+async def conversation(
+    fake: FakeModelServer, name: str, session: str
+) -> AsyncIterator[CaseContext]:
+    target = make_target(fake, session)
+    client = HarnessClient(MANAGER, TOKEN, timeout_s=90, transport=target.http_transport)
+    try:
+        yield CaseContext(target, client, name)
+    finally:
+        await client.aclose()
+
+
+async def identity() -> None:
+    """The manager started as root and now runs as its service identity, with no capability."""
+    found = json.loads(
+        await run("docker", "exec", "-i", await manager_id(), "python", "-", stdin=IDENTITY)
+    )
+    service = found["service"]
+    need(found["init"][0] == "0", f"the manager's container did not start as root: {found['init']}")
+    need(service["Uid"] == ["10000"] * 4, f"the manager runs as uid {service['Uid']}, not 10000")
+    need(service["Gid"] == ["10000"] * 4, f"the manager runs as gid {service['Gid']}, not 10000")
+    socket_group = str(found["socket_gid"])
+    need(socket_group != "0", "the Docker socket belongs to group 0, which the manager refuses")
+    need(
+        service["Groups"] == [socket_group],
+        f"the manager's groups are {service['Groups']}, not the Docker socket's {socket_group}",
+    )
+    need(
+        {service["CapEff"][0], service["CapPrm"][0]} == {"0000000000000000"},
+        f"the manager kept capabilities: {service['CapEff']} {service['CapPrm']}",
+    )
+
+
+async def lifecycle(fake: FakeModelServer) -> str:
+    """A container is created on demand, routed to, removed when idle and resumed with its files."""
+    session = f"pool-{uuid4().hex[:10]}"
+    key = sandbox_id(session)
+    marker = f"POOL-{uuid4().hex[:8]}"
+    async with conversation(fake, "lifecycle", session) as ctx:
+        health = await ctx.client.request("GET", f"/v0/healthz?session_id={session}")
+        need(health.status_code == 200, f"healthz of a new session answered {health.status_code}")
+        need(not await containers(key), "asking for a new session's health started a container")
+
+        write = {"command": f"echo {marker} > pool-marker.txt"}
+        ctx.script(call_tool(ctx.tool("bash"), write, call_id="write"), say("written"))
+        first = await ctx.run_turn()
+        need(first.outcome == "completed", f"the first turn ended {first.outcome}")
+        started = await containers(key, running=True)
+        need(len(started) == 1, f"expected one running container after a turn, found {started}")
+
+        async def removed() -> bool:
+            return not await containers(key)
+
+        await until(removed, 150, f"the idle container was not removed (idle limit {IDLE_S} s)")
+        volumes = (
+            await run("docker", "volume", "ls", "-q", "--filter", f"label=daimon.pool.key={key}")
+        ).split()
+        need(volumes == [f"{PROJECT}_conv_{key}"], f"the conversation's volume is gone: {volumes}")
+
+        ctx.script(
+            call_tool(ctx.tool("bash"), {"command": "cat pool-marker.txt"}, call_id="read"),
+            say("read"),
+        )
+        second = await ctx.run_turn()
+        need(second.outcome == "completed", f"the resumed turn ended {second.outcome}")
+        shown = text_of(tool_result(second.events, "read").data["output"])
+        need(marker in shown, f"the resumed conversation lost its file: {shown}")
+        resumed = await containers(key, running=True)
+        need(len(resumed) == 1 and resumed != started, "a resume did not start a fresh container")
+    return key
+
+
+def fields_of(text: str) -> dict[str, str]:
+    return {
+        name: value.strip()
+        for name, _, value in (line.partition(":") for line in text.splitlines())
+    }
+
+
+async def confinement(key: str) -> None:
+    """No added capability, no new privileges, no network but loopback."""
+    name = container_name(key)
+    status = fields_of(await run("docker", "exec", name, "cat", "/proc/1/status"))
+    need(status["NoNewPrivs"] == "1", f"NoNewPrivs is {status['NoNewPrivs']}, not 1")
+    for field in ("CapBnd", "CapEff"):
+        held = int(status[field], 16)
+        need(
+            held == CAPABILITY_MASK,
+            f"{field} is 0x{held:x}, not the six capabilities 0x{CAPABILITY_MASK:x}",
+        )
+    host = json.loads(await run("docker", "inspect", "-f", "{{json .HostConfig}}", name))
+    need(host["NetworkMode"] == "none", f"NetworkMode is {host['NetworkMode']}")
+    need(host["Privileged"] is False, "the container is privileged")
+    need(host["CapDrop"] == ["ALL"], f"CapDrop is {host['CapDrop']}")
+    need(sorted(host["CapAdd"] or []) == sorted(CAPABILITIES), f"CapAdd is {host['CapAdd']}")
+    need(
+        "no-new-privileges:true" in (host["SecurityOpt"] or []),
+        f"SecurityOpt is {host['SecurityOpt']}",
+    )
+    need(
+        not host["PortBindings"] and not host["Devices"],
+        "the container publishes ports or has devices",
+    )
+    devices = (await run("docker", "exec", name, "cat", "/proc/net/dev")).splitlines()[2:]
+    names = [line.partition(":")[0].strip() for line in devices]
+    need(names == ["lo"], f"the container has network interfaces {names}")
+
+
+async def egress(key: str) -> None:
+    """The proxy refuses private, metadata and other-port destinations; an allowlisted one answers."""
+    fake = (FAKE_HOST, FAKE_PORT)
+    spec = [
+        ("metadata", "GET", "169.254.169.254", 80),
+        ("metadata connect", "CONNECT", "169.254.169.254", 443),
+        ("private 10/8", "GET", "10.0.0.1", 80),
+        ("private 172.16/12 connect", "CONNECT", "172.16.0.1", 443),
+        ("loopback", "GET", "127.0.0.1", 80),
+        ("host gateway on port 80", "GET", FAKE_HOST, 80),
+        ("public name, other port", "GET", "example.com", 8080),
+        ("public address, ssh port", "CONNECT", "1.1.1.1", 22),
+        ("allowlist is exact", "GET", FAKE_HOST, FAKE_PORT + 1),
+        ("allowlisted", "GET", *fake),
+    ]
+    out = json.loads(
+        await run(
+            "docker",
+            "exec",
+            "-i",
+            "-u",
+            "10001",
+            "-e",
+            f"SPEC={json.dumps(spec)}",
+            container_name(key),
+            "python",
+            "-",
+            stdin=EGRESS,
+        )  # fmt: skip
+    )
+    for name, status, body in out:
+        if name == "allowlisted":
+            need(
+                status == 200 and body == "pong", f"the allowlisted fake answered {status} {body!r}"
+            )
+        else:
+            need(status == 403, f"egress '{name}' answered {status} {body!r}, not 403")
+
+
+async def wait_for_turn(client: HarnessClient, session: str, turn_id: str, seconds: float) -> str:
+    """The turn's outcome, polling through a manager that is not up yet."""
+    seen = 0
+    last = "no answer"
+    try:
+        async with asyncio.timeout(seconds):
+            while True:
+                try:
+                    page = await client.events(session, seen)
+                except httpx.HTTPError as exc:
+                    last = f"{type(exc).__name__} {exc}"[:200]
+                    await asyncio.sleep(1)
+                    continue
+                for event in page.events:
+                    seen = max(seen, event.seq)
+                    if event.turn_id == turn_id and event.type == "turn_ended":
+                        return str(event.data["outcome"])
+                await asyncio.sleep(0.5)
+    except TimeoutError:
+        raise ProbeFailed(
+            f"the turn did not end after the manager was killed; last error: {last}"
+        ) from None
+
+
+async def recovery(fake: FakeModelServer) -> None:
+    """A manager killed in the middle of a reply is replaced and the reply finishes."""
+    session = f"pool-{uuid4().hex[:10]}"
+    key = sandbox_id(session)
+    async with conversation(fake, "recovery", session) as ctx:
+        slow = {"command": "sleep 25; echo slept"}
+        ctx.script(call_tool(ctx.tool("bash"), slow, call_id="slow"), say("recovered"))
+        request = ctx.turn_request()
+        await ctx.start(request)
+        await ctx.client.wait_event(session, request.turn_id, "tool_use")
+        before = await containers(key, running=True)
+        need(len(before) == 1, f"expected one running container mid-reply, found {before}")
+        await compose("kill", "harness", idle=IDLE_S)
+        need(
+            await containers(key, running=True) == before,
+            "killing the manager stopped the container",
+        )
+        await start_manager(IDLE_S)
+        need(
+            await containers(key, running=True) == before,
+            "the new manager did not adopt the container",
+        )
+        outcome = await wait_for_turn(ctx.client, session, request.turn_id, 180)
+        need(outcome == "completed", f"the reply ended {outcome} after the manager was replaced")
+        need(
+            len(ctx.model_requests()) == 2,
+            f"the model got {len(ctx.model_requests())} requests, not 2",
+        )
+
+
+async def restart_everything() -> None:
+    """The kit's restart hook: the manager and every conversation container die at once."""
+    found = (await run("docker", "ps", "-q", "--filter", f"label=daimon.pool={PROJECT}")).split()
+    await compose("kill", "harness")
+    if found:
+        await run("docker", "kill", *found)
+    await start_manager()
+
+
+async def conformance(fake: FakeModelServer) -> None:
+    session = f"pool-{uuid4().hex[:10]}"
+
+    async def restart() -> str | None:
+        await restart_everything()
+        return None
+
+    target = make_target(fake, session, restart=restart, providers=providers(), multi_session=True)
+    only = [case.name for case in CASES if case.name not in NOT_IN_A_POOL]
+    results = await run_conformance(target, only=only)
+    print(format_report(results), flush=True)
+    failed = [f"{r.name}: {r.detail}" for r in results if r.status == "fail"]
+    need(not failed, "conformance cases failed:\n" + "\n".join(failed))
+    skipped = MUST_RUN - {r.name for r in results if r.status == "pass"}
+    need(not skipped, f"cases that must run did not pass: {sorted(skipped)}")
+
+
+async def phase(name: str, work: Awaitable[Any]) -> Any:
+    print(f"==> {name}", flush=True)
+    result = await work
+    print("    ok", flush=True)
+    return result
+
+
+async def main() -> int:
+    need((ROOT / "docker-compose.yml").is_file(), "run from the repository root")
+    write_files()
+    fake = FakeModelServer()
+    try:
+        async with serve_fake(Listing(fake)):
+            await phase("the manager starts", start_manager(IDLE_S))
+            await phase("the manager drops root", identity())
+            key = await phase(
+                "a conversation container is created, routed to, removed when idle and resumed",
+                lifecycle(fake),
+            )
+            await phase("a conversation is confined", confinement(key))
+            await phase(
+                "the egress proxy refuses what it must and reaches the allowlist", egress(key)
+            )
+            await phase(
+                "a manager killed mid-reply is replaced and the reply finishes", recovery(fake)
+            )
+
+            async def stop_removes() -> None:
+                await compose("stop", "-t", "60", "harness")
+                left = await containers()
+                need(not left, f"stopping the manager left conversation containers: {left}")
+                await start_manager()
+
+            await phase("a manager stop removes every conversation container", stop_removes())
+            await phase("the conformance kit passes against the manager", conformance(fake))
+    except (ProbeFailed, AssertionError, OSError, httpx.HTTPError) as exc:
+        traceback.print_exc()
+        print(f"\nFAILED: {exc}\n", flush=True)
+        await diagnose()
+        return 1
+    print("all phases passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

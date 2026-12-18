@@ -4499,14 +4499,16 @@ async def test_fire_has_no_sandbox_file_outputs_from_real_headless_turn(
 
 
 @pytest.mark.parametrize("at_destination", [False, True], ids=["origin", "destination"])
-async def test_selfhosted_routine_refuses_before_any_anthropic_access(
+async def test_selfhosted_routine_runs_as_a_provider_turn_without_anthropic(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     at_destination: bool,
 ) -> None:
+    """The destination's backend decides, as for OpenAI or Gemini (`admit_place`)."""
     from typing import cast
 
+    from daimon.core.anthropic_guard import without_anthropic
     from daimon.core.channel_backend import channel_ref, set_channel_backend
     from mux.contracts.config import BackendConfig
 
@@ -4535,30 +4537,72 @@ async def test_selfhosted_routine_refuses_before_any_anthropic_access(
         destination_id="dest",
     )
     await db_session.commit()
+    ran = await _fake_provider_routine(monkeypatch, db_session, tenant.id, "sh_agent_test")
     fire = await _build_fire(
         client=cast(AsyncAnthropic, NoAnthropic()),
         sm=db_session_factory,
         settings=_make_test_settings(monkeypatch),
         deployment_default=DeploymentDefault(),
         resolver_cache=new_resolver_cache(),
+        dm_turn_deps=cast("Any", SimpleNamespace()),
     )
-    await fire(row)
+    with without_anthropic():
+        await fire(row)
     after = await get_routine(db_session, row.id, tenant_id=tenant.id)
     assert after is not None
-    assert after.last_error == "selfhosted_routines_unsupported"
+    assert after.last_error is None and ran == ["test"], "the fire runs on the harness"
+
+
+async def _fake_provider_routine(
+    monkeypatch: pytest.MonkeyPatch, db_session: AsyncSession, tenant_id: uuid.UUID, agent_id: str
+) -> list[str]:
+    """A funded tenant whose provider routine admission and turn are faked; returns the
+    routines it admitted."""
+    from daimon.core.provider_routine import ProviderRoutineRun
+    from daimon.core.turn.state import TurnState
+
+    await tenant_ledger.insert_entry(
+        db_session,
+        tenant_id=tenant_id,
+        delta_usd=Decimal("10.00"),
+        reason="trial_credit",
+        idempotency_key=f"trial:{tenant_id}",
+    )
+    await db_session.commit()
+    admitted: list[str] = []
+
+    async def fake_admit(deps: object, routine: RoutineRow, **kwargs: object) -> object:
+        admitted.append(routine.agent_name)
+        return SimpleNamespace(agent=SimpleNamespace(id=agent_id, name="test", metadata={}))
+
+    async def fake_run(deps: object, admission: object, **kwargs: object) -> ProviderRoutineRun:
+        return ProviderRoutineRun("Weekly summary: all green.", TurnState(content=[]))
+
+    monkeypatch.setattr("daimon.adapters.scheduler.main.admit_provider_routine", fake_admit)
+    monkeypatch.setattr("daimon.adapters.scheduler.main.run_provider_routine", fake_run)
+    return admitted
+
+
+_NATIVE = {
+    "gemini": ("gemini.inline_reuse", "gemini-3.8-flash"),
+    "selfhosted": ("selfhosted.loop", "gpt-6-luna"),
+}
 
 
 @pytest.mark.parametrize("quiet", [False, True])
 @pytest.mark.parametrize("pinned", ["channel", "agent"])
+@pytest.mark.parametrize("backend", ["gemini", "selfhosted"])
 async def test_routine_on_a_gemini_channel_or_agent_runs_on_gemini_not_claude(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    backend: Literal["gemini", "selfhosted"],
     pinned: str,
     quiet: bool,
 ) -> None:
-    """A routine whose channel or agent is on Gemini runs as an unattended provider turn,
-    with no Anthropic access, and its reply is delivered (or kept quiet) as on Claude."""
+    """A routine whose channel or agent is on Gemini or a self-hosted harness runs as an
+    unattended provider turn, with no Anthropic access, and its reply is delivered (or kept
+    quiet) as on Claude."""
     from typing import cast
 
     from daimon.core.anthropic_guard import without_anthropic
@@ -4579,13 +4623,12 @@ async def test_routine_on_a_gemini_channel_or_agent_runs_on_gemini_not_claude(
         reason="trial_credit",
         idempotency_key=f"trial:{tenant.id}",
     )
+    profile, model = _NATIVE[backend]
     if pinned == "channel":
         await set_channel_backend(
             db_session,
             channel_ref(tenant.id, tenant.platform, "4200"),
-            BackendConfig(
-                backend="gemini", profile="gemini.inline_reuse", model="gemini-3.8-flash"
-            ),
+            BackendConfig(backend=backend, profile=profile, model=model),
         )
     else:
         await record_born_backend(
@@ -4593,8 +4636,8 @@ async def test_routine_on_a_gemini_channel_or_agent_runs_on_gemini_not_claude(
             tenant_id=tenant.id,
             record_id="agt_native",
             agent_name="test",
-            provider="gemini",
-            model="gemini-3.8-flash",
+            provider=backend,
+            model=model,
         )
     row = await create_routine(
         db_session,
@@ -4719,24 +4762,24 @@ async def test_thread_routine_checks_parent_and_retained_backend_before_anthropi
         destination_id=destination,
     )
     await db_session.commit()
+    ran = await _fake_provider_routine(monkeypatch, db_session, tenant.id, "agt_saved")
     fire = await _build_fire(
         client=cast(AsyncAnthropic, NoAnthropic()),
         sm=db_session_factory,
         settings=_make_test_settings(monkeypatch),
         deployment_default=DeploymentDefault(),
         resolver_cache=new_resolver_cache(),
+        dm_turn_deps=cast("Any", SimpleNamespace()),
     )
     with without_anthropic():
         await fire(row)
     after = await get_routine(db_session, row.id, tenant_id=tenant.id)
     assert after is not None
-    expected = (
-        "routine_destination_parent_unknown"
-        if platform == "discord" and backend_case == "legacy"
-        else "selfhosted_routines_unsupported"
-    )
-    assert after.last_error == expected
-    assert after.last_result_tail is None
+    if platform == "discord" and backend_case == "legacy":
+        assert after.last_error == "routine_destination_parent_unknown"
+        assert after.last_result_tail is None and ran == []
+    else:
+        assert after.last_error is None and ran == ["test"], "it runs on the harness"
 
 
 async def _role_gated_fire(

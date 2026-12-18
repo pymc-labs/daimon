@@ -74,7 +74,8 @@ async def independent_wake_provider_context() -> AsyncIterator[None]:
     """Start a host-owned queued wake outside the draining turn's provider context.
 
     The dispatcher must immediately resolve the wake's own backend guard.
-    Ordinary nested work and MCP calls must keep inheriting their prohibition.
+    Ordinary nested work and MCP calls keep inheriting their prohibition;
+    the helper roster lookup is the one exception.
     This changes only provider context, never the caller's thread lock.
     """
     token = _disabled.set(False)

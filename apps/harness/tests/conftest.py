@@ -43,6 +43,9 @@ class FakeModelAdapter:
                     "reasoning_tokens": 1,
                 },
             )
+        if mode == "worker":
+            await context.emit("thread_started", {"thread_id": "w1", "title": "helper"})
+            await context.emit("thread_ended", {"thread_id": "w1", "outcome": "completed"})
         self.started.set()
         if mode == "wait":
             await asyncio.Event().wait()
@@ -75,9 +78,9 @@ class FakeModelAdapter:
 
 @asynccontextmanager
 async def serve_harness[M: ModelAdapter](
-    home: Path, model: M
+    home: Path, model: M, models_client: httpx.AsyncClient | None = None
 ) -> AsyncIterator[tuple[httpx.AsyncClient, M, Path]]:
-    app = create_app(home=home, token="test-token", adapter=model)
+    app = create_app(home=home, token="test-token", adapter=model, models_client=models_client)
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     port = listener.getsockname()[1]
@@ -133,4 +136,16 @@ def fake_harness_mode(monkeypatch: pytest.MonkeyPatch) -> None:
 def clear_live_probe_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     # Probe tests opt in explicitly after this fixture runs.
     for name in ("HARNESS_LIVE_PROBE", "HARNESS_RUNTIME_MODE", "OPENAI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def clear_provider_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (
+        "OPENROUTER_API_KEY",
+        "AZURE_OPENAI_ENDPOINT",
+        "HARNESS_PROVIDERS_FILE",
+        "HARNESS_DEFAULT_PROVIDER",
+        "HARNESS_MODELS_TTL_S",
+    ):
         monkeypatch.delenv(name, raising=False)

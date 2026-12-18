@@ -21,6 +21,7 @@ from aiohttp import web
 from pydantic import JsonValue
 
 from .errors import HarnessError
+from .providers import upstream_model
 from .runtime import TurnContext
 
 
@@ -226,7 +227,7 @@ class ResponsesRelay:
         # Only these Responses fields cross the provider boundary. Never forward
         # Codex metadata, cache identifiers, storage, background or tier options.
         body: dict[str, JsonValue] = {
-            "model": self.context.request.model,
+            "model": upstream_model(self.context.request.model),
             "input": cast(
                 list[JsonValue],
                 [

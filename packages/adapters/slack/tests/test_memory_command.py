@@ -7,10 +7,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from daimon.adapters.slack.memory import handle_memory_command
 from daimon.adapters.slack.runtime import SlackRuntime
+from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.scope import DeploymentDefault
 from daimon.core.stores.agent_memory_stores import insert_memory_store
-from daimon.testing.factories import make_tenant
+from daimon.testing.factories import make_selfhosted_channel_memory, make_tenant
 from daimon.testing.slack_notices import shown_text
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
@@ -316,3 +317,28 @@ async def test_memory_for_a_member_when_slack_lookups_fail_on_the_channel_uses_t
     with patch("daimon.adapters.slack.memory.resolve_web_client", AsyncMock(return_value=web)):
         await handle_memory_command(runtime, _payload())
     assert "/wide.md" in web.chat_postEphemeral.call_args.kwargs["text"]
+
+
+async def test_memory_in_a_self_hosted_channel_shows_daimons_own_store(
+    db_session, db_session_factory
+) -> None:
+    """A channel whose turns run self-hosted shows the memory those turns keep."""
+    runtime, web = await _setup(db_session, db_session_factory, seed={"/claude.md": "other"})
+    tenant_id = derive_tenant_uuid(platform="slack", workspace_id=TEAM_ID)
+    agent = await find_agent_by_daimon_tag(
+        runtime.anthropic, tenant_id=tenant_id, name="daimon", records=db_session_factory
+    )
+    assert agent is not None, "the deployment default agent exists"
+    await make_selfhosted_channel_memory(
+        db_session,
+        tenant_id=tenant_id,
+        platform="slack",
+        channel_id="C1",
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
+        files={"/kept.md": "self-hosted"},
+    )
+    await db_session.commit()
+    with patch("daimon.adapters.slack.memory.resolve_web_client", AsyncMock(return_value=web)):
+        await handle_memory_command(runtime, _payload())
+    text = web.chat_postEphemeral.call_args.kwargs["text"]
+    assert "/kept.md" in text and "/claude.md" not in text, "Daimon's own store, not Anthropic's"

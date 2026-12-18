@@ -13,6 +13,11 @@ def test_a_lost_conversation_card_says_to_start_a_new_thread() -> None:
     assert "new thread" in card.help, "the card tells the person what to do"
 
 
+def test_a_model_that_left_the_list_card_says_to_pick_another() -> None:
+    card = refusal_for(AdmissionDenied(reason="backend_unsupported", cause="model_unavailable"))
+    assert "Pick another model" in card.help, "the card tells the person what to do"
+
+
 @pytest.mark.parametrize(
     ("reason", "provider"),
     [("provider_daily_ceiling_reached", "openai"), ("provider_daily_cap_reached", "gpt-6-astra")],

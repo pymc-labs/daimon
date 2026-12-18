@@ -9,6 +9,7 @@ import os
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import cache
 from pathlib import Path
 from types import CodeType
 from typing import TYPE_CHECKING, Annotated, Final, Literal, Protocol, Self, cast, get_type_hints
@@ -52,7 +53,7 @@ from mux.errors import InvalidConfig, MuxError, UnsupportedCapability
 from mux.profiles import (
     DAIMON_RECORD_PROVIDERS,
     PROFILES,
-    backend_selection,
+    backend_profile,
     get_profile,
     native_agent_tools,
 )
@@ -65,6 +66,7 @@ from mux.profiles.anthropic import (
 )
 from mux.profiles.gemini import INLINE_REUSE
 from mux.profiles.openai import PERSISTENT_WORKSPACE
+from mux.profiles.selfhosted import LOOP
 from mux.state.operations import request_digest
 from pydantic import (
     AfterValidator,
@@ -192,6 +194,16 @@ def tenant_deployments[Row: BaseModel](
         return ()
 
 
+@cache
+def _warn_selfhosted_rows() -> None:
+    """Once per process: self-hosted turns run from each tenant's setup now."""
+    log.warning(
+        "settings.selfhosted_runtime_rows_ignored",
+        hint="Self-hosted rows in the runtime file are ignored. Run `daimon selfhosted init` "
+        "for each tenant, then delete them.",
+    )
+
+
 def validate_configured_runtime_manifest() -> None:
     """Check an explicitly configured manifest's references, without constructing plans.
 
@@ -203,6 +215,8 @@ def validate_configured_runtime_manifest() -> None:
         rows = manifest_rows()
     except ManifestUnreadable:
         raise ProviderRuntimeConfigurationError("invalid_manifest") from None
+    if any(row.get("profile") == LOOP.profile_id for row in rows):
+        _warn_selfhosted_rows()
     for row in rows:
         reference = row.get("api_key_env")
         if isinstance(reference, str):
@@ -253,7 +267,7 @@ class SourceCapabilities(BaseModel):
 
     @model_validator(mode="after")
     def _unique(self) -> Self:
-        profile = get_profile(backend_selection(self.model.provider).profile)
+        profile = get_profile(backend_profile(self.model.provider))
         if (
             len({item.source.id for item in self.skills}) != len(self.skills)
             or len({item.target.id for item in self.skills}) != len(self.skills)
@@ -1274,7 +1288,7 @@ def _source_extension_obligation(
             model_id = native.model if isinstance(native.model, str) else native.model.id
             if model_id != native_target.model.id:
                 return ("source_definition",)
-            profile = get_profile(backend_selection(native_target.model.provider).profile)
+            profile = get_profile(backend_profile(native_target.model.provider))
             if any(
                 offered.namespace == extension.namespace and offered.version == extension.version
                 for offered in profile.extensions
@@ -1322,7 +1336,7 @@ def source_translations(source: BackendAgent, profile_id: str) -> tuple[Capabili
     if (
         spec is None
         or source.source is None
-        or profile_id == backend_selection(spec.model.provider).profile
+        or profile_id == backend_profile(spec.model.provider)
         or not translates_self_roster(profile_id)
     ):
         return ()
@@ -1397,12 +1411,12 @@ def memory_mount_retained(source: BackendAgent, resources: tuple[ResourceBinding
 
 
 def host_memory_represented(target: AgentSpec | None) -> bool:
-    """Whether an OpenAI or Gemini target reaches the agent's memory stores through
-    Daimon's own memory tools (`daimon.core.host_memory`), all executable. Self-hosted
-    turns never call Anthropic, so their memory stays a declared drop."""
+    """Whether an OpenAI, Gemini or self-hosted target reaches memory through Daimon's own
+    memory tools (`daimon.core.host_memory`), all executable. A self-hosted turn's stores
+    are Daimon's own, apart from the source's (`tests/parity`)."""
     from daimon.core.host_memory import HOST_MEMORY_TOOLS
 
-    if target is None or target.model.provider not in DAIMON_RECORD_PROVIDERS:
+    if target is None or target.model.provider not in (*DAIMON_RECORD_PROVIDERS, LOOP.provider):
         return False
     allowed = next(
         (
@@ -1464,7 +1478,7 @@ def classify_source_obligations(
     from mux.drivers.anthropic import AGENT_TOOLS_NAMESPACE, agent_tools
 
     translated = (
-        source_translations(source, backend_selection(target.model.provider).profile)
+        source_translations(source, backend_profile(target.model.provider))
         if target is not None
         else ()
     )
@@ -1502,7 +1516,7 @@ def classify_source_obligations(
                     and (obligation in drops or FINER_DROPS[obligation] in drops)
                 ):
                     missing.add(obligation)
-    profile = get_profile(backend_selection(spec.model.provider).profile)
+    profile = get_profile(backend_profile(spec.model.provider))
     tools_required = bool(
         spec.tools or any(item.value.get("tools") for item in spec.extensions or ())
     )
@@ -1709,7 +1723,7 @@ def preview_source_drops(
     from daimon.core.channel_backend import loss_names
 
     spec = source.effective_spec
-    profile = backend_selection(model.provider).profile
+    profile = backend_profile(model.provider)
     if (
         spec is None
         or source.source is None
@@ -1721,9 +1735,7 @@ def preview_source_drops(
         or model.options
     ):
         raise UnsupportedCapability(("source_context",), profile)
-    if profile == backend_selection(spec.model.provider).profile and not _host_supplies_tools(
-        source
-    ):
+    if profile == backend_profile(spec.model.provider) and not _host_supplies_tools(source):
         target = spec.model_copy(
             update={"model": model, "description": kept_description(spec, model)}
         )
@@ -2024,7 +2036,7 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
     if spec is None:
         raise UnsupportedCapability(("source_definition",), revision.profile)
     target = None
-    native = revision.profile == backend_selection(spec.model.provider).profile
+    native = revision.profile == backend_profile(spec.model.provider)
     # A Daimon record born on this profile runs there with no switch.
     born_native = setting is None and owned and native
     if born_native:

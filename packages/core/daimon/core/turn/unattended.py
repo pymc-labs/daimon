@@ -95,15 +95,12 @@ if TYPE_CHECKING:
 
 
 def is_provider_turn(admission: Admission) -> bool:
-    """A turn on another model provider (not Managed Agents, not the selfhosted loop)."""
+    """A turn on another model provider than Managed Agents: OpenAI, Gemini or a
+    self-hosted harness."""
     from mux.profiles import MANAGED_AGENTS
-    from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 
     revision = admission.backend_revision
-    return revision is not None and revision.profile not in (
-        MANAGED_AGENTS.profile_id,
-        SELFHOSTED_LOOP.profile_id,
-    )
+    return revision is not None and revision.profile != MANAGED_AGENTS.profile_id
 
 
 @asynccontextmanager
@@ -152,13 +149,24 @@ def without_builtins(spec: AgentSpec) -> AgentSpec:
 SHELL_UNATTENDED = "Automatic sandbox or custom tools cannot run without someone watching."
 
 
-def require_explicit_execution(profile_id: str, *, sandbox: bool) -> None:
-    """Refuse a provider whose hosted shell is implicit (OpenAI) unless built-ins are granted.
+def shell_always_on(profile_id: str) -> bool:
+    """A provider whose hosted shell runs whatever the agent lists (OpenAI).
 
-    Its empty agent.tools readback does not prove execution is off. Preflight reads the same
-    rule, so a workflow step is refused before its run starts.
+    Its empty agent.tools readback does not prove execution is off. A self-hosted
+    harness has the same readback, but the host denies its built-ins on each request
+    nobody waits on (`ConfiguredTransport`), so a turn there runs without them.
     """
-    if get_profile(profile_id).implicit_execution and not sandbox:
+    from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
+
+    return get_profile(profile_id).implicit_execution and profile_id != SELFHOSTED_LOOP.profile_id
+
+
+def require_explicit_execution(profile_id: str, *, sandbox: bool) -> None:
+    """Refuse a provider whose shell is always on (`shell_always_on`) unless built-ins
+    are granted. Preflight reads the same rule, so a workflow step is refused before its
+    run starts.
+    """
+    if shell_always_on(profile_id) and not sandbox:
         raise AdmissionDenied(reason="backend_unsupported", detail=SHELL_UNATTENDED)
 
 

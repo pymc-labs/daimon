@@ -667,7 +667,8 @@ async def test_sdk_cancel_joins_tool_workers_before_terminal_and_session_reuse(
 
     async def delayed_spawn(*args, **kwargs):
         nonlocal held
-        if held:
+        # Hold the first tool spawn, not the workspace setup every turn starts with.
+        if held or str(args[2]).endswith("workspace_exec.py"):
             return await create(*args, **kwargs)
         held = True
         if spawned:

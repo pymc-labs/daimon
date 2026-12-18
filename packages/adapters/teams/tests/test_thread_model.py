@@ -12,13 +12,15 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from daimon.adapters.teams import thread_model as module
 from daimon.adapters.teams.card_actions import Actor
-from daimon.core.thread_model_flow import ThreadOption
+from daimon.core.thread_model_flow import ThreadOption, ThreadOptions
 
 CHANNEL = "19:abc@thread.tacv2"
 THREAD = f"{CHANNEL};messageid=1700"
 TENANT = uuid.uuid4()
 KEPT = "This conversation runs on GPT-6. Off there: memory."
-OPTIONS = (ThreadOption("GPT-6 ($2)", "openai:gpt-6"), ThreadOption("Agent default", "default"))
+OPTIONS = ThreadOptions(
+    (ThreadOption("GPT-6 ($2)", "openai:gpt-6"), ThreadOption("Agent default", "default"))
+)
 
 
 def _dump(value: Any) -> dict[str, Any]:
@@ -185,3 +187,52 @@ def test_the_conversation_comes_from_where_the_card_was_pressed(
 ) -> None:
     """The thread and its channel come from the pressed card's own conversation."""
     assert module.where(conversation, kind) == found, "read from the conversation"
+
+
+def test_a_long_list_is_a_searchable_choice_with_one_switch_button() -> None:
+    """Past what a card lists, a typeahead ChoiceSet and Switch replace the buttons."""
+    body = _dump(module.options_card(dataclasses.replace(OPTIONS, more=True)))["body"]
+    pick = next(b for b in body if b["type"] == "Input.ChoiceSet")
+    assert pick["choices.data"]["dataset"] == "daimon.models:thread", "asks the bot as typed"
+    assert [
+        b["data"]["op"]
+        for b in _buttons(module.options_card(dataclasses.replace(OPTIONS, more=True)))
+    ] == ["selected"], "one Switch"
+
+
+async def test_a_switch_applies_the_searched_pick_through_the_same_check(
+    flow: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The model typed into the search goes through the pick path as a pressed button would."""
+    await _on(_press("selected", model_pick="openai:gpt-6"), monkeypatch, actor=_member())
+    assert flow.pick.await_args.kwargs["choice"] == "openai:gpt-6", "same pick path"
+
+
+async def _search(
+    monkeypatch: pytest.MonkeyPatch, *, actor: Actor | None, query: str = "gpt"
+) -> list[Any]:
+    ctx = MagicMock()
+    ctx.activity.conversation.conversation_type = "channel"
+    ctx.activity.value.query_text = query
+    monkeypatch.setattr(module, "card_actor", AsyncMock(return_value=actor))
+    answer = await module.ThreadModelActions(MagicMock()).on_search(ctx)
+    return [(r.title, r.value) for r in answer.value.results]
+
+
+async def test_a_search_lists_the_matches_of_the_verified_asker(
+    flow: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Matches come from the shared flow with the typed text, limit 100."""
+    found = await _search(monkeypatch, actor=_member())
+    assert found == [("GPT-6 ($2)", "openai:gpt-6"), ("Agent default", "default")]
+    kwargs = module.thread_options.await_args.kwargs  # type: ignore[attr-defined]
+    assert (kwargs["limit"], kwargs["query"]) == (100, "gpt"), "the typed text, at most 100"
+
+
+@pytest.mark.parametrize("actor", [None, dataclasses.replace(_member(), foreign=True)])
+async def test_a_search_by_an_unverified_asker_lists_nothing(
+    flow: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, actor: Actor | None
+) -> None:
+    """No verified member of this tenant, no models."""
+    assert await _search(monkeypatch, actor=actor) == []
+    module.thread_options.assert_not_awaited()  # type: ignore[attr-defined]

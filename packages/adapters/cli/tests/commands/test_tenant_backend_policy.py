@@ -130,6 +130,26 @@ async def test_verified_snapshot_apply_revert_preserves_other_policy_and_audits(
     assert len([p for p in facts["reads"] if "/members/" in p]) == 5
 
 
+async def test_selfhosted_model_list_applies_reverts_and_refuses_a_bad_list(policy_cli):
+    snapshot = await command(policy_cli, "snapshot")
+    plan = await command(policy_cli, "apply", selfhosted_models="gw/*, a/b", dry_run=True)
+    assert plan["result"]["selfhosted_models"] == ["gw/*", "a/b"]
+    assert plan["readback"]["selfhosted_models"] is None, "a dry run saves nothing"
+    applied = await command(policy_cli, "apply", selfhosted_models="gw/*,a/b")
+    assert applied["result"] == applied["readback"]
+    assert applied["result"]["selfhosted_models"] == ["gw/*", "a/b"]
+    assert applied["result"]["enabled_backends"] == snapshot["enabled_backends"]
+    with pytest.raises(DaimonError, match="stale revision"):
+        await command(policy_cli, "apply", selfhosted_models="all")
+    restored = await command(policy_cli, "revert", expected_revision=applied["result"]["revision"])
+    assert restored["result"]["selfhosted_models"] is None
+    assert len(await audit(policy_cli)) == 3, "an apply, then a revert of both lists"
+    with pytest.raises(DaimonError, match="model list"):
+        await command(policy_cli, "apply", selfhosted_models="Bad Id")
+    with pytest.raises(typer.BadParameter):
+        await command(policy_cli, "snapshot", selfhosted_models="all")
+
+
 async def test_dry_run_validates_same_cas_without_policy_audit_or_snapshot_writes(policy_cli):
     _, _, _, _, _, path = policy_cli
     await command(policy_cli, "snapshot", dry_run=True)
@@ -247,6 +267,7 @@ def test_typer_exposes_only_verified_actor_and_explicit_cas_controls():
         "--snapshot",
         "--output",
         "--backends",
+        "--selfhosted-models",
         "--expected-revision",
         "--dry-run",
         "--yes",

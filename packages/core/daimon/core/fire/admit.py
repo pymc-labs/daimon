@@ -52,7 +52,6 @@ log = structlog.get_logger(__name__)
 
 #: A DM routine whose source is restricted: its result may not leave that channel.
 RESTRICTED_SOURCE_ERROR = "restricted source cannot deliver by DM"
-SELFHOSTED_ROUTINES_UNSUPPORTED = "selfhosted_routines_unsupported"
 #: Waits that clear by themselves: retried, nobody told.
 WAITS = frozenset({"membership_unavailable", BOT_ACCESS_UNAVAILABLE})
 
@@ -208,13 +207,12 @@ async def admit_place(facts: Subject, reads: AdmitReads) -> Verdict:
                 error="routine DMs are disabled or the owner is not allowed",
             )
         # A thread, channel or agent on another provider is decided before anything is
-        # resolved at Anthropic: one on OpenAI or Gemini runs through the chat path.
+        # resolved at Anthropic: one on OpenAI, Gemini or a self-hosted harness runs through
+        # the chat path.
         if is_routine_parent_unknown(facts):
             return Refused("routine_destination_parent_unknown", fault=True)
         provider = await place_provider(s, facts, platform=platform, home=facts.home_channel_id)
         native = provider if provider != DEFAULT_BACKEND else None
-        if native == "selfhosted":
-            return Refused("routines_unsupported", error=SELFHOSTED_ROUTINES_UNSUPPORTED)
         principal = await reads.get_or_create_platform_principal(
             s, tenant_id=facts.tenant_id, platform=platform, external_id=owner
         )

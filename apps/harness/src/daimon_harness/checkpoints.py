@@ -28,7 +28,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .checkpoint_archive import EXPORT_UID, MAX_BYTES, LimitedReader, restore_work
 from .identity import CapturedIdentity
 from .isolation import tool_identity, validate_credential_sources
-from .journal import MAX_CURSOR, Journal, identifier
+from .journal import MAX_CURSOR, Journal, identifier, request_body
 
 MAX_ARCHIVE_BYTES = MAX_BYTES + 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 128 * 1024
@@ -107,16 +107,84 @@ class AzureCheckpointStore:
         self.credential.close()
 
 
+class FileCheckpointStore:
+    """Checkpoints as files under one directory; a name never leaves it."""
+
+    def __init__(self, root: Path) -> None:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.root = root.resolve()
+
+    def _path(self, name: str) -> Path:
+        parts = name.split("/")
+        # Dot-leading parts also cover `.` and `..`; temporary uploads start with a dot.
+        if any(not part or part.startswith(".") or "\0" in part for part in parts):
+            raise ValueError("invalid checkpoint name")
+        path = self.root.joinpath(*parts)
+        if not path.resolve().is_relative_to(self.root):
+            raise ValueError("invalid checkpoint name")
+        return path
+
+    def list(self, prefix: str) -> list[str]:
+        # Like blob listing: every file whose name starts with the prefix, however deep.
+        directory = prefix.rpartition("/")[0]
+        base = self._path(directory) if directory else self.root
+        names: list[str] = []
+        for path in base.rglob("*") if base.is_dir() else ():
+            name = path.relative_to(self.root).as_posix()
+            if name.startswith(prefix) and path.is_file() and not path.is_symlink():
+                try:
+                    self._path(name)
+                except ValueError:
+                    continue
+                names.append(name)
+        return sorted(names)
+
+    def upload(self, name: str, source: BinaryIO) -> None:
+        path = self._path(name)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=".upload-")
+        try:
+            with os.fdopen(descriptor, "wb") as target:
+                shutil.copyfileobj(source, target)
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(temporary, path)
+        except BaseException:
+            Path(temporary).unlink(missing_ok=True)
+            raise
+        sync_directory(path.parent)
+
+    def download(self, name: str, target: BinaryIO) -> None:
+        size = 0
+        with self._path(name).open("rb") as source:
+            while chunk := source.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_ARCHIVE_BYTES:
+                    raise ValueError("checkpoint exceeds compressed size limit")
+                target.write(chunk)
+
+    def delete(self, name: str) -> None:
+        self._path(name).unlink()
+
+    def close(self) -> None:
+        pass
+
+
 def configured_checkpoints(identity: CapturedIdentity | None = None) -> Checkpoints | None:
     account = os.environ.get("HARNESS_CHECKPOINT_ACCOUNT_URL")
     container = os.environ.get("HARNESS_CHECKPOINT_CONTAINER")
-    if not account and not container:
+    directory = os.environ.get("HARNESS_CHECKPOINT_DIR")
+    if directory and (account or container):
+        raise ValueError("configure either a checkpoint directory or blob storage, not both")
+    if not (account or container or directory):
         return None
-    if not account or not container:
-        raise ValueError("checkpoint account URL and container must both be configured")
     keep = int(os.environ.get("HARNESS_CHECKPOINT_KEEP", "3"))
     if not 1 <= keep <= 100:
         raise ValueError("checkpoint retention must be between 1 and 100")
+    if directory:
+        return Checkpoints(FileCheckpointStore(Path(directory)), keep=keep)
+    if not account or not container:
+        raise ValueError("checkpoint account URL and container must both be configured")
     return Checkpoints(AzureCheckpointStore(account, container, identity), keep=keep)
 
 
@@ -246,9 +314,10 @@ class Checkpoints:
 
     def write_ahead(self, journal: Journal, request: TurnRequest) -> bytes:
         journal.require_converged()
-        body = json.dumps(request.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+        body = request_body(request)
         minimal = request.model_copy(
             update={
+                "secrets": None,
                 "instructions": "",
                 "input": [],
                 "skills": [],

@@ -305,8 +305,8 @@ re-derive the gate order.
   only from tenants listed in
   [`DAIMON_NOTEBOOK__TENANTS`](configuration.md#daimon_notebook__tenants).
 - **`apps/report-host/`** serves one published PDF report with a chat sidebar.
-- **`apps/harness/`** is a FastAPI agent runtime on the OpenAI Agents SDK. It
-  imports only mux wire contracts. See [providers](providers.md).
+- **`apps/harness/`** is a FastAPI agent runtime that runs turns on pi or the
+  OpenAI Agents SDK. It imports only mux wire contracts. See [providers](providers.md).
 
 The hosts hold no Anthropic key or database credential and reach Daimon over
 HTTP with capability tokens.

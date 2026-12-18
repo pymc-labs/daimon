@@ -1,9 +1,12 @@
+import { useState } from "react"
+
+import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { byProvider } from "@/lib/providers"
 import { cn } from "@/lib/utils"
-import { EFFORT_LABEL, PROVIDER } from "../lib"
+import { EFFORT_LABEL, priceLine } from "../lib"
 import { ModelPreviewPanel } from "../ModelPreviewPanel"
 import type { Backend, CatalogModel, Effort } from "../types"
 import { usePendingPreview } from "../usePendingPreview"
@@ -33,13 +36,18 @@ export function ModelEditor({ agent, config, catalog, ro, update }: Props) {
   const cur = catalog?.models.find((x) => x.id === m.id && x.backend === m.backend)
   const preview = usePendingPreview(agent, m).data
   const efforts = effortsOf(cur, m.backend)
-  const noEffort = efforts.length === 0 && `${PROVIDER[m.backend]} has no effort setting`
+  const noEffort = efforts.length === 0 && "This model has no effort setting"
+  const [text, setText] = useState("")
+  const q = text.trim().toLowerCase()
+  const shown = (catalog?.models ?? []).filter((x) => !q || `${x.label} ${x.id}`.toLowerCase().includes(q))
   const noFast = !cur?.fast && (m.backend === "anthropic" ? "This model has no fast mode" : "Fast mode is Claude only")
   return (
     <>
       <Section title="Model">
         <div className="space-y-4">
-          {byProvider(catalog?.models ?? [], (x) => x.backend).map((g) => (
+          <Input value={text} onChange={(e) => setText(e.target.value)} placeholder="Search models" aria-label="Search models" className="h-8" />
+          {q && shown.length === 0 && <p className="text-sm text-muted-foreground">No match</p>}
+          {byProvider(shown, (x) => x.group).map((g) => (
             <div key={g.provider} role="group" aria-labelledby={`model-${g.provider}`} className="space-y-2">
               <h4 id={`model-${g.provider}`} className="text-xs text-faint">{g.name}</h4>
               {g.models.map((x) => {
@@ -58,7 +66,7 @@ export function ModelEditor({ agent, config, catalog, ro, update }: Props) {
                       {on && <span className="size-2 rounded-full bg-primary" />}
                     </span>
                     <span className="font-medium">{x.label}</span>
-                    <span className="ml-auto text-xs text-muted-foreground tabular">${x.in_usd} / ${x.out_usd} per M</span>
+                    <span className="ml-auto text-xs text-muted-foreground tabular">{priceLine(x)}</span>
                   </button>
                 )
               })}

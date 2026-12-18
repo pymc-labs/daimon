@@ -17,7 +17,7 @@ from daimon.core.web_identity import place_of, thread_key
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
 from mux.errors import ScopeViolation
-from mux.profiles import backend_selection
+from mux.profiles import fixed_default_model
 
 
 def model_on(
@@ -32,7 +32,7 @@ def model_on(
         return agent.model.id
     if revision is not None and revision.backend == provider and revision.model:
         return revision.model
-    return backend_selection(provider).model or ""
+    return fixed_default_model(provider) or ""
 
 
 async def thread_model(

@@ -32,7 +32,7 @@ from datetime import datetime
 from typing import Final, Literal, get_args
 
 from anthropic import AsyncAnthropic
-from daimon.core.anthropic_guard import AnthropicDisabled, require_anthropic_allowed
+from daimon.core.anthropic_guard import AnthropicDisabled
 from daimon.core.continuity.messages import (
     render_current_work_must_finish,
     render_timer_seed,
@@ -109,10 +109,15 @@ async def can_start_turn(
     caller_id: str | None,
 ) -> bool:
     """Whether a queued first turn for this agent would run here, as the dispatcher sees
-    it: a self-hosted agent needs its runtime, and any other one a thread whose
-    effective backend is not self-hosted (`guard_selfhosted_channel`)."""
+    it: a self-hosted agent needs its runtime, a Daimon-owned one is read locally, and
+    any other one a thread whose effective backend is not self-hosted
+    (`guard_selfhosted_channel`)."""
+    from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
+
     if target_ma_agent_id.startswith("sh_agent_"):
         return _selfhosted_runtime_ready()
+    if target_ma_agent_id.startswith(DAIMON_ID_PREFIXES):
+        return True
     from daimon.core.channel_backend import effective_thread_backend
     from mux.errors import ScopeViolation
 
@@ -514,7 +519,8 @@ async def decide_continuation(
             )
     else:
         try:
-            require_anthropic_allowed()
+            # Daimon-owned agents are read locally; any other reaches Anthropic, which a
+            # self-hosted thread's guard refuses.
             await get_setup_agent(
                 anthropic,
                 tenant_id=request.tenant_id,

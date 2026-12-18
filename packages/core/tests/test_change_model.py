@@ -13,6 +13,7 @@ from daimon.core.agent_changes import change_model
 from daimon.core.agent_editing import AgentActor, AgentPatch
 from daimon.core.authz import Subject, Surface
 from daimon.core.channel_backend import AgentBackendRefused
+from daimon.core.selfhosted_models import ModelOffer
 from daimon.core.stores.domain import BackendAgent, TenantBackendPolicy
 from mux.contracts.ids import ModelRef, ResourceRef, Revision
 from mux.contracts.resources import Agent, AgentSpec
@@ -32,10 +33,11 @@ class _Backends:
         self.writes: list[tuple[str, dict[str, Any]]] = []
         self.previews = 0
 
-    async def tenant_policy(self, tenant_id: uuid.UUID) -> TenantBackendPolicy:
-        return TenantBackendPolicy(
+    async def model_offer(self, tenant_id: uuid.UUID) -> ModelOffer:
+        policy = TenantBackendPolicy(
             tenant_id=tenant_id, revision="1", enabled_backends=("anthropic", "openai")
         )
+        return ModelOffer(policy, None)
 
     async def current(self, _agent: BackendAgent) -> Any:
         return None if self.on is None else SimpleNamespace(backend=self.on, local=4)

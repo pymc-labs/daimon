@@ -186,3 +186,97 @@ async def test_target_maps_builtin_and_mcp_tool_names() -> None:
     context = CaseContext(target, None, "x")  # type: ignore[arg-type]
     assert context.tool("write") == "harness_write"
     assert target.mcp_tool_name("srv", "echo") == "srv__echo"
+
+
+def listing_handler(*capabilities: str) -> Handler:
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v0/healthz", f"a skipped case called {request.url.path}"
+        return httpx.Response(
+            200,
+            json={
+                "ok": True,
+                "protocol": "daimon-harness/0",
+                "version": "t",
+                "capabilities": sorted(capabilities),
+            },
+        )
+
+    return handle
+
+
+async def test_cases_skip_with_the_missing_capability_and_never_call_the_harness() -> None:
+    gated = [case for case in CASES if case.needs]
+    results = await run_conformance(target_with(listing_handler()), cases=gated)
+    for case, result in zip(gated, results, strict=True):
+        assert result.status == "skip", case.name
+        assert case.needs[0] in result.detail, case.name
+
+
+async def test_provider_cases_skip_when_the_target_names_no_provider() -> None:
+    everything = ("complete", "cost_limit", "effort", "providers", "routing", "web_search")
+    names = ["qualified_model", "usage_cost", "effort", "routing", "web_search", "budget"]
+    names += ["complete", "complete_restart", "models_stale"]
+    results = await run_conformance(target_with(listing_handler(*everything)), only=names)
+    assert [r.status for r in results] == ["skip"] * len(names)
+    assert all(r.detail for r in results)
+
+
+def test_every_gated_case_needs_only_capabilities_the_wire_defines() -> None:
+    from mux.drivers.selfhosted.wire import CAPABILITIES
+
+    assert {name for case in CASES for name in case.needs} <= set(CAPABILITIES)
+
+
+def test_png_bytes_is_a_valid_image() -> None:
+    import struct
+    import zlib
+
+    from mux.testing.harness_conformance.cases_input import png_bytes
+
+    data = png_bytes()
+    assert data.startswith(b"\x89PNG\r\n\x1a\n")
+    offset, kinds = 8, []
+    while offset < len(data):
+        length = struct.unpack(">I", data[offset : offset + 4])[0]
+        kind, body = data[offset + 4 : offset + 8], data[offset + 8 : offset + 8 + length]
+        crc = struct.unpack(">I", data[offset + 8 + length : offset + 12 + length])[0]
+        assert crc == zlib.crc32(kind + body)
+        kinds.append(kind)
+        offset += 12 + length
+    assert kinds == [b"IHDR", b"IDAT", b"IEND"]
+
+
+def test_contains_matches_a_fragment_inside_a_request_body() -> None:
+    from mux.testing.harness_conformance.cases_options import contains
+
+    body = {"model": "m", "provider": {"order": ["a", "b"], "allow_fallbacks": False}}
+    assert contains(body, {"provider": {"order": ["a", "b"]}})
+    assert not contains(body, {"provider": {"order": ["a"]}})
+    assert not contains(body, {"extra": {}})
+
+
+async def test_run_turn_waits_on_the_session_the_request_names() -> None:
+    from mux.testing.harness_conformance.client import HarnessClient
+    from mux.testing.harness_conformance.target import CaseContext
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(202)
+        if request.url.path != "/v0/sessions/other/events":
+            return httpx.Response(200, json={"events": [], "complete": False})
+        ended = {
+            **EVENT,
+            "session_id": "other",
+            "type": "turn_ended",
+            "data": {"outcome": "completed"},
+        }
+        return httpx.Response(200, json={"events": [{**ended, "turn_id": turn}], "complete": True})
+
+    target = target_with(handle, session_id="own")
+    context = CaseContext(
+        target, HarnessClient("http://h", "t", transport=target.http_transport), "x"
+    )
+    request = context.turn_request(session_id="other")
+    turn = request.turn_id
+    run = await context.run_turn(request)
+    assert run.types == ["turn_ended"]

@@ -62,10 +62,11 @@ from daimon.core.features.service import TierSetting, read_features
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.models_catalog import list_model_choices
 from daimon.core.routine_service import RoutineCaller, RoutineRefused
+from daimon.core.selfhosted_models import ModelOffer
 from daimon.core.stores import agent_tool_rules as tool_rules
 from daimon.core.stores.channel_changes import WORKSPACE_ID
 from daimon.core.stores.channel_skills import list_channel_skills
-from daimon.core.stores.domain import RoutineRow, TenantBackendPolicy
+from daimon.core.stores.domain import RoutineRow
 from daimon.core.stores.platform_names import get_channel_names, get_user_names
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.thread_models import model_label
@@ -144,6 +145,7 @@ class PinChoiceJson(BaseModel):
     value: str
     label: str
     provider: str
+    group: str
     price: str | None
 
 
@@ -392,21 +394,25 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
                 return agent
         raise HTTPException(422, _NO_AGENT)
 
-    async def backend_policy(tenant_id: uuid.UUID) -> TenantBackendPolicy | None:
-        """The workspace's provider allowlist, or None when choosing a provider is off here."""
+    async def model_offer(tenant_id: uuid.UUID) -> ModelOffer | None:
+        """The workspace's model offer, or None when choosing a provider is off here."""
         service = make_backend_service(
-            runtime.sessionmaker, settings.turn, capture_source=NO_CAPTURE
+            runtime.sessionmaker, settings.turn, capture_source=NO_CAPTURE, deployment=settings
         )
-        return await service.tenant_policy(tenant_id) if service.enabled else None
+        return await service.model_offer(tenant_id) if service.enabled else None
 
     async def pin_choices_of(tenant_id: uuid.UUID) -> list[PinChoiceJson]:
         """The models a channel can be pinned to: every one on another provider."""
-        policy = await backend_policy(tenant_id)
+        offer = await model_offer(tenant_id)
         return [
             PinChoiceJson(
-                value=f"{c.provider}:{c.id}", label=c.label, provider=c.provider, price=c.price
+                value=f"{c.provider}:{c.id}",
+                label=c.label,
+                provider=c.provider,
+                group=c.group or c.provider,
+                price=c.price,
             )
-            for c in list_model_choices(tenant=policy, default=None)
+            for c in list_model_choices(offer=offer, default=None)
             if c.provider != DEFAULT_BACKEND
         ]
 
@@ -662,9 +668,9 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
         caller: ChannelAdmin, channel_id: str, body: PinSet
     ) -> ChangeResultJson:
         platform = await platform_row(caller, channel_id)
-        policy = await backend_policy(caller.person.tenant_id)
+        offer = await model_offer(caller.person.tenant_id)
         with channel_refusals():
-            if policy is None:
+            if offer is None:
                 raise ChannelChangeRefused(
                     "Choosing a model provider is turned off here. Nothing was changed.",
                     kind="invalid",
@@ -675,7 +681,7 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
                 platform=platform,
                 channel_id=channel_id,
                 value=body.value,
-                policy=policy,
+                offer=offer,
                 expected_local=body.expected_local,
             )
         return await changed(caller, channel_id)

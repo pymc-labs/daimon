@@ -10,7 +10,7 @@ from urllib.parse import parse_qsl
 
 from pydantic import TypeAdapter
 
-from .render import BODY_RENDERERS, Api, Ids, encode_frame, error_body, stream_frames
+from .render import BODY_RENDERERS, Api, Ids, dumps, encode_frame, error_body, stream_frames
 from .script import (
     CONVERSATION_HEADER,
     DEFAULT_CONVERSATION,
@@ -215,7 +215,7 @@ async def _until_disconnect(receive: Receive) -> None:
 async def _json(
     send: Send, status: int, payload: object, extra_headers: list[tuple[bytes, bytes]] | None = None
 ) -> None:
-    data = json.dumps(payload).encode()
+    data = dumps(payload).encode()
     headers = [(b"content-type", b"application/json"), (b"content-length", str(len(data)).encode())]
     await send(
         {

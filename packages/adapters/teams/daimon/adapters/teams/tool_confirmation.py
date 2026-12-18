@@ -281,7 +281,10 @@ class TeamsConfirmationCards:
                 # The admin cards set the allowed providers or clear a pin: no agent source.
                 prepare_admin, check_admin = backend_switch_callbacks(
                     make_backend_service(
-                        runtime.sessionmaker, runtime.settings.turn, capture_source=NO_CAPTURE
+                        runtime.sessionmaker,
+                        runtime.settings.turn,
+                        capture_source=NO_CAPTURE,
+                        deployment=runtime.settings,
                     ),
                     sessionmaker=runtime.sessionmaker,
                     tenant_id=tenant_id,

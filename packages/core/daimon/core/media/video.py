@@ -17,6 +17,7 @@ from typing import Literal, TypedDict
 
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
+from daimon.core.media.files import FileBlockParam
 from mux.contracts.profile import SUPPORTED
 from mux.profiles import get_profile
 
@@ -54,8 +55,9 @@ class VideoBlockParam(TypedDict):
     source: VideoSourceParam
 
 
-#: A host `user.message` media block: an image any backend takes, or a video.
-MediaBlockParam = BetaManagedAgentsImageBlockParam | VideoBlockParam
+#: A host `user.message` media block: an image any backend takes, a video, or a file for a
+#: self-hosted workspace (`daimon.core.media.files`).
+MediaBlockParam = BetaManagedAgentsImageBlockParam | VideoBlockParam | FileBlockParam
 
 
 @dataclass(frozen=True)

@@ -840,8 +840,9 @@ def _called_tool(message: object) -> tuple[str, bool]:
 
 
 def _host_memory_visible(identity: AuthIdentity) -> bool:
-    """Host memory is for provider turns: a Claude session mounts its stores natively."""
-    return identity.no_confirmation_surface and not identity.anthropic_disabled
+    """Host memory is for provider and self-hosted turns: a Claude session mounts its stores
+    natively; a self-hosted turn's are Daimon's own."""
+    return identity.no_confirmation_surface or identity.anthropic_disabled
 
 
 def _hold_from_claims(claims: Mapping[str, object]) -> TurnHold | None:

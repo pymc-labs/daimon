@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from daimon_harness.errors import HarnessError
 from daimon_harness.journal import ConflictError, Journal
 from daimon_harness.runtime import TurnContext
 from daimon_harness.service import create_app
@@ -29,6 +30,75 @@ def test_ended_turn_refuses_tool_events_without_changing_history(tmp_path, kind)
             journal.append(request, kind, {})
         assert journal.events(request.session_id) == events
         assert journal.history(request.session_id) == history
+    finally:
+        journal.close()
+
+
+def test_ended_turn_takes_late_usage_once_for_a_request_closed_without_usage(
+    tmp_path: Path,
+) -> None:
+    journal = Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+    lost: dict[str, JsonValue] = {
+        "kind": "usage_unavailable",
+        "message": "m",
+        "retryable": False,
+        "request_id": "r1",
+    }
+    late: dict[str, JsonValue] = {
+        "request_id": "r1",
+        "model": "m",
+        "input_tokens": 4,
+        "cached_input_tokens": 0,
+        "output_tokens": 2,
+        "reasoning_tokens": 0,
+    }
+    try:
+        journal.claim(request)
+        for kind, data in (
+            ("model_request_started", {"request_id": "r1", "model": "m"}),
+            ("error", lost),
+            ("model_request_started", {"request_id": "r2", "model": "m"}),
+            ("usage", {**late, "request_id": "r2"}),
+            ("turn_ended", {"outcome": "interrupted"}),
+        ):
+            journal.append(request, kind, data)
+        journal.append(request, "usage", late)
+        assert journal.events(request.session_id)[-1].data == late
+        for data in (late, {**late, "request_id": "r2"}, {**late, "request_id": "r3"}):
+            with pytest.raises(ConflictError, match="already ended"):
+                journal.append(request, "usage", data)
+    finally:
+        journal.close()
+
+
+def test_usage_held_back_by_a_failed_reservation_keeps_its_thread(tmp_path: Path) -> None:
+    """A worker's usage that could not take a sequence is appended after a restart, still
+    under the worker's thread."""
+    journal = Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+    journal.claim(request)
+
+    def unavailable(session_id: str, high_water: int) -> None:
+        raise OSError("sequence store unavailable")
+
+    journal.reserve = unavailable
+    usage: dict[str, JsonValue] = {
+        "request_id": "r1",
+        "model": "gpt-6-luna",
+        "input_tokens": 10,
+        "cached_input_tokens": 0,
+        "output_tokens": 2,
+        "reasoning_tokens": 0,
+    }
+    with pytest.raises(HarnessError, match="reservation"):
+        journal.append(request, "usage", usage, "w1")
+    journal.close()
+    journal = Journal(tmp_path)
+    try:
+        journal.flush_inventory(request.session_id)
+        (event,) = [e for e in journal.events(request.session_id) if e.type == "usage"]
+        assert (event.thread_id, event.data) == ("w1", usage)
     finally:
         journal.close()
 

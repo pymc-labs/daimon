@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from typing import cast
 
 import pytest
+from anthropic import AsyncAnthropic
 from daimon.core.authz import Subject
 from daimon.core.coding_keys import list_my_coding_keys, revoke_my_coding_key
+from daimon.core.memory_store import selfhosted_store
 from daimon.core.profile import (
+    PersonalMemory,
     ProfileRefused,
     disconnect_token,
     forget_personal_memory,
@@ -21,13 +25,14 @@ from daimon.core.stores.microsoft_user_tokens import (
     count_microsoft_user_tokens,
     upsert_microsoft_user_token,
 )
+from daimon.core.stores.selfhosted_memory import personal_scope
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
     make_fake_memory_store_handler,
 )
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = dt.datetime(2026, 11, 3, 12, 0, tzinfo=dt.UTC)
 ME = Subject()
@@ -65,6 +70,36 @@ async def test_memory_lists_per_agent_and_forget_clears_only_that_agent(
     assert removed == 1, "one file went"
     assert state.memories[stores[0]] == [], "that agent's memory is empty"
     assert len(state.memories[stores[1]]) == 1, "the other agent's memory is untouched"
+
+
+async def test_self_hosted_personal_memory_lists_and_forgets_with_no_anthropic_call(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A self-hosted agent's personal memory is in the person's list and forgets the same way."""
+    tenant = await make_tenant(db_session, platform="discord")
+    me = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    agent = uuid.uuid4()
+    store = await selfhosted_store(
+        db_session_factory,
+        tenant_id=tenant.id,
+        agent_id=agent,
+        scope=personal_scope(me.id),
+        create=True,
+        account_id=me.id,
+    )
+    assert store is not None and await store.create("/a.md", "x"), "seeded"
+    no_anthropic = cast(AsyncAnthropic, object())  # any call would fail
+
+    listed = await list_personal_memory(
+        db_session, no_anthropic, subject=ME, tenant_id=tenant.id, account_id=me.id
+    )
+    assert listed == [PersonalMemory(agent, ("/a.md",))], "listed with its agent"
+    removed = await forget_personal_memory(
+        db_session, no_anthropic, subject=ME, tenant_id=tenant.id, account_id=me.id, agent_id=agent
+    )
+    await db_session.commit()
+    assert removed == 1 and await store.records() == [], "forgotten"
 
 
 async def test_forgetting_with_an_agent_the_person_has_no_memory_with_refuses(

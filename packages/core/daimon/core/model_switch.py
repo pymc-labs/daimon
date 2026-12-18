@@ -12,7 +12,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final
 
-from daimon.core.agent_catalog import provider_efforts
 from daimon.core.agent_changes import ModelChanged, change_model
 from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_model_names import model_name
@@ -28,11 +27,12 @@ from daimon.core.channel_backend import (
 )
 from daimon.core.constants import DEFAULT_AGENT_MODEL
 from daimon.core.models_catalog import ModelChoice, catalog_model, list_model_choices
+from daimon.core.selfhosted_models import pickable_efforts
 from daimon.core.switch_card import switch_lines
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef, Provider
 from mux.contracts.profile import Effort
-from mux.profiles import backend_selection
+from mux.profiles import fixed_default_model
 
 if TYPE_CHECKING:
     from anthropic import AsyncAnthropic
@@ -63,8 +63,15 @@ class ModelPicker:
     #: The effort the agent states now, None for the provider's default.
     effort: Effort | None = None
 
-    def limited(self, limit: int = SELECT_LIMIT) -> tuple[ModelChoice, ...]:
-        """At most `limit` choices, the current model always among them."""
+    def limited(self, limit: int = SELECT_LIMIT, query: str = "") -> tuple[ModelChoice, ...]:
+        """At most `limit` choices. A `query` keeps those whose label or id contains it
+        (case aside) before the cap; without one the current model is always among them."""
+        needle = query.strip().casefold()
+        if needle:
+            found = (
+                c for c in self.choices if needle in c.label.casefold() or needle in c.id.casefold()
+            )
+            return tuple(found)[:limit]
         if len(self.choices) <= limit:
             return self.choices
         head = self.choices[:limit]
@@ -125,9 +132,8 @@ def current_model(agent: BackendAgent, backend: Provider | None, model: str | No
     """The model an agent runs on, from its backend revision's provider and model."""
     if backend in (None, DEFAULT_BACKEND):
         return ModelRef(provider=DEFAULT_BACKEND, id=agent.model or DEFAULT_AGENT_MODEL)
-    picked = model or backend_selection(backend).model
-    assert picked is not None, "a non-default provider always names a model"
-    return ModelRef(provider=backend, id=picked)
+    # An open backend's revision always names its model; an old one without reads as "".
+    return ModelRef(provider=backend, id=model or fixed_default_model(backend) or "")
 
 
 async def read_picker(
@@ -146,11 +152,11 @@ async def read_picker(
         revision.backend if revision is not None else None,
         revision.model if revision is not None else None,
     )
-    policy = await service.tenant_policy(tenant_id) if service.enabled else None
+    offer = await service.model_offer(tenant_id) if service.enabled else None
     return ModelPicker(
-        choices=list_model_choices(tenant=policy, default=current, agent_id=agent.agent_id),
+        choices=list_model_choices(offer=offer, default=current),
         current=current,
-        efforts=provider_efforts(current.provider) if service.enabled else (),
+        efforts=(pickable_efforts(offer, current.provider, current.id) if service.enabled else ()),
         effort=revision.effort if revision is not None else None,
     )
 
@@ -266,7 +272,12 @@ async def set_effort(
             raise AgentBackendRefused("owner_or_admin_required")
         revision = await service.current(agent)
         provider = revision.backend if revision is not None else None
-        offered: dict[str, Effort] = {e: e for e in provider_efforts(provider or DEFAULT_BACKEND)}
+        offered: dict[str, Effort] = {
+            e: e
+            for e in await service.efforts(
+                agent.tenant_id, provider or DEFAULT_BACKEND, revision.model if revision else None
+            )
+        }
         level = offered.get(effort)
         if level is None:
             raise AgentEditError("That effort isn't available for this model.", kind="invalid")
@@ -320,5 +331,5 @@ async def _load(
 
 
 async def _resolve(service: AgentBackendService, agent: BackendAgent, value: str) -> ModelRef:
-    policy = await service.tenant_policy(agent.tenant_id) if service.enabled else None
-    return catalog_model(value, tenant=policy, agent_id=agent.agent_id)
+    offer = await service.model_offer(agent.tenant_id) if service.enabled else None
+    return catalog_model(value, offer=offer)

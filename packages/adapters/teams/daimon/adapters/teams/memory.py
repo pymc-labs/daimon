@@ -33,7 +33,6 @@ from daimon.core.memory_view import (
     resolve_channel_agent,
 )
 from daimon.core.message_split import split_fenced
-from daimon.core.mux_backend import resource_scope
 from daimon.core.permissions import readers_limited_at
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.identity import get_or_create_platform_principal
@@ -154,12 +153,12 @@ async def _personal_cards(context: CommandContext, asked: TeamsInbound) -> list[
     if agent is None:
         return [_card(EMPTY)]
     reply = await personal_memory_reply(
-        context.runtime.anthropic,
+        await get_own_personal_memory_store(
+            context.runtime.sessionmaker, context.runtime.anthropic, agent
+        ),
         agent_name=agent.agent_name,
-        store_id=await get_own_personal_memory_store(context.runtime.sessionmaker, agent),
         request=parse_memory_args(context.args),
         command="memory",
-        scope=resource_scope(tenant_id=str(agent.tenant_id)),
         held=agent.hold is not None,
     )
     if reply.content is not None:
@@ -191,14 +190,14 @@ async def _memory_card(context: CommandContext) -> AdaptiveCard | list[AdaptiveC
     )
     if resolved is None:
         return _card(EMPTY)
-    agent_name, store_id = resolved
+    agent_name, store = resolved
     if not path:
-        paths = await list_memory_paths(runtime.anthropic, store_id)
+        paths = await list_memory_paths(store)
         if not paths:
             return _card(EMPTY)
         title = f"{agent_name}'s memory ({len(paths)} files)"
         return _card(title, "\n".join(paths), "Send memory <path> to read one.")
-    content = await get_memory_content(runtime.anthropic, store_id, path)
+    content = await get_memory_content(store, path)
     if content is None:
         return _card(f"No memory file called {path}.", hint="Send memory to see them all.")
     return _card(path, content)

@@ -25,7 +25,6 @@ from cryptography.fernet import MultiFernet
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_editing import (
     BUILTIN_NAMES,
-    builtin_enabled,
     ma_tool_to_param,
 )
 from daimon.core.agent_editing import system_agent_rejection as _system_agent_rejection
@@ -43,6 +42,7 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.defaults.skills import resolve_custom_skill_titles
 from daimon.core.errors import StoreError
+from daimon.core.features.model_input import builtin_enabled
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     internal_token_label,
@@ -87,7 +87,7 @@ from daimon.core.turn.mcp_context import ContextServer, context_servers
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.errors import ScopeViolation
 from mux.contracts.ids import Provider
-from mux.profiles import backend_selection
+from mux.profiles import fixed_default_model
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -296,7 +296,7 @@ def _model(agent: BetaManagedAgentsAgent, backend: AgentBackendRevision | None) 
     if backend is not None and backend.backend is not None and backend.backend != DEFAULT_BACKEND:
         return ModelChoice(
             # No model stored means the provider's default one.
-            id=backend.model or backend_selection(backend.backend).model or "",
+            id=backend.model or fixed_default_model(backend.backend) or "",
             backend=backend.backend,
             speed="standard",
             effort=backend.effort,

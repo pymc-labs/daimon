@@ -1,9 +1,10 @@
-"""Executable record of where an agent has no memory, and why.
+"""Executable record of where an agent has no memory, or a separate one, and why.
 
-Memory lives in Anthropic memory stores. OpenAI and Gemini agents reach them
-through Daimon's own memory tools (`daimon.core.host_memory`), so both need an
-Anthropic key: without one every memory feature shows as needing setup. Self-
-hosted turns never call Anthropic, so their memory stays a declared drop.
+OpenAI and Gemini agents reach Anthropic memory stores through Daimon's own memory
+tools (`daimon.core.host_memory`), so both need an Anthropic key: without one every
+memory feature shows as needing setup. Self-hosted turns never call Anthropic: the
+same tools keep their memory in Daimon's own store, with no key. That store is
+separate, so an agent moved to self-hosted does not carry its Anthropic memory over.
 """
 
 from __future__ import annotations
@@ -64,6 +65,13 @@ def test_host_memory_when_hosted_target_lists_the_tools_then_represented(
     assert not host_memory_represented(_target(provider, HOST_MEMORY_TOOLS[:1])), "all four tools"
 
 
-def test_host_memory_when_self_hosted_then_never_represented() -> None:
-    assert not host_memory_represented(_target("selfhosted")), "self-hosted never calls Anthropic"
+@pytest.mark.parametrize("key", MEMORY_FEATURES)
+def test_memory_feature_when_self_hosted_then_available_with_no_anthropic_key(key: str) -> None:
+    place = FeaturePlace(uuid.uuid4(), "discord", "c1", agent_id="a", backend="selfhosted")
+    reason = unavailable_reason(FEATURES[key], _settings(None), place)
+    assert reason != "requires", f"{key} needs no Anthropic key when self-hosted"
+
+
+def test_host_memory_when_self_hosted_then_represented_by_daimons_own_store() -> None:
+    assert host_memory_represented(_target("selfhosted")), "self-hosted reaches its own memory"
     assert not host_memory_represented(None), "no target, no memory"

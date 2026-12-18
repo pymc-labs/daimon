@@ -39,6 +39,7 @@ def _ci() -> dict[str, Any]:
         ("README.md", "prose"),
         ("docs/quickstart.md", "docs"),
         ("docs/mcp-tools.md", "docs"),
+        ("docker-compose.yml", "compose"),
         ("defaults/skills/x/SKILL.md", "core"),
         ("packages/adapters/web/daimon/adapters/web/app.py", "web"),
         ("packages/adapters/web/README.md", "web"),
@@ -142,11 +143,19 @@ def test_test_helpers_run_every_pytest_job() -> None:
         "web",
         "docker-build",
         "harness-image",
+        "harness-pool",
         "eval-sandbox-image",
         "migration-upgrade",
         # It installs the door's wheel alone: no test helper is there.
         "door-standalone",
     }
+
+
+def test_the_pool_job_runs_for_the_harness_and_its_compose_service_only() -> None:
+    for path in ("apps/harness/src/daimon_harness/pool.py", "docker-compose.yml"):
+        assert "harness-pool" in _tests([path])[1], path
+    for path in ("docs/quickstart.md", "packages/core/daimon/core/x.py"):
+        assert "harness-pool" not in _tests([path])[1], path
 
 
 def test_a_migration_runs_the_upgrade_check_and_nothing_else_does() -> None:

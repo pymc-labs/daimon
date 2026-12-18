@@ -53,6 +53,7 @@ from daimon.core.mcp_tool_annotations import (
     session_relay_token,
     tenant_relay_catalogues,
 )
+from daimon.core.media.files import WorkspaceFile, workspace_file_blocks
 from daimon.core.media.video import MediaBlockParam, VideoAttachment, with_native_videos
 from daimon.core.model_presets import model_choice_id
 from daimon.core.monitoring import (
@@ -98,6 +99,7 @@ from daimon.core.stores.thread_sessions import (
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.thread_models import MODEL_FALLBACK_NOTICE
 from daimon.core.tool_safety import daimon_endpoint, trusted_servers_for
+from daimon.core.turn import steering
 from daimon.core.turn.admission import (
     Admission,
     decide_before_send,
@@ -199,7 +201,12 @@ from daimon.core.turn.unattended_capabilities import (
     send_capabilities,
     unattended_entry_point,
 )
-from daimon.core.turn.web_search_sources import claude_searches, native_searches, sources_prefix
+from daimon.core.turn.web_search_sources import (
+    claude_searches,
+    native_searches,
+    selfhosted_searches,
+    sources_prefix,
+)
 from daimon.core.turn_origin import ExecutionFlags, current_origin_id, execution_origin
 from daimon.core.usage_billing import ObservationBilled, ObservationRecorder
 from daimon.core.usage_sweep import SETTLE_BUDGET_S, settle_session
@@ -646,17 +653,23 @@ async def _replay_previous_session(
     return render_previous_session(turns, from_agent_name=from_agent_name)
 
 
-def _web_search_sources(prepared: PreparedTurn) -> str:
+def _web_search_sources(prepared: PreparedTurn, *, unattended: bool) -> str:
     """The sources rule when this turn's provider tools include web search."""
+    from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime
+
     native = prepared._native_spec  # pyright: ignore[reportPrivateUsage]
-    on = (
-        native_searches(native)
-        if native is not None
-        else claude_searches(
-            [tool.model_dump(mode="json") for tool in prepared.admission.agent.tools],
-            prepared.admission.toolset,
+    if isinstance(prepared.runtime, SelfHostedHostRuntime):
+        # What the reply's request carries, not what the agent's tools alone say.
+        on = selfhosted_searches(asked=prepared.runtime.web_search, unattended=unattended)
+    else:
+        on = (
+            native_searches(native)
+            if native is not None
+            else claude_searches(
+                [tool.model_dump(mode="json") for tool in prepared.admission.agent.tools],
+                prepared.admission.toolset,
+            )
         )
-    )
     return sources_prefix(on=on)
 
 
@@ -1327,6 +1340,7 @@ async def run_prepared_turn(
     context_message_text: str | None = None,
     image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None = None,
     video_attachments: Sequence[VideoAttachment] = (),
+    workspace_files: Sequence[WorkspaceFile] = (),
     render_interval_s: float = 2.0,
     deadline: datetime | None = None,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -1449,12 +1463,28 @@ async def run_prepared_turn(
         if revision is not None
         else observation.model_by_session.get(prepared.ma_session_id),
     )
+    # A person waits on a chat reply: what they send meanwhile may be steered into it.
+    reply = (
+        steering.bind(external_user_id, prepared.ma_session_id)
+        if origin in _CHAT_RENDERED_ORIGINS
+        and attended is not False
+        and watch_row is None
+        and job_row is None
+        else None
+    )
+    # Only this turn may open its reply; a turn it starts sees none.
+    steering_token = steering.current.set(reply)
     try:
         # Videos ride as native blocks only where the profile watches them; elsewhere the
         # link already in the message is all the agent gets (`daimon.core.media.video`).
         # Read inside the `try`, so a cancelled or stalled read still runs the cleanup.
         user_message, media = await with_native_videos(
             profile, user_message, image_blocks, video_attachments
+        )
+        # A self-hosted agent gets files as bytes for its workspace: those that came with the
+        # message, and a moved conversation's own (`daimon.core.media.files`).
+        media.extend(
+            await workspace_file_blocks(profile, [*prepared.continuity.files, *workspace_files])
         )
         with observation.activate(), deps.running_turns.track():
             async with serve_helpers(
@@ -1538,10 +1568,12 @@ async def run_prepared_turn(
                     await asyncio.wait_for(asyncio.shield(pending), timeout=_FINALIZE_TIMEOUT_S)
                 except TimeoutError:
                     log.warning("turn.finalize_timeout", timeout_s=_FINALIZE_TIMEOUT_S)
+            await steering.settle(reply)
         finally:
             # Even when a second cancel or the finalizer itself raises: a caller
             # that carries on in this task must not inherit this turn's fields.
             structlog.contextvars.reset_contextvars(**bound)
+            steering.current.reset(steering_token)
     observation.session_id = result.ma_session_id
     observation.finish(state=result.state, recovered=result.recovered)
     if kept_question is not None:
@@ -1785,6 +1817,16 @@ async def run_prepared_turn_impl(
         watch_row.reason not in ("watch_fired", "watch_report") or attended is not False
     ):
         raise ValueError("Watch turns must be explicitly unattended")
+    from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime
+
+    if (
+        (watch_row is not None or job_row is not None)
+        and isinstance(prepared.runtime, SelfHostedHostRuntime)
+        and not prepared.runtime.read_only
+    ):
+        # A report's or job wake's harness runs no built-in and pauses every server tool for
+        # the posture below (`_prepare_selfhosted`); one prepared otherwise never runs.
+        raise AdmissionDenied(reason="backend_unsupported")
     effective_deadline = deadline if deadline is not None else turn_deadline(now=now())
     unattended = unattended_invocation(origin, attended)
     # Tracks the session/mapping id (and whether recovery has taken over) the
@@ -1820,7 +1862,7 @@ async def run_prepared_turn_impl(
     )
     if (observation := current_outcome.get()) is not None:
         observation.tool_server_names = prepared.admission.shown("tool_server_names", platform)
-    sources = _web_search_sources(prepared)
+    sources = _web_search_sources(prepared, unattended=unattended)
     memory_state = await _repo_memory_state(
         deps,
         prepared,
@@ -2056,6 +2098,9 @@ async def run_prepared_turn_impl(
                 if unattended:
                     revision = admission.backend_revision
                     managed = revision is None or revision.profile == MANAGED_AGENTS.profile_id
+                    selfhosted = (
+                        revision is not None and revision.profile == SELFHOSTED_LOOP.profile_id
+                    )
                     gateable = managed
                     read_session: Callable[[], Awaitable[BetaManagedAgentsSession]] | None = None
                     injected = backend or deps.backend
@@ -2086,7 +2131,10 @@ async def run_prepared_turn_impl(
 
                                 read_session = read_injected_session
 
-                    if (managed or watch_row is not None or job_row is not None) and not gateable:
+                    if (
+                        managed
+                        or ((job_row is not None or watch_row is not None) and not selfhosted)
+                    ) and not gateable:
                         # An unreadable unattended session cannot be constrained.
                         raise AdmissionDenied(reason="backend_unsupported")
                     if (
@@ -2191,23 +2239,25 @@ async def run_prepared_turn_impl(
                             gate = _fenced_wake_gate
                         stack.enter_context(unattended_sends(gate))
                     else:
-                        # Selfhosted pauses every declared tool at the host boundary,
-                        # including automatic tools when unattended. Keep the composed
+                        native_entry: UnattendedEntryPoint = (
+                            "wake"
+                            if job_row is not None
+                            else "watch"
+                            if watch_row is not None
+                            else unattended_entry_point(origin)
+                        )
+                        native_policy = capability_policy(
+                            native_entry,
+                            routine_sandbox_tools=prepared.admission.routine_sandbox_tools,
+                        )
+                        host_builtins[0] = native_policy.allow_builtins
+                        owner_gate = native_owner_gate(deps, admission, tenant_id)
+                        # Selfhosted pauses every server tool at the host boundary when
+                        # unattended (`ConfiguredTransport`) and denies built-ins
+                        # `host_builtins` leaves off (`_builtins_allowed`). Keep the composed
                         # read/write and sandbox decider for those inspected actions.
-                        if revision is None or revision.profile != SELFHOSTED_LOOP.profile_id:
+                        if not selfhosted:
                             posture = PolicyApproval(decide=refuse_ungated_confirmation)
-                            native_entry: UnattendedEntryPoint = (
-                                "long_job"
-                                if job_row is not None
-                                else "watch"
-                                if watch_row is not None
-                                else unattended_entry_point(origin)
-                            )
-                            native_policy = capability_policy(
-                                native_entry,
-                                routine_sandbox_tools=prepared.admission.routine_sandbox_tools,
-                            )
-                            host_builtins[0] = native_policy.allow_builtins
                             native_profile = revision.profile if revision is not None else "unknown"
                             native_gated = deps.settings is not None and deployment_on(
                                 deps.settings, "host_call_gate", platform
@@ -2223,16 +2273,19 @@ async def run_prepared_turn_impl(
 
                             native_check()
 
-                            owner_gate = native_owner_gate(deps, admission, tenant_id)
-
                             async def native_gate() -> None:
                                 native_check()
                                 if native_entry != "mcp_chat":
                                     await owner_gate()
 
                             stack.enter_context(unattended_sends(native_gate))
+                        elif watch_row is None:
+                            stack.enter_context(unattended_sends(owner_gate))
                         else:
-                            stack.enter_context(unattended_sends(None))
+                            # A report rechecks its watch before every send, as on Managed Agents.
+                            stack.enter_context(
+                                unattended_sends(lambda: authorize_watch(admission, session_id))
+                            )
                 persistence = await prepared_persistence(
                     deps,
                     admission,

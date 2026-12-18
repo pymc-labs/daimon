@@ -1,4 +1,4 @@
-"""Selfhosted Azure tariff admission, honest settlement and replay recovery."""
+"""Selfhosted tariff admission, honest settlement and replay recovery."""
 
 import asyncio
 import uuid
@@ -7,24 +7,22 @@ from decimal import Decimal
 
 import pytest
 import pytest_asyncio
-from daimon.core.config import SelfhostedBillingSettings, SelfhostedModelPrice, Settings
 from daimon.core.selfhosted_usage import (
+    SelfhostedTariff,
     SelfhostedTariffAdmission,
     admit_selfhosted_usage,
     record_selfhosted_usage,
-    require_selfhosted_price,
-    selfhosted_prices,
 )
 from daimon.core.stores import mux_state, tenant_ledger, usage_events
 from daimon.core.stores import selfhosted_usage as contexts
 from daimon.core.stores.accounting_outbox import list_pending_usage
 from daimon.core.stores.turn_outcomes import list_for_tenant
-from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.outcomes import TurnObservation, current_outcome, drain_outcomes
 from daimon.testing.factories import make_tenant
 from mux.contracts.ids import ChannelRef, ModelRef, ResourceRef, ThreadRef
 from mux.contracts.resources import ProviderBinding
 from mux.contracts.usage import UsageObservation
+from mux.drivers.selfhosted import ModelAbilities
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
@@ -45,21 +43,22 @@ def fixed_billing_clock(monkeypatch):
     monkeypatch.setattr(metering, "datetime", Clock)
 
 
-def billing():
-    # Deliberately synthetic rates, not a claim about Azure's current prices.
-    return SelfhostedBillingSettings(
-        deployments={"acme-production": "underlying-model"},
-        models={
-            "underlying-model": [
-                SelfhostedModelPrice(
-                    effective_from=date(2026, 1, 1),
-                    input=Decimal("2"),
-                    output=Decimal("10"),
-                    cache_read=Decimal("0.5"),
-                )
-            ]
-        },
-    )
+# Deliberately synthetic rates. No frozen infrastructure cost, so `record` passes it.
+TARIFF = SelfhostedTariff(
+    model_id="underlying-model",
+    name="Underlying",
+    source="table",
+    as_of=date(2026, 1, 1),
+    input=Decimal("2"),
+    output=Decimal("10"),
+    cache_read=Decimal("0.5"),
+)
+PRICIER = TARIFF.model_copy(update={"input": Decimal(20), "output": Decimal(100)})
+# Frozen per request: 0.0027 tokens + 0.001 request fee.
+REPORTED = TARIFF.model_copy(update={"source": "reported", "request": Decimal("0.001")})
+FREE = TARIFF.model_copy(
+    update={"source": "free", "input": Decimal(0), "output": Decimal(0), "cache_read": Decimal(0)}
+)
 
 
 def observation(**changes):
@@ -90,55 +89,25 @@ def observation(**changes):
     )
 
 
-def test_arbitrary_deployments_price_the_explicit_underlying_model():
-    settings = billing()
-    price = require_selfhosted_price(settings, "acme-production")
-    assert price.model == "acme-production"
-    assert price.input == Decimal("2")
-    assert selfhosted_prices(settings)[("selfhosted", "underlying-model")].output == 10
-
-
-@pytest.mark.parametrize("case", ["unconfigured", "unpriced", "expired", "future", "model-only"])
-def test_unpriced_turn_is_refused(case):
-    settings = billing()
-    if case == "unconfigured":
-        settings.deployments.clear()
-    elif case == "unpriced":
-        settings.models.clear()
-    elif case == "expired":
-        settings.models["underlying-model"][0] = settings.models["underlying-model"][0].model_copy(
-            update={"valid_before": NOW.date()}
-        )
-    elif case == "future":
-        settings.models["underlying-model"][0] = settings.models["underlying-model"][0].model_copy(
-            update={"effective_from": NOW.date() + timedelta(days=1)}
-        )
-    deployment = "underlying-model" if case == "model-only" else "acme-production"
-    with pytest.raises(AdmissionDenied, match="backend_unsupported"):
-        require_selfhosted_price(settings, deployment)
-
-
-@pytest.mark.parametrize("value", ["0", "-1", "NaN", "Infinity"])
-def test_invalid_or_free_model_rates_are_rejected(value):
+@pytest.mark.parametrize("value", ["-1", "NaN", "Infinity"])
+def test_invalid_model_rates_are_rejected(value):
     with pytest.raises(ValidationError):
-        SelfhostedModelPrice(effective_from=NOW.date(), input=value, output="1", cache_read="0")
+        SelfhostedTariff.model_validate({**TARIFF.model_dump(), "input": value})
 
 
-def test_deployment_cannot_shadow_another_underlying_model_tariff():
-    settings = billing()
-    settings.deployments["underlying-model"] = "some-other-model"
-    with pytest.raises(ValueError, match="priced underlying model"):
-        selfhosted_prices(settings)
-
-
-def test_nested_environment_settings(monkeypatch):
-    monkeypatch.setenv("DAIMON_BILLING__SELFHOSTED__DEPLOYMENTS", '{"blue":"gpt-example"}')
-    monkeypatch.setenv(
-        "DAIMON_BILLING__SELFHOSTED__MODELS",
-        '{"gpt-example":[{"effective_from":"2026-01-01","input":"2","output":"10","cache_read":"0.5"}]}',
+def test_tariff_price_carries_the_long_context_tier():
+    tiered = SelfhostedTariff.model_validate(
+        {
+            **TARIFF.model_dump(),
+            "long_context_above_tokens": 200_000,
+            "long_context_input_multiplier": "2",
+            "long_context_output_multiplier": "1.5",
+        }
     )
-    settings = Settings(database={"url": "postgresql+asyncpg://localhost/unused"})
-    assert require_selfhosted_price(settings.billing.selfhosted, "blue").input == 2
+    price = tiered.price(NOW.date())
+    assert price.max_priced_input_tokens == 200_000
+    assert price.long_context_multipliers == (Decimal(2), Decimal("1.5"))
+    assert TARIFF.price().long_context_multipliers is None
 
 
 @pytest_asyncio.fixture
@@ -165,15 +134,14 @@ async def sessions(db_engine, db_clean):
     return sm
 
 
-async def admit(sessions, *, settings=None, key="turn-admission-1", deployment="acme-production"):
+async def admit(sessions, *, tariff=TARIFF, key="turn-admission-1"):
     return await admit_selfhosted_usage(
         sessionmaker=sessions,
         tenant_id=TENANT,
         binding_id="selfhosted-binding",
         session_ref=observation().session,
         admission_key=key,
-        deployment=deployment,
-        billing=settings or billing(),
+        tariff=tariff,
     )
 
 
@@ -204,9 +172,16 @@ async def pending(sessions, tenant=TENANT):
         return (await list_pending_usage(session, tenant_id=tenant)).rows
 
 
-@pytest.mark.parametrize("model", ["underlying-model", "acme-production"])
-async def test_metered_request_debits_once_with_cached_and_reasoning_subsets(sessions, model):
-    usage = observation(model=ModelRef(provider="selfhosted", id=model))
+async def spent(sessions, tenant=TENANT):
+    """What the tenant's spend caps and summaries count, before markup."""
+    async with sessions() as session:
+        return await usage_events.cost_for_tenant_since(
+            session, tenant_id=tenant, since=NOW - timedelta(days=1)
+        )
+
+
+async def test_metered_request_debits_once_with_cached_and_reasoning_subsets(sessions):
+    usage = observation()
     results = await asyncio.gather(record(sessions, usage), record(sessions, usage))
     assert sorted(results) == [False, True]
     # (800 * 2 + 200 * .5 + 100 * 10) / 1M * 1.5; reasoning is within output.
@@ -218,6 +193,14 @@ async def test_metered_request_debits_once_with_cached_and_reasoning_subsets(ses
         rows = await usage_events.list_for_tenant(session, tenant_id=TENANT)
     assert len(rows) == 1
     assert rows[0].input_tokens == 800 and rows[0].cache_read_input_tokens == 200
+
+
+async def test_a_workers_request_bills_once_to_the_reply_and_counts_in_its_caps(sessions):
+    usage = observation(thread_id="w1")
+    assert await record(sessions, usage)
+    assert not await record(sessions, usage)
+    assert await balance(sessions) == Decimal("-0.004050")
+    assert await spent(sessions) == pytest.approx(0.0027)
 
 
 @pytest.mark.parametrize("counts", [True, False])
@@ -267,6 +250,201 @@ async def test_missing_infrastructure_and_unexpected_model_remain_pending(sessio
     assert len(gaps) == 1 and gaps[0].model == "surprise"
 
 
+@pytest.mark.parametrize(
+    ("tariff", "changes", "reason"),
+    [
+        (TARIFF, {"web_searches": 1}, "web_search_unpriced"),
+        (REPORTED, {"web_searches": 1, "reported_cost_usd": None}, "web_search_unpriced"),
+        (REPORTED, {"output_tokens": None}, "usage_counts_missing"),
+        (REPORTED, {"model": ModelRef(provider="selfhosted", id="other-model")}, "model_mismatch"),
+    ],
+    ids=["table_search", "unreported_search", "counts", "model"],
+)
+async def test_an_unknown_cost_stays_pending_under_its_reason(sessions, tariff, changes, reason):
+    """Nothing bounds these costs: no listed rate and no reported cost, or no counts."""
+    await admit(sessions, tariff=tariff, key="reported")
+    usage = observation(**{"reported_cost_usd": Decimal("0.001"), **changes})
+    assert not await record(sessions, usage, admission_key="reported")
+    assert await balance(sessions) == 0, "an unknown cost is never billed"
+    gaps = await pending(sessions)
+    assert [gap.reason for gap in gaps] == [reason], "and never dropped"
+    assert await spent(sessions) == 0, "nor counted toward a cap at a guess"
+
+
+@pytest.mark.parametrize(
+    ("tariff", "reported", "debit", "capped"),
+    [
+        (REPORTED, "0.001", "-0.001500", None),
+        (REPORTED, "0.01", "-0.005550", {"reported_usd": "0.01", "frozen_usd": "0.0037"}),
+        (TARIFF, "0.001", "-0.004050", None),
+    ],
+    ids=["reported_below", "frozen_caps", "table_ignores_reported"],
+)
+async def test_a_reported_cost_bills_up_to_the_frozen_price_once(
+    sessions, tariff, reported, debit, capped
+):
+    await admit(sessions, tariff=tariff, key="priced")
+    usage = observation(reported_cost_usd=Decimal(reported))
+    assert await record(sessions, usage, admission_key="priced")
+    assert not await record(sessions, usage, admission_key="priced"), "a replay is no receipt"
+    assert await balance(sessions) == Decimal(debit), "billed once, with markup"
+    assert await spent(sessions) == pytest.approx(float(Decimal(debit) / Decimal("-1.5")))
+    async with sessions() as db:
+        context = await contexts.read_context(
+            db,
+            tenant_id=TENANT,
+            binding_id="selfhosted-binding",
+            key=contexts.context_key("receipt", "selfhosted-binding", usage.id),
+        )
+    assert context is not None
+    assert context.get("capped_costs", {}).get("1") == capped, "a cap that bites is recorded"
+
+
+@pytest.mark.parametrize(
+    ("tariff", "changes", "debit"),
+    [
+        # The reported 0.004 bills: the unlisted rate never caps it.
+        (REPORTED, {"input_cache_write_tokens": 50}, "-0.006000"),
+        (REPORTED, {"web_searches": 1}, "-0.006000"),
+        # Unreported: the 50 written tokens bill at the input rate, 0.0027 + 0.001 in all.
+        (REPORTED, {"input_cache_write_tokens": 50, "reported_cost_usd": None}, "-0.005550"),
+        # 50 of 800 uncached input tokens written: (750 * 2 + 50 * 2 + 200 * .5 + 1000) / 1M.
+        (TARIFF, {"input_cache_write_tokens": 50}, "-0.004050"),
+    ],
+    ids=["reported_write", "reported_search", "unreported_write", "table_write"],
+)
+async def test_a_rate_the_model_does_not_list_never_leaves_a_request_unbilled(
+    sessions, tariff, changes, debit
+):
+    """A reported cost bills as reported; otherwise a cache write bills as input. A side
+    call and the reply limit count the same."""
+    from daimon.core.selfhosted_usage import selfhosted_cost
+    from daimon.core.turn.host_spend_cap import priced_cents
+
+    await admit(sessions, tariff=tariff, key="unlisted")
+    usage = observation(**{"reported_cost_usd": Decimal("0.004"), **changes})
+    assert await record(sessions, usage, admission_key="unlisted"), "billed, not pending"
+    assert await pending(sessions) == []
+    assert await balance(sessions) == Decimal(debit)
+    cost = Decimal(debit) / Decimal("-1.5")
+    assert await spent(sessions) == pytest.approx(float(cost))
+    price = tariff.price(NOW.date())
+    assert selfhosted_cost(usage, price, infrastructure_usd=Decimal(0)) == cost, "a side call"
+    assert priced_cents([usage], price, "selfhosted") == cost * 100, "the reply limit"
+
+
+async def test_the_reply_limit_counts_each_requests_infrastructure():
+    """A reply's limit counts what it is billed before markup, infrastructure included."""
+    from daimon.core.turn.host_spend_cap import SpendGuard
+
+    async def notify() -> None: ...
+
+    # Each request bills 0.0027 USD of tokens and 0.01 of infrastructure: 3 reach 3.81 cents.
+    usage = [observation(id=f"request-{n}") for n in range(3)]
+
+    async def read():
+        return usage
+
+    price = TARIFF.price(NOW.date())
+    counted = SpendGuard(
+        limit_cents=3,
+        price=price,
+        notify=notify,
+        provider="selfhosted",
+        infrastructure_usd=Decimal("0.01"),
+    )
+    assert await counted.exceeded(read), "3.81 cents passes a 3 cent limit"
+    tokens_only = SpendGuard(limit_cents=3, price=price, notify=notify, provider="selfhosted")
+    assert not await tokens_only.exceeded(read), "0.81 cents of tokens alone does not"
+
+
+async def test_the_reply_limit_counts_an_unlisted_cache_write_as_its_bill_does():
+    """A cache write the tariff lists no rate for counts as input, as it is billed."""
+    from daimon.core.turn.host_spend_cap import SpendGuard
+
+    async def notify() -> None: ...
+
+    # Each request bills 0.0027 USD, its 50 written tokens at the input rate: 4 reach 1.08 cents.
+    usage = [observation(id=f"request-{n}", input_cache_write_tokens=50) for n in range(4)]
+
+    async def read():
+        return usage
+
+    guard = SpendGuard(
+        limit_cents=1, price=TARIFF.price(NOW.date()), notify=notify, provider="selfhosted"
+    )
+    assert await guard.exceeded(read), "priced, not left unpriced"
+
+
+async def test_usage_read_in_a_later_turn_bills_whom_its_own_turn_billed(sessions):
+    """In a shared thread B's turn reads A's leftover request: it bills A, A's channel and
+    agent. An admission saved before it named them bills the caller, as before."""
+    from daimon.core.selfhosted_usage import ChargedTo
+
+    await admit_selfhosted_usage(
+        sessionmaker=sessions,
+        tenant_id=TENANT,
+        binding_id="selfhosted-binding",
+        session_ref=observation().session,
+        admission_key="turn-a",
+        tariff=TARIFF,
+        charged_to=ChargedTo(platform_user_id="person-a", channel_id="channel", agent_id="agent-a"),
+    )
+    leftover = observation(id="selfhosted:request:a-1")
+    assert await record(
+        sessions, leftover, admission_key="turn-a", platform_user_id="person-b", agent_id="agent-b"
+    )
+    older = observation(id="selfhosted:request:old-1")
+    assert await record(sessions, older, platform_user_id="person-b", agent_id="agent-b")
+    async with sessions() as session:
+        rows = await usage_events.list_for_tenant(session, tenant_id=TENANT)
+    billed = {row.event_id.rsplit(":", 1)[-1]: (row.platform_user_id, row.agent_id) for row in rows}
+    assert billed == {"a-1": ("person-a", "agent-a"), "old-1": ("person-b", "agent-b")}
+
+
+async def test_a_free_model_settles_infrastructure_only_whatever_it_reports(sessions):
+    await admit(sessions, tariff=FREE, key="free")
+    usage = observation(
+        input_cache_write_tokens=50, web_searches=2, reported_cost_usd=Decimal("0.5")
+    )
+    assert await record(sessions, usage, admission_key="free", infrastructure_usd=Decimal("0.01"))
+    assert await pending(sessions) == []
+    assert await balance(sessions) == Decimal("-0.015000")
+    assert await spent(sessions) == pytest.approx(0.01)
+
+
+async def test_one_tenants_admission_never_prices_another_tenants_request(sessions):
+    other = uuid.UUID("87000000-0000-0000-0000-000000000000")
+    async with sessions() as db, db.begin():
+        await make_tenant(db, id=other)
+    await mux_state.PostgresStateStore(sessions).put_binding(
+        ProviderBinding(
+            id="other-binding",
+            thread=ThreadRef(
+                channel=ChannelRef(tenant_id=str(other), platform="teams", channel_id="channel"),
+                thread_id="thread",
+            ),
+            provider="selfhosted",
+            profile="selfhosted.loop",
+            native_refs={"session": "other-session"},
+            generation=1,
+            config_revision=1,
+        ),
+        expected_generation=0,
+    )
+    session = observation().session.model_copy(
+        update={"id": "other-session", "tenant_id": str(other)}
+    )
+    usage = observation(session=session)
+    assert not await record(sessions, usage, tenant_id=other, binding_id="other-binding"), (
+        "the same admission key under another tenant finds nothing to price with"
+    )
+    async with sessions() as db:
+        assert await tenant_ledger.get_balance(db, tenant_id=other) == 0
+    assert [gap.reason for gap in await pending(sessions, other)] == ["admission_missing"]
+    assert await balance(sessions) == 0 and await pending(sessions) == []
+
+
 async def test_missing_admission_preserves_receipt_for_reconciliation(sessions):
     assert not await record(sessions, observation(), admission_key=None)
     assert await balance(sessions) == 0
@@ -275,7 +453,7 @@ async def test_missing_admission_preserves_receipt_for_reconciliation(sessions):
 
 
 @pytest.mark.parametrize("initial_key", [None, "wrong-key"])
-@pytest.mark.parametrize("initial_model", [None, "acme-production", "underlying-model"])
+@pytest.mark.parametrize("initial_model", [None, "underlying-model"])
 async def test_unassociated_receipt_adopts_existing_admission_once(
     sessions, initial_key, initial_model
 ):
@@ -285,23 +463,12 @@ async def test_unassociated_receipt_adopts_existing_admission_once(
     assert not await record(sessions, usage, admission_key=initial_key)
     assert (await pending(sessions))[0].reason == "admission_missing"
     # Model-less usage needs a measured correction with the recovered identity.
-    repaired = observation(
-        revision=2 if initial_model is None else 1,
-        model=ModelRef(provider="selfhosted", id="acme-production"),
-    )
+    repaired = observation(revision=2 if initial_model is None else 1)
     assert await record(sessions, repaired)
     assert await balance(sessions) == Decimal("-0.004050")
-    expensive = billing()
-    expensive.models["underlying-model"][0] = expensive.models["underlying-model"][0].model_copy(
-        update={"input": Decimal("20"), "output": Decimal("100")}
-    )
-    await admit(sessions, settings=expensive, key="different-admission")
+    await admit(sessions, tariff=PRICIER, key="different-admission")
     correction = repaired.model_copy(
-        update={
-            "revision": repaired.revision + 1,
-            "output_tokens": 200,
-            "model": ModelRef(provider="selfhosted", id="underlying-model"),
-        }
+        update={"revision": repaired.revision + 1, "output_tokens": 200}
     )
     assert await record(sessions, correction, admission_key="different-admission")
     assert await balance(sessions) == Decimal("-0.005550")
@@ -327,25 +494,9 @@ async def test_harness_clock_lag_uses_frozen_tolerance(sessions, lag_ms, expecte
         assert (await pending(sessions))[0].reason == "admission_after_request"
 
 
-async def test_clock_tolerance_is_configurable_and_frozen_at_admission(sessions):
-    strict = billing()
-    strict.admission_clock_skew_s = 0
-    admitted = await admit(sessions, settings=strict, key="strict")
-    assert admitted.admission_clock_skew_s == 0
-    assert not await record(
-        sessions,
-        observation(observed_at=NOW - timedelta(milliseconds=300)),
-        admission_key="strict",
-    )
-    assert (await pending(sessions))[0].reason == "admission_after_request"
-    assert (await admit(sessions, key="strict")).admission_clock_skew_s == 0
-
-
 async def test_wrong_existing_admission_does_not_pin_receipt(sessions):
-    other = billing()
-    other.models["other-model"] = other.models["underlying-model"]
-    other.deployments["other-deployment"] = "other-model"
-    await admit(sessions, settings=other, key="wrong-existing", deployment="other-deployment")
+    other = TARIFF.model_copy(update={"model_id": "other-model"})
+    await admit(sessions, tariff=other, key="wrong-existing")
     assert not await record(sessions, observation(), admission_key="wrong-existing")
     assert (await pending(sessions))[0].reason == "model_mismatch"
     assert await record(sessions, observation())
@@ -369,7 +520,7 @@ async def test_adoption_cannot_hide_original_request_before_admission(sessions):
 
 
 async def test_concurrent_adoption_settles_once(sessions):
-    usage = observation(model=ModelRef(provider="selfhosted", id="acme-production"))
+    usage = observation()
     assert not await record(sessions, usage, admission_key=None)
     assert sorted(await asyncio.gather(record(sessions, usage), record(sessions, usage))) == [
         False,
@@ -378,23 +529,13 @@ async def test_concurrent_adoption_settles_once(sessions):
     assert await balance(sessions) == Decimal("-0.004050")
 
 
-async def test_deployment_remap_never_changes_admitted_tariff_or_corrections(sessions):
+async def test_catalog_change_never_changes_admitted_tariff_or_corrections(sessions):
     original = await admit(sessions)
-    settings = billing()
-    settings.models["new-model"] = [
-        SelfhostedModelPrice(
-            effective_from=date(2026, 1, 1),
-            input="20",
-            output="100",
-            cache_read="5",
-        )
-    ]
-    settings.deployments["acme-production"] = "new-model"
-    # Idempotent recovery loads original admission, even with a remapped deployment.
-    recovered = await admit(sessions, settings=settings)
+    # Idempotent recovery loads the original admission, even after a catalog change.
+    recovered = await admit(sessions, tariff=PRICIER)
     assert recovered == original
-    assert recovered.underlying_model == "underlying-model"
-    usage = observation(model=ModelRef(provider="selfhosted", id="acme-production"))
+    assert recovered.tariff == TARIFF
+    usage = observation()
     assert not await record(sessions, usage, infrastructure_usd=None)
     assert await record(sessions, usage)
     assert await balance(sessions) == Decimal("-0.004050")
@@ -403,38 +544,78 @@ async def test_deployment_remap_never_changes_admitted_tariff_or_corrections(ses
     assert not await record(sessions, usage)
 
 
-async def test_restarted_recorder_uses_persisted_tariff_not_remapped_deployment(sessions):
-    usage = observation(
-        model=ModelRef(provider="selfhosted", id="acme-production"),
-        input_cached_tokens=0,
-        output_tokens=20,
-        output_reasoning_tokens=0,
+async def test_a_turns_abilities_come_from_its_admitted_snapshot(sessions):
+    plain = TARIFF.model_copy(update={"supports": ("tools",), "input_kinds": ("text",)})
+    capable = TARIFF.model_copy(
+        update={
+            "supports": ("effort", "tools", "web_search"),
+            "input_kinds": ("image", "text"),
+            "web_search": Decimal("0.01"),
+        }
     )
+    first = await admit(sessions, tariff=plain, key="abilities-1")
+    assert first.tariff.abilities() == ModelAbilities(
+        effort=False, web_search=False, input=frozenset({"text"})
+    )
+    assert capable.abilities() == ModelAbilities(
+        effort=True, web_search=True, input=frozenset({"image", "text"})
+    )
+    unpriced = capable.model_copy(update={"web_search": None})
+    assert unpriced.abilities().web_search is False, "a search with no known price is absent"
+    retried = await admit(sessions, tariff=capable, key="abilities-1")
+    assert retried.tariff.abilities() == first.tariff.abilities(), "a retry reads the snapshot"
+
+
+async def test_one_tenants_snapshot_never_gives_abilities_to_another_tenants_turn(sessions):
+    other = uuid.UUID("87000000-0000-0000-0000-000000000001")
+    async with sessions() as db, db.begin():
+        await make_tenant(db, id=other)
+    await mux_state.PostgresStateStore(sessions).put_binding(
+        ProviderBinding(
+            id="other-binding",
+            thread=ThreadRef(
+                channel=ChannelRef(tenant_id=str(other), platform="teams", channel_id="channel"),
+                thread_id="thread",
+            ),
+            provider="selfhosted",
+            profile="selfhosted.loop",
+            native_refs={"session": "other-session"},
+            generation=1,
+            config_revision=1,
+        ),
+        expected_generation=0,
+    )
+    mine = TARIFF.model_copy(update={"supports": ("effort",)})
+    await admit(sessions, tariff=mine, key="abilities-2")
+    session = observation().session.model_copy(
+        update={"id": "other-session", "tenant_id": str(other)}
+    )
+    theirs = await admit_selfhosted_usage(
+        sessionmaker=sessions,
+        tenant_id=other,
+        binding_id="other-binding",
+        session_ref=session,
+        admission_key="abilities-2",
+        tariff=TARIFF.model_copy(update={"supports": ()}),
+    )
+    assert theirs.tariff.abilities().effort is False
+    assert (await admit(sessions, key="abilities-2")).tariff.abilities().effort is True
+
+
+async def test_restarted_recorder_uses_persisted_tariff_not_current_catalog(sessions):
+    usage = observation(input_cached_tokens=0, output_tokens=20, output_reasoning_tokens=0)
     assert not await record(sessions, usage, infrastructure_usd=None, markup=Decimal(1))
-    remapped = billing()
-    remapped.models["new-model"] = [
-        SelfhostedModelPrice(
-            effective_from=date(2026, 1, 1), input="10", output="50", cache_read="0"
-        )
-    ]
-    remapped.deployments["acme-production"] = "new-model"
-    assert require_selfhosted_price(remapped, "acme-production").input == 10
     # Recreate the factory, as recovery does, without retaining an admission object.
     recovered_sessions = async_sessionmaker(sessions.kw["bind"], expire_on_commit=False)
-    recovered = await admit(recovered_sessions, settings=remapped)
-    assert recovered.underlying_model == "underlying-model"
-    assert recovered.tariff_effective_from == date(2026, 1, 1)
-    # Earlier snapshots hold the same date inside their saved tariff.
-    legacy = recovered.model_dump(mode="json", exclude={"tariff_effective_from"})
-    assert SelfhostedTariffAdmission.model_validate(legacy).price() == recovered.price()
+    recovered = await admit(recovered_sessions, tariff=PRICIER)
+    assert recovered.tariff == TARIFF
     key = contexts.context_key("receipt", "selfhosted-binding", usage.id)
     async with recovered_sessions() as db:
         saved = await contexts.read_context(
             db, tenant_id=TENANT, binding_id="selfhosted-binding", key=key
         )
-    assert saved["admission"]["deployment"] == "acme-production"
-    assert saved["admission"]["underlying_model"] == "underlying-model"
-    assert saved["admission"]["tariff_effective_from"] == "2026-01-01"
+    assert saved["admission"]["model_id"] == "underlying-model"
+    assert saved["admission"]["tariff"]["as_of"] == "2026-01-01"
     # The receipt association alone suffices; no live settings or key are needed.
     assert await record(recovered_sessions, usage, admission_key=None, markup=Decimal(1))
     assert await balance(recovered_sessions) == Decimal("-0.002200")
@@ -445,13 +626,9 @@ async def test_restarted_recorder_uses_persisted_tariff_not_remapped_deployment(
 @pytest.mark.parametrize("completeness", ["unknown", "measured"])
 @pytest.mark.parametrize(
     ("first_model", "next_model"),
-    [
-        ("acme-production", "underlying-model"),
-        ("underlying-model", "acme-production"),
-        (None, "acme-production"),
-    ],
+    [("underlying-model", "underlying-model"), (None, "underlying-model")],
 )
-async def test_alias_changes_retain_canonical_accounting_identity(
+async def test_corrections_retain_one_accounting_identity(
     sessions, first_model, next_model, completeness
 ):
     from daimon.core._models import AccountingOutbox
@@ -473,8 +650,9 @@ async def test_alias_changes_retain_canonical_accounting_identity(
     assert not await record(sessions, corrected)
     assert not await record(sessions, first)
     assert await balance(sessions) == Decimal("-0.005550")
+    assert await spent(sessions) == pytest.approx(0.0037), "caps count the correction once"
     assert await pending(sessions) == []
-    # Keep source aliases for audit while native token meters stay untouched.
+    # Keep reported models for audit while native token meters stay untouched.
     key = contexts.context_key("receipt", "selfhosted-binding", first.id)
     async with sessions() as db:
         saved = await contexts.read_context(
@@ -494,22 +672,13 @@ async def test_alias_changes_retain_canonical_accounting_identity(
     assert first.native_meter == corrected.native_meter == {"request_id": "request-1"}
 
 
-async def test_rate_change_and_removal_cannot_reprice_pending_receipt(sessions):
+async def test_rate_change_cannot_reprice_pending_receipt(sessions):
     original = await admit(sessions)
     assert not await record(sessions, observation(), infrastructure_usd=None)
-    settings = billing()
-    settings.models["underlying-model"].append(
-        SelfhostedModelPrice(
-            effective_from=NOW.date(),
-            input="20",
-            output="100",
-            cache_read="5",
-        )
-    )
-    recovered = await admit(sessions, settings=settings)
+    recovered = await admit(sessions, tariff=PRICIER)
     assert recovered.tariff == original.tariff
     # A newly admitted turn sees the new rate. Old receipts never consult it.
-    fresh = await admit(sessions, settings=settings, key="new-turn")
+    fresh = await admit(sessions, tariff=PRICIER, key="new-turn")
     assert fresh.tariff.input == Decimal("20")
     assert await record(sessions, observation())
     assert await balance(sessions) == Decimal("-0.004050")
@@ -517,55 +686,49 @@ async def test_rate_change_and_removal_cannot_reprice_pending_receipt(sessions):
         sessions, observation(revision=2, output_tokens=200), admission_key="new-turn"
     )
     assert await balance(sessions) == Decimal("-0.005550")
-    assert (await admit(sessions, settings=SelfhostedBillingSettings())).tariff == original.tariff
 
 
-@pytest.mark.parametrize("case", ["dangling", "clash", "duplicate", "overlap"])
-def test_invalid_tariff_config_refuses_startup(case):
-    config = billing().model_dump()
-    if case == "dangling":
-        config["deployments"]["blue"] = "missing"
-    elif case == "clash":
-        config["models"]["blue"] = config["models"]["underlying-model"]
-        config["deployments"]["blue"] = "underlying-model"
-    elif case == "duplicate":
-        config["models"]["underlying-model"] *= 2
-    else:
-        config["models"]["underlying-model"][0]["valid_before"] = date(2027, 1, 1)
-        config["models"]["underlying-model"].append(
-            {
-                "effective_from": NOW.date(),
-                "input": "3",
-                "output": "15",
-                "cache_read": "1",
-            }
+async def test_frozen_infrastructure_cost_wins_over_the_current_one(sessions):
+    frozen = TARIFF.model_copy(update={"infrastructure_usd": Decimal("0.001")})
+    await admit(sessions, tariff=frozen, key="with-infrastructure")
+    assert await record(
+        sessions, observation(), admission_key="with-infrastructure", infrastructure_usd=None
+    )
+    # (0.0027 tokens + 0.001 infrastructure) * 1.5.
+    assert await balance(sessions) == Decimal("-0.005550")
+
+
+async def test_old_snapshot_settles_at_its_old_rates(sessions):
+    old = {
+        "admission_key": "old-turn",
+        "binding_id": "selfhosted-binding",
+        "session": observation().session.model_dump(mode="json"),
+        "deployment": "acme-production",
+        "underlying_model": "underlying-model",
+        "tariff_effective_from": "2026-01-01",
+        "tariff": {
+            "effective_from": "2026-01-01",
+            "input": "2",
+            "output": "10",
+            "cache_read": "0.5",
+        },
+        "admitted_at": NOW.isoformat(),
+        "admission_clock_skew_s": 5,
+    }
+    async with sessions() as db, db.begin():
+        await contexts.create_context(
+            db,
+            tenant_id=TENANT,
+            binding_id="selfhosted-binding",
+            key=contexts.context_key("admission", "selfhosted-binding", "old-turn"),
+            value=old,
         )
+    usage = observation(model=ModelRef(provider="selfhosted", id="acme-production"))
+    assert await record(sessions, usage, admission_key="old-turn")
+    assert await balance(sessions) == Decimal("-0.004050")
+    assert await pending(sessions) == []
     with pytest.raises(ValidationError):
-        SelfhostedBillingSettings.model_validate(config)
-
-
-def test_history_selects_effective_windows_and_gaps():
-    settings = billing()
-    settings.models["underlying-model"][0] = settings.models["underlying-model"][0].model_copy(
-        update={"valid_before": date(2026, 6, 1)}
-    )
-    settings.models["underlying-model"].append(
-        SelfhostedModelPrice(
-            effective_from=date(2026, 7, 1),
-            input="3",
-            output="15",
-            cache_read="1",
-        )
-    )
-    assert (
-        selfhosted_prices(settings, on=date(2026, 5, 1))[("selfhosted", "acme-production")].input
-        == 2
-    )
-    assert not selfhosted_prices(settings, on=date(2026, 6, 15))
-    assert (
-        selfhosted_prices(settings, on=date(2026, 7, 1))[("selfhosted", "acme-production")].input
-        == 3
-    )
+        SelfhostedTariffAdmission.model_validate({**old, "tariff_effective_from": "2026-02-01"})
 
 
 async def test_bad_pricing_context_does_not_drop_the_native_receipt(sessions):
@@ -599,14 +762,12 @@ async def test_bad_pricing_context_does_not_drop_the_native_receipt(sessions):
 
 @pytest.mark.parametrize("settled_first", [False, True])
 @pytest.mark.parametrize("corruption", ["rates", "identity", "changed_identity", "record"])
-async def test_corrupt_receipt_tariff_keeps_alias_correction_durable(
-    sessions, settled_first, corruption
-):
+async def test_corrupt_receipt_tariff_keeps_correction_durable(sessions, settled_first, corruption):
     from daimon.core._models import MuxOperation
     from mux.state.operations import OperationRecord
     from sqlalchemy import select, update
 
-    first = observation(model=ModelRef(provider="selfhosted", id="acme-production"))
+    first = observation()
     assert (
         await record(sessions, first, infrastructure_usd=Decimal(0) if settled_first else None)
         is settled_first
@@ -623,16 +784,15 @@ async def test_corrupt_receipt_tariff_keeps_alias_correction_durable(
             if corruption == "rates":
                 admission["tariff"] = {"invalid": True}
             elif corruption == "changed_identity":
-                admission["underlying_model"] = "different-model"
+                admission["model_id"] = "different-model"
             else:
-                del admission["underlying_model"]
+                del admission["model_id"]
             result["admission"] = admission
             damaged = saved.model_copy(update={"result": result}).model_dump(mode="json")
         await db.execute(update(MuxOperation).where(MuxOperation.key == key).values(record=damaged))
     correction = observation(
         revision=2,
         output_tokens=200,
-        model=ModelRef(provider="selfhosted", id="acme-production"),
         native_meter={"request_id": "request-1", "corrected": True},
     )
     assert not await record(sessions, correction)
@@ -669,16 +829,11 @@ async def test_midnight_clock_lag_prices_from_frozen_admission_date(sessions, mo
             return host_at
 
     monkeypatch.setattr(metering, "datetime", MidnightClock)
-    settings = billing()
-    settings.models["underlying-model"][0] = settings.models["underlying-model"][0].model_copy(
-        update={"effective_from": host_at.date()}
-    )
-    admitted = await admit(sessions, settings=settings, key="midnight")
-    assert admitted.tariff_effective_from == host_at.date()
+    tariff = TARIFF.model_copy(update={"as_of": host_at.date()})
+    admitted = await admit(sessions, tariff=tariff, key="midnight")
+    assert admitted.tariff.as_of == host_at.date()
     assert admitted.price().checked_on == admitted.price().admitted_on == host_at.date()
-    usage = observation(
-        observed_at=harness_at, model=ModelRef(provider="selfhosted", id="acme-production")
-    )
+    usage = observation(observed_at=harness_at)
     assert await record(sessions, usage, admission_key="midnight")
     assert not await record(sessions, usage, admission_key="midnight")
     assert await balance(sessions) == Decimal("-0.004050")
@@ -741,3 +896,216 @@ async def test_bad_row_is_flagged_without_hiding_other_pending_rows(sessions):
     assert len(page.rows) == 2 and page.invalid_rows == 1
     assert {row.reason for row in page.rows} == {"invalid_observation", "usage_unknown"}
     assert next(row for row in page.rows if row.reason == "invalid_observation").session_id is None
+
+
+def _harness_event(seq, type_, data):
+    return {
+        "seq": seq,
+        "session_id": "session",
+        "turn_id": "turn-a",
+        "at": NOW.isoformat(),
+        "type": type_,
+        "data": data,
+    }
+
+
+HARNESS_EVENTS = [
+    _harness_event(1, "model_request_started", {"request_id": "r1", "model": "underlying-model"}),
+    _harness_event(2, "turn_ended", {"outcome": "interrupted"}),
+    # Reported some seconds after the turn ended, once nobody reads the session.
+    _harness_event(
+        3,
+        "usage",
+        {
+            "request_id": "r1",
+            "model": "underlying-model",
+            "input_tokens": 1000,
+            "cached_input_tokens": 200,
+            "output_tokens": 100,
+            "reasoning_tokens": 60,
+        },
+    ),
+]
+
+
+async def _replay(sessions, events, *, after, person):
+    from daimon.core.selfhosted_usage import replay_usage
+    from mux.drivers.selfhosted import wire
+
+    async def record_one(value):
+        return await record(
+            sessions, value, admission_key="selfhosted:turn:turn-a", platform_user_id=person
+        )
+
+    return await replay_usage(
+        sessions,
+        tenant_id=TENANT,
+        binding_id="selfhosted-binding",
+        native=observation().session,
+        events=[wire.Event.model_validate(event) for event in events],
+        after=after,
+        record=record_one,
+    )
+
+
+CUT = _harness_event(
+    1,
+    "error",
+    {"kind": "usage_unavailable", "message": "cut", "retryable": False, "request_id": "r1"},
+)
+
+
+@pytest.mark.parametrize("first", [HARNESS_EVENTS[0], CUT], ids=["started", "cut"])
+async def test_the_scheduler_bills_usage_the_harness_reported_after_its_turn(
+    sessions, monkeypatch, first
+):
+    """A reply's reader stopped after the request started, or after the harness said a cut
+    stream's usage was unavailable; nobody writes there again. The scheduler reads the
+    session past its cursor and bills the reply's person once, and a turn reading the same
+    events later neither bills again nor moves the cursor back."""
+    events = [first, *HARNESS_EVENTS[1:]]
+    from types import SimpleNamespace
+
+    from daimon.core import selfhosted_models
+    from daimon.core.selfhosted_usage import ChargedTo
+    from daimon.core.stores import selfhosted_catalog
+    from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+
+    await admit_selfhosted_usage(
+        sessionmaker=sessions,
+        tenant_id=TENANT,
+        binding_id="selfhosted-binding",
+        session_ref=observation().session,
+        admission_key="selfhosted:turn:turn-a",
+        tariff=TARIFF,
+        charged_to=ChargedTo(platform_user_id="person-a", channel_id="channel", agent_id="agent"),
+    )
+    assert await _replay(sessions, events[:1], after=0, person="person-a") == 1
+    reads = []
+
+    class Harness:
+        async def request(self, method, path, *, session_id, after_seq, **_):
+            reads.append((method, path, after_seq))
+            return {"events": [e for e in events if e["seq"] > after_seq], "complete": True}
+
+    async def transport(*_):
+        return Harness()
+
+    async def setup(*_, **__):
+        return SimpleNamespace(infrastructure_usd=Decimal(0), deadline_s=300.0)
+
+    monkeypatch.setattr(selfhosted_models, "harness_transport", transport)
+    monkeypatch.setattr(selfhosted_catalog, "get_setup", setup)
+    rereads = SelfhostedRereads()
+    run = rereads.run
+    assert await run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(seconds=30)) == 0
+    assert reads == [], "the reply's own reads come first"
+    assert await run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(minutes=2)) == 1
+    assert reads == [("GET", "/v0/sessions/session/events?after_seq=1", 1)]
+    assert await balance(sessions) == Decimal("-0.004050")
+    assert await pending(sessions) == []
+    async with sessions() as db:
+        rows = await usage_events.list_for_tenant(db, tenant_id=TENANT)
+        cursor = await contexts.replay_cursor(db, tenant_id=TENANT, binding_id="selfhosted-binding")
+    assert [row.platform_user_id for row in rows] == ["person-a"] and cursor == 3
+    # A turn that read from the old cursor records nothing twice, and the cursor stays.
+    assert await _replay(sessions, events[:2], after=0, person="person-b") == 2
+    async with sessions() as db:
+        cursor = await contexts.replay_cursor(db, tenant_id=TENANT, binding_id="selfhosted-binding")
+    assert cursor == 3 and await balance(sessions) == Decimal("-0.004050")
+    assert await run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(hours=1)) == 0
+
+
+async def test_the_replay_cursor_never_moves_back_under_two_writers(db_clean, db_committing_engine):
+    """A reader that holds an older position waits for the newer one, then leaves the cursor."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    where = {"tenant_id": TENANT, "binding_id": "selfhosted-binding"}
+    async with sessions() as seed, seed.begin():
+        await make_tenant(seed, id=TENANT)
+        await contexts.advance_replay_cursor(seed, seq=1, **where)
+    async with sessions() as newer, newer.begin():
+        await contexts.advance_replay_cursor(newer, seq=10, **where)
+
+        async def older() -> None:
+            async with sessions() as db, db.begin():
+                await contexts.advance_replay_cursor(db, seq=5, **where)
+
+        task = asyncio.create_task(older())
+        await asyncio.sleep(0.3)
+    await task
+    async with sessions() as db:
+        assert await contexts.replay_cursor(db, **where) == 10
+
+
+async def test_the_scheduler_stops_reading_a_failed_request_once_its_reply_could_end(
+    sessions, monkeypatch
+):
+    """A failed request is never reported: the first read that succeeds after the reply's
+    deadline is the last, while a read that fails is retried."""
+    from types import SimpleNamespace
+
+    import httpx
+    from daimon.core import selfhosted_models
+    from daimon.core.stores import selfhosted_catalog
+    from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+    from structlog.testing import capture_logs
+
+    events = [CUT, HARNESS_EVENTS[1]]
+    assert await _replay(sessions, events[:1], after=0, person="person-a") == 1
+    down, reads = [True], []
+
+    class Harness:
+        async def request(self, method, path, *, session_id, after_seq, **_):
+            reads.append(after_seq)
+            if down[0]:
+                raise httpx.ConnectError("unreachable")
+            return {"events": [e for e in events if e["seq"] > after_seq], "complete": True}
+
+    async def transport(*_):
+        return Harness()
+
+    async def setup(*_, **__):
+        return SimpleNamespace(infrastructure_usd=Decimal(0), deadline_s=300.0)
+
+    monkeypatch.setattr(selfhosted_models, "harness_transport", transport)
+    monkeypatch.setattr(selfhosted_catalog, "get_setup", setup)
+    rereads = SelfhostedRereads()
+    with capture_logs() as logs:
+        for minutes, up in ((10, False), (12, True), (20, True)):
+            down[0] = not up
+            await rereads.run(sessions, markup=Decimal(1), now=NOW + timedelta(minutes=minutes))
+    assert reads == [1, 1], "a failed read is retried, a late one that succeeds is the last"
+    last = [log for log in logs if log["event"] == "selfhosted_late_usage.last_read"]
+    assert len(last) == 1, "logged once"
+    assert len(await pending(sessions)) == 1, "left pending, never dropped"
+    # Hours later a new reply there leaves its own request waiting: it is read.
+    later = NOW + timedelta(hours=4)
+    newer = {**HARNESS_EVENTS[0], "seq": 3, "at": later.isoformat()}
+    newer["data"] = {**newer["data"], "request_id": "r2"}
+    events.append(newer)
+    assert await _replay(sessions, [newer], after=2, person="person-a") == 3
+    await rereads.run(sessions, markup=Decimal(1), now=later + timedelta(minutes=2))
+    assert reads == [1, 1, 3], "a newer request on an ended binding starts fresh"
+
+
+async def test_the_scheduler_gives_up_on_unreported_usage_after_a_day(sessions, monkeypatch):
+    from daimon.core.turn import selfhosted_late_usage
+    from structlog.testing import capture_logs
+
+    assert await _replay(sessions, HARNESS_EVENTS[:1], after=0, person="person-a") == 1
+    tried = []
+
+    async def reread(*args, **_):
+        tried.append(args)
+        return True
+
+    monkeypatch.setattr(selfhosted_late_usage, "reread", reread)
+    rereads = selfhosted_late_usage.SelfhostedRereads()
+    with capture_logs() as logs:
+        for hours in (25, 26):
+            now = NOW + timedelta(hours=hours)
+            assert await rereads.run(sessions, markup=Decimal(1), now=now) == 0
+    assert tried == [], "never read once given up"
+    gave_up = [log for log in logs if log["event"] == "selfhosted_late_usage.gave_up"]
+    assert len(gave_up) == 1, "logged once"
+    assert len(await pending(sessions)) == 1, "left pending, never dropped"

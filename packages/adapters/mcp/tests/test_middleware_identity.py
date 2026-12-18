@@ -1481,7 +1481,8 @@ def _make_host_memory_app(
     [
         ({"no_confirmation_surface": True}, True, True),
         ({}, False, False),
-        ({"no_confirmation_surface": True, "anthropic_disabled": True}, False, True),
+        ({"no_confirmation_surface": True, "anthropic_disabled": True}, True, True),
+        ({"anthropic_disabled": True}, True, False),
     ],
 )
 async def test_host_tool_visibility_when_credential_varies_then_provider_turns_only(

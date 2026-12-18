@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 
 from daimon.core._models import (
     AccountingOutbox,
@@ -25,9 +27,10 @@ from mux.errors import ScopeViolation
 from mux.state.operations import OperationRecord
 from mux.state.usage_ledger import AppliedUsage, OutboxRow
 from pydantic import JsonValue
-from sqlalchemy import select, text, update
+from sqlalchemy import and_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 
 def context_key(kind: str, binding_id: str, identity: str) -> str:
@@ -241,8 +244,12 @@ async def note_pending_reason(
     revision: int,
     reason: str | None,
     native_model: ModelRef | None,
+    capped: tuple[Decimal, Decimal] | None = None,
 ) -> None:
-    """Save revision status and source aliases without replacing the admitted tariff."""
+    """Save revision status and source aliases without replacing the admitted tariff.
+
+    `capped` is (reported, frozen) USD when the frozen price capped a reported cost.
+    """
     query = select(MuxOperation.record).where(
         MuxOperation.tenant_id == tenant_id,
         MuxOperation.account_id == context_account(binding_id),
@@ -277,10 +284,15 @@ async def note_pending_reason(
     models.setdefault(
         str(revision), native_model.model_dump(mode="json") if native_model is not None else None
     )
+    prior_caps = record.result.get("capped_costs")
+    caps: dict[str, JsonValue] = dict(prior_caps) if isinstance(prior_caps, dict) else {}
+    if capped is not None:
+        caps[str(revision)] = {"reported_usd": str(capped[0]), "frozen_usd": str(capped[1])}
     result: dict[str, JsonValue] = {
         **record.result,
         "pending_reasons": reasons,
         "native_models": models,
+        **({"capped_costs": caps} if caps else {}),
     }
     record = record.model_copy(update={"result": result})
     await session.execute(
@@ -335,3 +347,69 @@ async def advance_replay_cursor(
         )
         .values(record=record.model_copy(update={"result": {"seq": seq}}).model_dump(mode="json"))
     )
+
+
+@dataclass(frozen=True)
+class AwaitedUsage:
+    """A self-hosted binding's newest request whose usage is still unknown."""
+
+    tenant_id: uuid.UUID
+    row: OutboxRow
+    platform_user_id: str | None
+    channel_id: str | None
+
+
+async def awaited_usage(
+    session: AsyncSession, *, seen_since: datetime, limit: int
+) -> list[AwaitedUsage]:
+    """One per self-hosted binding with a request seen since `seen_since` whose newest
+    revision is still unknown and unbilled: its newest such request, newest first."""
+    newer = aliased(AccountingOutbox)
+    superseded = (
+        select(newer.revision)
+        .where(
+            newer.binding_id == AccountingOutbox.binding_id,
+            newer.observation_id == AccountingOutbox.observation_id,
+            newer.revision > AccountingOutbox.revision,
+        )
+        .exists()
+    )
+    seen = UsageObservation.observed_at
+    newest = (
+        select(
+            AccountingOutbox.tenant_id,
+            AccountingOutbox.row,
+            AccountingOutbox.platform_user_id,
+            AccountingOutbox.channel_id,
+            seen.label("seen_at"),
+        )
+        .join(
+            UsageObservation,
+            and_(
+                UsageObservation.tenant_id == AccountingOutbox.tenant_id,
+                UsageObservation.binding_id == AccountingOutbox.binding_id,
+                UsageObservation.observation_id == AccountingOutbox.observation_id,
+                UsageObservation.revision == AccountingOutbox.revision,
+            ),
+        )
+        .where(
+            UsageObservation.provider == "selfhosted",
+            seen >= seen_since,
+            AccountingOutbox.applied_at.is_(None),
+            AccountingOutbox.row["observation"]["completeness"].astext == "unknown",
+            ~superseded,
+        )
+        .distinct(AccountingOutbox.binding_id)
+        .order_by(AccountingOutbox.binding_id, seen.desc())
+        .subquery()
+    )
+    rows = await session.execute(select(newest).order_by(newest.c.seen_at.desc()).limit(limit))
+    return [
+        AwaitedUsage(
+            tenant_id=found.tenant_id,
+            row=OutboxRow.model_validate(found.row),
+            platform_user_id=found.platform_user_id,
+            channel_id=found.channel_id,
+        )
+        for found in rows
+    ]

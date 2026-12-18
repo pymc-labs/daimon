@@ -265,7 +265,7 @@ async def test_mcp_policy_mapping_keeps_original_server_tool_identity(
     from contextlib import AsyncExitStack
     from types import SimpleNamespace
 
-    from daimon_harness import model_adapter
+    from daimon_harness import tools
 
     class Server:
         def __init__(self, name, **kwargs):
@@ -287,7 +287,7 @@ async def test_mcp_policy_mapping_keeps_original_server_tool_identity(
                 )
             ]
 
-    monkeypatch.setattr(model_adapter, "MCPServerStreamableHttp", Server)
+    monkeypatch.setattr(tools, "MCPServerStreamableHttp", Server)
     request = TurnRequest.model_validate(
         {
             **turn(),
@@ -299,19 +299,18 @@ async def test_mcp_policy_mapping_keeps_original_server_tool_identity(
         }
     )
     context = TurnContext(request, tmp_path, lambda *_: None)
-    policy_names = {}
     async with AsyncExitStack() as stack:
         if collision:
             with pytest.raises(HarnessError, match="aliases collide"):
-                await model_adapter.context_tools(
-                    context, stack, include_denied=True, policy_names=policy_names
-                )
+                await tools.harness_tools(context, stack, include_denied=True)
         else:
-            await model_adapter.context_tools(
-                context, stack, include_denied=True, policy_names=policy_names
-            )
-            assert policy_names["a__b__echo"] == "a/b__echo"
-            assert context.permission(policy_names["a__b__echo"]) == "deny"
+            exposed = {
+                t.name: t for t in await tools.harness_tools(context, stack, include_denied=True)
+            }
+            assert exposed["a__b__echo"].policy_name == "a/b__echo"
+            assert context.permission(exposed["a__b__echo"].policy_name) == "deny"
+            hidden = await tools.harness_tools(context, stack)
+            assert "a__b__echo" not in {t.name for t in hidden}
 
 
 async def test_responses_field_allowlist(tmp_path):

@@ -293,7 +293,7 @@ async def test_memory_text_is_refused_by_the_stores_channel_not_the_agents_home(
 
     monkeypatch.setattr(ak, "load_access_policy", load)
     monkeypatch.setattr(ak, "get_channel_memory_store_id", store_id)
-    deps = type("D", (), {"session_factory": staticmethod(_sessions)})()
+    deps = type("D", (), {"session_factory": staticmethod(_sessions), "client": None})()
     target = type("T", (), {"agent_id": uuid.uuid4()})()
     tenant = uuid.uuid4()
 
@@ -301,9 +301,10 @@ async def test_memory_text_is_refused_by_the_stores_channel_not_the_agents_home(
         return AgentActor(tenant, uuid.uuid4(), subject, Surface.CONFIG)
 
     with pytest.raises(AgentEditError, match="private"):
-        await ak._store_id(deps, target, actor(OUTSIDE), "discord/C_ACME")  # pyright: ignore[reportPrivateUsage,reportArgumentType]
-    assert await ak._store_id(deps, target, actor(INSIDE), "discord/C_ACME") == "mem_1"  # pyright: ignore[reportPrivateUsage,reportArgumentType]
-    assert await ak._store_id(deps, target, actor(OUTSIDE), "discord/C_OPEN") == "mem_1"  # pyright: ignore[reportPrivateUsage,reportArgumentType]
+        await ak._store(deps, target, actor(OUTSIDE), "discord/C_ACME")  # pyright: ignore[reportPrivateUsage,reportArgumentType]
+    for who, channel in ((INSIDE, "C_ACME"), (OUTSIDE, "C_OPEN")):
+        found = await ak._store(deps, target, actor(who), f"discord/{channel}")  # pyright: ignore[reportPrivateUsage,reportArgumentType]
+        assert getattr(found, "id", None) == "mem_1"
 
 
 def test_only_listed_read_only_functions_use_the_view_only_setup_property() -> None:

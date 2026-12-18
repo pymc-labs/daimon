@@ -1,7 +1,7 @@
 """An agent step's turn in its lane: a headless turn as the run's run-as person, metered.
 
 `admit` decides the step's place as a routine fire's (`workflows.place.admit_step`); a place on
-OpenAI or Gemini runs its turns through `ProviderLaneTurn`. The spend
+OpenAI, Gemini or a self-hosted harness runs its turns through `ProviderLaneTurn`. The spend
 is that person's, as for any turn of theirs: usage rows carry their id, so their allowance
 counts it, and preflight gates each step on that same allowance.
 """
@@ -113,7 +113,7 @@ MODEL_HELD: Final = (
 
 @dataclass(frozen=True)
 class ProviderLaneTurn:
-    """An agent step's turn on OpenAI or Gemini: admitted as an unattended provider routine
+    """An agent step's turn on another provider: admitted as an unattended provider routine
     at the step's place, in its lane's own scope (`workflow_scope_thread`), which later steps
     of the lane continue. Step tools come through Daimon MCP, whose credential carries the
     run; the relay and the MCP server apply the step's decider (`running_step_decider`)."""

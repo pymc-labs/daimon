@@ -11,7 +11,7 @@ from pathlib import Path
 import httpx
 import pytest
 import uvicorn
-from daimon_harness import model_adapter
+from daimon_harness import model_adapter, tools
 from daimon_harness.credentials import turn_credentials
 from daimon_harness.journal import Journal
 from daimon_harness.model_adapter import AzureModelAdapter
@@ -96,7 +96,7 @@ async def mcp_turn_probe(
             follow_redirects=False,
         )
 
-    monkeypatch.setattr(model_adapter, "bound_mcp_http_client", local_tls_client)
+    monkeypatch.setattr(tools, "bound_mcp_http_client", local_tls_client)
     serving = asyncio.create_task(server.serve(sockets=[listener]))
     calls = 0
     http_harness_client: httpx.AsyncClient | None = None

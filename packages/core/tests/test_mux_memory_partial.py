@@ -8,6 +8,7 @@ from typing import Any, Literal
 import httpx
 import pytest
 from daimon.core import ma_resolver, memory_view
+from daimon.core.memory_store import AnthropicMemoryStore
 from daimon.core.mux_backend import resource_scope
 from mux.testing.drivers.anthropic.ma_transport import ScriptedReply, ScriptedTransport
 
@@ -53,9 +54,9 @@ async def test_public_memory_content_accepts_unused_missing_fields(body: dict[st
                 )
                 expected = full.content or ""
                 break
-        assert await memory_view.get_memory_content(after, "store", "/notes", scope=SCOPE) == (
-            expected
-        )
+        assert await memory_view.get_memory_content(
+            AnthropicMemoryStore(after, "store", SCOPE), "/notes"
+        ) == (expected)
     same(old, new)
 
 
@@ -86,7 +87,9 @@ async def test_public_memory_reads_ignore_partial_prefix_and_unknown_rows(
         page = await before.beta.memory_stores.memories.list("store", path_prefix="/")
         if operation == "paths":
             expected = sorted([item.path async for item in page if item.type == "memory"])
-            actual = await memory_view.list_memory_paths(after, "store", scope=SCOPE)
+            actual = await memory_view.list_memory_paths(
+                AnthropicMemoryStore(after, "store", SCOPE)
+            )
         else:
             selected = "/missing" if operation == "missing" else "/notes"
             expected = None
@@ -97,7 +100,9 @@ async def test_public_memory_reads_ignore_partial_prefix_and_unknown_rows(
                     )
                     expected = full.content or ""
                     break
-            actual = await memory_view.get_memory_content(after, "store", selected, scope=SCOPE)
+            actual = await memory_view.get_memory_content(
+                AnthropicMemoryStore(after, "store", SCOPE), selected
+            )
         assert actual == expected
     same(old, new)
 
@@ -114,7 +119,10 @@ async def test_memory_path_listing_does_not_require_unused_memory_id() -> None:
     async with old.client() as before, new.client() as after:
         page = await before.beta.memory_stores.memories.list("store", path_prefix="/")
         expected = sorted([item.path async for item in page if item.type == "memory"])
-        assert await memory_view.list_memory_paths(after, "store", scope=SCOPE) == expected
+        assert (
+            await memory_view.list_memory_paths(AnthropicMemoryStore(after, "store", SCOPE))
+            == expected
+        )
     same(old, new)
 
 

@@ -133,6 +133,8 @@ async def test_real_codex_tool_loop_and_streaming(tmp_path, codex_binary):
             "harness_read",
             "harness_write",
             "harness_edit",
+            "harness_glob",
+            "harness_grep",
         }
         if len(requests) == 1:
             return sse_response([write_call()])

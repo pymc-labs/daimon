@@ -578,7 +578,9 @@ async def test_selfhosted_handover_click_refuses_before_anthropic(
         now=_NOW,
     )
     assert not result.switched
-    assert "self-hosted" in result.text and "Nothing was changed" in result.text
+    # A missing Daimon agent is gone; an Anthropic agent can't answer here.
+    reason = "no longer available" if agent_id.startswith("sh_agent_") else "self-hosted"
+    assert reason in result.text and "Nothing was changed" in result.text
 
 
 @pytest.mark.parametrize("seed", [None, "yes", " research-bot ", "x" * 600])

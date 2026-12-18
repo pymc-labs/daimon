@@ -432,7 +432,7 @@ async def load_location_responders(
 
 async def is_thread_turn_refused(
     sessionmaker: async_sessionmaker[AsyncSession],
-    anthropic: AsyncAnthropic,
+    anthropic: AsyncAnthropic | None,
     *,
     tenant_id: uuid.UUID,
     platform: str,
@@ -445,6 +445,7 @@ async def is_thread_turn_refused(
     Asks `authorize(RUN_AGENT)` of the routed agent before a gate pays for a
     classifier call; admission still decides. The agent is looked up only in
     a channel kept to its own agents, where its other names decide whether it is an own one.
+    None reads Daimon's own agent records only, as for a self-hosted thread.
     """
     async with sessionmaker() as session:
         policy = await load_access_policy(session, tenant_id=tenant_id)

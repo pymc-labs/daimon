@@ -26,6 +26,7 @@ from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.snapshot import FeaturePlace, place_feature
 from daimon.core.rule_views import is_thread_turn_refused
 from daimon.core.scope import DeploymentDefault
+from daimon.core.selfhosted_models import SelfhostedSideCalls, open_side_calls
 from daimon.core.spend_gate import SpendBlock, SpendRequest, spend_gate_in_new_session
 from daimon.core.stores.thread_participation import (
     count_auto_responses_since,
@@ -40,6 +41,7 @@ from daimon.core.thread_participation import (
     decide_pre_classifier,
 )
 from daimon.core.usage_recording import record_auxiliary_usage
+from mux.contracts.ids import Provider
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger()
@@ -73,6 +75,8 @@ class Classify(Protocol):
         recent: list[ClassifierMessage],
         candidates: list[ClassifierMessage],
         openai_project: str | None = None,
+        provider: Provider | None = None,
+        selfhosted: SelfhostedSideCalls | None = None,
     ) -> ClassifierOutcome: ...
 
 
@@ -128,11 +132,10 @@ class ParticipationGates:
         default so do the pin and isolation ones: a tenant that could not
         be admitted must not pay for the question of whether to admit it. The
         call that does run is metered to the tenant like any other model spend.
-        `recent` is read only once every gate has passed.
+        `recent` is read only once every gate has passed. A self-hosted thread is judged on
+        its tenant's harness and never reaches Anthropic; without one it stays mention-only.
         """
         async with self._sessionmaker() as session:
-            # Participation is optional; never send a self-hosted conversation
-            # to the Anthropic classifier or its agent-rule lookup.
             backend = await effective_thread_backend(
                 session,
                 tenant_id=tenant_id,
@@ -141,9 +144,7 @@ class ParticipationGates:
                 thread_id=thread_id,
                 caller_id=caller_id,
             )
-            if backend == "selfhosted":
-                log.info("thread_participation.skipped", reason="selfhosted", thread_id=thread_id)
-                return False
+            selfhosted = backend == "selfhosted"
             in_window = await count_auto_responses_since(
                 session,
                 tenant_id=tenant_id,
@@ -184,7 +185,7 @@ class ParticipationGates:
             return False
         if self._deployment_default is not None and await is_thread_turn_refused(
             self._sessionmaker,
-            self._anthropic,
+            None if selfhosted else self._anthropic,
             tenant_id=tenant_id,
             platform=self._platform,
             channel_id=channel_id,
@@ -193,16 +194,27 @@ class ParticipationGates:
         ):
             log.info("thread_participation.skipped", reason="agent_refused", thread_id=thread_id)
             return False
-        outcome = await classify(
-            self._anthropic,
-            model=self._settings.classifier_model,
-            bot_display_name=self._bot_display_name,
-            recent=await recent(),
-            candidates=list(candidates),
-            openai_project=(
-                self._deployment.channel_openai_project if self._deployment is not None else None
-            ),
-        )
+        provider = backend if selfhosted else None
+        async with open_side_calls(
+            self._sessionmaker, tenant_id, provider, settings=self._deployment
+        ) as side_calls:
+            if selfhosted and side_calls is None:
+                log.info("thread_participation.skipped", reason="selfhosted", thread_id=thread_id)
+                return False
+            outcome = await classify(
+                self._anthropic,
+                model=self._settings.classifier_model,
+                bot_display_name=self._bot_display_name,
+                recent=await recent(),
+                candidates=list(candidates),
+                openai_project=(
+                    self._deployment.channel_openai_project
+                    if self._deployment is not None
+                    else None
+                ),
+                provider=provider,
+                selfhosted=side_calls,
+            )
         if outcome.usage is not None:
             # No agent_id: the answering agent is resolved only at admission, after this call.
             await record_auxiliary_usage(
@@ -215,6 +227,10 @@ class ParticipationGates:
                 input_tokens=outcome.usage.input_tokens,
                 output_tokens=outcome.usage.output_tokens,
                 cache_read_input_tokens=outcome.usage.cache_read_input_tokens,
+                cache_write_input_tokens=outcome.usage.cache_write_input_tokens,
+                event_id=outcome.usage.request_id,
+                selfhosted=side_calls if outcome.provider == "selfhosted" else None,
+                reported_cost_usd=outcome.usage.cost_usd,
                 markup=self._markup,
                 channel_id=channel_id,
             )

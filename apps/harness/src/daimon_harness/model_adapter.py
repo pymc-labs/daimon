@@ -10,19 +10,17 @@ from contextlib import AsyncExitStack
 from typing import Literal, Protocol, cast, overload
 from uuid import uuid4
 
-import httpx
 from agents import Agent, RunConfig, Runner
 from agents.agent_output import AgentOutputSchemaBase
 from agents.handoffs import Handoff
 from agents.items import ModelResponse, TResponseInputItem
-from agents.mcp import MCPServerStreamableHttp
 from agents.model_settings import ModelSettings
 from agents.models.interface import ModelTracing
 from agents.models.openai_responses import OpenAIResponsesModel
-from agents.tool import FunctionTool, Tool
+from agents.tool import FunctionTool, Tool, ToolOutputImage, ToolOutputText
 from agents.tool_context import ToolContext
 from azure.identity.aio import get_bearer_token_provider
-from mux.drivers.selfhosted.wire import HostTool
+from mux.drivers.selfhosted.wire import TurnRequest
 from openai import AsyncAzureOpenAI, AsyncOpenAI, BadRequestError
 from openai.types.responses import Response, ResponseStreamEvent
 from openai.types.responses.response_prompt_param import ResponsePromptParam
@@ -30,40 +28,37 @@ from pydantic import JsonValue, TypeAdapter
 
 from .credentials import (
     credential_log_redaction,
-    mcp_headers,
     process_credentials,
     remember_log_secret,
 )
-from .errors import HarnessError, ToolErrorResult
+from .errors import HarnessError
 from .identity import AsyncIdentity, CapturedIdentity
 from .isolation import validate_credential_sources
 from .outputs import outputs_note
+from .providers import upstream_model
 from .runtime import TurnContext
+from .tools import HarnessTool, harness_tools
 
 JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
-
-
-def bound_mcp_http_client(
-    headers: dict[str, str] | None = None,
-    timeout: httpx.Timeout | None = None,
-    auth: httpx.Auth | None = None,
-) -> httpx.AsyncClient:
-    # Redirects must never forward operator headers to an unbound origin.
-    return httpx.AsyncClient(
-        headers=headers,
-        timeout=timeout or httpx.Timeout(30, read=300),
-        auth=auth,
-        follow_redirects=False,
-    )
 
 
 class ModelAdapter(Protocol):
     async def run(self, context: TurnContext, history: list[JsonValue]) -> list[JsonValue]: ...
 
 
+INTERRUPTED_INPUT = "Interrupted turn input: "
+
+
+def placeholder(previous: list[JsonValue], request: TurnRequest) -> list[JsonValue]:
+    """The history kept while a turn runs: its input as a user item, marked interrupted, so a
+    crash leaves the next turn a record of what was asked."""
+    text = INTERRUPTED_INPUT + request.model_dump_json(include={"input"})
+    return [*previous, {"role": "user", "content": text}]
+
+
 class MeteredResponsesModel(OpenAIResponsesModel):
     def __init__(self, context: TurnContext, client: AsyncOpenAI) -> None:
-        super().__init__(model=context.request.model, openai_client=client)
+        super().__init__(model=upstream_model(context.request.model), openai_client=client)
         self.context = context
         self.response_error: HarnessError | None = None
 
@@ -272,159 +267,36 @@ class MeteredResponsesModel(OpenAIResponsesModel):
         return name
 
 
-def builtin_tools(context: TurnContext, *, include_denied: bool = False) -> list[Tool]:
-    schemas = {
-        "bash": {"command": {"type": "string"}},
-        "read": {"path": {"type": "string"}},
-        "write": {"path": {"type": "string"}, "content": {"type": "string"}},
-        "edit": {"path": {"type": "string"}, "old": {"type": "string"}, "new": {"type": "string"}},
-    }
-    tools: list[Tool] = []
-    for name, properties in schemas.items():
-        if not include_denied and context.permission(name) == "deny":
-            continue
+def agents_sdk_tool(tool: HarnessTool) -> FunctionTool:
+    """Expose a seam tool to the Agents SDK; images go to the model beside the text."""
 
-        def make_tool(tool_name: str, fields: dict[str, dict[str, str]]) -> FunctionTool:
-            async def invoke(ctx: ToolContext[TurnContext], arguments: str) -> str:
-                args = cast(dict[str, JsonValue], JSON.validate_json(arguments))
-
-                async def execute() -> JsonValue:
-                    match tool_name:
-                        case "bash":
-                            return await context.bash(str(args["command"]))
-                        case "read" | "write" | "edit":
-                            return await context.async_file_operation(
-                                tool_name,
-                                str(args["path"]),
-                                content=str(args.get("content", "")),
-                                old=str(args.get("old", "")),
-                                new=str(args.get("new", "")),
-                            )
-                        case _:
-                            raise ValueError("unknown builtin tool")
-
-                return json.dumps(await context.tool(ctx.tool_call_id, tool_name, args, execute))
-
-            return FunctionTool(
-                name=tool_name,
-                description=f"{tool_name} in the persistent workspace",
-                params_json_schema={
-                    "type": "object",
-                    "properties": fields,
-                    "required": list(fields),
-                    "additionalProperties": False,
-                },
-                on_invoke_tool=invoke,
-            )
-
-        tools.append(make_tool(name, properties))
-    return tools
-
-
-def host_tool(context: TurnContext, spec: HostTool) -> FunctionTool:
-    """A function the host runs: each call waits for the host's result (`TurnContext.tool`)."""
-
-    async def invoke(ctx: ToolContext[TurnContext], arguments: str) -> str:
-        args = cast(dict[str, JsonValue], JSON.validate_json(arguments))
-
-        async def never_execute() -> JsonValue:
-            raise AssertionError("a host tool runs on the host")
-
-        output = await context.tool(ctx.tool_call_id, spec.name, args, never_execute, host=True)
-        return json.dumps(output)
+    async def invoke(
+        ctx: ToolContext[TurnContext], arguments: str
+    ) -> str | list[ToolOutputText | ToolOutputImage]:
+        output = await tool.invoke(
+            ctx.tool_call_id, cast(dict[str, JsonValue], JSON.validate_json(arguments))
+        )
+        if not output.images:
+            return output.text
+        return [
+            ToolOutputText(text=output.text),
+            *(
+                ToolOutputImage(image_url=f"data:{media_type};base64,{data}")
+                for media_type, data in output.images
+            ),
+        ]
 
     return FunctionTool(
-        name=spec.name,
-        description=spec.description or "Host tool",
-        params_json_schema=spec.input_schema or {"type": "object"},
-        strict_json_schema=False,
+        name=tool.name,
+        description=tool.description,
+        params_json_schema=dict(tool.input_schema),
         on_invoke_tool=invoke,
+        strict_json_schema=tool.strict,
     )
 
 
-async def context_tools(
-    context: TurnContext,
-    stack: AsyncExitStack,
-    *,
-    include_denied: bool = False,
-    policy_names: dict[str, str] | None = None,
-) -> list[Tool]:
-    """Share the harness executors and MCP credential boundary between loops."""
-    tools = builtin_tools(context, include_denied=include_denied) + [
-        host_tool(context, spec)
-        for spec in context.request.host_tools
-        if include_denied or context.permission(spec.name) != "deny"
-    ]
-    if policy_names is not None:
-        policy_names.update(
-            {tool.name: tool.name for tool in tools if isinstance(tool, FunctionTool)}
-        )
-    for config in context.request.mcp_servers:
-        headers = mcp_headers(config, context.credentials, context.credential_bindings)
-        server = await stack.enter_async_context(
-            MCPServerStreamableHttp(
-                name=config.name,
-                params={
-                    "url": config.url,
-                    "headers": headers,
-                    "httpx_client_factory": bound_mcp_http_client,
-                },
-                cache_tools_list=True,
-            )
-        )
-        for remote in await server.list_tools():
-            if not include_denied and context.permission(f"{config.name}/{remote.name}") == "deny":
-                continue
-
-            def make_remote(
-                connection: MCPServerStreamableHttp,
-                name: str,
-                description: str,
-                schema: dict[str, object],
-            ) -> FunctionTool:
-                async def invoke(ctx: ToolContext[TurnContext], arguments: str) -> str:
-                    args = cast(dict[str, JsonValue], JSON.validate_json(arguments))
-
-                    async def execute() -> JsonValue:
-                        result = await connection.call_tool(name, args)
-                        content = JSON.validate_python(result.model_dump(mode="json"))
-                        if result.isError:
-                            # The server's error text tells the model how to recover.
-                            raise ToolErrorResult(content)
-                        return content
-
-                    return json.dumps(
-                        await context.tool(
-                            ctx.tool_call_id,
-                            f"{connection.name}/{name}",
-                            args,
-                            execute,
-                            mcp=True,
-                        )
-                    )
-
-                return FunctionTool(
-                    name=f"{connection.name}__{name}",
-                    description=description,
-                    params_json_schema=schema,
-                    on_invoke_tool=invoke,
-                    strict_json_schema=False,
-                )
-
-            if policy_names is not None:
-                alias = f"{config.name}__{remote.name}"
-                if alias in policy_names:
-                    raise HarnessError("ambiguous_tool_name", "MCP function aliases collide")
-                policy_names[alias] = f"{config.name}/{remote.name}"
-            tools.append(
-                make_remote(
-                    server,
-                    remote.name,
-                    remote.description or "MCP tool",
-                    remote.inputSchema,
-                )
-            )
-    return tools
+async def context_tools(context: TurnContext, stack: AsyncExitStack) -> list[Tool]:
+    return [agents_sdk_tool(tool) for tool in await harness_tools(context, stack)]
 
 
 class AzureModelAdapter:

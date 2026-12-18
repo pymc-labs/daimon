@@ -356,6 +356,11 @@ def _history_depth(inbound: TeamsInbound, admission: Admission) -> HistoryDepth:
     return HistoryDepth(min(depth.replay, admission.dm_history.turns))
 
 
+def _steerable(inbound: TeamsInbound) -> bool:
+    """A plain message a running reply may take (`daimon.core.turn.steering`); files wait."""
+    return not (inbound.files or inbound.from_form or inbound.handover_agent_id)
+
+
 def _by_author(queued: list[TeamsInbound]) -> list[list[TeamsInbound]]:
     return group_by_author(
         queued, lambda item: item.user_id, separate=lambda item: item.handover_agent_id is not None
@@ -508,7 +513,9 @@ class TeamsApp:
         self._processing: HeldThreads[str] = HeldThreads()
         self._pending: dict[str, list[TeamsInbound]] = {}
         # Each personal chat's open burst: the messages its next turns answer.
-        self._dm_bursts: DmBursts[str, TeamsInbound] = DmBursts(lambda item: item.text)
+        self._dm_bursts: DmBursts[str, TeamsInbound] = DmBursts(
+            lambda item: item.text, lambda item: item.activity_id
+        )
         # Controls held for a turn's output sweep, by conversation: the next turn
         # there posts them before its own card.
         self._held_controls: dict[str, TeamsTurnLifecycle] = {}
@@ -1413,8 +1420,13 @@ class TeamsApp:
             replayed.set()  # wakes only at the next await, after the claim, join or enqueue
         personal = inbound.kind == "dm" and not inbound.setup_thread_id
         if personal and (burst := self._dm_bursts.join(key, inbound)) is not None:
-            # The turn waiting or running here answers this message too.
+            # The turn waiting or running here answers this message too; a running one
+            # may take it at once.
             self._last_message_at[key] = datetime.now(UTC)
+            if _steerable(inbound):
+                await self._processing.offer(
+                    key, inbound.user_id, inbound.text, inbound.activity_id
+                )
             await burst.mark(inbound, self._burst_mark(tenant_id))
             return
         if key in self._processing:
@@ -1425,6 +1437,13 @@ class TeamsApp:
             generation = self._processing.generation(key)
             notify = self._processing.should_notify(key)
             self._supersede_batch(inbound)
+            if _steerable(inbound) and await self._processing.offer(
+                key, inbound.user_id, inbound.text, inbound.activity_id
+            ):
+                # 👀 for ⌛ says the running reply took it.
+                self._reactions.clear_queued([inbound])
+                self._reactions.mark_waiting(inbound, on=True, allowed=allowed)
+                return
             if notify and await allowed() and self._processing.is_current(key, generation):
                 try:
                     await self._say(inbound, QUEUE_NOTICE)
@@ -1482,6 +1501,10 @@ class TeamsApp:
             taken.update(map(id, group))
             await self._run_turns(key, tenant_id, group, burst=True)
 
+        async def steered(items: list[TeamsInbound]) -> None:
+            taken.update(map(id, items))
+            await self._finish(items)
+
         try:
             routed = await route_personal_chat(
                 self.runtime,
@@ -1498,7 +1521,7 @@ class TeamsApp:
             seconds = await debounce_seconds(
                 self.runtime.sessionmaker, self.runtime.settings, tenant_id, "teams"
             )
-            await burst.answer(seconds, mark, answer)
+            await burst.answer(seconds, mark, answer, steered)
         finally:
             left = await self._dm_bursts.end(key, burst)
             if left := [item for item in left if id(item) not in taken]:
@@ -1578,6 +1601,8 @@ class TeamsApp:
 
         async def run(batch: list[TeamsInbound]) -> None:
             self._reactions.clear_queued(batch)
+            for item in batch if not burst else ():
+                self._reactions.mark_waiting(item, on=False)  # a steered message's 👀
             if self.draining:
                 # A turn started now would be cut off: `_holding` holds these instead.
                 self._pending.setdefault(key, []).extend(batch)
@@ -1598,7 +1623,18 @@ class TeamsApp:
                 return []
             return _by_author(queued)
 
-        await self._thread_queue.drain(key, initial=_by_author(queued), compose=compose, run=run)
+        async def steered(items: list[TeamsInbound]) -> None:
+            for item in items:
+                self._reactions.mark_waiting(item, on=False)
+            await self._finish(items)
+
+        await self._thread_queue.drain(
+            key,
+            initial=_by_author(queued),
+            compose=compose,
+            run=run,
+            steered=(lambda item: item.activity_id, steered),
+        )
 
     async def _run_turn_guarded(self, inbound: TeamsInbound, tenant_id: uuid.UUID) -> None:
         """Error boundary for failures before the status card exists."""
@@ -1931,11 +1967,9 @@ class TeamsApp:
             new_responder=name,
             owner=owner,
             channel="this chat",
-            offer_button=not selfhosted,
+            offer_button=True,
             new_thread_hint=not direct_chat,
         )
-        if selfhosted:
-            return text, ()
         return text, (hand_over_button(agent_id=agent.id, agent_name=name, offer=text),)
 
     async def _bind_and_run(
@@ -2115,6 +2149,7 @@ class TeamsApp:
                 reseed_user_message=reseed,
                 recovery_lifecycle=recovery_lifecycle,
                 image_blocks=attachments.image_blocks or None,
+                workspace_files=attachments.files,
                 deadline=deadline,
                 **turn_hooks(
                     self.confirmations,

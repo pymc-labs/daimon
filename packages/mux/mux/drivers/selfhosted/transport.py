@@ -24,6 +24,15 @@ _JSON = TypeAdapter[JsonValue](JsonValue)
 TokenProvider = Callable[[], Awaitable[str]]
 
 
+def carries_mcp_authorization(method: str, path: str) -> bool:
+    """A turn submission, or a decision that may continue a turn parked across a restart."""
+    parts = path.split("/")
+    return method == "POST" and (
+        path == "/v0/turns"
+        or (len(parts) == 5 and parts[:3] == ["", "v0", "turns"] and parts[4] == "actions")
+    )
+
+
 def sandbox_id(session_id: str) -> str:
     return "sh-" + hashlib.sha256(session_id.encode()).hexdigest()[:40]
 
@@ -251,9 +260,8 @@ class DirectTransport:
         query.insert(0, ("after_seq", str(fence)))
         query.append(("session_id", session_id))
         path = parsed.path + "?" + urlencode(query)
-        turn = method == "POST" and parsed.path == "/v0/turns"
-        if mcp_authorization is not None and not turn:
-            raise ValueError("MCP authorization is only valid for turn submission")
+        if mcp_authorization is not None and not carries_mcp_authorization(method, parsed.path):
+            raise ValueError("MCP authorization is only valid for turn submission and actions")
         if self._session_pool:
             if any(key.lower() == "identifier" for key, _ in query):
                 raise ValueError("session pool identifier is derived from the mux session")
@@ -267,6 +275,22 @@ class DirectTransport:
             replay=method == "GET",
             deadline=deadline,
         )
+
+    async def request_sessionless(
+        self, method: str, path: str, *, body: Mapping[str, JsonValue] | None = None
+    ) -> JsonValue:
+        """A `/v0/` call outside any session, such as `GET /v0/models`; a GET is retried."""
+        parsed = urlsplit(path)
+        if (
+            self._session_pool
+            or parsed.scheme
+            or parsed.netloc
+            or parsed.query
+            or parsed.fragment
+            or not parsed.path.startswith("/v0/")
+        ):
+            raise ValueError("session-less calls take a plain /v0/ path on a direct harness")
+        return await self._request(method, self._base_url + path, body, replay=method == "GET")
 
 
 class FoundryInvocationsTransport(DirectTransport):
@@ -286,6 +310,11 @@ class FoundryInvocationsTransport(DirectTransport):
         if not agent_name.strip() or not api_version.strip():
             raise ValueError("Foundry agent name and API version are required")
         self._agent_name, self._api_version = agent_name, api_version
+
+    async def request_sessionless(
+        self, method: str, path: str, *, body: Mapping[str, JsonValue] | None = None
+    ) -> JsonValue:
+        raise ValueError("Foundry invocations carry session calls only")
 
     async def request(
         self,
@@ -310,9 +339,8 @@ class FoundryInvocationsTransport(DirectTransport):
         query_params = [(key, value) for key, value in query_params if key != "after_seq"]
         query_params.insert(0, ("after_seq", str(fence)))
         query_params.append(("session_id", session_id))
-        turn = method == "POST" and parsed.path == "/v0/turns"
-        if mcp_authorization is not None and not turn:
-            raise ValueError("MCP authorization is only valid for turn submission")
+        if mcp_authorization is not None and not carries_mcp_authorization(method, parsed.path):
+            raise ValueError("MCP authorization is only valid for turn submission and actions")
         envelope: dict[str, JsonValue] = {
             "c3": {
                 "method": method,

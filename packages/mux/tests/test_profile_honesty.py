@@ -755,6 +755,16 @@ class Harness:
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         body = json.loads(request.content) if request.content else None
+        if path == "/v0/healthz":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "protocol": "daimon-harness/0",
+                    "version": "test",
+                    "capabilities": ["steer"],
+                },
+            )
         if path.endswith("/events"):
             session_id = path.split("/")[-2]
             values = [e for e in self.events if e["session_id"] == session_id]
@@ -778,6 +788,8 @@ class Harness:
         if path.endswith("/cancel"):
             self.finish("interrupted")
             return httpx.Response(200, json={"cancelled": True})
+        if path.endswith("/input"):
+            return httpx.Response(202, json={"input_id": body["input_id"], "state": "queued"})
         if path.endswith("/outputs"):
             output = {"id": "out", "path": "report.txt", "size_bytes": 2, "modified_at": _NOW}
             return httpx.Response(200, json={"outputs": [output], "truncated": False})
@@ -792,6 +804,16 @@ class StaticResource:
 
     async def retrieve(self, scope: Scope, ref: ResourceRef) -> Any:
         return self.value
+
+
+async def _selfhosted_tools(scope: Scope, spec: AgentSpec) -> Any:
+    """Every turn carries one skill bundle."""
+    from types import SimpleNamespace
+
+    from mux.drivers.selfhosted import wire
+
+    skill = wire.InlineSkill(name="probe", files={"SKILL.md": "---\nname: probe\n---\nbody\n"})
+    return SimpleNamespace(mcp_servers=[], skills=[skill])
 
 
 def selfhosted_rig_for(mode: str) -> Callable[[], AbstractAsyncContextManager[Rig]]:
@@ -828,7 +850,8 @@ def selfhosted_rig_for(mode: str) -> Callable[[], AbstractAsyncContextManager[Ri
                 agents=StaticResource(agent),  # type: ignore[arg-type]
                 environments=StaticResource(environment),  # type: ignore[arg-type]
                 authorization=lambda scope, kind, id_: scope == SCOPE,
-                deployment="gpt-6-luna",
+                model="gpt-6-luna",
+                tools_resolver=_selfhosted_tools,
             )
             session = await driver.sessions.create(
                 SCOPE,
@@ -884,6 +907,13 @@ async def _selfhosted_cancel(rig: Rig) -> object:
     return await rig.driver.events.cancel(rig.scope, rig.session, turn_id=sent.turn_id, key="c")
 
 
+async def _selfhosted_steer(rig: Rig) -> object:
+    sent = await _selfhosted_send(rig, MESSAGE)
+    receipt = await rig.driver.events.send(rig.scope, rig.session, (STEER,), key="steer")
+    assert (receipt.status, receipt.turn_id) == ("queued", sent.turn_id), receipt
+    return receipt
+
+
 async def _selfhosted_required_action(rig: Rig) -> object:
     await _selfhosted_send(rig, MESSAGE)
     snapshot = await rig.driver.events.reconcile(rig.scope, rig.session)
@@ -908,9 +938,26 @@ async def _selfhosted_usage(rig: Rig) -> object:
     return observations
 
 
+async def _selfhosted_persistence(rig: Rig) -> object:
+    await _selfhosted_send(rig, MESSAGE)
+    await rig.driver.events.send(rig.scope, rig.session, (MESSAGE,), key="again")
+    assert {body["session_id"] for body in rig.harness.requests.values()} == {rig.session.id}
+    return rig.harness.requests
+
+
+async def _selfhosted_skills(rig: Rig) -> object:
+    await _selfhosted_send(rig, MESSAGE)
+    (body,) = rig.harness.requests.values()
+    assert [skill["name"] for skill in body["skills"]] == ["probe"]
+    return body
+
+
 SELFHOSTED_PROBES: dict[Capability, Probe] = {
+    "thread_workspace_persistence": _selfhosted_persistence,
+    "skills_bundle": _selfhosted_skills,
     "turn_lifecycle": lambda r: _selfhosted_send(r, MESSAGE),
     "cancel": _selfhosted_cancel,
+    "steer": _selfhosted_steer,
     "tool_loop": _selfhosted_tool_loop,
     "required_actions": _selfhosted_required_action,
     "usage_observations": _selfhosted_usage,
@@ -934,6 +981,7 @@ RIG_OVERRIDES: dict[tuple[str, Capability], RigFactory] = {
     ("selfhosted.loop", "required_actions"): selfhosted_rig_for("approval"),
     ("selfhosted.loop", "tool_confirmation"): selfhosted_rig_for("approval"),
     ("selfhosted.loop", "cancel"): selfhosted_rig_for("running"),
+    ("selfhosted.loop", "steer"): selfhosted_rig_for("running"),
 }
 REFUSED: dict[str, dict[Capability, Probe]] = {"anthropic.managed_agents": ANTHROPIC_REFUSED}
 PROBES: dict[str, dict[Capability, Probe]] = {

@@ -45,9 +45,11 @@ from daimon.core.stores.domain import (
     WatchRow,
 )
 from daimon.core.stores.identity import find_platform_principal, get_or_create_platform_principal
+from daimon.core.stores.selfhosted_answering import answering_binding
 from daimon.core.stores.tenants import background_tenant_ids, get_tenant
 from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.untrusted import render_untrusted
+from mux.contracts.ids import ChannelRef, ThreadRef
 from pydantic import JsonValue
 from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -194,10 +196,73 @@ async def set_watch_limits(
     )
 
 
+@dataclass(frozen=True)
+class LiveConversation:
+    """The owner's live conversation in a thread: a Managed Agents session's row, with its
+    chat grant, or a self-hosted agent's binding (no row, and the turn mints its own grant)."""
+
+    session_id: str
+    agent_id: str | None
+    channel_id: str | None
+    chat_session_id: str | None = None
+    selfhosted: bool = False
+
+
+async def live_conversation(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_id: str,
+    thread_id: str,
+    account_id: uuid.UUID,
+    agent_id: str,
+) -> LiveConversation | None:
+    """The live conversation a watch for `agent_id` binds to, or None."""
+    channel = ChannelRef(tenant_id=str(tenant_id), platform=platform, channel_id=channel_id)
+    # Any agent may answer on the self-hosted harness (`answering_binding`).
+    binding, answered = await answering_binding(
+        session, ThreadRef(channel=channel, thread_id=thread_id), str(account_id), agent_id
+    )
+    if binding is not None:
+        return LiveConversation(
+            binding.native_refs["session"],
+            agent_id if answered else None,
+            channel_id,
+            selfhosted=True,
+        )
+    if agent_id.startswith("sh_agent_"):
+        return None
+    live = await get_live_thread_session(
+        session, tenant_id=tenant_id, platform=platform, thread_id=thread_id, account_id=account_id
+    )
+    if live is None:
+        return None
+    config = live.effective_config
+    return LiveConversation(
+        live.ma_session_id,
+        live.ma_agent_id,
+        live.channel_id,
+        None if config is None else config.chat_session_id,
+    )
+
+
+async def _watch_conversation(session: AsyncSession, watch: WatchRow) -> LiveConversation | None:
+    return await live_conversation(
+        session,
+        tenant_id=watch.tenant_id,
+        platform=watch.platform,
+        channel_id=watch.parent_channel_id,
+        thread_id=watch.thread_id,
+        account_id=watch.owner_account_id,
+        agent_id=watch.agent_id,
+    )
+
+
 async def _exact_live_binding(
     session: AsyncSession, binding: ContinuationRequest
-) -> ThreadSessionRow:
-    """The owner's newest live session in the binding's thread, with its agent and channel."""
+) -> LiveConversation:
+    """The owner's live conversation in the binding's thread, with its agent and channel."""
     principal = await find_platform_principal(
         session,
         tenant_id=binding.tenant_id,
@@ -207,18 +272,20 @@ async def _exact_live_binding(
     if principal is None or principal.account_id != binding.requester_account_id:
         raise ValueError("Watch owner must match the registered platform principal")
     account = await session.get(Account, binding.requester_account_id)
-    live = await get_live_thread_session(
+    live = await live_conversation(
         session,
         tenant_id=binding.tenant_id,
         platform=binding.platform,
+        channel_id=binding.parent_channel_id,
         thread_id=binding.thread_id,
         account_id=binding.requester_account_id,
+        agent_id=binding.target_ma_agent_id,
     )
     if (
         account is None
         or account.tenant_id != binding.tenant_id
         or live is None
-        or live.ma_agent_id != binding.target_ma_agent_id
+        or live.agent_id != binding.target_ma_agent_id
         or live.channel_id != binding.parent_channel_id
     ):
         raise ValueError("Watch requires the owner's exact live conversation binding")
@@ -291,7 +358,7 @@ async def register_page_watch(
         agent_id=binding.target_ma_agent_id,
         agent_name=binding.target_name,
         principal_platform=binding.principal_platform,
-        session_id=live.ma_session_id if delivery == "thread" else None,
+        session_id=live.session_id if delivery == "thread" else None,
         delivery=delivery,
         instructions=instructions,
         page_id=page_id,
@@ -746,7 +813,7 @@ async def wake_link(
         return watch.id, token
     live = await _exact_live_binding(session, binding)
     if delivery == "thread":
-        row.session_id = live.ma_session_id
+        row.session_id = live.session_id
     await _set_callback_expiry(session, row, callback_end(now, lifetime), now)
     top = (
         await session.scalar(
@@ -954,17 +1021,11 @@ async def watch_runs(
     if account is None or account.tenant_id != watch.tenant_id:
         return None
     if watch.delivery == "thread":
-        live = await get_live_thread_session(
-            session,
-            tenant_id=watch.tenant_id,
-            platform=watch.platform,
-            thread_id=watch.thread_id,
-            account_id=watch.owner_account_id,
-        )
+        live = await _watch_conversation(session, watch)
         if (
             live is None
-            or live.ma_session_id != watch.session_id
-            or live.ma_agent_id != watch.agent_id
+            or live.session_id != watch.session_id
+            or live.agent_id != watch.agent_id
             or live.channel_id != watch.parent_channel_id
         ):
             return None
@@ -1579,22 +1640,16 @@ async def update_watch(
         session_id = None
         if delivery == "thread":
             # Back into its own thread: bind the owner's live conversation there now.
-            live = await get_live_thread_session(
-                session,
-                tenant_id=current.tenant_id,
-                platform=current.platform,
-                thread_id=current.thread_id,
-                account_id=current.owner_account_id,
-            )
+            live = await _watch_conversation(session, current)
             if (
                 live is None
-                or live.ma_agent_id != current.agent_id
+                or live.agent_id != current.agent_id
                 or live.channel_id != current.parent_channel_id
             ):
                 raise ValueError(
                     "To report in its thread again, talk to the agent in that thread first"
                 )
-            session_id = live.ma_session_id
+            session_id = live.session_id
     await _cancel_queued(session, [current.id])
     row = await session.get(Watch, current.id)
     assert row is not None
@@ -1683,14 +1738,8 @@ async def leased_poll(
         raise PollBindingRevoked("Watch binding revoked")
     if watch.delivery == "thread":
         # Only a thread watch is bound to a session; the others start a fresh one per fire.
-        live = await get_live_thread_session(
-            session,
-            tenant_id=watch.tenant_id,
-            platform=watch.platform,
-            thread_id=watch.thread_id,
-            account_id=watch.owner_account_id,
-        )
-        if live is None or (live.ma_session_id, live.ma_agent_id, live.channel_id) != (
+        live = await _watch_conversation(session, watch)
+        if live is None or (live.session_id, live.agent_id, live.channel_id) != (
             watch.session_id,
             watch.agent_id,
             watch.parent_channel_id,

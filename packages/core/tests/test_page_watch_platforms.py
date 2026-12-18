@@ -182,3 +182,69 @@ async def test_a_web_watch_polls_a_pages_data(
             rule="change",
             interval=300,
         )
+
+
+async def test_a_self_hosted_conversation_takes_a_watch_on_its_own_session(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A self-hosted agent's thread keeps no Anthropic session: the watch binds the
+    conversation's self-hosted session, and a slot held by another provider binds none."""
+    from daimon.core.stores import mux_state
+    from mux.contracts.ids import ChannelRef, ThreadRef
+    from mux.contracts.resources import ProviderBinding
+
+    monkeypatch.setenv("DAIMON_WATCHES__ENABLED", "true")
+    await install_poll_ports(db_session)
+    await watches.set_watch_control(db_session, scope="global", enabled=True)
+    tenant = await make_tenant(db_session)
+    owner = await get_or_create_platform_principal(
+        db_session, tenant_id=tenant.id, platform="web", external_id="owner"
+    )
+    agent = "sh_agent_" + uuid.uuid4().hex
+    channel = ChannelRef(tenant_id=str(tenant.id), platform="web", channel_id="place")
+    request = ContinuationRequest(
+        tenant_id=tenant.id,
+        platform="web",
+        parent_channel_id="place",
+        thread_id="web:thread",
+        requester_account_id=owner.account_id,
+        requester_external_user_id="owner",
+        target_ma_agent_id=agent,
+        target_name="analyst",
+        requested_work=None,
+        reason="watch_fired",
+        idempotency_key=uuid.uuid4(),
+    )
+
+    async def bind(provider: str, session_id: str, generation: int) -> None:
+        await mux_state.put_binding(
+            db_session,
+            ProviderBinding(
+                id="binding",
+                thread=ThreadRef(channel=channel, thread_id="web:thread"),
+                provider=provider,
+                profile="selfhosted.loop" if provider == "selfhosted" else "openai.responses",
+                native_refs={"session": session_id, "agent": agent},
+                generation=generation,
+                config_revision=0,
+                legacy_account_id=str(owner.account_id),
+            ),
+            expected_generation=generation - 1,
+        )
+
+    def register() -> Any:
+        return watches.register_page_watch(
+            db_session,
+            request,
+            instructions="Tally the votes.",
+            page_id=uuid.uuid4(),
+            expires_at=datetime.now(UTC) + timedelta(days=1),
+            now=datetime.now(UTC),
+        )
+
+    await bind("openai", "resp_session", 1)
+    with pytest.raises(ValueError, match="exact live conversation"):
+        await register()
+    await bind("selfhosted", "sh_session_live", 2)
+    watch = await register()
+    assert (watch.session_id, watch.agent_id) == ("sh_session_live", agent)

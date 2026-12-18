@@ -115,7 +115,6 @@ CASES: dict[str, dict[str, Any]] = {
         "settings": _off("workflow_scoped_writes"),
     },
     "code_unavailable": {"nodes": CODE, "no_anthropic": True},
-    "routines_unsupported": {"backend": SELFHOSTED},
     "model_unavailable": {"nodes": {**FLOW, "a": {**STEP, "model": "claude-nope-9"}}},
     "memory_unavailable": {
         "nodes": {**FLOW, "a": {**STEP, "memory": "personal"}},
@@ -249,6 +248,16 @@ async def test_publish_shows_each_rule_a_run_applies(
 ) -> None:
     errors, warnings = await _codes(db_session, monkeypatch, CASES[reason])
     assert reason in errors + warnings, f"{reason}: {errors} {warnings}"
+
+
+async def test_a_step_on_a_selfhosted_place_publishes_as_on_other_providers(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A self-hosted harness runs agent steps; its shell needs no grant (the host denies
+    built-ins a step was not granted), and its open models leave the lane's to decide."""
+    nodes = {**FLOW, "a": {**STEP, "model": "gpt-6-luna"}}
+    errors, _ = await _codes(db_session, monkeypatch, {"nodes": nodes, "backend": SELFHOSTED})
+    assert errors == [], errors
 
 
 def test_every_preflight_refusal_has_a_publish_case() -> None:

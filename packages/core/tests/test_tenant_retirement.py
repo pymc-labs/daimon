@@ -82,6 +82,8 @@ PURGED_DESPITE_MONEY = {
     "turn_outcomes": "turn diagnostics; usage_events bill the turn",
     "eval_runs": "a run's cap is configuration; usage_events bill its spend",
     "eval_suite_version_cases": "a case's scoring weight, not an amount of money",
+    "selfhosted_setups": "the setup's infrastructure cost and deadline are configuration; usage_events bill the spend",
+    "selfhosted_models": "a model's prices are the harness's listing; usage_events bill the spend",
 }
 _MONEY = ("_usd", "_tokens")
 _PERSON = ("account_id", "platform_user_id", "session_id", "thread_id", "user_id")

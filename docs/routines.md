@@ -93,11 +93,10 @@ Slots that pass while the routine runs are skipped under either
 policy. `get_routine` and `list_routines` show the latest skipped range and
 reason (`stale` or `in_flight`).
 
-On OpenAI or Gemini a routine runs as an unattended reply, a DM routine as
+On OpenAI, Gemini or a self-hosted harness a routine runs as an unattended reply, a DM routine as
 the owner's private turn. On OpenAI it stops with `backend_unsupported` unless
 sandbox tools are on. A routine into a thread runs on the provider that thread
-kept. Self-hosted stops with
-`last_error=selfhosted_routines_unsupported`. A thread destination with an unknown parent
+kept. A thread destination with an unknown parent
 channel stops with `routine_destination_parent_unknown`. Set the destination
 again to record the parent.
 

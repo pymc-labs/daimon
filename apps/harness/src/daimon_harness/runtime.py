@@ -14,6 +14,7 @@ import tempfile
 import threading
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, cast
@@ -24,23 +25,70 @@ from mux.drivers.selfhosted.wire import (
     ActionRequest,
     EventType,
     InlineSkill,
+    Limits,
+    Part,
     TurnRequest,
 )
 from pydantic import JsonValue
 
 from .credentials import redact
 from .errors import HarnessError, ToolErrorResult
+from .file_exec import SEARCH_TIMEOUT, SEARCHES
 from .isolation import can_switch_uid, tool_identity
-from .journal import identifier
+from .journal import Parked, identifier
 
 CLEANUP_WAIT_TIMEOUT = 2.0
+COMMAND_S = 300  # how long one command may run when the turn does not say
 VERIFY_WAIT_TIMEOUT = 9.0
 _uid_locks: dict[int, threading.Lock] = {}
 _uid_locks_guard = threading.Lock()
 
+Emit = Callable[[EventType, dict[str, JsonValue]], Awaitable[None]]
+# The thread an event belongs to; None is the main thread. The supervisor's sink reads it.
+current_thread: ContextVar[str | None] = ContextVar("current_thread", default=None)
+
+
+def command_limits(limits: Limits, cpus: int) -> tuple[float, int]:
+    """One command's wall-clock seconds and each of its processes' CPU seconds.
+
+    A process busy on every CPU for the whole time still reaches the wall-clock stop first:
+    the CPU limit adds a second for its start."""
+    seconds = min(limits.command_s or COMMAND_S, limits.deadline_s)
+    return seconds, (math.ceil(seconds) + 1) * cpus
+
 
 async def discard_event(kind: EventType, data: dict[str, JsonValue]) -> None:
     """No-op event sink for standalone workspace probes."""
+
+
+async def discard_input(input_id: str) -> None:
+    """No-op delivery sink for contexts that take no steer inputs."""
+
+
+async def discard_park(history: list[JsonValue], parked: Parked) -> None:
+    """No-op park sink for contexts whose approvals never outlive the process."""
+
+
+def thread_emit(emit: Emit, thread_id: str | None) -> Emit:
+    """`emit` for one thread (None: the main one): its events, and the relay's usage through
+    it, carry `thread_id`."""
+
+    async def scoped(kind: EventType, data: dict[str, JsonValue]) -> None:
+        token = current_thread.set(thread_id)
+        try:
+            await emit(kind, data)
+        finally:
+            current_thread.reset(token)
+
+    return scoped
+
+
+@dataclass(frozen=True)
+class PendingInput:
+    """A steer input the supervisor queued; file parts are already a saved-path note."""
+
+    input_id: str
+    parts: list[Part]
 
 
 def host_output(value: JsonValue) -> tuple[JsonValue, bool]:
@@ -55,12 +103,13 @@ def host_output(value: JsonValue) -> tuple[JsonValue, bool]:
 class TurnContext:
     request: TurnRequest
     home: Path
-    emit: Callable[[EventType, dict[str, JsonValue]], Awaitable[None]]
+    emit: Emit
     pending: dict[str, asyncio.Future[ActionRequest]] = field(
         default_factory=dict[str, asyncio.Future[ActionRequest]]
     )
     decisions: dict[str, ActionRequest] = field(default_factory=dict[str, ActionRequest])
     tool_calls: int = 0
+    failed_calls: set[str] = field(default_factory=set[str], repr=False)
     credentials: dict[str, str] = field(default_factory=dict[str, str], repr=False)
 
     credential_bindings: dict[str, str] | None = None
@@ -76,6 +125,18 @@ class TurnContext:
     )
     stopping: bool = False
     verifiers: set[asyncio.Task[None]] = field(default_factory=set[asyncio.Task[None]], repr=False)
+    # Steer inputs for a loop that takes them mid-turn; `deliver` records one the model got.
+    inputs: asyncio.Queue[PendingInput] = field(
+        default_factory=asyncio.Queue[PendingInput], repr=False
+    )
+    deliver: Callable[[str], Awaitable[None]] = discard_input
+    # Approvals that outlive the process: the loop's `on_ask(action_id, call_id)` parks one
+    # through `park` and says whether it did; `resume` holds decisions taken after a restart.
+    park: Callable[[list[JsonValue], Parked], Awaitable[None]] = discard_park
+    on_ask: Callable[[str, str], Awaitable[bool]] | None = None
+    resume: dict[str, ActionRequest] = field(default_factory=dict[str, ActionRequest])
+    parked_call: str | None = None  # the parked call awaiting its decision
+    suspended: str | None = None  # the parked call a shutdown stopped: it stays unanswered
 
     async def verify_processes(self) -> None:
         # Shield the actual thread future: timeout/cancellation is not evidence
@@ -95,6 +156,8 @@ class TurnContext:
 
     def permission(self, name: str) -> Literal["auto", "ask", "deny"]:
         exact = self.request.tool_policy.get(name)
+        if exact is None and name in {"glob", "grep"}:
+            exact = self.request.tool_policy.get("read")  # Search follows read unless named.
         if exact is not None:
             return exact
         if "/" in name:
@@ -167,52 +230,46 @@ class TurnContext:
         mcp: bool,
         host: bool,
     ) -> JsonValue:
-        """Observe and authorize tools before any side effect, including MCP calls."""
-        self.tool_calls += 1
+        """Observe and authorize tools before any side effect, including MCP calls.
+
+        A call resumed after a restart was counted, observed and asked before it; it continues
+        at its recorded decision."""
+        resumed = self.resume.pop(call_id, None)
+        if resumed is None:
+            self.tool_calls += 1
         result_sent = False
 
         async def result(output: JsonValue, is_error: bool = False) -> JsonValue:
             nonlocal result_sent
             result_sent = True
+            if is_error:
+                self.failed_calls.add(call_id)
             output = redact(output, self.credentials)
             await self.emit(
                 "tool_result", {"call_id": call_id, "output": output, "is_error": is_error}
             )
             return output
 
-        await self.emit(
-            "tool_use",
-            {
-                "call_id": call_id,
-                "name": name,
-                "input": arguments,
-                "executor": "host" if host else "mcp" if mcp else "agent",
-            },
-        )
-        if self.tool_calls > self.request.limits.max_tool_calls:
-            await result("Maximum tool calls exceeded", True)
-            raise HarnessError("tool_limit", "Maximum tool calls exceeded")
-        if self.permission(name) == "deny":
-            return await result("Tool execution denied by policy", True)
+        if resumed is None:
+            await self.emit(
+                "tool_use",
+                {
+                    "call_id": call_id,
+                    "name": name,
+                    "input": arguments,
+                    "executor": "host" if host else "mcp" if mcp else "agent",
+                },
+            )
+            if self.tool_calls > self.request.limits.max_tool_calls:
+                await result("Maximum tool calls exceeded", True)
+                raise HarnessError("tool_limit", "Maximum tool calls exceeded")
+            if self.permission(name) == "deny":
+                return await result("Tool execution denied by policy", True)
         try:
-            if host or self.permission(name) == "ask":
-                action_id = str(uuid4())
-                future: asyncio.Future[ActionRequest] = asyncio.get_running_loop().create_future()
-                self.pending[action_id] = future
-                try:
-                    await self.emit(
-                        "requires_action",
-                        {
-                            "action_id": action_id,
-                            "kind": "function_result" if host else "tool_confirmation",
-                            "call_id": call_id,
-                            "name": name,
-                            "input": arguments,
-                        },
-                    )
-                    decision = await future
-                finally:
-                    self.pending.pop(action_id, None)
+            decision = resumed
+            if decision is None and (host or self.permission(name) == "ask"):
+                decision = await self.ask(call_id, name, arguments, host)
+            if decision is not None:
                 if decision.decision == "result" and host:
                     return await result(*host_output(decision.result))
                 if decision.decision == "result":
@@ -221,7 +278,7 @@ class TurnContext:
                     return await result("Tool execution denied", True)
             output = await execute()
         except asyncio.CancelledError:
-            if not result_sent:
+            if not result_sent and call_id != self.suspended:
                 await result("Tool interrupted; side effects may have occurred", True)
             raise
         except ToolErrorResult as exc:
@@ -229,6 +286,37 @@ class TurnContext:
         except Exception as exc:
             return await result(f"Tool failed: {type(exc).__name__}", True)
         return await result(output)
+
+    async def ask(
+        self, call_id: str, name: str, arguments: dict[str, JsonValue], host: bool
+    ) -> ActionRequest:
+        """Announce the call with `requires_action` and wait for its decision; a loop that can
+        park parks it first, so the wait survives a restart."""
+        action_id = str(uuid4())
+        future: asyncio.Future[ActionRequest] = asyncio.get_running_loop().create_future()
+        self.pending[action_id] = future
+        try:
+            if self.on_ask is not None and await self.on_ask(action_id, call_id):
+                self.parked_call = call_id
+            await self.emit(
+                "requires_action",
+                {
+                    "action_id": action_id,
+                    "kind": "function_result" if host else "tool_confirmation",
+                    "call_id": call_id,
+                    "name": name,
+                    "input": arguments,
+                },
+            )
+            return await future
+        finally:
+            self.pending.pop(action_id, None)
+            if self.parked_call == call_id:
+                self.parked_call = None
+
+    def suspend(self) -> None:
+        """Before a shutdown cancels the turn: a turn parked on its approval stays waiting."""
+        self.suspended = self.parked_call
 
     @property
     def work(self) -> Path:
@@ -244,12 +332,13 @@ class TurnContext:
 
     async def bash(self, command: str) -> str:
         uid, gid, groups = tool_identity(self.home, self.tool_uid)
+        seconds, cpu = command_limits(self.request.limits, os.cpu_count() or 1)
         spawn = asyncio.create_task(
             asyncio.create_subprocess_exec(
                 sys.executable,
                 "-I",
                 str(Path(__file__).with_name("sandbox_exec.py")),
-                str(max(1, min(300, math.ceil(self.request.limits.deadline_s)))),
+                str(cpu),
                 str(4 * 1024 * 1024 * 1024),
                 "1024" if uid is not None else "16384",
                 command,
@@ -323,7 +412,7 @@ class TurnContext:
             process = child
             self.process_groups.add(child.pid)
             reader = asyncio.create_task(drain())
-            async with asyncio.timeout(min(300, self.request.limits.deadline_s)):
+            async with asyncio.timeout(seconds):
                 # Process.wait() can also wait for inherited stdout pipes. The
                 # return code is set at SIGCHLD independently of pipe closure.
                 while child.returncode is None:
@@ -383,9 +472,19 @@ class TurnContext:
                     os.killpg(pid, signal.SIGKILL)
 
     async def async_file_operation(
-        self, operation: str, path: str, *, content: str = "", old: str = "", new: str = ""
+        self,
+        operation: str,
+        path: str,
+        *,
+        content: str = "",
+        old: str = "",
+        new: str = "",
+        options: dict[str, JsonValue] | None = None,
+        images: list[tuple[str, str]] | None = None,
     ) -> str:
-        """Use a cancellable helper process instead of an unkillable file thread."""
+        """Use a cancellable helper process instead of an unkillable file thread.
+
+        `images` collects the (media type, base64) pairs a read returns beside its text."""
         if self.stopping:
             raise HarnessError("turn_stopped", "Turn no longer accepts file operations")
         uid, gid, groups = tool_identity(self.home, self.tool_uid)
@@ -430,16 +529,26 @@ class TurnContext:
             child = await asyncio.shield(spawn)
             self.process_groups.add(child.pid)
             payload = json.dumps(
-                {"operation": operation, "path": path, "content": content, "old": old, "new": new}
+                {
+                    "operation": operation,
+                    "path": path,
+                    "content": content,
+                    "old": old,
+                    "new": new,
+                    **(options or {}),
+                }
             ).encode()
             reader = asyncio.create_task(child.communicate(payload))
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(SEARCH_TIMEOUT if operation in SEARCHES else 5):
                 output, _ = await asyncio.shield(reader)
             if child.returncode != 0:
                 raise ValueError("File operation refused or failed")
-            value: object = json.loads(output).get("output")
+            response = json.loads(output)
+            value: object = response.get("output")
             if not isinstance(value, str):
                 raise ValueError("Invalid file operation response")
+            if images is not None:
+                images.extend((str(media), str(data)) for media, data in response.get("images", []))
             return value
         finally:
             finalization = asyncio.create_task(cleanup())

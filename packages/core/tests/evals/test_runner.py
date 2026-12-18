@@ -10,7 +10,7 @@ import re
 import tarfile
 import uuid
 from collections.abc import AsyncIterator, Callable
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
@@ -19,12 +19,8 @@ import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from anthropic.types import MessageParam, ToolResultBlockParam
-from daimon.core._models import EvalRun
-from daimon.core.config import (
-    McpSettings,
-    SelfhostedBillingSettings,
-    SelfhostedModelPrice,
-)
+from daimon.core._models import EvalRun, SelfHostedEnvironmentRecord
+from daimon.core.config import McpSettings
 from daimon.core.confirmation import ConfirmationPrompt
 from daimon.core.evals import spend
 from daimon.core.evals.access import Subject, WorkspaceRole
@@ -730,6 +726,10 @@ class FakeHarness:
         assert request.url.host == "10.0.0.5" and request.url.port == 8088, request.url
         assert request.headers["authorization"].startswith("Bearer "), "the item's token"
         session = request.url.params["session_id"]
+        if request.url.path == "/v0/healthz":
+            return httpx.Response(
+                200, json={"ok": True, "protocol": "daimon-harness/0", "version": "test"}
+            )
         if request.method == "GET":
             after = int(request.url.params.get("replay_after_seq",
                                                request.url.params.get("after_seq", "0")))  # fmt: skip
@@ -760,15 +760,40 @@ class FakeHarness:
         return httpx.Response(200, json={"accepted": True})
 
 
+async def _offer_harness_model(sessions: async_sessionmaker[AsyncSession]) -> None:
+    """The eval workspace's self-hosted catalog offers `harness-model`, as a refresh stores it."""
+    from daimon.core.selfhosted_models import catalog_row
+    from daimon.core.stores import selfhosted_catalog
+    from daimon.core.stores.domain import SelfHostedSetupRow
+    from mux.drivers.selfhosted.wire import ModelEntry
+
+    tenant_id, environment_id = await eval_tenant(sessions), "sh_env_eval_offer"
+    entry = ModelEntry.model_validate({
+        "id": "harness-model", "provider": "test", "name": "Harness model", "supports": ["tools"],
+        "price": {"input": "2", "output": "10", "cache_read": "1", "source": "table",
+                  "as_of": "2026-01-01T00:00:00Z"},
+    })  # fmt: skip
+    async with sessions() as db, db.begin():
+        db.add(SelfHostedEnvironmentRecord(id=environment_id, tenant_id=tenant_id, name="offer",
+                                           spec={"name": "offer", "execution": "self_hosted"}))  # fmt: skip
+        await db.flush()
+        await selfhosted_catalog.upsert_setup(db, SelfHostedSetupRow(
+            tenant_id=tenant_id, environment_id=environment_id, agent_id="sh_agent_eval_offer",
+            harness_origin="https://harness.example", auth_ref="DAIMON_SELFHOSTED__HARNESS_TOKEN_EVAL",
+            default_model="harness-model",
+        ))  # fmt: skip
+        await selfhosted_catalog.replace_models(db, tenant_id=tenant_id, environment_id=environment_id,
+                                                rows=[catalog_row(entry, tenant_id=tenant_id,
+                                                                  environment_id=environment_id,
+                                                                  now=datetime.now(UTC))])  # fmt: skip
+
+
 async def test_production_port_when_harness_item_runs_then_its_pod_harness_and_tools_answer(
     db_committing_engine: AsyncEngine, db_clean: None, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:  # fmt: skip
-    monkeypatch.setenv("DAIMON_SELFHOSTED__ADMISSION_ENABLED", "true")
-    prices = SelfhostedBillingSettings(models={"harness-model": [SelfhostedModelPrice(
-        effective_from=date(2026, 1, 1), input="2", output="10", cache_read="1")]})  # fmt: skip
-    monkeypatch.setenv("DAIMON_BILLING__SELFHOSTED", prices.model_dump_json())
     db_session_factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    await _offer_harness_model(db_session_factory)
     async with db_session_factory() as db_session:
         runs, alex, run_id, _ = await _start(
             db_session, db_session_factory, repeats=1, commit=True,

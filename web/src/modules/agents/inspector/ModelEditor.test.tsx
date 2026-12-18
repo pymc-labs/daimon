@@ -11,9 +11,9 @@ vi.mock("@/lib/api", () => ({ api: { get: vi.fn() } }))
 
 const catalog = {
   models: [
-    { id: "claude-opus-5-5", label: "Opus 5.5", backend: "anthropic", in_usd: 4, out_usd: 20, fast: true },
-    { id: "gpt-6-luna", label: "GPT-6 Luna", backend: "openai", in_usd: 0.1, out_usd: 0.5, efforts: ["low", "medium", "high"] },
-    { id: "gpt-6-plain", label: "GPT-6 Plain", backend: "selfhosted", in_usd: 0.1, out_usd: 0.5 },
+    { id: "claude-opus-5-5", label: "Opus 5.5", backend: "anthropic", group: "Anthropic", in_usd: 4, out_usd: 20, fast: true },
+    { id: "gpt-6-luna", label: "GPT-6 Luna", backend: "openai", group: "OpenAI", in_usd: 0.1, out_usd: 0.5, efforts: ["low", "medium", "high"] },
+    { id: "gpt-6-plain", label: "GPT-6 Plain", backend: "selfhosted", group: "gateway", in_usd: 0.1, out_usd: 0.5 },
   ],
 } as Catalog
 const agent = { id: "ag_1", model: { id: "claude-opus-5-5", backend: "anthropic" } } as Agent
@@ -32,9 +32,19 @@ beforeEach(() => vi.clearAllMocks())
 describe("ModelEditor", () => {
   it("lists the models under their provider's heading and the picked one selected", () => {
     show({ id: "gpt-6-luna", backend: "openai", speed: "standard", effort: "medium" })
-    expect(screen.getAllByRole("heading", { level: 4 }).map((h) => h.textContent), "providers in server order").toEqual(["Anthropic", "OpenAI", "Self-hosted"])
+    expect(screen.getAllByRole("heading", { level: 4 }).map((h) => h.textContent), "providers in server order").toEqual(["Anthropic", "OpenAI", "gateway"])
     expect(screen.getByRole("button", { name: /GPT-6 Luna/ })).toHaveClass("border-primary")
     expect(screen.getByRole("button", { name: /Opus 5\.5/ }), "other provider not selected").not.toHaveClass("border-primary")
+  })
+
+  it("searches the models by label or id, and shows a price line or Free", async () => {
+    show({ id: "claude-opus-5-5", backend: "anthropic", speed: "standard", effort: "high" })
+    await userEvent.type(screen.getByRole("textbox", { name: "Search models" }), "plain")
+    expect(screen.queryByRole("button", { name: /Opus 5\.5/ })).toBeNull()
+    expect(screen.getByRole("button", { name: /GPT-6 Plain/ })).toBeInTheDocument()
+    await userEvent.clear(screen.getByRole("textbox", { name: "Search models" }))
+    await userEvent.type(screen.getByRole("textbox", { name: "Search models" }), "zzz")
+    expect(screen.getByText("No match")).toBeInTheDocument()
   })
 
   it("picks the model with its provider, and shows no fast mode where there is none", async () => {

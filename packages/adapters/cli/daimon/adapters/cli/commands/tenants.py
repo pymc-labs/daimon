@@ -95,6 +95,13 @@ def tenants_backend_policy_command(
             ),
         ),
     ] = None,
+    selfhosted_models: Annotated[
+        str | None,
+        typer.Option(
+            "--selfhosted-models",
+            help="Comma-separated self-hosted model ids ('*' matches any part), or 'all'.",
+        ),
+    ] = None,
     expected_revision: Annotated[str | None, typer.Option("--expected-revision")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
     yes: Annotated[bool, YES_OPTION] = False,
@@ -114,6 +121,7 @@ def tenants_backend_policy_command(
                 snapshot=snapshot,
                 output=output,
                 backends=backends,
+                selfhosted_models=selfhosted_models,
                 expected_revision=expected_revision,
                 dry_run=dry_run,
                 yes=yes,
@@ -133,6 +141,7 @@ async def tenants_backend_policy(
     snapshot: Path | None = None,
     output: Path | None = None,
     backends: str | None = None,
+    selfhosted_models: str | None = None,
     expected_revision: str | None = None,
     dry_run: bool = False,
     yes: bool = False,
@@ -146,15 +155,22 @@ async def tenants_backend_policy(
             output is None
             or snapshot is not None
             or backends is not None
+            or selfhosted_models is not None
             or expected_revision is not None
         ):
             raise typer.BadParameter("snapshot requires only --output and --actor-user")
     elif snapshot is None or output is not None:
         raise typer.BadParameter("apply/revert require --snapshot; --output is snapshot-only")
-    elif (operation == "apply" and (backends is None or expected_revision is not None)) or (
-        operation == "revert" and (backends is not None or not expected_revision)
+    elif (
+        operation == "apply"
+        and (backends is None and selfhosted_models is None or expected_revision is not None)
+    ) or (
+        operation == "revert"
+        and (backends is not None or selfhosted_models is not None or not expected_revision)
     ):
-        raise typer.BadParameter("apply requires --backends; revert requires --expected-revision")
+        raise typer.BadParameter(
+            "apply requires --backends or --selfhosted-models; revert requires --expected-revision"
+        )
     tenant_id = await _existing_tenant_id(rt, platform=platform, external_id=external_id)
     saved = None
     if snapshot is not None:
@@ -173,7 +189,10 @@ async def tenants_backend_policy(
         ):
             raise typer.BadParameter("policy snapshot belongs to another tenant or workspace")
     service = channel_backend.make_backend_service(
-        rt.sessionmaker, rt.settings.turn, capture_source=channel_backend.NO_CAPTURE
+        rt.sessionmaker,
+        rt.settings.turn,
+        capture_source=channel_backend.NO_CAPTURE,
+        deployment=rt.settings,
     )
 
     async def actor() -> channel_backend.BackendActor:
@@ -206,24 +225,52 @@ async def tenants_backend_policy(
     try:
         # `--backends default` and a snapshot taken while defaulted both go back to
         # following the deployment default.
-        if operation == "apply":
-            proposed: tuple[Provider, ...] | None = (
+        proposed: tuple[Provider, ...] | None = None
+        change_backends = operation == "revert" or backends is not None
+        if operation == "apply" and change_backends:
+            proposed = (
                 None
                 if (backends or "").strip() == "default"
                 else TypeAdapter(tuple[Provider, ...]).validate_python(
                     tuple((backends or "").split(","))
                 )
             )
-        else:
+        elif operation == "revert":
             proposed = saved.enabled_backends if saved.explicit else None
+        # `--selfhosted-models all` offers every model; a revert restores the snapshot's list.
+        change_models = operation == "revert" or selfhosted_models is not None
+        listed: tuple[str, ...] | None = saved.selfhosted_models
+        if operation == "apply" and selfhosted_models is not None:
+            text = selfhosted_models.strip()
+            listed = None if text == "all" else tuple(text.split(","))
         if not dry_run:
             confirm_or_abort(
                 console, f"{operation} backend policy for {platform}:{external_id}?", yes=yes
             )
             verified = await actor()
-        result = await service.set_tenant_allowlist(
-            tenant_id, proposed, revision, verified, dry_run=dry_run
-        )
+        result = before
+        if change_backends:
+            result = await service.set_tenant_allowlist(
+                tenant_id, proposed, revision, verified, dry_run=dry_run
+            )
+        if change_models and not (operation == "revert" and listed == result.selfhosted_models):
+            models = await service.set_selfhosted_models(
+                tenant_id,
+                listed,
+                result.revision if change_backends else revision,
+                verified,
+                dry_run=dry_run,
+            )
+            result = (
+                models.model_copy(
+                    update={
+                        "enabled_backends": result.enabled_backends,
+                        "explicit": result.explicit,
+                    }
+                )
+                if dry_run
+                else models
+            )
     except ValidationError as exc:
         raise typer.BadParameter("invalid backend allowlist") from exc
     readback = None

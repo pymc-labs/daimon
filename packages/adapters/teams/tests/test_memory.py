@@ -10,11 +10,13 @@ from anthropic import AsyncAnthropic
 from daimon.adapters.teams.identity import TeamsInbound
 from daimon.adapters.teams.memory import EMPTY, KEPT_INSIDE
 from daimon.core.access_policy import ChannelRule, TenantAccessPolicy
+from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.ma_identity import derive_agent_uuid, derive_tenant_uuid
 from daimon.core.scope import ChannelScopeRef
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_memory_stores import insert_memory_store
 from daimon.core.stores.scoped_config_write import set_fields
+from daimon.testing.factories import make_selfhosted_channel_memory
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
@@ -194,6 +196,7 @@ async def _seed_personal(
 async def test_memory_mine_shows_and_clears_only_the_senders_own_after_confirming(
     db_session_factory: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake
 ) -> None:
+    from daimon.core.memory_store import AnthropicMemoryStore
     from daimon.core.memory_view import MemoryRequest, personal_memory_reply
 
     from .conftest import AAD_OBJECT_ID, OTHER_AAD_OBJECT_ID
@@ -210,9 +213,8 @@ async def test_memory_mine_shows_and_clears_only_the_senders_own_after_confirmin
     )
     # The code the preview offers, from the same core reply the command renders.
     preview = await personal_memory_reply(
-        anthropic,
+        AnthropicMemoryStore(anthropic, mine),
         agent_name="daimon",
-        store_id=mine,
         request=MemoryRequest("forget_ask"),
         command="memory",
     )
@@ -244,6 +246,7 @@ async def test_a_long_forget_preview_shows_every_file_before_its_code(
 ) -> None:
     """The code deletes exactly the listed files, so a preview longer than one
     card goes over several: every path is delivered, the code only on the last."""
+    from daimon.core.memory_store import AnthropicMemoryStore
     from daimon.core.memory_view import MemoryRequest, personal_memory_reply
 
     from .conftest import AAD_OBJECT_ID
@@ -254,9 +257,8 @@ async def test_a_long_forget_preview_shows_every_file_before_its_code(
         db_session_factory, anthropic, aad_object_id=AAD_OBJECT_ID, files=files
     )
     preview = await personal_memory_reply(
-        anthropic,
+        AnthropicMemoryStore(anthropic, mine),
         agent_name="daimon",
-        store_id=mine,
         request=MemoryRequest("forget_ask"),
         command="memory",
     )
@@ -413,3 +415,26 @@ async def test_memory_in_a_held_channel_is_never_carried_to_the_1_1_chat(
         sent = await _run_memory(db_session_factory, anthropic, chat, args=args, asked_in=asked)
         assert json.dumps(HELD_INSIDE)[1:-1] in sent
         assert "agreed here" not in sent and "internal" not in sent
+
+
+async def test_memory_in_a_self_hosted_channel_shows_daimons_own_store(
+    db_session_factory: async_sessionmaker[AsyncSession], teams_api_fake: TeamsApiFake
+) -> None:
+    """A channel whose turns run self-hosted shows the memory those turns keep."""
+    anthropic = await _anthropic(db_session_factory, {"/claude.md": "other"})
+    agent = await find_agent_by_daimon_tag(
+        anthropic, tenant_id=TENANT, name="daimon", records=db_session_factory
+    )
+    assert agent is not None, "the deployment default agent exists"
+    async with db_session_factory.begin() as session:
+        await make_selfhosted_channel_memory(
+            session,
+            tenant_id=TENANT,
+            platform="teams",
+            channel_id=CHANNEL_ID,
+            agent_id=derive_agent_uuid(tenant_id=TENANT, ma_agent_id=str(agent.id)),
+            files={"/kept.md": "self-hosted"},
+        )
+    card = await _chat_card(db_session_factory, teams_api_fake, anthropic)
+
+    assert "/kept.md" in card and "/claude.md" not in card, "Daimon's own store, not Anthropic's"

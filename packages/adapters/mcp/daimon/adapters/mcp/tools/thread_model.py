@@ -190,6 +190,7 @@ async def _choose_claude(
     effort: str | None = None,
 ) -> ThreadModelResult:
     try:
+        provider, agent_model = await _agent_backend(runtime, auth, origin)
         change = await choose_thread_model(
             runtime.session_factory,
             tenant_id=auth.tenant_id,
@@ -197,7 +198,8 @@ async def _choose_claude(
             thread_id=origin.thread_id,
             choice=word,
             effort=effort,
-            agent_provider=await _agent_provider(runtime, auth, origin),
+            agent_provider=provider,
+            agent_model=agent_model,
         )
     except ThreadModelRefused as exc:
         raise ToolError(str(exc)) from exc
@@ -215,6 +217,7 @@ async def _pick(runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow) 
         runtime.session_factory,
         runtime.settings.turn,
         capture_source=partial(_capture_backend_source, runtime, auth, origin),
+        deployment=runtime.settings,
     )
     try:
         agent = await channel_backend.load_backend_agent(
@@ -251,11 +254,14 @@ async def _catalog_model(
     runtime: McpRuntime, auth: AuthIdentity, value: str, said: str
 ) -> ModelRef:
     service = channel_backend.make_backend_service(
-        runtime.session_factory, runtime.settings.turn, capture_source=channel_backend.NO_CAPTURE
+        runtime.session_factory,
+        runtime.settings.turn,
+        capture_source=channel_backend.NO_CAPTURE,
+        deployment=runtime.settings,
     )
-    policy = await service.tenant_policy(auth.tenant_id) if service.enabled else None
+    offer = await service.model_offer(auth.tenant_id) if service.enabled else None
     try:
-        return catalog_model(value, tenant=policy)
+        return catalog_model(value, offer=offer)
     except (channel_backend.AgentBackendRefused, AmbiguousModel) as exc:
         offered = ", ".join((*THREAD_MODEL_CHOICES, "default"))
         raise ToolError(
@@ -269,18 +275,24 @@ def _word_of(model_id: str, *, said: str) -> str:
     return next((w for w, m in THREAD_MODEL_CHOICES.items() if m == model_id), said)
 
 
-async def _agent_provider(
+async def _agent_backend(
     runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow
-) -> Provider | None:
-    """The provider the conversation's agent runs on when it is not Claude's, else None."""
+) -> tuple[Provider | None, str | None]:
+    """The provider and model the conversation's agent runs on when not Claude's, else None."""
     if not channel_backend.backend_selection_enabled(runtime.settings.turn):
-        return None
+        return None, None
     agent_id = derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=origin.responder_ma_agent_id)
     async with runtime.session_factory() as session:
         revision = await agent_backends.current(session, auth.tenant_id, agent_id)
     if revision is None or revision.backend in (None, DEFAULT_BACKEND):
-        return None
-    return revision.backend
+        return None, None
+    return revision.backend, revision.model
+
+
+async def _agent_provider(
+    runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow
+) -> Provider | None:
+    return (await _agent_backend(runtime, auth, origin))[0]
 
 
 def register_thread_model_tools(mcp: FastMCP, runtime: McpRuntime) -> None:

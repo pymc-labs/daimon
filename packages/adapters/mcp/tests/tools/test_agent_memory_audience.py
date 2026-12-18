@@ -70,6 +70,7 @@ async def _open(
     read_only: bool = False,
     switch: bool = False,
     personal: bool = False,
+    selfhosted: bool = False,
 ) -> HostMemoryPlace:
     tenant, account = uuid.uuid4(), uuid.uuid4()
     auth: AuthIdentity = auth_identity(
@@ -78,7 +79,8 @@ async def _open(
         role=Role.USER,
         platform="discord",
         chat_agent_id=derive_agent_uuid(tenant_id=tenant, ma_agent_id="ma_agent"),
-        no_confirmation_surface=True,
+        no_confirmation_surface=not selfhosted,
+        anthropic_disabled=selfhosted,
     )
     runtime = cast(
         "McpRuntime",
@@ -90,7 +92,11 @@ async def _open(
 
     on: Callable[[str], bool] = lambda key: key != "dm_memory_read_only" or switch  # noqa: E731
     monkeypatch.setattr(host_memory, "audience_mode", read_mode)
-    monkeypatch.setattr(tools, "anthropic_configured", lambda _client: True)
+
+    def configured(_client: object) -> bool:
+        return not selfhosted
+
+    monkeypatch.setattr(tools, "anthropic_configured", configured)
     monkeypatch.setattr(
         tools,
         "require_turn_origin",
@@ -126,6 +132,17 @@ async def test_a_dm_turns_shared_memory_follows_the_mode(
 ) -> None:
     place = await _open(monkeypatch, mode=mode, thread=thread, read_only=read_only, switch=switch)
     assert place.read_only is expected
+
+
+async def test_a_self_hosted_turn_opens_daimons_own_memory_with_no_anthropic_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A self-hosted credential gets memory without a key, keyed as a self-hosted place."""
+    place = await _open(monkeypatch, mode="off", thread=ROOM, selfhosted=True)
+    assert place.selfhosted, "the turn's memory is Daimon's own store"
+    resolve = cast("AsyncMock", getattr(tools, "resolve_features"))  # noqa: B009
+    assert resolve.await_args is not None, "features were read"
+    assert resolve.await_args.args[2].backend == "selfhosted", "features judged as self-hosted"
 
 
 async def test_shadow_logs_the_turn_on_would_change_and_never_text(

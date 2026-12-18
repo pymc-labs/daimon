@@ -47,6 +47,7 @@ the operator's `ToolSafetyPolicy` by `daimon.core.turn.approvals`.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -107,6 +108,13 @@ class ToolConfirmationResult:
     retire_unsent: Callable[[], Awaitable[None]] | None = None
     #: The unattended decider's verdict, which a workflow step narrows (`step_decider`).
     verdict: ToolVerdict | None = None
+    #: A person pressed Approve on Daimon's card for exactly this call.
+    on_card: bool = False
+
+
+#: The blocked ids a person approved on a card (`on_card`), while their batch is sent.
+#: Only a self-hosted conversation records it, as the proof Daimon's own tools read.
+approved_on_card: ContextVar[frozenset[str]] = ContextVar("approved_on_card", default=frozenset())
 
 
 ToolCallDecider = Callable[[ToolCall], Awaitable[ToolConfirmationResult]]

@@ -114,7 +114,7 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
             )
         case "anthropic_unconfigured":
             return _refusal(f"{who} runs on Anthropic, which isn't set up here.", _NO_ANSWER, ask)
-        case "session_lost":
+        case "session_lost" | "model_unavailable":
             return _shared(err)
         case None:
             return _refusal(f"{named} can't run this chat here.", _NO_ANSWER, ask, way_back)

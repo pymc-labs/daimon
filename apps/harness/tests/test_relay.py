@@ -1,0 +1,745 @@
+"""The model relay: pass-through for three API styles, and exactly one usage outcome per request."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Callable
+from dataclasses import asdict, dataclass, replace
+from decimal import Decimal
+
+import httpx
+import pytest
+from daimon_harness import relay as relay_module
+from daimon_harness.errors import HarnessError
+from daimon_harness.providers import ApiStyle, PriceSource, Provider, ProviderRegistry
+from daimon_harness.relay import (
+    REFUSED,
+    ModelRelay,
+    Usage,
+    forward,
+    meter,
+    provider_auth,
+    with_extras,
+)
+from hypothesis import given
+from hypothesis import strategies as st
+from mux.drivers.selfhosted.wire import UsageData
+from mux.testing.fake_model_server import FakeModelServer, say
+from mux.testing.fake_model_server import Usage as FakeUsage
+from pydantic import JsonValue
+
+KEY = "sk-provider-key-0123456789"
+ACCOUNT = "user_operator_account_42"
+STYLES: tuple[ApiStyle, ...] = ("chat_completions", "responses", "messages")
+LOOP_PATHS = {
+    "chat_completions": "/chat/completions",
+    "responses": "/responses",
+    "messages": "/v1/messages?beta=true",
+}
+
+
+def provider(style: ApiStyle, price: PriceSource = "reported") -> Provider:
+    return Provider(
+        id="fake",
+        api=style,
+        base_url="http://upstream.test" + ("" if style == "messages" else "/v1"),
+        key_env="FAKE_KEY",
+        auth="x_api_key" if style == "messages" else "bearer",
+        price=price,
+    )
+
+
+@dataclass
+class Call:
+    responses: list[httpx.Response | None]  # None: the relay dropped the connection
+    events: list[tuple[str, dict[str, JsonValue]]]
+    relay: ModelRelay
+    capability: str
+
+    @property
+    def response(self) -> httpx.Response | None:
+        return self.responses[-1]
+
+
+async def call(
+    upstream: httpx.AsyncBaseTransport,
+    style: ApiStyle,
+    body: dict[str, JsonValue] | None = None,
+    *,
+    price: PriceSource = "reported",
+    capability: str | None = None,
+    path: str | None = None,
+    requests: int = 1,
+    target: Provider | None = None,
+    options: dict[str, str | bool | None] | None = None,
+) -> Call:
+    """Serve a relay for provider `fake` and post `requests` times as the loop would.
+
+    `path` replaces the provider's loop path under the relay's own URL."""
+    events: list[tuple[str, dict[str, JsonValue]]] = []
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        events.append((kind, data))
+
+    target = target or provider(style, price)
+    async with httpx.AsyncClient(transport=upstream) as client:
+        registry = ProviderRegistry({"fake": target}, None)
+        relay = ModelRelay(client, provider_auth(registry, {"FAKE_KEY": KEY}))
+        granted = relay.grant(target, "m", emit, **(options or {}))  # pyright: ignore[reportArgumentType]
+        presented = granted if capability is None else capability
+        auth = (
+            {}
+            if not presented
+            else {"x-api-key": presented, "anthropic-version": "2023-06-01"}
+            if style == "messages"
+            else {"Authorization": f"Bearer {presented}"}
+        )
+        responses: list[httpx.Response | None] = []
+        async with relay.serve() as served, httpx.AsyncClient() as loop:
+            url = served + path if path else relay.base_url(target) + LOOP_PATHS[style]
+            for _ in range(requests):
+                try:
+                    responses.append(
+                        await loop.post(
+                            url,
+                            headers={**auth, "session-id": "loop-session"},
+                            content=json.dumps(body or {"model": "m"}).encode(),
+                        )
+                    )
+                except httpx.HTTPError:
+                    responses.append(None)
+        return Call(responses, events, relay, granted)
+
+
+def assert_private(result: Call, caplog: pytest.LogCaptureFixture) -> None:
+    """Neither the provider key nor the operator's account reaches the loop, events or logs."""
+    response = result.response
+    seen = " ".join(
+        [
+            repr(result.events),
+            response.text if response is not None else "",
+            repr(dict(response.headers)) if response is not None else "",
+            caplog.text,
+            repr(result.relay.failure),
+            str(result.relay.failure),
+        ]
+    )
+    assert KEY not in seen
+    assert ACCOUNT not in seen
+
+
+def usage_of(result: Call) -> Usage:
+    (data,) = [data for kind, data in result.events if kind == "usage"]
+    assert data.pop("model") == "fake/m"
+    assert data.pop("request_id") == result.events[0][1]["request_id"]
+    return Usage(**data)  # pyright: ignore[reportArgumentType]  # values checked by equality
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("style", STYLES)
+async def test_each_style_relays_and_meters_the_fake_server(
+    style: ApiStyle, stream: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    fake = FakeModelServer()
+    counts = FakeUsage(input_tokens=10, cached_input_tokens=2, output_tokens=5, reasoning_tokens=1)
+    fake.script([say("hello", usage=counts)])
+    result = await call(httpx.ASGITransport(app=fake), style, {"model": "m", "stream": stream})
+
+    assert result.response is not None and result.response.status_code == 200
+    assert "hello" in result.response.text
+    assert [kind for kind, _ in result.events] == ["model_request_started", "usage"]
+    usage = usage_of(result)
+    assert usage.generation_id
+    assert asdict(usage) | {"generation_id": None} == asdict(
+        Usage(10, 2, 5, 0, 0) if style == "messages" else Usage(10, 2, 5, 1)
+    )
+    (seen,) = fake.requests
+    assert seen.body["model"] == "m"
+    assert seen.path == "/v1" + LOOP_PATHS[style].removeprefix("/v1").split("?")[0]
+    assert seen.query == ({"beta": "true"} if style == "messages" else {})
+    assert seen.headers["x-api-key" if style == "messages" else "authorization"] == "<redacted>"
+    assert "session-id" not in seen.headers
+    if style == "chat_completions" and stream:
+        assert seen.body["stream_options"] == {"include_usage": True}
+    assert_private(result, caplog)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("style", STYLES)
+async def test_relay_reads_every_gateway_field_the_fake_server_reports(
+    style: ApiStyle, stream: bool
+) -> None:
+    """The fake puts cost, cache writes, searches, upstream provider and id where a gateway does."""
+    fake = FakeModelServer()
+    counts = FakeUsage(
+        input_tokens=100,
+        cached_input_tokens=40,
+        output_tokens=7,
+        cost=Decimal("0.0001234567890123456789"),
+        cache_write_tokens=None if style == "responses" else 20,
+        web_search_requests=2,
+        provider="Upstream Co",
+        id="gen-abc",
+    )
+    fake.script([say("hello", usage=counts)])
+    result = await call(httpx.ASGITransport(app=fake), style, {"model": "m", "stream": stream})
+    assert usage_of(result) == Usage(
+        100,
+        40,
+        7,
+        0,
+        cache_write_tokens=None if style == "responses" else 20,
+        web_searches=2,
+        cost_usd="0.0001234567890123456789",
+        upstream_provider="Upstream Co",
+        generation_id="gen-abc",
+    )
+
+
+async def test_request_is_recorded_first_and_bytes_pass_unchanged(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    answer = b'{"object":"response",  "id":"gen-1","usage":{"input_tokens":3,"output_tokens":1}}'
+    sent = {"model": "m", "input": "hi", "temperature": 0.7}
+    seen: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, content=answer, headers={"content-type": "application/json"})
+
+    result = await call(httpx.MockTransport(respond), "responses", sent)
+    (request,) = seen
+    assert str(request.url) == "http://upstream.test/v1/responses"
+    assert request.headers["authorization"] == f"Bearer {KEY}"
+    assert result.capability not in repr(request.headers.raw)
+    assert "session-id" not in request.headers
+    assert json.loads(request.content) == sent
+    assert result.response is not None and result.response.content == answer
+    assert usage_of(result) == Usage(3, 0, 1, 0, generation_id="gen-1")
+    assert_private(result, caplog)
+
+
+async def test_request_record_precedes_upstream_io() -> None:
+    order: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        order.append("upstream")
+        return httpx.Response(400, json={"error": {"message": "no"}})
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        order.append(kind)
+
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client,
+        forward(client, provider("chat_completions"), {}, "fake/m", b"{}", emit) as reply,
+    ):
+        _ = [chunk async for chunk in reply.chunks()]
+    assert order == ["model_request_started", "upstream", "usage"]
+
+
+def sse(*events: object) -> bytes:
+    return b"".join(f"data: {json.dumps(event)}\n\n".encode() for event in events)
+
+
+CHAT_USAGE = {
+    "prompt_tokens": 100,
+    "completion_tokens": 20,
+    "cost": 0.000123456789,
+    "prompt_tokens_details": {"cached_tokens": 30, "cache_write_tokens": 10},
+    "completion_tokens_details": {"reasoning_tokens": 5},
+    "server_tool_use_details": {"web_search_requests": 2},
+}
+CHAT_EXPECTED = Usage(100, 30, 20, 5, 10, 2, "0.000123456789", "Prov", "gen-c")
+RESPONSE = {
+    "object": "response",
+    "id": "gen-r",
+    "status": "incomplete",
+    "output": [{"type": "web_search_call"}, {"type": "message"}],
+    "usage": {
+        "input_tokens": 50,
+        "output_tokens": 7,
+        "cost": 0.5,
+        "input_tokens_details": {"cached_tokens": 5, "cache_write_tokens": 3},
+        "output_tokens_details": {"reasoning_tokens": 2},
+    },
+}
+RESPONSES_EXPECTED = Usage(50, 5, 7, 2, 3, 1, "0.5", None, "gen-r")
+MESSAGE_START = {"id": "gen-m", "provider": "Anthropic", "usage": {"input_tokens": 0}}
+MESSAGE_USAGE = {
+    "input_tokens": 40,
+    "output_tokens": 9,
+    "cache_creation_input_tokens": 6,
+    "cache_read_input_tokens": 4,
+    "cost": 0.01,
+    "server_tool_use": {"web_search_requests": 1},
+}
+MESSAGES_EXPECTED = Usage(50, 4, 9, 0, 6, 1, "0.01", "Anthropic", "gen-m")
+
+
+@pytest.mark.parametrize(
+    "style,content_type,answer,expected",
+    [
+        pytest.param(
+            "chat_completions",
+            "text/event-stream",
+            sse(
+                {"id": "gen-c", "provider": "Prov", "choices": [{"delta": {"content": "x"}}]},
+                {
+                    "id": "gen-c",
+                    "provider": "Prov",
+                    "choices": [{"delta": {}}],
+                    "usage": CHAT_USAGE,
+                },
+            )
+            + b"data: [DONE]\n\n",
+            CHAT_EXPECTED,
+            id="chat-stream",
+        ),
+        pytest.param(
+            "chat_completions",
+            "application/json",
+            json.dumps({"id": "gen-c", "provider": "Prov", "usage": CHAT_USAGE}).encode(),
+            CHAT_EXPECTED,
+            id="chat-body",
+        ),
+        pytest.param(
+            "chat_completions",
+            "application/json",
+            json.dumps(
+                {"usage": {**CHAT_USAGE, "cost": -1, "prompt_tokens_details": None}}
+            ).encode(),
+            Usage(100, 0, 20, 5, None, 2),
+            id="chat-no-cost-no-cache",
+        ),
+        pytest.param(
+            "responses",
+            "text/event-stream",
+            sse(
+                {"type": "response.created", "response": {"id": "gen-r"}},
+                {"type": "response.incomplete", "response": RESPONSE},
+            ),
+            RESPONSES_EXPECTED,
+            id="responses-stream",
+        ),
+        pytest.param(
+            "responses",
+            "application/json",
+            json.dumps(RESPONSE).encode(),
+            RESPONSES_EXPECTED,
+            id="responses-body",
+        ),
+        pytest.param(
+            "messages",
+            "text/event-stream",
+            b"event: message_start\r\n"
+            + sse(
+                {"type": "message_start", "message": MESSAGE_START},
+                {"type": "content_block_delta", "delta": {"text": "x"}},
+                {"type": "message_delta", "usage": MESSAGE_USAGE},
+                {"type": "message_stop"},
+            ),
+            MESSAGES_EXPECTED,
+            id="messages-stream",
+        ),
+        pytest.param(
+            "messages",
+            "application/json",
+            json.dumps({"type": "message", **MESSAGE_START, "usage": MESSAGE_USAGE}).encode(),
+            MESSAGES_EXPECTED,
+            id="messages-body",
+        ),
+    ],
+)
+async def test_meters_read_gateway_usage(
+    style: ApiStyle, content_type: str, answer: bytes, expected: Usage
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=answer, headers={"content-type": content_type})
+
+    result = await call(httpx.MockTransport(respond), style)
+    assert result.response is not None and result.response.content == answer
+    assert usage_of(result) == expected
+
+
+async def test_free_provider_reports_zero_cost() -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"usage": {"prompt_tokens": 4, "completion_tokens": 2}})
+
+    result = await call(httpx.MockTransport(respond), "chat_completions", price="free")
+    assert usage_of(result).cost_usd == "0"
+
+
+@pytest.mark.parametrize(
+    "capability,path,body,status",
+    [
+        ("", None, {"model": "m"}, 401),
+        ("not-the-capability", None, {"model": "m"}, 401),
+        (None, "/other/upstream.test/v1/chat/completions", {"model": "m"}, 404),
+        (None, "/fake/upstream.test/v1/embeddings", {"model": "m"}, 404),
+        (None, "/fake/upstream.test/v1/responses", {"model": "m"}, 404),
+        (None, "/fake/upstream.test/v1/xchat/completions", {"model": "m"}, 404),
+        (None, None, {"model": "another-model"}, 403),
+        (None, None, {"stream": True}, 403),
+    ],
+)
+async def test_refused_requests_never_reach_upstream(
+    capability: str | None, path: str | None, body: dict[str, JsonValue], status: int
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        raise AssertionError("forwarded a refused request")
+
+    result = await call(
+        httpx.MockTransport(respond), "chat_completions", body, capability=capability, path=path
+    )
+    assert result.response is not None and result.response.status_code == status
+    assert result.events == []
+
+
+@pytest.mark.parametrize(
+    "answer,forwarded",
+    [
+        (
+            {"error": {"message": "bad model", "code": 400}, "user_id": ACCOUNT},
+            {"error": {"message": "bad model", "code": 400}},
+        ),
+        ("upstream says no", {"error": {"message": "upstream request failed"}}),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_refused_upstream_records_zero_usage_and_forwards_only_the_error(
+    answer: object, forwarded: dict[str, JsonValue], stream: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        content = json.dumps(answer) if isinstance(answer, dict) else answer
+        return httpx.Response(400, content=content.encode())
+
+    result = await call(
+        httpx.MockTransport(respond), "chat_completions", {"model": "m", "stream": stream}
+    )
+    assert result.response is not None and result.response.status_code == 400
+    assert result.response.json() == forwarded
+    assert usage_of(result) == REFUSED
+    assert result.relay.failure is None
+    assert_private(result, caplog)
+
+
+class Chunks(httpx.AsyncByteStream):
+    def __init__(self, chunks: list[bytes], error: Exception | None = None) -> None:
+        self.chunks = chunks
+        self.error = error
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self.chunks:
+            yield chunk
+        if self.error is not None:
+            raise self.error
+
+
+FIRST_CHUNK = sse({"id": "gen-1", "choices": [{"delta": {"content": "partial"}}]})
+
+
+@pytest.mark.parametrize(
+    "respond,status",
+    [
+        pytest.param(
+            lambda request: httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, stream=Chunks([FIRST_CHUNK])
+            ),
+            None,
+            id="stream-ends-without-usage",
+        ),
+        pytest.param(
+            lambda request: httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=Chunks([FIRST_CHUNK], httpx.ReadError(f"reset by {ACCOUNT}")),
+            ),
+            None,
+            id="stream-breaks",
+        ),
+        pytest.param(
+            lambda request: (_ for _ in ()).throw(httpx.ConnectError(f"refused for {ACCOUNT}")),
+            502,
+            id="connect-fails",
+        ),
+    ],
+)
+async def test_answer_without_usage_is_usage_unavailable_and_stops_the_relay(
+    respond: Callable[[httpx.Request], httpx.Response],
+    status: int | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    result = await call(
+        httpx.MockTransport(respond), "chat_completions", {"model": "m", "stream": True}, requests=2
+    )
+    kinds = [(kind, data.get("kind")) for kind, data in result.events]
+    assert kinds == [("model_request_started", None), ("error", "usage_unavailable")]
+    assert result.events[1][1]["request_id"] == result.events[0][1]["request_id"]
+    assert result.relay.failure is not None
+    # The second request is refused: nothing more goes upstream unmetered.
+    first = result.responses[0]
+    assert (first.status_code if first is not None else None) == status
+    assert result.response is not None and result.response.status_code == 503
+    assert_private(result, caplog)
+
+
+SEARCH: dict[str, JsonValue] = {"type": "openrouter:web_search"}
+READ: dict[str, JsonValue] = {"type": "function", "name": "read"}
+ZDR: dict[str, JsonValue] = {"provider": {"zdr": True}}
+
+
+def extras_provider(style: ApiStyle) -> Provider:
+    return replace(provider(style), routing={"zdr": ZDR}, web_search_tool=SEARCH)
+
+
+async def sent_upstream(
+    style: ApiStyle, body: dict[str, JsonValue], options: dict[str, str | bool | None]
+) -> dict[str, JsonValue]:
+    """The body the fake model server received for `body` posted under a grant with `options`."""
+    fake = FakeModelServer()
+    fake.script([say("ok")])
+    result = await call(
+        httpx.ASGITransport(app=fake), style, body, target=extras_provider(style), options=options
+    )
+    assert result.response is not None and result.response.status_code == 200
+    (seen,) = fake.requests
+    return seen.body
+
+
+@pytest.mark.parametrize("style", STYLES)
+async def test_grant_options_merge_the_preset_and_append_the_search_tool(style: ApiStyle) -> None:
+    sent: dict[str, JsonValue] = {
+        "model": "m",
+        "temperature": 0.7,
+        "provider": {"order": ["a"]},
+        "tools": [READ],
+    }
+    got = await sent_upstream(style, sent, {"routing": "zdr", "web_search": True})
+    assert got == {
+        **sent,
+        "provider": {"order": ["a"], "zdr": True},
+        "tools": [READ, SEARCH],
+    }
+    only = await sent_upstream(style, {"model": "m"}, {"web_search": True})
+    assert only == {"model": "m", "tools": [SEARCH]}
+
+
+@pytest.mark.parametrize("style", STYLES)
+async def test_defaults_forward_the_loops_bytes_unchanged(style: ApiStyle) -> None:
+    raw = '{"model": "m",  "temperature": 0.70, "input": "hi"}'
+    assert with_extras(extras_provider(style), raw.encode(), None, False) == raw.encode()
+    fake = FakeModelServer()
+    fake.script([say("ok")])
+    seen: list[bytes] = []
+
+    class Recording(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            seen.append(request.content)
+            return await httpx.ASGITransport(app=fake).handle_async_request(request)
+
+    result = await call(Recording(), style, json.loads(raw), target=extras_provider(style))
+    assert result.response is not None and result.response.status_code == 200
+    assert seen == [json.dumps(json.loads(raw)).encode()]
+
+
+async def test_search_tool_is_not_duplicated() -> None:
+    sent: dict[str, JsonValue] = {"model": "m", "tools": [SEARCH]}
+    got = await sent_upstream("chat_completions", sent, {"web_search": True})
+    assert got["tools"] == [SEARCH]
+
+
+async def test_options_the_provider_lacks_are_refused_when_granted() -> None:
+    bare = provider("chat_completions")
+    configured = extras_provider("chat_completions")
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        raise AssertionError("nothing is recorded for a refused grant")
+
+    async with httpx.AsyncClient() as client:
+        relay = ModelRelay(client, {})
+        for target, options in [
+            (configured, {"routing": "unknown"}),
+            (bare, {"routing": "zdr"}),
+            (bare, {"web_search": True}),
+        ]:
+            with pytest.raises(HarnessError) as refused:
+                relay.grant(target, "m", emit, **options)  # pyright: ignore[reportArgumentType]
+            assert refused.value.kind == "unsupported_field"
+        assert relay.grants == {}
+        with pytest.raises(HarnessError):  # forward takes the same two options
+            with_extras(bare, b"{}", None, True)
+
+
+async def test_forward_meters_a_request_without_a_turn() -> None:
+    fake = FakeModelServer()
+    fake.script([say("a title")])
+    events: list[tuple[str, dict[str, JsonValue]]] = []
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        events.append((kind, data))
+
+    body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    async with (
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=fake)) as client,
+        forward(client, provider("chat_completions"), {}, "fake/m", body, emit) as reply,
+    ):
+        answer = b"".join([chunk async for chunk in reply.chunks()])
+    assert json.loads(answer)["choices"][0]["message"]["content"] == "a title"
+    assert [kind for kind, _ in events] == ["model_request_started", "usage"]
+    assert reply.usage() == Usage(10, 0, 5, 0, generation_id=json.loads(answer)["id"])
+
+
+RECORD: dict[str, JsonValue] = {
+    "total_cost": 0.000123,
+    "native_tokens_prompt": 40,
+    "native_tokens_cached": 8,
+    "native_tokens_completion": 11,
+    "native_tokens_reasoning": 3,
+    "provider_name": "Upstream",
+    "cancelled": True,
+    "app_id": ACCOUNT,
+}
+
+
+@pytest.mark.parametrize(
+    ("record", "expected"),
+    [
+        (RECORD, Usage(40, 8, 11, 3, None, 0, "0.000123", "Upstream", "gen-1")),
+        ({**RECORD, "native_tokens_completion": None}, None),
+    ],
+)
+async def test_a_cut_request_reports_the_usage_its_gateway_records_later(
+    monkeypatch: pytest.MonkeyPatch, record: dict[str, JsonValue], expected: Usage | None
+) -> None:
+    """The cut closes the request as `usage_unavailable` at once; the lookup, in its own task,
+    asks until the gateway knows the generation and then reports its usage."""
+    cut = b'data: {"id":"gen-1","choices":[{"delta":{"content":"par"}}]}\n\n'
+    lookups: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, content=cut, headers={"content-type": "text/event-stream"})
+        lookups.append(request)
+        known = len(lookups) > 1  # not yet recorded at the first ask
+        return httpx.Response(200, json={"data": record}) if known else httpx.Response(404)
+
+    transport = httpx.MockTransport(upstream)
+    monkeypatch.setattr(relay_module, "upstream_transport", lambda: transport)
+    monkeypatch.setattr(relay_module, "LOOKUP_DELAYS_S", (0, 0, 0))
+    events: list[tuple[str, dict[str, JsonValue]]] = []
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        events.append((kind, data))
+
+    gateway = replace(provider("chat_completions"), usage_lookup="generation")
+    body = json.dumps({"model": "m", "stream": True}).encode()
+    auth = {"Authorization": f"Bearer {KEY}"}
+    async with (
+        httpx.AsyncClient(transport=transport) as client,
+        forward(client, gateway, auth, "fake/m", body, emit) as reply,
+    ):
+        assert b"".join([chunk async for chunk in reply.chunks()]) == cut
+    assert [data.get("kind") for _, data in events] == [None, "usage_unavailable"]
+    await asyncio.gather(*relay_module.lookups)
+    asks = 2 if expected else 3  # an incomplete record is asked again until the last delay
+    assert [str(r.url) for r in lookups] == ["http://upstream.test/v1/generation?id=gen-1"] * asks
+    assert all(r.headers["authorization"] == f"Bearer {KEY}" for r in lookups)
+    late = [data for kind, data in events if kind == "usage"]
+    request_id = events[0][1]["request_id"]
+    if expected is None:
+        assert late == []
+    else:
+        assert late == [{"request_id": request_id, "model": "fake/m", **asdict(expected)}]
+        UsageData.model_validate(late[0])
+        assert ACCOUNT not in repr(late)
+
+
+async def test_a_record_still_being_filled_in_is_asked_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    partial = {**RECORD, "native_tokens_completion": None}
+    answers = iter([partial, partial, RECORD])
+    asks: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        asks.append(request)
+        return httpx.Response(200, json={"data": next(answers)})
+
+    monkeypatch.setattr(relay_module, "upstream_transport", lambda: httpx.MockTransport(upstream))
+    monkeypatch.setattr(relay_module, "LOOKUP_DELAYS_S", (0, 0, 0))
+    gateway = replace(provider("chat_completions"), usage_lookup="generation")
+    found = await relay_module.look_up(gateway, {}, "gen-1")
+    assert found is not None and found.output_tokens == 11
+    assert len(asks) == 3
+
+
+NAMES = st.sampled_from(
+    [
+        "type",
+        "usage",
+        "message",
+        "response",
+        "object",
+        "id",
+        "provider",
+        "output",
+        "cost",
+        "prompt_tokens",
+        "completion_tokens",
+        "prompt_tokens_details",
+        "cached_tokens",
+        "cache_write_tokens",
+        "completion_tokens_details",
+        "reasoning_tokens",
+        "input_tokens",
+        "output_tokens",
+        "input_tokens_details",
+        "output_tokens_details",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "server_tool_use",
+        "server_tool_use_details",
+        "web_search_requests",
+        "prompt_cache_hit_tokens",
+    ]
+)
+SCALARS = (
+    st.none()
+    | st.booleans()
+    | st.integers(min_value=-3, max_value=10**6)
+    | st.decimals(allow_nan=True, allow_infinity=True)
+    | st.text(max_size=4)
+    | st.sampled_from(
+        [
+            "message_start",
+            "message_delta",
+            "message",
+            "response",
+            "response.completed",
+            "web_search_call",
+            "1e-3",
+            "NaN",
+        ]
+    )
+)
+VALUES = st.recursive(
+    SCALARS,
+    lambda inner: st.lists(inner, max_size=3) | st.dictionaries(NAMES, inner, max_size=6),
+    max_leaves=40,
+)
+
+
+@given(st.sampled_from(STYLES), st.lists(st.dictionaries(NAMES, VALUES, max_size=6), max_size=5))
+def test_meters_never_raise_and_only_report_valid_usage(
+    style: ApiStyle, events: list[dict[str, object]]
+) -> None:
+    measured = meter(style)
+    for event in events:
+        measured.feed(event)
+    usage = measured.result()
+    if usage is not None:
+        data = UsageData.model_validate({"request_id": "r", "model": "m", **asdict(usage)})
+        assert data.cached_input_tokens <= data.input_tokens
+        assert (data.cache_write_tokens or 0) <= data.input_tokens
+        assert data.reasoning_tokens <= data.output_tokens

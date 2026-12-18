@@ -16,6 +16,9 @@ class ConfigurationReference(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     operation: Literal["provider_allowlist", "channel_pin", "channel_pin_clear"]
     providers: tuple[Provider, ...] | None = None
+    selfhosted_models: tuple[StrictStr, ...] | None = None
+    """A provider change's self-hosted model list, none listed meaning every model; None
+    leaves the list as it is."""
     model: StrictStr | None = None
     """A pin's catalog model (`provider:id`); only a pin names one."""
     expected_revision: StrictInt | StrictStr
@@ -23,6 +26,8 @@ class ConfigurationReference(BaseModel):
 
     @model_validator(mode="after")
     def _bound(self) -> ConfigurationReference:
+        if self.selfhosted_models is not None and self.operation != "provider_allowlist":
+            raise ValueError("only a provider change names self-hosted models")
         if (self.operation == "channel_pin") != bool(self.model):
             raise ValueError("only pinning a channel names a model")
         if self.operation == "channel_pin":
@@ -76,13 +81,18 @@ def channel_pin_set_digest(channel: ChannelRef, local: int, model: str) -> str:
     ).hexdigest()
 
 
-def provider_preview_digest(policy: TenantBackendPolicy, providers: tuple[Provider, ...]) -> str:
+def provider_preview_digest(
+    policy: TenantBackendPolicy,
+    providers: tuple[Provider, ...],
+    selfhosted_models: tuple[str, ...] | None = None,
+) -> str:
     return hashlib.sha256(
         json.dumps(
             {
                 "tenant_id": str(policy.tenant_id),
                 "revision": policy.revision,
                 "providers": providers,
+                "selfhosted_models": selfhosted_models,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -100,6 +110,7 @@ def configuration_refusal(reason: str) -> str:
         "stale_revision": "This setting changed. Preview and confirm again.",
         "feature_disabled": "Provider settings are switched off for this Daimon installation.",
         "admin_required": "A current admin must confirm this change.",
+        "model_list_invalid": "That model list is not valid. Use model ids, with * for any part.",
     }.get(
         reason,
         "This change could not be saved. Preview again or ask an admin "

@@ -62,7 +62,7 @@ from daimon.core.workflows.taint import catalog_of
 from daimon.core.workflows.validate import Grant, validate_spec
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
-from mux.profiles import PROVIDER_LABELS, backend_selection, selectable_models
+from mux.profiles import PROVIDER_LABELS, backend_profile, open_models, selectable_models
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -327,10 +327,9 @@ async def provider_refusals(
     session: AsyncSession, settings: Settings, place: Place, platform: str
 ) -> list[Refusal]:
     """Each step its provider can't run: Code with no Managed Agents sandbox (Code always runs
-    there); an agent step on a self-hosted harness, which runs no routine turns
-    (`admit_place`); a provider this server has no key or runtime for; a model the provider
-    lacks; personal memory off Anthropic, which only its sessions read; OpenAI's always-on
-    shell without a built-ins grant (`require_explicit_execution`, the rule the turn applies).
+    there); a provider this server has no key or runtime for; a model the provider lacks;
+    personal memory off Anthropic, which only its sessions read; OpenAI's always-on shell
+    without a built-ins grant (`require_explicit_execution`, the rule the turn applies).
     A test run holds no grants up front, so its turn applies that rule to the one step
     (`builtins_grant`)."""
     found: list[Refusal] = []
@@ -361,7 +360,7 @@ async def _step_model(
     provider: Provider,
     platform: str,
 ) -> list[Refusal]:
-    """A step's own model on an OpenAI or Gemini lane must be its lane's: the channel's
+    """A step's own model on an OpenAI, Gemini or self-hosted lane must be its lane's: the channel's
     revision, else the agent's own preference, as admission picks the lane's
     (`lane_turn` refuses others as `step_model`)."""
     from daimon.core.channel_backend import (
@@ -420,12 +419,6 @@ def _step_refusal(
 ) -> Refusal | None:
     name = PROVIDER_LABELS.get(provider, provider)
     move = "Move it to a channel on Anthropic."
-    if provider == "selfhosted":
-        return Refusal(
-            "routines_unsupported",
-            f"Step {node_id} runs on {name}, which can't run workflow steps. {move}",
-            node_id,
-        )
     if provider == DEFAULT_BACKEND:
         if (
             node.model is not None
@@ -438,7 +431,12 @@ def _step_refusal(
                 node_id,
             )
         return None
-    if node.model is not None and node.model not in selectable_models(provider):
+    # An open backend runs what its host offers: the lane's model decides (`_step_model`).
+    if (
+        node.model is not None
+        and not open_models(provider)
+        and node.model not in selectable_models(provider)
+    ):
         return Refusal(
             "model_unavailable",
             f"Step {node_id} asks for {node.model}, which {name} doesn't run. "
@@ -455,7 +453,7 @@ def _step_refusal(
     # A test run's turn refuses the one step instead (`ProviderLaneTurn`).
     granted = place.mode == "test" or node.builtins not in (None, "none")
     try:
-        require_explicit_execution(backend_selection(provider).profile, sandbox=granted)
+        require_explicit_execution(backend_profile(provider), sandbox=granted)
     except AdmissionDenied:
         return Refusal(
             "backend_unsupported",
@@ -543,7 +541,7 @@ def _provider_configured(tenant_id: uuid.UUID, provider: Provider) -> bool:
     unreadable manifest is left to the turn, which refuses it."""
     if provider not in DEFAULT_KEY_ENV or provider_key_present(provider):
         return True
-    profile = backend_selection(provider).profile
+    profile = backend_profile(provider)
     try:
         rows = manifest_rows()
     except ManifestUnreadable:

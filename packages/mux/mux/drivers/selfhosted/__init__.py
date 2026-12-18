@@ -16,6 +16,7 @@ from mux.contracts.config import ConfigRevision
 from mux.contracts.ports import Agents, Artifacts, Environments, ManagedAgents, Skills
 from mux.contracts.profile import Profile
 from mux.drivers.selfhosted.artifacts import SelfHostedArtifacts
+from mux.drivers.selfhosted.completions import SelfHostedCompletions
 from mux.drivers.selfhosted.config import (
     SESSION_POOL_AUDIENCE,
     HarnessConfig,
@@ -31,19 +32,29 @@ from mux.drivers.selfhosted.events import (
     agent_tool_policy,
 )
 from mux.drivers.selfhosted.models import SelfHostedModels
+from mux.drivers.selfhosted.options import (
+    FILE_NAMESPACE,
+    Abilities,
+    ModelAbilities,
+    RepositoryCheckout,
+    TurnOptions,
+)
 from mux.drivers.selfhosted.sessions import SelfHostedSessions
 from mux.drivers.selfhosted.transport import (
     DirectTransport,
     FoundryInvocationsTransport,
     TokenProvider,
     Transport,
+    carries_mcp_authorization,
 )
 from mux.drivers.selfhosted.usage import SelfHostedUsage
 from mux.errors import UnsupportedCapability
 from mux.profiles.selfhosted import LOOP
 
 __all__ = [
+    "FILE_NAMESPACE",
     "SESSION_POOL_AUDIENCE",
+    "Abilities",
     "Authorization",
     "BindingLookup",
     "Context",
@@ -51,7 +62,10 @@ __all__ = [
     "FoundryInvocationsTransport",
     "HarnessConfig",
     "HighWater",
+    "ModelAbilities",
+    "RepositoryCheckout",
     "SelfHostedArtifacts",
+    "SelfHostedCompletions",
     "SelfHostedDriver",
     "SelfHostedEvents",
     "SelfHostedModels",
@@ -61,8 +75,10 @@ __all__ = [
     "TokenProvider",
     "ToolsResolver",
     "Transport",
+    "TurnOptions",
     "TurnTools",
     "agent_tool_policy",
+    "carries_mcp_authorization",
     "validate_resource_spec",
 ]
 
@@ -80,12 +96,13 @@ class SelfHostedDriver:
         authorization: Authorization,
         binding_lookup: BindingLookup | None = None,
         model: str | None = None,
-        deployment: str | None = None,
         max_tool_calls: int = 100,
         deadline_s: float = 300,
         skill_resolver: SkillResolver | None = None,
         tools_resolver: ToolsResolver | None = None,
         high_water: HighWater | None = None,
+        turn: TurnOptions | None = None,
+        abilities: Abilities | None = None,
     ) -> None:
         self._profile = LOOP
         self.agents, self.environments = agents, environments
@@ -97,17 +114,18 @@ class SelfHostedDriver:
             context,
             self.sessions,
             model=model,
-            deployment=deployment,
             max_tool_calls=max_tool_calls,
             deadline_s=deadline_s,
             skill_resolver=skill_resolver,
             tools_resolver=tools_resolver,
             high_water=high_water,
+            turn=turn,
+            abilities=abilities,
         )
         self.sessions.events = self.events
         self.usage = SelfHostedUsage(self.events)
         self._artifacts = SelfHostedArtifacts(context, self.events)
-        self.models = SelfHostedModels((deployment or model or "gpt-6.1-sol",))
+        self.models = SelfHostedModels(model)
 
     @property
     def artifacts(self) -> Artifacts:

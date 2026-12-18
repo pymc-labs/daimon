@@ -19,7 +19,12 @@ import structlog
 from daimon.adapters.web.cards import WebCards
 from daimon.adapters.web.control_cards import WebControlCards
 from daimon.adapters.web.credential_cards import WebCredentialCards
-from daimon.adapters.web.files import attachment_prompt, keep_output, seal_attachment
+from daimon.adapters.web.files import (
+    attachment_files,
+    attachment_prompt,
+    keep_output,
+    seal_attachment,
+)
 from daimon.adapters.web.lifecycle import WebTurnLifecycle
 from daimon.adapters.web.refusals import busy, failed, refusal_for
 from daimon.adapters.web.stream import StreamRegistry, TurnStream
@@ -605,6 +610,12 @@ class WebTurns:
                 reseed_user_message=reseed,
                 recovery_lifecycle=lambda fresh: self._recover(thread.id, fresh, lifecycle),
                 image_blocks=images or None,
+                workspace_files=attachment_files(
+                    self.sessionmaker,
+                    tenant_id=tenant_id,
+                    person_id=thread.person_id,
+                    files=message.blocks.attachments,
+                ),
                 render_interval_s=self.web.render_interval_s,
                 deadline=deadline,
                 confirm_write=self.cards.hook(
@@ -627,12 +638,7 @@ class WebTurns:
             await lifecycle.finish("done", card=failed())
         else:
             used_tools = any(isinstance(b, ToolUseBlock) for b in outcome.state.content)
-            revision = admission.backend_revision
-            if (
-                used_tools
-                and outcome.outputs is not None
-                and (revision is None or revision.backend != "selfhosted")
-            ):
+            if used_tools and outcome.outputs is not None:
                 lifecycle.files = await self._outputs(outcome.outputs, tenant_id, thread.person_id)
             async with self.sessionmaker() as session:
                 published = await artifact_store.published_in(

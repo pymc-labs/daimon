@@ -15,6 +15,7 @@ from typing import Final, Literal, get_args
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.stores.domain import CHAT_PLATFORMS
 from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
+from mux.profiles.selfhosted import LOOP
 
 Tier = Literal["deployment", "workspace", "agent", "channel", "thread", "routine"]
 TIER_ORDER: Final[tuple[Tier, ...]] = get_args(Tier)
@@ -32,7 +33,7 @@ replacement (system prompt, skills, memory). ``provision``: on the agent's next 
 Category = Literal["model_input", "chat", "capabilities", "web", "limits", "guardrails"]
 Requirement = Literal[
     "platform_adapter",
-    "anthropic_key",
+    "memory_store",
     "compute_setup",
     "notebook_host",
     "report_host",
@@ -46,6 +47,7 @@ Requirement = Literal[
     "artifact_workspace",
 ]
 """``platform_adapter``: the chat platform's adapter is set up in this deployment.
+``memory_store``: the place's backend has a memory store (`snapshot._memory_store_set_up`).
 ``support_channel``: the platform has a request channel, the deployment's or the workspace's own.
 ``support_credits``: people have credits to ask (Everyone above 0, or any limit).
 ``artifact_workspace``: the workspace has artifacts (`DAIMON_ARTIFACT_PAGES__WORKSPACES`); outside
@@ -54,10 +56,11 @@ The rest name one integration's setup: its operator switch or host address, cred
 DEFAULT: Final = "default"
 """The value a control writes to drop its own setting and inherit."""
 
-_ANTHROPIC, _GEMINI, _OPENAI = (
+_ANTHROPIC, _GEMINI, _OPENAI, _SELFHOSTED = (
     MANAGED_AGENTS.provider,
     INLINE_REUSE.provider,
     PERSISTENT_WORKSPACE.provider,
+    LOOP.provider,
 )
 
 _BY_EFFECT: Final[Mapping[Effect, Combine]] = {
@@ -72,12 +75,17 @@ _OFF_ON: Final[Mapping[str, str]] = {"off": "Off", "on": "On"}
 """A guardrail's on/off: On is the stricter value, so it comes last."""
 EVERY_PLATFORM: Final[frozenset[str]] = frozenset({"*"})
 """`platforms` for a feature that applies wherever a turn runs, chat or not (web, CLI, MCP)."""
-_MANAGED_AGENTS_ONLY: Final[Mapping[str, tuple[Tier, ...]]] = {_GEMINI: (), _OPENAI: ()}
-"""Runs only on Claude agent turns; Gemini and OpenAI agents never get it."""
+_MANAGED_AGENTS_ONLY: Final[Mapping[str, tuple[Tier, ...]]] = {
+    _GEMINI: (),
+    _OPENAI: (),
+    _SELFHOSTED: (),
+}
+"""Runs only on Claude agent turns; Gemini, OpenAI and self-hosted agents never get it."""
 BACKEND_NAMES: Final[Mapping[str, str]] = {
     _ANTHROPIC: "Claude",
     _GEMINI: "Gemini",
     _OPENAI: "OpenAI",
+    _SELFHOSTED: "Self-hosted",
 }
 BUILTIN_TOOLS: Final[tuple[str, ...]] = (
     "bash", "read", "edit", "write", "grep", "glob", "web_fetch", "web_search",
@@ -465,7 +473,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
             f"On never adds it anywhere else. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
-        requires=("anthropic_key",),
+        requires=("memory_store",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="isolation.md#agent-memory",
     ),
@@ -484,7 +492,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         ),
         backend_fixed=_FIXED_ON,
         platforms=EVERY_PLATFORM,
-        requires=("anthropic_key",),
+        requires=("memory_store",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="isolation.md#agent-memory",
     ),
@@ -502,7 +510,7 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
             f"leaves such a channel with no memory at all. {_KEPT}"
         ),
         platforms=EVERY_PLATFORM,
-        requires=("anthropic_key",),
+        requires=("memory_store",),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="isolation.md#agent-memory",
     ),
@@ -999,15 +1007,29 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
     ),
     FeatureSpec(
         key="provider_keys_file",
-        name="Keys on OpenAI and Gemini",
+        name="Keys on other providers",
         category="guardrails",
         effect="guardrail",
         values=_ON_OFF,
         default="on",
         tiers=("deployment",),
         binds="turn",
-        doc="Sends the keys file to OpenAI and Gemini.",
+        doc="Sends the keys file to OpenAI, Gemini and self-hosted agents.",
         page="providers.md#what-daimon-adds-on-openai-and-gemini",
+        platforms=EVERY_PLATFORM,
+        authority=_ADMIN,
+    ),
+    FeatureSpec(
+        key="selfhosted_harness",
+        name="Self-hosted models",
+        category="guardrails",
+        effect="guardrail",
+        values=_ON_OFF,
+        default="on",
+        tiers=("deployment",),
+        binds="turn",
+        doc="Runs turns on the models a team's self-hosted harness offers.",
+        page="self-hosted-harness.md#turn-it-off",
         platforms=EVERY_PLATFORM,
         authority=_ADMIN,
     ),

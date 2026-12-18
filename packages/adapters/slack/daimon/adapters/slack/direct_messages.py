@@ -397,7 +397,10 @@ async def handle_direct_message(
     bursts = runtime.dm_bursts
     # No await before this: a message sent meanwhile joins the burst instead of racing it.
     if (joined := bursts.join(key, event)) is not None:
-        # The turn waiting or running here answers this message too.
+        # The turn waiting or running here answers this message too; a running one
+        # may take it at once (`daimon.core.turn.steering`). Files wait for the next.
+        if not event.get("files"):
+            await joined.offer(user_id, event)
         with contextlib.suppress(*_ERRORS):
             if (client := await resolve_web_client(runtime, team_id=team_id)) is not None:
                 await joined.mark(event, partial(_react, client, channel_id))

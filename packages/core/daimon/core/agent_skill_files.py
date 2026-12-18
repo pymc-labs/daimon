@@ -24,7 +24,9 @@ from daimon.core.skills.ingest import (
     bundle_from_files,
     retained_archive_files,
 )
+from daimon.core.skills.selfhosted import SelfHostedSkillHost, is_selfhosted_skill
 from daimon.core.stores import agent_drafts as drafts_store
+from daimon.core.stores.neutral_catalog import CatalogConflict
 from mux.contracts.errors import ScopeViolation
 from mux.errors import ProviderError
 from pydantic import BaseModel, ConfigDict
@@ -117,6 +119,12 @@ async def concrete_version(
     """
     if version != "latest":
         return version
+    if is_selfhosted_skill(skill_id):
+        host = SelfHostedSkillHost(deps.session_factory, scope=actor.scope(), operation_key="read")
+        try:
+            return await host.latest_version(skill_id)
+        except CatalogConflict as exc:
+            raise AgentEditError("This skill has no version to read.", kind="invalid") from exc
     try:
         listed = [
             row.version
@@ -137,6 +145,12 @@ async def download_files(
     """The files of one version of ``skill_id``; a version of another skill is not found."""
     if not version or version == "latest":
         raise AgentEditError("This skill has no version to read.", kind="invalid")
+    if is_selfhosted_skill(skill_id):
+        host = SelfHostedSkillHost(deps.session_factory, scope=actor.scope(), operation_key="read")
+        stored = await host.catalog.get_skill(host.scope, skill_id, version)
+        if stored is None:
+            raise AgentEditError("This skill's files can't be read.", kind="not_found")
+        return retained_archive_files(stored.bundle.zip_bytes)
     try:
         data = await download_skill_version(deps.client, skill_id, version, scope=actor.scope())
         return retained_archive_files(data)

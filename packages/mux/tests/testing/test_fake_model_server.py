@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from decimal import Decimal
+from typing import Any
 
 import httpx
 import pytest
@@ -310,3 +312,98 @@ async def test_responses_instructions_include_leading_developer_messages(
     )
     [recorded] = server.requests
     assert recorded.instructions == "field text\ndeveloper text"
+
+
+GATEWAY = Usage(
+    input_tokens=100,
+    cached_input_tokens=40,
+    output_tokens=7,
+    cost=Decimal("0.0001234567890123456789"),
+    cache_write_tokens=20,
+    web_search_requests=2,
+    provider="Upstream Co",
+    id="gen-abc",
+)
+COST_TEXT = "0.0001234567890123456789"
+
+
+def json_events(text: str) -> list[dict[str, Any]]:
+    return [
+        json.loads(line.removeprefix("data: "))
+        for line in text.splitlines()
+        if line.startswith("data: ") and not line.endswith("[DONE]")
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_chat_completions_reports_gateway_usage_fields(
+    server: FakeModelServer, http: httpx.AsyncClient, stream: bool
+) -> None:
+    server.script([say("hi", usage=GATEWAY)])
+    body = {
+        "model": "m",
+        "messages": [],
+        "stream": stream,
+        "stream_options": {"include_usage": True},
+    }
+    response = await http.post("/v1/chat/completions", json=body)
+    assert COST_TEXT in response.text, "the cost is written with every digit, as a JSON number"
+    payloads = json_events(response.text) if stream else [response.json()]
+    last = payloads[-1]
+    assert (last["id"], last["provider"]) == ("gen-abc", "Upstream Co")
+    assert last["usage"]["cost"] == float(COST_TEXT)
+    assert last["usage"]["prompt_tokens_details"] == {"cached_tokens": 40, "cache_write_tokens": 20}
+    assert last["usage"]["server_tool_use_details"] == {"web_search_requests": 2}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_responses_reports_gateway_usage_fields(
+    server: FakeModelServer, http: httpx.AsyncClient, stream: bool
+) -> None:
+    server.script([say("hi", usage=GATEWAY)])
+    response = await http.post("/v1/responses", json={"model": "m", "input": "x", "stream": stream})
+    assert COST_TEXT in response.text
+    final = json_events(response.text)[-1]["response"] if stream else response.json()
+    assert (final["id"], final["provider"]) == ("gen-abc", "Upstream Co")
+    assert final["usage"]["cost"] == float(COST_TEXT)
+    assert final["usage"]["input_tokens_details"] == {"cached_tokens": 40, "cache_write_tokens": 20}
+    kinds = [item["type"] for item in final["output"]]
+    assert kinds == ["web_search_call", "web_search_call", "message"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_anthropic_messages_reports_gateway_usage_fields(
+    server: FakeModelServer, http: httpx.AsyncClient, stream: bool
+) -> None:
+    server.script([say("hi", usage=GATEWAY)])
+    body = {"model": "m", "max_tokens": 5, "messages": [], "stream": stream}
+    response = await http.post("/v1/messages", json=body)
+    assert COST_TEXT in response.text
+    if stream:
+        events = json_events(response.text)
+        message, usage = events[0]["message"], events[-2]["usage"]
+    else:
+        message = response.json()
+        usage = message["usage"]
+    assert (message["id"], message["provider"]) == ("gen-abc", "Upstream Co")
+    assert usage["cost"] == float(COST_TEXT)
+    assert usage["server_tool_use"] == {"web_search_requests": 2}
+    assert usage["cache_creation_input_tokens"] == 20 and usage["cache_read_input_tokens"] == 40
+    assert message["usage"]["input_tokens"] == 40, "fresh input excludes cache reads and writes"
+
+
+@pytest.mark.parametrize(
+    ("path", "payload"),
+    [
+        ("/v1/chat/completions", {"model": "m", "messages": []}),
+        ("/v1/responses", {"model": "m", "input": "x"}),
+        ("/v1/messages", {"model": "m", "max_tokens": 5, "messages": []}),
+    ],
+)
+async def test_usage_extras_are_left_out_until_scripted(
+    server: FakeModelServer, http: httpx.AsyncClient, path: str, payload: dict[str, Any]
+) -> None:
+    server.script([say("hi", usage=USAGE)])
+    text = (await http.post(path, json=payload)).text
+    for absent in ("cost", "provider", "web_search", "server_tool_use", "cache_write_tokens"):
+        assert absent not in text, f"{absent} appeared without being scripted"

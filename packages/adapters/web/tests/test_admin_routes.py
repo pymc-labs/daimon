@@ -618,6 +618,87 @@ async def test_providers_are_set_through_the_allowlist_service_and_audited_twice
     assert [(e.operation, e.outcome) for e in events] == [("allowlist", "allowed")] * 2
 
 
+async def _seed_selfhosted(
+    db_session_factory: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, *models: str
+) -> None:
+    from datetime import UTC, datetime
+
+    from daimon.core._models import SelfHostedEnvironmentRecord
+    from daimon.core.selfhosted_models import catalog_row
+    from daimon.core.stores import selfhosted_catalog
+    from daimon.core.stores.domain import SelfHostedSetupRow
+    from mux.drivers.selfhosted.wire import ModelEntry
+
+    now = datetime.now(UTC)
+    async with db_session_factory.begin() as db:
+        db.add(
+            SelfHostedEnvironmentRecord(
+                id="sh_env_w", tenant_id=tenant_id, name="default", spec={"name": "default"}
+            )
+        )
+        await selfhosted_catalog.upsert_setup(
+            db,
+            SelfHostedSetupRow(
+                tenant_id=tenant_id,
+                environment_id="sh_env_w",
+                agent_id="sh_agent_w",
+                harness_origin="https://harness.example",
+                auth_ref="TOKEN",
+                default_model=models[0],
+            ),
+        )
+        entries = [
+            ModelEntry.model_validate(
+                {
+                    "id": m,
+                    "provider": m.split("/")[0],
+                    "name": m,
+                    "supports": ["tools"],
+                    "price": {"source": "free", "as_of": "2026-01-01T00:00:00Z"},
+                }
+            )
+            for m in models
+        ]
+        await selfhosted_catalog.replace_models(
+            db,
+            tenant_id=tenant_id,
+            environment_id="sh_env_w",
+            rows=[
+                catalog_row(e, tenant_id=tenant_id, environment_id="sh_env_w", now=now)
+                for e in entries
+            ],
+        )
+
+
+async def test_an_admin_chooses_the_selfhosted_models_the_workspace_offers(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    async with signed_in_admin(web_client, db_session_factory, tmp_path) as admin:
+        url = "/api/admin/settings"
+        await _seed_selfhosted(db_session_factory, admin.ws.tenant_id, "gw/a", "gw/b", "loc/c")
+        shown = (await admin.client.get(url)).json()["providers"]["selfhosted"]
+        empty = await admin.client.patch(url, json={"selfhosted_models": []})
+        bad = await admin.client.patch(url, json={"selfhosted_models": ["Bad Id"]})
+        chosen = await admin.client.patch(url, json={"selfhosted_models": ["gw/a", "loc/c"]})
+        all_ = await admin.client.patch(url, json={"selfhosted_models": "all"})
+
+    assert [(m["id"], m["group"]) for m in shown["models"]] == [
+        ("gw/a", "gw"),
+        ("gw/b", "gw"),
+        ("loc/c", "loc"),
+    ]
+    assert shown["allowed"] is None, "no list offers every model"
+    assert (empty.status_code, bad.status_code) == (422, 422)
+    assert chosen.json()["providers"]["selfhosted"]["allowed"] == ["gw/a", "loc/c"]
+    assert all_.json()["providers"]["selfhosted"]["allowed"] is None
+    assert [t for t in await admin.trail(db_session_factory) if t[1] == "Self-hosted models"] == [
+        ("Changed setting", "Self-hosted models", "2 models"),
+        ("Changed setting", "Self-hosted models", "All models"),
+    ]
+
+
 async def test_the_audit_log_names_who_acted(
     web_client: WebClientFactory,
     db_session_factory: async_sessionmaker[AsyncSession],

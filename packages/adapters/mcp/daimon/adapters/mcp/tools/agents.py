@@ -58,7 +58,6 @@ from daimon.adapters.mcp.tools.setup_target import (
 )
 from daimon.core import agent_editing, channel_backend
 from daimon.core.admin_actions import DelegatedAction
-from daimon.core.agent_catalog import provider_efforts
 from daimon.core.agent_changes import change_model
 from daimon.core.agent_fork import copy_agent
 from daimon.core.agent_identity import queue_agent_face
@@ -104,7 +103,7 @@ from fastmcp.exceptions import ToolError
 from mux.contracts.config import DEFAULT_BACKEND, ThreadMode
 from mux.contracts.ids import ModelRef, Provider
 from mux.contracts.profile import Capability, Effort
-from mux.profiles import selectable_models
+from mux.profiles import open_models, selectable_models
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError
 
 log = structlog.get_logger()
@@ -234,7 +233,7 @@ async def _with_providers(
     """Each agent's own provider setting, as the next conversation with it uses it."""
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.stores import agent_backends
-    from mux.profiles import backend_selection
+    from mux.profiles import fixed_default_model
 
     if not infos:
         return infos
@@ -250,7 +249,7 @@ async def _with_providers(
         if setting is None or backend is None or backend == DEFAULT_BACKEND:
             placed.append(info.model_copy(update={"provider": DEFAULT_BACKEND}))
             continue
-        active = setting.model or backend_selection(backend).model
+        active = setting.model or fixed_default_model(backend)
         placed.append(info.model_copy(update={"provider": backend, "active_model": active}))
     return placed
 
@@ -761,6 +760,7 @@ async def _start_on_backend(
         runtime.session_factory,
         runtime.settings.turn,
         capture_source=partial(_capture_backend_source, runtime, auth, None),
+        deployment=runtime.settings,
     )
     actor = channel_backend.BackendActor(
         tenant_id=auth.tenant_id,
@@ -823,7 +823,7 @@ async def _create_agent_impl(
                 "Choosing a model provider is turned off here, so only Claude models "
                 "are available. Nothing was created."
             )
-        _require_selectable_model(*backend)
+        await _require_selectable_model(runtime, auth, *backend)
     origin = await get_chat_origin(runtime, auth, origin_context_id)
     await require_agent_creatable(
         runtime, auth, origin=turn_origin_place(origin) if origin is not None else None
@@ -941,7 +941,7 @@ async def source_backend_for_copy(
     choice being off) leaves nothing behind."""
     from daimon.core.stores import agent_backends
     from daimon.core.turn.notices import provider_name
-    from mux.profiles import backend_selection
+    from mux.profiles import fixed_default_model
 
     async with runtime.session_factory() as session:
         revision = await agent_backends.current(
@@ -959,7 +959,7 @@ async def source_backend_for_copy(
             "another provider's is turned off here, so a copy of it can't start there. "
             "Nothing was created."
         )
-    return backend, revision.model or backend_selection(backend).model or ""
+    return backend, revision.model or fixed_default_model(backend) or ""
 
 
 async def start_copy_on_source_backend(
@@ -1060,6 +1060,7 @@ async def _change_agent_model(
         runtime.session_factory,
         runtime.settings.turn,
         capture_source=partial(_capture_backend_source, runtime, auth, None),
+        deployment=runtime.settings,
     )
     actor = agent_editing.AgentActor(
         tenant_id=auth.tenant_id,
@@ -1371,7 +1372,7 @@ async def _runs_on_model(
     """The model `agent` runs on: its backend revision's, else its own Managed Agents
     model (an agent made on another provider is saved on a Claude record)."""
     from daimon.core.stores import agent_backends
-    from mux.profiles import backend_selection
+    from mux.profiles import fixed_default_model
 
     async with runtime.session_factory() as session:
         revision = await agent_backends.current(
@@ -1380,7 +1381,7 @@ async def _runs_on_model(
             derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=agent.id),
         )
     if revision is not None and revision.backend not in (None, DEFAULT_BACKEND):
-        return revision.model or backend_selection(revision.backend).model or ""
+        return revision.model or fixed_default_model(revision.backend) or ""
     return model_choice_id(agent.model)
 
 
@@ -1755,9 +1756,6 @@ def _backend_switch_refusal(
             "model_not_selectable": f"That model isn't available on {provider}. Pick another.",
             "profile_not_selectable": f"That model isn't available on {provider}. Pick another.",
             "effort_not_offered": f"Models on {provider} have no effort setting here.",
-            "selfhosted_requires_channel_configuration": (
-                f"This agent can't use that self-hosted model yet. Ask {admin} to allow it."
-            ),
             "stale_revision": switched_meanwhile_text(agent_name, current, target),
             "revision_busy": "Another change to this agent is in progress. Retry in a moment.",
             "invalid_request": "Daimon couldn't read that request. Check the names and retry.",
@@ -1786,11 +1784,31 @@ def _resolve_agent_model(backend: Provider | None, model: str | None) -> str | N
         raise ToolError(str(exc)) from exc
 
 
-def _require_selectable_model(backend: Provider | None, model: str | None) -> None:
+async def _offered_models(
+    runtime: McpRuntime, auth: AuthIdentity, backend: Provider
+) -> tuple[str, ...]:
+    """The models an agent here may pick on `backend`: an open backend's are the offer."""
+    if not open_models(backend):
+        return selectable_models(backend)
+    from daimon.core.selfhosted_models import load_model_offer, pickable_models
+
+    async with runtime.session_factory() as session:
+        offer = await load_model_offer(
+            session,
+            auth.tenant_id,
+            settings=runtime.settings,
+            now=datetime.datetime.now(datetime.UTC),
+        )
+    return pickable_models(offer, backend)
+
+
+async def _require_selectable_model(
+    runtime: McpRuntime, auth: AuthIdentity, backend: Provider | None, model: str | None
+) -> None:
     """Name the models on offer instead of a generic refusal for an unknown one."""
     if model is None:
         return
-    models = selectable_models(backend) if backend is not None else ()
+    models = await _offered_models(runtime, auth, backend) if backend is not None else ()
     if model not in models:
         offer = f" Pick one of: {', '.join(models)}." if models else ""
         raise ToolError(f"{model} isn't available on {backend or 'the default'} here.{offer}")
@@ -1825,6 +1843,7 @@ async def _write_backend_model(
     settings: channel_backend.AgentSettings | None = None,
 ) -> AgentBackendRevision:
     """Point `agent` at another provider's model through core `change_model`."""
+    model = await service.selection_model(agent.tenant_id, target, model)
     selection = channel_backend.agent_selection(target, model, settings)
     if target == DEFAULT_BACKEND or selection.model is None:
         # A Claude pin stays the service's own write: change_model edits Claude's record.
@@ -1866,7 +1885,7 @@ async def _set_agent_backend_impl(
     model: str | None = None,
 ) -> dict[str, JsonValue]:
     model = _resolve_agent_model(backend, model)
-    _require_selectable_model(backend, model)
+    await _require_selectable_model(runtime, auth, backend, model)
     if auth.agent_id is not None:
         raise ToolError("An agent key cannot change the model provider.")
     try:
@@ -1879,6 +1898,7 @@ async def _set_agent_backend_impl(
         runtime.session_factory,
         runtime.settings.turn,
         capture_source=partial(_capture_backend_source, runtime, auth, None),
+        deployment=runtime.settings,
     )
     actor = channel_backend.BackendActor(
         tenant_id=auth.tenant_id,
@@ -2019,7 +2039,7 @@ async def _request_agent_backend_switch_impl(
     information.
     """
     model = _resolve_agent_model(target_backend, model)
-    _require_selectable_model(target_backend, model)
+    await _require_selectable_model(runtime, auth, target_backend, model)
     if auth.agent_id is not None or auth.platform_user_id is None:
         raise ToolError("Request this change from your active chat conversation.")
     origin = await get_chat_origin(runtime, auth, origin_context_id)
@@ -2051,6 +2071,7 @@ async def _request_agent_backend_switch_impl(
             runtime.session_factory,
             runtime.settings.turn,
             capture_source=partial(_capture_backend_source, runtime, auth, origin),
+            deployment=runtime.settings,
         )
         if not service.enabled:
             raise ToolError("Choosing a model provider is turned off. Nothing changed.")
@@ -2119,7 +2140,7 @@ async def _request_agent_backend_switch_impl(
             # as the agent has it: an effort set earlier survives a thread-mode change.
             kept = channel_backend.AgentSettings.of(await service.current(agent))
             if target_backend != DEFAULT_BACKEND:
-                offered = provider_efforts(target_backend)
+                offered = await service.efforts(auth.tenant_id, target_backend, model)
                 effort = effort or (kept.effort if kept.effort in offered else None)
                 profile = kept.profile
                 if effort is not None and effort not in offered:
@@ -2148,7 +2169,7 @@ async def _request_agent_backend_switch_impl(
                     agent_name=agent.name,
                     target_backend=preview.target_backend,
                     model=preview.target_model,
-                    models=selectable_models(preview.target_backend),
+                    models=await _offered_models(runtime, auth, preview.target_backend),
                     expected_revision=current.local,
                     unsupported_skills=preview.unsupported_skills,
                     unsupported_mcps=preview.unsupported_mcps,
@@ -2175,7 +2196,7 @@ async def _request_agent_backend_switch_impl(
                 agent_name=agent.name,
                 target_backend=preview.target_backend,
                 model=preview.target_model,
-                models=selectable_models(preview.target_backend),
+                models=await _offered_models(runtime, auth, preview.target_backend),
                 expected_revision=preview.setting_revision,
                 unsupported_skills=preview.unsupported_skills,
                 unsupported_mcps=preview.unsupported_mcps,
@@ -2265,7 +2286,7 @@ async def _request_agent_backend_switch_impl(
             agent_name=agent.name,
             target_backend=preview.target_backend,
             model=preview.target_model,
-            models=selectable_models(preview.target_backend),
+            models=await _offered_models(runtime, auth, preview.target_backend),
             expected_revision=revision.local,
             unsupported_skills=preview.unsupported_skills,
             unsupported_mcps=preview.unsupported_mcps,

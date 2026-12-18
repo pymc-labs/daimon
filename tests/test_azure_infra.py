@@ -493,15 +493,6 @@ def test_model_parameters_flow_through_azd_and_ai(templates: dict[str, dict]) ->
     )
 
 
-def test_bicep_production_model_defaults_agree(templates: dict[str, dict]) -> None:
-    from mux.profiles import backend_selection
-
-    for entrypoint in ("main.bicep", "azd/main.bicep"):
-        assert templates[entrypoint]["parameters"]["modelName"]["defaultValue"] == (
-            backend_selection("selfhosted").model
-        )
-
-
 @pytest.mark.parametrize(
     "model,version",
     [("gpt-6.1-sol", "2026-09-29"), ("gpt-6-luna", "2026-09-22"), ("custom-model", "")],

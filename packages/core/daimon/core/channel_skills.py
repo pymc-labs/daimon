@@ -60,12 +60,18 @@ from daimon.core.ma_resolver import ResolverCache, list_skills_lenient_cached
 from daimon.core.permissions import agent_permissions, ruled_agents
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.session_snapshot import MaSkill
+from daimon.core.skills.ingest import SkillIngestError
+from daimon.core.skills.selfhosted import is_selfhosted_agent, refuse_oversize
 from daimon.core.specs import SkillRef
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.channel_changes import record_change
 from daimon.core.stores.channel_skills import add_channel_skill, list_channel_skills
 from daimon.core.stores.domain import ChangeSurface, ChannelSkillRow
-from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
+from daimon.core.stores.neutral_catalog import (
+    PostgresNeutralCatalog,
+    TenantSkill,
+    list_tenant_skills,
+)
 from daimon.core.stores.scoped_config_read import resolve
 from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.user_skills import list_user_skills_for_tenant
@@ -87,7 +93,9 @@ _LOGGED_MAX = 4096
 
 _TRUNCATED = re.compile(r"~[0-9a-f]{4}$")
 
-ChannelSkillRefusal = Literal["not_found", "not_usable", "no_version", "too_many", "mount_clash"]
+ChannelSkillRefusal = Literal[
+    "not_found", "not_usable", "no_version", "too_many", "too_large", "mount_clash"
+]
 
 REFUSALS: Final[dict[ChannelSkillRefusal, str]] = {
     "not_found": "No skill here has that name or id. Nothing changed.",
@@ -99,6 +107,10 @@ REFUSALS: Final[dict[ChannelSkillRefusal, str]] = {
     "too_many": (
         f"The channel's agent would run with more than {AGENT_SKILL_CAP} skills, the most "
         "one conversation can have. Remove one first. Nothing changed."
+    ),
+    "too_large": (
+        "The channel's agent would run with more skill content than one conversation can "
+        "load. Remove one first. Nothing changed."
     ),
     "mount_clash": (
         "That skill loads under the same name as one the channel's agent or this channel "
@@ -286,6 +298,34 @@ def _find(
     return max(matches, key=lambda row: row.created_at) if matches else None
 
 
+_STORED_AT = dt.datetime(2000, 1, 1, tzinfo=dt.UTC)
+
+
+def _stored_rows(versions: Iterable[TenantSkill]) -> list[SkillListResponse]:
+    """The library of a self-hosted workspace: its stored skills, each at its newest version."""
+    latest: dict[str, TenantSkill] = {}
+    for item in versions:
+        held = latest.get(item.skill_id)
+        if held is None or _version_number(item.version) > _version_number(held.version):
+            latest[item.skill_id] = item
+    return [
+        SkillListResponse(
+            id=item.skill_id,
+            created_at=_STORED_AT.isoformat(),
+            display_title=item.display_title,
+            latest_version=item.version,
+            source="custom",
+            type="skill",
+            updated_at=_STORED_AT.isoformat(),
+        )
+        for item in latest.values()
+    ]
+
+
+def _version_number(version: str) -> int:
+    return int(version) if version.isdigit() else 0
+
+
 async def choose_channel_skill(
     session: AsyncSession,
     client: AsyncAnthropic,
@@ -306,18 +346,26 @@ async def choose_channel_skill(
     own (`turn_platform_skills`). Raises SkillsListTruncatedError when the
     workspace's skills can't all be read.
     """
-    rows = await list_skills_strict(client)
+    stored = agent is not None and is_selfhosted_agent(agent.id)
+    if stored:
+        versions = await list_tenant_skills(session, tenant_id=tenant_id, provider="selfhosted")
+        rows = _stored_rows(versions)
+        owners_of = {item.skill_id: item.agent_name for item in versions}
+    else:
+        versions = ()
+        rows = await list_skills_strict(client)
+        uploads = await list_user_skills_for_tenant(session, tenant_id=tenant_id)
+        owners_of = {u.anthropic_id: u.agent_name for u in uploads}
     found = _find(rows, tenant_id=tenant_id, skill=skill.strip())
     bodies = _tenant_bodies(rows, tenant_id)
     if found is None or found.id not in bodies:
         return "not_found"
     body = bodies[found.id]
     policy = await load_access_policy(session, tenant_id=tenant_id)
-    uploads = await list_user_skills_for_tenant(session, tenant_id=tenant_id)
-    stored = next((u.agent_name for u in uploads if u.anthropic_id == found.id), None)
+    stored_owner = owners_of.get(found.id)
     names = {n for n in (agent_pin_names(agent.name, agent.metadata) if agent else ()) if n}
     owners = skill_owner_candidates(
-        body, stored_owner=stored, agent_names={*names, *ruled_agents(policy)}
+        body, stored_owner=stored_owner, agent_names={*names, *ruled_agents(policy)}
     )
     if not owners and "/" not in body and _TRUNCATED.search(body):
         return "not_usable"  # a cut title may have lost its agent part
@@ -352,6 +400,21 @@ async def choose_channel_skill(
     }
     if found.id not in held and name in mounts:
         return "mount_clash"
+    if stored:
+        sizes = {(item.skill_id, item.version): item.size for item in versions}
+        newest = {row.id: row.latest_version for row in rows}
+        pins = [
+            *((s.skill_id, getattr(s, "version", "latest")) for s in running if s.type == "custom"),
+            *((row.skill_id, row.version) for row in others),
+            (found.id, found.latest_version),
+        ]
+        try:
+            refuse_oversize(
+                sizes.get((sid, ver), sizes.get((sid, newest.get(sid) or ""), 0))
+                for sid, ver in dict.fromkeys(pins)
+            )
+        except SkillIngestError:
+            return "too_large"
     return ChannelSkillChoice(
         skill_id=found.id, version=found.latest_version, name=name, owner_agent_name=owner
     )

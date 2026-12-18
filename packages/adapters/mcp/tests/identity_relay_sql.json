@@ -45,7 +45,9 @@
     "SAVEPOINT sa_savepoint_3",
     "RELEASE SAVEPOINT sa_savepoint_3",
     "SAVEPOINT sa_savepoint_4",
-    "RELEASE SAVEPOINT sa_savepoint_4"
+    "RELEASE SAVEPOINT sa_savepoint_4",
+    "SELECT provider_binding_slot.binding_id, provider_binding_slot.generation \nFROM provider_binding_slot \nWHERE provider_binding_slot.tenant_id = $1::UUID AND provider_binding_slot.platform = $2::VARCHAR AND provider_binding_slot.channel_id = $3::VARCHAR AND provider_binding_slot.thread_id = $4::VARCHAR AND provider_binding_slot.account_id IS NOT DISTINCT FROM NULL",
+    "SELECT provider_binding_slot.binding_id, provider_binding_slot.generation \nFROM provider_binding_slot \nWHERE provider_binding_slot.tenant_id = $1::UUID AND provider_binding_slot.platform = $2::VARCHAR AND provider_binding_slot.channel_id = $3::VARCHAR AND provider_binding_slot.thread_id = $4::VARCHAR AND provider_binding_slot.account_id IS NOT DISTINCT FROM $5::VARCHAR"
   ],
   "cases": {
     "packages/adapters/mcp/tests/test_identity_relay_callers.py::test_every_signed_server_matches_the_all_claims_reference[person's turn-signed, stamping the requester]": [
@@ -98,6 +100,8 @@
       11,
       12,
       13,
+      46,
+      47,
       14,
       10,
       15,
@@ -163,6 +167,8 @@
       11,
       12,
       13,
+      46,
+      47,
       14,
       10,
       15,
@@ -930,6 +936,8 @@
       11,
       12,
       13,
+      46,
+      47,
       14,
       10,
       15,

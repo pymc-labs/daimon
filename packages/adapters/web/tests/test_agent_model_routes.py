@@ -35,15 +35,15 @@ async def test_the_web_catalog_is_the_core_catalog(
     agents, owner, _other = await _people(db_session)
     await _admin(db_session_factory, owner)
     settings = await provider_choice(db_session_factory, owner, ("anthropic", "openai"))
-    policy = await make_backend_service(
+    offer = await make_backend_service(
         db_session_factory, settings.turn, capture_source=NO_CAPTURE
-    ).tenant_policy(owner.tenant_id)
+    ).model_offer(owner.tenant_id)
     token = await _token(db_session_factory, owner)
     async with _client(
         agents, owner.tenant_id, db_session_factory, token, settings=settings
     ) as client:
         web = (await client.get("/api/agents/catalog")).json()["models"]
-    core = list_model_choices(tenant=policy, default=None)
+    core = list_model_choices(offer=offer, default=None)
     assert {(m["backend"], m["id"]) for m in web} == {(c.provider, c.id) for c in core}, (
         "the web catalog is core's catalog"
     )

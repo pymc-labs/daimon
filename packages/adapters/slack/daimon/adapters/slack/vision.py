@@ -14,11 +14,13 @@ token in an ``Authorization: Bearer`` header, so the byte fetch is authed here.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable, Sequence
 from typing import NotRequired, TypedDict
 
 import httpx
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
+from daimon.core.media.files import WorkspaceFile
 from daimon.core.media.vision import (
     MAX_DOWNSCALE_SOURCE_BYTES,
     MAX_VISION_IMAGES,
@@ -137,3 +139,22 @@ async def _fetch_image_block(
         log.warning("slack.image.skipped.unfittable", name=name, size=len(resp.content))
         return UNFIT_REASON
     return build_image_block(*fitted)
+
+
+def workspace_files(
+    files: Sequence[SlackFile], *, token: str, http_client: httpx.AsyncClient
+) -> tuple[WorkspaceFile, ...]:
+    """Every file of the message, read (with the bot token) only if the agent keeps files."""
+
+    def reader(file: SlackFile) -> Callable[[], Awaitable[bytes | None]]:
+        async def read() -> bytes | None:
+            resp = await http_client.get(
+                file["url_private"], headers={"Authorization": f"Bearer {token}"}
+            )
+            return resp.content if resp.is_success else None
+
+        return read
+
+    return tuple(
+        WorkspaceFile(f["name"], f["size"], reader(f), f["mimetype"] or None) for f in files
+    )

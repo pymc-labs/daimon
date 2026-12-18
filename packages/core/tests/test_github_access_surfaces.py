@@ -46,6 +46,7 @@ from daimon.core import github_app_session
 from daimon.core._models import Account, AgentGitHubGrant, Tenant, TenantGitHubRepo
 from daimon.core.agent_guidance import CREDENTIAL_GUIDANCE_BLOCK
 from daimon.core.config import GithubAppSettings
+from daimon.core.connector_relay import harness_connectors
 from daimon.core.credential_env import render_github_repo_map
 from daimon.core.github_app_session import (
     AppSessionAccess,
@@ -229,8 +230,8 @@ def _direct_mcp_token(credentials: SessionCredentials, _repo: str) -> str | None
     return credentials.bearers.get(GITHUB_COPILOT_MCP_URL)
 
 
-#: The providers whose relay reaches the `github` connector through a turn router.
-_RELAY_PROVIDERS = ("openai", "gemini")
+#: The backends whose relay reaches the `github` connector through a turn router.
+_RELAY_PROVIDERS = ("openai", "gemini", "selfhosted")
 _RELAY_SURFACE = "github MCP via the relay ({})"
 
 _INSTALLATION_ENV = re.compile(r"GH_TOKEN_I[0-9]+_[0-9]+")
@@ -247,7 +248,7 @@ SURFACES: tuple[Surface, ...] = (
         lambda _repo: True,
         _resolved_by_router,
     ),
-    # A provider turn's relay calls the router with its turn's own bearer
+    # A relayed turn (provider or self-hosted harness) calls the router with its own bearer
     # (`github_turn_router`), which no vault holds: resolved like the router's.
     *(
         Surface(
@@ -463,6 +464,8 @@ def _relays_github(provider: str) -> bool:
         tools=(ToolSpec(name="github", kind="mcp_toolset"),),
         mcp_servers=(MCPConnection(name="github", url=GITHUB_COPILOT_MCP_URL),),
     )
+    if provider == "selfhosted":
+        return list(harness_connectors(source)) == ["github"]
     daimon = MCPConnection(name=DAIMON_SERVER_NAME, url=_PUBLIC_URL, credential_ref="caller-mcp:t")
     relayed = relayed_connectors(
         source, daimon, provider=provider, relay_on=True, public_url=_PUBLIC_URL

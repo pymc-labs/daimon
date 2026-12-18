@@ -17,6 +17,7 @@ import os
 
 from mux.contracts.ids import Provider
 from mux.profiles import INLINE_REUSE, MANAGED_AGENTS, PERSISTENT_WORKSPACE
+from mux.profiles.selfhosted import LOOP
 
 # The deployment-wide key each provider's code runtime defaults use.
 DEFAULT_KEY_ENV: dict[Provider, str] = {
@@ -37,15 +38,16 @@ def provider_key_present(provider: Provider) -> bool:
     return env is not None and bool((os.environ.get(env) or "").strip())
 
 
-def default_enabled_backends() -> tuple[Provider, ...]:
-    """What a tenant whose admin never chose may use: Anthropic and each keyed provider.
+def default_enabled_backends(*, selfhosted_ready: bool = False) -> tuple[Provider, ...]:
+    """What a tenant whose admin never chose may use: Anthropic, each keyed provider, and
+    self-hosted when the tenant has a setup (`selfhosted_ready`).
 
-    Keys are the operator's choice to make a provider available, so no tenant
-    opts in one by one. An admin's own allowlist (`backends_explicit`) wins, and
+    Keys and setups are the operator's choice to make a provider available, so no
+    tenant opts in one by one. An admin's own allowlist (`backends_explicit`) wins, and
     an allowlist always lists Anthropic.
     """
     keyed: list[Provider] = [p for p in DEFAULT_KEY_ENV if provider_key_present(p)]
-    return (MANAGED_AGENTS.provider, *keyed)
+    return (MANAGED_AGENTS.provider, *keyed, *((LOOP.provider,) if selfhosted_ready else ()))
 
 
 def deployment_keyed_providers() -> frozenset[Provider]:

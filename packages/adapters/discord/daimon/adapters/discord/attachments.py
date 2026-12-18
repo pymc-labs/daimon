@@ -20,6 +20,7 @@ from daimon.adapters.discord.vision import (
     is_vision_image_attachment,
 )
 from daimon.core.media.attachments import AttachedFile, attachment_lines
+from daimon.core.media.files import WorkspaceFile
 from daimon.core.media.video import VideoAttachment, looks_like_video
 
 import discord
@@ -101,3 +102,8 @@ def video_attachments(attachments: Sequence[discord.Attachment]) -> tuple[VideoA
         if not is_vision_image_attachment(attachment)
         and looks_like_video(attachment.filename, attachment.content_type)
     )
+
+
+def workspace_files(attachments: Sequence[discord.Attachment]) -> tuple[WorkspaceFile, ...]:
+    """Every attachment, read only if the turn's agent keeps files in a workspace."""
+    return tuple(WorkspaceFile(a.filename, a.size, a.read, a.content_type) for a in attachments)

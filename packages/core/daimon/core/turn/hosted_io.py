@@ -26,7 +26,7 @@ from anthropic.types.beta.sessions import (
 )
 from daimon.core.errors import TurnError
 from daimon.core.ma import REPLAY_TIMEOUT_S
-from daimon.core.turn import openai_state, selfhosted_state
+from daimon.core.turn import openai_state, selfhosted_state, steering
 from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.hosted_codec import (
     OPENAI,
@@ -37,10 +37,12 @@ from daimon.core.turn.hosted_codec import (
 )
 from daimon.core.turn.io import TurnConnectionLost, TurnEvent, TurnStream
 from daimon.core.turn.persistence import UncertainSend
+from daimon.core.turn.posture import approved_on_card
 from mux.contracts.actions import InputEvent, UserMessage, UserToolConfirmation, UserToolResult
 from mux.contracts.events import (
     Event,
     ImagePart,
+    NativePart,
     NativeProvenance,
     RequiredAction,
     RequiresActionPayload,
@@ -53,7 +55,7 @@ from mux.contracts.ports import ManagedAgents
 from mux.contracts.receipts import CancelReceipt, OperationStatus, SendReceipt, StopObservation
 from mux.contracts.usage import UsageObservation
 from mux.drivers.openai import SCHEMA_DATE, OpenAIUsage
-from mux.drivers.selfhosted import SelfHostedUsage
+from mux.drivers.selfhosted import FILE_NAMESPACE, SelfHostedUsage
 from mux.drivers.selfhosted.wire import CLEANUP_EXHAUSTED
 from mux.errors import ProviderError, ScopeViolation, UnsupportedCapability
 from pydantic import BaseModel, JsonValue, TypeAdapter
@@ -122,7 +124,7 @@ def _inputs(
             raw = event.get("content")
             if not isinstance(raw, list) or not raw:
                 raise UnsupportedCapability(("host_input_content",), profile)
-            parts: list[TextPart | ImagePart] = []
+            parts: list[TextPart | ImagePart | NativePart] = []
             for part in raw:
                 if not isinstance(part, dict):
                     raise UnsupportedCapability(("host_input_content",), profile)
@@ -138,6 +140,21 @@ def _inputs(
                                 "media_type": source.get("media_type"),
                                 "data_base64": source.get("data"),
                             }
+                        )
+                    )
+                elif part.get("type") == "file":
+                    source = part.get("source")
+                    if not isinstance(source, dict) or source.get("type") != "base64":
+                        raise UnsupportedCapability(("host_input_file",), profile)
+                    parts.append(
+                        NativePart(
+                            namespace=FILE_NAMESPACE,
+                            version=1,
+                            payload={
+                                "media_type": source.get("media_type"),
+                                "filename": part.get("filename"),
+                                "data_base64": source.get("data"),
+                            },
                         )
                     )
                 else:
@@ -257,6 +274,7 @@ class HostedTurnIO:
         *,
         persistence: HostedPersistence,
         root_turn_id: str | None = None,
+        spend_guard: SpendGuard | None = None,
     ) -> None:
         codec = self.codec
         if (
@@ -271,6 +289,7 @@ class HostedTurnIO:
             raise ValueError("empty root turn identity")
         self._backend, self._scope, self._session = backend, scope, session
         self._persistence = persistence
+        self._spend_guard = spend_guard
         self._resuming = False
         self._root = root_turn_id
         self._prior_roots: set[str] | None = None
@@ -301,7 +320,28 @@ class HostedTurnIO:
         return ProviderError("upstream", retryable=False, native_code="host_root_failed")
 
     async def _after_record(self, event: Event) -> None:
-        """Runs after an event's frames are built, before they are shown."""
+        """Runs after an event's frames are built, before they are shown: cancels the
+        root once its priced usage passes the reply's spend limit (host-side cap)."""
+        guard = self._spend_guard
+        if (
+            guard is None
+            or self._root is None
+            or self._terminal is not None
+            or event.turn_id != self._root
+            or event.type == "session.turn_ended"
+        ):
+            return
+        try:
+            over = await guard.exceeded(self.replay_usage)
+        except (ProviderError, TurnConnectionLost, TimeoutError) as error:
+            over = guard.unread(error)
+        if not over:
+            return
+        await self.interrupt(timeout_s=30.0)
+        await guard.notify()
+        from daimon.core.turn.driver import InterruptedDuringRecovery
+
+        raise InterruptedDuringRecovery(phase="replay")
 
     async def _stop_event(self, receipt: CancelReceipt, observed: StopObservation) -> Event:
         raise NotImplementedError
@@ -362,8 +402,13 @@ class HostedTurnIO:
             if event.turn_id not in (self._prior_roots or ()):
                 self._root = event.turn_id
 
+    def _shown(self, event: Event) -> Event | None:
+        """``event`` as the reply shows it; None for another thread's work."""
+        return event if event.thread_id is None else None
+
     def _frames(self, event: Event) -> list[TurnEvent]:
-        if event.thread_id is not None or (
+        shown = self._shown(event)
+        if shown is None or (
             event.turn_id != self._root and event.type != "session.status_terminated"
         ):
             return []
@@ -378,7 +423,7 @@ class HostedTurnIO:
         frames: list[TurnEvent] = []
         if event.type == "session.status_terminated":
             self._terminated = True
-        for display in self._display(event):
+        for display in self._display(shown):
             encoded = display.model_dump_json(exclude={"processed_at"})
             if self._displayed.get(display.id) != encoded:
                 self._displayed[display.id] = encoded
@@ -587,7 +632,8 @@ class HostedTurnIO:
                 raise InterruptedDuringRecovery(phase="replay")
             result: list[BetaManagedAgentsSessionEvent] = []
             for value in current:
-                if value.authority not in ("record", "reconciled") or value.thread_id is not None:
+                shown = self._shown(value)
+                if value.authority not in ("record", "reconciled") or shown is None:
                     continue
                 if value.type == "session.turn_ended":
                     payload = TurnEndedPayload.model_validate(value.payload)
@@ -596,7 +642,7 @@ class HostedTurnIO:
                             "upstream", retryable=False, native_code="conflicting_root_outcome"
                         )
                     self._terminal = payload.outcome
-                result.extend(self._display(value))
+                result.extend(self._display(shown))
             return result
 
     async def replay_usage(self, *, timeout_s: float = 8.0) -> tuple[UsageObservation, ...]:
@@ -744,10 +790,14 @@ class OpenAITurnIO(HostedTurnIO):
         connect: Callable[[str], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__(
-            backend, scope, session, persistence=persistence, root_turn_id=root_turn_id
+            backend,
+            scope,
+            session,
+            persistence=persistence,
+            root_turn_id=root_turn_id,
+            spend_guard=spend_guard,
         )
         self._baseline_loader = baseline_loader
-        self._spend_guard = spend_guard
         # An eval session's: its executor starts when the session asks for it, and the
         # turn answers its function calls.
         self._connect = connect
@@ -814,29 +864,6 @@ class OpenAITurnIO(HostedTurnIO):
     def _usage_found(self, values: list[UsageObservation]) -> bool:
         return bool(values)
 
-    async def _after_record(self, event: Event) -> None:
-        """Cancel the root once its priced usage passes the row's limit (host-side cap)."""
-        guard = self._spend_guard
-        if (
-            guard is None
-            or self._root is None
-            or self._terminal is not None
-            or event.turn_id != self._root
-            or event.type == "session.turn_ended"
-        ):
-            return
-        try:
-            over = await guard.exceeded(self.replay_usage)
-        except (ProviderError, TurnConnectionLost, TimeoutError) as error:
-            over = guard.unread(error)
-        if not over:
-            return
-        await self.interrupt(timeout_s=30.0)
-        await guard.notify()
-        from daimon.core.turn.driver import InterruptedDuringRecovery
-
-        raise InterruptedDuringRecovery(phase="replay")
-
     async def _stop_event(self, receipt: CancelReceipt, observed: StopObservation) -> Event:
         return Event(
             id="openai:stop:" + receipt.operation_id,
@@ -878,16 +905,28 @@ class SelfHostedTurnIO(HostedTurnIO):
         explicit_ask: Callable[[str], bool] | None = None,
         notice_loader: Callable[[ResourceRef], Awaitable[Event | None]] | None = None,
         baseline_loader: SelfHostedBaselineLoader | None = None,
+        spend_guard: SpendGuard | None = None,
+        message_key: str | None = None,
     ) -> None:
         super().__init__(
-            backend, scope, session, persistence=persistence, root_turn_id=root_turn_id
+            backend,
+            scope,
+            session,
+            persistence=persistence,
+            root_turn_id=root_turn_id,
+            spend_guard=spend_guard,
         )
+        #: The turn's durable key, which names the person's message in the record.
+        self._message_key = message_key
         self._baseline_loader = baseline_loader
         self._notice_loader = notice_loader
         self._history_cursor = history_cursor
         self._explicit_ask = explicit_ask
         self._action_ids: dict[str, str] = {}
+        #: A worker's approval as the reply shows it, to its thread and own call id.
+        self._worker_calls: dict[str, tuple[str, str]] = {}
         self._after = 0
+        self._stop_asked = False
 
     async def _history(self) -> list[Event]:
         # A single model turn can exceed thousands of journal records. Advance
@@ -920,6 +959,62 @@ class SelfHostedTurnIO(HostedTurnIO):
 
     def _root_error(self, native_reason: str | None) -> ProviderError:
         return root_failed(native_reason)
+
+    async def send(self, events: Sequence[BetaManagedAgentsEventParams]) -> None:
+        await super().send(events)
+        if (reply := steering.current.get()) is not None:
+            reply.open(self._session.id, self._steer, self._end)
+
+    async def interrupt(self, *, timeout_s: float) -> StopObservation:
+        self._stop_asked = True
+        return await super().interrupt(timeout_s=timeout_s)
+
+    async def _end(self) -> None:
+        """End this reply's turn, which nobody reads any more, unless it ended or its own
+        stop asked already; a steered message it still holds then reads as undelivered."""
+        if self._root is None or self._terminal is not None or self._stop_asked:
+            return
+        await self._backend.events.cancel(
+            self._scope, self._session, turn_id=self._root, key="steer-end-" + self._root
+        )
+
+    async def _steer(self, text: str, key: str) -> str:
+        """Steer a person's message into this reply's own turn, through its own admission."""
+        if self._root is None:
+            raise ProviderError("conflict", retryable=False, native_code="turn_not_running")
+        message = UserMessage(content=(TextPart(text=text),), mode="steer")
+        receipt = await self._backend.events.send(
+            self._scope, self._session, (message,), key=key, expected_turn=self._root
+        )
+        if receipt.status in ("queued", "processed"):
+            await self._record_message(message, "steer:" + key)
+        return receipt.status
+
+    async def _record_message(self, message: UserMessage, key: str) -> None:
+        """Journal a person's message with its text (`selfhosted_state.message_event`)."""
+        cursor = None
+        if self._history_cursor is not None:
+            cursor = str(await self._history_cursor(self._session))
+        event = selfhosted_state.message_event(self._session, message, key, cursor=cursor)
+        await self._persistence.record(self._session, event, source_key=event.id)
+
+    def _shown(self, event: Event) -> Event | None:
+        """A worker's approval shows on the reply, as Claude's threads post theirs."""
+        if event.type != "session.requires_action":
+            return super()._shown(event)
+        payload = RequiresActionPayload.model_validate(event.payload)
+        actions = tuple(self._keyed(action) for action in payload.actions)
+        shown = RequiresActionPayload(actions=actions).model_dump(mode="json")
+        return Event.model_validate({**event.model_dump(), "thread_id": None, "payload": shown})
+
+    def _keyed(self, action: RequiredAction) -> RequiredAction:
+        """A worker's action under its own call key (`call_key`), never its bare call id."""
+        thread_id = action.payload.get("thread_id")
+        if not action.call_id or not isinstance(thread_id, str):
+            return action
+        key = selfhosted_state.call_key(action.call_id, thread_id)
+        self._worker_calls[key] = (thread_id, action.call_id)
+        return action.model_copy(update={"call_id": key})
 
     def _learn_actions(self, payload: RequiresActionPayload) -> None:
         for action in payload.actions:
@@ -967,20 +1062,21 @@ class SelfHostedTurnIO(HostedTurnIO):
                 )
                 if snapshot.session != self._session:
                     raise ScopeViolation(self._session.id, "foreign SelfHosted confirmation")
-                for action in snapshot.required_actions:
+                for action in map(self._keyed, snapshot.required_actions):
                     if action.call_id:
                         self._action_ids[action.call_id] = action.id
                 # Completed actions have left the pending projection. Their
                 # durable approval records still identify the original batch,
                 # allowing the driver to recover already-settled receipts.
                 for event in await self._history():
+                    shown = self._shown(event)
                     if (
                         event.turn_id != self._root
-                        or event.thread_id is not None
+                        or shown is None
                         or event.authority not in ("record", "reconciled")
                     ):
                         continue
-                    payload = event.typed_payload()
+                    payload = shown.typed_payload()
                     if isinstance(payload, RequiresActionPayload):
                         self._learn_actions(payload)
         resolved: list[InputEvent] = []
@@ -1001,6 +1097,28 @@ class SelfHostedTurnIO(HostedTurnIO):
             for event in events:
                 await self.send((event,))
             return None
+        if len(resolved) == 1 and isinstance(answer := resolved[0], UserToolConfirmation):
+            # Journaled before the harness runs the call, which proves it from this record.
+            key = cast(UserToolConfirmation, inputs[0]).action_id
+            thread_id, call_id = self._worker_calls.get(key, (None, key))
+            cursor = None
+            if self._history_cursor is not None:
+                cursor = str(await self._history_cursor(self._session))
+            decision = selfhosted_state.decision_event(
+                self._session,
+                call_id,
+                answer,
+                cursor=cursor,
+                on_card=self.codec.tool_display_id(key) in approved_on_card.get(),
+                thread_id=thread_id,
+            )
+            await self._persistence.record(self._session, decision, source_key=decision.id)
+        if (
+            self._message_key is not None
+            and len(resolved) == 1
+            and isinstance(message := resolved[0], UserMessage)
+        ):
+            await self._record_message(message, self._message_key)
         return tuple(resolved)
 
     def _expected_turn(self, new_turn: bool) -> str | None:

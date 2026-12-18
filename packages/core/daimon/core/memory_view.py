@@ -17,6 +17,8 @@ Command grammar, the same on Discord, Slack and Teams (`parse_memory_args`):
   only when the code still matches the store as listed (ids, paths and
   content hashes), so a stale or guessed code deletes nothing, and a memory
   written or changed meanwhile is kept and reported.
+
+An agent whose turns here run self-hosted shows Daimon's own stores (`memory_store`).
 """
 
 from __future__ import annotations
@@ -26,14 +28,20 @@ import uuid
 from dataclasses import dataclass
 from typing import Literal
 
-import anthropic as anthropic_errors
 from anthropic import AsyncAnthropic
 from daimon.core.agent_pins import agent_pin_names
 from daimon.core.channel_audience import settled_audience
+from daimon.core.channel_backend import current_agent_backend, effective_thread_backend
 from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.mux_compat import delete_memory, list_memory_entries, read_memory
+from daimon.core.memory_store import (
+    AnthropicMemoryStore,
+    MemoryRecord,
+    MemoryStore,
+    selfhosted_store,
+)
+from daimon.core.mux_backend import resource_scope
 from daimon.core.rule_views import is_memory_hidden
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.stores.access_policy import load_access_policy
@@ -45,6 +53,7 @@ from daimon.core.stores.agent_memory_stores import (
 from daimon.core.stores.domain import Platform
 from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.core.stores.scoped_config_read import resolve as resolve_config
+from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, personal_scope
 from daimon.core.turn_hold import RequesterOrg, TurnHold
 from mux.contracts.ids import Scope
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -61,6 +70,39 @@ class ChannelAgent:
     # The place is held (`daimon.core.turn_hold`): its memory is the channel's
     # own and personal memory is not used there.
     hold: TurnHold | None = None
+    # Its turns here run self-hosted: its memory is Daimon's own store (`runs_selfhosted`).
+    selfhosted: bool = False
+
+
+async def runs_selfhosted(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    ma_agent_id: str,
+    platform: str | None = None,
+    channel_id: str | None = None,
+    thread_id: str | None = None,
+    caller_id: str | None = None,
+) -> bool:
+    """Whether the agent's turns here run self-hosted, so its memory is Daimon's own store: a
+    self-hosted agent, or the backend its turns get here (`effective_thread_backend`), or with
+    no place its own choice of backend."""
+    if ma_agent_id.startswith("sh_agent_"):
+        return True
+    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id)
+    if platform is None or channel_id is None:
+        own = await current_agent_backend(session, tenant_id, agent_id)
+        return own is not None and own.backend == "selfhosted"
+    backend = await effective_thread_backend(
+        session,
+        tenant_id=tenant_id,
+        platform=platform,
+        channel_id=channel_id,
+        thread_id=thread_id,
+        caller_id=caller_id,
+        agent_id=agent_id,
+    )
+    return backend == "selfhosted"
 
 
 async def held_place(
@@ -161,31 +203,57 @@ async def resolve_channel_agent(
         parent_channel_id=channel_id if thread_id is not None else None,
     ):
         return None
+    async with sessionmaker() as session:
+        selfhosted = await runs_selfhosted(
+            session,
+            tenant_id=tenant_id,
+            platform=platform,
+            channel_id=channel_id,
+            thread_id=thread_id,
+            caller_id=user_id,
+            ma_agent_id=str(agent.id),
+        )
     return ChannelAgent(
         agent_name=config.agent_name,
         tenant_id=tenant_id,
         agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
         account_id=principal.account_id,
         hold=hold,
+        selfhosted=selfhosted,
     )
 
 
-async def get_shared_memory_store_id(
-    sessionmaker: async_sessionmaker[AsyncSession], agent: ChannelAgent
-) -> str | None:
+async def get_shared_memory_store(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    anthropic: AsyncAnthropic,
+    agent: ChannelAgent,
+    *,
+    scope: Scope | None = None,
+) -> MemoryStore | None:
     """The store a `memory` command shows: the held channel's own, else the agent-wide one."""
+    if agent.selfhosted:
+        return await selfhosted_store(
+            sessionmaker,
+            tenant_id=agent.tenant_id,
+            agent_id=agent.agent_id,
+            scope=SHARED_SCOPE
+            if agent.hold is None
+            else channel_scope(agent.hold.platform, agent.hold.channel_id),
+        )
     async with sessionmaker() as session:
         if agent.hold is not None:
-            return await get_channel_memory_store_id(
+            store_id = await get_channel_memory_store_id(
                 session,
                 tenant_id=agent.tenant_id,
                 agent_id=agent.agent_id,
                 platform=agent.hold.platform,
                 channel_id=agent.hold.channel_id,
             )
-        return await get_memory_store_id(
-            session, tenant_id=agent.tenant_id, agent_id=agent.agent_id
-        )
+        else:
+            store_id = await get_memory_store_id(
+                session, tenant_id=agent.tenant_id, agent_id=agent.agent_id
+            )
+    return None if store_id is None else AnthropicMemoryStore(anthropic, store_id, scope)
 
 
 async def get_channel_memory_store(
@@ -200,8 +268,8 @@ async def get_channel_memory_store(
     requester_org: RequesterOrg,
     channel_shared: bool | None,
     thread_id: str | None = None,
-) -> tuple[str, str] | None:
-    """`(agent_name, memory_store_id)` of the store shown for the agent answering in `channel_id`.
+) -> tuple[str, MemoryStore] | None:
+    """`(agent_name, store)` of the store shown for the agent answering in `channel_id`.
 
     The agent-wide store, or in a held place that channel's own store.
 
@@ -227,13 +295,13 @@ async def get_channel_memory_store(
     )
     if agent is None:
         return None
-    store_id = await get_shared_memory_store_id(sessionmaker, agent)
-    return None if store_id is None else (agent.agent_name, store_id)
+    store = await get_shared_memory_store(sessionmaker, anthropic, agent)
+    return None if store is None else (agent.agent_name, store)
 
 
 async def get_own_personal_memory_store(
-    sessionmaker: async_sessionmaker[AsyncSession], agent: ChannelAgent
-) -> str | None:
+    sessionmaker: async_sessionmaker[AsyncSession], anthropic: AsyncAnthropic, agent: ChannelAgent
+) -> MemoryStore | None:
     """The personal store of the person who asked, for this agent, or None.
 
     Keyed only by `agent.account_id`, the invoking principal's own account.
@@ -241,10 +309,19 @@ async def get_own_personal_memory_store(
     """
     if agent.hold is not None:
         return None
+    if agent.selfhosted:
+        return await selfhosted_store(
+            sessionmaker,
+            tenant_id=agent.tenant_id,
+            agent_id=agent.agent_id,
+            scope=personal_scope(agent.account_id),
+        )
     async with sessionmaker() as session:
-        return await get_personal_memory_store_id(
+        store_id = await get_personal_memory_store_id(
             session, tenant_id=agent.tenant_id, agent_id=agent.agent_id, account_id=agent.account_id
         )
+    scope = resource_scope(tenant_id=str(agent.tenant_id))
+    return None if store_id is None else AnthropicMemoryStore(anthropic, store_id, scope)
 
 
 type MemoryRequestKind = Literal[
@@ -296,31 +373,6 @@ def is_strict_memory_args(text: str) -> bool:
     return False
 
 
-@dataclass(frozen=True, slots=True)
-class MemoryRecord:
-    """One memory as listed: what a forget confirmation is bound to."""
-
-    id: str
-    path: str
-    content_sha256: str
-
-
-async def list_memory_records(
-    anthropic: AsyncAnthropic, store_id: str, *, scope: Scope | None = None
-) -> list[MemoryRecord]:
-    """Every memory in the store, sorted by path, with its id and content hash."""
-    backend_scope = scope or Scope.legacy_host_authorized(
-        call_site="daimon.core.memory_view:list_memory_records"
-    )
-    page = list_memory_entries(anthropic, store_id, path_prefix="/", scope=backend_scope)
-    records = [
-        MemoryRecord(id=item.id, path=item.path, content_sha256=item.content_sha256)
-        async for item in page
-        if item.type == "memory"
-    ]
-    return sorted(records, key=lambda record: record.path)
-
-
 def forget_code(store_id: str, records: list[MemoryRecord]) -> str:
     """A short code naming exactly these memories of this store, as they are now.
 
@@ -349,20 +401,17 @@ class PersonalMemoryReply:
 
 
 async def personal_memory_reply(
-    anthropic: AsyncAnthropic,
+    store: MemoryStore | None,
     *,
     agent_name: str,
-    store_id: str | None,
     request: MemoryRequest,
     command: str,
-    scope: Scope | None = None,
     held: bool = False,
 ) -> PersonalMemoryReply:
     """Answer a `mine` or `forget-mine` request against the caller's own store.
 
-    `store_id` must be the caller's own (`get_own_personal_memory_store`).
+    `store` must be the caller's own (`get_own_personal_memory_store`).
     `command` is how the platform spells the command (`/memory`, `memory`).
-    `scope` is the caller's tenant scope for the provider reads and deletes.
     `held` says the place is held: personal memory is not used there, so nothing
     is read or deleted whatever the request.
     """
@@ -375,11 +424,11 @@ async def personal_memory_reply(
             ),
         )
     empty = PersonalMemoryReply(f"You have no personal memory with {agent_name}.")
-    if store_id is None:
+    if store is None:
         return empty
     if request.kind == "mine_show":
         path = request.arg or ""
-        content = await get_memory_content(anthropic, store_id, path, scope=scope)
+        content = await get_memory_content(store, path)
         if content is None:
             return PersonalMemoryReply(
                 f"No file called {path} in your personal memory.",
@@ -389,7 +438,7 @@ async def personal_memory_reply(
         return PersonalMemoryReply(path, content=content)
     # Listed once: a forget confirmation is checked against, and deletes only,
     # exactly this snapshot.
-    records = await list_memory_records(anthropic, store_id, scope=scope)
+    records = await store.records()
     paths = [record.path for record in records]
     if request.kind == "mine_list":
         if not paths:
@@ -399,7 +448,7 @@ async def personal_memory_reply(
             paths=tuple(paths),
             hint=f"{command} {MINE} <path> shows one. {command} {FORGET_MINE} clears it.",
         )
-    code = forget_code(store_id, records)
+    code = forget_code(store.id, records)
     if not paths:
         return empty
     if request.kind == "forget_ask":
@@ -417,8 +466,8 @@ async def personal_memory_reply(
             hint=f"Run {command} {FORGET_MINE} to get a new code.",
             error=True,
         )
-    deleted = await delete_memory_records(anthropic, store_id, records, scope=scope)
-    kept = len(await list_memory_records(anthropic, store_id, scope=scope))
+    deleted = await delete_memory_records(store, records)
+    kept = len(await store.records())
     title = f"Deleted {_files(deleted)} from your personal memory with {agent_name}."
     if kept:
         title += (
@@ -428,58 +477,24 @@ async def personal_memory_reply(
     return PersonalMemoryReply(title)
 
 
-async def delete_memory_records(
-    anthropic: AsyncAnthropic,
-    store_id: str,
-    records: list[MemoryRecord],
-    *,
-    scope: Scope | None = None,
-) -> int:
+async def delete_memory_records(store: MemoryStore, records: list[MemoryRecord]) -> int:
     """Delete exactly `records`, each only while its content is still what was listed.
 
     Never lists again: a memory written after `records` were listed is not in
-    them and stays. One whose content changed since fails the API's
-    `expected_content_sha256` precondition and stays too. The store and its
-    binding stay. Returns how many were deleted.
+    them and stays. One whose content changed since stays too. The store and
+    its binding stay. Returns how many were deleted.
     """
-    backend_scope = scope or Scope.legacy_host_authorized(
-        call_site="daimon.core.memory_view:delete_memory_records"
-    )
-    deleted = 0
-    for record in records:
-        try:
-            await delete_memory(
-                anthropic,
-                store_id,
-                record.id,
-                expected_content_sha256=record.content_sha256,
-                scope=backend_scope,
-            )
-        except anthropic_errors.APIStatusError as error:
-            # 404: already gone. 409/412: changed since the preview, so kept.
-            if error.status_code not in (404, 409, 412):
-                raise
-            continue
-        deleted += 1
-    return deleted
+    return sum([await store.delete(record) for record in records])
 
 
-async def list_memory_paths(
-    anthropic: AsyncAnthropic, store_id: str, *, scope: Scope | None = None
-) -> list[str]:
+async def list_memory_paths(store: MemoryStore) -> list[str]:
     """Every memory path in the store, sorted."""
-    return [record.path for record in await list_memory_records(anthropic, store_id, scope=scope)]
+    return [record.path for record in await store.records()]
 
 
-async def get_memory_content(
-    anthropic: AsyncAnthropic, store_id: str, path: str, *, scope: Scope | None = None
-) -> str | None:
+async def get_memory_content(store: MemoryStore, path: str) -> str | None:
     """The memory at exactly `path`, or None when there is none."""
-    backend_scope = scope or Scope.legacy_host_authorized(
-        call_site="daimon.core.memory_view:get_memory_content"
-    )
-    for record in await list_memory_records(anthropic, store_id, scope=backend_scope):
+    for record in await store.records():
         if record.path == path:
-            memory = await read_memory(anthropic, store_id, record.id, scope=backend_scope)
-            return memory.content or ""
+            return await store.read(record)
     return None

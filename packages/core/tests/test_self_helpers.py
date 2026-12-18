@@ -14,6 +14,7 @@ from daimon.core.helpers import (
     SELF_COST_UNKNOWN,
     _Desk,  # pyright: ignore[reportPrivateUsage]
     asks_copies,
+    copies_as_workers,
     helper_message,
 )
 from daimon.core.self_helpers import (
@@ -89,6 +90,17 @@ def test_copies_replace_a_native_self_roster_only_off_managed_agents() -> None:
     assert not asks_copies(
         _admission("openai.persistent_workspace", [{"type": "agent", "id": "agent_b"}])
     )
+
+
+def test_a_self_hosted_agents_copies_are_its_harness_workers() -> None:
+    copies = _admission("selfhosted.loop", [{"type": "self"}])
+    assert copies_as_workers(copies) and not asks_copies(copies)
+    assert not copies_as_workers(_admission("openai.persistent_workspace", [{"type": "self"}]))
+    assert not copies_as_workers(_admission("selfhosted.loop", [{"type": "agent", "id": "b"}]))
+    revision = SimpleNamespace(profile="selfhosted.loop")
+    agent = SimpleNamespace(id=LEAD, multiagent=None)
+    off = cast(Admission, SimpleNamespace(backend_revision=revision, agent=agent))
+    assert not copies_as_workers(off), "off unless the agent's settings turn them on"
 
 
 def test_a_copy_is_told_it_shares_no_files() -> None:
@@ -224,13 +236,17 @@ async def _ask_self(sm: async_sessionmaker[AsyncSession], origin: TurnOriginRow,
 def _desk(sm: async_sessionmaker[AsyncSession], origin: TurnOriginRow, runner: Any) -> _Desk:
     return _Desk(
         deps=deps_for(sm=sm),
-        request=cast(AdmitRequest, None),
+        request=cast(
+            AdmitRequest,
+            SimpleNamespace(
+                tenant_id=uuid.uuid4(), platform="slack", channel_id="C1", external_user_id="U1"
+            ),
+        ),
         origin=origin,
         asker_name="lead",
         deadline=datetime.now(UTC) + timedelta(minutes=5),
         confirm_write=None,
         provider_action=None,
-        no_anthropic=False,
         self_id=LEAD,
         runner=runner,
     )
