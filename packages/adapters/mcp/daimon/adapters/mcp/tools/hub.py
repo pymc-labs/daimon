@@ -145,7 +145,11 @@ async def _agents_by_tenant(
         for t in hub.tenants
         if (standing := standings.get((t.tenant_id, t.account_id))) is None or standing.admitted
     ]
-    by_id = await list_agents_by_tenants(runtime.client, tenant_ids=[t.tenant_id for t in tenants])
+    by_id = await list_agents_by_tenants(
+        runtime.client,
+        tenant_ids=[t.tenant_id for t in tenants],
+        records=runtime.session_factory,
+    )
     out: list[tuple[HubTenant, list[BetaManagedAgentsAgent]]] = []
     for tenant in tenants:
         try:

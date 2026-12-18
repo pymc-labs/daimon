@@ -23,6 +23,7 @@ from anthropic.types.beta import (
     BetaManagedAgentsSkillParams,
     SkillListResponse,
 )
+from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.defaults.metadata import (
     LEGACY_BUILTIN_AGENT_NAME,
     MA_METADATA_KEY_ACCOUNT,
@@ -283,9 +284,13 @@ async def list_agents_for_privacy_deletion(
 
 
 async def list_agents_by_tenants(
-    client: AsyncAnthropic, *, tenant_ids: Collection[uuid.UUID]
+    client: AsyncAnthropic | None,
+    *,
+    tenant_ids: Collection[uuid.UUID],
+    records: async_sessionmaker[AsyncSession] | None = None,
 ) -> dict[uuid.UUID, list[BetaManagedAgentsAgent]]:
-    """Return non-archived MA agents for several tenants from one org listing.
+    """Return non-archived MA agents for several tenants from one org listing;
+    `records` adds each tenant's Daimon-owned agents (all there is with no Anthropic key).
 
     The org listing is paginated in full whichever way it is filtered, so a
     caller holding many tenants (a hub login spanning several workspaces)
@@ -296,12 +301,17 @@ async def list_agents_by_tenants(
     results: dict[uuid.UUID, list[BetaManagedAgentsAgent]] = {t: [] for t in tenant_ids}
     if not wanted:
         return results
-    async for ag in list_agents(
-        client, include_archived=False, scope=platform_scope("defaults.ma_index")
-    ):
-        tenant = wanted.get(ag.metadata.get(MA_METADATA_KEY_TENANT, ""))
-        if tenant is not None:
-            results[tenant].append(ag)
+    if records is None or anthropic_configured(client):
+        async for ag in list_agents(
+            client, include_archived=False, scope=platform_scope("defaults.ma_index")
+        ):
+            tenant = wanted.get(ag.metadata.get(MA_METADATA_KEY_TENANT, ""))
+            if tenant is not None:
+                results[tenant].append(ag)
+    if records is not None:
+        for tenant in tenant_ids:
+            # No client: the tenant's records alone, with no second Managed Agents listing.
+            results[tenant] += await list_agents_by_tenant(None, tenant_id=tenant, records=records)
     return results
 
 
