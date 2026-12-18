@@ -8,6 +8,8 @@ from urllib.parse import SplitResult, parse_qsl, unquote, urlencode, urlsplit, u
 
 import httpx
 
+import httpx
+
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
 #: GitHub's hosted MCP server, the URL an agent's `github` server is attached at.
@@ -43,6 +45,25 @@ def canonical_mcp_url(url: str) -> str:
 
 def same_mcp_url(left: str, right: str) -> bool:
     return canonical_mcp_url(left) == canonical_mcp_url(right)
+
+
+def valid_door_url(url: str) -> bool:
+    """A signed receiver endpoint with no userinfo, query or fragment to retain."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+        remote = httpx.URL(url)
+    except (ValueError, httpx.InvalidURL):
+        return False
+    return (
+        parts.scheme == "https"
+        and bool(parts.hostname and parts.path and remote.host)
+        and (port is None or 1 <= port <= 65535)
+        and parts.username is None
+        and parts.password is None
+        and not any(char in url for char in ("\\", "?", "#"))
+        and not any(char.isspace() or ord(char) < 32 or 127 <= ord(char) <= 159 for char in url)
+    )
 
 
 def ascii_mcp_url(url: str) -> str:
