@@ -776,7 +776,8 @@ async def load_details_view(
                 runtime.settings.turn,
                 capture_source=channel_backend.NO_CAPTURE,
             ),
-            _edit_deps(runtime),
+            client=runtime.anthropic,
+            session_factory=runtime.sessionmaker,
             tenant_id=tenant_id,
             agent_name=agent_name,
         )

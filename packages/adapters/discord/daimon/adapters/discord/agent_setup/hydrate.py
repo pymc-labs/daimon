@@ -42,7 +42,7 @@ from daimon.core.defaults.provisioning import derive_guild_account_uuid
 from daimon.core.errors import UserFacingError
 from daimon.core.features.snapshot import FeaturePlace
 from daimon.core.ma_identity import derive_tenant_uuid
-from daimon.core.model_switch import panel_edit_deps, read_picker
+from daimon.core.model_switch import read_picker
 from daimon.core.roster import RosterAgent, load_roster
 from daimon.core.rule_views import RuleViewer, load_rule_viewer
 from daimon.core.scope import ChannelConfigRow
@@ -468,13 +468,8 @@ async def load_details_for(
                 runtime.settings.turn,
                 capture_source=channel_backend.NO_CAPTURE,
             ),
-            panel_edit_deps(
-                runtime.settings,
-                client=runtime.anthropic,
-                session_factory=runtime.sessionmaker,
-                resolver_cache=runtime.resolver_cache,
-                deployment_default=runtime.deployment_default,
-            ),
+            client=runtime.anthropic,
+            session_factory=runtime.sessionmaker,
             tenant_id=_tenant_id(state),
             agent_name=agent.name,
         )

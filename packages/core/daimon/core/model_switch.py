@@ -132,12 +132,17 @@ def current_model(agent: BackendAgent, backend: Provider | None, model: str | No
 
 
 async def read_picker(
-    service: AgentBackendService, edit: AgentEditDeps, *, tenant_id: uuid.UUID, agent_name: str
+    service: AgentBackendService,
+    *,
+    client: AsyncAnthropic,
+    session_factory: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    agent_name: str,
 ) -> ModelPicker | None:
     """The select for `agent_name`, or None when the agent can't be read."""
     try:
         agent = await load_backend_agent(
-            edit.client, edit.session_factory, tenant_id=tenant_id, agent_name=agent_name
+            client, session_factory, tenant_id=tenant_id, agent_name=agent_name
         )
     except AgentBackendRefused:
         return None
