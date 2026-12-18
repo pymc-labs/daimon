@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from typing import Any
 
 import pytest
 from anthropic import AsyncAnthropic
@@ -433,16 +434,22 @@ async def test_memory_in_a_self_hosted_channel_shows_the_agents_one_memory(
     )
     assert agent is not None, "the deployment default agent exists"
     async with db_session_factory.begin() as session:
-        await make_selfhosted_channel_memory(
-            session,
-            tenant_id=TENANT,
-            platform="teams",
-            channel_id=CHANNEL_ID,
-            agent_id=derive_agent_uuid(tenant_id=TENANT, ma_agent_id=str(agent.id)),
-            files={"/kept.md": "self-hosted"},
-        )
-    monkeypatch.setattr(memory_view, "keeps_daimon_memory", lambda _agent_id: selfhosted_record)
+        for ma_agent_id, path in ((str(agent.id), "/wrong.md"), ("sh_agent_1", "/kept.md")):
+            await make_selfhosted_channel_memory(
+                session,
+                tenant_id=TENANT,
+                platform="teams",
+                channel_id=CHANNEL_ID,
+                agent_id=derive_agent_uuid(tenant_id=TENANT, ma_agent_id=ma_agent_id),
+                files={path: "self-hosted"},
+            )
+
+    async def as_recorded(*args: Any, **kwargs: Any) -> Any:
+        found = await find_agent_by_daimon_tag(*args, **kwargs)
+        return found.model_copy(update={"id": "sh_agent_1"}) if found and selfhosted_record else found
+
+    monkeypatch.setattr(memory_view, "find_agent_by_daimon_tag", as_recorded)
     card = await _chat_card(db_session_factory, teams_api_fake, anthropic)
 
-    shown, hidden = ("/kept.md", "/claude.md") if selfhosted_record else ("/claude.md", "/kept.md")
+    shown, hidden = ("/kept.md", "/claude.md") if selfhosted_record else ("/claude.md", "/wrong.md")
     assert shown in card and hidden not in card, "the record decides the one memory shown"

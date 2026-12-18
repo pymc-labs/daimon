@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -331,14 +332,15 @@ async def test_memory_in_a_self_hosted_channel_shows_the_agents_one_memory(
         runtime.anthropic, tenant_id=tenant_id, name="daimon", records=db_session_factory
     )
     assert agent is not None, "the deployment default agent exists"
-    await make_selfhosted_channel_memory(
-        db_session,
-        tenant_id=tenant_id,
-        platform="slack",
-        channel_id="C1",
-        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
-        files={"/kept.md": "self-hosted"},
-    )
+    for ma_agent_id, path in ((str(agent.id), "/wrong.md"), ("sh_agent_1", "/kept.md")):
+        await make_selfhosted_channel_memory(
+            db_session,
+            tenant_id=tenant_id,
+            platform="slack",
+            channel_id="C1",
+            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id),
+            files={path: "self-hosted"},
+        )
     await db_session.commit()
 
     async def shown() -> str:
@@ -347,7 +349,12 @@ async def test_memory_in_a_self_hosted_channel_shows_the_agents_one_memory(
         return web.chat_postEphemeral.call_args.kwargs["text"]
 
     text = await shown()
-    assert "/claude.md" in text and "/kept.md" not in text, "a Claude record's is Anthropic's"
-    monkeypatch.setattr(memory_view, "keeps_daimon_memory", lambda _agent_id: True)
+    assert "/claude.md" in text and "/wrong.md" not in text, "a Claude record's is Anthropic's"
+
+    async def selfhosted_record(*args: Any, **kwargs: Any) -> Any:
+        found = await find_agent_by_daimon_tag(*args, **kwargs)
+        return found and found.model_copy(update={"id": "sh_agent_1"})
+
+    monkeypatch.setattr(memory_view, "find_agent_by_daimon_tag", selfhosted_record)
     text = await shown()
     assert "/kept.md" in text and "/claude.md" not in text, "a self-hosted record's is Daimon's"

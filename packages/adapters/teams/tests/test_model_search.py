@@ -58,6 +58,15 @@ async def test_an_owner_finds_a_model_past_what_the_card_lists(seams: SimpleName
     assert [value for _, value in found] == [f"selfhosted:m{i}" for i in (14, *range(140, 150))]
 
 
+async def test_an_admin_who_does_not_own_the_agent_finds_models_too(
+    seams: SimpleNamespace,
+) -> None:
+    """The card's own rule: an admin edits any agent's settings."""
+    seams.actor.return_value = Actor("u1", TENANT, True, "chat")
+    assert [value for _, value in await _search()][0] == "selfhosted:m14"
+    seams.owns.assert_not_awaited()
+
+
 @pytest.mark.parametrize("verified", [False, True])
 async def test_only_a_verified_admin_or_owner_gets_models(
     seams: SimpleNamespace, verified: bool

@@ -14,6 +14,7 @@ const catalog = {
     { id: "claude-opus-5-5", label: "Opus 5.5", backend: "anthropic", group: "Anthropic", in_usd: 4, out_usd: 20, fast: true },
     { id: "gpt-6-luna", label: "GPT-6 Luna", backend: "openai", group: "OpenAI", in_usd: 0.1, out_usd: 0.5, efforts: ["low", "medium", "high"] },
     { id: "gpt-6-plain", label: "GPT-6 Plain", backend: "selfhosted", group: "gateway", in_usd: 0.1, out_usd: 0.5 },
+    { id: "gpt-6-free", label: "GPT-6 Free", backend: "selfhosted", group: "gateway", in_usd: 0, out_usd: 0 },
   ],
 } as Catalog
 const agent = { id: "ag_1", model: { id: "claude-opus-5-5", backend: "anthropic" } } as Agent
@@ -41,7 +42,10 @@ describe("ModelEditor", () => {
     show({ id: "claude-opus-5-5", backend: "anthropic", speed: "standard", effort: "high" })
     await userEvent.type(screen.getByRole("textbox", { name: "Search models" }), "plain")
     expect(screen.queryByRole("button", { name: /Opus 5\.5/ })).toBeNull()
-    expect(screen.getByRole("button", { name: /GPT-6 Plain/ })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: /GPT-6 Plain/ })).toHaveTextContent("$0.1 / $0.5 per M")
+    await userEvent.clear(screen.getByRole("textbox", { name: "Search models" }))
+    await userEvent.type(screen.getByRole("textbox", { name: "Search models" }), "gpt-6-free")
+    expect(screen.getByRole("button", { name: /GPT-6 Free/ }), "a model that costs nothing").toHaveTextContent("Free")
     await userEvent.clear(screen.getByRole("textbox", { name: "Search models" }))
     await userEvent.type(screen.getByRole("textbox", { name: "Search models" }), "zzz")
     expect(screen.getByText("No match")).toBeInTheDocument()
