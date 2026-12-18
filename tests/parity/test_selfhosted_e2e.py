@@ -138,3 +138,23 @@ async def test_a_message_sent_while_a_reply_runs_reaches_the_loop_once(
     [message] = steered(e2e)
     assert "Also this" in message
     assert bool(list(e2e.home.rglob("notes.txt"))) is with_file
+
+
+async def test_a_file_goes_in_and_an_output_file_comes_back(e2e: E2E) -> None:
+    report = {"path": "outputs/report.txt", "content": "totals"}
+    e2e.pi.script(
+        [PROMPT, ASK, {"tool": {"call_id": "c1", "name": "write", "arguments": report}}]
+        + replying("Saved")[2:]
+    )
+    e2e.gateway.script([say("Writing")])
+    data = WorkspaceFile("data.csv", 4, kept(b"a,b\n"), "text/csv")
+
+    async def approve(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        return "approved"
+
+    reply = await e2e.reply("Total this", confirm=approve, files=(data,))
+
+    assert [path.read_bytes() for path in e2e.home.rglob("data.csv")] == [b"a,b\n"]
+    assert reply.outcome.outputs is not None
+    [output] = await reply.outcome.outputs.list_outputs()
+    assert await reply.outcome.outputs.read_output(output.id) == b"totals"
