@@ -87,7 +87,7 @@ def build_hub_app(
 ) -> FastMCP:
     instructions = (
         "Every daimon reachable here belongs to a chat space. "
-        "Call list_daimons first; every other tool takes a daimon_id from that list."
+        "Call list_daimons first; the tools that talk to a daimon take a daimon_id from that list."
     )
     if connections is not None:
         instructions += f" {CONNECTIONS_INSTRUCTION}"

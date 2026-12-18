@@ -9,8 +9,10 @@ their login (`HubIdentity`) and the workspaces that turned the feature on, so a 
 later call agree because they read the same state.
 
 Tools are named `<handle>__<tool>`. The handle is the connection's key, or `<key>-<workspace>`
-where the person reaches the same key in two workspaces. Above `SEARCH_AFTER` tools the list
-shrinks to `find_tools` and `use_tool`.
+where the person reaches the same key in two workspaces. `find_tools` and `use_tool` are always
+listed; above `SEARCH_AFTER` tools they are the only tools listed. Every name resolves whatever
+the count, so a coding tool that listed a name keeps it, and a tool that appears later runs with
+`use_tool`.
 """
 
 from __future__ import annotations
@@ -51,18 +53,27 @@ from pydantic import Field, JsonValue, PrivateAttr, ValidationError
 
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
-#: Above this many offered tools the list shrinks to `find_tools` and `use_tool`.
+#: Above this many offered tools only `find_tools` and `use_tool` are listed by name.
 SEARCH_AFTER: Final = 40
-NAME_LIMIT: Final = 64
+#: A coding tool adds its own prefix and many cap the whole name at 64.
+NAME_LIMIT: Final = 40
 FIND_TOOLS: Final = "find_tools"
 USE_TOOL: Final = "use_tool"
 _FOUND_AT_MOST: Final = 10
 _SEPARATOR: Final = "__"
-_INSTRUCTION: Final = "Call what_can_i_use to see connections."
+_INSTRUCTION: Final = (
+    "If you have connections, what_can_i_use shows them; "
+    "a connection's tool you do not see listed runs with use_tool."
+)
 #: The hub's own tools for a person's connections. Kept apart from the chat server's
 #: capability tools: a name here can also be a chat tool that connections must not gate.
 CONNECTION_TOOLS: Final = frozenset(
     {"what_can_i_use", "list_skills", "read_skill", "read_knowledge", FIND_TOOLS, USE_TOOL}
+)
+
+_NOT_SHOWN: Final = (
+    "A tool your coding tool does not show yet runs with use_tool, by the name given here. "
+    "find_tools searches them by what they do."
 )
 
 _Work = Callable[[dict[str, Any]], Awaitable[ToolResult]]
@@ -147,19 +158,24 @@ def _handles(found: Sequence[tuple[HubTenant, ConnectionRow]]) -> list[str]:
     return handles
 
 
-def _tool_name(handle: str, tool: str, taken: set[str]) -> str:
+def _tool_name(handle: str, tool: str) -> str:
     """`<handle>__<tool>` as a name every coding tool takes: letters, digits, `_` and `-`,
-    at most `NAME_LIMIT`; a longer one is cut and ends in a short hash of the whole."""
+    at most `NAME_LIMIT`. A name that had to change (cut, or a character swapped) ends in a
+    short hash of the whole, so it is the same in every listing and never depends on order."""
     whole = f"{handle}{_SEPARATOR}{tool}"
     name = re.sub(r"[^A-Za-z0-9_-]", "_", whole)
-    if len(name) > NAME_LIMIT:
-        name = f"{name[: NAME_LIMIT - 7]}-{hashlib.sha256(whole.encode()).hexdigest()[:6]}"
-    base, n = name, 2
-    while name in taken:
-        suffix = f"-{n}"
-        name, n = base[: NAME_LIMIT - len(suffix)] + suffix, n + 1
-    taken.add(name)
-    return name
+    if name == whole and len(name) <= NAME_LIMIT:
+        return name
+    return f"{name[: NAME_LIMIT - 9]}-{hashlib.sha256(whole.encode()).hexdigest()[:8]}"
+
+
+def _points_at(handle: str, name: str) -> bool:
+    """Whether `name` may be a tool of `handle`. A cut name keeps only the start of a long
+    handle, so more than one connection can match; the listings then tell them apart."""
+    prefix = f"{handle}{_SEPARATOR}"
+    return name.startswith(prefix) or (
+        len(prefix) > NAME_LIMIT - 9 and name.startswith(prefix[: NAME_LIMIT - 9])
+    )
 
 
 def _kind(tool: Offered) -> str:
@@ -234,8 +250,7 @@ class ConnectionsHub:
         return sorted(listed, key=lambda t: t.name)
 
     def _entries(self, scope: _Scope, offered: Sequence[Offered]) -> list[_Entry]:
-        taken: set[str] = set()
-        return [_Entry(_tool_name(scope.handle, t.name, taken), scope, t) for t in offered]
+        return [_Entry(_tool_name(scope.handle, t.name), scope, t) for t in offered]
 
     async def catalogue(self, scopes: Sequence[_Scope]) -> list[_Entry]:
         """Every tool offered across `scopes`, with the names the coding tool sees."""
@@ -248,17 +263,15 @@ class ConnectionsHub:
         """The connection a tool name points at and the tool's own name. A name that points
         at a connection but at no offered tool still resolves, to the tool as spelled, so the
         gate refuses and records it; only a name of no connection of theirs is None."""
-        handle, separator, tool = name.partition(_SEPARATOR)
-        if not separator:
+        scopes = [s for s in await self.scopes(identity) if _points_at(s.handle, name)]
+        for scope in scopes:
+            for entry in self._entries(scope, await self._offered(scope)):
+                if entry.name == name:
+                    return scope, entry.tool.name, entry.tool
+        spelled = next((s for s in scopes if name.startswith(f"{s.handle}{_SEPARATOR}")), None)
+        if spelled is None:
             return None
-        scopes = await self.scopes(identity)
-        scope = next((s for s in scopes if s.handle == handle), None)
-        if scope is None:
-            return None
-        for entry in self._entries(scope, await self._offered(scope)):
-            if entry.name == name:
-                return scope, entry.tool.name, entry.tool
-        return scope, tool, None
+        return spelled, name[len(spelled.handle) + len(_SEPARATOR) :], None
 
     # --- tools --------------------------------------------------------------------
 
@@ -285,12 +298,12 @@ class ConnectionsHub:
             annotations=_annotations(offered) if offered else None,
         )
 
-    def _search_tools(self, identity: HubIdentity, entries: Sequence[_Entry]) -> list[Tool]:
-        index = _BM25Index()
-        index.build([f"{e.name} {e.tool.description}" for e in entries])
-
+    def _search_tools(self, identity: HubIdentity) -> list[Tool]:
         async def find_tools(arguments: dict[str, Any]) -> ToolResult:
             query = str(arguments.get("query", ""))
+            entries = await self.catalogue(await self.scopes(identity))
+            index = _BM25Index()
+            index.build([f"{e.name} {e.tool.description}" for e in entries])
             hits = [entries[i] for i in index.query(query, _FOUND_AT_MOST)]
             if not hits:
                 return ToolResult(content="No tool matches. Try other words.")
@@ -324,7 +337,10 @@ class ConnectionsHub:
             _Tool(
                 use_tool,
                 name=USE_TOOL,
-                description="Run a tool that find_tools showed, by its name.",
+                description=(
+                    "Run a tool of your connections by its name, as what_can_i_use or "
+                    "find_tools shows it. Use it for a tool you do not see listed."
+                ),
                 parameters={
                     "type": "object",
                     "properties": {
@@ -337,22 +353,25 @@ class ConnectionsHub:
         ]
 
     async def tools(self, identity: HubIdentity) -> list[Tool]:
-        """What the coding tool is listed: each offered tool, or the two search tools."""
+        """What the coding tool is listed: the two search tools, and each offered tool unless
+        there are more than `SEARCH_AFTER`."""
+        search = self._search_tools(identity)
         entries = await self.catalogue(await self.scopes(identity))
         if len(entries) > SEARCH_AFTER:
-            return self._search_tools(identity, entries)
-        return [self._connection_tool(e.scope, e.name, e.tool.name, e.tool) for e in entries]
+            return search
+        return [
+            *search,
+            *(self._connection_tool(e.scope, e.name, e.tool.name, e.tool) for e in entries),
+        ]
 
     async def tool(self, identity: HubIdentity, name: str) -> Tool | None:
+        """A tool by name, whatever the count. A direct name reads its own connection only."""
         if name in (FIND_TOOLS, USE_TOOL):
-            listed = await self.tools(identity)
-            return next((t for t in listed if t.name == name), None)
+            return next(t for t in self._search_tools(identity) if t.name == name)
         found = await self.find(identity, name)
         if found is None:
             return None
         scope, tool, offered = found
-        if len(await self.catalogue(await self.scopes(identity))) > SEARCH_AFTER:
-            return None
         return self._connection_tool(scope, name, tool, offered)
 
     # --- the overview, skills and knowledge ---------------------------------------
@@ -375,7 +394,10 @@ class ConnectionsHub:
                     if link
                     else "whoever runs Daimon has to finish setting up sign-in"
                 )
-                return f"{head}: sign in first; {how}."
+                return (
+                    f"{head}: sign in first; {how}. "
+                    "After that, run its tools with use_tool if your coding tool lacks them."
+                )
             if isinstance(outcome, Refused):
                 return f"{head}: {outcome.text}"
         assert not isinstance(tools, NeedsSignIn | Refused)
@@ -400,19 +422,16 @@ class ConnectionsHub:
         scopes = await self.scopes(identity)
         if not scopes:
             return (
-                "No connections are available to you. "
-                "Call list_daimons to see the daimons you can reach."
+                "No connections are available to you. Ask an admin to share one, "
+                "or ask Daimon in chat to add one. "
+                "Daimons you can talk to are listed by list_daimons."
             )
-        many = len(await self.catalogue(scopes)) > SEARCH_AFTER
         parts: list[str] = []
         for workspace in dict.fromkeys(s.workspace for s in scopes):
             mine = [s for s in scopes if s.workspace == workspace]
             blocks = await asyncio.gather(*(self._overview(s) for s in mine))
             parts.append("\n".join([workspace, *blocks]))
-        if many:
-            parts.append(
-                "There are many tools: find them with find_tools and run one with use_tool."
-            )
+        parts.append(_NOT_SHOWN)
         parts.append("Daimons you can talk to are listed by list_daimons.")
         return "\n\n".join(parts)
 

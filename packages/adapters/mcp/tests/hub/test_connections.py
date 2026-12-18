@@ -53,6 +53,7 @@ class Server:
     def __init__(self, names: list[str]) -> None:
         self.names = names
         self.listed = 0
+        self.listed_paths: list[str] = []
         self.called: list[str] = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -63,6 +64,7 @@ class Server:
         result: dict[str, object] = {}
         if method == "tools/list":
             self.listed += 1
+            self.listed_paths.append(request.url.path)
             result = {
                 "tools": [
                     {
@@ -124,7 +126,11 @@ async def _workspace(
 
 
 async def _connect(
-    sm: async_sessionmaker[AsyncSession], who: HubTenant, *, sign_in: store.SignIn = "none"
+    sm: async_sessionmaker[AsyncSession],
+    who: HubTenant,
+    *,
+    sign_in: store.SignIn = "none",
+    url: str = URL,
 ) -> store.ConnectionRow:
     async with sm.begin() as session:
         return await store.create_connection(
@@ -132,7 +138,7 @@ async def _connect(
             tenant_id=who.tenant_id,
             key="docs",
             name="Docs",
-            url=URL,
+            url=url,
             sign_in=sign_in,
             signed_server=None,
             added_by=who.account_id,
@@ -160,6 +166,7 @@ class Hub:
         self.sm = sm
         self.server = server
         self.people: dict[str, Sequence[HubTenant]] = {}
+        self.now = 0.0
 
     @asynccontextmanager
     async def serving(self) -> AsyncIterator[Hub]:
@@ -190,7 +197,7 @@ class Hub:
                 resolve=_public,
                 wire=httpx.MockTransport(self.server),
             ),
-            tools=ToolsCache(),
+            tools=ToolsCache(clock=lambda: self.now),
             app_root_url="https://daimon.example.com",
             changes=Deps(
                 sessions=self.sm,
@@ -327,7 +334,7 @@ async def test_a_listing_cached_for_one_person_is_never_given_to_another(
 
 
 @pytest.mark.parametrize("count", [SEARCH_AFTER, SEARCH_AFTER + 1])
-async def test_above_forty_tools_the_list_gives_way_to_search(
+async def test_search_is_always_listed_and_every_name_runs_whatever_the_count(
     sessionmaker: async_sessionmaker[AsyncSession], hub: Hub, count: int
 ) -> None:
     hub.server.names = [f"tool{i}" for i in range(count)]
@@ -338,14 +345,32 @@ async def test_above_forty_tools_the_list_gives_way_to_search(
     async with hub.serving():
         names = await hub.names("ana")
         found, _ = await hub.call("ana", "find_tools", {"query": "tool7"})
-        ran, failed = await hub.call("ana", "use_tool", {"name": "docs__tool7"})
+        used, used_failed = await hub.call("ana", "use_tool", {"name": "docs__tool7"})
+        direct, direct_failed = await hub.call("ana", "docs__tool8")
 
-    if count <= SEARCH_AFTER:
-        assert len(_direct(names)) == count and not names & {"find_tools", "use_tool"}
-    else:
-        assert not _direct(names) and {"find_tools", "use_tool"} <= names, f"got {sorted(names)}"
-        assert "docs__tool7" in found and (ran, failed) == ("ran tool7", False)
-        assert 'Takes: {"type": "object"}' in found, f"the schema is shown as JSON, got {found!r}"
+    assert {"find_tools", "use_tool"} <= names, f"got {sorted(names)}"
+    assert len(_direct(names)) == (count if count <= SEARCH_AFTER else 0)
+    assert "docs__tool7" in found and 'Takes: {"type": "object"}' in found, found
+    assert (used, used_failed) == ("ran tool7", False)
+    assert (direct, direct_failed) == ("ran tool8", False), "a name listed earlier still runs"
+
+
+async def test_a_call_to_one_connection_lists_no_other(
+    sessionmaker: async_sessionmaker[AsyncSession], hub: Hub
+) -> None:
+    acme, beta = await _workspace(sessionmaker, "Acme"), await _workspace(sessionmaker, "Beta")
+    await _connect(sessionmaker, acme[0])
+    await _connect(sessionmaker, beta[0], url=f"{URL}/beta")
+    hub.people["ana"] = [acme[0], beta[0]]
+
+    async with hub.serving():
+        await hub.names("ana")  # the coding tool listed once, so its own cache is warm
+        hub.now += 3600  # every cached listing is stale now
+        hub.server.listed_paths.clear()
+        answer, failed = await hub.call("ana", "docs-beta__search")
+
+    assert (answer, failed) == ("ran search", False)
+    assert set(hub.server.listed_paths) == {"/mcp/beta"}, "only the called connection was listed"
 
 
 async def test_a_workspace_with_connections_off_offers_and_runs_nothing(
