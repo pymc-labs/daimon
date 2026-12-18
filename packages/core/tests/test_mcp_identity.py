@@ -42,7 +42,7 @@ from daimon.core.mcp_identity import (
     watch_conversation,
 )
 from daimon.core.stores.domain import Role, TurnOriginRow, WatchRow
-from hypothesis import assume, given
+from hypothesis import assume, example, given
 from hypothesis import strategies as st
 from pydantic import ValidationError
 
@@ -1098,6 +1098,11 @@ def test_reserved_audience_reaches_neither_identity_encoder(
 
 
 @given(st.text())
+@example("billing")
+@example("urn:billing")
+@example("//[billing]")
+@example("Orchard-ledger")
+@example("https://orchard.example/mcp")
 def test_every_other_audience_keeps_ordinary_issuance(audience: str) -> None:
     assume(audience != "orchard-ledger")
     signer = IdentitySigner(generate_signing_key(), door_names=frozenset({"orchard-ledger"}))
@@ -1105,23 +1110,5 @@ def test_every_other_audience_keeps_ordinary_issuance(audience: str) -> None:
         IdentityClaims(iss="daimon", aud=audience, agent="agent-1"),
         now=NOW,
         jti="fixed-jti",
-    )
-    assert pyjwt.decode(token, options={"verify_signature": False})["aud"] == audience
-
-
-@pytest.mark.parametrize(
-    "audience",
-    [
-        "billing",
-        "urn:billing",
-        "//[billing]",
-        "Orchard-ledger",
-        "https://orchard.example/mcp",
-    ],
-)
-def test_ordinary_audiences_keep_their_literal_spelling(audience: str) -> None:
-    signer = IdentitySigner(generate_signing_key(), door_names=frozenset({"orchard-ledger"}))
-    token = signer.token(
-        IdentityClaims(iss="daimon", aud=audience, agent="agent-1"), now=NOW, jti="fixed-jti"
     )
     assert pyjwt.decode(token, options={"verify_signature": False})["aud"] == audience

@@ -17,6 +17,7 @@ from daimon.adapters.mcp.identity_relay import (
     build_identity_relay_route,
     known_servers,
 )
+from daimon.adapters.mcp.middleware.door_refusal import DoorRefusalMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.config import McpIdentitySettings, Settings, SignedIdentityServer
@@ -28,7 +29,7 @@ from fastmcp.server.auth.providers.jwt import StaticTokenVerifier
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.applications import Starlette
-from starlette.routing import Mount
+from starlette.routing import Mount, Route
 
 
 def _settings(*, mixed: bool = False) -> Settings:
@@ -109,11 +110,20 @@ def test_app_constructs_clients_for_ordinary_entries_only(
 @pytest.mark.parametrize("prefix", ["", "/prefix", "/mcp-identity"])
 async def test_mounted_door_refuses_all_methods_before_reading_the_body(
     sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
     mixed: bool,
     prefix: str,
 ) -> None:
     settings = _settings(mixed=mixed)
     verifier = StaticTokenVerifier(tokens={})
+    verifications = 0
+
+    async def forbidden_verify(_token: str) -> None:
+        nonlocal verifications
+        verifications += 1
+        raise AssertionError("verification reached")
+
+    monkeypatch.setattr(verifier, "verify_token", forbidden_verify)
     app = create_mcp_app(settings=settings, sessionmaker=sessionmaker, auth=verifier)
     mounted = Starlette(routes=[Mount(prefix, app=app)]) if prefix else app
     reads = 0
@@ -134,14 +144,24 @@ async def test_mounted_door_refuses_all_methods_before_reading_the_body(
         transport=httpx.ASGITransport(app=sealed), base_url="https://app.example"
     ) as client:
         for ending in ("", "/"):
-            for method in ("GET", "POST", "DELETE", "HEAD", "OPTIONS", "PUT", "PATCH"):
+            for index, method in enumerate(
+                ("GET", "POST", "DELETE", "HEAD", "OPTIONS", "PUT", "PATCH")
+            ):
                 path = prefix + "/mcp-identity/orchard-ledger" + ending
+                authorization = (None, "malformed", "Bearer stale", "Bearer valid", "Bearer held")[
+                    index % 5
+                ]
                 response = await client.request(
-                    method, path, content=b"not json?", follow_redirects=False
+                    method,
+                    path,
+                    content=b"not json?",
+                    follow_redirects=False,
+                    headers={"authorization": authorization} if authorization is not None else {},
                 )
                 assert (response.status_code, response.content) == (503, b"")
                 assert reads == 0
                 assert not {"location", "retry-after", "www-authenticate"} & set(response.headers)
+    assert verifications == 0
 
 
 async def test_standalone_handler_refuses_a_typed_door_before_verification(
@@ -174,36 +194,6 @@ async def test_standalone_handler_refuses_a_typed_door_before_verification(
             "/mcp-identity/orchard-ledger", headers={"authorization": "Bearer invalid"}
         )
     assert (response.status_code, response.content) == (503, b"")
-
-
-@pytest.mark.parametrize(
-    "authorization", [None, "malformed", "Bearer stale", "Bearer valid", "Bearer held"]
-)
-async def test_mounted_refusal_precedes_verification(
-    sessionmaker: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-    authorization: str | None,
-) -> None:
-    verifier = StaticTokenVerifier(tokens={})
-    checks = 0
-
-    async def forbidden_verify(_token: str) -> None:
-        nonlocal checks
-        checks += 1
-        raise AssertionError("verification reached")
-
-    monkeypatch.setattr(verifier, "verify_token", forbidden_verify)
-    app = create_mcp_app(settings=_settings(), sessionmaker=sessionmaker, auth=verifier)
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="https://app.example"
-    ) as client:
-        response = await client.post(
-            "/mcp-identity/orchard-ledger",
-            content=b'{"jsonrpc":"2.0","method":"tools/call"}',
-            headers={"authorization": authorization} if authorization is not None else {},
-        )
-    assert (response.status_code, response.content) == (503, b"")
-    assert checks == 0
 
 
 async def test_fresh_settings_drop_a_door_without_unsealing_the_old_app(
@@ -258,20 +248,36 @@ async def test_only_the_mounted_relay_route_is_refused(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="https://app.example"
     ) as client:
-        nested = await client.get("/mcp-identity/mcp-identity/orchard-ledger")
-        nested_put = await client.put("/mcp-identity/mcp-identity/orchard-ledger")
         outer = await client.get("/mcp-identity/orchard-ledger")
         unknown = await client.get("/mcp-identity/mcp-identity/unknown")
         ordinary = await client.get("/mcp-identity/mcp-identity/billing")
         extra = await client.get("/mcp-identity/mcp-identity/orchard-ledger/extra")
         twice = await client.get("/mcp-identity/mcp-identity/orchard-ledger//")
-    assert (nested.status_code, nested.content) == (503, b"")
-    assert (nested_put.status_code, nested_put.content) == (503, b"")
     assert outer.status_code != 503
     assert unknown.status_code != 503
     assert ordinary.status_code == 401
     assert extra.status_code != 503
     assert twice.status_code != 503
+
+
+async def test_non_http_scope_passes_to_the_inner_app() -> None:
+    seen: list[str] = []
+
+    async def inner(scope: dict[str, Any], receive: object, send: object) -> None:
+        seen.append(scope["type"])
+
+    door = _settings().mcp_identity.doors[0]
+    middleware = DoorRefusalMiddleware(
+        inner,
+        routes=[Route(RELAY_ROUTE, endpoint=lambda request: None, methods=RELAY_METHODS)],
+        doors={door.name: door},
+    )
+    await middleware(
+        {"type": "websocket", "path": "/mcp-identity/orchard-ledger"},
+        lambda: None,
+        lambda message: None,
+    )
+    assert seen == ["websocket"]
 
 
 async def test_stored_alias_direct_address_has_no_receiver_authority(

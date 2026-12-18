@@ -226,13 +226,14 @@ def relay_catalogues(
     workspace: str | None,
     agent_name: str,
     own_reads: bool = True,
+    _ordinary: tuple[SignedIdentityServer, ...] | None = None,
 ) -> RelayCatalogues:
     """This deployment's relay and where each of its servers' catalogues is read. A bearer
     server: its upstream URL with its bearer key (none when no key is set). A signed
     server: the relay URL itself, as only the relay signs callers (`RelayRead.SESSION`).
     A server the relay would refuse this workspace (`<platform>:<id>`) or agent is left
     out, as the relay route applies the same allowlists; its name is still recorded."""
-    ordinary = identity.ordinary_servers
+    ordinary = _ordinary if _ordinary is not None else identity.ordinary_servers
     names = frozenset(server.name for server in ordinary) | identity.door_names
     if public_url is None:
         return RelayCatalogues(names=names, own_reads=own_reads)
@@ -266,13 +267,20 @@ async def tenant_relay_catalogues(
     agent_name: str,
 ) -> RelayCatalogues:
     """`relay_catalogues` for a tenant's workspace, read only when a relay server exists."""
-    if not identity.ordinary_servers:
-        return relay_catalogues(identity, public_url=public_url, workspace=None, agent_name="")
+    ordinary = identity.ordinary_servers
+    if not ordinary:
+        return relay_catalogues(
+            identity, public_url=public_url, workspace=None, agent_name="", _ordinary=ordinary
+        )
     async with sessionmaker() as db:
         tenant = await get_tenant(db, tenant_id)
     workspace = f"{tenant.platform}:{tenant.external_id}" if tenant is not None else None
     return relay_catalogues(
-        identity, public_url=public_url, workspace=workspace, agent_name=agent_name
+        identity,
+        public_url=public_url,
+        workspace=workspace,
+        agent_name=agent_name,
+        _ordinary=ordinary,
     )
 
 

@@ -374,11 +374,21 @@ def _relay(
     app_out: list[Starlette] | None = None,
     jwt_secret: bytes = SECRET,
     expected_wire: list[dict[str, object]] | None = None,
+    identity: McpIdentitySettings | None = None,
 ) -> httpx.AsyncClient:
     """The relay route for `server`, and for the `beside` entries of the same deployment.
     The relay reads through `sessions` (the token check through `factory`) and signs with
     `signer`, else with `key`."""
-    servers = {listed.name: listed for listed in (server, *beside)}
+    servers = (
+        known_servers(identity)
+        if identity is not None
+        else {listed.name: listed for listed in (server, *beside)}
+    )
+    client_names = (
+        {entry.name for entry in identity.ordinary_servers}
+        if identity is not None
+        else set(servers)
+    )
     app = Starlette()
     if app_out is not None:
         app_out.append(app)
@@ -388,8 +398,12 @@ def _relay(
             servers=servers,
             auth=DaimonJWTVerifier(secret=jwt_secret, sessionmaker=factory),
             sessionmaker=sessions or factory,
-            tokens=signer
-            or (IdentitySigner(key, door_names=frozenset()) if key is not None else None),
+            tokens=(
+                identity_signer(identity)
+                if identity is not None
+                else signer
+                or (IdentitySigner(key, door_names=frozenset()) if key is not None else None)
+            ),
             bearers=bearers,
             anthropic=anthropic,
             clients={
@@ -400,7 +414,7 @@ def _relay(
                         else httpx.MockTransport(upstream.handle)
                     )
                 )
-                for name in servers
+                for name in client_names
             },
             clock=clock,
             turn_wait=turn_wait,
@@ -529,7 +543,6 @@ async def test_person_turn_is_signed_and_forwarded(
     person = await _person(db_session_factory)
     token, _ = await _chat_session(db_session_factory, person, "thread-1")
     upstream, key = _Upstream(), generate_signing_key()
-    signer = None
     if mixed:
         identity = McpIdentitySettings.model_validate(
             {
@@ -548,8 +561,9 @@ async def test_person_turn_is_signed_and_forwarded(
             }
         )
         assert tuple(server.name for server in identity.ordinary_servers) == ("tools",)
-        signer = identity_signer(identity)
-    async with _relay(db_session_factory, upstream, key, signer=signer) as client:
+    async with _relay(
+        db_session_factory, upstream, key, identity=identity if mixed else None
+    ) as client:
         response = await client.post(
             "/mcp-identity/tools",
             content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
