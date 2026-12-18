@@ -140,6 +140,9 @@ except ValueError as error:
 else:
     raise AssertionError("reserved audience accepted")
 assert McpIdentitySettings.model_validate({"servers": []}).servers == []
+assert McpIdentitySettings.model_validate_json(
+    '{"servers":[{"door":null}],"servers":[]}'
+).servers == []
 """
     _run(str(core_env / "bin/python"), "-I", "-c", registration, env=env)
 
@@ -183,13 +186,30 @@ async def check():
             for method in ("GET", "POST", "DELETE", "OPTIONS"):
                 response = await client.request(method, path, follow_redirects=False)
                 assert (response.status_code, response.content) == (503, b"")
+    mixed = Settings.model_validate({
+        "database": {"url": "postgresql+asyncpg://u:p@localhost/db"},
+        "mcp": {"public_url": "https://app.example/mcp"},
+        "mcp_identity": {"servers": [
+            settings.mcp_identity.doors[0],
+            {"name": "billing", "url": "https://billing.example/mcp", "auth": "bearer",
+             "workspaces": ["discord:1"], "agents": ["Billing"]},
+        ], "bearers": {"billing": "synthetic-key"}},
+    })
+    mixed_app = create_mcp_app(settings=mixed, auth=StaticTokenVerifier(tokens={}))
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=mixed_app), base_url="https://app.example"
+    ) as client:
+        sealed = await client.get("/mcp-identity/orchard-ledger")
+        ordinary = await client.get("/mcp-identity/billing")
+    assert (sealed.status_code, sealed.content) == (503, b"")
+    assert ordinary.status_code == 401
 
 asyncio.run(check())
 """
     _run(str(mcp_env / "bin/python"), "-I", "-c", mounted, env=env)
 
     archive = subprocess.run(
-        ("git", "archive", "origin/main", "packages/door"),
+        ("git", "archive", "2740b4823af85e46eb94556cafaa17627fa12ead", "packages/door"),
         cwd=ROOT,
         env=env,
         capture_output=True,
@@ -210,6 +230,7 @@ asyncio.run(check())
         str(before / "packages/door"),
         env=env,
     )
+    assert len(list(incompatible.glob("daimon_door-0.5.0-*.whl"))) == 1
     result = subprocess.run(
         (
             "uv",
