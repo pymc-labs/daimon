@@ -33,7 +33,7 @@ from pydantic import JsonValue
 
 from .credentials import redact
 from .errors import HarnessError, ToolErrorResult
-from .file_exec import SEARCH_TIMEOUT, SEARCHES
+from .file_exec import FAILED, SEARCH_TIMEOUT, SEARCHES
 from .isolation import can_switch_uid, tool_identity
 from .journal import Parked, identifier
 
@@ -55,6 +55,14 @@ def command_limits(limits: Limits, cpus: int) -> tuple[float, int]:
     the CPU limit adds a second for its start."""
     seconds = min(limits.command_s or COMMAND_S, limits.deadline_s)
     return seconds, (math.ceil(seconds) + 1) * cpus
+
+
+def file_refusal(stdout: str | bytes) -> ToolErrorResult:
+    """A failed file operation as the model reads it: `file_exec`'s fixed reason."""
+    reason: object = None
+    with suppress(ValueError, AttributeError):
+        reason = json.loads(stdout).get("error")
+    return ToolErrorResult(reason if isinstance(reason, str) else FAILED)
 
 
 def tool_env() -> dict[str, str]:
@@ -373,7 +381,7 @@ class TurnContext:
         process: asyncio.subprocess.Process | None = None
         reader: asyncio.Task[None] | None = None
         tail = bytearray()
-        truncated = False
+        truncated = timed_out = False
 
         async def drain() -> None:
             nonlocal truncated
@@ -419,11 +427,14 @@ class TurnContext:
             process = child
             self.process_groups.add(child.pid)
             reader = asyncio.create_task(drain())
-            async with asyncio.timeout(seconds):
-                # Process.wait() can also wait for inherited stdout pipes. The
-                # return code is set at SIGCHLD independently of pipe closure.
-                while child.returncode is None:
-                    await asyncio.sleep(0.01)
+            try:
+                async with asyncio.timeout(seconds):
+                    # Process.wait() can also wait for inherited stdout pipes. The
+                    # return code is set at SIGCHLD independently of pipe closure.
+                    while child.returncode is None:
+                        await asyncio.sleep(0.01)
+            except TimeoutError:
+                timed_out = True
         finally:
             finalization = asyncio.create_task(cleanup())
             interrupted = False
@@ -437,7 +448,10 @@ class TurnContext:
                 raise asyncio.CancelledError
         assert process is not None
         marker = "[output truncated]\n" if truncated else ""
-        return f"exit_code={process.returncode}\n{marker}{tail.decode(errors='replace')}"
+        output = f"{marker}{tail.decode(errors='replace')}"
+        if timed_out:
+            raise ToolErrorResult(f"timed out after {seconds:g} s and was stopped\n{output}")
+        return f"exit_code={process.returncode}\n{output}"
 
     def stop_processes(self) -> None:
         # Timed-out to_thread callers may still own a verifier. Serialize the
@@ -546,10 +560,14 @@ class TurnContext:
                 }
             ).encode()
             reader = asyncio.create_task(child.communicate(payload))
-            async with asyncio.timeout(SEARCH_TIMEOUT if operation in SEARCHES else 5):
-                output, _ = await asyncio.shield(reader)
+            seconds = SEARCH_TIMEOUT if operation in SEARCHES else 5
+            try:
+                async with asyncio.timeout(seconds):
+                    output, _ = await asyncio.shield(reader)
+            except TimeoutError:
+                raise ToolErrorResult(f"timed out after {seconds} s") from None
             if child.returncode != 0:
-                raise ValueError("File operation refused or failed")
+                raise file_refusal(output)
             response = json.loads(output)
             value: object = response.get("output")
             if not isinstance(value, str):
@@ -593,7 +611,7 @@ class TurnContext:
             },
         )
         if result.returncode != 0:
-            raise ValueError("File operation refused or failed")
+            raise file_refusal(result.stdout)
         output: object = json.loads(result.stdout).get("output")
         if not isinstance(output, str):
             raise ValueError("Invalid file operation response")

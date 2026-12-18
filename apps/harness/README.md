@@ -89,7 +89,8 @@ the harness HOME; the journal is private and skills are read-only to tools.
 Children receive only PATH, HOME (workspace), TMPDIR (private session scratch),
 LANG and PYTHONUSERBASE under work.
 Each command stops at the turn's `limits.command_s` (300 seconds unset), never
-past its deadline; its CPU limit never stops it first. Tools also have 4 GiB address
+past its deadline; its CPU limit never stops it first. The model reads that a stopped
+command timed out, with its output so far. Tools also have 4 GiB address
 space, 1024 processes, 256 open files and 256 MiB output-file limits; core dumps
 are disabled. Output
 is bounded to 256 KiB with a truncation marker. Every command exit kills its process
@@ -101,7 +102,9 @@ only with an injected fake adapter and no configured model/service credentials.
 The model's file tools use isolated Python helper processes under the session
 UID. Descriptor-relative traversal refuses symlinks at every component; open
 file descriptors are checked for regular files and used for ownership changes.
-FIFOs/devices are refused without waiting. Helpers have wall/CPU/memory limits,
+FIFOs/devices are refused without waiting. A refusal reaches the model as a fixed reason
+(old text not unique, no such file, not UTF-8 text), never a path or file content. A
+read stops at 100,000 characters with a marker saying so. Helpers have wall/CPU/memory limits,
 and the SDK awaits these subprocesses without file-operation threads. Every turn
 owns its tool workers, including invocations abandoned by the SDK. Cancellation
 signals and joins them, then kills remaining session-UID processes before

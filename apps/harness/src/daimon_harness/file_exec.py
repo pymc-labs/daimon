@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import json
 import os
 import resource
@@ -17,6 +18,18 @@ SEARCH_TIMEOUT = 30
 TEXT_LIMIT = 100_000
 IMAGE_LIMIT = 5 * 1024 * 1024
 GLOB_LIMIT = 1000
+# What the model reads when an operation fails: fixed text, never a path or file content.
+FAILED = "File operation refused or failed"
+REASONS = {
+    errno.ENOENT: "no such file or directory",
+    errno.ENOTDIR: "a part of the path is not a directory",
+    errno.EISDIR: "the path is a directory",
+    errno.ELOOP: "symbolic links are not followed",
+    errno.EACCES: "permission denied",
+    errno.EPERM: "permission denied",
+    errno.EFBIG: "the file is too large",
+    errno.ENOSPC: "the workspace is full",
+}
 IMAGE_TYPES = (
     (b"\x89PNG\r\n\x1a\n", "image/png"),
     (b"\xff\xd8\xff", "image/jpeg"),
@@ -25,9 +38,24 @@ IMAGE_TYPES = (
 )
 
 
+class Refused(ValueError):
+    """A refusal whose fixed text the model reads."""
+
+
+def reason(error: Exception) -> str:
+    """The text the model reads for `error`; one with no fixed text gets `FAILED`."""
+    if isinstance(error, Refused):
+        return str(error)
+    if isinstance(error, UnicodeDecodeError):
+        return "the file is not UTF-8 text"
+    if isinstance(error, OSError) and error.errno in REASONS:
+        return REASONS[error.errno]
+    return FAILED
+
+
 def open_parent(root: Path, parts: tuple[str, ...], *, create: bool) -> tuple[int, str]:
     if not parts or any(part in {"", ".", ".."} for part in parts):
-        raise ValueError("invalid file path")
+        raise Refused("invalid file path")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     descriptor = os.open(root, flags)
     try:
@@ -57,7 +85,7 @@ def confined(home: Path, operation: str, path: str) -> tuple[Path, Path]:
     roots = (work, home / "skills") if operation == "read" or operation in SEARCHES else (work,)
     root = next((root for root in roots if target.is_relative_to(root)), None)
     if root is None:
-        raise ValueError("path is outside workspace and skills")
+        raise Refused("path is outside workspace and skills")
     return target, root
 
 
@@ -77,7 +105,7 @@ def search(
         parent, name = open_parent(root, parts, create=False)
         try:
             if stat.S_ISLNK(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode):
-                raise ValueError("search path must not be a symlink")
+                raise Refused("search path must not be a symlink")
         finally:
             os.close(parent)
     else:
@@ -108,7 +136,7 @@ def search(
         if capped:
             process.kill()
         elif process.wait() not in (0, 1):
-            raise ValueError("search failed")
+            raise Refused("search failed")
     text = data.decode(errors="replace")
     if operation == "glob":
         lines = sorted(text.splitlines()[: -1 if capped else None])
@@ -146,33 +174,42 @@ def operate(
         descriptor = os.open(name, flags, 0o600, dir_fd=parent)
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
-            raise ValueError("file tools require a regular file")
+            raise Refused("file tools require a regular file")
         if operation != "read":
             os.fchown(descriptor, os.geteuid(), os.getegid())
         media = image_type(os.pread(descriptor, 12, 0)) if operation == "read" else None
         if media:
             if info.st_size > IMAGE_LIMIT:
-                raise ValueError("image exceeds 5 MiB")
+                raise Refused("image exceeds 5 MiB")
             with os.fdopen(descriptor, "rb") as image:
                 descriptor = -1
                 data = image.read(IMAGE_LIMIT + 1)
             if len(data) > IMAGE_LIMIT:
-                raise ValueError("image exceeds 5 MiB")
+                raise Refused("image exceeds 5 MiB")
             marker = f"[image {media} {len(data)}]"
             return {"output": marker, "images": [[media, base64.b64encode(data).decode()]]}
         with os.fdopen(descriptor, "r" if operation == "read" else "r+", encoding="utf-8") as file:
             descriptor = -1
             if operation == "read":
-                return {"output": file.read(TEXT_LIMIT)}
+                text = file.read(TEXT_LIMIT + 1)
+                if len(text) > TEXT_LIMIT:
+                    cut = f"[truncated at {TEXT_LIMIT} characters; read the rest with grep or bash]"
+                    text = f"{text[:TEXT_LIMIT]}\n{cut}"
+                return {"output": text}
             if operation == "edit":
                 if info.st_size > 1_048_576:
-                    raise ValueError("edit file exceeds 1 MiB")
+                    raise Refused("edit file exceeds 1 MiB")
                 original = file.read(1_048_577)
-                if not old or original.count(old) != 1:
-                    raise ValueError("old text must occur exactly once")
+                found = original.count(old) if old else 0
+                if found != 1:
+                    raise Refused(
+                        f"old text occurs {found} times; include more of the text around it"
+                        if found
+                        else "old text not found; read the file and copy the text exactly"
+                    )
                 content = original.replace(old, new, 1)
             elif operation != "write":
-                raise ValueError("unknown file operation")
+                raise Refused("unknown file operation")
             file.seek(0)
             file.write(content)
             file.truncate()
@@ -197,9 +234,9 @@ def main() -> None:
         limit(resource.RLIMIT_CPU, SEARCH_TIMEOUT if searching else 3)
         limit(resource.RLIMIT_NOFILE, 256 if searching else 64)
         print(json.dumps(operate(Path(sys.argv[1]), **payload)))
-    except Exception:
-        # Paths and file contents can carry secrets; callers need only a safe failure.
-        print(json.dumps({"error": "File operation refused or failed"}))
+    except Exception as error:
+        # Paths and file contents can carry secrets: the model reads a fixed reason only.
+        print(json.dumps({"error": reason(error)}))
         sys.exit(1)
 
 

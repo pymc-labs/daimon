@@ -517,3 +517,15 @@ async def test_real_pi_gives_the_model_a_message_that_names_the_bridge_command(
     assert of(events, "turn_ended") == [{"outcome": "completed"}], "the turn completes"
     (request,) = server.requests
     assert text in json.dumps(request.body), "the model reads the member's text"
+
+
+async def test_real_pi_gives_the_model_a_failed_call_and_its_reason(tmp_path, monkeypatch):
+    binary = real_binary()
+    async with pi_loop(tmp_path, monkeypatch, binary=binary) as (client, server, _):
+        edit = {"path": "a.txt", "old": "x", "new": "y"}
+        server.script([call_tool("edit", edit), say("No such file")])
+        events = stream_events(await client.post("/v0/turns", json=pi_turn("edit a.txt")))
+    assert of(events, "turn_ended") == [{"outcome": "completed"}], "a failed call is a result"
+    (result,) = of(events, "tool_result")
+    assert result["is_error"] is True, "and it reads as failed"
+    assert "no such file or directory" in json.dumps(server.requests[1].body), "with why"
