@@ -2119,3 +2119,20 @@ async def test_republished_usage_is_idempotent_only_for_identical_model_and_toke
             page = await driver.events.list(SCOPE, session.ref, page=PageRequest())
             assert sum(event.type == "usage.observed" for event in page.data) == 1
             assert page.data[-1].type == "session.turn_ended"
+
+
+async def test_the_gateway_record_replaces_the_estimate_of_its_request():
+    fake = Harness("running")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+        driver, session = await setup(client, fake)
+        await driver.events.send(SCOPE, session.ref, [MESSAGE], key="paid")
+        await driver.events.reconcile(SCOPE, session.ref)
+        data = next(event["data"] for event in fake.events if event["type"] == "usage")
+        stopped = data | {"request_id": "stopped", "generation_id": "gen-1"}
+        fake.emit("usage", stopped | {"output_tokens": 0, "reasoning_tokens": 0, "estimated": True})
+        fake.emit("usage", stopped)
+        fake.finish("interrupted")
+        assert (await driver.events.reconcile(SCOPE, session.ref)).state == "idle"
+        page = await driver.events.list(SCOPE, session.ref, page=PageRequest())
+        observed = [event.payload for event in page.data if event.type == "usage.observed"]
+        assert [each["revision"] for each in observed[-2:]] == [2, 3]

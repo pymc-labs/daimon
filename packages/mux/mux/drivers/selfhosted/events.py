@@ -242,7 +242,13 @@ class SelfHostedEvents:
             observation = usage(raw, ref)
             observed = self._observed.setdefault(ref, {})
             prior = observed.get(observation.id)
-            if raw.type == "usage" and prior is not None and prior.completeness == "measured":
+            settles = prior is not None and prior.estimated and not observation.estimated
+            if (
+                raw.type == "usage"
+                and prior is not None
+                and prior.completeness == "measured"
+                and not settles  # the gateway's record replaces the harness's estimate
+            ):
                 same = {"observed_at", "native_meter"}
                 if prior.model_dump(exclude=same) != observation.model_dump(exclude=same):
                     raise ProviderError("upstream", retryable=False, native_code="duplicate_usage")
