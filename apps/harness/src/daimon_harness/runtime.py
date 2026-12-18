@@ -25,6 +25,7 @@ from mux.drivers.selfhosted.wire import (
     ActionRequest,
     EventType,
     InlineSkill,
+    Limits,
     Part,
     TurnRequest,
 )
@@ -37,6 +38,7 @@ from .isolation import can_switch_uid, tool_identity
 from .journal import Parked, identifier
 
 CLEANUP_WAIT_TIMEOUT = 2.0
+COMMAND_S = 300  # how long one command may run when the turn does not say
 VERIFY_WAIT_TIMEOUT = 9.0
 _uid_locks: dict[int, threading.Lock] = {}
 _uid_locks_guard = threading.Lock()
@@ -44,6 +46,15 @@ _uid_locks_guard = threading.Lock()
 Emit = Callable[[EventType, dict[str, JsonValue]], Awaitable[None]]
 # The thread an event belongs to; None is the main thread. The supervisor's sink reads it.
 current_thread: ContextVar[str | None] = ContextVar("current_thread", default=None)
+
+
+def command_limits(limits: Limits, cpus: int) -> tuple[float, int]:
+    """One command's wall-clock seconds and each of its processes' CPU seconds.
+
+    A process busy on every CPU for the whole time still reaches the wall-clock stop first:
+    the CPU limit adds a second for its start."""
+    seconds = min(limits.command_s or COMMAND_S, limits.deadline_s)
+    return seconds, (math.ceil(seconds) + 1) * cpus
 
 
 async def discard_event(kind: EventType, data: dict[str, JsonValue]) -> None:
@@ -321,12 +332,13 @@ class TurnContext:
 
     async def bash(self, command: str) -> str:
         uid, gid, groups = tool_identity(self.home, self.tool_uid)
+        seconds, cpu = command_limits(self.request.limits, os.cpu_count() or 1)
         spawn = asyncio.create_task(
             asyncio.create_subprocess_exec(
                 sys.executable,
                 "-I",
                 str(Path(__file__).with_name("sandbox_exec.py")),
-                str(max(1, min(300, math.ceil(self.request.limits.deadline_s)))),
+                str(cpu),
                 str(4 * 1024 * 1024 * 1024),
                 "1024" if uid is not None else "16384",
                 command,
@@ -400,7 +412,7 @@ class TurnContext:
             process = child
             self.process_groups.add(child.pid)
             reader = asyncio.create_task(drain())
-            async with asyncio.timeout(min(300, self.request.limits.deadline_s)):
+            async with asyncio.timeout(seconds):
                 # Process.wait() can also wait for inherited stdout pipes. The
                 # return code is set at SIGCHLD independently of pipe closure.
                 while child.returncode is None:

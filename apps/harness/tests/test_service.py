@@ -485,6 +485,7 @@ def test_capabilities_are_decided_per_loop_and_registry() -> None:
     only_openrouter = ProviderRegistry({"openrouter": openrouter()}, None)
     base = {"file_parts", "keys_file", "open_events", "repositories", "search_tools"}
     pi = base | {
+        "command_limit",
         "cost_limit",
         "effort",
         "routing",

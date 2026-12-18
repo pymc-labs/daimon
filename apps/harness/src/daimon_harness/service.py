@@ -141,7 +141,15 @@ def capabilities(loop: str, registry: ProviderRegistry) -> frozenset[str]:
     named for a loop only once it works there."""
     names = set(CAPABILITIES)
     if loop == "pi":
-        names |= {"cost_limit", "effort", "routing", "steer", "web_search", "workers"}
+        names |= {
+            "command_limit",
+            "cost_limit",
+            "effort",
+            "routing",
+            "steer",
+            "web_search",
+            "workers",
+        }
     if served_registry(loop, registry).providers:
         # `/v0/complete` calls the relay directly, whatever the loop.
         names |= {"providers", "complete"}

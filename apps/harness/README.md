@@ -88,9 +88,10 @@ session's `work` and `tmp` directories are writable under
 the harness HOME; the journal is private and skills are read-only to tools.
 Children receive only PATH, HOME (workspace), TMPDIR (private session scratch),
 LANG and PYTHONUSERBASE under work.
-They have CPU (up to the turn deadline, capped at 300 seconds), 4 GiB address
+Each command stops at the turn's `limits.command_s` (300 seconds unset), never
+past its deadline; its CPU limit never stops it first. Tools also have 4 GiB address
 space, 1024 processes, 256 open files and 256 MiB output-file limits; core dumps
-are disabled. Each command has a wall timeout (the turn deadline, capped at 300 seconds). Output
+are disabled. Output
 is bounded to 256 KiB with a truncation marker. Every command exit kills its process
 group, and turn cleanup kills any remaining processes of that session UID.
 
@@ -577,7 +578,7 @@ other version.
 `HARNESS_LOOP=pi` runs each turn in one pi process with no key and no tools of
 its own: its model requests go through the metering relay, and its tool calls
 come back to the harness gate. It serves every configured provider, with
-effort, routing presets and web search; the other loops reach the Azure
+effort, routing presets, web search and the command limit; the other loops reach the Azure
 provider only. `service.capabilities` decides what each loop lists.
 
 The Codex provider uses the Responses wire API through an authenticated

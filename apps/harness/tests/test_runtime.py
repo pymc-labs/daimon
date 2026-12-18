@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 from daimon_harness.errors import HarnessError
-from daimon_harness.runtime import TurnContext, discard_event
-from mux.drivers.selfhosted.wire import InlineSkill, TurnRequest
+from daimon_harness.runtime import TurnContext, command_limits, discard_event
+from mux.drivers.selfhosted.wire import InlineSkill, Limits, TurnRequest
 from pydantic import JsonValue
 
 from .conftest import turn
@@ -292,6 +292,60 @@ async def test_shell_deadline_and_success_reap_background_jobs(tmp_path: Path) -
             if state == "Z":
                 break
             await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize(
+    ("command_s", "deadline_s", "cpus", "expected"),
+    [
+        (None, 3600, 1, (300, 301)),  # unset: 300 seconds, as before
+        (None, 120, 4, (120, 484)),
+        (4200, 4500, 2, (4200, 8402)),
+        (4200, 600, 1, (600, 601)),  # never past the turn's deadline
+        (0.5, 60, 8, (0.5, 16)),
+    ],
+)
+def test_command_limits_stop_by_the_clock_before_the_cpu_limit(
+    command_s: float | None, deadline_s: float, cpus: int, expected: tuple[float, int]
+) -> None:
+    limits = Limits(max_tool_calls=1, deadline_s=deadline_s, command_s=command_s)
+    seconds, cpu = command_limits(limits, cpus)
+    assert (seconds, cpu) == expected
+    assert cpu > seconds * cpus, "a command busy on every CPU reaches the clock first"
+
+
+async def gone(pid: int) -> bool:
+    """Whether a process ended (a zombie waiting for its reaper counts) within a moment."""
+    async with asyncio.timeout(3):
+        while True:
+            try:
+                if Path(f"/proc/{pid}/stat").read_text().split()[2] == "Z":
+                    return True
+            except (FileNotFoundError, ProcessLookupError):
+                return True
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("stop", ["command limit", "turn deadline", "cancel"])
+async def test_a_stopped_command_leaves_no_process(tmp_path: Path, stop: str) -> None:
+    runtime = context(tmp_path)
+    runtime.request.limits.command_s = 1 if stop == "command limit" else 60
+    runtime.request.limits.deadline_s = 1 if stop == "turn deadline" else 60
+    pid_file = runtime.work / "background.pid"
+    # Busy on one CPU with a child in the background: the clock, not the CPU limit, stops it.
+    task = asyncio.create_task(
+        runtime.bash("sleep 60 & echo $! > background.pid; while :; do :; done")
+    )
+    async with asyncio.timeout(3):
+        while not pid_file.exists() or not pid_file.read_text().strip():
+            await asyncio.sleep(0.01)
+    if stop == "cancel":
+        task.cancel()
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(asyncio.CancelledError if stop == "cancel" else TimeoutError):
+        await asyncio.wait_for(task, 5)
+    assert asyncio.get_running_loop().time() - started < 3
+    assert await gone(int(pid_file.read_text()))
+    assert not runtime.process_groups
 
 
 async def test_denied_tools_are_hidden_and_refused_with_exact_precedence(tmp_path: Path) -> None:
