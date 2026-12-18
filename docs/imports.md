@@ -57,7 +57,7 @@ A callback watch keeps its original expiry. If it has no expiry, or its expiry e
 
 Timers are held until `go-live`. It schedules each timer that is more than one minute away; an already-due timer is skipped. Timers marked paused stay paused. A timer that cannot be scheduled is listed for a later rerun. Private-message reminders fire in that person's private messages, thread reminders in their thread, and channel reminders in their channel. A channel reminder runs unattended as its owner and is sent only if the agent can still post there and the owner can still read it.
 
-Private-message and plain-channel reminders run on Managed Agents, Gemini and self-hosted agents, but not on OpenAI, whose shell cannot be left out of an unattended turn. A channel's backend setting takes precedence over the agent's setting. If a timer's backend cannot run the reminder, `go-live` leaves it held and reports `not_scheduled`.
+Private-message and plain-channel reminders run on any agent except OpenAI's, whose shell is always on. A channel's own backend wins over the agent's. `go-live` leaves a reminder its backend cannot run held, as `not_scheduled`.
 
 The import checks channel IDs, the number of pending timers an owner may hold, and note and instruction length. It prints counts by outcome. A settled timer keeps no text. A privacy purge removes a person's held rows, so importing the same files again restores them.
 
