@@ -625,19 +625,30 @@ async def test_a_turn_reads_a_converted_records_skills_from_its_catalog_copy(
 
 
 @pytest.mark.parametrize("status", ["pending", "approved", "claimed"])
-async def test_conversion_waits_for_an_open_signed_approval(
+@pytest.mark.parametrize("to_anthropic", [False, True])
+async def test_conversion_refuses_and_asks_to_retry_with_an_open_signed_approval(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
     status: str,
+    to_anthropic: bool,
 ) -> None:
     tenant = await make_tenant(db_session)
     principal = await make_platform_principal(
         db_session, tenant=tenant, platform="discord", external_id="requester"
     )
     source = ma_agent(id="agent_ma1", name="analyst", tenant_id=tenant.id, system="Analyse.")
+    agent_id = source.id
+    if to_anthropic:
+        await db_session.commit()
+        agent = await SelfHostedAgents(db_session_factory).create(
+            owned_scope(tenant.id, None),
+            agent_spec("analyst"),
+            key="approval-test",
+        )
+        agent_id = agent.ref.id
     record = proof_values(tenant.id, principal.account_id, principal.id)
     record.update(
-        status=status, agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=source.id)
+        status=status, agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=agent_id)
     )
     if status != "pending":
         record.update(
@@ -650,14 +661,25 @@ async def test_conversion_waits_for_an_open_signed_approval(
     router = MARouter()
     router.add_agent_list(source)
 
-    with pytest.raises(UserFacingError, match="still working"):
-        await convert_agent_to_daimon(
-            build_fake_anthropic(router.dispatch),
-            db_session_factory,
-            tenant_id=tenant.id,
-            name="analyst",
-            subject=Subject(is_admin=True),
-        )
+    client = build_fake_anthropic(router.dispatch)
+    with pytest.raises(UserFacingError, match="still working.*Try again"):
+        if to_anthropic:
+            await convert_agent_to_anthropic(
+                client,
+                db_session_factory,
+                tenant_id=tenant.id,
+                name="analyst",
+                subject=Subject(is_admin=True),
+                public_url=None,
+            )
+        else:
+            await convert_agent_to_daimon(
+                client,
+                db_session_factory,
+                tenant_id=tenant.id,
+                name="analyst",
+                subject=Subject(is_admin=True),
+            )
     assert (
         await db_session.scalar(select(WriteProof.status).where(WriteProof.id == record["id"]))
         == status
