@@ -444,6 +444,7 @@ async def test_models_unavailable_when_nothing_was_ever_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setenv("HARNESS_LOOP", "pi")
     async with serve_harness(tmp_path, FakeModelAdapter(), models_client(failing=True)) as (
         client,
         _,
