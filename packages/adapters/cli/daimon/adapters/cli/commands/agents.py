@@ -1381,7 +1381,9 @@ async def agents_archive(
 def agents_convert_command(
     ctx: typer.Context,
     name: str,
-    to: Annotated[str | None, typer.Option("--to", help="anthropic, openai, gemini or selfhosted.")] = None,
+    to: Annotated[
+        str | None, typer.Option("--to", help="anthropic, openai, gemini or selfhosted.")
+    ] = None,
     yes: Annotated[bool, YES_OPTION] = False,
 ) -> None:
     settings = load_settings()
