@@ -540,7 +540,7 @@ async def test_a_hand_over_click_by_an_admin_is_audited(
 
 
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
-@pytest.mark.parametrize("agent_id", ["sh_agent_test", "agt_old_button"])
+@pytest.mark.parametrize("agent_id", ["sh_agent_test"])
 async def test_selfhosted_handover_click_refuses_before_anthropic(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
@@ -578,9 +578,61 @@ async def test_selfhosted_handover_click_refuses_before_anthropic(
         now=_NOW,
     )
     assert not result.switched
-    # A missing Daimon agent is gone; an Anthropic agent can't answer here.
-    reason = "no longer available" if agent_id.startswith("sh_agent_") else "self-hosted"
-    assert reason in result.text and "Nothing was changed" in result.text
+    # A missing Daimon agent is gone, read with no Anthropic call.
+    assert "no longer available" in result.text and "Nothing was changed" in result.text
+
+
+@pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
+@pytest.mark.parametrize("keyed", [True, False], ids=["anthropic-key", "no-key"])
+async def test_selfhosted_handover_to_a_claude_agent_reads_it_where_claude_is_available(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    platform: str,
+    keyed: bool,
+) -> None:
+    """From a self-hosted conversation a Claude agent is read on Anthropic and takes the
+    thread; with no Anthropic key it is refused, and Anthropic is never called."""
+    import httpx
+    from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+    from daimon.core.channel_backend import channel_ref, set_channel_backend
+    from mux.contracts.config import BackendConfig
+
+    tenant = await make_tenant(db_session, platform=platform)
+    await set_channel_backend(
+        db_session,
+        channel_ref(tenant.id, platform, "channel"),
+        BackendConfig(backend="selfhosted", profile="selfhosted.loop", model="gpt-6-luna"),
+    )
+    await db_session.commit()
+    router = MARouter()
+    router.add_agent(ma_agent(id="agt_old_button", name="research-bot", tenant_id=tenant.id))
+    calls: list[str] = []
+
+    def dispatch(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return router.dispatch(request)
+
+    client = build_fake_anthropic(dispatch)
+    result = await switch_thread_on_request(
+        client if keyed else client.with_options(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER),
+        db_session_factory,
+        tenant_id=tenant.id,
+        platform=platform,
+        parent_channel_id="channel",
+        thread_id="thread",
+        ma_agent_id="agt_old_button",
+        caller=AdminCaller(platform_user_id="user", is_server_admin=True),
+        default=_DEFAULT,
+        channel="this channel",
+        now=_NOW,
+    )
+    if keyed:
+        assert result.switched, result.text
+        assert calls == ["/v1/agents/agt_old_button"]
+    else:
+        assert not result.switched
+        assert "no longer available" in result.text and "Nothing was changed" in result.text
+        assert calls == [], "with no Anthropic key the hand-over never calls Anthropic"
 
 
 @pytest.mark.parametrize("seed", [None, "yes", " research-bot ", "x" * 600])
