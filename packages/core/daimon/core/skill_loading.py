@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Final
 import anthropic
 import jwt
 import structlog
-from daimon.core.features.registry import DYNAMIC
+from daimon.core.features.registry import DYNAMIC, TEMPLATE_SKILL_KEYS
 from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import download_skill_version, list_skill_versions
@@ -161,10 +161,10 @@ its identity values, its loadable skills, and "1" where its sandbox can fetch th
 def loader_refs(
     identity: SessionIdentity, loadable: Sequence[MaSkill], *, downloads: bool
 ) -> dict[str, str]:
-    """A provider conversation's `native_refs` for the loader: its identity values when one
-    is off its default or it has skills to load, so one that records none started with every
-    value at its default (`recorded_identity`)."""
-    stored = identity.stored()
+    """A provider conversation's `native_refs` for the loader: the values it reads
+    (`TEMPLATE_SKILL_KEYS`) when one is off its default or it has skills to load, so one
+    that records none started with each at its default (`recorded_identity`)."""
+    stored = [pair for pair in identity.stored() if pair[0] in TEMPLATE_SKILL_KEYS]
     refs = {IDENTITY_REF: json.dumps(stored)} if stored or loadable else {}
     if not loadable:
         return refs

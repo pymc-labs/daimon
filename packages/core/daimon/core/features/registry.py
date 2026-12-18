@@ -1983,11 +1983,14 @@ FEATURE_KEYS: Final[tuple[str, ...]] = tuple(FEATURES)
 DYNAMIC_KEYS: Final[tuple[str, ...]] = tuple(k for k, s in FEATURES.items() if DYNAMIC in s.values)
 
 
+TEMPLATE_SKILL_KEYS: Final = frozenset({"channel_skills"})
+"""The skill features a Gemini or OpenAI conversation reads: its agent's own skills are
+fixed On there, and the platform's are Claude's only."""
+
 _LOADS_SKILLS: Final[Mapping[str, frozenset[str] | None]] = {
     _ANTHROPIC: None,
-    # A template's skills: its agent's own are fixed On, the platform's are Claude's only.
-    _GEMINI: frozenset({"channel_skills"}),
-    _OPENAI: frozenset({"channel_skills"}),
+    _GEMINI: TEMPLATE_SKILL_KEYS,
+    _OPENAI: TEMPLATE_SKILL_KEYS,
 }
 """The backends whose conversations can load skills, and for which skill features (None:
 every one)."""

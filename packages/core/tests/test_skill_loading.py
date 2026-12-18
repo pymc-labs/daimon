@@ -181,3 +181,5 @@ def test_a_provider_conversation_records_values_off_their_default_and_reads_none
     off = SessionIdentity({"channel_skills": "off"})
     refs = skill_loading.loader_refs(off, (), downloads=False)
     assert skill_loading.recorded_identity(refs) == (("channel_skills", "off"),), "kept Off"
+    unread = SessionIdentity({"platform_skills": "off", "platform_prompt": "off"})
+    assert skill_loading.loader_refs(unread, (), downloads=False) == {}, "only what it reads"
