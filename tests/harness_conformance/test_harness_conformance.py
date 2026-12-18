@@ -31,6 +31,19 @@ PI_STYLES = {
     "messages": ("anthropic_messages", "/v1/messages"),
 }
 LOOPS = ["agents_sdk", "codex", *(f"pi:{style}" for style in PI_STYLES)]
+# What every loop must list, and pi besides. A case gated on these alone must pass: a skip
+# fails, so a loop that stops listing one of them turns the suite red. `isolation` may
+# skip anywhere: it needs one tool identity per session, which this target does not run.
+LISTED = {"command_limit", "file_parts", "keys_file", "open_events", "repositories", "search_tools"}
+PI_LISTED = LISTED | {
+    "complete",
+    "cost_limit",
+    "effort",
+    "providers",
+    "steer",
+    "web_search",
+    "workers",
+}
 # How each loop names tools to the model. Codex exposes every harness tool as `harness_<name>`.
 MODEL_NAMES: dict[str, dict[str, Callable[..., str]]] = {
     "agents_sdk": {},
@@ -242,9 +255,11 @@ async def target(
 
 
 @pytest.mark.parametrize("case", [case.name for case in CASES])
-async def test_case(case: str, target: HarnessTarget) -> None:
+async def test_case(case: str, loop: str, target: HarnessTarget) -> None:
     [result] = await run_conformance(target, only=[case])
     print(f"{result.status.upper()} {result.name} {result.detail}")
-    if result.status == "skip":
+    needs = {need for listed in CASES if listed.name == case for need in listed.needs}
+    must_list = PI_LISTED if loop.startswith("pi:") else LISTED
+    if result.status == "skip" and (case == "isolation" or not needs <= must_list):
         pytest.skip(result.detail)
     assert result.status == "pass", result.detail
