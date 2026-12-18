@@ -784,7 +784,7 @@ async def test_locked_lease_expires_before_mutation(case: Case, expires: str) ->
 async def test_invalid_or_unknown_proof_check_cannot_consume(case: Case) -> None:
     row = await case.answered()
     arrival = replace(case.claim(), compare=only(LIVE, {}))
-    assert (await case.commit(arrival, seconds=4)).outcome is proofs.Outcome.UNCHANGED
+    assert (await case.commit(arrival, seconds=4)).outcome is proofs.Outcome.PROOF_UNVERIFIED
     assert await case.rows() == {row.id: row}
 
 

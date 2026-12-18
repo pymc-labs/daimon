@@ -115,7 +115,7 @@ _EXPIRED = (Outcome.EXPIRED, True, "expired")
             "claim",
             (
                 (Outcome.CLAIMED, True, "claimed"),
-                (Outcome.UNCHANGED, False, "approved"),
+                (Outcome.PROOF_UNVERIFIED, False, "approved"),
                 (Outcome.UNCHANGED, False, "retired"),
                 *(_REFUSED_RETIRED,) * 6,
                 (Outcome.REFUSED, False, "approved"),

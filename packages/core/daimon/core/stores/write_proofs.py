@@ -229,6 +229,7 @@ class Outcome(StrEnum):
     DISABLE = "disable"
     ANSWERED = "answered"
     UNCHANGED = "unchanged"
+    PROOF_UNVERIFIED = "proof_unverified"
     CLAIMED = "claimed"
     WAIT = "wait"
     EXPIRED = "expired"
@@ -833,19 +834,18 @@ async def _claim(session: AsyncSession, event: Claim, facts: _Facts) -> Result:
     authority = _authority_at(facts.authority.execution, subject.evidence, facts.now)
     # Refresh exact candidates before using the repeat group's ordered state.
     eligible: list[WriteProofRow] = []
+    proof_unverified = False
     for index, row in enumerate(group):
         if row.status not in _UNUSED or _subject(row) != subject:
             continue
         combined = facts.target_authority(row)
         row, ended = await _refresh_unused(session, facts, row, combined)
         group[index] = row
-        if (
-            ended is None
-            and isinstance(combined, Live)
-            and row.status == "approved"
-            and row.card.posted
-        ):
-            eligible.append(row)
+        if ended is None and row.status == "approved" and row.card.posted:
+            if isinstance(combined, Live):
+                eligible.append(row)
+            elif combined == Unavailable.UNKNOWN:
+                proof_unverified = True
 
     if not isinstance(authority, Live):
         return Result(Outcome.REFUSED)
@@ -865,8 +865,7 @@ async def _claim(session: AsyncSession, event: Claim, facts: _Facts) -> Result:
                 session, chosen, status="claimed", claimed_at=_transition_time(facts.now, chosen)
             ),
         )
-    # No eligible exact candidate.
-    return Result(Outcome.UNCHANGED)
+    return Result(Outcome.PROOF_UNVERIFIED if proof_unverified else Outcome.UNCHANGED)
 
 
 async def _settle(
