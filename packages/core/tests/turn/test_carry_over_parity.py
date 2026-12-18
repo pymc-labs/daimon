@@ -30,7 +30,7 @@ from daimon.core.turn.runtimes import hosted_backend
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
 from mux.contracts.ids import ResourceRef
 from mux.contracts.resources import ProviderBinding, ResourceBinding
-from mux.profiles import MANAGED_AGENTS, backend_selection
+from mux.profiles import MANAGED_AGENTS, backend_selection, open_models
 from mux.state.memory import MemoryStateStore
 from mux.state.store import RELEASED_REF, released_successor
 
@@ -55,8 +55,10 @@ def _provider(profile: str) -> str:
 
 def _revision(profile: str, local: int) -> ConfigRevision:
     backend = _provider(profile)
+    # An open backend (self-hosted) has no default model: the harness's catalog names it.
+    model = "gpt-6-luna" if open_models(backend) else backend_selection(backend).model  # pyright: ignore[reportArgumentType]
     resolved = resolve_default(
-        BackendConfig(backend=backend, profile=profile, model=backend_selection(backend).model)  # pyright: ignore[reportArgumentType]
+        BackendConfig(backend=backend, profile=profile, model=model)  # pyright: ignore[reportArgumentType]
     )
     return ConfigRevision.create(THREAD.channel, local, resolved)
 
