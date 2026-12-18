@@ -16,7 +16,7 @@ from functools import partial
 
 import pytest
 import pytest_asyncio
-from daimon.core.access_policy import TenantAccessPolicy
+from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.authz import (
     Action,
     AgentReach,
@@ -707,6 +707,44 @@ def test_a_person_may_hand_this_thread_to_an_agent_they_own() -> None:
     # Owning an agent never lifts a channel's own rules.
     pinned_elsewhere = TenantAccessPolicy(agent_channel_pins={"research-bot": ("C9",)})
     assert _hand_off(pinned_elsewhere, reach=mine) == "runs_elsewhere"
+
+
+def test_an_agent_may_ask_only_an_agent_the_person_may_bring_here() -> None:
+    """`ASK_AGENT` is `RUN_AGENT` plus a hand-off's scoping: the same three ways in."""
+    member, admin, mine = (
+        Subject(platform_user_id="U1"),
+        Subject(is_admin=True),
+        AgentReach(owned=True),
+    )
+
+    def ask(
+        policy: TenantAccessPolicy,
+        subject: Subject = member,
+        reach: AgentReach = _THEIRS,
+        answers_here: bool = False,
+    ) -> str | None:
+        decision = authorize(
+            policy,
+            subject=subject,
+            action=Action.ASK_AGENT,
+            agent=AgentRef.of("research-bot"),
+            place=_THREAD,
+            answers_here=answers_here,
+            reach=reach,
+        )
+        return None if decision.allowed else decision.reason
+
+    open_policy = TenantAccessPolicy()
+    assert ask(open_policy) == "admin_required", "another person's agent routed nowhere"
+    assert ask(open_policy, answers_here=True) is None, "the channel's own agent"
+    assert ask(open_policy, reach=mine) is None, "the person's own agent"
+    assert ask(open_policy, subject=admin) is None, "an admin"
+    elsewhere = TenantAccessPolicy(agent_rules={"research-bot": AgentRule(runs_in=("C9",))})
+    assert [ask(elsewhere), ask(elsewhere, reach=mine), ask(elsewhere, subject=admin)] == [
+        "runs_elsewhere"
+    ] * 3, "an agent kept to another channel, even the person's own or for an admin"
+    gated = TenantAccessPolicy(agent_rules={"research-bot": AgentRule(invoker_role_ids=("1",))})
+    assert ask(gated, answers_here=True) == "invoker_not_allowed", "a role-gated agent"
 
 
 async def _owned_copy(session: AsyncSession, tenant: TenantRow, owner: uuid.UUID) -> None:
