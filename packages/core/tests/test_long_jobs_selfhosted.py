@@ -94,6 +94,7 @@ async def _nothing():
 def _port(worker: Any) -> mod.SelfHostedLongJobPort:
     port = mod.SelfHostedLongJobPort(AsyncMock(), SETTINGS, http=AsyncMock(), poll_s=0)
     port._worker = AsyncMock(return_value=worker)  # pyright: ignore[reportPrivateUsage]
+    port.over_limit = AsyncMock(return_value=False)
     return port
 
 
@@ -148,6 +149,24 @@ async def test_each_request_is_billed_once_to_the_jobs_owner(
     billed = record.await_args.kwargs
     assert (billed["tenant_id"], billed["platform_user_id"]) == (job.tenant_id, "user")
     assert billed["admission_key"] == admit.await_args.kwargs["admission_key"]
+
+
+async def test_a_job_whose_billed_cost_passes_its_limit_stops_at_the_next_poll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The harness's limit is model cost alone; infrastructure and markup are billed on top,
+    so the job checks its billed cost each poll and stops itself past the limit."""
+    events = SimpleNamespace(
+        replay=AsyncMock(return_value=((), True)), observations=lambda _ref: ()
+    )
+    worker = SimpleNamespace(driver=SimpleNamespace(events=events), tariff=None, scope="scope",
+                             session="session")  # fmt: skip
+    port = _port(worker)
+    port.over_limit = AsyncMock(side_effect=[False, True])
+    port.interrupt = AsyncMock()
+    with pytest.raises(WorkerBudgetReached):
+        await port.drive(make_job(), resume=True, send_guard=_nothing)
+    port.interrupt.assert_awaited_once()
 
 
 class _Driver:

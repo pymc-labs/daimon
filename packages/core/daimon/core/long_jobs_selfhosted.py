@@ -37,6 +37,7 @@ from daimon.core.selfhosted_usage import (
     record_selfhosted_usage,
 )
 from daimon.core.session_ports_compat import session_scope
+from daimon.core.stores import long_jobs as jobs_store
 from daimon.core.stores import mux_state, selfhosted_catalog
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from daimon.core.turn.errors import AdmissionDenied
@@ -199,8 +200,15 @@ class SelfHostedLongJobPort:
         self.poll_s, self.clock = poll_s, clock
 
     def limit_usd(self, job: LongJob) -> Decimal:
+        """The harness's own limit, in model cost: `over_limit` adds infrastructure and markup."""
         limit = min(job.max_usd, self.settings.long_jobs.max_usd)
         return limit / max(self.settings.billing.markup, Decimal(1))
+
+    async def over_limit(self, job: LongJob) -> bool:
+        """Whether the job's billed cost, infrastructure and markup included, passed its limit."""
+        async with self.sm() as db:
+            billed = await jobs_store.session_cost(db, job)
+        return billed > min(job.max_usd, self.settings.long_jobs.max_usd)
 
     def scope(self, job: LongJob) -> Scope:
         return session_scope(
@@ -359,6 +367,9 @@ class SelfHostedLongJobPort:
             ended = [e for e in events if e.type == "session.turn_ended"]
             if ended:
                 return _ended(TurnEndedPayload.model_validate(ended[-1].payload))
+            if await self.over_limit(job):  # each poll, as a reply's spend guard does
+                await self.interrupt(job)
+                raise WorkerBudgetReached()
             await asyncio.sleep(self.poll_s)
 
     async def manifest(self, job: LongJob) -> LongJobManifest | None:
