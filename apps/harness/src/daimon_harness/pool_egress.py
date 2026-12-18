@@ -155,7 +155,7 @@ async def _open(
     try:
         addresses = list(await resolve(host, port))
     except (OSError, UnicodeError, ValueError):
-        raise _Refused(502, "name not resolved", destination) from None
+        addresses = []  # refused as a private name is, so neither tells which internal names exist
     if not permitted(host, port, addresses, allow):
         raise _Refused(403, "destination not allowed", destination)
     for address in addresses:

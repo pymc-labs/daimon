@@ -300,3 +300,11 @@ async def test_a_tunnel_quiet_both_ways_is_closed(
     answer = await asyncio.wait_for(reader.read(), 5)
     assert answer.startswith(b"HTTP/1.1 200"), "opened, then closed once idle"
     writer.close()
+
+
+async def test_an_unknown_name_is_refused_as_a_private_one(start: Start) -> None:
+    """The host's DNS may know internal names: no answer tells a container which exist."""
+    egress = await start({"internal.example": [["10.0.0.7"]]})
+    private = await egress.exchange(b"CONNECT internal.example:443 HTTP/1.1\r\n\r\n")
+    unknown = await egress.exchange(b"CONNECT missing.example:443 HTTP/1.1\r\n\r\n")
+    assert private == unknown and private.startswith(b"HTTP/1.1 403")
