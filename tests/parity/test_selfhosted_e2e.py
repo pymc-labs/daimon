@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
+from daimon.core.media.files import WorkspaceFile, kept
+from daimon.core.turn import steering
+from daimon.core.turn.steering import Attached
 from daimon_harness import relay
 from mux.testing.fake_model_server import Usage, say
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from .selfhosted_e2e import ASK, E2E, MARKUP, PROMPT, cost, replying, selfhosted_e2e
+from .selfhosted_e2e import ASK, E2E, MARKUP, PERSON, PROMPT, cost, replying, selfhosted_e2e
 
 
 @pytest.fixture
@@ -106,3 +110,31 @@ async def test_a_call_that_needs_approval_waits_for_the_person(
     assert len(asked) == 1, "the call waited for one decision"
     assert bool(list(e2e.home.rglob("work/a.txt"))) is (answer == "approved")
     assert reply.outcome.state.error is None
+
+
+def steered(e2e: E2E) -> list[str]:
+    return [sent["message"] for sent in e2e.pi.records("command") if sent["type"] == "steer"]
+
+
+@pytest.mark.parametrize("with_file", [False, True])
+async def test_a_message_sent_while_a_reply_runs_reaches_the_loop_once(
+    e2e: E2E, with_file: bool
+) -> None:
+    e2e.pi.script([PROMPT, ASK, {"expect": "steer"}, *replying("Both")[2:]])
+    e2e.gateway.script([say("Working")])
+    notes = WorkspaceFile("notes.txt", 5, kept(b"notes"), "text/plain")
+
+    async def load() -> Attached:
+        return Attached("Also this", files=(notes,))
+
+    running = asyncio.create_task(e2e.reply("Start"))
+    await e2e.gateway.wait_for_requests(1, timeout_s=60)
+    files = load if with_file else None
+    assert await steering.offer(e2e.steering, PERSON, "Also this", "m2", files)
+    assert not await steering.offer(e2e.steering, PERSON, "Also this", "m2")
+    reply = await running
+
+    assert reply.outcome.state.error is None
+    [message] = steered(e2e)
+    assert "Also this" in message
+    assert bool(list(e2e.home.rglob("notes.txt"))) is with_file
