@@ -44,11 +44,12 @@ def reads(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Scope, str, str]]:
     return seen
 
 
-def _app(per_hour: int = 100) -> Starlette:
+def _app(per_hour: int = 100, wait_s: float = 0.01) -> Starlette:
     handler = build_skill_files_route(
         client=MagicMock(spec=AsyncAnthropic),
         secret=_SECRET,
         rate_limiter=RateLimiter(max_requests=per_hour),
+        wait_s=wait_s,
     )
     return Starlette(routes=[Route("/skill-files/{token}", handler)])
 
@@ -117,13 +118,20 @@ async def test_archives_building_at_once_are_capped(monkeypatch: pytest.MonkeyPa
         return _FILES
 
     monkeypatch.setattr(skill_loading, "fetch_skill_files", slow)
-    app = _app()
-    jobs = [asyncio.create_task(_get(_token(), app)) for _ in range(4)]
-    while started < 4:
-        await asyncio.sleep(0)
-    assert (await _get(_token(), app)).status_code == 429, "a fifth waits for none"
-    release.set()
-    assert [(await job).status_code for job in jobs] == [200] * 4
+    app, patient = _app(), _app(wait_s=30)
+    for served in (app, patient):
+        jobs = [asyncio.create_task(_get(_token(), served)) for _ in range(4)]
+        while started < 4:
+            await asyncio.sleep(0)
+        fifth = asyncio.create_task(_get(_token(), served))
+        if served is app:
+            assert (await fifth).status_code == 429, "a fifth is refused once its wait is over"
+        release.set()
+        assert [(await job).status_code for job in (*jobs, fifth)][:4] == [200] * 4
+        if served is patient:
+            assert (await fifth).status_code == 200, "a fifth that waits its turn is served"
+        release.clear()
+        started = 0
 
 
 def _mcp_app(*, jwt_secret: SecretStr | None) -> Starlette:
