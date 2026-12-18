@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -97,7 +98,29 @@ def test_a_listed_search_price_beats_the_provider_default() -> None:
 
     assert astra.price is not None and astra.price.web_search == "0.01"
     assert gemini.price is not None and gemini.price.web_search == "0.014"
-    assert gemini.input == ["file", "image", "text"], "audio and video are not probed on chat"
+    assert gemini.input == ["file", "image", "text", "video"], "audio is not probed on chat"
+
+
+@pytest.mark.parametrize(
+    ("api", "listed"),
+    [
+        ("chat_completions", ["text", "video"]),
+        ("responses", ["text", "audio"]),
+        ("messages", ["text", "audio"]),
+    ],
+)
+def test_only_a_chat_provider_lists_video_which_the_relay_carries(
+    api: str, listed: list[str]
+) -> None:
+    chat = load_registry({"OPENROUTER_API_KEY": "k"}, NOW).providers["openrouter"]
+    defaults = ModelFields(input=["text", "audio", "video"])
+    provider = replace(chat, api=api, defaults=defaults)
+    rows: list[JsonValue] = [
+        {"id": "a/listed", "architecture": {"input_modalities": ["text", "audio", "video"]}},
+        {"id": "a/unlisted"},
+    ]
+    entries = parse_models(provider, {"data": rows}, NOW)
+    assert [entry.input for entry in entries] == [listed, listed], "from the list, else defaults"
 
 
 def test_size_tier_becomes_long_context_with_the_largest_ratio_per_side() -> None:

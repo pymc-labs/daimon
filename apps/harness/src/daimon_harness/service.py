@@ -17,7 +17,7 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -103,7 +103,14 @@ from .relay import (
     usage_record,
 )
 from .repository_forward import RepositoryForwarder
-from .runtime import PendingInput, TurnContext, current_thread, discard_event, thread_emit
+from .runtime import (
+    PendingInput,
+    TurnContext,
+    Video,
+    current_thread,
+    discard_event,
+    thread_emit,
+)
 from .storage_worker import StorageWorker
 from .workspace_setup import (
     prepare_workspace,
@@ -157,6 +164,7 @@ def capabilities(loop: str, registry: ProviderRegistry) -> frozenset[str]:
             "cost_limit",
             "effort",
             "steer",
+            "video",
             "web_search",
             "workers",
         }
@@ -204,6 +212,8 @@ class Waiting:
     request: TurnRequest  # as journaled: no secrets, file bytes as a digest
     parked: Parked
     decision: ActionRequest | None = None
+    # Clips its steer inputs bring, shown to the model once it continues (`TurnContext.videos`).
+    videos: dict[str, Video] = field(default_factory=dict[str, Video])
 
 
 def remaining(request: TurnRequest, started: datetime) -> float:
@@ -1056,6 +1066,7 @@ class Supervisor:
                 context.resume[resume.parked.call_id] = resume.decision
                 context.resumed = resume.parked
                 context.decisions[resume.parked.action_id] = resume.decision
+                context.videos = resume.videos
                 async with self.steering:
                     held = await self.io(self.journal.queued_inputs, request)
                     self.contexts[request.turn_id] = context
@@ -1231,7 +1242,12 @@ class Supervisor:
             if context is None:
                 sandbox, uid = await self.io(self.journal.sandbox, request.session_id)
                 saver = TurnContext(
-                    request, sandbox, discard_event, tool_uid=uid, credentials=self.secrets
+                    request,
+                    sandbox,
+                    discard_event,
+                    tool_uid=uid,
+                    credentials=self.secrets,
+                    videos=self.parked[turn_id].videos,
                 )
             else:
                 saver = context

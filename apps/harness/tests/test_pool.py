@@ -43,7 +43,7 @@ from daimon_harness.pool import (
 from daimon_harness.pool_keys import derive, load_secret
 from daimon_harness.pool_runtime import CONV_TARGET, FakeRuntime, Limits, PoolRuntimeError
 from daimon_harness.providers import ProviderRegistry, load_registry
-from daimon_harness.relay import MAX_BODY_BYTES, provider_auth
+from daimon_harness.relay import MAX_BODY_BYTES, VIDEO_BODY_BYTES, provider_auth
 from daimon_harness.service import capabilities, create_app
 from fastapi import HTTPException
 from mux.drivers.selfhosted.transport import sandbox_id
@@ -514,11 +514,14 @@ async def test_the_pass_through_takes_only_the_conversations_token_and_route(set
     ):
         reply = await setup.conversations.post(path, json=body, headers=own)
         assert reply.status_code == 404, f"{path}: only the provider's own route"
-    oversized = b"x" * (MAX_BODY_BYTES + 1)
+    oversized = b"x" * (MAX_BODY_BYTES + VIDEO_BODY_BYTES + 1)
     reply = await setup.conversations.post(route, content=oversized, headers=own)
     assert reply.status_code == 413
     assert (await setup.conversations.get(route, headers=own)).status_code == 404, "no GET"
     assert setup.upstream.seen == [], "nothing refused reached a provider"
+    with_clips = b"x" * (MAX_BODY_BYTES + 1)  # pi's body plus the clips the relay attached
+    reply = await setup.conversations.post(route, content=with_clips, headers=own)
+    assert reply.status_code != 413
 
 
 async def test_the_usage_lookup_takes_only_the_conversations_token_path_and_one_id(

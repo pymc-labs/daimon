@@ -528,13 +528,15 @@ class PiModelAdapter:
             ) -> tuple[Message, list[JsonValue]]:
                 """One pi process on the turn's model and prompt with its own grant, good for
                 this model and thread only: its last message and, for the main thread, its
-                session."""
+                session. Only the main thread's grant shows the turn's clips: a worker's task is
+                text the model wrote."""
                 capability = relay.grant(
                     provider,
                     upstream,
                     thread_emit(context.emit, thread_id),  # the relay runs in its own tasks
                     request.model,
                     web_search=request.web_search,
+                    videos=context.videos if thread_id is None and "video" in entry.input else None,
                 )
                 files = pi_files(
                     pi_models(provider, entry, relay.base_url(provider), capability),

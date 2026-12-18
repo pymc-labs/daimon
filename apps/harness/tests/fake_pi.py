@@ -2,7 +2,7 @@
 
 pi gets no environment to carry a script in, so this reads `fake_pi.json` next to itself, a
 JSON list of steps, or `{"main": [...], "worker": [...]}`: a process given the `delegate` tool
-runs `main`, any other `worker`. `{prompt}` in a step reads as the last prompt's text. It appends to `fake_pi.log` there, one JSON line each: how it was started
+runs `main`, any other `worker`. `{prompt}` in a step reads as the last prompt's or steer's text. It appends to `fake_pi.log` there, one JSON line each: how it was started
 (`{"start": ...}`, with the session, models, bridge and system files as it found them) and each
 command it reads. An `abort` is answered after an `agent_settled` event, as pi does.
 
@@ -128,7 +128,7 @@ def main():
         if "expect" in step:
             while (command := read_command()).get("type") != step["expect"]:
                 answer(command)
-            if command["type"] == "prompt":
+            if command["type"] in ("prompt", "steer"):
                 prompt = command.get("message", "")
             if step.get("defer"):
                 deferred.append(command)

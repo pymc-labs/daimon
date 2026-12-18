@@ -9,6 +9,7 @@ import signal
 import sys
 from contextlib import suppress
 from pathlib import Path
+from secrets import token_hex
 from typing import cast
 
 from mux.drivers.selfhosted.wire import FilePart, Part, TextPart, TurnRequest, TurnSecrets
@@ -17,8 +18,9 @@ from pydantic import BaseModel, ValidationError
 from .credentials import redact
 from .errors import HarnessError
 from .isolation import tool_identity
+from .relay import MAX_VIDEO_BYTES, MAX_VIDEOS
 from .repository_forward import RepositoryForwarder
-from .runtime import TurnContext, tool_env
+from .runtime import TurnContext, Video, tool_env
 
 # Shorter keys-file values are too common to redact without mangling ordinary text.
 REDACTED_VALUE_MIN = 8
@@ -95,8 +97,9 @@ async def prepare_workspace(context: TurnContext, forwarder: RepositoryForwarder
     """Write the turn's inputs as the tool identity and return the request the loop runs.
 
     The loop's request holds no secrets and no file parts; a note says where the files and
-    checkouts are and which clones failed. A failed clone does not fail the turn. Repository
-    tokens stay with the service: git reaches those repositories through `forwarder`.
+    checkouts are and which clones failed, and a clip to watch leaves its marker (`watched`).
+    A failed clone does not fail the turn. Repository tokens stay with the service: git
+    reaches those repositories through `forwarder`.
     """
     request = context.request
     secrets = request.secrets or TurnSecrets()
@@ -114,7 +117,7 @@ async def prepare_workspace(context: TurnContext, forwarder: RepositoryForwarder
         },
         SetupReply,
     )
-    parts = [part for part in request.input if not isinstance(part, FilePart)]
+    parts = watched(context, request.input)
     if note := setup_note(request, reply.saved, reply.failed):
         parts.append(TextPart(text=cast(str, redact(note, context.credentials))))
     return request.model_copy(update={"input": parts, "secrets": None})
@@ -126,10 +129,29 @@ async def save_input_files(context: TurnContext, parts: list[Part]) -> list[Part
         return parts
     reply = await setup(context, {"files": uploads}, SetupReply)
     note = setup_note(None, reply.saved, [])
-    return [
-        *(part for part in parts if not isinstance(part, FilePart)),
-        TextPart(text=cast(str, redact(note, context.credentials))),
-    ]
+    return [*watched(context, parts), TextPart(text=cast(str, redact(note, context.credentials)))]
+
+
+def watched(context: TurnContext, parts: list[Part]) -> list[Part]:
+    """`parts` without file parts, each video to watch replaced by its marker, its clip bound to
+    the turn first under a fresh nonce: the relay shows the clip with the message holding the
+    marker (`relay.with_videos`), so no marker the model wrote before can match. Every file part
+    is saved; a clip past the turn's caps is only saved, and later turns, which hold no bytes,
+    read a marker as the saved file."""
+    kept: list[Part] = []
+    for part in parts:
+        if not isinstance(part, FilePart):
+            kept.append(part)
+            continue
+        if not (part.watch and part.media_type.startswith("video/")):
+            continue
+        size, held = len(part.decoded()), context.videos.values()
+        if len(held) >= MAX_VIDEOS or sum(video.size for video in held) + size > MAX_VIDEO_BYTES:
+            continue
+        marker = f"[video {part.filename} #{token_hex(6)}]"
+        context.videos[marker] = Video(part.media_type, part.data_b64, size)
+        kept.append(TextPart(text=marker))
+    return kept
 
 
 async def resume_workspace(context: TurnContext, forwarder: RepositoryForwarder) -> dict[str, str]:

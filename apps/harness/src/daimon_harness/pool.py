@@ -92,6 +92,7 @@ from .relay import (
     LOOP_HEADERS,
     MAX_BODY_BYTES,
     ROUTES,
+    VIDEO_BODY_BYTES,
     fields,
     forward,
     parse,
@@ -755,7 +756,7 @@ class Pool:
         body = bytearray()
         async for chunk in request.stream():
             body += chunk
-            if len(body) > MAX_BODY_BYTES:
+            if len(body) > MAX_BODY_BYTES + VIDEO_BODY_BYTES:  # the relay attached the clips
                 raise HTTPException(status_code=413, detail="request_too_large")
         document = parse(bytes(body)) or {}
         found, fallbacks = document.get("model"), document.get("models", [])

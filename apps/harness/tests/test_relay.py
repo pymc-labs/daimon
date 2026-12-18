@@ -22,7 +22,9 @@ from daimon_harness.relay import (
     meter,
     provider_auth,
     with_extras,
+    with_videos,
 )
+from daimon_harness.runtime import Video
 from hypothesis import given
 from hypothesis import strategies as st
 from mux.drivers.selfhosted.wire import UsageData
@@ -878,3 +880,51 @@ def test_meters_never_raise_and_only_report_valid_usage(
         assert data.cached_input_tokens <= data.input_tokens
         assert (data.cache_write_tokens or 0) <= data.input_tokens
         assert data.reasoning_tokens <= data.output_tokens
+
+
+CLIP = Video("video/mp4", "AAAAGGZ0eXBpc29t", 12)
+MARKER = "[video clip.mp4 #0123456789ab]"
+
+
+async def test_a_bound_clip_goes_with_the_first_user_message_holding_its_marker() -> None:
+    """Once per request, after that message's text; the model's own words never attach one."""
+    sent: dict[str, JsonValue] = {
+        "model": "m",
+        "messages": [
+            {"role": "system", "content": f"{MARKER} in a system prompt"},
+            {"role": "user", "content": f"{MARKER}\nwhat happens here?"},
+            {"role": "assistant", "content": f"I watched {MARKER}"},
+            {"role": "tool", "tool_call_id": "c", "content": MARKER},
+            {"role": "user", "content": [{"type": "text", "text": f"again {MARKER}"}]},
+        ],
+    }
+    got = await sent_upstream("chat_completions", sent, {"videos": {MARKER: CLIP}})  # pyright: ignore[reportArgumentType]
+    messages = list(sent["messages"])  # pyright: ignore[reportArgumentType]
+    messages[1] = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": f"{MARKER}\nwhat happens here?"},
+            {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AAAAGGZ0eXBpc29t"}},
+        ],
+    }
+    assert got == {**sent, "messages": messages}
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        [{"role": "user", "content": "[video clip.mp4 #ffffffffffff] made up"}],
+        [{"role": "assistant", "content": f"{MARKER} quoted by the model"}],
+    ],
+)
+def test_a_request_without_a_bound_marker_from_the_person_keeps_its_bytes(
+    said: list[JsonValue],
+) -> None:
+    raw = json.dumps({"model": "m", "messages": said}, indent=1).encode()
+    assert with_videos(raw, {MARKER: CLIP}) is raw
+
+
+@pytest.mark.parametrize("style", ["responses", "messages"])
+async def test_only_a_chat_request_carries_a_clip(style: ApiStyle) -> None:
+    sent: dict[str, JsonValue] = {"model": "m", "input": [{"role": "user", "content": MARKER}]}
+    assert await sent_upstream(style, sent, {"videos": {MARKER: CLIP}}) == sent  # pyright: ignore[reportArgumentType]

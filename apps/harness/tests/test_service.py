@@ -537,6 +537,7 @@ def test_capabilities_are_decided_per_loop_and_registry() -> None:
         "cost_limit",
         "effort",
         "steer",
+        "video",
         "web_search",
         "workers",
         "providers",

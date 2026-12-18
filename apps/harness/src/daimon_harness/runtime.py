@@ -142,6 +142,15 @@ def host_output(value: JsonValue) -> tuple[JsonValue, bool]:
     return value, False
 
 
+@dataclass(frozen=True)
+class Video:
+    """A clip bound to a turn, shown to its model with the message that holds its marker."""
+
+    media_type: str
+    data_b64: str
+    size: int  # decoded bytes
+
+
 @dataclass
 class TurnContext:
     request: TurnRequest
@@ -186,6 +195,8 @@ class TurnContext:
     disk_used: float | None = None
     disk_count: asyncio.Task[float] | None = field(default=None, repr=False)
     disk_unmeasured: float = 0.0
+    # Clips the model watches this turn, by the marker their message holds: never journaled.
+    videos: dict[str, Video] = field(default_factory=dict[str, Video], repr=False)
 
     async def verify_processes(self) -> None:
         # Shield the actual thread future: timeout/cancellation is not evidence

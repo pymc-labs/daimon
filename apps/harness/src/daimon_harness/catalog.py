@@ -36,11 +36,12 @@ CHAT_ROUTE: Mapping[ApiStyle, str] = {
     "responses": "/responses",
     "messages": "/messages",
 }
-# Audio and video parts are not probed on a chat provider, so they stay out of `input`.
+# Inputs the harness cannot carry on a provider of this style stay out of `input`: audio is not
+# probed on a chat provider, and only a chat request carries video (`relay.with_videos`).
 UNPROBED_INPUT: Mapping[ApiStyle, frozenset[str]] = {
-    "chat_completions": frozenset({"audio", "video"}),
-    "responses": frozenset(),
-    "messages": frozenset(),
+    "chat_completions": frozenset({"audio"}),
+    "responses": frozenset({"video"}),
+    "messages": frozenset({"video"}),
 }
 # A provider's `supported_parameters` that mean a capability of ours.
 SUPPORT_PARAMETERS: Mapping[str, frozenset[str]] = {
@@ -208,9 +209,10 @@ def discovered_entry(provider: Provider, item: Item, now: datetime) -> ModelEntr
     )
     if provider.web_search_tool is not None and "web_search" not in supports:
         supports.append("web_search")
-    inputs = (
-        [m for m in modalities if m not in UNPROBED_INPUT[provider.api]] if modalities else None
-    )
+    unprobed = UNPROBED_INPUT[provider.api]
+    inputs = [m for m in modalities or () if m not in unprobed] or [
+        m for m in defaults.input or () if m not in unprobed
+    ]
     pricing = as_item(item.get("pricing"))
     price = (
         make_price("free", None, now, None)
@@ -229,7 +231,7 @@ def discovered_entry(provider: Provider, item: Item, now: datetime) -> ModelEntr
         or DEFAULT_CONTEXT_WINDOW,
         max_output_tokens=positive_int(top.get("max_completion_tokens"))
         or defaults.max_output_tokens,
-        input=inputs or defaults.input or ["text"],
+        input=inputs or ["text"],
         supports=supports,
         price=price,
     )

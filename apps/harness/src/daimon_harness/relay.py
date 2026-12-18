@@ -7,6 +7,10 @@ returned to the loop byte for byte, and closed by exactly one usage outcome: a
 `usage_unavailable` error. A provider that can say later what a request cost may
 turn that error into a `usage` event, after the turn if need be (`report_late`).
 `forward` and `meter` work without a turn.
+
+pi carries no video, so a clip the person shared reaches the model here: the harness binds its
+bytes to the turn under a marker with a fresh nonce, and the relay attaches the clip to the user
+message holding that marker (`with_videos`). The bytes never enter pi or the journal.
 """
 
 from __future__ import annotations
@@ -22,7 +26,7 @@ import socket
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, suppress
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from typing import cast
 from urllib.parse import urlsplit
@@ -36,6 +40,7 @@ from pydantic import JsonValue
 from .codex_relay import usage_data
 from .errors import HarnessError
 from .providers import ApiStyle, Provider, ProviderRegistry, auth_headers
+from .runtime import Video
 
 logger = logging.getLogger("daimon_harness.relay")
 
@@ -51,6 +56,11 @@ ROUTES: dict[ApiStyle, str] = {
 # Headers the loop may pass upstream; its own auth headers never go.
 LOOP_HEADERS = ("content-type", "accept", "anthropic-version", "anthropic-beta")
 MAX_BODY_BYTES = 32 * 1024 * 1024
+# The clips one turn shows its model, as Daimon sends at most (`daimon.core.media.video`), and
+# what they add to a request once attached: their base64 and data-URL wrappers.
+MAX_VIDEOS = 4
+MAX_VIDEO_BYTES = 14_000_000
+VIDEO_BODY_BYTES = 20 * 1024 * 1024
 RESPONSES_TERMINAL = {"response.completed", "response.incomplete", "response.failed"}
 
 
@@ -668,6 +678,41 @@ def report(
     return task
 
 
+def with_videos(body: bytes, videos: Mapping[str, Video]) -> bytes:
+    """A chat request with each bound clip attached as `video_url` after the first user message
+    whose text holds its marker. Assistant and tool messages never count, and a request with no
+    such marker comes back byte for byte."""
+    if not any(marker.encode() in body for marker in videos):
+        return body
+    plain = json.loads(body)
+    messages = fields(plain).get("messages")
+    attached: set[str] = set()
+    for message in cast(list[object], messages) if isinstance(messages, list) else []:
+        if fields(message).get("role") != "user":
+            continue
+        entry = cast(dict[str, JsonValue], message)
+        content = entry.get("content")
+        if not isinstance(content, str | list):
+            continue
+        parts: list[JsonValue] = (
+            [{"type": "text", "text": content}] if isinstance(content, str) else content
+        )
+        said = "".join(
+            str(fields(p).get("text", "")) for p in parts if fields(p).get("type") == "text"
+        )
+        found = [marker for marker in videos if marker in said and marker not in attached]
+        clips: list[JsonValue] = [
+            {"type": "video_url", "video_url": {"url": f"data:{v.media_type};base64,{v.data_b64}"}}
+            for v in map(videos.__getitem__, found)
+        ]
+        if clips:
+            entry["content"] = [*parts, *clips]
+            attached.update(found)
+    if not attached:
+        return body
+    return json.dumps(plain, ensure_ascii=False, separators=(",", ":")).encode()
+
+
 def check_extras(provider: Provider, web_search: bool) -> None:
     """Refuse a search the provider has no tool for."""
     if web_search and provider.web_search_tool is None:
@@ -781,6 +826,8 @@ class Grant:
     model: str  # the id events carry: as the turn requested it
     emit: Emit
     web_search: bool = False  # the turn's search switch
+    # The turn's bound clips, by marker: a live view, so a steer's clip counts once bound.
+    videos: Mapping[str, Video] = field(default_factory=dict[str, Video])
 
 
 class ModelRelay:
@@ -802,6 +849,7 @@ class ModelRelay:
         model: str | None = None,
         *,
         web_search: bool = False,
+        videos: Mapping[str, Video] | None = None,
     ) -> str:
         """A new capability; the loop sends it as its API key.
 
@@ -814,6 +862,7 @@ class ModelRelay:
             model or f"{provider.id}/{upstream_model}",
             emit,
             web_search,
+            {} if videos is None else videos,
         )
         return capability
 
@@ -892,6 +941,8 @@ class ModelRelay:
                 {**fields(plain.get("stream_options")), "include_usage": True},
             )
             raw = json.dumps(plain).encode()
+        if grant.videos and grant.provider.api == "chat_completions":
+            raw = with_videos(raw, grant.videos)
         task = cast(asyncio.Task[object], asyncio.current_task())
         self.handlers.add(task)
         try:
