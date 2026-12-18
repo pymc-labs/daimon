@@ -1703,6 +1703,13 @@ async def dynamic_channel_skills_load(request, router, monkeypatch, bound):
     fresh = await bound(more, reuse=False)
     assert "loadable_skills" not in fresh.native_refs, "a fresh start takes the place's On"
 
+    past = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_past", version="7")
+    await bound(replace(more, skills_left_out=(past,)), reuse=False)
+    (notice,) = await told()
+    assert "skill_past" in notice and "skills attached" in notice, (
+        "a new conversation is told what admission left out past the attached limit"
+    )
+
 
 #: The source as Daimon's own agents are defined: its Daimon server named (`loader_reaches`).
 DAIMON_PARAMS = {

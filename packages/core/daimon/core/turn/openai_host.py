@@ -66,7 +66,7 @@ from daimon.core.turn.runtimes import HostedBackend
 from daimon.core.turn.session_skills import (
     fetches_skill_files,
     session_channel_skills,
-    tell_loadable,
+    tell_skill_notices,
 )
 from daimon.core.usage_recording import record_provider_usage
 from mux.contracts.config import ConfigRevision
@@ -690,7 +690,7 @@ async def _prepare_with_runtime(
                     uploaded=uploaded,
                 )
             verified, published = await publishable(created, old.id, era)
-            await tell_loadable(request, split.loadable, created.native)
+            await tell_skill_notices(request, split, created.native)
             successors.append(verified)
             return published
 
@@ -755,7 +755,7 @@ async def _prepare_with_runtime(
             else str(uuid5(NAMESPACE_URL, "openai:binding:" + slot.model_dump_json())),
         )
         native, published = await publishable(created, binding_id, era)
-        await tell_loadable(request, split.loadable, created.native)
+        await tell_skill_notices(request, split, created.native)
         binding = await store.put_binding(published, expected_generation=0)
         backend = driver(runtime, revision, request.scope, binding)
     else:

@@ -49,7 +49,7 @@ from daimon.core.turn.session_skills import (
     SessionSkillFiles,
     session_channel_skills,
     tell_left_out,
-    tell_loadable,
+    tell_skill_notices,
     turn_session_skills,
 )
 from daimon.core.turn.unattended_capabilities import routine_builtins_withheld
@@ -326,7 +326,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         )
         if files is not None:
             await tell_left_out(request, files, session.native)
-        await tell_loadable(request, split.loadable, session.native)
+        await tell_skill_notices(request, split, session.native)
         return session.binding.model_copy(
             update={
                 "legacy_account_id": None if shared is not None else scope.account_id,

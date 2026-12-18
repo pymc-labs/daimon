@@ -1018,7 +1018,7 @@ async def _prepare_session_for_turn_locked(
         built_with = session_identity(admission, deps.mcp, values)
         # Only the desired snapshot is trimmed: a session created from `admission` trims
         # its own and tells its agent what was left out (`create_ma_session`).
-        attached = fit_attached(built_with, admission)
+        attached = fit_attached(built_with, admission).kept
         desired = await desired_snapshot_for(
             deps.sessionmaker,
             agent=admission.agent,

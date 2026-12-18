@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+from pathlib import Path
 
 from anthropic.types.beta import BetaManagedAgentsCustomSkill
 from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.stores.agent_notices import take_agent_notices
+from daimon.core.stores.channel_skills import add_channel_skill
 from daimon.core.turn.agent_notices import missing_skills_notice
 from daimon.core.turn.prepare import create_fresh_session
+from daimon.testing.builders import admit_chat
 from daimon.testing.ma_models import ma_agent, ma_environment
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from .test_admission import (
+    _admittable_router,  # pyright: ignore[reportPrivateUsage]
+    _deps,  # pyright: ignore[reportPrivateUsage]
+    _seed_admittable_tenant,  # pyright: ignore[reportPrivateUsage]
+)
 from .test_create_ma_session_cleanup import _Upstream  # pyright: ignore[reportPrivateUsage]
 from .test_run_prepared_turn import _admission  # pyright: ignore[reportPrivateUsage]
 
@@ -89,3 +97,56 @@ def test_the_existing_missing_skills_notice_is_unchanged() -> None:
         "These skills could not be added to this conversation, so they are missing: "
         "`a`, `b`. An admin can check them."
     )
+
+
+async def test_a_channel_past_the_limit_at_on_names_what_admission_left_out(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    """A channel with 10 more skills than fit, at On: admission attaches the first ones and a
+    new conversation's agent is told the 10 it left out, through the real admission."""
+    tenant = await _seed_admittable_tenant(db_session, policy=None)
+    count = AGENT_SKILL_CAP + 10
+    for i in range(count):
+        await add_channel_skill(
+            db_session,
+            tenant_id=tenant.id,
+            platform="discord",
+            channel_id="chan-1",
+            skill_id=f"skill_{i:02}",
+            version="1",
+            name=f"name_{i:02}",
+            owner_agent_name=None,
+            actor_account_id=None,
+        )
+    await db_session.commit()
+    deps = _deps(
+        sessionmaker=db_session_factory, defaults_root=tmp_path, router=_admittable_router(tenant)
+    )
+    admission = await admit_chat(deps, tenant, now=dt.datetime(2026, 1, 1, tzinfo=dt.UTC))
+    assert len(admission.channel_skills) == AGENT_SKILL_CAP, "the first ones attach"
+
+    await create_fresh_session(
+        _Upstream().deps(db_session_factory),
+        admission,
+        tenant_id=tenant.id,
+        platform="discord",
+        thread_id="chan-1:1",
+        session_account_id=admission.account_id,
+    )
+    async with db_session_factory.begin() as db:
+        heard = await take_agent_notices(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            thread_id="chan-1:1",
+            agent_id=admission.agent.id,
+            since=_SINCE,
+        )
+
+    (notice,) = heard
+    assert f"only {AGENT_SKILL_CAP} skills attached" in notice, "it says why"
+    for left_out in range(AGENT_SKILL_CAP, count):
+        assert f"skill_{left_out}" in notice, "each skill admission left out is named"
+    assert f"skill_{AGENT_SKILL_CAP - 1}" not in notice, "an attached skill is not"

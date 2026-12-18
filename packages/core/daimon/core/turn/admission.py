@@ -530,6 +530,9 @@ class Admission:
     platform_skill_ids: frozenset[str] = frozenset()
     # The capability skills among them whose capability is Dynamic here.
     dynamic_skill_ids: frozenset[str] = frozenset()
+    # The platform's, channel's and capabilities' skills past the attached limit
+    # (`fit_skills`), named to a new conversation's agent at its start.
+    skills_left_out: tuple[MaSkill, ...] = field(default=(), compare=False, repr=False)
     # What admission was decided on; `reauthorize` decides it again at the
     # moment the session is built. None only for hand-built test admissions.
     grant: AdmissionGrant | None = field(default=None, compare=False, repr=False)
@@ -2191,9 +2194,10 @@ async def _admit_gates(
 
     async def gather_skills(
         holder: BetaManagedAgentsAgent, leaves: SkillLeaves | None
-    ) -> tuple[tuple[MaSkill, ...], tuple[MaSkill, ...]]:
-        """The platform's, then the channel's, skills under the caps (`fit_skills`)."""
-        found = await turn_platform_skills(
+    ) -> tuple[tuple[MaSkill, ...], tuple[MaSkill, ...], tuple[MaSkill, ...]]:
+        """The platform's, then the channel's, skills under the caps (`fit_skills`), and
+        those left out past the attached one."""
+        platform_fit = await turn_platform_skills(
             deps.anthropic,
             tenant_id=tenant_id,
             platform=platform,
@@ -2204,9 +2208,10 @@ async def _admit_gates(
             cache=deps.resolver_cache,
             leaves=leaves,
         )
+        found = platform_fit.kept
         if is_dm:
-            return found, ()
-        return found, await turn_channel_skills(
+            return found, (), platform_fit.over
+        fit = await turn_channel_skills(
             deps.sessionmaker,
             deps.anthropic,
             tenant_id=tenant_id,
@@ -2219,14 +2224,16 @@ async def _admit_gates(
             platform_skills=found,
             leaves=leaves,
         )
+        return found, fit.kept, (*platform_fit.over, *fit.over)
 
+    skills_left_out: tuple[MaSkill, ...] = ()
     if daimon_record:
         # Daimon record skills are record references, resolved by the harness's
         # mount pipeline. Anthropic's platform/channel catalog is never queried.
         platform_skills: tuple[MaSkill, ...] = ()
         channel_skills: tuple[MaSkill, ...] = ()
     else:
-        platform_skills, channel_skills = await gather_skills(agent, None)
+        platform_skills, channel_skills, skills_left_out = await gather_skills(agent, None)
 
     mark("channel_skills")
 
@@ -2301,6 +2308,7 @@ async def _admit_gates(
         budget_channel_id=budget_channel_id,
         channel_skills=channel_skills,
         platform_skill_ids=frozenset(skill.skill_id for skill in platform_skills),
+        skills_left_out=skills_left_out,
         grant=grant,
         model_override=thread_model.model_override,
         model_effort=thread_model.model_effort,
@@ -2317,7 +2325,7 @@ async def _admit_gates(
         if preview.loads_skills and any(
             preview.values.get(key) == DYNAMIC for key in SKILL_FEATURES
         ):
-            platform_skills, extra = await gather_skills(result.agent, preview.leaves)
+            platform_skills, extra, left_out = await gather_skills(result.agent, preview.leaves)
             platform_skills = backend_platform_skills(
                 platform_skills, None if backend_revision is None else backend_revision.profile
             )
@@ -2325,6 +2333,7 @@ async def _admit_gates(
                 result,
                 channel_skills=(*platform_skills, *extra),
                 platform_skill_ids=frozenset(skill.skill_id for skill in platform_skills),
+                skills_left_out=left_out,
             )
         result = await _with_feature_skills(
             deps, result, tenant_id=tenant_id, platform=platform, now=now
@@ -3345,15 +3354,17 @@ async def _capture_backend_source(
             seals = limiting_ids_at(policy, channel_id=grant.channel_id, thread_id=grant.thread_id)
             mark("place")
             skills = (
-                await turn_channel_skills(
-                    deps.sessionmaker,
-                    deps.anthropic,
-                    tenant_id=context.tenant_id,
-                    platform=context.platform or account.platform,
-                    channel_id=grant.channel_id,
-                    agent=actual,
-                    agent_names=grant.agent.names,
-                )
+                (
+                    await turn_channel_skills(
+                        deps.sessionmaker,
+                        deps.anthropic,
+                        tenant_id=context.tenant_id,
+                        platform=context.platform or account.platform,
+                        channel_id=grant.channel_id,
+                        agent=actual,
+                        agent_names=grant.agent.names,
+                    )
+                ).kept
                 if context.channel_id is not None
                 else ()
             )
@@ -3514,18 +3525,20 @@ async def _with_feature_skills(
     def leaves(skill: MaSkill, key: str) -> bool:
         return identity().leaves(skill, key)
 
-    found = await turn_platform_skills(
-        deps.anthropic,
-        tenant_id=tenant_id,
-        platform=platform,
-        agent=admission.agent,
-        platform_skills={},
-        now=now,
-        memory=memory,
-        cache=deps.resolver_cache,
-        extra=refs,
-        leaves=leaves,
-    )
+    found = (
+        await turn_platform_skills(
+            deps.anthropic,
+            tenant_id=tenant_id,
+            platform=platform,
+            agent=admission.agent,
+            platform_skills={},
+            now=now,
+            memory=memory,
+            cache=deps.resolver_cache,
+            extra=refs,
+            leaves=leaves,
+        )
+    ).kept
     held = {skill.skill_id for skill in admission.channel_skills}
     built = identity()
     platform_ids = admission.platform_skill_ids
@@ -3537,10 +3550,12 @@ async def _with_feature_skills(
         ),
     )
     wanted = tuple(skill for skill in found if skill.skill_id not in held)
-    added = fit_skills(pairs, wanted, "platform_skills", built.leaves).kept
+    fit = fit_skills(pairs, wanted, "platform_skills", built.leaves)
+    added = fit.kept
     return replace(
         admission,
         channel_skills=(*added, *admission.channel_skills),
+        skills_left_out=(*admission.skills_left_out, *fit.over),
         platform_skill_ids=platform_ids | {skill.skill_id for skill in added},
         dynamic_skill_ids=admission.dynamic_skill_ids
         | (frozenset(s.skill_id for s in added) & built.dynamic_skills),

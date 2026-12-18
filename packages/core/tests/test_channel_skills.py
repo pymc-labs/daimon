@@ -257,7 +257,7 @@ def test_skills_left_to_the_loader_take_no_attached_slot() -> None:
     identity = SessionIdentity({"channel_skills": DYNAMIC}, loads_skills=True)
     fit = fit_skills(held, wanted, "channel_skills", identity.leaves)
     assert fit.kept == tuple(wanted[:LOADABLE_SKILL_CAP]) and not fit.over
-    assert fit.over_loadable == tuple(s.skill_id for s in wanted[LOADABLE_SKILL_CAP:])
+    assert fit.over_loadable == tuple(wanted[LOADABLE_SKILL_CAP:])
     unserved = SessionIdentity({"channel_skills": DYNAMIC}).leaves
     as_on = fit_skills(held, wanted, "channel_skills", unserved)
     assert as_on == fit_skills(held, wanted, "channel_skills"), "as On"
@@ -275,14 +275,21 @@ def test_a_session_built_without_the_loader_attaches_within_the_cap() -> None:
         for i in range(70)
     ]
     agent = ma_agent(id="a").model_copy(update={"skills": skills[:10]})
-    fields = {"agent": agent, "channel_skills": tuple(skills[10:]), "platform_skill_ids": ()}
+    fields = {
+        "agent": agent,
+        "channel_skills": tuple(skills[10:]),
+        "platform_skill_ids": (),
+        "skills_left_out": (),
+    }
     admission = cast("Admission", SimpleNamespace(**fields))
     built = SessionIdentity({"channel_skills": DYNAMIC})
-    kept = fit_attached(built, admission)
-    assert kept == tuple(skills[10:AGENT_SKILL_CAP])
-    assert fit_attached(replace(built, loads_skills=True), admission) == tuple(skills[10:])
-    trimmed = cast("Admission", SimpleNamespace(**{**fields, "channel_skills": kept}))
-    assert fit_attached(SessionIdentity(), trimmed) == kept, "already within: unchanged"
+    fit = fit_attached(built, admission)
+    assert fit.kept == tuple(skills[10:AGENT_SKILL_CAP])
+    assert fit.over == tuple(skills[AGENT_SKILL_CAP:]), "the rest go to the notice"
+    loads = fit_attached(replace(built, loads_skills=True), admission)
+    assert loads.kept == tuple(skills[10:]) and not loads.over
+    trimmed = cast("Admission", SimpleNamespace(**{**fields, "channel_skills": fit.kept}))
+    assert fit_attached(SessionIdentity(), trimmed).kept == fit.kept, "already within: unchanged"
 
 
 async def test_a_turn_reads_the_channels_rows_and_drops_a_clash_with_the_agent(
@@ -318,7 +325,7 @@ async def test_a_turn_reads_the_channels_rows_and_drops_a_clash_with_the_agent(
             agent=agent,
             agent_names=("shared",),
         )
-        return [skill.skill_id for skill in picked]
+        return [skill.skill_id for skill in picked.kept]
 
     assert await turn("C1") == ["skill_a"]
     assert await turn("C2") == []
@@ -369,7 +376,7 @@ async def test_a_shared_listing_missing_a_skill_the_agent_now_holds_is_read_agai
             rows=[_row("skill_b", "b")],
             cache=cache,
         )
-        return [skill.skill_id for skill in picked]
+        return [skill.skill_id for skill in picked.kept]
 
     assert await turn([]) == ["skill_b"], "no clash while the agent holds nothing"
     listing.append(_skill("skill_own_b", own_b))
@@ -438,14 +445,16 @@ async def test_platform_skills_count_toward_the_cap_and_a_dropped_skill_is_logge
     m365 = tenant_scoped_display_title(tenant_id=tenant_id, name="microsoft-365")
     wfa = tenant_scoped_display_title(tenant_id=tenant_id, name="workflow-authoring")
     uploads = [_skill("skill_m365", m365), _skill("skill_wfa", wfa)]
-    office = await turn_platform_skills(
-        _client(uploads),
-        tenant_id=tenant_id,
-        platform="teams",
-        agent=agent,
-        platform_skills=load_platform_skills(_DEFAULTS),
-        now=_NOW,
-    )
+    office = (
+        await turn_platform_skills(
+            _client(uploads),
+            tenant_id=tenant_id,
+            platform="teams",
+            agent=agent,
+            platform_skills=load_platform_skills(_DEFAULTS),
+            now=_NOW,
+        )
+    ).kept
     assert [(s.type, s.skill_id, s.version) for s in office] == [
         *(("anthropic", name, "latest") for name in ("docx", "pptx", "xlsx")),
         ("custom", "skill_m365", "latest"),
@@ -462,7 +471,7 @@ async def test_platform_skills_count_toward_the_cap_and_a_dropped_skill_is_logge
         platform_skills=load_platform_skills(_DEFAULTS, features=frozenset()),
         now=_NOW,
     )
-    assert skill_room(agent, unconfigured) == AGENT_SKILL_CAP - 15, (
+    assert skill_room(agent, unconfigured.kept) == AGENT_SKILL_CAP - 15, (
         "without Microsoft accounts, Teams keeps the room microsoft-365 would take"
     )
 
@@ -480,7 +489,7 @@ async def test_platform_skills_count_toward_the_cap_and_a_dropped_skill_is_logge
             rows=[_row(f"skill_{i}", f"s{i}") for i in range(count)],
             platform_skills=platform_skills,
         )
-        return [s.skill_id for s in picked]
+        return [s.skill_id for s in picked.kept]
 
     with capture_logs() as logs:
         first, second = await turn(room + 4), await turn(room + 4)
@@ -524,7 +533,7 @@ async def test_a_custom_platform_skill_keeps_its_last_id_through_a_failed_read()
             now=_NOW,
             memory=memory,
         )
-        return [s.skill_id for s in picked]
+        return [s.skill_id for s in picked.kept]
 
     with capture_logs() as logs:
         assert await turn(_client([_skill("skill_m365", title)])) == ["skill_m365"], (
@@ -566,8 +575,8 @@ async def test_platform_skills_fill_only_the_room_the_agents_own_skills_leave() 
                 platform_skills=load_platform_skills(_DEFAULTS),
                 now=_NOW,
             )
-            assert [s.skill_id for s in picked] == ["docx"], "the first ref fills the one slot"
-            assert skill_room(agent, picked) == 0, "no channel skill fits beside them"
+            assert [s.skill_id for s in picked.kept] == ["docx"], "the first ref fills the one slot"
+            assert skill_room(agent, picked.kept) == 0, "no channel skill fits beside them"
     dropped = [log["dropped"] for log in logs if log["event"].endswith("platform_skills_over_cap")]
     assert dropped == [["pptx", "xlsx"]], "the dropped ones are named once"
 
@@ -589,7 +598,7 @@ async def test_a_refused_platform_skill_stays_out_until_its_deadline() -> None:
             now=now,
             memory=memory,
         )
-        return [s.skill_id for s in picked]
+        return [s.skill_id for s in picked.kept]
 
     assert await turn(_NOW) == ["pptx", "xlsx"], "the refused skill is left out"
     assert await turn(_NOW, uuid.uuid4()) == ["docx", "pptx", "xlsx"], "another tenant keeps it"

@@ -508,10 +508,10 @@ attached slot (`SessionIdentity.leaves`)."""
 @dataclass(frozen=True)
 class FitSkills:
     kept: tuple[MaSkill, ...]
-    over: tuple[str, ...]
-    """Ids past `AGENT_SKILL_CAP`."""
-    over_loadable: tuple[str, ...] = ()
-    """Ids past `LOADABLE_SKILL_CAP`."""
+    over: tuple[MaSkill, ...] = ()
+    """Past `AGENT_SKILL_CAP`: left out of the conversation."""
+    over_loadable: tuple[MaSkill, ...] = ()
+    """Past `LOADABLE_SKILL_CAP`."""
 
 
 def fit_skills(
@@ -529,14 +529,14 @@ def fit_skills(
     for loads in counted.values():
         room[loads] -= 1
     kept: list[MaSkill] = []
-    over: dict[bool, list[str]] = {False: [], True: []}
+    over: dict[bool, list[MaSkill]] = {False: [], True: []}
     for skill in wanted:
         loads = leaves is not None and leaves(skill, key)
         if room[loads] > 0:
             room[loads] -= 1
             kept.append(skill)
         else:
-            over[loads].append(skill.skill_id)
+            over[loads].append(skill)
     return FitSkills(tuple(kept), tuple(over[False]), tuple(over[True]))
 
 
@@ -606,25 +606,30 @@ def skill_refusal(
     return "too_many_loadable" if fit.over_loadable else None
 
 
-def fit_attached(identity: SessionIdentity, admission: Admission) -> tuple[MaSkill, ...]:
+def fit_attached(identity: SessionIdentity, admission: Admission) -> FitSkills:
     """`admission.channel_skills` with what `identity` attaches beside the agent's own under
-    `AGENT_SKILL_CAP`. Admission fit them so already, unless it left some to the loader for
-    a session that, built, attaches them (a shared thread, a rule, recorded On values)."""
+    `AGENT_SKILL_CAP`, and in `over` all a new conversation goes without past it: admission's
+    (`Admission.skills_left_out`), then these. Admission fit them so already, unless it left
+    some to the loader for a session that, built, attaches them (a shared thread, a rule,
+    recorded On values)."""
     skills = admission.channel_skills
     own = session_skills(admission.agent, (), identity=identity)
     attached = identity.extra_skills(skills, admission.platform_skill_ids)
     fit = fit_skills(((s, "agent_skills") for s in own), attached, "channel_skills")
-    if not fit.over:
-        return skills
-    _log.warning("channel_skills.attached_over_cap", dropped=list(fit.over), cap=AGENT_SKILL_CAP)
-    return tuple(s for s in skills if s.skill_id not in fit.over)
+    dropped = [s.skill_id for s in fit.over]
+    if dropped:
+        _log.warning("channel_skills.attached_over_cap", dropped=dropped, cap=AGENT_SKILL_CAP)
+    return FitSkills(
+        tuple(s for s in skills if s.skill_id not in dropped),
+        (*admission.skills_left_out, *fit.over),
+    )
 
 
 def _log_over_cap(event: str, key: tuple[str, ...], fit: FitSkills, **fields: object) -> None:
     """The existing trim's warning, once per cap a turn went past."""
     for dropped, cap in ((fit.over, AGENT_SKILL_CAP), (fit.over_loadable, LOADABLE_SKILL_CAP)):
-        if dropped:
-            _log_once(event, (*key, *dropped), **fields, dropped=list(dropped), cap=cap)
+        if ids := [s.skill_id for s in dropped]:
+            _log_once(event, (*key, *ids), **fields, dropped=ids, cap=cap)
 
 
 def remove_label(shown: int, total: int) -> str:
@@ -774,7 +779,7 @@ async def turn_platform_skills(
     cache: ResolverCache | None = None,
     extra: Sequence[SkillRef] = (),
     leaves: SkillLeaves | None = None,
-) -> tuple[MaSkill, ...]:
+) -> FitSkills:
     """The skills `defaults/` adds to a session of `agent` on `platform`, at latest, then
     `extra`, the skills of the capabilities On here (`feature_skill_refs`).
 
@@ -785,11 +790,12 @@ async def turn_platform_skills(
     per process until what is missing changes. A skill the provider refused
     (`PlatformSkillMemory.refuse`) stays out until its deadline, and one the
     agent already holds is not added twice. Only the room the agent's own
-    skills leave is filled, the first refs first (`fit_skills`, with `leaves`).
+    skills leave is filled, the first refs first (`fit_skills`, with `leaves`); the
+    rest are its `over`.
     """
     refs = (*platform_skill_refs(agent, platform, platform_skills), *extra)
     if not refs:
-        return ()
+        return FitSkills(())
     memory = memory if memory is not None else PlatformSkillMemory()
     custom = [ref.skill_id for ref in refs if _built_in(ref) is None]
     await remember_seeded_skills(
@@ -828,7 +834,7 @@ async def turn_platform_skills(
         platform=platform,
         agent_id=agent.id,
     )
-    return fit.kept
+    return fit
 
 
 def applicable_skills(
@@ -877,14 +883,14 @@ async def turn_channel_skills(
     cache: ResolverCache | None = None,
     platform_skills: Sequence[MaSkill] = (),
     leaves: SkillLeaves | None = None,
-) -> tuple[MaSkill, ...]:
+) -> FitSkills:
     """The extra skills a turn in `channel_id` runs with, after `platform_skills`.
 
     One DB read; the skills list is read only when the channel adds something,
     to keep a clashing mount (which would fail the session) out. With `cache`
     that list is shared across turns for a few seconds. Skills past the cap
-    (`fit_skills`, with `leaves`) are left out, the most recently added ones (rows come
-    oldest first), with a warning naming them, logged once per channel and
+    (`fit_skills`, with `leaves`) are left out into `over`, the most recently added ones
+    (rows come oldest first), with a warning naming them, logged once per channel and
     process until the dropped set changes.
     """
     if rows is None:
@@ -893,7 +899,7 @@ async def turn_channel_skills(
                 session, tenant_id=tenant_id, platform=platform, channel_id=channel_id
             )
     if not rows:
-        return ()
+        return FitSkills(())
     bodies: dict[str, str] | None
     try:
         listed, truncated = await (
@@ -928,7 +934,7 @@ async def turn_channel_skills(
         tenant_id=str(tenant_id),
         channel_id=channel_id,
     )
-    return fit.kept
+    return fit
 
 
 __all__ = [
@@ -936,6 +942,7 @@ __all__ = [
     "REFUSALS",
     "ChannelSkillChoice",
     "ChannelSkillRefusal",
+    "FitSkills",
     "PlatformSkillMemory",
     "add_skill_to_channel",
     "applicable_skills",

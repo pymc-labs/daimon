@@ -701,6 +701,8 @@ class ChannelSkills:
     identity: SessionIdentity
     attached: tuple[MaSkill, ...]
     loadable: tuple[MaSkill, ...]
+    left_out: tuple[MaSkill, ...] = ()
+    """Past the attached limit (`fit_attached`), named to a new conversation's agent."""
 
 
 def session_channel_skills(request: ProviderPreparationRequest) -> ChannelSkills:
@@ -727,10 +729,12 @@ def session_channel_skills(request: ProviderPreparationRequest) -> ChannelSkills
         )
         identity = replace(identity, loads_skills=reaches)
     ids = admission.platform_skill_ids
+    fit = fit_attached(identity, admission)
     return ChannelSkills(
         identity,
-        identity.extra_skills(fit_attached(identity, admission), ids),
+        identity.extra_skills(fit.kept, ids),
         identity.loadable_skills(admission.agent.skills, admission.channel_skills, ids),
+        fit.over,
     )
 
 
@@ -868,19 +872,27 @@ async def tell_left_out(
         await _tell_missing_skills(request, losses, files.names)
 
 
-async def tell_loadable(
-    request: ProviderPreparationRequest, loadable: Sequence[MaSkill], native: JsonValue
+async def tell_skill_notices(
+    request: ProviderPreparationRequest, split: ChannelSkills, native: JsonValue
 ) -> None:
-    """Tell a new conversation, once, the skills it loads (`loadable_skills_notice`): only
-    on mux's created mark, as `tell_left_out`."""
-    from daimon.core.turn.prepare import loadable_notice
+    """Tell a new conversation, once, the skills it loads (`loadable_notice`) and those it
+    goes without past the attached limit (`left_out_notice`): only on mux's created mark,
+    as `tell_left_out`."""
+    from daimon.core.turn.prepare import left_out_notice, loadable_notice
 
-    if not loadable or not (isinstance(native, dict) and native.get(SESSION_CREATED)):
+    if not (split.loadable or split.left_out) or not (
+        isinstance(native, dict) and native.get(SESSION_CREATED)
+    ):
         return
-    admission = request.admission
-    text = await loadable_notice(request.deps, admission, request.tenant_id, loadable)
-    if text is None:
-        return
+    deps, admission, tenant_id = request.deps, request.admission, request.tenant_id
+    texts = [
+        text
+        for text in (
+            await loadable_notice(deps, admission, tenant_id, split.loadable),
+            await left_out_notice(deps, admission, tenant_id, split.left_out),
+        )
+        if text is not None
+    ]
     try:
         async with request.deps.sessionmaker.begin() as db:
             await record_agent_notices(
@@ -889,7 +901,7 @@ async def tell_loadable(
                 platform=request.platform,
                 thread_id=request.thread_id,
                 agent_id=admission.agent.id,
-                texts=[text],
+                texts=texts,
             )
     except SQLAlchemyError as error:  # the notice is advisory; never block the reply
         log.warning("session_skills.notice_failed", causes=backend_refusal_causes(error))

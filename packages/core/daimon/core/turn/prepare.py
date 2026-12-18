@@ -342,9 +342,9 @@ class CreatedSession:
     mapping_id: uuid.UUID = field(default_factory=uuid.uuid4)
     # The block naming the skills it loads instead (`loadable_skills_notice`), for its first send.
     skill_notice: str | None = None
-    # Names of the channel's skills this session could not attach (`fit_attached`), told to
-    # its agent when its mapping row is written (`insert_mapping`).
-    left_out: tuple[str, ...] = ()
+    # The notice naming the skills it could not attach (`left_out_notice`), told to its
+    # agent when its mapping row is written (`insert_mapping`).
+    left_out: str | None = None
 
 
 async def _skill_names(
@@ -356,6 +356,17 @@ async def _skill_names(
     if found is None:
         return (f"{len(skills)} skills",)
     return tuple(skill.name for skill in found)
+
+
+async def left_out_notice(
+    deps: TurnDeps, admission: Admission, tenant_id: uuid.UUID, left_out: Sequence[MaSkill]
+) -> str | None:
+    """The block naming the skills a new conversation goes without past the attached limit
+    (`fit_attached`); None when it has none."""
+    if not left_out:
+        return None
+    names = await _skill_names(deps, admission, tenant_id, left_out)
+    return missing_skills_notice(names, attached_limit=AGENT_SKILL_CAP)
 
 
 async def loadable_notice(
@@ -476,9 +487,8 @@ async def create_ma_session(
 
     # A new session takes this place's current identity features and keeps them.
     identity = session_identity(admission, deps.mcp)
-    attached = fit_attached(identity, admission)
-    over = tuple(skill for skill in admission.channel_skills if skill not in attached)
-    admission = replace(admission, channel_skills=attached)
+    fit = fit_attached(identity, admission)
+    admission = replace(admission, channel_skills=fit.kept)
 
     async def create(skills: tuple[MaSkill, ...]) -> BetaManagedAgentsSession:
         return await create_session(
@@ -572,7 +582,7 @@ async def create_ma_session(
     )
     try:
         skill_notice = await loadable_notice(deps, admission, tenant_id, loadable)
-        left_out = await _skill_names(deps, admission, tenant_id, over) if over else ()
+        left_out = await left_out_notice(deps, admission, tenant_id, fit.over)
         async with deps.sessionmaker() as session:
             personal_memory_store_id = await get_personal_memory_store_id(
                 session, tenant_id=tenant_id, agent_id=agent_uuid, account_id=admission.account_id
@@ -713,14 +723,14 @@ async def insert_mapping(
             admission.grant is not None and admission.grant.public_thread,
         ),
     )
-    if created.left_out:
+    if created.left_out is not None:
         await record_agent_notices(
             db,
             tenant_id=tenant_id,
             platform=platform,
             thread_id=thread_id,
             agent_id=admission.agent.id,
-            texts=[missing_skills_notice(created.left_out, attached_limit=AGENT_SKILL_CAP)],
+            texts=[created.left_out],
         )
     return FreshSession(
         ma_session_id=created.ma_session_id,
