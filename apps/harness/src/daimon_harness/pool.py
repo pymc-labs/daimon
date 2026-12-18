@@ -348,7 +348,10 @@ class Pool:
                 raise HTTPException(status_code=503, detail="pool_start_failed") from None
             self.connect(conversation, nonce)
             if not await self.wait_ready(conversation):
-                logger.warning("pool.start_failed key=%s error=not ready", key)
+                tail = ""
+                with contextlib.suppress(PoolRuntimeError, httpx.HTTPError):
+                    tail = await self.runtime.logs(key)
+                logger.warning("pool.start_failed key=%s error=not ready log=%r", key, tail)
                 await self.drop(conversation)
                 raise HTTPException(status_code=503, detail="pool_start_failed")
         finally:

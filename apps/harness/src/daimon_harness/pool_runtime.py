@@ -38,6 +38,7 @@ POOL_LABEL: Final = "daimon.pool"
 KEY_LABEL: Final = "daimon.pool.key"
 NONCE_LABEL: Final = "daimon.pool.nonce"
 STOP_GRACE_S: Final = 10
+LOG_TAIL: Final = 40
 #: A subset of Docker's default capabilities, what the supervisor needs and no more.
 CAPABILITIES: Final = ("CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETUID", "SETGID")
 
@@ -105,6 +106,10 @@ class Runtime(Protocol):
 
     async def drop_volume(self, key: str) -> None:
         """Delete the key's home volume. Absent is fine."""
+        ...
+
+    async def logs(self, key: str) -> str:
+        """The last lines the container wrote, for a start failure; empty when it is absent."""
         ...
 
 
@@ -369,6 +374,19 @@ class DockerRuntime:
         name = self._volume(await self._own(), key)
         await self._call("DELETE", f"{API_PREFIX}/volumes/{name}", accept=(404,))
 
+    async def logs(self, key: str) -> str:
+        name = self._name(await self._own(), key)
+        params = {"stdout": "1", "stderr": "1", "tail": str(LOG_TAIL)}
+        reply = await self._call(
+            "GET", f"{API_PREFIX}/containers/{name}/logs", params=params, accept=(404,)
+        )
+        data, text = reply.content if reply.status_code == 200 else b"", bytearray()
+        while len(data) >= 8:  # frames: stream byte, three zero bytes, big-endian length
+            size = int.from_bytes(data[4:8])
+            text += data[8 : 8 + size]
+            data = data[8 + size :]
+        return text.decode(errors="replace")
+
 
 #: Starts whatever stands in for a container and returns the function that stops it.
 Launcher = Callable[[str, Mapping[str, str]], Awaitable[Callable[[], Awaitable[None]]]]
@@ -426,6 +444,9 @@ class FakeRuntime:
 
     async def drop_volume(self, key: str) -> None:
         self.volume_keys.discard(check_key(key))
+
+    async def logs(self, key: str) -> str:
+        return ""
 
     async def crash(self, key: str) -> None:
         """The container dies and stays listed as stopped, as after a crash."""

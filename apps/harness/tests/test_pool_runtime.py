@@ -201,6 +201,20 @@ async def test_volumes_list_and_drop() -> None:
     assert (calls[-1].method, calls[-1].url.path) == ("DELETE", f"/v1.45/volumes/stack_conv_{KEY}")
 
 
+async def test_logs_joins_the_engine_frames_and_tolerates_absent() -> None:
+    def frame(stream: int, text: bytes) -> bytes:
+        return bytes([stream, 0, 0, 0]) + len(text).to_bytes(4) + text
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if KEY not in request.url.path:
+            return httpx.Response(404, json={"message": "no such container"})
+        assert dict(request.url.params) == {"stdout": "1", "stderr": "1", "tail": "40"}
+        return httpx.Response(200, content=frame(1, b"starting\n") + frame(2, b"refused\n"))
+
+    assert await runtime(handler).logs(KEY) == "starting\nrefused\n"
+    assert await runtime(handler).logs("sh-" + "1" * 40) == ""
+
+
 @pytest.mark.parametrize("key", ["", "sh-abc", "../x", KEY + "0", "sh-" + "G" * 40])
 async def test_a_key_that_is_not_a_conversation_digest_is_refused(key: str) -> None:
     calls: list[httpx.Request] = []
