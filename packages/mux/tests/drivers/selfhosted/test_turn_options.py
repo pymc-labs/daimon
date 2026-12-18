@@ -20,6 +20,7 @@ from mux.contracts.resources import (
     AgentSpec,
     Environment,
     EnvironmentSpec,
+    MCPConnection,
     SessionSpec,
     ToolSpec,
 )
@@ -110,6 +111,7 @@ async def send(
     *,
     options: dict[str, Any] | None = None,
     tools: tuple[ToolSpec, ...] | None = None,
+    servers: tuple[MCPConnection, ...] | None = None,
     message: UserMessage = MESSAGE,
     abilities: ModelAbilities | None = None,
 ) -> dict[str, Any] | None:
@@ -132,6 +134,7 @@ async def send(
             name="a",
             model=ModelRef(provider="selfhosted", id="model-x", options=options or {}),
             tools=tools,
+            mcp_servers=servers,
         ),
         "agent",
     )
@@ -304,10 +307,19 @@ async def test_video_is_sent_as_a_file_with_a_made_up_name() -> None:
     ]
 
 
-async def test_read_only_denies_what_changes_the_workspace() -> None:
-    body = await send(ALL, TurnOptions(read_only=True))
+async def test_read_only_runs_no_built_in_and_asks_the_host_for_every_server_tool() -> None:
+    tools = (ToolSpec(name="read", kind="builtin"), ToolSpec(name="docs", kind="mcp_toolset"))
+    servers = (
+        MCPConnection(name="docs", url="https://d"),
+        MCPConnection(name="wiki", url="https://w"),
+    )
+    body = await send(ALL, TurnOptions(read_only=True), tools=tools, servers=servers)
     assert body is not None
-    assert body["tool_policy"] == {"bash": "deny", "write": "deny", "edit": "deny"}
+    assert body["tool_policy"] == {
+        **dict.fromkeys(("bash", "read", "write", "edit", "glob", "grep"), "deny"),
+        "docs/*": "ask",
+        "wiki/*": "ask",
+    }, "a watch report's host decides every server call; no built-in runs"
 
 
 async def test_the_tool_policy_covers_glob_grep_and_delegate() -> None:

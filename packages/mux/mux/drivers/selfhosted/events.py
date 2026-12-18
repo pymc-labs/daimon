@@ -86,6 +86,16 @@ def _unread(what: str, kinds: str) -> wire.TextPart:
     return wire.TextPart(text=f"{what} was attached here. This model can't read {kinds}.")
 
 
+def _builtins(*, search_tools: bool, workers: bool) -> set[str]:
+    """A harness's built-ins: `glob` and `grep` with `search_tools`, `delegate` with workers."""
+    names = {"bash", "read", "write", "edit"}
+    if search_tools:
+        names |= {"glob", "grep"}
+    if workers:
+        names.add("delegate")
+    return names
+
+
 def agent_tool_policy(
     spec: AgentSpec, *, search_tools: bool = True, workers: bool = False
 ) -> dict[str, Literal["auto", "ask", "deny"]]:
@@ -95,12 +105,7 @@ def agent_tool_policy(
     carry no harness permission. `glob` and `grep` get a default only for a harness
     that lists `search_tools`, and `delegate` only for a turn with workers: any other
     harness has no such tool to deny."""
-    builtin_names = {"bash", "read", "write", "edit"}
-    denied = builtin_names.copy()
-    if search_tools:
-        denied |= {"glob", "grep"}
-    if workers:
-        denied.add("delegate")
+    denied = _builtins(search_tools=search_tools, workers=workers)
     policy: dict[str, Literal["auto", "ask", "deny"]] = {}
     if spec.tools is not None:
         if any(
@@ -569,13 +574,13 @@ class SelfHostedEvents:
         if effort is not None and not (can.effort and "effort" in capabilities):
             log.info("selfhosted.effort_dropped", extra={"model": model, "effort": effort})
             effort = None
-        policy = agent_tool_policy(
-            agent.spec,
-            search_tools="search_tools" in capabilities,
-            workers=turn.workers is not None,
-        )
+        search, workers = "search_tools" in capabilities, turn.workers is not None
+        policy = agent_tool_policy(agent.spec, search_tools=search, workers=workers)
         if turn.read_only:
-            policy.update(dict.fromkeys(("bash", "write", "edit"), "deny"))
+            # Nothing runs unasked: no built-in, and every server tool waits for the host.
+            policy.update({name: "ask" for name, level in policy.items() if level == "auto"})
+            policy.update(dict.fromkeys(_builtins(search_tools=search, workers=workers), "deny"))
+            policy.update({s.name + "/*": "ask" for s in servers if s.name + "/*" not in policy})
         tokens = {r.url: r.token for r in turn.repositories if r.token is not None}
         cost = turn.max_cost_usd
         try:
