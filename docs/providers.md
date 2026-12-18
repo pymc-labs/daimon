@@ -28,7 +28,7 @@ in one conversation.
 | Spend limit for one reply | Yes | Daimon stops the reply | Daimon stops the reply | Not supported |
 | Routines | Yes | With sandbox tools turned on | Yes | Not supported |
 | Workspace export and import | Yes | Not supported | Not supported | Not supported |
-| Skills | Full | Custom and agent skills, up to 28 MiB each | Custom and channel skills, up to 28 MiB each; small text skills share 2 MiB | Seeded defaults only |
+| Skills | Full | Custom and agent skills, up to 28 MiB each | Custom and channel skills, up to 28 MiB each; small text skills share 2 MiB | Custom and channel skills, 8 MiB each |
 
 A provider that cannot meet a channel's requirements refuses the reply.
 
