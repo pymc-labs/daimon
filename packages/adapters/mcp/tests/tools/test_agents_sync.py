@@ -23,6 +23,7 @@ from daimon.adapters.mcp.tools.agents import (
     _create_agent_impl,  # pyright: ignore[reportPrivateUsage]
 )
 from daimon.core.scope import DeploymentDefault
+from daimon.core.skill_sync import sync_agent_skills
 from daimon.core.specs import SkillRepo
 from daimon.testing import make_fernet
 from daimon.testing.factories import make_cli_principal
@@ -154,12 +155,21 @@ async def test_create_agent_impl_returns_sync_warnings_on_partial_failure(
     )
 
     # Simulate fetch failure by raising from fetch_tarball.
-    with patch("daimon.core.skill_sync.orchestrator.GitHubTarballFetcher") as mock_fetcher_cls:
+    with (
+        patch("daimon.core.skill_sync.orchestrator.GitHubTarballFetcher") as mock_fetcher_cls,
+        patch(
+            "daimon.adapters.mcp.tools.agents.sync_agent_skills", wraps=sync_agent_skills
+        ) as synced,
+    ):
         mock_fetcher_cls.return_value.fetch_tarball = AsyncMock(
             side_effect=Exception("simulated network error")
         )
         # tool must NOT raise even when sync fails entirely
         result = await _create_agent_impl(runtime, auth, spec)
+
+    assert synced.call_args.kwargs["account_id"] == account_id, (
+        "a self-hosted agent's skills are written as the person who made it"
+    )
 
     assert result.name == agent_name, "AgentInfo should still be returned on sync failure"
     assert result.id == agent_id, "AgentInfo should carry the MA-assigned id"

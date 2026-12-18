@@ -22,7 +22,6 @@ from cryptography.fernet import MultiFernet
 from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_target import AgentTarget, ChangeRecorder, load_target
 from daimon.core.channel_backend import backend_refusal_causes
-from daimon.core.defaults.ma_index import list_skills_lenient
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
     MA_METADATA_KEY_NAME,
@@ -33,12 +32,13 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.github_repo_auth import normalize_owner_repo
-from daimon.core.ma_resolver import list_skills_lenient_cached
 from daimon.core.mux_compat import list_skill_versions
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.skill_library import SyncedSkill, github_url_of
+from daimon.core.skill_listing import library_rows, reads_catalog
 from daimon.core.skill_sync.orchestrator import SyncReport, sync_agent_skills
 from daimon.core.skill_sync.resync_lock import hold_resync_locks
+from daimon.core.skills.selfhosted import catalog_of, stored_versions
 from daimon.core.specs import SkillRepo
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import GitHubPushResyncRow, Role, UserSkillRow
@@ -491,12 +491,11 @@ async def _target(deps: AgentEditDeps, actor: AgentActor, ma_agent_id: str) -> A
     return target
 
 
-async def _listing(deps: AgentEditDeps) -> list[SkillListResponse]:
+async def _listing(deps: AgentEditDeps, actor: AgentActor) -> list[SkillListResponse]:
     try:
-        if deps.resolver_cache is not None:
-            rows, _ = await list_skills_lenient_cached(deps.client, deps.resolver_cache)
-        else:
-            rows, _ = await list_skills_lenient(deps.client)
+        rows, _ = await library_rows(
+            deps.client, deps.session_factory, tenant_id=actor.tenant_id, cache=deps.resolver_cache
+        )
     except (anthropic.APIError, httpx.HTTPError) as error:
         _log.warning("agent_github.skills_listing_failed", causes=backend_refusal_causes(error))
         return []
@@ -529,12 +528,20 @@ async def _version_times(
         if not known:
             async with gate:
                 try:
-                    async for row in list_skill_versions(
-                        deps.client, skill_id, limit=_VERSION_PAGE, scope=actor.scope()
-                    ):
-                        if row.version == version:
-                            at = _parse_time(row.created_at)
-                            break
+                    if reads_catalog(deps.client, skill_id):
+                        held = await stored_versions(
+                            catalog_of(deps.session_factory, actor.tenant_id),
+                            actor.scope(),
+                            skill_id,
+                        )
+                        at = next((v.created_at for v in held if v.version == version), None)
+                    else:
+                        async for row in list_skill_versions(
+                            deps.client, skill_id, limit=_VERSION_PAGE, scope=actor.scope()
+                        ):
+                            if row.version == version:
+                                at = _parse_time(row.created_at)
+                                break
                 except (anthropic.AnthropicError, httpx.HTTPError, MuxError) as error:
                     # Any provider or scope failure leaves the time empty: the panel still answers.
                     _log.warning(
@@ -582,7 +589,7 @@ async def _panel(
             tenant_id=actor.tenant_id,
             repo_refs={(s.repo, f"refs/heads/{s.branch}") for s in sources},
         )
-    listing = await _listing(deps)
+    listing = await _listing(deps, actor)
     times = await _version_times(deps, actor, agent, listing, version_times)
     return GitHubPanel(
         configured=configured,

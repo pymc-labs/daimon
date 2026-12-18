@@ -1,15 +1,17 @@
-"""Executable record: where a self-hosted agent's skills are written, and what still is not.
+"""Executable record: where a self-hosted agent's skills are written and read from.
 
 A skill, a channel skill or a new version goes to Daimon's own catalog (`neutral_skill_versions`),
 never to a provider. Every way to add a skill to an agent ends in `add_agent_skill`, which routes a
 self-hosted agent to `skills.selfhosted`; every way to add one to a channel ends in
 `add_skill_to_channel`. A new caller of either is a new path: decide it here. A library skill an
 agent pins is copied into the catalog once (`pin_library_skills`); a server skill is kept there too
-and its followers repinned (`server_skills.selfhosted`); the display listings stay Anthropic-only.
-Change this record with the behaviour.
+and its followers repinned (`server_skills.selfhosted`). Skills synced from a GitHub repo go to the
+catalog and are pinned on the record (`skill_sync.selfhosted`); every way to sync ends in
+`sync_agent_skills`.
 
-Skills synced from a GitHub repo go to the catalog too, and are pinned on the record
-(`skill_sync.selfhosted`); every way to sync ends in `sync_agent_skills`.
+The library lists and reads them with or without an Anthropic key (`skill_listing.library_rows`):
+the web app, the CLI, the MCP tools and the agent's GitHub panel read one listing. Change this
+record with the behaviour.
 
 Sizes count decoded bytes everywhere (28 MiB a skill, 56 MiB a reply): a skill is refused when it
 is added, and a reply that still holds too many leaves the last ones out with a notice.
@@ -19,18 +21,28 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import uuid
 from pathlib import Path
 
+import httpx
 import pytest
-from daimon.core import channel_skills
-from daimon.core.anthropic_guard import without_anthropic
+from anthropic import AsyncAnthropic
+from daimon.core import channel_skills, skill_library
+from daimon.core.agent_editing import AgentActor, AgentEditDeps
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER, without_anthropic
+from daimon.core.authz import Subject, Surface
 from daimon.core.mux_backend import resource_scope
+from daimon.core.skill_library_files import create_custom_skill
+from daimon.core.skill_sync.orchestrator import sync_agent_skills
 from daimon.core.skills.add import add_agent_skill
 from daimon.core.skills.ingest import SkillBundle, bundle_from_files
-from daimon.core.skills.selfhosted import add_selfhosted_skill
+from daimon.core.skills.selfhosted import add_selfhosted_skill, catalog_of
+from daimon.core.specs import SkillRepo
 from daimon.core.stores.domain import ChannelSkillRow
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
-from daimon.core.turn.selfhosted_tools import build_turn_tools
+from daimon.core.turn.selfhosted_tools import build_turn_tools, load_turn_skill_bundles
+from daimon.testing.archives import make_tarball
+from daimon.testing.crypto import make_fernet
 from daimon.testing.db import (  # noqa: F401
     db_clean,
     db_engine,
@@ -41,8 +53,8 @@ from daimon.testing.db import (
 )
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
-from mux.contracts.ids import ModelRef, SkillRef
-from mux.contracts.resources import AgentSpec
+from mux.contracts.ids import ModelRef, Revision, SkillRef
+from mux.contracts.resources import AgentPatch, AgentSpec
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 PACKAGES = Path(channel_skills.__file__).parents[3]
@@ -70,8 +82,7 @@ CHANNEL_SKILL_PATHS = {
     "testing/daimon/testing/admin_resources.py",
 }
 #: Modules that sync an agent's repo skills: all through `sync_agent_skills`, which takes a
-#: self-hosted agent by its id or name. The create-agent tool syncs only the Claude record
-#: it has just made.
+#: self-hosted agent by its id or name and, for one, the account its skills are written as.
 SYNC_PATHS = {
     "adapters/cli/daimon/adapters/cli/commands/skills.py",
     "adapters/mcp/daimon/adapters/mcp/tools/agents.py",
@@ -226,3 +237,74 @@ async def test_sizes_count_decoded_bytes_at_the_channel_add_and_the_turn(
     )
     assert [skill.name for skill in tools.skills] == ["one", "two"]
     assert [(skip.reason, skip.name) for skip in tools.skipped] == [("too_large", "three")]
+
+
+def skill_md(name: str) -> bytes:
+    return f"---\nname: {name}\ndescription: Does {name}.\n---\nDo {name}.".encode()
+
+
+async def test_library_and_github_skills_load_and_are_listed_with_no_anthropic_key(
+    db_session_factory: async_sessionmaker[AsyncSession], tmp_path: Path
+) -> None:
+    """One agent holds a library skill and a repo's skill; the turn loads both, the listing shows both."""
+    async with db_session_factory() as db, db.begin():
+        tenant = await make_tenant(db)
+        account = await make_account(db, tenant=tenant)
+    scope = resource_scope(tenant_id=str(tenant.id), account_id=str(account.id))
+    records = SelfHostedAgents(db_session_factory)
+    record = await records.create(
+        scope,
+        AgentSpec(name="helper", model=ModelRef(provider="selfhosted", id="gpt-6-luna")),
+        key="create",
+    )
+    keyless = AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
+    deps = AgentEditDeps(client=keyless, session_factory=db_session_factory, public_url=None)
+    actor = AgentActor(
+        tenant_id=tenant.id,
+        account_id=account.id,
+        subject=Subject(is_admin=True, platform_user_id=str(account.id)),
+        surface=Surface.WEB,
+    )
+    tarball = make_tarball({"r-main/deploy/SKILL.md": skill_md("deploy")})
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, content=tarball))
+    )
+
+    with without_anthropic():
+        # A library skill, as the library page and a server skill's sync store it.
+        library = await create_custom_skill(
+            deps, actor=actor, files={"SKILL.md": skill_md("notes")}
+        )
+        synced = await sync_agent_skills(
+            principal_id=uuid.uuid4(),
+            tenant_id=tenant.id,
+            agent_name="helper",
+            target_ma_agent_id=record.ref.id,
+            account_id=account.id,
+            repos=[SkillRepo(url="https://github.com/o/r", branch="main", split=True)],
+            sessionmaker=db_session_factory,
+            fernet=make_fernet(),
+            http_client=http,
+            anthropic_client=keyless,
+        )
+        held = await records.retrieve(scope, record.ref)
+        await records.update(
+            scope,
+            record.ref,
+            AgentPatch(skills=(*(held.spec.skills or ()), SkillRef(id=library.id, version="1"))),
+            expected=Revision(local=held.revision.local),
+            key="pin",
+        )
+        agent = await records.retrieve(scope, record.ref)
+        loaded = await load_turn_skill_bundles(
+            tmp_path,
+            agent.spec.skills or (),
+            scope=scope,
+            catalog=catalog_of(db_session_factory, tenant.id),
+            agent=agent,
+        )
+    listed = await skill_library.list_library(deps, actor=actor, descriptions={})
+
+    assert synced.synced == 1
+    assert sorted(bundle.preview.name for bundle in loaded.values()) == ["deploy", "notes"]
+    assert sorted(skill.name for skill in listed) == ["helper/deploy", "notes"]

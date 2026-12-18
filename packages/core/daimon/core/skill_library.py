@@ -15,15 +15,17 @@ from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.agent_skill_files import MAX_EDIT_BYTES, download_files
 from daimon.core.agent_target import ChangeRecorder
 from daimon.core.defaults.loader import parse_skill_markdown
-from daimon.core.defaults.ma_index import list_agents_by_tenant, list_skills_lenient
+from daimon.core.defaults.ma_index import list_agents_by_tenant
 from daimon.core.defaults.metadata import strip_tenant_prefix
 from daimon.core.defaults.report import Action
 from daimon.core.errors import DaimonError
 from daimon.core.mux_compat import list_skill_versions
 from daimon.core.platform_names import known_channel_label
+from daimon.core.skill_listing import library_rows, reads_catalog
 from daimon.core.skills.attachments import delete_skill_unless_attached
 from daimon.core.skills.fetch import GitHubFetchError
 from daimon.core.skills.pipeline import run_skill_sync
+from daimon.core.skills.selfhosted import catalog_of, stored_versions
 from daimon.core.stores import server_skills as server_skills_store
 from daimon.core.stores import web_audit
 from daimon.core.stores.channel_skills import list_tenant_channel_skills
@@ -144,7 +146,9 @@ def title_of(name: str) -> str:
 async def _library(
     deps: AgentEditDeps, actor: AgentActor, descriptions: Mapping[str, str]
 ) -> list[LibrarySkill]:
-    rows, _truncated = await list_skills_lenient(deps.client)
+    rows, _truncated = await library_rows(
+        deps.client, deps.session_factory, tenant_id=actor.tenant_id
+    )
     agents = await list_agents_by_tenant(
         deps.client, tenant_id=actor.tenant_id, records=deps.session_factory
     )
@@ -272,7 +276,9 @@ async def get_library_skill(
 async def library_skill(
     deps: AgentEditDeps, actor: AgentActor, skill_id: str
 ) -> tuple[SkillListResponse, str]:
-    rows, _truncated = await list_skills_lenient(deps.client)
+    rows, _truncated = await library_rows(
+        deps.client, deps.session_factory, tenant_id=actor.tenant_id
+    )
     for row, name in own_skills(actor, rows):
         if row.id == skill_id:
             return row, name
@@ -313,6 +319,18 @@ async def skill_versions(
     require_admin(actor, "The skill library")
     _row, name = await library_skill(deps, actor, skill_id)
     authors = await version_authors(deps, tenant_id=actor.tenant_id, name=name)
+    if reads_catalog(deps.client, skill_id):
+        held = await stored_versions(
+            catalog_of(deps.session_factory, actor.tenant_id), actor.scope(), skill_id
+        )
+        return [
+            SkillVersionDoc(
+                version=v.version,
+                created_at="" if v.created_at is None else v.created_at.isoformat(),
+                author=authors.get(v.version),
+            )
+            for v in reversed(held)
+        ]
     try:
         found = [
             SkillVersionDoc(

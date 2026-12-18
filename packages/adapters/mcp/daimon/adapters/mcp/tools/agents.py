@@ -906,6 +906,7 @@ async def _create_agent_impl(
                 tenant_id=auth.tenant_id,
                 agent_name=spec.name,
                 repos=spec.skill_repos,
+                account_id=auth.account_id,
                 sessionmaker=runtime.session_factory,
                 fernet=runtime.fernet,
                 http_client=http_client,

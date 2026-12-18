@@ -69,7 +69,45 @@ def refuse_oversize(sizes: Iterable[int]) -> None:
         )
 
 
-def _version_number(version: str) -> int:
+def catalog_of(
+    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID | str
+) -> PostgresNeutralCatalog:
+    """The team's self-hosted catalog."""
+    return PostgresNeutralCatalog(sessions, provider=LOOP.provider, account_scope_id=str(tenant_id))
+
+
+def _is_person(scope: Scope) -> bool:
+    try:
+        uuid.UUID(scope.account_id)
+    except ValueError:
+        return False
+    return True
+
+
+async def stored_versions(
+    catalog: PostgresNeutralCatalog, scope: Scope, skill_id: str
+) -> tuple[SkillVersion, ...]:
+    """Every version of a catalog skill the caller can see, oldest first.
+
+    The team library's, and the caller's own when the scope is a person's (a service has none).
+    """
+    held = list(await catalog.library_versions(scope, skill_id))
+    if _is_person(scope):
+        held += [row for row in await catalog.list_skills(scope) if row.skill_id == skill_id]
+    return tuple(sorted(held, key=lambda row: version_number(row.version)))
+
+
+async def stored_version(
+    catalog: PostgresNeutralCatalog, scope: Scope, skill_id: str, version: str
+) -> SkillVersion | None:
+    """One version of a catalog skill: the caller's own, else the team library's."""
+    return await catalog.get_skill(scope, skill_id, version) or await catalog.get_library_skill(
+        scope, skill_id, version
+    )
+
+
+def version_number(version: str) -> int:
+    """A stored version as its number; anything else sorts first."""
     return int(version) if version.isdigit() else 0
 
 
@@ -144,11 +182,9 @@ class SelfHostedSkillHost:
     async def _stored(self, agent: Agent, pin: SkillRef) -> SkillVersion | None:
         if pin.version is None:
             return None
-        return (
-            await self.catalog.get_skill(self.scope, pin.id, pin.version)
-            or await self.catalog.get_agent_skill(self.scope, agent, pin)
-            or await self.catalog.get_library_skill(self.scope, pin.id, pin.version)
-        )
+        return await stored_version(
+            self.catalog, self.scope, pin.id, pin.version
+        ) or await self.catalog.get_agent_skill(self.scope, agent, pin)
 
     async def mount_names(self, agent: Agent, pin: SkillRef) -> set[str]:
         """The name a pinned skill mounts under: a seeded skill's id, else its bundle's name."""
@@ -159,9 +195,8 @@ class SelfHostedSkillHost:
 
     async def _versions(self, skill_id: str) -> list[int]:
         return [
-            _version_number(row.version)
-            for row in await self.catalog.list_skills(self.scope)
-            if row.skill_id == skill_id
+            version_number(row.version)
+            for row in await stored_versions(self.catalog, self.scope, skill_id)
         ]
 
     async def latest_version(self, skill_id: str) -> str:

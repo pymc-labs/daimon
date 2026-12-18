@@ -44,7 +44,6 @@ from daimon.core.defaults.ma_index import (
     find_attach_mount_collision,
     find_skill_by_display_title,
     list_agents_by_tenant,
-    list_skills_lenient,
 )
 from daimon.core.defaults.metadata import strip_tenant_prefix, tenant_scoped_display_title
 from daimon.core.defaults.report import Action, ResourceOutcome
@@ -55,9 +54,11 @@ from daimon.core.ma import update_agent_with_version_retry
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import update_agent
+from daimon.core.skill_listing import find_library_row, library_rows, reads_catalog
 from daimon.core.skills.attachments import delete_skill_unless_attached, still_attached_message
 from daimon.core.skills.fetch import GitHubFetchError
 from daimon.core.skills.pipeline import run_skill_sync
+from daimon.core.skills.selfhosted import catalog_of, stored_versions
 from daimon.core.stores.seeded_skills import list_seeded_skill_names, load_seeded_skill
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
@@ -368,7 +369,9 @@ async def _list_impl(
     auth: AuthIdentity,
     origin_context_id: str | None = None,
 ) -> list[SkillInfo]:
-    rows, _truncated = await list_skills_lenient(runtime.client)
+    rows, _truncated = await library_rows(
+        runtime.client, runtime.session_factory, tenant_id=auth.tenant_id
+    )
     caller = await _skill_view(runtime, auth, origin_context_id)
     owners = await load_skill_owners(runtime, caller, auth.tenant_id)
     result: list[SkillInfo] = []
@@ -395,12 +398,21 @@ async def _get_impl(
     origin_context_id: str | None = None,
 ) -> SkillDetail:
     canonical = tenant_scoped_display_title(tenant_id=auth.tenant_id, name=name)
-    skill = await find_skill_by_display_title(runtime.client, canonical, on_truncation="degrade")
+    skill = await find_library_row(
+        runtime.client, runtime.session_factory, tenant_id=auth.tenant_id, display_title=canonical
+    )
     if skill is None or await _hidden(runtime, auth, skill, origin_context_id):
         raise ToolError(f"skill '{name}' not found in this server's skills")
-    version_count = 0
-    async for _ in walk_skill_versions(runtime.client, skill.id, scope=mcp_scope(auth)):
-        version_count += 1
+    if reads_catalog(runtime.client, skill.id):
+        version_count = len(
+            await stored_versions(
+                catalog_of(runtime.session_factory, auth.tenant_id), mcp_scope(auth), skill.id
+            )
+        )
+    else:
+        version_count = 0
+        async for _ in walk_skill_versions(runtime.client, skill.id, scope=mcp_scope(auth)):
+            version_count += 1
     return SkillDetail(
         name=name,
         id=skill.id,
