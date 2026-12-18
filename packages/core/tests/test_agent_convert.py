@@ -11,7 +11,7 @@ from typing import Any, cast
 import anthropic
 import httpx
 import pytest
-from daimon.core import agent_convert, agent_lifecycle
+from daimon.core import agent_convert, agent_lifecycle, memory_carry
 from daimon.core._models import NeutralSkillVersion
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_convert import convert_agent_to_anthropic, convert_agent_to_daimon
@@ -25,7 +25,12 @@ from daimon.core.defaults.metadata import (
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.errors import UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.memory_store import selfhosted_store
+from daimon.core.memory_store import keeps_daimon_memory, selfhosted_store
+from daimon.core.memory_view import (
+    ChannelAgent,
+    get_own_personal_memory_store,
+    get_shared_memory_store,
+)
 from daimon.core.mux_backend import resource_scope
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.selfhosted_models import catalog_row
@@ -684,81 +689,122 @@ async def test_a_turn_reads_a_converted_records_skills_from_its_catalog_copy(
     assert uploaded == [("SKILL.md",)], f"from the catalog bundle: {uploaded}"
 
 
-async def test_convert_carries_every_memory_both_ways_and_names_it(
-    db_session: AsyncSession,
-    db_session_factory: async_sessionmaker[AsyncSession],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """One memory per agent: a convert copies the shared, personal and channel memory to the
-    new record's side, retires the old stores and tells the person what came along."""
-    tenant = await make_tenant(db_session)
-    person = await make_account(db_session, tenant=tenant)
-    await db_session.commit()
+_SEEDED = {
+    SHARED_SCOPE: "team",
+    channel_scope("discord", "c1"): "room\x00",
+}
+
+
+async def _memory_on_anthropic(
+    db: AsyncSession,
+    router: MARouter,
+    tenant_id: uuid.UUID,
+    person: uuid.UUID,
+    agent: str = "agent_ma1",
+) -> tuple[anthropic.AsyncAnthropic, FakeMemoryStoreState, dict[str, str]]:
+    """`agent` with a shared, a personal and a channel store on Anthropic."""
     state = FakeMemoryStoreState()
-    router = _skill_router(tenant.id)
     client = build_fake_anthropic(
         combine_handlers(make_fake_memory_store_handler(state), router.dispatch)
     )
-    old = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_ma1")
     seeded: dict[str, str] = {}
-    for scope, content in (
-        (SHARED_SCOPE, "team"),
-        (personal_scope(person.id), "mine"),
-        (channel_scope("discord", "c1"), "room\x00"),
-    ):
+    for scope, content in (*_SEEDED.items(), (personal_scope(person), "mine")):
         store = await client.beta.memory_stores.create(name=scope)
         await client.beta.memory_stores.memories.create(store.id, path="/m.md", content=content)
         seeded[scope] = store.id
-    keys = {"tenant_id": tenant.id, "agent_id": old}
-    await bindings.insert_memory_store(db_session, memory_store_id=seeded[SHARED_SCOPE], **keys)
+    keys = {
+        "tenant_id": tenant_id,
+        "agent_id": derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent),
+    }
+    await bindings.insert_memory_store(db, memory_store_id=seeded[SHARED_SCOPE], **keys)
     await bindings.insert_personal_memory_store(
-        db_session,
-        account_id=person.id,
-        memory_store_id=seeded[personal_scope(person.id)],
-        **keys,
+        db, account_id=person, memory_store_id=seeded[personal_scope(person)], **keys
     )
     await bindings.insert_channel_memory_store(
-        db_session,
+        db,
         platform="discord",
         channel_id="c1",
         memory_store_id=seeded[channel_scope("discord", "c1")],
         **keys,
     )
-    await db_session.commit()
-    _downloads(monkeypatch)
-    moved = await convert_agent_to_daimon(
+    await db.commit()
+    return client, state, seeded
+
+
+async def _selfhosted_tenant(db: AsyncSession) -> tuple[uuid.UUID, uuid.UUID]:
+    """A tenant whose default self-hosted model is set up, and a person in it."""
+    setup = await selfhosted_setup(db)
+    row = catalog_row(
+        ModelEntry.model_validate(entry(FLASH)),
+        tenant_id=setup.tenant_id,
+        environment_id=setup.environment_id,
+        now=datetime.now(UTC),
+    )
+    await selfhosted_catalog.replace_models(
+        db, tenant_id=setup.tenant_id, environment_id=setup.environment_id, rows=[row]
+    )
+    person = await make_account(db, tenant=await get_tenant(db, setup.tenant_id))
+    await db.commit()
+    return setup.tenant_id, person.id
+
+
+async def _to(
+    client: anthropic.AsyncAnthropic,
+    sessions: async_sessionmaker[AsyncSession],
+    tenant_id: uuid.UUID,
+    person: uuid.UUID,
+    provider: Provider,
+) -> agent_convert.ConvertedAgent:
+    return await convert_agent_to_daimon(
         client,
-        db_session_factory,
-        tenant_id=tenant.id,
+        sessions,
+        tenant_id=tenant_id,
         name="analyst",
         subject=Subject(is_admin=True),
-        account_id=person.id,
+        provider=provider,
+        account_id=person,
     )
+
+
+async def test_convert_to_and_from_self_hosted_carries_every_memory_and_names_it(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One memory per agent: a move to self-hosted copies the shared, personal and channel
+    memory into Daimon's database, retires the Anthropic stores and names what came along;
+    a move back copies it to Anthropic again."""
+    tenant_id, person = await _selfhosted_tenant(db_session)
+    client, state, seeded = await _memory_on_anthropic(
+        db_session, _skill_router(tenant_id), tenant_id, person
+    )
+    _downloads(monkeypatch)
+    moved = await _to(client, db_session_factory, tenant_id, person, LOOP.provider)
 
     assert agent_convert.move_receipt(moved)[0] == (
         "Memory copied: shared memory (1 file), personal memory of 1 person (1 file),"
         " memory of 1 channel (1 file)."
     ), moved
-    new = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=moved.agent.id)
+    new = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=moved.agent.id)
     for scope, content in (
         (SHARED_SCOPE, "team"),
-        (personal_scope(person.id), "mine"),
+        (personal_scope(person), "mine"),
         (channel_scope("discord", "c1"), "room\ufffd"),
     ):
         store = await selfhosted_store(
-            db_session_factory, tenant_id=tenant.id, agent_id=new, scope=scope
+            db_session_factory, tenant_id=tenant_id, agent_id=new, scope=scope
         )
         assert store is not None, f"copied into Daimon's store: {scope}"
         [record] = await store.records()
         assert await store.read(record) == content, scope
     assert state.stores[seeded[SHARED_SCOPE]]["archived_at"], "the shared store is archived"
-    assert seeded[personal_scope(person.id)] not in state.stores, "a person's is deleted"
+    assert seeded[personal_scope(person)] not in state.stores, "a person's is deleted"
     async with db_session_factory() as session:
         assert (
-            await bindings.get_memory_store_id(session, tenant_id=tenant.id, agent_id=new) is None
+            await bindings.get_memory_store_id(session, tenant_id=tenant_id, agent_id=new) is None
         )
 
-    created = ma_agent(id="agent_ma2", name="analyst", tenant_id=tenant.id)
+    created = ma_agent(id="agent_ma2", name="analyst", tenant_id=tenant_id)
 
     async def none(*_a: object, **_k: object) -> list[object]:
         return []
@@ -772,20 +818,120 @@ async def test_convert_carries_every_memory_both_ways_and_names_it(
     back = await convert_agent_to_anthropic(
         client,
         db_session_factory,
-        tenant_id=tenant.id,
+        tenant_id=tenant_id,
         name="analyst",
         subject=Subject(is_admin=True),
         public_url=None,
     )
 
     assert agent_convert.move_receipt(back)[0] == agent_convert.move_receipt(moved)[0]
-    claude = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_ma2")
+    claude = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id="agent_ma2")
     async with db_session_factory() as session:
-        shared = await bindings.get_memory_store_id(session, tenant_id=tenant.id, agent_id=claude)
+        shared = await bindings.get_memory_store_id(session, tenant_id=tenant_id, agent_id=claude)
     assert shared is not None and [m["content"] for m in state.memories[shared]] == ["team"]
     assert (
         await selfhosted_store(
-            db_session_factory, tenant_id=tenant.id, agent_id=claude, scope=SHARED_SCOPE
+            db_session_factory, tenant_id=tenant_id, agent_id=claude, scope=SHARED_SCOPE
         )
         is None
     ), "Daimon's copy is retired"
+
+
+async def test_convert_between_claude_and_openai_leaves_every_memory_on_anthropic(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An OpenAI agent keeps its memory on Anthropic: the move copies and retires nothing,
+    and the new record reads every store it had."""
+    tenant = await make_tenant(db_session)
+    person = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    client, state, seeded = await _memory_on_anthropic(
+        db_session, _skill_router(tenant.id), tenant.id, person.id
+    )
+    _downloads(monkeypatch)
+    moved = await _to(client, db_session_factory, tenant.id, person.id, "openai")
+
+    assert moved.agent.id.startswith("dm_agent_") and moved.memory is None, moved
+    assert not any("emory" in line for line in agent_convert.move_receipt(moved))
+    assert all(not store.get("archived_at") for store in state.stores.values()), "none retired"
+    agent = ChannelAgent(
+        "analyst",
+        tenant.id,
+        derive_agent_uuid(tenant_id=tenant.id, ma_agent_id=moved.agent.id),
+        person.id,
+        daimon_memory=keeps_daimon_memory(moved.agent.id),
+    )
+    for store in (
+        await get_shared_memory_store(db_session_factory, client, agent),
+        await get_own_personal_memory_store(db_session_factory, client, agent),
+    ):
+        assert store is not None and store.id in seeded.values(), "the same Anthropic store"
+        [record] = await store.records()
+        assert await store.read(record) in ("team", "mine")
+
+
+async def test_a_carry_that_fails_part_way_loses_nothing_and_a_rerun_finishes_it(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An old store is retired only after its copy is read back: a failure leaves it bound
+    and readable, and the rerun (a convert rerun carries again) completes the move."""
+    tenant = await make_tenant(db_session)
+    person = (await make_account(db_session, tenant=tenant)).id
+    await db_session.commit()
+    client, state, seeded = await _memory_on_anthropic(
+        db_session, _skill_router(tenant.id), tenant.id, person, agent="sh_agent_1"
+    )
+    archive = memory_carry.archive_memory_store
+    calls: list[str] = []
+
+    async def fail_once(*args: Any, **kwargs: Any) -> None:
+        calls.append(args[1])
+        if len(calls) == 1:
+            raise RuntimeError("cut")
+        await archive(*args, **kwargs)
+
+    async def carry() -> memory_carry.CarriedMemory | None:
+        return await memory_carry.carry_memory(
+            client,
+            db_session_factory,
+            tenant_id=tenant.id,
+            old_ma_agent_id="agent_ma1",
+            ma_agent_id="sh_agent_1",
+            agent_name="analyst",
+        )
+
+    monkeypatch.setattr(memory_carry, "archive_memory_store", fail_once)
+    with pytest.raises(RuntimeError, match="cut"):
+        await carry()
+    failed = calls[0]
+    assert not state.stores[failed].get("archived_at"), "the store whose retire failed stays"
+    assert [m["content"] for m in state.memories[failed]] == ["room\x00"], "with its memory"
+    new = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="sh_agent_1")
+    async with db_session_factory() as session:
+        bound = await bindings.list_channel_memory_stores_for_agent(
+            session, tenant_id=tenant.id, agent_id=new
+        )
+    assert [store for *_, store in bound] == [failed], "and stays bound, so a rerun finds it"
+
+    await carry()
+
+    for scope, content in (
+        (SHARED_SCOPE, "team"),
+        (channel_scope("discord", "c1"), "room\ufffd"),
+        (personal_scope(person), "mine"),
+    ):
+        store = await selfhosted_store(
+            db_session_factory, tenant_id=tenant.id, agent_id=new, scope=scope
+        )
+        assert store is not None, scope
+        [record] = await store.records()
+        assert await store.read(record) == content, f"copied once: {scope}"
+    assert all(state.stores[seeded[s]]["archived_at"] for s in _SEEDED), "the rerun retires"
+    async with db_session_factory() as session:
+        assert not await bindings.list_channel_memory_stores_for_agent(
+            session, tenant_id=tenant.id, agent_id=new
+        ), "no store is left bound"

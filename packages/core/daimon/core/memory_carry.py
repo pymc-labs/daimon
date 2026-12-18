@@ -2,10 +2,13 @@
 
 One memory per agent (`memory_store.keeps_daimon_memory`). A convert first moves the
 agent's rows to its new record (`stores.agent_rekey`), so its old stores are keyed by the
-new agent. `carry_memory` copies each one, shared, personal and channel, into the same
-kind of store on the new side, then retires the old one: an Anthropic shared or channel
-store is archived, a personal one deleted, and Daimon's stores are stamped archived (a
-person's is still erased with them). Safe to repeat: a path already copied is kept.
+new agent. Between Claude, OpenAI and Gemini that is all: the Anthropic stores stay. Only a
+move to or from self-hosted changes where the memory is kept, so `carry_memory` copies each
+store, shared, personal and channel, into the same kind of store on the new side, reads the
+copy back, and only then retires the old one: an Anthropic shared or channel store is
+archived, a personal one deleted, and Daimon's stores are stamped archived (a person's is
+still erased with them). A failure part-way retires nothing not yet copied, and a rerun
+finishes it: a path already copied is kept.
 """
 
 from __future__ import annotations
@@ -20,6 +23,8 @@ from anthropic import AsyncAnthropic
 from anthropic.types.beta.beta_managed_agents_memory_store_resource_param import (
     BetaManagedAgentsMemoryStoreResourceParam,
 )
+from daimon.core.errors import UserFacingError
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_resource import (
     ensure_channel_memory_store_and_mount,
     ensure_memory_store_and_mount,
@@ -32,7 +37,11 @@ from daimon.core.memory_store import (
     keeps_daimon_memory,
 )
 from daimon.core.mux_backend import resource_scope
-from daimon.core.mux_compat import archive_memory_store, delete_memory_store
+from daimon.core.mux_compat import (
+    archive_memory_store,
+    delete_memory_store,
+    retrieve_memory_store,
+)
 from daimon.core.stores import agent_memory_stores as bindings
 from daimon.core.stores import mux_erasure, selfhosted_memory
 from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, personal_scope
@@ -79,16 +88,27 @@ def memory_receipt(carried: CarriedMemory) -> str:
     return f"Memory copied: {', '.join(parts)}." if parts else "No memory to copy."
 
 
+def _not_copied(scope: str) -> UserFacingError:
+    return UserFacingError(
+        f"The {scope} memory wasn't fully copied, so nothing of it was removed. "
+        "Run the convert again to finish."
+    )
+
+
 async def carry_memory(
     anthropic: AsyncAnthropic,
     sessionmaker: async_sessionmaker[AsyncSession],
     *,
     tenant_id: uuid.UUID,
-    agent_id: uuid.UUID,
+    old_ma_agent_id: str,
     ma_agent_id: str,
     agent_name: str,
-) -> CarriedMemory:
-    """Copy the memory of `agent_id`, now the record `ma_agent_id`, to the stores it keeps."""
+) -> CarriedMemory | None:
+    """Copy the memory of the agent converted from `old_ma_agent_id` to `ma_agent_id` to the
+    stores the new record keeps; None when both keep it on the same side."""
+    if keeps_daimon_memory(old_ma_agent_id) == keeps_daimon_memory(ma_agent_id):
+        return None
+    agent_id = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=ma_agent_id)
     if keeps_daimon_memory(ma_agent_id):
         return await _to_daimon(anthropic, sessionmaker, tenant_id=tenant_id, agent_id=agent_id)
     return await _to_anthropic(
@@ -151,10 +171,18 @@ async def _to_daimon(
                     )
         except ScopeViolation:
             continue  # the person was erased; their erasure deletes this store
+        copy = SelfHostedMemoryStore(sessionmaker, tenant_id, target)
+        kept = {r.path: await copy.read(r) for r in await copy.records()}
+        if any(kept.get(path) != content.replace("\x00", "\ufffd") for path, content in contents):
+            raise _not_copied(scope)
         carried.add(scope, len(contents))
-        retire = delete_memory_store if account_id is not None else archive_memory_store
         with suppress(anthropic_errors.NotFoundError):
-            await retire(anthropic, store_id, scope=backend_scope)
+            if account_id is not None:
+                await delete_memory_store(anthropic, store_id, scope=backend_scope)
+            elif (
+                await retrieve_memory_store(anthropic, store_id, scope=backend_scope)
+            ).archived_at is None:
+                await archive_memory_store(anthropic, store_id, scope=backend_scope)
         async with sessionmaker() as session, session.begin():
             await clear(session)
     return carried
@@ -194,10 +222,14 @@ async def _to_anthropic(
         )
         target = AnthropicMemoryStore(anthropic, mount["memory_store_id"], backend_scope)
         present = {record.path for record in await target.records()}
-        for record in records:
-            if record.path not in present and (content := await source.read(record)) is not None:
-                await target.create(record.path, content)
-        carried.add(scope, len(records))
+        contents = [(r.path, c) for r in records if (c := await source.read(r)) is not None]
+        for path, content in contents:
+            if path not in present:
+                await target.create(path, content)
+        kept = {r.path: await target.read(r) for r in await target.records()}
+        if any(kept.get(path) != content for path, content in contents):
+            raise _not_copied(scope)
+        carried.add(scope, len(contents))
     async with sessionmaker() as session, session.begin():
         await selfhosted_memory.archive_stores_for_agent(
             session, tenant_id=tenant_id, agent_id=agent_id

@@ -17,7 +17,7 @@ in one conversation.
 | The agent's own connectors | Yes | Through Daimon | Through Daimon | Through Daimon |
 | Sealed channels and Slack DM context | Yes | Yes | Yes | Yes |
 | Multi-agent delegation | Yes | Copies of itself | Copies of itself | Copies of itself, as workers of the reply |
-| Memory across replies | Yes | Through Daimon, with its record | Through Daimon, with its record | Through Daimon, with its record |
+| Memory across replies | Yes | Through Daimon, needs an Anthropic key | Through Daimon, needs an Anthropic key | Through Daimon, kept in its database |
 | Web fetch | Yes | Through Daimon | Through Daimon | Through Daimon |
 | Web search | Yes | Yes | Yes, through Google Search | If the model lists it, its search price is known and someone is waiting on the reply |
 | Output files | Yes | Yes | Yes | Yes, from harness 0.2.0 |
@@ -51,7 +51,7 @@ pypdf) instead.
   OpenAI's size limit cannot hold, or whose tool names clash with Gemini's own,
   is off there, as is a web search that must ask first. They lack
   repository checkouts.
-- **Without an Anthropic key:** memory on Anthropic.
+- **Without an Anthropic key:** memory, except on self-hosted.
 
 ## Route channels to a backend
 
@@ -119,14 +119,13 @@ the install has an Anthropic key. MCP tools and the CLI take
 daimon agents convert <name> [--to openai|gemini|selfhosted|anthropic] [--yes]
 ```
 
-An admin runs it. Without `--to` it picks the first provider that has a key.
-A move to OpenAI, Gemini or the team's default self-hosted model keeps the
-agent's name, owner, channels and agent rules; skills only Claude has are left
-off, each named. `--to anthropic` makes it a Claude
-agent again with the same owner, threads, routines, settings and grants.
-Memory is copied; the receipt names it. Both are safe to re-run after a
-failure. They are refused while the agent has queued wakes, pending approvals
-or running jobs.
+An admin runs it. Without `--to` it picks the first keyed provider. A move to
+OpenAI, Gemini or the default self-hosted model keeps the agent's name, owner,
+channels and rules; Claude-only skills are left off, each named. `--to
+anthropic` makes it a Claude agent again with the same owner, threads,
+routines, settings and grants. Memory moves only to or from self-hosted; the
+receipt names it. Both are safe to re-run, and refused while the agent has
+queued wakes, pending approvals or running jobs.
 
 ## Run without an Anthropic key
 
@@ -135,12 +134,13 @@ keyed provider at its default model, and agents you create later live there
 too, and `daimon selfhosted init` does the same on a harness. Each is pinned and replies with no Anthropic request. Thread titles and
 participation checks use a small model from that provider. An agent still on Anthropic gets a card offering a copy on
 another provider, or asking whoever runs Daimon to add the Anthropic key.
+OpenAI and Gemini memory shows as needing setup.
 
 ## What Daimon adds on OpenAI and Gemini
 
 - **Memory.** Daimon's own tools read and write the agent's shared, personal
-  and channel memory, under the same rules as on Claude. The stores live
-  with the agent's record.
+  and channel memory, under the same rules as on Claude. The stores live on
+  Anthropic.
 - **Web fetch.** Daimon opens public https pages for the agent, checks every
   redirect and cuts long text. The place's Open web pages setting decides. Self-hosted
   agents get it too.

@@ -164,7 +164,14 @@ async def convert_agent_to_daimon(
         await _move_rows(
             sessionmaker, tenant_id=tenant_id, name=name, old_id=source.id, new_id=created.id
         )
-        memory = await _carry(anthropic, sessionmaker, tenant_id, name, created.id)
+        memory = await carry_memory(
+            anthropic,
+            sessionmaker,
+            tenant_id=tenant_id,
+            old_ma_agent_id=source.id,
+            ma_agent_id=created.id,
+            agent_name=name,
+        )
         backend = managed_agents(
             anthropic, scope=scope, resources=frozenset({("agent", source.id)})
         )
@@ -243,7 +250,14 @@ async def convert_agent_to_anthropic(
         await _move_rows(
             sessionmaker, tenant_id=tenant_id, name=name, old_id=record.ref.id, new_id=created.id
         )
-        memory = await _carry(anthropic, sessionmaker, tenant_id, name, created.id)
+        memory = await carry_memory(
+            anthropic,
+            sessionmaker,
+            tenant_id=tenant_id,
+            old_ma_agent_id=record.ref.id,
+            ma_agent_id=created.id,
+            agent_name=name,
+        )
         records, writer = SelfHostedAgents(sessionmaker), owned_scope(tenant_id, None)
         await records.archive(
             writer, records.record_ref(writer, record.ref.id), key=f"convert:{record.ref.id}"
@@ -544,24 +558,6 @@ async def _refuse_open_work(
     async with sessionmaker() as session:
         if await open_agent_work(session, tenant_id=tenant_id, agent_id=agent_id):
             raise UserFacingError(f"{name} is still working. Try again when it's done.")
-
-
-async def _carry(
-    anthropic: AsyncAnthropic,
-    sessionmaker: async_sessionmaker[AsyncSession],
-    tenant_id: uuid.UUID,
-    name: str,
-    new_id: str,
-) -> CarriedMemory:
-    """One memory per agent: the moved stores' memory, copied to the ones the record keeps."""
-    return await carry_memory(
-        anthropic,
-        sessionmaker,
-        tenant_id=tenant_id,
-        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=new_id),
-        ma_agent_id=new_id,
-        agent_name=name,
-    )
 
 
 async def _move_rows(
