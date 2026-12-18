@@ -9,8 +9,9 @@ presets included) come from here too, so nothing else reads the raw id table.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Collection
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from daimon.core.agent_model_names import (
     AgentModel,
@@ -220,14 +221,31 @@ def other_provider_value(value: str | None) -> str | None:
     )
 
 
+#: The longest value a chat select option carries: Discord's limit (Slack allows 150).
+OPTION_VALUE_LIMIT: Final = 100
+
+
+def option_value(value: str) -> str:
+    """A choice's `value` as a select option carries it: as it is, or, past
+    `OPTION_VALUE_LIMIT`, a short key that `catalog_model` maps back. Pure."""
+    if len(value) <= OPTION_VALUE_LIMIT:
+        return value
+    return "#" + hashlib.sha256(value.encode()).hexdigest()[:32]
+
+
 def catalog_model(value: str, *, offer: ModelOffer | None) -> ModelRef:
-    """The catalog model `value` names (`provider:id`, an id or a name).
+    """The catalog model `value` names (`provider:id`, an `option_value` key, an id or a name).
 
     Raises `AgentBackendRefused("model_not_selectable")` for anything else, or
     `AmbiguousModel` when a name matches several.
     """
     choices = list_model_choices(offer=offer, default=None)
     available = [choice.model for choice in choices]
+    if value.startswith("#"):
+        keyed = next((c.model for c in choices if option_value(c.value) == value), None)
+        if keyed is None:
+            raise AgentBackendRefused("model_not_selectable")
+        return keyed
     provider, sep, model_id = value.strip().partition(":")
     if sep and provider in PROVIDERS:
         ref = next((m for m in available if (m.provider, m.id) == (provider, model_id)), None)

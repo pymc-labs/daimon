@@ -329,3 +329,11 @@ async def test_a_thread_search_without_its_conversation_lists_nothing(seams: Mag
     """A suggestion that names no thread of ours is answered with no options."""
     payload = {"team": {"id": "T1"}, "user": {"id": "U1"}, "channel": {"id": "C1"}, "value": "x"}
     assert await module.thread_model_suggestions(_runtime(), payload) == {"options": []}
+
+
+def test_an_option_carries_a_long_model_id_as_a_key_slack_accepts() -> None:
+    from daimon.core.models_catalog import option_value
+
+    value = "selfhosted:openrouter/" + "x" * 190
+    option = module._option(ThreadOption("Long", value))  # pyright: ignore[reportPrivateUsage]
+    assert option["value"] == option_value(value) and len(option["value"]) <= 150

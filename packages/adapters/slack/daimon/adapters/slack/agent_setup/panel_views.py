@@ -55,7 +55,7 @@ from daimon.core.model_switch import (
     TRY_AGAIN_LABEL,
     ModelPicker,
 )
-from daimon.core.models_catalog import ModelChoice
+from daimon.core.models_catalog import ModelChoice, option_value
 from daimon.core.panel_operator_tokens import PANEL_SCOPES, PANEL_TTL_DAYS, operator_token_line
 from daimon.core.platform_words import words_for
 from daimon.core.roster import Page, Roster, RosterAgent
@@ -697,13 +697,13 @@ def build_details_view(
 
 
 def _pick_value(picker: ModelPicker) -> str:
-    return f"{picker.current.provider}:{picker.current.id}"
+    return option_value(f"{picker.current.provider}:{picker.current.id}")
 
 
 def model_option(choice: ModelChoice) -> dict[str, Any]:
     option: dict[str, Any] = {
         "text": {"type": "plain_text", "text": choice.label[:75]},
-        "value": choice.value,
+        "value": option_value(choice.value),
     }
     if choice.description:
         option["description"] = {"type": "plain_text", "text": choice.description[:75]}

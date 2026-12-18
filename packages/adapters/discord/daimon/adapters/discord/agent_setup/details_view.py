@@ -72,6 +72,7 @@ from daimon.core.model_switch import (
     pick_or_refusal,
     set_effort,
 )
+from daimon.core.models_catalog import option_value
 from daimon.core.panel_audit import PanelOutcome, record_panel_write
 from daimon.core.roster import RosterAgent
 from daimon.core.scope import AnsweringPlace
@@ -477,7 +478,7 @@ class DetailsView(PanelViewBase):
                     options=[
                         discord.SelectOption(
                             label=choice.label[:100],
-                            value=choice.value,
+                            value=option_value(choice.value),
                             description=(choice.description or None) and choice.description[:100],
                             default=choice.model == picker.current,
                         )

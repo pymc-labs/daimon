@@ -22,6 +22,7 @@ from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.core.admin_actions import DelegatedAction
 from daimon.core.errors import DaimonError
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.models_catalog import option_value
 from daimon.core.thread_model_flow import (
     NOTHING_CHANGED,
     ThreadOption,
@@ -60,7 +61,10 @@ def _text(text: str) -> dict[str, Any]:
 
 
 def _option(option: ThreadOption) -> dict[str, Any]:
-    return {"text": {"type": "plain_text", "text": option.label[:75]}, "value": option.value[:75]}
+    return {
+        "text": {"type": "plain_text", "text": option.label[:75]},
+        "value": option_value(option.value),
+    }
 
 
 def _select_blocks(options: ThreadOptions, conversation_id: str) -> list[dict[str, Any]]:

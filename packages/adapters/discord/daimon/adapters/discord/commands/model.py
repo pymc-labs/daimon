@@ -34,6 +34,7 @@ from daimon.core.admin_actions import DelegatedAction
 from daimon.core.authz import build_subject
 from daimon.core.errors import DaimonError, UserFacingError
 from daimon.core.model_reactions import model_marks, swapped_marks
+from daimon.core.models_catalog import option_value
 from daimon.core.platform_words import DESCRIPTIONS
 from daimon.core.stores.direct_messages import get_conversation
 from daimon.core.stores.identity import get_or_create_platform_principal
@@ -278,7 +279,9 @@ class _ModelPicker(discord.ui.View):
         self._cog, self._place, self._latest, self._text = cog, place, shown, text
         models = [
             discord.SelectOption(
-                label=o.label[:100], value=o.value[:100], emoji=_emoji(o.value, effort=False)
+                label=o.label[:100],
+                value=option_value(o.value),
+                emoji=_emoji(o.value, effort=False),
             )
             for o in options.options[:_SELECT_MAX]
         ]
@@ -511,7 +514,7 @@ class ModelCog(commands.Cog):
         except (DaimonError, SQLAlchemyError, discord.HTTPException):
             return legacy
         offered = [
-            app_commands.Choice(name=f"{c.label} ({c.price})"[:100], value=c.value)
+            app_commands.Choice(name=f"{c.label} ({c.price})"[:100], value=option_value(c.value))
             for c in picker.limited(_AUTOCOMPLETE_LIMIT - 1, current)
         ]
         return [*offered, *legacy[-1:]]

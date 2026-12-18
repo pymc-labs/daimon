@@ -16,7 +16,9 @@ from daimon.core.models_catalog import (
     catalog_model,
     claude_model_choices,
     editor_models,
+    OPTION_VALUE_LIMIT,
     list_model_choices,
+    option_value,
     other_provider_value,
 )
 from daimon.core.pricing import AGENT_MODEL_PRICING, ProviderPrice
@@ -206,6 +208,18 @@ def test_catalog_lists_self_hosted_models_from_the_tenants_offer_only() -> None:
     with pytest.raises(AgentBackendRefused):
         catalog_model("selfhosted:gateway/theirs", offer=mine)
     assert catalog_model("gateway/theirs", offer=theirs).id == "gateway/theirs"
+
+
+def test_a_long_selfhosted_id_is_picked_through_its_short_option_value() -> None:
+    long_id = "openrouter/cognitivecomputations/" + "dolphin-mistral-" * 6 + "venice:free"
+    mine = _offer(models=(long_id, "gateway/b"))
+    [choice] = [c for c in list_model_choices(offer=mine, default=None) if c.id == long_id]
+    key = option_value(choice.value)
+    assert len(choice.value) > OPTION_VALUE_LIMIT >= len(key), "fits Slack and Discord"
+    assert option_value("selfhosted:gateway/b") == "selfhosted:gateway/b", "a short one stays"
+    assert catalog_model(key, offer=mine) == choice.model, "the key maps back to the model"
+    with pytest.raises(AgentBackendRefused):
+        catalog_model(key, offer=_offer(models=("gateway/b",)))
 
 
 def test_the_editor_lists_only_the_offered_selfhosted_models_with_their_group() -> None:
