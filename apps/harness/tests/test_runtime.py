@@ -157,6 +157,8 @@ async def test_cancel_during_spawn_waits_for_process_cleanup(tmp_path, monkeypat
 
     async def delayed_spawn(*args, **kwargs):
         child = await create(*args, **kwargs)
+        if not any(str(arg).endswith("sandbox_exec.py") for arg in args):
+            return child  # the disk count before the command spawns as well
         children.append(child)
         started.set()
         await release.wait()
