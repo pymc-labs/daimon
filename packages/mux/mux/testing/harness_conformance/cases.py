@@ -365,24 +365,29 @@ async def usage_per_model_request(ctx: CaseContext) -> None:
 
 
 async def _broken_stream(ctx: CaseContext, shape: Shape) -> None:
-    """A stream that breaks after its content, with no usage, is never billed as measured:
-    its one usage outcome is ``usage_unavailable``, and the turn only completes on a request
-    that did end."""
+    """A stream that breaks after its content, with no usage, is never billed as measured: it
+    ends as ``usage_unavailable``, then is billed once at most, by its estimate, and the turn
+    only completes on a request that did end."""
     ctx.script(say("half an answer", shape=shape), say("second try"))
     run = await ctx.run_turn()
-    starts = run.of("model_request_started")
-    outcomes = [
-        e
-        for e in run.events
-        if e.type == "usage" or (e.type == "error" and e.data.get("kind") == "usage_unavailable")
+    starts = [str(e.data["request_id"]) for e in run.of("model_request_started")]
+    usage = {str(e.data["request_id"]): e for e in run.of("usage")}
+    check(len(usage) == len(run.of("usage")), f"a model request was billed twice: {usage}")
+    lost = [
+        str(e.data.get("request_id"))
+        for e in run.of("error")
+        if e.data.get("kind") == "usage_unavailable"
     ]
-    per_request = sorted(str(e.data.get("request_id")) for e in outcomes)
+    check(lost == starts[:1], f"usage_unavailable for {lost}, not the {shape} stream {starts}")
     check(
-        per_request == sorted(str(e.data["request_id"]) for e in starts),
-        f"usage outcomes {per_request} for {len(starts)} model requests",
+        set(usage) | set(lost) == set(starts),
+        f"usage for {sorted(usage)} and {lost} unavailable, for model requests {starts}",
     )
-    [broken] = [e for e in outcomes if e.data.get("request_id") == starts[0].data["request_id"]]
-    check(broken.type == "error", f"the {shape} stream was billed as measured: {broken.data}")
+    broken = usage.get(starts[0])
+    check(
+        broken is None or broken.data.get("estimated") is True,
+        f"the {shape} stream was billed as measured: {broken}",
+    )
     if run.outcome == "completed":
         text = text_of(run.of("agent_message")[-1].data)
         check(len(starts) == 2 and "second try" in text, f"completed on the {shape} stream")
