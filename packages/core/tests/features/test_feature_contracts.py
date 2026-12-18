@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import uuid
 from dataclasses import replace
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import get_args
@@ -43,6 +44,7 @@ from daimon.core.features.session_identity import IDENTITY_KEYS
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot, may_turn_on, resolve_one
 from daimon.core.features.tool_gate import WEB_APP_TOOLS, server_gate_key
 from daimon.core.long_job_models import LongJobPolicy
+from daimon.core.stores.domain import FeatureValueRow
 from pydantic import PostgresDsn, SecretStr
 
 _ROOT = Path(__file__).resolve().parents[4]
@@ -230,6 +232,31 @@ def test_dynamic_combines_as_a_third_value() -> None:
     assert resolve_feature(artifacts, narrower).value == "on", "a narrower On under Dynamic"
     skills = [TierValue("workspace", "off"), TierValue("channel", DYNAMIC)]
     assert resolve_feature(FEATURES["channel_skills"], skills).value == DYNAMIC, "most specific"
+
+
+@pytest.mark.parametrize("backend", ["anthropic", "gemini", "openai"])
+@pytest.mark.parametrize("value", ["on", DYNAMIC, "off"])
+def test_agent_skills_take_each_value_on_claude_gemini_and_openai(backend: str, value: str) -> None:
+    """A Gemini or OpenAI template conversation carries the agent's own skills as its own copy
+    (`session_channel_skills`), so Off and Dynamic hold there as on Claude, with no "runs as
+    On" note (`fallback`)."""
+    place = FeaturePlace(uuid.uuid4(), "discord", "c1", agent_id="a", backend=backend)
+    row = FeatureValueRow(
+        tenant_id=place.tenant_id,
+        tier="workspace",
+        agent_id="",
+        channel_id="",
+        thread_key="",
+        key="agent_skills",
+        value=value,
+        locked=False,
+        set_by=None,
+        surface="web",
+        set_at=datetime.now(UTC),
+        revision=1,
+    )
+    found = resolve_one(FEATURES["agent_skills"], None, place, [row])
+    assert (found.value, found.fallback) == (value, None), f"{value} on {backend}"
 
 
 def test_a_lock_is_final_below() -> None:

@@ -914,18 +914,20 @@ async def test_an_agent_switched_off_claude_takes_up_to_200_on_its_own_template(
     assert await choose(60) == "too_many", "channel skills On"
 
 
+@pytest.mark.parametrize("key", ["channel_skills", "agent_skills"])
 async def test_the_add_and_the_turns_split_agree_on_every_hosted_backend(
-    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, key: str
 ) -> None:
     """For one place, `channel_skill_leaves` leaves skills to the loader exactly where the
     turn's split (`session_channel_skills`) does for a person's own conversation there, on
     each hosted backend (`hosted_profiles`): its own template, one without Daimon's tools,
-    and the channel's pin."""
+    and the channel's pin; with the channel's or the agent's own skills at Dynamic."""
     from daimon.core.turn.session_skills import session_channel_skills
 
     agent = ma_agent(
         name="shared",
         mcp_servers=[{"type": "url", "name": "daimon-mcp", "url": "https://mcp.example/mcp"}],
+        skills=[{"type": "custom", "skill_id": "skill_own", "version": "1"}],
     )
 
     @asynccontextmanager
@@ -940,7 +942,7 @@ async def test_the_add_and_the_turns_split_agree_on_every_hosted_backend(
             db_session,
             tenant_id=tenant.id,
             target=FeatureTarget("channel", channel_id="C1"),
-            key="channel_skills",
+            key=key,
             value=DYNAMIC,
             set_by=None,
             surface="chat",

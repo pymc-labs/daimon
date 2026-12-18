@@ -51,14 +51,14 @@ _CHANNEL = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_x", versi
 
 LOADS: Mapping[str, frozenset[str] | None] = {
     "anthropic": None,
-    "gemini": frozenset({"channel_skills"}),
-    "openai": frozenset({"channel_skills"}),
+    "gemini": frozenset({"agent_skills", "channel_skills"}),
+    "openai": frozenset({"agent_skills", "channel_skills"}),
 }
 """Backends whose conversations record loadable skills and reach the loader, and for which
 features (None: every one)."""
 _TEMPLATE = (
-    "its template copy carries the agent's own skills in the agent (fixed On), and the "
-    "platform's and capability skills are Claude's only (`backend_platform_skills`)"
+    "the platform's and capability skills are Claude's only (`backend_platform_skills`): "
+    "delivering them would add skills to every conversation with nothing at Dynamic"
 )
 NO_LOADER: Mapping[str, str] = {
     "gemini": _TEMPLATE,
@@ -254,8 +254,9 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, backend: str, profile: str
 ) -> None:
     """`session_channel_skills`, the one split every provider path reads: an agent's own
-    template copy leaves Dynamic skills to the loader; a pinned or channel's own deployment
-    and a workflow step attach them as On."""
+    template copy leaves Dynamic skills to the loader and its own skills Off out; a pinned or
+    channel's own deployment and a workflow step attach Dynamic as On, and a deployment that
+    is not the agent's template keeps the agent's own skills On."""
     from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
     from daimon.core.provider_keys import DEFAULT_KEY_ENV
     from daimon.core.turn.runtime_defaults import capture_template_rows
@@ -269,16 +270,16 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
     tenant = uuid.uuid4()
     channel = ChannelRef(tenant_id=str(tenant), platform="discord", channel_id="c1")
     revision = ConfigRevision.create(channel, 1, backend_selection(cast(Any, backend)))
-    identity = SessionIdentity.of(_found("channel_skills", backend, DYNAMIC))
     assert revision.profile == profile, "the backend's own selection"
+    own = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_own", version="1")
 
-    def split(origin: str) -> tuple[tuple[object, ...], tuple[object, ...]]:
+    def split(origin: str, key: str = "channel_skills", value: str = DYNAMIC) -> tuple[object, ...]:
         admission = SimpleNamespace(
-            identity=identity,
+            identity=SessionIdentity.of(_found(key, backend, value)),
             recorded_identity=None,
             shared_owner=None,
             account_id=_ACCOUNT,
-            agent=ma_agent(id="a", mcp_servers=[_SERVER]),
+            agent=ma_agent(id="a", mcp_servers=[_SERVER], skills=[own.model_dump()]),
             toolset=_TOOLSET,
             daimon_rule_tools=frozenset[str](),
             backend_revision=revision,
@@ -297,20 +298,29 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
             transfer=None,
         )
         found = session_channel_skills(cast(Any, request))
-        return found.attached, found.loadable
+        return found.attached, found.loadable, found.identity.own_skills(admission.agent.skills)
 
-    assert split("agent") == ((), (_CHANNEL,)), "a template copy loads"
-    assert split("channel") == ((_CHANNEL,), ()), "a channel's own deployment: On"
+    def agents(origin: str) -> tuple[object, ...]:
+        """The agent's own skills at Dynamic, then Off."""
+        return split(origin, "agent_skills", DYNAMIC), split(origin, "agent_skills", "off")
+
+    on, out = ((_CHANNEL,), (), None), ((_CHANNEL,), (), [])
+    assert split("agent") == ((), (_CHANNEL,), None), "a template copy loads"
+    assert agents("agent") == (((_CHANNEL,), (own,), []), out), "and leaves the agent's"
+    assert split("channel") == on, "a channel's own deployment: On"
+    assert agents("channel") == (on, on), "the agent's own skills run as On there"
     # An operator's template without Daimon's tools, as a pinned deployment lists them by name.
     rows = capture_template_rows(str(tenant), openai_project=None)
     bare = [{k: v for k, v in r.items() if k != "template_capabilities"} for r in rows]
     (tmp_path / "runtime.json").write_text(json.dumps(bare))
     monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(tmp_path / "runtime.json"))
-    assert split("agent") == ((_CHANNEL,), ()), "a template without Daimon's tools: On"
+    assert split("agent") == on, "a template without Daimon's tools: On"
+    assert agents("agent") == (on, on), "the agent's own skills too"
     monkeypatch.delenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE")
     step = current_intake_execution.set(WorkflowExecution(uuid.uuid4(), uuid.uuid4()))
     try:
-        assert split("agent") == ((_CHANNEL,), ()), "a workflow step: On"
+        assert split("agent") == on, "a workflow step: On"
+        assert agents("agent") == (on, out), "its template copy still leaves Off out"
     finally:
         current_intake_execution.reset(step)
 

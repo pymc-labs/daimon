@@ -423,10 +423,8 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         binds="session_identity",
         doc=(
             "The agent's own skills. Off leaves them out of new conversations; Dynamic loads "
-            "them when needed. On Claude they need the read tool. "
-            f"{_KEPT} Always on for Gemini and OpenAI agents."
+            f"them when needed. On Claude they need the read tool. {_KEPT}"
         ),
-        backend_fixed=_FIXED_ON,
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
         authority=Authority(DelegatedAction.SKILLS),
@@ -1983,9 +1981,9 @@ FEATURE_KEYS: Final[tuple[str, ...]] = tuple(FEATURES)
 DYNAMIC_KEYS: Final[tuple[str, ...]] = tuple(k for k, s in FEATURES.items() if DYNAMIC in s.values)
 
 
-TEMPLATE_SKILL_KEYS: Final = frozenset({"channel_skills"})
-"""The skill features a Gemini or OpenAI conversation reads: its agent's own skills are
-fixed On there, and the platform's are Claude's only."""
+TEMPLATE_SKILL_KEYS: Final = frozenset({"agent_skills", "channel_skills"})
+"""The skill features a Gemini or OpenAI conversation reads: the platform's are Claude's only
+(`backend_platform_skills`)."""
 
 _LOADS_SKILLS: Final[Mapping[str, frozenset[str] | None]] = {
     _ANTHROPIC: None,

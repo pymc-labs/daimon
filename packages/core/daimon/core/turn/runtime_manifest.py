@@ -406,6 +406,7 @@ async def capture_preparation_source(
             actual_agent=request.admission.agent,
         )
         mark("load_backend_agent")
+    split = session_channel_skills(request)
     captured = await project_session_resources(
         source,
         agent=request.admission.agent,
@@ -418,7 +419,8 @@ async def capture_preparation_source(
         resource_scope=request.scope,
         memory_read_only=request.admission.memory_read_only,
         fernet=request.deps.fernet,
-        channel_skills=session_channel_skills(request).attached,
+        channel_skills=split.attached,
+        skill_identity=split.identity,
         tool_safety=request.deps.tool_safety,
         legacy_memory_servers=request.admission.toolset.legacy_memory_servers(
             get_repo_memory_settings(request.deps).legacy_servers

@@ -386,6 +386,7 @@ async def project_session_resources(
     memory_read_only: bool,
     fernet: MultiFernet | None = None,
     channel_skills: Sequence[MaSkill] = (),
+    skill_identity: SessionIdentity | None = None,
     tool_safety: ToolSafetyPolicy,
     asks_before_publishing: bool = False,
     legacy_memory_servers: tuple[str, ...] = (),
@@ -405,6 +406,7 @@ async def project_session_resources(
 
     `caller_resources_on_credential`: the target host signs seals, Slack turn context
     and private DM onto its per-turn credential, so they add no native obligation.
+    `skill_identity` leaves out the agent's own skills it turns off or leaves to the loader.
 
     The result describes source intent, never preservation or execution authority.
     Every target mapping remains unproven until the existing preparation seam proves it.
@@ -484,6 +486,7 @@ async def project_session_resources(
         if mcp_settings is not None and mcp_settings.public_url is not None
         else None
     )
+    turn_skills = session_skills(agent, channel_skills, identity=skill_identity)
     tools = session_tools(
         agent,
         hidden,
@@ -491,7 +494,7 @@ async def project_session_resources(
         public_url=public_url,
         asks_before_publishing=asks_before_publishing,
         legacy_memory_servers=legacy_memory_servers,
-        has_skills=bool(session_skills(agent, channel_skills)),
+        has_skills=bool(turn_skills),
     )
     await record_enabled_daimon_tools(
         session_factory,
@@ -507,7 +510,7 @@ async def project_session_resources(
     payload.update(
         tools=[tool.model_dump(mode="json", exclude_none=True) for tool in tools],
         mcp_servers=[server.model_dump(mode="json") for server in servers],
-        skills=[skill.model_dump(mode="json") for skill in session_skills(agent, channel_skills)],
+        skills=[skill.model_dump(mode="json") for skill in turn_skills],
     )
     requirements: list[ResourceBinding] = []
     generations: list[tuple[str, dt.datetime]] = []
@@ -587,7 +590,6 @@ async def project_session_resources(
             return spec
         return spec.model_copy(update={"extensions": (*(spec.extensions or ()), *unclassified)})
 
-    turn_skills = session_skills(agent, channel_skills)
     effective = project(payload, turn_skills)
     # The consent pin's view: Daimon's own gating (tool safety, asking before
     # publishing) changes with a release or a place, never with the agent.
