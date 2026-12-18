@@ -974,7 +974,7 @@ async def test_the_scheduler_bills_usage_the_harness_reported_after_its_turn(
         return Harness()
 
     async def setup(*_, **__):
-        return SimpleNamespace(infrastructure_usd=Decimal(0))
+        return SimpleNamespace(infrastructure_usd=Decimal(0), deadline_s=300.0)
 
     monkeypatch.setattr(selfhosted_models, "harness_transport", transport)
     monkeypatch.setattr(selfhosted_catalog, "get_setup", setup)
@@ -996,6 +996,49 @@ async def test_the_scheduler_bills_usage_the_harness_reported_after_its_turn(
         cursor = await contexts.replay_cursor(db, tenant_id=TENANT, binding_id="selfhosted-binding")
     assert cursor == 3 and await balance(sessions) == Decimal("-0.004050")
     assert await run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(hours=1)) == 0
+
+
+async def test_the_scheduler_stops_reading_a_failed_request_once_its_reply_could_end(
+    sessions, monkeypatch
+):
+    """A failed request is never reported: the first read that succeeds after the reply's
+    deadline is the last, while a read that fails is retried."""
+    from types import SimpleNamespace
+
+    import httpx
+    from daimon.core import selfhosted_models
+    from daimon.core.stores import selfhosted_catalog
+    from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+    from structlog.testing import capture_logs
+
+    events = [CUT, HARNESS_EVENTS[1]]
+    assert await _replay(sessions, events[:1], after=0, person="person-a") == 1
+    down, reads = [True], []
+
+    class Harness:
+        async def request(self, method, path, *, session_id, after_seq, **_):
+            reads.append(after_seq)
+            if down[0]:
+                raise httpx.ConnectError("unreachable")
+            return {"events": [e for e in events if e["seq"] > after_seq], "complete": True}
+
+    async def transport(*_):
+        return Harness()
+
+    async def setup(*_, **__):
+        return SimpleNamespace(infrastructure_usd=Decimal(0), deadline_s=300.0)
+
+    monkeypatch.setattr(selfhosted_models, "harness_transport", transport)
+    monkeypatch.setattr(selfhosted_catalog, "get_setup", setup)
+    rereads = SelfhostedRereads()
+    with capture_logs() as logs:
+        for minutes, up in ((10, False), (12, True), (20, True)):
+            down[0] = not up
+            await rereads.run(sessions, markup=Decimal(1), now=NOW + timedelta(minutes=minutes))
+    assert reads == [1, 1], "a failed read is retried, a late one that succeeds is the last"
+    last = [log for log in logs if log["event"] == "selfhosted_late_usage.last_read"]
+    assert len(last) == 1, "logged once"
+    assert len(await pending(sessions)) == 1, "left pending, never dropped"
 
 
 async def test_the_scheduler_gives_up_on_unreported_usage_after_a_day(sessions, monkeypatch):

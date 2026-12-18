@@ -6,7 +6,9 @@ deadline misses the end. The next turn in that conversation reads it (`replay_us
 when none comes, the scheduler does. It takes a binding once the newest request still
 waiting there was seen `TAKE_AFTER` ago, reads the session's events past the binding's
 replay cursor and records them as a turn does, billed to whom each turn's admission names.
-It backs off per binding and gives up, with a log line, a day after that request was seen.
+A read that succeeds once the reply could have ended (the setup's deadline plus
+`TAKE_AFTER`) is the binding's last: a failed request is never reported. A failed read
+backs off and retries; it gives up a day after the request was seen. Both log once.
 A turn reading the same session meanwhile records each revision once, and the replay
 cursor only moves forward.
 """
@@ -102,7 +104,7 @@ class SelfhostedRereads:
                 try:
                     async with asyncio.timeout(READ_TIMEOUT_S):
                         if not await reread(
-                            sessionmaker, each, http=client, environ=environ, markup=markup
+                            sessionmaker, each, http=client, environ=environ, markup=markup, now=now
                         ):
                             self._ended.add(key)
                 except Exception as error:
@@ -125,10 +127,12 @@ async def reread(
     http: httpx.AsyncClient,
     environ: Mapping[str, str],
     markup: Decimal,
+    now: datetime,
 ) -> bool:
     """Read the session's events past the binding's replay cursor and record their usage;
-    False when no reply reads this binding (a long job settles its own) or its thread
-    moved to another session."""
+    False when no reply reads this binding (a long job settles its own), its thread moved
+    to another session, or the waiting request is still unmeasured once its reply could
+    have ended."""
     from daimon.core.selfhosted_models import harness_transport
     from daimon.core.selfhosted_usage import record_selfhosted_usage, replay_usage
     from daimon.core.stores import selfhosted_catalog
@@ -165,7 +169,11 @@ async def reread(
         after_seq=after,
     )
 
+    measured: set[str] = set()
+
     async def record(value: UsageObservation) -> bool:
+        if value.completeness != "unknown":
+            measured.add(value.id)
         # The person and channel of the waiting request stand in for an admission saved
         # before it named whom it bills.
         return await record_selfhosted_usage(
@@ -189,7 +197,13 @@ async def reread(
         after=after,
         record=record,
     )
-    return True
+    seen = waiting.row.observation.observed_at
+    if waiting.row.observation.id in measured or now - seen <= (
+        timedelta(seconds=setup.deadline_s) + TAKE_AFTER
+    ):
+        return True
+    log.warning("selfhosted_late_usage.last_read", binding_id=binding_id, seen_at=str(seen))
+    return False
 
 
 #: The scheduler's re-reads (one scheduler process drains).
