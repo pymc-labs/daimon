@@ -704,6 +704,24 @@ async def test_an_admin_chooses_the_selfhosted_models_the_workspace_offers(
     ]
 
 
+async def test_an_admin_can_turn_selfhosted_on_after_choosing_providers_without_it(
+    web_client: WebClientFactory,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+) -> None:
+    async with signed_in_admin(web_client, db_session_factory, tmp_path) as admin:
+        url = "/api/admin/settings"
+        await admin.client.patch(url, json={"providers": ["anthropic"]})
+        await _seed_selfhosted(db_session_factory, admin.ws.tenant_id, "gw/a")
+        before = (await admin.client.get(url)).json()["providers"]
+        on = await admin.client.patch(url, json={"providers": ["anthropic", "selfhosted"]})
+
+    assert {"id": "selfhosted", "label": "Self-hosted"} in before["offered"]
+    assert before["selfhosted"] is None, "no models to choose while it is off"
+    assert on.json()["providers"]["allowed"] == ["anthropic", "selfhosted"]
+    assert [m["id"] for m in on.json()["providers"]["selfhosted"]["models"]] == ["gw/a"]
+
+
 async def test_the_audit_log_names_who_acted(
     web_client: WebClientFactory,
     db_session_factory: async_sessionmaker[AsyncSession],

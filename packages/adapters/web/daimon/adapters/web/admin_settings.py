@@ -24,10 +24,9 @@ from daimon.core.channel_backend import (
     BackendActor,
     make_backend_service,
 )
-from daimon.core.provider_keys import deployment_keyed_providers
 from daimon.core.selfhosted_models import allows
 from daimon.core.stores import web_workspace_settings as workspace_settings
-from daimon.core.stores.access_policy import PolicyBusyError
+from daimon.core.stores.access_policy import PolicyBusyError, tenant_default_backends
 from daimon.core.web_admin import WebAdminError
 from fastapi import APIRouter, HTTPException
 from mux.contracts.ids import Provider
@@ -74,7 +73,9 @@ def settings_router(runtime: WebRuntime) -> APIRouter:
         if not service.enabled:
             return None
         policy = await service.tenant_policy(tenant_id)
-        keyed = {*deployment_keyed_providers(), *policy.enabled_backends}
+        async with runtime.sessionmaker() as db:
+            # The deployment default: the keyed providers, and self-hosted once set up.
+            keyed = {*await tenant_default_backends(db, tenant_id), *policy.enabled_backends}
         catalog = await service.selfhosted_catalog(tenant_id)
         return {
             "offered": [{"id": p, "label": label} for p, label in _PROVIDERS if p in keyed],
