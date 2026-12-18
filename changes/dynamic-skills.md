@@ -6,8 +6,9 @@
   command that saves them to disk, on Gemini and OpenAI only in a sandbox Daimon
   set up whose network reaches it; if it fails, the agent works from the skill's
   text and loads its other files one at a time. Claude, Gemini and OpenAI
-  agents load every kind; built-in skills stay attached, and where nothing can load them (routines, workflow steps,
-  shared threads, agent chat, self-hosted agents, pinned Gemini or OpenAI
-  agents, agents whose Daimon tools are picked or ruled out) Dynamic attaches
-  the skills as On. With no feature at Dynamic, conversations run as before,
-  apart from the left-out notice and the skills Off fixes in this release.
+  agents load every kind; built-in skills stay attached, and where nothing can
+  load them (routines, workflow steps, shared threads, agent chat, self-hosted
+  agents, pinned Gemini or OpenAI agents, agents whose Daimon tools are picked
+  or ruled out) Dynamic attaches the skills as On. With no feature at Dynamic,
+  conversations run as before, apart from the left-out notice and the skills
+  Off fixes in this release.
