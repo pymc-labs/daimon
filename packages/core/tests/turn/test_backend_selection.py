@@ -324,32 +324,14 @@ async def test_a_conversation_that_recorded_no_values_is_admitted_as_started_all
     selector_host,
 ):
     """A provider conversation that recorded no identity values (each made before them, or
-    with each at its default) is admitted as started with every value On, so switching its
-    channel to Dynamic or Off keeps it until /new; a new thread has no recorded values."""
+    with each at its default) is prepared as started with every value On, so switching its
+    channel to Dynamic or Off keeps it until /new."""
     host = selector_host
     await host.prepare("thread")
     binding = await host.store.get_binding(host.slot)
     assert binding is not None and "identity_features" not in binding.native_refs
-    recorded = (await host.admit("thread")).recorded_identity
+    recorded = (await host.prepare("thread")).admission.recorded_identity
     assert recorded is not None and not recorded.values, "read as every value On"
-    assert (await host.admit("new-thread")).recorded_identity is None, "nothing to keep"
-
-
-@pytest.mark.parametrize("initial_backend", [None], indirect=True)
-async def test_a_thread_that_follows_its_agent_to_openai_starts_with_the_places_skills(
-    selector_host,
-):
-    """A Claude thread whose agent switches to OpenAI moves to a new conversation there: it
-    reads nothing the Claude one recorded, so it carries the platform's skills."""
-    host = selector_host
-    service, agent, actor = preference_for(host)
-    held = await service.set_backend(agent, "anthropic", 0, actor)
-    first = await host.prepare("thread")
-    assert first.admission.backend_revision is not None and first.session_ref is None
-    await service.set_backend(agent, "openai", held.local, actor)
-    moved = await host.admit("thread")
-    assert moved.backend_follow is not None and moved.backend_follow.kind == "moved"
-    assert moved.recorded_identity is None, "a new conversation: the place's values"
 
 
 @pytest.mark.parametrize("initial_backend", [None], indirect=True)

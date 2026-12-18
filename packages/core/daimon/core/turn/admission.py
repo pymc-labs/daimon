@@ -159,7 +159,6 @@ from daimon.core.session_snapshot import MaSkill
 from daimon.core.setup_conversations import get_setup_agent, get_setup_responder
 from daimon.core.skill_loading import (
     admission_reaches_loader,
-    recorded_identity,
     session_identity,
 )
 from daimon.core.spend_gate import (
@@ -586,8 +585,8 @@ class Admission:
     # The turn-bound, session-tool and session-identity features at this place; None only
     # for hand-built admissions, which render every turn control and keep every tool.
     features: FeatureSnapshot | None = field(default=None, compare=False, repr=False)
-    # What the thread's provider conversation recorded (`recorded_identity`); None when no
-    # provider conversation was read.
+    # What the conversation its host continues recorded, set by its preparation and pin
+    # (`prepare.with_recorded`); None for a new one.
     recorded_identity: SessionIdentity | None = field(default=None, compare=False, repr=False)
     # A routine fire whose admin opt-in matched this run keeps its built-in tools.
     routine_sandbox_tools: bool = field(default=False, compare=False, repr=False)
@@ -1952,7 +1951,6 @@ async def _admit_gates(
             backend_revision_origin=origin,
             backend_agent_revision=agent_revision,
             backend_thread_id=_thread_of(agent_revision),
-            recorded_identity=_recorded(retained_binding, revision, follow_generation is not None),
         )
         # The pin reads the turn's own skill lists, as its preparation will.
         provisional = await with_skills(
@@ -2307,9 +2305,6 @@ async def _admit_gates(
     result = Admission(
         is_platform_admin=platform_admin,
         effective_is_admin=effective_admin,
-        recorded_identity=_recorded(
-            retained_binding, backend_revision, follow_generation is not None
-        ),
         backend_revision=backend_revision,
         backend_revision_origin=backend_revision_origin,
         backend_counterpart=backend_counterpart,
@@ -2529,23 +2524,6 @@ def _room_rule(
 def _narrow_by_facts(audience: ChannelAudience | None, mode: AudienceMode) -> bool:
     """Whether the stored facts call the room narrow, in mode `on`."""
     return mode == "on" and audience is not None and audience.source == "facts" and audience.narrow
-
-
-def _recorded(
-    binding: ProviderBinding | None, revision: ConfigRevision | None, followed: bool
-) -> SessionIdentity | None:
-    """What the conversation the host continues recorded: its binding on the turn's own
-    revision, provider and profile. A conversation made anew (one that follows its agent,
-    another agent's slot, another backend) records nothing yet: it takes the place's values."""
-    if (
-        binding is None
-        or revision is None
-        or followed
-        or binding.config_revision != revision.local
-        or (binding.provider, binding.profile) != (revision.backend, revision.profile)
-    ):
-        return None
-    return recorded_identity(binding.native_refs)
 
 
 def _without_identity_servers(

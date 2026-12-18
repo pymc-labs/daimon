@@ -1576,20 +1576,14 @@ async def test_a_moved_provider_default_just_applies(template):
 
 
 async def _bound(request, admission, *, reuse=True):
-    """Prepare a turn for `admission`, with what its slot's conversation recorded as admission
-    reads it, and return the slot's binding."""
-    from daimon.core.turn.admission import _recorded
+    """Prepare a turn for `admission` (its preparation reads what its slot's conversation
+    recorded, in a thread or a DM alike) and return the slot's binding."""
     from daimon.core.turn.prepare import bind_session_impl
     from mux.contracts.ids import ThreadRef
     from mux.state.lease import Slot
 
     thread = ThreadRef(channel=admission.backend_revision.channel, thread_id=request.thread_id)
     slot = Slot(thread=thread, account_id=request.scope.account_id)
-    async with request.deps.sessionmaker() as db:
-        prior = await mux_state.get_binding(db, slot)
-    admission = replace(
-        admission, recorded_identity=_recorded(prior, admission.backend_revision, False)
-    )
     await bind_session_impl(
         request.deps,
         admission,
@@ -1917,17 +1911,6 @@ async def test_dynamic_channel_skills_load_through_a_template_conversation(
     await dynamic_channel_skills_load(
         request, switched_request[5], monkeypatch, lambda a, **k: _bound(request, a, **k)
     )
-
-
-@pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
-async def test_a_running_dm_keeps_its_agent_skills(template, switched_request, monkeypatch):
-    """Gemini: a DM's admission reads no binding; its preparation reads the one it continues."""
-    from daimon.core.turn import admission
-
-    request, *_ = template
-    await _prepared(request)
-    monkeypatch.setattr(admission, "_recorded", lambda *_a, **_k: None)
-    await dynamic_agent_skills_load(request, monkeypatch, lambda a, **k: _bound(request, a, **k))
 
 
 @pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)

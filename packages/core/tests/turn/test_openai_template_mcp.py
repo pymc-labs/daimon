@@ -1013,18 +1013,6 @@ async def test_agent_skills_at_dynamic_and_off_through_a_template_conversation(
 
 
 @pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
-async def test_a_running_dm_keeps_its_agent_skills(template, switched_request, monkeypatch):
-    """OpenAI: a DM's admission reads no binding; its preparation reads the one it continues."""
-    from daimon.core.turn import admission
-
-    from .test_gemini_template_mcp import _bound, dynamic_agent_skills_load
-
-    request, *_ = template
-    monkeypatch.setattr(admission, "_recorded", lambda *_a, **_k: None)
-    await dynamic_agent_skills_load(request, monkeypatch, lambda a, **k: _bound(request, a, **k))
-
-
-@pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
 async def test_a_pin_reads_what_its_turn_continues(
     template: Any, switched_request: Any, monkeypatch: Any
 ):
