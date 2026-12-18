@@ -620,7 +620,7 @@ async def test_automatic_repeat_unavailable(case: Case, policy: Decision) -> Non
     assert await case.rows() == {}
 
 
-def test_abandoned_approved_read_fails() -> None:
+def test_explicit_read_approval_policy_refuses() -> None:
     # Explicit read approvals cannot be issued in this schema. Read-loss settlement
     # will need its own persisted proof kind when the approval path is available.
     assert (
@@ -740,7 +740,7 @@ async def test_sweep_and_settlement_commit_or_rollback(
     await case.answered()
     original = await case.claimed()
     twin = await case.answered("twin", timeout=60, created=4)
-    # Before A_deadline an otherwise unresolved claim and its sibling stay live.
+    # Before the abandonment deadline an otherwise unresolved claim and its sibling stay live.
     await proofs.sweep(case.factory, clock=fixed_clock(at(32)))
     assert (await case.rows())[original.id].status == "claimed"
     assert (await case.rows())[twin.id].status == "approved"
@@ -887,6 +887,14 @@ async def test_exact_native_decision_refuses_different_immutable_inputs(case: Ca
     original = await case.issue_row()
     changed = replace(case.issue(), arguments={"person": {"name": "item-b", "n": 1}})
     assert await case.commit(changed, seconds=4) == proofs.Result(proofs.Outcome.REFUSED)
+    wrong_run = replace(case, run=uuid4())
+    assert await wrong_run.commit(case.issue(), seconds=4) == proofs.Result(proofs.Outcome.REFUSED)
+    other_origin = case.another_run().subject.evidence.execution.origin_id
+    evidence = case.subject.evidence
+    execution = evidence.execution.model_copy(update={"origin_id": other_origin})
+    subject = replace(case.subject, evidence=evidence.model_copy(update={"execution": execution}))
+    fresh = replace(case.issue("new"), subject=subject)
+    assert await case.commit(fresh, seconds=4) == proofs.Result(proofs.Outcome.REFUSED)
     assert await case.rows() == {original.id: original}
 
 
@@ -1097,9 +1105,12 @@ async def test_done_survives_provider_failure(case: Case) -> None:
     await case.answered()
     claimed = await case.claimed()
     original = settlement(claimed, proofs.Success("created 42"))
-    assert await case.commit(replace(original, claimed_at=at(2)), seconds=4) == proofs.Result(
-        proofs.Outcome.UNCHANGED
-    )
+    for mismatch in (
+        replace(original, claimed_at=at(2)),
+        replace(original, attempt_digest="B" * 42 + "A"),
+    ):
+        assert await case.commit(mismatch, seconds=4) == proofs.Result(proofs.Outcome.UNCHANGED)
+        assert await case.rows() == {claimed.id: claimed}
     done = await case.commit(original, seconds=5)
     assert done.row is not None
     assert await case.commit(
@@ -1109,6 +1120,26 @@ async def test_done_survives_provider_failure(case: Case) -> None:
         proofs.Outcome.UNCHANGED
     )
     assert (await case.rows())[claimed.id] == done.row
+
+
+@pytest.mark.parametrize("lost", [False, True])
+async def test_suppression_requires_a_claim_that_has_not_lost_its_answer(
+    case: Case, lost: bool
+) -> None:
+    await case.answered()
+    claimed = await case.claimed()
+    suppressed = settlement(claimed, proofs.WriteResolution.SUPPRESSED)
+    if lost:
+        before = await case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=4)
+        assert await case.commit(suppressed, seconds=5) == proofs.Result(proofs.Outcome.UNCHANGED)
+        assert await case.rows() == {claimed.id: before.row}
+    else:
+        result = await case.commit(suppressed, seconds=5)
+        assert result.outcome == proofs.Outcome.SETTLED
+        assert result.row is not None
+        assert (result.row.status, result.row.unconfirmed_at) == ("failed", None)
+        assert result.row.receipt is not None and result.row.receipt.reason == "not_sent"
+        assert await case.rows() == {claimed.id: result.row}
 
 
 @pytest.mark.parametrize("settlement_commits", [True, False])

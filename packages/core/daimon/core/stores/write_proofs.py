@@ -31,6 +31,7 @@ from daimon.core.stores.domain import (
     WriteProofRow,
     WriteProofStatus,
 )
+from daimon.core.stores.host_call_cards import MAX_OPEN_PER_ORIGIN
 from daimon.core.stores.identity import lock_platform_principal
 from daimon.core.stores.mux_erasure import fence_writers
 from daimon.core.stores.mux_state import Clock, database_clock
@@ -647,7 +648,10 @@ async def _issue(session: AsyncSession, event: Issue, facts: _Facts) -> Result:
         authority.origin_expires_at,
     )
     # Fresh human issue with no positive interval or exhausted capacity.
-    if facts.now >= expires or await _count_asks(session, facts.tenant, facts.run, origin) >= 5:
+    if (
+        facts.now >= expires
+        or await _count_asks(session, facts.tenant, facts.run, origin) >= MAX_OPEN_PER_ORIGIN
+    ):
         return Result(Outcome.REFUSED)
     # Fresh eligible human issue.
     row = WriteProof(
@@ -762,6 +766,8 @@ async def _answer(session: AsyncSession, event: Press, facts: _Facts, row: Write
     row, ended = await _refresh_unused(session, facts, row, authority)
     if ended is not None:
         return Result(ended, row)
+    if row.status == "approved" and not isinstance(authority, Live):
+        return Result(Outcome.UNCHANGED)
     if row.status != "pending":
         return Result(Outcome.UNCHANGED, row)
     group = _repeat_group(facts.rows, _subject(row), _stored_arguments(row))
