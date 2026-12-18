@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import datetime as dt
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from daimon.core import mux_compat
 from daimon.core._models import Tenant
 from daimon.core.agent_editing import AgentEditError
 from daimon.core.agent_skill_files import concrete_version, download_files
-from daimon.core.channel_skills import choose_channel_skill
+from daimon.core.channel_skills import ChannelSkillChoice, choose_channel_skill
 from daimon.core.mux_backend import resource_scope
 from daimon.core.skills import selfhosted
 from daimon.core.skills.add import add_agent_skill
@@ -19,11 +21,14 @@ from daimon.core.skills.selfhosted import add_selfhosted_skill
 from daimon.core.stores.domain import ChannelSkillRow
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.core.turn import session_skills
+from daimon.core.turn.selfhosted_tools import load_turn_skill_bundles
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.contracts.ids import ModelRef, SkillRef
-from mux.contracts.resources import Agent, AgentSpec
+from mux.contracts.resources import Agent, AgentPatch, AgentSpec
 from mux.errors import ProviderError
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 Factory = async_sessionmaker[AsyncSession]
@@ -306,3 +311,97 @@ async def test_channel_add_counts_decoded_bytes_not_zipped_ones(
     assert await choose("helper/big") == "too_large"
     assert not isinstance(await choose("helper/next"), str)
     assert await choose("helper/next", (channel,)) == "too_large"
+
+
+async def test_another_persons_agent_pins_a_library_skill_and_loads_it(
+    db_session_factory: Factory, tmp_path: Path
+) -> None:
+    """A library version is the team's: any person's agent and channel take it, and turns load it."""
+    tenant, _, writer, helper = await world(db_session_factory)
+    async with db_session_factory() as db, db.begin():
+        person = await make_account(db, tenant=await db.get_one(Tenant, tenant))
+    scope = resource_scope(tenant_id=str(tenant), account_id=str(person.id))
+    catalog = PostgresNeutralCatalog(
+        db_session_factory, provider="selfhosted", account_scope_id=str(tenant)
+    )
+    stored = await catalog.put_library_skill(writer, skill_id="skill_lib", bundle=bundle("library"))
+    pin = SkillRef(id="skill_lib", version=stored.version, source="custom")
+
+    agent = await SelfHostedAgents(db_session_factory).update(
+        scope, helper.ref, AgentPatch(skills=(pin,)), expected=helper.revision, key="pin"
+    )
+    loaded = await load_turn_skill_bundles(
+        tmp_path, (pin,), scope=scope, catalog=catalog, agent=agent
+    )
+    async with db_session_factory() as db:
+        choice = await choose_channel_skill(
+            db,
+            None,  # type: ignore[arg-type]
+            tenant_id=tenant,
+            channel_id="C1",
+            skill="library",
+            agent=ma_agent(id=agent.ref.id, name="helper"),
+            current=(),
+            platform="slack",
+            platform_skills={},
+        )
+
+    assert loaded == {("skill_lib", "1"): bundle("library")}, "the turn loads the library bundle"
+    assert isinstance(choice, ChannelSkillChoice) and choice.owner_agent_name is None, (
+        f"a channel adds it as a library skill with no owning agent: {choice}"
+    )
+
+
+async def test_pinning_an_anthropic_library_skill_copies_it_once(
+    db_session_factory: Factory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Pinned at `latest` on two agents, the version a Claude agent gets is copied once."""
+    tenant, _, scope, helper = await world(db_session_factory)
+    downloads: list[tuple[str, str]] = []
+
+    async def latest(_client: object, _scope: object, ref: SkillRef) -> str:
+        assert ref.source == "custom", ref
+        return "7"
+
+    async def download(_client: object, *, skill_id: str, version: str, scope: object) -> bytes:
+        downloads.append((skill_id, version))
+        return bundle("library").zip_bytes
+
+    monkeypatch.setattr(session_skills, "latest_version", latest)
+    monkeypatch.setattr(selfhosted, "download_skill_version", download)
+    client = build_fake_anthropic(MARouter().dispatch)
+    wanted = {"type": "custom", "skill_id": "skill_lib", "version": "latest"}
+
+    await mux_compat.update_agent(
+        client,
+        helper.ref.id,
+        version=helper.revision.local,
+        payload={"skills": [wanted]},
+        scope=scope,
+        records=db_session_factory,
+    )
+    other = await mux_compat.create_owned_agent(
+        client,
+        AgentSpec(
+            name="other",
+            model=ModelRef(provider="selfhosted", id="gpt-6-luna"),
+            skills=(SkillRef(id="skill_lib", source="custom"),),
+        ),
+        scope=scope,
+        records=db_session_factory,
+    )
+
+    pin = SkillRef(id="skill_lib", version="7", source="custom")
+    assert downloads == [("skill_lib", "7")], f"one download for both pins: {downloads}"
+    catalog = PostgresNeutralCatalog(
+        db_session_factory, provider="selfhosted", account_scope_id=str(tenant)
+    )
+    for agent_id in (helper.ref.id, other.id):
+        record = await SelfHostedAgents(db_session_factory).retrieve(
+            scope, SelfHostedAgents(db_session_factory).record_ref(scope, agent_id)
+        )
+        assert record.spec.skills == (pin,), f"pinned at the concrete version: {record.spec}"
+        loaded = await load_turn_skill_bundles(
+            tmp_path, (pin,), scope=scope, catalog=catalog, agent=record
+        )
+        assert loaded == {("skill_lib", "7"): bundle("library")}, "its turn loads the copy"

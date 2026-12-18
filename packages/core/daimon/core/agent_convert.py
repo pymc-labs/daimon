@@ -26,7 +26,7 @@ from daimon.core.anthropic_guard import require_anthropic
 from daimon.core.authz import Subject
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.constants import DEFAULT_AGENT_MODEL
-from daimon.core.defaults.ma_index import download_skill_version, find_agents_by_daimon_tag
+from daimon.core.defaults.ma_index import find_agents_by_daimon_tag
 from daimon.core.defaults.mcp_merge import merge_default_mcp_server, merge_default_mcp_toolset
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_CONVERTED_FROM,
@@ -40,13 +40,13 @@ from daimon.core.mux_backend import managed_agents, resource_ref, resource_scope
 from daimon.core.mux_compat import create_agent, legacy_call, retrieve_agent, source_agent_record
 from daimon.core.routine_sandbox import clear_agent_opt_ins
 from daimon.core.skills.add import add_agent_skill
-from daimon.core.skills.ingest import SkillIngestError, bundle_from_files, retained_archive_files
+from daimon.core.skills.ingest import SkillIngestError
+from daimon.core.skills.selfhosted import download_version
 from daimon.core.specs import merge_default_agent_toolset
 from daimon.core.stores import thread_models
 from daimon.core.stores.agent_rekey import open_agent_work, rekey_agent
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
-from daimon.core.turn.session_skills import latest_version
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.errors import MuxError
 from mux.contracts.ids import Provider, Scope, SkillRef
@@ -353,13 +353,13 @@ async def _copy_one_to_catalog(
     version: str,
 ) -> tuple[str, SkillRef] | str:
     """Copy one MA skill as `person`'s: (skill name, pin), or why it was left off."""
-    service = resource_scope(tenant_id=person.tenant_id)
     try:
-        if version in ("", "latest"):
-            version = await latest_version(anthropic, service, SkillRef(id=skill_id))
-        data = await download_skill_version(
-            anthropic, skill_id=skill_id, version=version, scope=service
+        version, bundle = await download_version(
+            anthropic, tenant_id=person.tenant_id, skill_id=skill_id, version=version
         )
+    except (SkillIngestError, zipfile.BadZipFile) as error:
+        _log.warning("agent.convert_skill_skipped", skill_id=skill_id, error=type(error).__name__)
+        return "too large" if "at most" in str(error) else "couldn't be read"
     except _SKILL_ERRORS as error:
         _log.warning(
             "agent.convert_skill_skipped",
@@ -368,11 +368,6 @@ async def _copy_one_to_catalog(
             error=type(error).__name__,
         )
         return "couldn't be downloaded"
-    try:
-        bundle = bundle_from_files(retained_archive_files(data))
-    except (SkillIngestError, zipfile.BadZipFile) as error:
-        _log.warning("agent.convert_skill_skipped", skill_id=skill_id, error=type(error).__name__)
-        return "too large" if "at most" in str(error) else "couldn't be read"
     try:
         await catalog.put_skill(
             person,

@@ -22,7 +22,7 @@ from daimon.core.anthropic_guard import (
     require_anthropic,
 )
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
-from mux.contracts.ids import Page, PageRequest, ResourceRef, Revision, Scope
+from mux.contracts.ids import Page, PageRequest, ResourceRef, Revision, Scope, SkillRef
 from mux.contracts.ports import Artifacts, Events, Models, Sessions, Skills, Usage
 from mux.contracts.receipts import DeletionReceipt, Operation
 from mux.contracts.resources import (
@@ -174,7 +174,11 @@ async def _merged_walk[R: (Agent, Environment)](
 
 
 class RoutedAgents(AnthropicAgents):
-    """`Agents` and `AgentVersions`; MA calls are the parent's, unchanged."""
+    """`Agents` and `AgentVersions`; MA calls are the parent's, unchanged.
+
+    Every write of a self-hosted record's skills passes here, so a newly pinned Anthropic
+    library skill is copied into Daimon's catalog first (`pin_library_skills`).
+    """
 
     def __init__(
         self,
@@ -188,9 +192,25 @@ class RoutedAgents(AnthropicAgents):
         self._grant = authorization
         self._ma_client = client
 
+    async def _library_pins(
+        self, scope: Scope, provider: str, skills: tuple[SkillRef, ...] | None, held: Agent | None
+    ) -> tuple[SkillRef, ...] | None:
+        if skills is None or provider != LOOP.provider:
+            return skills
+        # Imported here: the skills host reaches modules that import this one.
+        from daimon.core.skills.selfhosted import pin_library_skills
+
+        kept = (held.spec.skills or ()) if held is not None else ()
+        return await pin_library_skills(
+            self._ma_client, self._store.sessionmaker, scope, skills, held=kept
+        )
+
     async def create_owned(self, scope: Scope, spec: AgentSpec, *, key: str) -> Agent:
         """Create a Daimon-owned agent; `create` stays Managed Agents."""
         _authorize(self._grant, scope, "agent", None)
+        skills = await self._library_pins(scope, spec.model.provider, spec.skills, None)
+        if skills != spec.skills:
+            spec = spec.model_copy(update={"skills": skills})
         return _agent(scope, await self._store.create(scope, spec, key=key))
 
     async def create(self, scope: Scope, spec: AgentSpec, *, key: str) -> Agent:
@@ -241,6 +261,11 @@ class RoutedAgents(AnthropicAgents):
     ) -> Agent:
         local = await _local_ref(self._store, self._grant, scope, ref)
         if local is not None:
+            if patch.skills is not None:
+                current = await self._store.retrieve(scope, local)
+                provider = (patch.model or current.spec.model).provider
+                skills = await self._library_pins(scope, provider, patch.skills, current)
+                patch = patch.model_copy(update={"skills": skills})
             updated = await self._store.update(
                 scope, local, patch, expected=Revision(local=expected.local), key=key
             )

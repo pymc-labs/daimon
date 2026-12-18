@@ -3,8 +3,9 @@
 A skill, a channel skill or a new version goes to Daimon's own catalog (`neutral_skill_versions`),
 never to a provider. Every way to add a skill to an agent ends in `add_agent_skill`, which routes a
 self-hosted agent to `skills.selfhosted`; every way to add one to a channel ends in
-`add_skill_to_channel`. A new caller of either is a new path: decide it here. The server skills
-library and the display listings stay Anthropic-only. Change this record with the behaviour.
+`add_skill_to_channel`. A new caller of either is a new path: decide it here. A library skill an
+agent pins is copied into the catalog once (`pin_library_skills`); server skills and the display
+listings stay Anthropic-only. Change this record with the behaviour.
 
 Sizes count decoded bytes everywhere (28 MiB a skill, 56 MiB a reply): a skill is refused when it
 is added, and a reply that still holds too many leaves the last ones out with a notice.

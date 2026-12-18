@@ -4,3 +4,5 @@
   uploads nothing to a provider. A skill is up to 28 MiB and a reply's skills
   together up to 56 MiB, counted after unpacking and checked when the skill is
   added. Skills that still go over are left out of a reply with a notice.
+  A team's library skill can be pinned too: Daimon copies it once, at the
+  version a Claude agent would get, and anyone on the team can pin that copy.

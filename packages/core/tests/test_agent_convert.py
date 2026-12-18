@@ -27,6 +27,7 @@ from daimon.core.errors import UserFacingError
 from daimon.core.mux_backend import resource_scope
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.selfhosted_models import catalog_row
+from daimon.core.skills import selfhosted
 from daimon.core.skills.add import SkillAddResult
 from daimon.core.stores import selfhosted_catalog
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
@@ -238,7 +239,7 @@ def _downloads(monkeypatch: pytest.MonkeyPatch, *, refuse: str | None = None) ->
             raise SkillVersionNotFoundError(skill_id)
         return _skill_zip(f"{skill_id.replace('_', '-')}-v{version}")
 
-    monkeypatch.setattr(agent_convert, "download_skill_version", download)
+    monkeypatch.setattr(selfhosted, "download_skill_version", download)
 
 
 async def _to_daimon(

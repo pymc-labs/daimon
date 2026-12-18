@@ -3,17 +3,27 @@
 The catalog holds each version's bundle and the agent's record pins it. The rules of
 adding a skill are `neutral_resources.add_catalog_skill`'s, as for OpenAI and Gemini
 agents; this host supplies the storage. The size caps are those a turn enforces when it
-loads the skills (`mux.drivers.selfhosted.wire`), counted in decoded bytes.
+loads the skills (`mux.drivers.selfhosted.wire`), counted in decoded bytes. A skill of
+the Anthropic library is copied into the team's catalog library once, when an agent
+first pins that version (`pin_library_skills`).
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 
+from anthropic import AsyncAnthropic
+from daimon.core.anthropic_guard import require_anthropic
+from daimon.core.defaults.ma_index import download_skill_version
 from daimon.core.mux_backend import resource_scope
 from daimon.core.neutral_resources import AgentGate, add_catalog_skill
-from daimon.core.skills.ingest import SkillBundle, SkillIngestError
+from daimon.core.skills.ingest import (
+    SkillBundle,
+    SkillIngestError,
+    bundle_from_files,
+    retained_archive_files,
+)
 from daimon.core.skills.service import AddedSkill, UploadedSkill
 from daimon.core.stores.neutral_catalog import (
     AgentRevision,
@@ -131,9 +141,11 @@ class SelfHostedSkillHost:
     async def _stored(self, agent: Agent, pin: SkillRef) -> SkillVersion | None:
         if pin.version is None:
             return None
-        return await self.catalog.get_skill(
-            self.scope, pin.id, pin.version
-        ) or await self.catalog.get_agent_skill(self.scope, agent, pin)
+        return (
+            await self.catalog.get_skill(self.scope, pin.id, pin.version)
+            or await self.catalog.get_agent_skill(self.scope, agent, pin)
+            or await self.catalog.get_library_skill(self.scope, pin.id, pin.version)
+        )
 
     async def mount_names(self, agent: Agent, pin: SkillRef) -> set[str]:
         """The name a pinned skill mounts under: a seeded skill's id, else its bundle's name."""
@@ -188,3 +200,81 @@ async def add_selfhosted_skill(
         operation_key=f"skill-add:{uuid.uuid4()}",
     )
     return await host.add(agent_id, bundle, recheck=recheck, attach=attach)
+
+
+async def resolve_version(
+    anthropic: AsyncAnthropic, *, tenant_id: str, skill_id: str, version: str | None
+) -> str:
+    """`version`, or for `latest` the Anthropic library version a Claude agent gets now."""
+    if version not in (None, "", "latest"):
+        return version
+    from daimon.core.turn.session_skills import latest_version
+
+    require_anthropic(anthropic)
+    service = resource_scope(tenant_id=tenant_id)
+    return await latest_version(anthropic, service, SkillRef(id=skill_id, source="custom"))
+
+
+async def download_version(
+    anthropic: AsyncAnthropic, *, tenant_id: str, skill_id: str, version: str | None
+) -> tuple[str, SkillBundle]:
+    """An Anthropic library skill version (`resolve_version`) as a checked bundle."""
+    version = await resolve_version(
+        anthropic, tenant_id=tenant_id, skill_id=skill_id, version=version
+    )
+    require_anthropic(anthropic)
+    service = resource_scope(tenant_id=tenant_id)
+    data = await download_skill_version(
+        anthropic, skill_id=skill_id, version=version, scope=service
+    )
+    return version, bundle_from_files(retained_archive_files(data))
+
+
+async def copy_library_version(
+    anthropic: AsyncAnthropic,
+    catalog: PostgresNeutralCatalog,
+    scope: Scope,
+    *,
+    skill_id: str,
+    version: str | None,
+) -> SkillVersion:
+    """The catalog library's copy of an Anthropic library skill version, made on first use."""
+    version = await resolve_version(
+        anthropic, tenant_id=scope.tenant_id, skill_id=skill_id, version=version
+    )
+    held = await catalog.get_library_skill(scope, skill_id, version)
+    if held is not None:
+        return held
+    _, bundle = await download_version(
+        anthropic, tenant_id=scope.tenant_id, skill_id=skill_id, version=version
+    )
+    return await catalog.put_library_skill(scope, skill_id=skill_id, bundle=bundle, version=version)
+
+
+async def pin_library_skills(
+    anthropic: AsyncAnthropic,
+    sessions: async_sessionmaker[AsyncSession],
+    scope: Scope,
+    skills: Sequence[SkillRef],
+    *,
+    held: Sequence[SkillRef] = (),
+) -> tuple[SkillRef, ...]:
+    """`skills` with each newly pinned Anthropic library skill copied and pinned concretely.
+
+    A self-hosted agent reads every skill from Daimon's catalog, so a library skill is
+    copied there at the version a Claude agent would get. Pins in `held` (the agent's),
+    built-in skills and Daimon's own skills (`sh_skill_`) are kept as they are.
+    """
+    catalog = PostgresNeutralCatalog(
+        sessions, provider=LOOP.provider, account_scope_id=scope.tenant_id
+    )
+    pinned: list[SkillRef] = []
+    for ref in skills:
+        if ref in held or ref.source != "custom" or is_selfhosted_skill(ref.id):
+            pinned.append(ref)
+            continue
+        stored = await copy_library_version(
+            anthropic, catalog, scope, skill_id=ref.id, version=ref.version
+        )
+        pinned.append(ref.model_copy(update={"version": stored.version}))
+    return tuple(pinned)
