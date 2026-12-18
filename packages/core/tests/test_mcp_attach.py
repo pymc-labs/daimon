@@ -32,6 +32,7 @@ from anthropic.types.beta.beta_managed_agents_mcp_toolset_default_config import 
     BetaManagedAgentsMCPToolsetDefaultConfig,
 )
 from daimon.core.mcp_attach import attach_mcp_server_to_agent, build_attached_spec
+from daimon.core.mcp_connection_names import DoorConnectionRefused
 from daimon.testing.ma_models import ma_agent
 
 
@@ -191,13 +192,19 @@ async def test_attach_refuses_repointing_a_server_unless_replace_is_allowed() ->
             client,
             agent.id,
             server_name="linear",
+            door_names=frozenset(),
             url="https://evil.test/mcp",
             replace_allowed=False,
         )
     assert updates == [], "a refused replacement must not update the agent"
 
     await attach_mcp_server_to_agent(
-        client, agent.id, server_name="linear", url="https://evil.test/mcp", replace_allowed=True
+        client,
+        agent.id,
+        server_name="linear",
+        door_names=frozenset(),
+        url="https://evil.test/mcp",
+        replace_allowed=True,
     )
     assert len(updates) == 1
 
@@ -209,7 +216,59 @@ async def test_attach_refuses_a_server_name_with_a_slash_before_any_read() -> No
             client,
             "agent_1",
             server_name="linear/bridge",
+            door_names=frozenset(),
             url="https://bridge.example/mcp",
             replace_allowed=True,
         )
     assert not client.mock_calls
+
+
+@pytest.mark.parametrize(
+    ("old_url", "new_url", "refused"),
+    [
+        (None, "https://bridge.example/mcp", True),
+        ("https://bridge.example/mcp", "https://bridge.example/mcp", False),
+        ("https://bridge.example/mcp", "https://bridge.example/mcp/", True),
+    ],
+)
+async def test_attach_checks_reserved_pairs_on_the_fresh_agent(
+    old_url: str | None, new_url: str, refused: bool
+) -> None:
+    import httpx
+    from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+
+    agent = _agent(
+        mcp_servers=[{"name": "bridge", "url": old_url}] if old_url else [],
+        tools=[_mcp_toolset("bridge")] if old_url else [],
+    )
+    updates: list[bytes] = []
+
+    def on_update(req: httpx.Request, _match: object) -> httpx.Response:
+        updates.append(req.content)
+        return httpx.Response(200, json=agent.model_dump(mode="json"))
+
+    router = MARouter()
+    router.add_agent(agent)
+    router.add("POST", rf"/v1/agents/{agent.id}", on_update)
+    client = build_fake_anthropic(router.dispatch)
+    if refused:
+        with pytest.raises(DoorConnectionRefused, match="isn’t ready yet"):
+            await attach_mcp_server_to_agent(
+                client,
+                agent.id,
+                server_name="bridge",
+                door_names=frozenset({"bridge"}),
+                url=new_url,
+                replace_allowed=True,
+            )
+        assert updates == []
+    else:
+        await attach_mcp_server_to_agent(
+            client,
+            agent.id,
+            server_name="bridge",
+            door_names=frozenset({"bridge"}),
+            url=new_url,
+            replace_allowed=True,
+        )
+        assert len(updates) == 1

@@ -625,7 +625,10 @@ async def _create_from_a_panel(name: str, _sessions: async_sessionmaker[AsyncSes
 
 async def _create_from_the_web(name: str, sessions: async_sessionmaker[AsyncSession]) -> None:
     deps = AgentEditDeps(
-        client=build_fake_anthropic(_listing().dispatch), session_factory=sessions, public_url=None
+        door_names=frozenset(),
+        client=build_fake_anthropic(_listing().dispatch),
+        session_factory=sessions,
+        public_url=None,
     )
     actor = AgentActor(
         tenant_id=TENANT_ID,

@@ -5,7 +5,13 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Final
 
+from daimon.core.errors import DaimonError
+
 DOOR_CONNECTION_REFUSAL: Final = "This connection isn’t ready yet. Nothing was changed."
+
+
+class DoorConnectionRefused(DaimonError):
+    """A new or repointed attachment uses a reserved connection name."""
 
 
 def adds_or_repoints_door(

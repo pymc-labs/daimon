@@ -33,7 +33,7 @@ from daimon.core.github_credentials import encrypt_token
 from daimon.core.mcp_attach import McpConnectDecision
 from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
 from daimon.core.mcp_oauth import begin_mcp_oauth_flow
-from daimon.core.mcp_token_connect import connect_mcp_server_with_token
+from daimon.core.mcp_token_connect import McpTokenConnector, connect_mcp_server_with_token
 from daimon.core.posted_controls import CardState
 from daimon.core.stores import credential_requests
 from daimon.core.stores.agent_files import (
@@ -361,13 +361,14 @@ async def write_mcp_submit(
     *,
     session_factory: async_sessionmaker[AsyncSession],
     row: CredentialRequestRow,
+    door_names: frozenset[str],
     fernet: MultiFernet | None,
     value: str,
     replace_allowed: bool,
     jwt_secret: bytes,
     public_url: str,
     now: datetime,
-    connect: Callable[..., Awaitable[None]] = connect_mcp_server_with_token,
+    connect: McpTokenConnector = connect_mcp_server_with_token,
 ) -> None:
     """Attach, publish, then vault-write after the adapter's token probe.
 
@@ -384,6 +385,7 @@ async def write_mcp_submit(
         agent_id=row.agent_id,
         account_id=row.account_id,
         server_name=row.target,
+        door_names=door_names,
         mcp_server_url=row.mcp_server_url,
         token=value,
         replace_allowed=replace_allowed,

@@ -142,7 +142,9 @@ async def test_defaults_create_and_edit_without_anthropic(db_session, db_session
         "a rerun changes nothing"
     )
 
-    deps = AgentEditDeps(client=client, session_factory=db_session_factory, public_url=None)
+    deps = AgentEditDeps(
+        door_names=frozenset(), client=client, session_factory=db_session_factory, public_url=None
+    )
     actor = AgentActor(
         tenant_id=tenant.id,
         account_id=editor.id,
@@ -204,7 +206,9 @@ async def test_fork_archive_and_purge_without_anthropic(
     forked = await SelfHostedAgents(db_session_factory).resolve(scope, "helper")
     assert forked.spec.model.provider == only_key, "the fork stays on the keyed provider"
 
-    deps = AgentEditDeps(client=client, session_factory=db_session_factory, public_url=None)
+    deps = AgentEditDeps(
+        door_names=frozenset(), client=client, session_factory=db_session_factory, public_url=None
+    )
     actor = AgentActor(
         tenant_id=tenant.id,
         account_id=member.id,

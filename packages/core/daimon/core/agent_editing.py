@@ -141,7 +141,7 @@ class AgentEditDeps:
     session_factory: async_sessionmaker[AsyncSession]
     # The deployment's own MCP URL: the reserved server must keep pointing at it.
     public_url: str | None
-    door_names: frozenset[str] = frozenset()
+    door_names: frozenset[str]
     # `tool_safety.denied`: `builtin/<name>` entries forbid a built-in on every agent.
     denied_tools: Collection[str] = ()
     # This process's resolver cache. Other processes see an edit when their
@@ -149,6 +149,17 @@ class AgentEditDeps:
     resolver_cache: ResolverCache | None = None
     # The deployment's own default agent: an agent rule is judged against it.
     deployment_default: DeploymentDefault = DeploymentDefault()
+
+
+def check_connection_limit(merged_mcp_count: int, label: str) -> None:
+    if merged_mcp_count > AGENT_MCP_CAP:
+        raise AgentEditError(
+            f"Cannot attach connections: the merged set ({merged_mcp_count}) "
+            f"exceeds this organization's per-agent connection limit ({AGENT_MCP_CAP}). "
+            f"Nothing was changed on '{label}'. Attach fewer, or use "
+            "detach_mcp_server before adding more.",
+            kind="invalid",
+        )
 
 
 @dataclass(frozen=True)
@@ -519,14 +530,7 @@ async def write_agent_patch(
             ):
                 raise AgentEditError(DOOR_CONNECTION_REFUSAL, kind="invalid")
             merged_mcp_count = len(body["mcp_servers"] or [])
-            if merged_mcp_count > AGENT_MCP_CAP:
-                raise AgentEditError(
-                    f"Cannot attach connections: the merged set ({merged_mcp_count}) "
-                    f"exceeds this organization's per-agent connection limit ({AGENT_MCP_CAP}). "
-                    f"Nothing was changed on '{label}'. Attach fewer, or use "
-                    "detach_mcp_server before adding more.",
-                    kind="invalid",
-                )
+            check_connection_limit(merged_mcp_count, label)
         if patch.tools is not None:
             body["tools"] = list(patch.tools) if replace else union_tools(patch.tools, fresh)
         # Skills on an agent without the base toolset cannot start a session

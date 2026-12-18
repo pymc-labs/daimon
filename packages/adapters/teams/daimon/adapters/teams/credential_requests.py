@@ -1024,6 +1024,7 @@ class TeamsCredentialRequests:
                     agent_id=consumed.agent_id,
                     account_id=consumed.account_id,
                     server_name=consumed.target,
+                    door_names=self._runtime.settings.mcp_identity.door_names,
                     mcp_server_url=url,
                     token=secret,
                     replace_allowed=connect.replace_allowed,

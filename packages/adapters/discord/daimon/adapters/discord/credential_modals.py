@@ -669,6 +669,7 @@ class McpCredentialModal(discord.ui.Modal):
                 public_url=str(public_url_setting),
                 connect=connect_mcp_server_with_token,
             ),
+            door_names=self._runtime.settings.mcp_identity.door_names,
             now=now,
         )
 

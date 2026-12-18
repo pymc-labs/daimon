@@ -159,6 +159,7 @@ async def _setup(
         },
     )
     deps = AgentEditDeps(
+        door_names=frozenset(),
         client=build_fake_anthropic(fake.router().dispatch),
         session_factory=factory,
         public_url=None,

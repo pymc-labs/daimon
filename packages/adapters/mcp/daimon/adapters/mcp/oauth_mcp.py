@@ -45,7 +45,7 @@ from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.continuity.messages import ConfigurationChange
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.errors import DaimonError
-from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL
+from daimon.core.mcp_connection_names import DOOR_CONNECTION_REFUSAL, DoorConnectionRefused
 from daimon.core.mcp_oauth import (
     McpOAuthClientConfigError,
     McpOAuthTokenRefusedError,
@@ -276,6 +276,7 @@ def build_oauth_mcp_routes(
                     http,
                     runtime.client,
                     flow=flow,
+                    door_names=runtime.settings.mcp_identity.door_names,
                     code=code,
                     fernet=fernet,
                     jwt_secret=jwt_secret.get_secret_value().encode(),
@@ -286,6 +287,8 @@ def build_oauth_mcp_routes(
                     may_write=lambda: _may_write(flow, request_row),
                     configured_client=configured,
                 )
+        except DoorConnectionRefused:
+            return _error_page("door")
         except McpOAuthWriteRefusedError:
             # A pin landed during the code exchange: nothing was stored.
             log.info("mcp_oauth.refused_pinned_after_exchange", mcp_server_url=flow.mcp_server_url)

@@ -88,7 +88,7 @@ from daimon.core.mcp_attach import (
     decide_mcp_replacement,
     replaced_server_url,
 )
-from daimon.core.mcp_connection_names import adds_or_repoints_door
+from daimon.core.mcp_connection_names import DoorConnectionRefused, adds_or_repoints_door
 from daimon.core.memory_resource import archive_memory_store_for_agent
 from daimon.core.model_presets import ModelSelection, model_choice_id
 from daimon.core.models_catalog import is_priced_claude_model
@@ -1334,14 +1334,9 @@ async def _attach_mcp_server_impl(
     for s in existing:
         if s.name == server_name and s.url == url:
             return await _build_agent_info(runtime.client, agent, tenant_id=auth.tenant_id)
-    if server_name in runtime.settings.mcp_identity.door_names:
-        raise ToolError(agent_editing.DOOR_CONNECTION_REFUSAL)
-
     # The spec recompute lives in core.mcp_attach so the Discord
     # credential modal performs the identical write — it must attach the server
     # it just stored a vault credential for, and cannot import this module.
-    # The reserved-server guard above is not repeated there: it depends only on
-    # caller inputs, so each entry point applies its own policy.
     try:
         # Serialized with the token forms' attach-then-publish for this agent.
         async with agent_mcp_write_lock(
@@ -1352,15 +1347,20 @@ async def _attach_mcp_server_impl(
             replace_allowed = await _require_mcp_replace_allowed(
                 runtime, auth, agent, [(server_name, url)]
             )
+            if server_name in runtime.settings.mcp_identity.door_names:
+                raise ToolError(agent_editing.DOOR_CONNECTION_REFUSAL)
             updated = await attach_mcp_server_to_agent(
                 runtime.client,
                 agent.id,
                 server_name=server_name,
+                door_names=runtime.settings.mcp_identity.door_names,
                 url=url,
                 replace_allowed=replace_allowed,
                 records=runtime.session_factory,
             )
     except McpServerReplaceRefusedError as exc:
+        raise ToolError(str(exc)) from exc
+    except DoorConnectionRefused as exc:
         raise ToolError(str(exc)) from exc
     except anthropic.ConflictError as exc:
         # Residual conflict after the one retry — surface as a clean ToolError.

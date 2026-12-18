@@ -370,6 +370,7 @@ async def test_mcp_attachment_recomputes_version_and_access_check_after_conflict
             after,
             "agent",
             server_name="external",
+            door_names=frozenset(),
             url="https://example.test/mcp",
             replace_allowed=True,
             before_update=authorize,

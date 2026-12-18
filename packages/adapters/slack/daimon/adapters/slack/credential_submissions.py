@@ -714,6 +714,7 @@ async def run_mcp_credential_submission(
             public_url=str(mcp.public_url),
             connect=connect_mcp_server_with_token,
         ),
+        door_names=runtime.settings.mcp_identity.door_names,
         now=now,
     )
 

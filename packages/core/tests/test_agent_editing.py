@@ -143,6 +143,7 @@ async def _actor(session: AsyncSession, *, admin: bool = False, owner: bool = Fa
 
 def _deps(router: MARouter, factory: async_sessionmaker[AsyncSession]) -> AgentEditDeps:
     return AgentEditDeps(
+        door_names=frozenset(),
         client=build_fake_anthropic(router.dispatch),
         session_factory=factory,
         public_url=None,
