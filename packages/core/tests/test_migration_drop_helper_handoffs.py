@@ -31,27 +31,45 @@ async def test_upgrade_deletes_only_a_helpers_hand_off_in_its_agents_thread(
 ) -> None:
     tenant = await make_tenant(db_session)
     t = tenant.id
-    # Threads where the agent answered, each handed to an agent; one where another answered.
-    for thread in ("helper", "plain", "earlier", "gone"):
-        await make_thread_session(db_session, tenant=tenant, thread_id=thread, ma_agent_id="ag")
-    await make_thread_session(db_session, tenant=tenant, thread_id="other", ma_agent_id="ag_x")
-    for thread, to in (
-        ("helper", "ag_h"),
-        ("plain", "ag_c"),
-        ("earlier", "ag_h"),
-        ("gone", "ag_h"),
-        ("other", "ag_h"),
-    ):
+    prefixed = f"{str(t)[:8]}-main"
+    # thread, channel, the agent its sessions ran (name), handed to. Channel c1's agent is
+    # "main"; c2 has no agent of its own and the workspace none either.
+    threads = (
+        ("helper", "c1", "ag", "main", "ag_h"),
+        ("native", "c1", "ag", prefixed, "ag_h"),
+        ("plain", "c1", "ag", "main", "ag_c"),
+        ("earlier", "c1", "ag", "main", "ag_h"),
+        ("gone", "c1", "ag", "main", "ag_h"),
+        ("other", "c1", "ag_x", "main", "ag_h"),
+        ("someone", "c1", "ag", "someone-else", "ag_h"),
+        ("nowhere", "c2", "ag", "main", "ag_h"),
+    )
+    for thread, channel, agent, name, to in threads:
+        await make_thread_session(db_session, tenant=tenant, thread_id=thread, ma_agent_id=agent)
+        await db_session.execute(
+            text(
+                "UPDATE thread_sessions SET effective_config = jsonb_build_object("
+                "'agent_name', CAST(:n AS text)) WHERE tenant_id = :t AND thread_id = :th"
+            ),
+            {"n": name, "t": t, "th": thread},
+        )
         await create_binding(
             db_session,
             tenant_id=t,
             platform="discord",
-            parent_channel_id="c1",
+            parent_channel_id=channel,
             thread_id=thread,
             responder_ma_agent_id=to,
             responder_name=to,
             kind="handoff",
         )
+    await db_session.execute(
+        text(
+            "INSERT INTO channel_config (tenant_id, channel_id, agent_name, mode) "
+            "VALUES (:t, 'c1', 'main', 'agent')"
+        ),
+        {"t": t},
+    )
     await db_session.execute(
         text(
             "UPDATE thread_agent_bindings SET updated_at = now() - interval '1 hour' "
@@ -74,7 +92,8 @@ async def test_upgrade_deletes_only_a_helpers_hand_off_in_its_agents_thread(
             text("SELECT thread_id FROM thread_agent_bindings WHERE tenant_id = :t"), {"t": t}
         )
     ).all()
-    assert sorted(left) == ["earlier", "gone", "other", "plain"], (
-        "a copy nobody listed, a hand-off made before the listing, a deleted conversation "
-        "and another agent's thread keep their rows"
+    assert sorted(left) == ["earlier", "gone", "nowhere", "other", "plain", "someone"], (
+        "a copy nobody listed, a hand-off made before the listing, a deleted conversation, "
+        "another agent's thread, a thread whose sessions ran another agent than the place's, "
+        "and a place with no agent of its own keep their rows"
     )
