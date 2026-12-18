@@ -6,30 +6,48 @@ import ast
 from collections import Counter
 from pathlib import Path
 
+import pytest
+
 _ROOT = Path(__file__).resolve().parents[2]
 _IDENTITY = "daimon.core.mcp_identity"
 _EXPECTED = Counter(
     {
-        ("key_load", "daimon.core.mcp_identity.identity_signer"): 1,
-        ("key_load", "daimon.core.config.McpIdentitySettings._readable_key"): 1,
-        ("key_load", "daimon.adapters.cli.commands.mcp.mcp_identity_public_key_command"): 1,
-        ("key_extract", "daimon.core.config.McpIdentitySettings._readable_key"): 1,
-        ("key_extract", "daimon.core.mcp_identity.identity_signer"): 1,
-        ("key_extract", "daimon.adapters.cli.commands.mcp.mcp_identity_public_key_command"): 1,
-        ("signer", "daimon.core.mcp_identity.identity_signer"): 1,
-        ("encode", "daimon.core.mcp_identity.IdentitySigner._encode"): 1,
-        ("encoder_entry", "daimon.core.mcp_identity.IdentitySigner.token"): 1,
-        ("encoder_entry", "daimon.core.mcp_identity.IdentitySigner.subject_token"): 1,
-        ("identity", "daimon.adapters.mcp.identity_relay.build_identity_relay_route.handler"): 1,
-        ("identity", "daimon.adapters.mcp.tools.skill_uploads._load_mcp_skill.relay_token"): 1,
-        ("subject", "daimon.core.node_exchange.node_token"): 1,
-        ("factory", "daimon.adapters.mcp.server.create_mcp_app"): 1,
-        ("factory", "daimon.adapters.web.runtime.build_runtime"): 1,
+        ("key_load", "daimon.core.mcp_identity.identity_signer", "load_signing_key"): 1,
+        ("key_load", "daimon.core.config.McpIdentitySettings._readable_key", "load_signing_key"): 1,
+        (
+            "key_load",
+            "daimon.adapters.cli.commands.mcp.mcp_identity_public_key_command",
+            "load_signing_key",
+        ): 1,
+        ("key_extract", "daimon.core.config.McpIdentitySettings._readable_key", "value"): 1,
+        ("key_extract", "daimon.core.mcp_identity.identity_signer", "key"): 1,
+        (
+            "key_extract",
+            "daimon.adapters.cli.commands.mcp.mcp_identity_public_key_command",
+            "key",
+        ): 1,
+        ("signer", "daimon.core.mcp_identity.identity_signer", "IdentitySigner"): 1,
+        ("encode", "daimon.core.mcp_identity.IdentitySigner._encode", "pyjwt"): 1,
+        ("encoder_entry", "daimon.core.mcp_identity.IdentitySigner.token", "self"): 1,
+        ("encoder_entry", "daimon.core.mcp_identity.IdentitySigner.subject_token", "self"): 1,
+        (
+            "identity",
+            "daimon.adapters.mcp.identity_relay.build_identity_relay_route.handler",
+            "tokens",
+        ): 1,
+        (
+            "identity",
+            "daimon.adapters.mcp.tools.skill_uploads._load_mcp_skill.relay_token",
+            "signer",
+        ): 1,
+        ("subject", "daimon.core.node_exchange.node_token", "signer"): 1,
+        ("factory", "daimon.adapters.mcp.server.create_mcp_app", "identity_signer"): 1,
+        ("factory", "daimon.adapters.web.runtime.build_runtime", "identity_signer"): 1,
     }
 )
 
 
-def _read_calls(source: str, module: str) -> Counter[tuple[str, str]]:
+def _read_calls(source: str, module: str) -> Counter[tuple[str, str, str]]:
     tree = ast.parse(source)
     direct = (
         {name: name for name in ("load_signing_key", "IdentitySigner", "identity_signer")}
@@ -49,10 +67,10 @@ def _read_calls(source: str, module: str) -> Counter[tuple[str, str]]:
             for alias in node.names:
                 if alias.name == _IDENTITY:
                     modules.add(alias.asname or "daimon.core.mcp_identity")
-                if module == _IDENTITY and alias.name == "jwt":
+                if alias.name == "jwt":
                     jwt_modules.add(alias.asname or "jwt")
 
-    found: Counter[tuple[str, str]] = Counter()
+    found: Counter[tuple[str, str, str]] = Counter()
 
     def visit(node: ast.AST, scope: tuple[str, ...], aliases: dict[str, str]) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -65,9 +83,17 @@ def _read_calls(source: str, module: str) -> Counter[tuple[str, str]]:
                 ):
                     aliases["value"] = "identity_key"
                 for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
-                    if arg.annotation and any(
-                        isinstance(part, ast.Name) and direct.get(part.id) == "IdentitySigner"
-                        for part in ast.walk(arg.annotation)
+                    if arg.annotation and (
+                        any(
+                            isinstance(part, ast.Name) and direct.get(part.id) == "IdentitySigner"
+                            for part in ast.walk(arg.annotation)
+                        )
+                        or any(
+                            isinstance(part, ast.Attribute)
+                            and part.attr == "IdentitySigner"
+                            and ast.unparse(part.value) in modules
+                            for part in ast.walk(arg.annotation)
+                        )
                     ):
                         aliases[arg.arg] = "bound_signer"
         owner = module + "." + ".".join(scope) if scope else module
@@ -125,19 +151,42 @@ def _read_calls(source: str, module: str) -> Counter[tuple[str, str]]:
                     and (
                         isinstance(function.value, ast.Name)
                         and aliases.get(function.value.id) == "bound_signer"
+                        or isinstance(function.value, ast.Attribute)
+                        and function.value.attr == "identity_signer"
                     )
                 ):
                     kind = function.attr
                 elif function.attr == "_encode" and receiver == "self":
                     kind = "_encode"
-                elif function.attr == "encode" and receiver in jwt_modules:
+                elif (
+                    function.attr == "encode"
+                    and receiver in jwt_modules
+                    and (
+                        module == _IDENTITY
+                        or any(
+                            isinstance(arg, ast.Attribute)
+                            and arg.attr in {"_key", "signing_key"}
+                            and (
+                                isinstance(arg.value, ast.Name)
+                                and aliases.get(arg.value.id) == "bound_signer"
+                                or isinstance(arg.value, ast.Attribute)
+                                and arg.value.attr == "identity_signer"
+                            )
+                            for item in node.args[1:]
+                            for arg in ast.walk(item)
+                        )
+                    )
+                ):
                     kind = "jwt_encode"
                 elif function.attr == "get_secret_value" and (
                     isinstance(function.value, ast.Name)
                     and aliases.get(function.value.id) == "identity_key"
                     or isinstance(function.value, ast.Attribute)
                     and function.value.attr == "signing_key"
-                    and ".mcp_identity" in ast.unparse(function.value.value)
+                    and (
+                        ast.unparse(function.value.value) == "identity"
+                        or ".mcp_identity" in ast.unparse(function.value.value)
+                    )
                 ):
                     kind = "key_extract"
             operation = {
@@ -151,7 +200,12 @@ def _read_calls(source: str, module: str) -> Counter[tuple[str, str]]:
                 "key_extract": "key_extract",
             }.get(kind)
             if operation is not None:
-                found[(operation, owner)] += 1
+                receiver = (
+                    ast.unparse(function.value)
+                    if isinstance(function, ast.Attribute)
+                    else function.id
+                )
+                found[(operation, owner, receiver)] += 1
         for child in ast.iter_child_nodes(node):
             visit(child, scope, aliases)
 
@@ -159,8 +213,8 @@ def _read_calls(source: str, module: str) -> Counter[tuple[str, str]]:
     return found
 
 
-def _production_calls() -> Counter[tuple[str, str]]:
-    found: Counter[tuple[str, str]] = Counter()
+def _production_calls() -> Counter[tuple[str, str, str]]:
+    found: Counter[tuple[str, str, str]] = Counter()
     for path in _ROOT.glob("packages/**/*.py"):
         if "tests" in path.parts:
             continue
@@ -185,7 +239,11 @@ def test_identity_inventory_detects_aliases_and_extra_calls() -> None:
         "    signer.token()\n"
     )
     assert _read_calls(source, "sample") == Counter(
-        {("key_load", "sample.issue"): 1, ("identity", "sample.issue"): 2}
+        {
+            ("key_load", "sample.issue", "read"): 1,
+            ("identity", "sample.issue", "bound"): 1,
+            ("identity", "sample.issue", "signer"): 1,
+        }
     )
 
 
@@ -196,12 +254,46 @@ def test_identity_inventory_detects_new_consumers_and_key_extraction() -> None:
         "    issue = signer.token\n"
         "    issue()\n"
     )
-    assert _read_calls(fourth, "sample") == Counter({("identity", "sample.fourth"): 1})
+    assert _read_calls(fourth, "sample") == Counter({("identity", "sample.fourth", "issue"): 1})
     raw_key = (
         "def leak(settings):\n"
         "    key = settings.mcp_identity.signing_key\n"
         "    key.get_secret_value()\n"
     )
-    assert _read_calls(raw_key, "sample") == Counter({("key_extract", "sample.leak"): 1})
+    assert _read_calls(raw_key, "sample") == Counter({("key_extract", "sample.leak", "key"): 1})
     ordinary_jwt = "import jwt\ndef operator_token(key):\n    jwt.encode({'sub': 'x'}, key)\n"
     assert _read_calls(ordinary_jwt, "sample") == Counter()
+
+
+@pytest.mark.parametrize(
+    ("source", "kind", "receiver"),
+    [
+        (
+            "def new(runtime):\n    runtime.identity_signer.token({}, now=0)\n",
+            "identity",
+            "runtime.identity_signer",
+        ),
+        (
+            "def new(identity):\n    identity.signing_key.get_secret_value()\n",
+            "key_extract",
+            "identity.signing_key",
+        ),
+        (
+            "from daimon.core import mcp_identity as mi\n"
+            "def new(signer: mi.IdentitySigner):\n    signer.subject_token()\n",
+            "subject",
+            "signer",
+        ),
+        (
+            "import jwt\nfrom daimon.core.mcp_identity import IdentitySigner\n"
+            "def new(signer: IdentitySigner):\n"
+            "    jwt.encode({}, signer._key, algorithm='EdDSA')\n",
+            "encode",
+            "jwt",
+        ),
+    ],
+)
+def test_identity_inventory_refuses_new_signing_shapes(
+    source: str, kind: str, receiver: str
+) -> None:
+    assert _read_calls(source, "sample")[(kind, "sample.new", receiver)] == 1
