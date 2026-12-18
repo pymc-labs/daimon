@@ -66,6 +66,16 @@ class LoadableSkill:
     description: str
 
 
+def agent_reaches_loader(agent: BetaManagedAgentsAgent) -> bool:
+    """The agent's part of `loader_reaches`: it mounts Daimon's tools and does not pick them
+    one by one (`enabled_daimon_tools`). All a channel's skill check can know of a future
+    session, which has no account, place or rule yet."""
+    return (
+        any(server.name == DAIMON_SERVER_NAME for server in agent.mcp_servers)
+        and enabled_daimon_tools([tool.model_dump(mode="json") for tool in agent.tools]) is None
+    )
+
+
 def loader_reaches(
     agent: BetaManagedAgentsAgent,
     mcp: McpSettings | None,
@@ -87,8 +97,7 @@ def loader_reaches(
         and mcp.jwt_secret is not None
         and account_id is not None
         and toolset.daimon_tools
-        and any(server.name == DAIMON_SERVER_NAME for server in agent.mcp_servers)
-        and enabled_daimon_tools([tool.model_dump(mode="json") for tool in agent.tools]) is None
+        and agent_reaches_loader(agent)
     )
 
 

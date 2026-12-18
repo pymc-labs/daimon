@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import uuid
 from collections.abc import Sequence
 from dataclasses import replace
@@ -23,6 +24,7 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import build_subject
 from daimon.core.channel_skills import (
     PLATFORM_SKILL_RETRY_AFTER,
+    REFUSALS,
     ChannelSkillChoice,
     PlatformSkillMemory,
     applicable_skills,
@@ -31,6 +33,7 @@ from daimon.core.channel_skills import (
     fit_skills,
     may_set_channel_skills,
     platform_skill_refs,
+    skill_refusal,
     skill_room,
     turn_channel_skills,
     turn_platform_skills,
@@ -53,7 +56,8 @@ from daimon.core.stores.channel_skills import (
     list_channel_skills,
     remove_channel_skill,
 )
-from daimon.core.stores.domain import ChannelSkillRow
+from daimon.core.stores.domain import ChannelSkillRow, FeatureTarget
+from daimon.core.stores.feature_values import set_feature_value
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
@@ -63,7 +67,9 @@ from structlog.testing import capture_logs
 if TYPE_CHECKING:
     from daimon.core.turn.admission import Admission
 
-_choose_channel_skill = partial(choose_channel_skill, channel_id="C1", current=(), platform="slack")
+_choose_channel_skill = partial(
+    choose_channel_skill, channel_id="C1", current=(), platform="slack", settings=None
+)
 
 
 _NOW = datetime(2026, 9, 13, 12, 0, tzinfo=UTC)
@@ -644,3 +650,104 @@ def test_only_a_server_admin_may_set_a_channels_skills() -> None:
     assert may_set_channel_skills(policy, admin, "C1")
     refused = may_set_channel_skills(policy, member, "C1")
     assert not refused and refused.reason == "admin_required"
+
+
+def _custom(prefix: str, count: int) -> list[BetaManagedAgentsCustomSkill]:
+    return [
+        BetaManagedAgentsCustomSkill(type="custom", skill_id=f"{prefix}{i}", version="1")
+        for i in range(count)
+    ]
+
+
+_NEW = BetaManagedAgentsCustomSkill(type="custom", skill_id="new", version="1")
+
+
+def _held(own: int, platform: int, rows: int, shared: int = 0) -> list[tuple[MaSkill, str]]:
+    """The agent's, the platform's and the channel's skills; `shared` channel rows repeat the
+    agent's first skills, as a row for a skill the agent got later does."""
+    return [
+        *((s, "agent_skills") for s in _custom("own", own)),
+        *((s, "platform_skills") for s in _custom("platform", platform)),
+        *((s, "channel_skills") for s in [*_custom("own", shared), *_custom("row", rows)]),
+    ]
+
+
+def test_the_add_check_is_todays_without_dynamic_and_the_loaders_with_it() -> None:
+    """Without Dynamic, a skill is refused exactly when held plus other channel skills plus it
+    pass `AGENT_SKILL_CAP`, as `choose_channel_skill` once counted; with the channel's skills
+    Dynamic and the loader reachable it is refused only past `LOADABLE_SKILL_CAP`.
+
+    The agent's own skills stay at `AGENT_SKILL_CAP` everywhere (`skills/add.py`,
+    `agent_editing.py`, `neutral_resources.py`, MCP `tools/skills.py`): they are stored on the
+    provider's agent, which every backend must carry (`test_skill_cap_backends.py`)."""
+
+    def today(held: list[tuple[MaSkill, str]]) -> str | None:
+        held_ids = {s.skill_id for s, key in held if key != "channel_skills"}
+        extra = {s.skill_id for s, key in held if key == "channel_skills"} - held_ids
+        return "too_many" if len(held_ids) + len(extra) + 1 > AGENT_SKILL_CAP else None
+
+    for own, platform, rows, shared in itertools.product(
+        (0, 11, 30, 50, 55), (0, 1, 5), (0, 1, 3, 20, 60, 150), (0, 2)
+    ):
+        held = _held(own, platform, rows, shared)
+        assert skill_refusal(held, _NEW, None) == today(held), (own, platform, rows, shared)
+
+    dynamic = SessionIdentity({"channel_skills": DYNAMIC}, loads_skills=True).leaves
+    assert skill_refusal(_held(49, 1, 0), _NEW, None) == "too_many", "attached: full at 50"
+    assert skill_refusal(_held(49, 1, 5), _NEW, dynamic) is None, "left to the loader: no slot"
+    assert skill_refusal(_held(50, 0, LOADABLE_SKILL_CAP - 1), _NEW, dynamic) is None
+    assert skill_refusal(_held(50, 0, LOADABLE_SKILL_CAP), _NEW, dynamic) == "too_many_loadable"
+    off = SessionIdentity({"channel_skills": "off"}, loads_skills=True).leaves
+    assert skill_refusal(_held(0, 0, AGENT_SKILL_CAP), _NEW, off) == "too_many", "Off attaches"
+    assert "50" in REFUSALS["too_many"] and "200" in REFUSALS["too_many_loadable"]
+
+
+async def test_a_channel_with_dynamic_skills_takes_more_than_fifty_when_the_agent_can_load(
+    db_session: AsyncSession,
+) -> None:
+    """The check reads the channel's own feature value and the agent's loader, as a conversation
+    there is built with them."""
+    tenant = await make_tenant(db_session)
+    title = tenant_scoped_display_title(tenant_id=tenant.id, name="pdf-tools")
+    client = _client([_skill("skill_lib", title)])
+    loads = ma_agent(
+        name="shared",
+        mcp_servers=[{"type": "url", "name": "daimon-mcp", "url": "https://mcp.example/mcp"}],
+    )
+    rows = [_row(f"skill_{i}", f"s{i}") for i in range(LOADABLE_SKILL_CAP - 1)]
+
+    async def choose(agent: BetaManagedAgentsAgent, count: int) -> ChannelSkillChoice | str:
+        return await _choose_channel_skill(
+            db_session,
+            client,
+            tenant_id=tenant.id,
+            skill="pdf-tools",
+            agent=agent,
+            current=rows[:count],
+            platform_skills={},
+        )
+
+    assert await choose(loads, 60) == "too_many", "On: the same 50 as ever"
+    await set_feature_value(
+        db_session,
+        tenant_id=tenant.id,
+        target=FeatureTarget("channel", channel_id="C1"),
+        key="channel_skills",
+        value=DYNAMIC,
+        set_by=None,
+        surface="chat",
+    )
+    assert not isinstance(await choose(loads, 60), str), "Dynamic and loadable: past 50"
+    assert not isinstance(await choose(loads, LOADABLE_SKILL_CAP - 1), str), "the 200th"
+    full = [*rows, _row("skill_last", "last")]
+    refused = await _choose_channel_skill(
+        db_session,
+        client,
+        tenant_id=tenant.id,
+        skill="pdf-tools",
+        agent=loads,
+        current=full,
+        platform_skills={},
+    )
+    assert refused == "too_many_loadable", "the 201st"
+    assert await choose(ma_agent(name="shared"), 60) == "too_many", "no loader: attached as On"

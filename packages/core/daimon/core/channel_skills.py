@@ -23,9 +23,10 @@ from __future__ import annotations
 import datetime as dt
 import re
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Final, Literal, NoReturn, Protocol, cast
 
 import anthropic
 import structlog
@@ -55,11 +56,14 @@ from daimon.core.defaults.metadata import (
     tenant_scoped_display_title,
 )
 from daimon.core.errors import SkillsListTruncatedError, StoreError
-from daimon.core.features.registry import WORKSPACE_SKILLS
+from daimon.core.features.registry import DYNAMIC, WORKSPACE_SKILLS
+from daimon.core.features.session_identity import IDENTITY_RESOLVE_KEYS, SessionIdentity
+from daimon.core.features.snapshot import FeaturePlace, resolve_features
 from daimon.core.ma_resolver import ResolverCache, list_skills_lenient_cached
 from daimon.core.permissions import agent_permissions, ruled_agents
 from daimon.core.scope import DeploymentDefault, ScopeContext
 from daimon.core.session_snapshot import MaSkill, session_skills
+from daimon.core.skill_loading import agent_reaches_loader
 from daimon.core.specs import SkillRef
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.channel_changes import record_change
@@ -76,8 +80,8 @@ from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
-    from daimon.core.features.session_identity import SessionIdentity
-    from daimon.core.features.snapshot import FeatureSnapshot
+    from daimon.core.config import Settings
+    from daimon.core.features.snapshot import FeatureSnapshot, Sessions
     from daimon.core.turn.admission import Admission
 
 _log = structlog.get_logger(__name__)
@@ -89,7 +93,9 @@ _LOGGED_MAX = 4096
 
 _TRUNCATED = re.compile(r"~[0-9a-f]{4}$")
 
-ChannelSkillRefusal = Literal["not_found", "not_usable", "no_version", "too_many", "mount_clash"]
+ChannelSkillRefusal = Literal[
+    "not_found", "not_usable", "no_version", "too_many", "too_many_loadable", "mount_clash"
+]
 
 REFUSALS: Final[dict[ChannelSkillRefusal, str]] = {
     "not_found": "No skill here has that name or id. Nothing changed.",
@@ -101,6 +107,10 @@ REFUSALS: Final[dict[ChannelSkillRefusal, str]] = {
     "too_many": (
         f"The channel's agent would run with more than {AGENT_SKILL_CAP} skills, the most "
         "one conversation can have. Remove one first. Nothing changed."
+    ),
+    "too_many_loadable": (
+        f"This channel would have more than {LOADABLE_SKILL_CAP} skills waiting to be loaded, "
+        "the most one conversation can have. Remove one first. Nothing changed."
     ),
     "mount_clash": (
         "That skill loads under the same name as one the channel's agent or this channel "
@@ -299,14 +309,16 @@ async def choose_channel_skill(
     current: Sequence[ChannelSkillRow],
     platform: str,
     platform_skills: Mapping[str, Sequence[SkillRef]],
+    settings: Settings | None,
 ) -> ChannelSkillChoice | ChannelSkillRefusal:
     """The skill `skill` (an id, a library name or `agent/name`) names, if the channel may add it.
 
     `agent` is the agent the channel resolves to now, None when none does;
     `current` is the channel's skills. The skills `platform_skills` adds to
     `agent` on `platform` count toward the cap and the mount check like its
-    own (`turn_platform_skills`). Raises SkillsListTruncatedError when the
-    workspace's skills can't all be read.
+    own (`turn_platform_skills`); the cap is `skill_refusal`'s, read with the
+    features at the channel (`settings` is the deployment's). Raises
+    SkillsListTruncatedError when the workspace's skills can't all be read.
     """
     rows = await list_skills_strict(client)
     found = _find(rows, tenant_id=tenant_id, skill=skill.strip())
@@ -332,25 +344,46 @@ async def choose_channel_skill(
     if not found.latest_version:
         return "no_version"
     others = [row for row in current if row.skill_id != found.id]
-    running: list[MaSkill] = []
+    own: list[MaSkill] = list(agent.skills) if agent is not None else []
+    from_platform: list[MaSkill] = []
     if agent is not None:
-        running.extend(agent.skills)
         for ref in platform_skill_refs(agent, platform, platform_skills):
             built_in = _built_in(ref)
             if built_in is not None:
-                running.append(built_in)
+                from_platform.append(built_in)
                 continue
             title = tenant_scoped_display_title(tenant_id=tenant_id, name=ref.skill_id)
-            running.extend(
+            from_platform.extend(
                 BetaManagedAgentsCustomSkill(type="custom", skill_id=match.id, version="latest")
                 for match in match_skills_by_display_title(rows, title)[:1]
             )
+    running = [*own, *from_platform]
     held = {s.skill_id for s in running}
-    extra = [row.skill_id for row in others if row.skill_id not in held]
-    if found.id not in held and len(held) + len(extra) + 1 > AGENT_SKILL_CAP:
-        return "too_many"
+    extra = [row for row in others if row.skill_id not in held]
+    if found.id not in held:
+        refusal = skill_refusal(
+            (
+                *((s, "agent_skills") for s in own),
+                *((s, "platform_skills") for s in from_platform),
+                *((_row_skill(row), "channel_skills") for row in extra),
+            ),
+            BetaManagedAgentsCustomSkill(
+                type="custom", skill_id=found.id, version=found.latest_version
+            ),
+            await channel_skill_leaves(
+                session,
+                settings,
+                tenant_id=tenant_id,
+                platform=platform,
+                channel_id=channel_id,
+                agent=agent,
+            ),
+        )
+        if refusal is not None:
+            return refusal
+    extra_ids = [row.skill_id for row in extra]
     mounts = _built_in_names(running) | {
-        bodies[sid].rsplit("/", 1)[-1] for sid in (*held, *extra) if sid in bodies
+        bodies[sid].rsplit("/", 1)[-1] for sid in (*held, *extra_ids) if sid in bodies
     }
     if found.id not in held and name in mounts:
         return "mount_clash"
@@ -371,6 +404,7 @@ async def add_skill_to_channel(
     actor_account_id: uuid.UUID | None,
     platform_skills: Mapping[str, Sequence[SkillRef]],
     surface: ChangeSurface,
+    settings: Settings | None,
     records: async_sessionmaker[AsyncSession] | None = None,
 ) -> ChannelSkillRow | ChannelSkillRefusal:
     """Add `skill` to `channel_id` for whatever agent answers there now, or say why not.
@@ -403,6 +437,7 @@ async def add_skill_to_channel(
         current=current,
         platform=platform,
         platform_skills=platform_skills,
+        settings=settings,
     )
     if isinstance(choice, str):
         return choice
@@ -497,6 +532,54 @@ def fit_skills(
         else:
             over[loads].append(skill.skill_id)
     return FitSkills(tuple(kept), tuple(over[False]), tuple(over[True]))
+
+
+def _row_skill(row: ChannelSkillRow) -> MaSkill:
+    return BetaManagedAgentsCustomSkill(type="custom", skill_id=row.skill_id, version=row.version)
+
+
+async def channel_skill_leaves(
+    session: AsyncSession,
+    settings: Settings | None,
+    *,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_id: str,
+    agent: BetaManagedAgentsAgent | None,
+) -> SkillLeaves | None:
+    """Which skills a conversation in `channel_id` would leave to the loader, None when none:
+    the channel's skills are Dynamic there and the agent can reach the loader. Only the agent
+    is known before a conversation exists, so the place's and person's part of
+    `loader_reaches` is assumed to hold; a conversation without it attaches them as On, and
+    `fit_attached` and its notice cover that."""
+    if agent is None or not agent_reaches_loader(agent):
+        return None
+
+    @asynccontextmanager
+    async def same() -> AsyncIterator[AsyncSession]:
+        yield session
+
+    features = await resolve_features(
+        cast("Sessions", same),
+        settings,
+        FeaturePlace.of(tenant_id, platform, channel_id, agent_id=agent.id),
+        keys=IDENTITY_RESOLVE_KEYS,
+    )
+    identity = replace(SessionIdentity.of(features), loads_skills=True)
+    return identity.leaves if identity.values.get("channel_skills") == DYNAMIC else None
+
+
+def skill_refusal(
+    held: Iterable[tuple[MaSkill, str]], new: MaSkill, leaves: SkillLeaves | None
+) -> ChannelSkillRefusal | None:
+    """Why a channel whose conversation holds `held` (`(skill, feature key)` pairs: the agent's
+    own, the platform's, the channel's) may not add `new`, None when it may: the rule a
+    conversation is built with (`fit_skills`), so a skill left to the loader takes no attached
+    slot. Without `leaves` every skill attaches, under `AGENT_SKILL_CAP`. Pure."""
+    fit = fit_skills(held, [new], "channel_skills", leaves)
+    if fit.over:
+        return "too_many"
+    return "too_many_loadable" if fit.over_loadable else None
 
 
 def fit_attached(identity: SessionIdentity, admission: Admission) -> tuple[MaSkill, ...]:

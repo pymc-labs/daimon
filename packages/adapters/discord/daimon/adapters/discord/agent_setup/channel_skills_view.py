@@ -229,6 +229,7 @@ class AddChannelSkillModal(discord.ui.Modal):
                     actor_account_id=state.account_id,
                     platform_skills=view.runtime.turn_deps.platform_skills,
                     surface="panel",
+                    settings=view.runtime.settings,
                     records=view.runtime.sessionmaker,
                 )
         except (SkillsListTruncatedError, anthropic.APIError):
