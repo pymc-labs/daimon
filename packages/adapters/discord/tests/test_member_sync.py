@@ -4,6 +4,7 @@ The list never decides a room fact: a reload only asks for the REST reconcile.""
 from __future__ import annotations
 
 import asyncio
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -14,8 +15,10 @@ from daimon.adapters.discord.audience_sync import AudienceSync
 from daimon.adapters.discord.member_sync import MemberSync, tenant_of
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.stores import audience_facts as facts_store
+from daimon.core.stores import connection_requests, connections
 from daimon.core.stores import workspace_members as members_store
 from daimon.core.stores.access_policy import set_access_policy
+from daimon.core.stores.identity import get_or_create_platform_principal
 from daimon.testing.factories import make_tenant
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
@@ -91,6 +94,55 @@ async def test_a_server_without_an_install_is_not_listed(
     await MemberSync(db_session_factory).reload(_guild())
 
     assert await _rows(db_session_factory) == {}
+
+
+async def _held(
+    factory: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID
+) -> tuple[set[uuid.UUID | None], set[uuid.UUID | None]]:
+    """Who the workspace's shares name, and who its open requests are from."""
+    async with factory() as session:
+        shares = await connections.list_shares(session, tenant_id=tenant_id)
+        asks = await connection_requests.list_open(session, tenant_id=tenant_id)
+    return {s.person_id for s in shares}, {r.requested_by for r in asks}
+
+
+async def test_leaving_ends_the_connection_shares_and_requests_of_a_person_there(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    here = await make_tenant(db_session, platform="discord", workspace_id=str(_GUILD))
+    there = await make_tenant(db_session, platform="discord", workspace_id="99")
+    people: dict[tuple[uuid.UUID, int], uuid.UUID] = {}
+    for tenant in (here, there):
+        for user in (_MOD, _PLAIN, 77):
+            principal = await get_or_create_platform_principal(
+                db_session, tenant_id=tenant.id, platform="discord", external_id=str(user)
+            )
+            people[tenant.id, user] = principal.account_id
+            conn = await connections.create_connection(
+                db_session, tenant_id=tenant.id, key=f"c{user}", name="Docs",
+                url=f"https://c{user}.example.com/mcp", sign_in="none", signed_server=None,
+                added_by=None,
+            )  # fmt: skip
+            await connections.add_share(
+                db_session, tenant_id=tenant.id, connection_id=conn.id, audience="person",
+                person_id=principal.account_id, state="approved", requested_by=None,
+            )  # fmt: skip
+            await connection_requests.open_request(
+                db_session, tenant_id=tenant.id, kind="changes", connection_id=conn.id,
+                payload={"changes": "ask"}, requested_by=principal.account_id,
+            )  # fmt: skip
+    await db_session.commit()
+    sync = MemberSync(db_session_factory)
+
+    await sync.left(_GUILD, _MOD)
+    await sync.reload(_guild())
+
+    stays = {people[here.id, _PLAIN]}
+    assert await _held(db_session_factory, here.id) == (stays, stays), (
+        "who left, or is missing from a full reload, loses what they held here"
+    )
+    everyone = {people[there.id, user] for user in (_MOD, _PLAIN, 77)}
+    assert await _held(db_session_factory, there.id) == (everyone, everyone), "only here"
 
 
 async def test_a_leave_and_a_demotion_during_a_reload_are_not_undone(

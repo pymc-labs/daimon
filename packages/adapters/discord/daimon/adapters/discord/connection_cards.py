@@ -45,8 +45,10 @@ def follower(
 
     async def once() -> int:
         moved = await workflow_round()
+        if runtime.connections is None:
+            return moved
         return moved + await chat_cards.follow_connection_requests(
-            runtime.sessionmaker,
+            runtime.connections.changes,
             runtime.settings,
             platform="discord",
             send=send,
