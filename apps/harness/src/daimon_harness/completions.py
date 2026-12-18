@@ -15,6 +15,7 @@ import logging
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal, cast
 
@@ -243,7 +244,7 @@ class Completions:
         headers = {"anthropic-version": ANTHROPIC_VERSION} if provider.api == "messages" else None
         async with forward(
             self.client,
-            provider,
+            replace(provider, usage_lookup=None),  # only the usage reported while it runs counts
             self.auth.get(provider.id, {}),
             request.model,
             body,

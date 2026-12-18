@@ -8,10 +8,12 @@ import logging
 import sqlite3
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
 import pytest
+from daimon_harness import relay as relay_module
 from daimon_harness.completions import CompleteRefused, Completions, read_answer
 from daimon_harness.providers import ApiStyle, Provider, ProviderRegistry
 from daimon_harness.relay import provider_auth
@@ -244,6 +246,30 @@ async def test_an_answer_without_usage_is_lost(tmp_path: Path) -> None:
 
     completions = store(tmp_path, httpx.MockTransport(upstream))
     assert (await completions.complete(request())).state == "lost"
+    await completions.close()
+
+
+async def test_an_answer_without_usage_starts_no_later_cost_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def upstream(_request: httpx.Request) -> httpx.Response:
+        cut = b'data: {"id":"gen-1","choices":[{"delta":{"content":"par"}}]}\n\n'
+        return httpx.Response(200, content=cut, headers={"content-type": "text/event-stream"})
+
+    refuse = httpx.MockTransport(lambda _request: httpx.Response(404))
+    monkeypatch.setattr(relay_module, "upstream_transport", lambda: refuse)
+    monkeypatch.setattr(relay_module, "LOOKUP_DELAYS_S", (0,))
+    registry = ProviderRegistry({"fake": replace(provider(), usage_lookup="generation")}, None)
+    completions = Completions(
+        tmp_path,
+        registry,
+        httpx.AsyncClient(transport=httpx.MockTransport(upstream)),
+        provider_auth(registry, {"FAKE_KEY": KEY}),
+        ALL,
+        lambda: 1000.0,
+    )
+    assert (await completions.complete(request())).state == "lost"
+    assert not relay_module.lookups
     await completions.close()
 
 
