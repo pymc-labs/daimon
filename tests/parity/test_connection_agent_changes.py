@@ -103,3 +103,27 @@ def test_no_other_adapter_changes_an_agents_connections_or_shares() -> None:
                 f"{path}: {function.name} changes an agent. Give {adapter} its decision in "
                 "DECISION first."
             )
+
+
+#: The generic paths that change an agent's servers and tool settings, by file and function.
+GENERIC_PATHS = (
+    (
+        Path("adapters/mcp/daimon/adapters/mcp/tools/agent_removal.py"),
+        "_detach_mcp_server_impl",
+    ),
+    (Path("core/daimon/core/agent_editing.py"), "write_agent_patch"),
+)
+
+
+@pytest.mark.parametrize(("path", "name"), GENERIC_PATHS)
+def test_every_generic_server_edit_asks_whether_the_agent_holds_it_as_a_connection(
+    path: Path, name: str
+) -> None:
+    """A server the agent holds as a connection changes only by taking the connection."""
+    tree = ast.parse((ADAPTERS.parent / path).read_text(encoding="utf-8"))
+    (function,) = (
+        node for node in ast.walk(tree) if isinstance(node, Function) and node.name == name
+    )
+    assert any(_name(c) == "held_refusal" for c in _own_calls(function)), (
+        f"{name} must refuse a server the agent holds as a connection (`held_refusal`)"
+    )
