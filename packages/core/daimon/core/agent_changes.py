@@ -60,6 +60,7 @@ from daimon.core.channel_backend import (
 from daimon.core.constants import MODEL_DISPLAY_NAMES
 from daimon.core.defaults.ma_index import list_skills_lenient
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME, strip_tenant_prefix
+from daimon.core.features.model_input import builtin_enabled, with_builtin
 from daimon.core.model_presets import ModelConfig
 from daimon.core.models_catalog import is_priced_claude_model, list_model_choices
 from daimon.core.permissions import SEALED_REFUSAL, WEB_PLACE_ID
@@ -75,6 +76,7 @@ from daimon.core.turn.notices import provider_name
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import ModelRef, Provider
 from mux.contracts.profile import Effort
+from mux.profiles import open_models
 from pydantic import BaseModel, ConfigDict, Field
 
 log = structlog.get_logger(__name__)
@@ -304,8 +306,16 @@ def diff_config(a: AgentConfigDoc, b: AgentConfigDoc) -> list[Change]:
 _CLAUDE_TOP_EFFORTS = ("xhigh", "max")
 
 
-def unsupported(changes: list[Change], *, a: AgentConfigDoc, b: AgentConfigDoc) -> str | None:
-    """Why these changes cannot be applied from the web yet, or None. Pure."""
+def unsupported(
+    changes: list[Change],
+    *,
+    a: AgentConfigDoc,
+    b: AgentConfigDoc,
+    offered: tuple[Effort, ...] | None = None,
+) -> str | None:
+    """Why these changes cannot be applied from the web yet, or None. Pure.
+
+    `offered` is the efforts the target model takes; None reads its provider's."""
     for change in changes:
         head = change.key.split(":", 1)[0]
         if head in ("name", "avatar") or change.key.endswith("/auth"):
@@ -314,7 +324,7 @@ def unsupported(changes: list[Change], *, a: AgentConfigDoc, b: AgentConfigDoc) 
         if b.model.speed != "standard":
             return "Fast isn't available for this model. Nothing was saved."
         effort = b.model.effort
-        offered = provider_efforts(b.model.backend)
+        offered = provider_efforts(b.model.backend) if offered is None else offered
         # An effort carried over unchanged is dropped where the model has none.
         chosen = effort is not None and effort != a.model.effort
         if chosen and effort not in (*offered, *_CLAUDE_TOP_EFFORTS):
@@ -322,13 +332,15 @@ def unsupported(changes: list[Change], *, a: AgentConfigDoc, b: AgentConfigDoc) 
     return None
 
 
-def _stated_effort(a: AgentConfigDoc, b: AgentConfigDoc) -> Effort | None:
+def _stated_effort(
+    a: AgentConfigDoc, b: AgentConfigDoc, offered: tuple[Effort, ...] | None = None
+) -> Effort | None:
     """The effort ``b`` states on its provider, or None when it leaves the agent's own. Pure.
 
     Claude's top levels, carried over on a switch, map to the provider's highest.
     """
     effort = b.model.effort
-    offered = provider_efforts(b.model.backend)
+    offered = provider_efforts(b.model.backend) if offered is None else offered
     if effort is None or not offered:
         return None
     if effort in _CLAUDE_TOP_EFFORTS:
@@ -363,8 +375,8 @@ def _tools_for(agent: BetaManagedAgentsAgent, target: AgentConfigDoc) -> list[To
     for key in sorted(servers - named):
         tools.append({"type": "mcp_toolset", "mcp_server_name": key})
     for builtin in target.tools:
-        if agent_editing.builtin_enabled(tools, builtin.name) != builtin.enabled:
-            tools = agent_editing.with_builtin(tools, builtin.name, builtin.enabled)
+        if builtin_enabled(tools, builtin.name) != builtin.enabled:
+            tools = with_builtin(tools, builtin.name, builtin.enabled)
     return tools
 
 
@@ -1032,6 +1044,17 @@ async def _check_added_skills(
         raise AgentEditError("That skill isn't available here.", kind="invalid")
 
 
+async def _model_efforts(
+    deps: AgentChangeDeps, actor: AgentActor, target: AgentConfigDoc
+) -> tuple[Effort, ...] | None:
+    """The efforts the target's model takes where its catalog entry decides (a self-hosted
+    model's); None where the provider's own list does."""
+    backend = target.model.backend
+    if deps.backends is None or not deps.backends.enabled or not open_models(backend):
+        return None
+    return await deps.backends.efforts(actor.tenant_id, backend, target.model.id)
+
+
 async def _check_added_helpers(
     deps: AgentChangeDeps,
     *,
@@ -1070,7 +1093,8 @@ async def _write(
     changes = diff_config(base, target)
     if not changes:
         raise AgentEditError("Nothing to apply", kind="conflict")
-    refusal = unsupported(changes, a=base, b=target)
+    offered = await _model_efforts(deps, actor, target)
+    refusal = unsupported(changes, a=base, b=target, offered=offered)
     if refusal is not None:
         raise AgentEditError(refusal, kind="invalid")
     rules = rule_changes(changes)
@@ -1095,7 +1119,7 @@ async def _write(
             model_id=target.model.id,
             expected_revision=provider_revision,
             # Only an effort the draft changed is the person's; the rest stays the agent's.
-            effort=_stated_effort(base, target),
+            effort=_stated_effort(base, target, offered),
         )
         if provider_moved(base, target)
         else None

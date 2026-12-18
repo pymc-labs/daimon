@@ -35,6 +35,7 @@ class ModelOption(BaseModel):
     label: str
     price: str
     provider: str
+    group: str
 
 
 class ThreadModels(BaseModel):
@@ -87,7 +88,13 @@ async def thread_models(
     return ThreadModels(
         current=f"{chosen.provider}:{chosen.id}" if chosen is not None else None,
         choices=[
-            ModelOption(value=c.value, label=c.label, price=c.price or "", provider=c.provider)
+            ModelOption(
+                value=c.value,
+                label=c.label,
+                price=c.price or "",
+                provider=c.provider,
+                group=c.group or c.provider,
+            )
             for c in picker.choices
         ],
     )

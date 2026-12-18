@@ -145,6 +145,7 @@ class PinChoiceJson(BaseModel):
     value: str
     label: str
     provider: str
+    group: str
     price: str | None
 
 
@@ -396,7 +397,7 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
     async def model_offer(tenant_id: uuid.UUID) -> ModelOffer | None:
         """The workspace's model offer, or None when choosing a provider is off here."""
         service = make_backend_service(
-            runtime.sessionmaker, settings.turn, capture_source=NO_CAPTURE
+            runtime.sessionmaker, settings.turn, capture_source=NO_CAPTURE, deployment=settings
         )
         return await service.model_offer(tenant_id) if service.enabled else None
 
@@ -405,7 +406,11 @@ def channel_settings_router(runtime: WebRuntime) -> APIRouter:
         offer = await model_offer(tenant_id)
         return [
             PinChoiceJson(
-                value=f"{c.provider}:{c.id}", label=c.label, provider=c.provider, price=c.price
+                value=f"{c.provider}:{c.id}",
+                label=c.label,
+                provider=c.provider,
+                group=c.group or c.provider,
+                price=c.price,
             )
             for c in list_model_choices(offer=offer, default=None)
             if c.provider != DEFAULT_BACKEND

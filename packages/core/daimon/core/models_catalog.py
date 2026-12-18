@@ -9,6 +9,7 @@ presets included) come from here too, so nothing else reads the raw id table.
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import TYPE_CHECKING
 
 from daimon.core.agent_model_names import (
@@ -35,6 +36,7 @@ from mux.profiles.selfhosted import LOOP
 from pydantic import BaseModel, ConfigDict
 
 if TYPE_CHECKING:
+    from daimon.core.agent_catalog import CatalogModel
     from daimon.core.selfhosted_models import ModelOffer, OfferedModel
 
 SELFHOSTED: Provider = LOOP.provider
@@ -53,6 +55,9 @@ class ModelChoice(BaseModel):
     is_default: bool
     provider: Provider = DEFAULT_BACKEND
     price: str | None = None
+    #: The provider's display name, the heading a long list is grouped under; a self-hosted
+    #: model's is its catalog provider.
+    group: str | None = None
 
     @property
     def model(self) -> ModelRef:
@@ -115,7 +120,7 @@ def _runnable(entry: AgentModel, tenant: TenantBackendPolicy | None) -> bool:
 
 
 def _offered_choice(model: OfferedModel, default: ModelRef | None) -> ModelChoice:
-    """A self-hosted model as listed: its catalog name, grouped by its upstream provider."""
+    """A self-hosted model as listed: its catalog name and price line, grouped by provider."""
     price = (
         "Free"
         if model.price_source == "free"
@@ -125,10 +130,11 @@ def _offered_choice(model: OfferedModel, default: ModelRef | None) -> ModelChoic
     return ModelChoice(
         id=model.id,
         label=model.name,
-        description=f"{model.provider}, {price}",
+        description=price,
         is_default=ref == default,
         provider=SELFHOSTED,
         price=price,
+        group=model.provider,
     )
 
 
@@ -152,6 +158,7 @@ def list_model_choices(
             is_default=entry.model == default,
             provider=entry.model.provider,
             price=entry.price,
+            group=provider_name(entry.model.provider),
         )
         for entry in catalog_order(agent_catalog(), lambda e: e.model, lambda e: e.output_usd)
         if _runnable(entry, tenant)
@@ -160,6 +167,57 @@ def list_model_choices(
     if selfhosted is None:
         return listed
     return (*listed, *(_offered_choice(model, default) for model in selfhosted.models))
+
+
+def editor_models(*, offer: ModelOffer | None, priced: Collection[str]) -> list[CatalogModel]:
+    """The models the web editor and create form list: `list_model_choices`, with prices and
+    efforts. A self-hosted model's efforts follow its catalog entry."""
+    from daimon.core.agent_catalog import CatalogModel, models_of
+    from daimon.core.selfhosted_models import pickable_efforts
+
+    listed = models_of(
+        agent_catalog(),
+        offered=[c.model for c in list_model_choices(offer=offer, default=None)],
+        priced=priced,
+    )
+    selfhosted = offer.selfhosted if offer is not None else None
+    if selfhosted is None:
+        return listed
+    return [
+        *listed,
+        *(
+            CatalogModel(
+                id=m.id,
+                label=m.name,
+                backend=SELFHOSTED,
+                group=m.provider,
+                in_usd=float(m.price.input),
+                out_usd=float(m.price.output),
+                efforts=pickable_efforts(offer, SELFHOSTED, m.id),
+            )
+            for m in selfhosted.models
+        ),
+    ]
+
+
+def other_provider_value(value: str | None) -> str | None:
+    """`provider:id` when `value` names a model of a provider other than Claude's: a catalog
+    id or `provider:id`, or any `selfhosted:` id. None for a Claude model or an unknown name.
+    Whether this workspace offers it is for `catalog_model` to say."""
+    if value is None:
+        return None
+    provider, sep, _ = value.partition(":")
+    if sep and provider == SELFHOSTED:
+        return value
+    return next(
+        (
+            f"{e.model.provider}:{e.model.id}"
+            for e in agent_catalog()
+            if value in (e.model.id, f"{e.model.provider}:{e.model.id}")
+            and e.model.provider != DEFAULT_BACKEND
+        ),
+        None,
+    )
 
 
 def catalog_model(value: str, *, offer: ModelOffer | None) -> ModelRef:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import uuid
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
@@ -11,7 +12,13 @@ import pytest
 from daimon.core import pricing
 from daimon.core.channel_backend import AgentBackendRefused
 from daimon.core.constants import ALLOWED_MODEL_IDS, MODEL_DISPLAY_NAMES
-from daimon.core.models_catalog import catalog_model, claude_model_choices, list_model_choices
+from daimon.core.models_catalog import (
+    catalog_model,
+    claude_model_choices,
+    editor_models,
+    list_model_choices,
+    other_provider_value,
+)
 from daimon.core.pricing import AGENT_MODEL_PRICING, ProviderPrice
 from daimon.core.selfhosted_models import ModelOffer, OfferedModel, SelfhostedOffer
 from daimon.core.stores.domain import SelfHostedSetupRow, TenantBackendPolicy
@@ -167,6 +174,11 @@ def test_catalog_model_refuses_what_the_tenant_cannot_run(value: str) -> None:
     assert refused.value.reason == "model_not_selectable", f"{value} is refused as not selectable"
 
 
+def _offer_of(offer: ModelOffer, models: list[OfferedModel]) -> ModelOffer:
+    assert offer.selfhosted is not None
+    return ModelOffer(offer.policy, SelfhostedOffer(offer.selfhosted.setup, tuple(models)))
+
+
 def test_catalog_lists_self_hosted_models_from_the_tenants_offer_only() -> None:
     """Self-hosted entries are exactly this tenant's offer; another tenant's are never listed."""
     mine = _offer(models=("gateway/a:free", "gateway/b"))
@@ -179,7 +191,12 @@ def test_catalog_lists_self_hosted_models_from_the_tenants_offer_only() -> None:
 
     assert [c.id for c in listed] == ["gateway/a:free", "gateway/b"], "the offer, in its order"
     assert [c.id for c in listed if c.is_default] == ["gateway/b"], "the default is flagged"
-    assert listed[0].description == "gateway, ~$1 input / $2 output per million tokens"
+    assert listed[0].description == "~$1 input / $2 output per million tokens"
+    assert [(c.label, c.group) for c in listed][0] == ("Model gateway/a:free", "gateway")
+    assert {c.group for c in list_model_choices(offer=_offer(), default=None)} == {"Anthropic"}
+    free = [replace(m, price_source="free") for m in mine.selfhosted.models]  # type: ignore[union-attr]
+    shown = list_model_choices(offer=_offer_of(mine, free), default=None)
+    assert {c.description for c in shown if c.provider == "selfhosted"} == {"Free"}
     assert all(
         c.provider != "selfhosted" for c in list_model_choices(offer=_offer(), default=None)
     ), "no offer, no self-hosted entry"
@@ -189,3 +206,17 @@ def test_catalog_lists_self_hosted_models_from_the_tenants_offer_only() -> None:
     with pytest.raises(AgentBackendRefused):
         catalog_model("selfhosted:gateway/theirs", offer=mine)
     assert catalog_model("gateway/theirs", offer=theirs).id == "gateway/theirs"
+
+
+def test_the_editor_lists_only_the_offered_selfhosted_models_with_their_group() -> None:
+    mine = _offer(models=("gateway/a",))
+    listed = {(m.backend, m.id): m for m in editor_models(offer=mine, priced=())}
+    assert listed[("selfhosted", "gateway/a")].group == "gateway"
+    assert ("selfhosted", "gateway/theirs") not in listed
+    assert not any(m.backend == "selfhosted" for m in editor_models(offer=_offer(), priced=()))
+
+
+def test_a_create_names_another_providers_model_only_by_its_own_id() -> None:
+    assert other_provider_value("selfhosted:gateway/a") == "selfhosted:gateway/a"
+    assert other_provider_value("claude-sonnet-4-6") is None
+    assert other_provider_value(None) is None

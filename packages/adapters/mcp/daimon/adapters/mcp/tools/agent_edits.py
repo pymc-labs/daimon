@@ -144,6 +144,7 @@ def _change_deps(runtime: McpRuntime, auth: AuthIdentity | None = None) -> Agent
             capture_source=NO_CAPTURE
             if auth is None
             else partial(_capture_backend_source, runtime, auth, None),
+            deployment=settings,
         ),
     )
 

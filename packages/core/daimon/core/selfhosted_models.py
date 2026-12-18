@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import re
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -56,6 +56,7 @@ _SELFHOSTED: Provider = LOOP.provider
 TOKEN_PREFIX = "DAIMON_SELFHOSTED__HARNESS_TOKEN_"
 _INPUT_KINDS = frozenset({"text", "image", "file", "audio", "video"})
 _INT_MAX = 2**31 - 1
+_MAX_PATTERNS = 200
 _MAX_RATE = Decimal(10**6)
 _SIDE_CALL_TIMEOUT_S = 30.0
 
@@ -349,6 +350,20 @@ def _match(patterns: tuple[str, ...] | None, model_id: str) -> int | None:
     return None
 
 
+def allows(patterns: tuple[str, ...] | None, model_id: str) -> bool:
+    """Whether an admin's model list (None: every model) names `model_id`."""
+    return _match(patterns, model_id) is not None
+
+
+def allowlist_patterns(patterns: Iterable[str] | None) -> tuple[str, ...] | None:
+    """An admin's model list as stored: trimmed, each a model id with `*` for any part, no
+    repeats; None (or nothing listed) offers every model. Anything else is refused."""
+    listed = tuple(dict.fromkeys(p.strip() for p in patterns or () if p.strip()))
+    if not all(valid_model_id(p.replace("*", "x")) for p in listed) or len(listed) > _MAX_PATTERNS:
+        raise AgentBackendRefused("model_list_invalid")
+    return listed or None
+
+
 def offered(row: SelfHostedModelRow, patterns: tuple[str, ...] | None, now: datetime) -> bool:
     """Fresh and allowed; price and `tools` were checked when the row was stored."""
     return now - row.fetched_at <= CATALOG_TTL and _match(patterns, row.model_id) is not None
@@ -413,6 +428,26 @@ async def load_model_offer(
         policy=policy,
         selfhosted=SelfhostedOffer(setup=setup, models=tuple(map(_offered_model, kept))),
     )
+
+
+async def load_catalog(
+    session: AsyncSession, tenant_id: uuid.UUID, *, settings: Settings | None, now: datetime
+) -> tuple[SelfHostedModelRow, ...]:
+    """Every fresh model the tenant's harness lists, the allowlist aside, by name: what an
+    admin chooses from. Empty where the tenant has no self-hosted models to choose."""
+    policy = await load_backend_policy(session, tenant_id=tenant_id)
+    setup = await selfhosted_catalog.get_setup(session, tenant_id=tenant_id)
+    if (
+        setup is None
+        or not harness_on(settings)
+        or not backend_is_enabled(_SELFHOSTED, policy.enabled_backends)
+    ):
+        return ()
+    rows = await selfhosted_catalog.load_models(
+        session, tenant_id=tenant_id, environment_id=setup.environment_id
+    )
+    fresh = (row for row in rows if offered(row, None, now))
+    return tuple(sorted(fresh, key=lambda row: (row.name.casefold(), row.model_id)))
 
 
 @dataclass(frozen=True, slots=True)

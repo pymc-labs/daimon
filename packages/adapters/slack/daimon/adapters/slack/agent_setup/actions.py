@@ -775,6 +775,7 @@ async def load_details_view(
                 runtime.sessionmaker,
                 runtime.settings.turn,
                 capture_source=channel_backend.NO_CAPTURE,
+                deployment=runtime.settings,
             ),
             _edit_deps(runtime),
             tenant_id=tenant_id,
@@ -880,6 +881,7 @@ async def _model_action(
         capture_source=backend_capture.for_agent(
             runtime.turn_deps, account_id=principal.account_id, subject=subject
         ),
+        deployment=runtime.settings,
     )
     edit = _edit_deps(runtime)
     actor = panel_actor(tenant_id=tenant_id, account_id=principal.account_id, subject=subject)

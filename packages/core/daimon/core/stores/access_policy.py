@@ -667,6 +667,22 @@ async def set_access_policy(
     return rev
 
 
+async def set_selfhosted_models(
+    session: AsyncSession, *, tenant_id: uuid.UUID, patterns: tuple[str, ...] | None
+) -> int:
+    """Save the tenant's self-hosted model list (None: every model) and number it as a
+    revision; the new revision. The policy itself is saved as it stands, so the row exists."""
+    await set_access_policy(
+        session, tenant_id=tenant_id, policy=await load_access_policy(session, tenant_id=tenant_id)
+    )
+    await session.execute(
+        update(TenantAccessPolicyRecord)
+        .where(TenantAccessPolicyRecord.tenant_id == tenant_id)
+        .values(selfhosted_models=None if patterns is None else list(patterns))
+    )
+    return await policy_revision(session, tenant_id=tenant_id)
+
+
 async def clear_access_policy(
     session: AsyncSession,
     *,

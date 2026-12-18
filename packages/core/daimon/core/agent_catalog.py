@@ -31,6 +31,8 @@ class CatalogModel(BaseModel):
     id: str
     label: str
     backend: Provider
+    # The provider's display name: the heading the model is listed under.
+    group: str = ""
     in_usd: float
     out_usd: float
     # A fast variant of the model exists; the editor offers it as a switch.
@@ -64,11 +66,14 @@ def models_of(
     `priced` is every metered Anthropic id: a model with a `<id>-fast` row there is marked
     fast instead of being listed twice.
     """
+    from daimon.core.turn.notices import provider_name
+
     return [
         CatalogModel(
             id=entry.model.id,
             label=MODEL_DISPLAY_NAMES.get(entry.model.id) or model_name(entry.model),
             backend=entry.model.provider,
+            group=provider_name(entry.model.provider),
             in_usd=entry.input_usd,
             out_usd=entry.output_usd,
             fast=entry.model.provider == DEFAULT_BACKEND and entry.model.id + _FAST in priced,

@@ -25,7 +25,6 @@ from cryptography.fernet import MultiFernet
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_editing import (
     BUILTIN_NAMES,
-    builtin_enabled,
     ma_tool_to_param,
 )
 from daimon.core.agent_editing import system_agent_rejection as _system_agent_rejection
@@ -43,6 +42,7 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.defaults.skills import resolve_custom_skill_titles
 from daimon.core.errors import StoreError
+from daimon.core.features.model_input import builtin_enabled
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_auth import (
     internal_token_label,

@@ -760,6 +760,7 @@ async def _start_on_backend(
         runtime.session_factory,
         runtime.settings.turn,
         capture_source=partial(_capture_backend_source, runtime, auth, None),
+        deployment=runtime.settings,
     )
     actor = channel_backend.BackendActor(
         tenant_id=auth.tenant_id,
@@ -1059,6 +1060,7 @@ async def _change_agent_model(
         runtime.session_factory,
         runtime.settings.turn,
         capture_source=partial(_capture_backend_source, runtime, auth, None),
+        deployment=runtime.settings,
     )
     actor = agent_editing.AgentActor(
         tenant_id=auth.tenant_id,
@@ -1896,6 +1898,7 @@ async def _set_agent_backend_impl(
         runtime.session_factory,
         runtime.settings.turn,
         capture_source=partial(_capture_backend_source, runtime, auth, None),
+        deployment=runtime.settings,
     )
     actor = channel_backend.BackendActor(
         tenant_id=auth.tenant_id,
@@ -2068,6 +2071,7 @@ async def _request_agent_backend_switch_impl(
             runtime.session_factory,
             runtime.settings.turn,
             capture_source=partial(_capture_backend_source, runtime, auth, origin),
+            deployment=runtime.settings,
         )
         if not service.enabled:
             raise ToolError("Choosing a model provider is turned off. Nothing changed.")

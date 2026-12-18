@@ -1186,6 +1186,7 @@ async def agents_backend_change(
             external_user_id=principal.os_user,
             explicit_target_name=name,
         ),
+        deployment=rt.settings,
     )
     agent = await channel_backend.load_backend_agent(
         rt.anthropic, rt.sessionmaker, tenant_id=tenant_id, agent_name=name

@@ -110,7 +110,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
+    from daimon.core.config import Settings
     from daimon.core.selfhosted_models import ModelOffer
+    from daimon.core.stores.domain import SelfHostedModelRow
 
 log = structlog.get_logger(__name__)
 DEFAULT_BACKEND_LABEL = f"Use default ({DEFAULT_BACKEND.capitalize()})"
@@ -1401,8 +1403,10 @@ class AgentBackendService:
         cost_line: Callable[[BackendAgent, Provider], str] | None = None,
         capture_source: CaptureSource | None = None,
         read_only: bool = False,
+        deployment: Settings | None = None,
     ) -> None:
         self._sessions = sessionmaker
+        self._deployment = deployment
         self._capture_source = capture_source
         self._read_only = read_only
         self.enabled = enabled
@@ -1488,14 +1492,25 @@ class AgentBackendService:
     ) -> str | None:
         """`model` as a selection on `backend` stores it (see `_offered`)."""
         async with self._sessions() as session:
-            return await _offered(session, tenant_id, backend, model)
+            return await _offered(session, tenant_id, backend, model, self._deployment)
 
     async def model_offer(self, tenant_id: uuid.UUID) -> ModelOffer:
         """What this tenant may pick now: every listing and pick reads it."""
         from daimon.core.selfhosted_models import load_model_offer
 
         async with self._sessions() as session:
-            return await load_model_offer(session, tenant_id, settings=None, now=datetime.now(UTC))
+            return await load_model_offer(
+                session, tenant_id, settings=self._deployment, now=datetime.now(UTC)
+            )
+
+    async def selfhosted_catalog(self, tenant_id: uuid.UUID) -> tuple[SelfHostedModelRow, ...]:
+        """Every model the tenant's harness lists, whatever the allowlist: an admin's choices."""
+        from daimon.core.selfhosted_models import load_catalog
+
+        async with self._sessions() as session:
+            return await load_catalog(
+                session, tenant_id, settings=self._deployment, now=datetime.now(UTC)
+            )
 
     async def efforts(
         self, tenant_id: uuid.UUID, backend: Provider, model: str | None
@@ -1551,6 +1566,7 @@ class AgentBackendService:
             model,
             settings,
             carried=current.effort if current else None,
+            deployment=self._deployment,
         )
         proposed = None
         if capture is not None:
@@ -1592,7 +1608,9 @@ class AgentBackendService:
         self._require_enabled()
         model = picked_model(target_backend, model)
         async with self._sessions() as session:
-            model = await _offered(session, agent.tenant_id, target_backend, model)
+            model = await _offered(
+                session, agent.tenant_id, target_backend, model, self._deployment
+            )
             return await self._preview(session, agent, target_backend, model, settings)
 
     async def preview_settings(
@@ -1628,9 +1646,15 @@ class AgentBackendService:
         async with self._sessions() as session:
             current = await agent_backends.current(session, agent.tenant_id, agent.agent_id)
             settings = AgentSettings.of(current).for_backend(target, captured or agent)
-            picked = await _offered(session, agent.tenant_id, target, picked)
+            picked = await _offered(session, agent.tenant_id, target, picked, self._deployment)
             settings = await _checked_effort(
-                session, agent.tenant_id, target, picked, settings, carried=settings.effort
+                session,
+                agent.tenant_id,
+                target,
+                picked,
+                settings,
+                carried=settings.effort,
+                deployment=self._deployment,
             )
             preview = await self._preview(session, agent, target, picked, settings, captured)
         if not preview.allowed:
@@ -1732,7 +1756,7 @@ class AgentBackendService:
                 # it stays an admin's call until a destination can consent to it.
                 # TODO: a per-channel setting allowing shared threads, then owners too.
                 raise AgentBackendRefused("admin_required_for_shared_threads")
-            model = await _offered(session, agent.tenant_id, backend, model)
+            model = await _offered(session, agent.tenant_id, backend, model, self._deployment)
             settings = await _checked_effort(
                 session,
                 agent.tenant_id,
@@ -1740,6 +1764,7 @@ class AgentBackendService:
                 model,
                 settings,
                 carried=current.effort if current else None,
+                deployment=self._deployment,
             )
             preview = await self._preview(
                 session, agent, backend, model, settings, captured, may_capture=False
@@ -1910,6 +1935,44 @@ class AgentBackendService:
             )
             return await self._policy(session, tenant_id)
 
+    async def set_selfhosted_models(
+        self,
+        tenant_id: uuid.UUID,
+        patterns: tuple[str, ...] | None,
+        expected_revision: str,
+        actor: BackendActor,
+        *,
+        dry_run: bool = False,
+    ) -> TenantBackendPolicy:
+        """Save the admin's self-hosted model list; None (or nothing listed) offers every model."""
+        from daimon.core.selfhosted_models import allowlist_patterns
+
+        self._check_actor(tenant_id, actor)
+        listed = allowlist_patterns(patterns)
+        async with policy_store.policy_write_transaction(
+            self._sessions, tenant_id=tenant_id
+        ) as session:
+            await self._actor(session, tenant_id, actor)
+            current = await self._policy(session, tenant_id)
+            if current.revision != expected_revision:
+                raise AgentBackendRefused("stale_revision")
+            if dry_run:
+                return current.model_copy(update={"selfhosted_models": listed})
+            await policy_store.set_selfhosted_models(session, tenant_id=tenant_id, patterns=listed)
+            await security_audit.append_event(
+                session,
+                tenant_id=tenant_id,
+                account_id=actor.account_id,
+                agent_id=None,
+                platform=None,
+                platform_user_id=None,
+                tool_name="agent_backend",
+                operation="allowlist",
+                outcome="allowed",
+                reason="selfhosted_models",
+            )
+            return await self._policy(session, tenant_id)
+
     async def resolve(
         self, channel: ChannelRef, agent: BackendAgent, *, retained_revision: int | None = None
     ) -> BackendResolution:
@@ -1944,10 +2007,12 @@ def make_backend_service(
     capture_source: CaptureSource | _NoCapture,
     cost_line: Callable[[BackendAgent, Provider], str] | None = None,
     prices: Mapping[str, ProviderPrice] | None = None,
+    deployment: Settings | None = None,
 ) -> AgentBackendService:
     """A backend service. `capture_source` is required: every surface that can switch an
     agent reads its source to preview what a switch turns off; `NO_CAPTURE` marks a
-    read-only one."""
+    read-only one. `deployment` is the server's settings: with them a pick of a self-hosted
+    model is refused while the `selfhosted_harness` feature is off."""
 
     def configured_cost(agent: BackendAgent, target: Provider) -> str:
         return _default_cost(agent, target, prices=prices)
@@ -1958,6 +2023,7 @@ def make_backend_service(
         cost_line=cost_line or configured_cost,
         capture_source=None if isinstance(capture_source, _NoCapture) else capture_source,
         read_only=isinstance(capture_source, _NoCapture),
+        deployment=deployment,
     )
 
 
@@ -2329,14 +2395,18 @@ def picked_model(backend: Provider | None, model: str | None) -> str | None:
 
 
 async def _offered(
-    session: AsyncSession, tenant_id: uuid.UUID, backend: Provider | None, model: str | None
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    backend: Provider | None,
+    model: str | None,
+    deployment: Settings | None,
 ) -> str | None:
     """`model` checked against the tenant's offer; an open backend's default when None."""
     if backend is None or not open_models(backend):
         return model
     from daimon.core.selfhosted_models import load_model_offer, offered_model
 
-    offer = await load_model_offer(session, tenant_id, settings=None, now=datetime.now(UTC))
+    offer = await load_model_offer(session, tenant_id, settings=deployment, now=datetime.now(UTC))
     return offered_model(offer, backend, model)
 
 
@@ -2348,6 +2418,7 @@ async def _checked_effort(
     settings: AgentSettings,
     *,
     carried: Effort | None,
+    deployment: Settings | None,
 ) -> AgentSettings:
     """`settings` with an effort the picked model takes: a self-hosted model's follow its
     catalog entry. One it does not take is dropped when it is `carried` over from the agent's
@@ -2356,7 +2427,7 @@ async def _checked_effort(
         return settings
     from daimon.core.selfhosted_models import load_model_offer, pickable_efforts
 
-    offer = await load_model_offer(session, tenant_id, settings=None, now=datetime.now(UTC))
+    offer = await load_model_offer(session, tenant_id, settings=deployment, now=datetime.now(UTC))
     if settings.effort in pickable_efforts(offer, backend, model):
         return settings
     if settings.effort != carried:

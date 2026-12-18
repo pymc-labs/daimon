@@ -42,6 +42,16 @@ def test_the_select_keeps_the_current_model_within_the_limit() -> None:
     assert choices[39] in shown, "the current model stays in the select"
 
 
+def test_a_query_filters_on_label_or_id_before_the_cap() -> None:
+    """A search finds a model past the cap, by label or id, and drops the current one if no match."""
+    choices = tuple(_choice(i) for i in range(40))
+    picker = ModelPicker(choices=choices, current=choices[0].model)
+    assert [c.id for c in picker.limited(query="MODEL 3")] == [f"m{i}" for i in (3, *range(30, 40))]
+    assert [c.id for c in picker.limited(query="m39")] == ["m39"], "by id, current not forced"
+    assert len(picker.limited(query="model")) == SELECT_LIMIT, "capped after the filter"
+    assert picker.limited(query="nothing") == ()
+
+
 def test_a_short_list_is_shown_whole() -> None:
     """A catalog within the limit is shown as it is."""
     choices = tuple(_choice(i) for i in range(3))

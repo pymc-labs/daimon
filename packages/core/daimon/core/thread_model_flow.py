@@ -81,6 +81,7 @@ async def thread_actor(
         capture_source=backend_capture.for_agent(
             turn_deps, account_id=principal.account_id, subject=subject
         ),
+        deployment=settings,
     )
     return actor, service
 

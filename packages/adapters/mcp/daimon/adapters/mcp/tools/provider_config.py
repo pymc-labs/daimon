@@ -80,7 +80,10 @@ async def _request_provider_allowlist_impl(
 ) -> ProviderAllowlistInfo:
     await _require_chat(runtime, auth, origin_context_id, "request_provider_allowlist")
     service = make_backend_service(
-        runtime.session_factory, runtime.settings.turn, capture_source=NO_CAPTURE
+        runtime.session_factory,
+        runtime.settings.turn,
+        capture_source=NO_CAPTURE,
+        deployment=runtime.settings,
     )
     try:
         policy = await service.tenant_policy(auth.tenant_id)
@@ -150,7 +153,10 @@ async def _request_channel_pin_impl(
     origin = await get_chat_origin(runtime, auth, origin_context_id)
     assert origin is not None
     service = make_backend_service(
-        runtime.session_factory, runtime.settings.turn, capture_source=NO_CAPTURE
+        runtime.session_factory,
+        runtime.settings.turn,
+        capture_source=NO_CAPTURE,
+        deployment=runtime.settings,
     )
     if not service.enabled:
         raise ToolError(configuration_refusal("feature_disabled") + " Nothing changed.")

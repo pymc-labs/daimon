@@ -627,6 +627,7 @@ class SetupPanel:
                     self._runtime.sessionmaker,
                     self._runtime.settings.turn,
                     capture_source=channel_backend.NO_CAPTURE,
+                    deployment=self._runtime.settings,
                 ),
                 self._edit_deps(),
                 tenant_id=actor.tenant_id,
@@ -707,6 +708,7 @@ class SetupPanel:
             capture_source=backend_capture.for_agent(
                 self._runtime.turn_deps, account_id=account_id, subject=subject
             ),
+            deployment=self._runtime.settings,
         )
         edit = self._edit_deps()
         who = panel_actor(tenant_id=actor.tenant_id, account_id=account_id, subject=subject)

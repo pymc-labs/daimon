@@ -1303,3 +1303,90 @@ async def test_an_admin_allowlist_save_is_a_choice_the_keyed_default_never_overr
         followed = await access_policy.load_access_policy(session, tenant_id=agent.tenant_id)
     assert followed.backends_explicit is False, "None goes back to the deployment default"
     assert followed.enabled_backends == ("anthropic", "openai")
+
+
+async def test_the_selfhosted_model_list_decides_the_offer_and_the_turn(owned):
+    """An admin's list is checked, versioned and audited; a model off it is never offered,
+    picked or admitted, and an empty list offers every model again."""
+    from daimon.core.selfhosted_models import load_turn_setup
+    from daimon.core.turn.errors import AdmissionDenied
+
+    service, agent, actor, sessions = owned
+    tenant = agent.tenant_id
+    policy = await service.tenant_policy(tenant)
+    await service.set_tenant_allowlist(tenant, ("anthropic", "selfhosted"), policy.revision, actor)
+    await _selfhosted_offer(sessions, tenant, "gateway/a", "gateway/b", "other/c")
+    assert [r.model_id for r in await service.selfhosted_catalog(tenant)] == [
+        "gateway/a",
+        "gateway/b",
+        "other/c",
+    ], "the checklist lists every model, whatever the list"
+
+    revision = (await service.tenant_policy(tenant)).revision
+    with pytest.raises(AgentBackendRefused) as refused:
+        await service.set_selfhosted_models(tenant, ("Bad Id",), revision, actor)
+    assert refused.value.reason == "model_list_invalid"
+    for who, reason in (
+        (replace(actor, subject=Subject(is_admin=False)), "admin_required"),
+        (replace(actor, tenant_id=uuid.uuid4()), "tenant_mismatch"),
+    ):
+        with pytest.raises(AgentBackendRefused) as refused:
+            await service.set_selfhosted_models(tenant, ("gateway/*",), revision, who)
+        assert refused.value.reason == reason
+    dry = await service.set_selfhosted_models(tenant, ("gateway/*",), revision, actor, dry_run=True)
+    assert dry.selfhosted_models == ("gateway/*",)
+    assert (await service.tenant_policy(tenant)).selfhosted_models is None, (
+        "a dry run saves nothing"
+    )
+
+    saved = await service.set_selfhosted_models(
+        tenant, (" gateway/* ", "gateway/*"), revision, actor
+    )
+    assert saved.selfhosted_models == ("gateway/*",) and saved.revision != revision
+    with pytest.raises(AgentBackendRefused) as refused:
+        await service.set_selfhosted_models(tenant, None, revision, actor)
+    assert refused.value.reason == "stale_revision"
+    events = await service.audit(tenant)
+    assert [e.reason for e in events].count("selfhosted_models") == 1, "one audited write"
+
+    offer = await service.model_offer(tenant)
+    assert offer.selfhosted is not None
+    assert [m.id for m in offer.selfhosted.models] == ["gateway/a", "gateway/b"]
+    with pytest.raises(AgentBackendRefused) as refused:
+        await service.preview(agent, "selfhosted", "other/c")
+    assert refused.value.reason == "model_not_selectable"
+    with pytest.raises(AgentBackendRefused):
+        await service.selection_model(tenant, "selfhosted", "other/c")
+    async with sessions() as session:
+        with pytest.raises(AdmissionDenied) as denied:
+            await load_turn_setup(session, tenant, "other/c", settings=None, now=datetime.now(UTC))
+    assert denied.value.cause == "model_unavailable"
+
+    async with sessions.begin() as session:
+        other_tenant = (await make_tenant(session)).id
+    await _selfhosted_offer(sessions, other_tenant, "other/c")
+    assert (await service.tenant_policy(other_tenant)).selfhosted_models is None, "own tenant only"
+
+    cleared = await service.set_selfhosted_models(tenant, (), saved.revision, actor)
+    assert cleared.selfhosted_models is None
+    assert (await service.preview(agent, "selfhosted", "other/c")).allowed
+
+
+async def test_a_selfhosted_pick_is_refused_where_the_feature_is_off(owned):
+    from daimon.core.config import Settings
+
+    service, agent, actor, sessions = owned
+    tenant = agent.tenant_id
+    policy = await service.tenant_policy(tenant)
+    await service.set_tenant_allowlist(tenant, ("anthropic", "selfhosted"), policy.revision, actor)
+    await _selfhosted_offer(sessions, tenant, "gateway/a")
+    assert (await service.preview(agent, "selfhosted", "gateway/a")).allowed
+    off = Settings(
+        database={"url": "postgresql+asyncpg://localhost/unused"},
+        features={"selfhosted_harness": "off"},
+    )
+    gated = AgentBackendService(sessions, enabled=True, deployment=off)
+    with pytest.raises(AgentBackendRefused) as refused:
+        await gated.preview(agent, "selfhosted", "gateway/a")
+    assert refused.value.reason == "model_not_selectable"
+    assert await gated.selfhosted_catalog(tenant) == ()

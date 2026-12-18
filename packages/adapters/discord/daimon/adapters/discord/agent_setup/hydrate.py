@@ -467,6 +467,7 @@ async def load_details_for(
                 runtime.sessionmaker,
                 runtime.settings.turn,
                 capture_source=channel_backend.NO_CAPTURE,
+                deployment=runtime.settings,
             ),
             panel_edit_deps(
                 runtime.settings,

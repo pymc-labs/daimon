@@ -63,8 +63,15 @@ class ModelPicker:
     #: The effort the agent states now, None for the provider's default.
     effort: Effort | None = None
 
-    def limited(self, limit: int = SELECT_LIMIT) -> tuple[ModelChoice, ...]:
-        """At most `limit` choices, the current model always among them."""
+    def limited(self, limit: int = SELECT_LIMIT, query: str = "") -> tuple[ModelChoice, ...]:
+        """At most `limit` choices. A `query` keeps those whose label or id contains it
+        (case aside) before the cap; without one the current model is always among them."""
+        needle = query.strip().casefold()
+        if needle:
+            found = (
+                c for c in self.choices if needle in c.label.casefold() or needle in c.id.casefold()
+            )
+            return tuple(found)[:limit]
         if len(self.choices) <= limit:
             return self.choices
         head = self.choices[:limit]

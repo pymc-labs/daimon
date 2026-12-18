@@ -43,6 +43,9 @@ def register_model_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
         auth = await _auth(ctx)
         service = make_backend_service(
-            runtime.session_factory, runtime.settings.turn, capture_source=NO_CAPTURE
+            runtime.session_factory,
+            runtime.settings.turn,
+            capture_source=NO_CAPTURE,
+            deployment=runtime.settings,
         )
         return _list_models_impl(await service.model_offer(auth.tenant_id))

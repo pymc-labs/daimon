@@ -100,6 +100,7 @@ def configuration_refusal(reason: str) -> str:
         "stale_revision": "This setting changed. Preview and confirm again.",
         "feature_disabled": "Provider settings are switched off for this Daimon installation.",
         "admin_required": "A current admin must confirm this change.",
+        "model_list_invalid": "That model list is not valid. Use model ids, with * for any part.",
     }.get(
         reason,
         "This change could not be saved. Preview again or ask an admin "

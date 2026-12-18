@@ -566,7 +566,10 @@ class DetailsView(PanelViewBase):
             self.runtime.turn_deps, account_id=self.state.account_id, subject=subject
         )
         service = channel_backend.make_backend_service(
-            self.runtime.sessionmaker, self.runtime.settings.turn, capture_source=capture
+            self.runtime.sessionmaker,
+            self.runtime.settings.turn,
+            capture_source=capture,
+            deployment=self.runtime.settings,
         )
         edit = panel_edit_deps(
             self.runtime.settings,

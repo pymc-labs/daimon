@@ -217,6 +217,7 @@ async def _pick(runtime: McpRuntime, auth: AuthIdentity, origin: TurnOriginRow) 
         runtime.session_factory,
         runtime.settings.turn,
         capture_source=partial(_capture_backend_source, runtime, auth, origin),
+        deployment=runtime.settings,
     )
     try:
         agent = await channel_backend.load_backend_agent(
@@ -253,7 +254,10 @@ async def _catalog_model(
     runtime: McpRuntime, auth: AuthIdentity, value: str, said: str
 ) -> ModelRef:
     service = channel_backend.make_backend_service(
-        runtime.session_factory, runtime.settings.turn, capture_source=channel_backend.NO_CAPTURE
+        runtime.session_factory,
+        runtime.settings.turn,
+        capture_source=channel_backend.NO_CAPTURE,
+        deployment=runtime.settings,
     )
     offer = await service.model_offer(auth.tenant_id) if service.enabled else None
     try:

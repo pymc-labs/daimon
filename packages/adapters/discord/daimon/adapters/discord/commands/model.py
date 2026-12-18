@@ -167,6 +167,7 @@ async def _pick_of(interaction: BotInteraction, place: _Place, *, admin: bool) -
         capture_source=backend_capture.for_agent(
             runtime.turn_deps, account_id=principal.account_id, subject=subject
         ),
+        deployment=runtime.settings,
     )
     return await thread_pick_for(
         service=service,
