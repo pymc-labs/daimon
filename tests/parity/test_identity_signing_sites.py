@@ -13,6 +13,9 @@ _EXPECTED = Counter(
         ("key_load", "daimon.core.mcp_identity.identity_signer"): 1,
         ("key_load", "daimon.core.config.McpIdentitySettings._readable_key"): 1,
         ("key_load", "daimon.adapters.cli.commands.mcp.mcp_identity_public_key_command"): 1,
+        ("key_extract", "daimon.core.config.McpIdentitySettings._readable_key"): 1,
+        ("key_extract", "daimon.core.mcp_identity.identity_signer"): 1,
+        ("key_extract", "daimon.adapters.cli.commands.mcp.mcp_identity_public_key_command"): 1,
         ("signer", "daimon.core.mcp_identity.identity_signer"): 1,
         ("encode", "daimon.core.mcp_identity.IdentitySigner._encode"): 1,
         ("encoder_entry", "daimon.core.mcp_identity.IdentitySigner.token"): 1,
@@ -56,6 +59,11 @@ def _read_calls(source: str, module: str) -> Counter[tuple[str, str]]:
             scope = (*scope, node.name)
             aliases = aliases.copy()
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if module == "daimon.core.config" and scope == (
+                    "McpIdentitySettings",
+                    "_readable_key",
+                ):
+                    aliases["value"] = "identity_key"
                 for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
                     if arg.annotation and any(
                         isinstance(part, ast.Name) and direct.get(part.id) == "IdentitySigner"
@@ -76,6 +84,11 @@ def _read_calls(source: str, module: str) -> Counter[tuple[str, str]]:
                     kind = value.attr
                 elif value.attr == "identity_signer":
                     kind = "bound_signer"
+                elif value.attr == "signing_key" and (
+                    ast.unparse(value.value) == "identity"
+                    or ".mcp_identity" in ast.unparse(value.value)
+                ):
+                    kind = "identity_key"
             elif isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
                 if value.func.id in ("identity_signer", "IdentitySigner"):
                     kind = "bound_signer"
@@ -119,6 +132,14 @@ def _read_calls(source: str, module: str) -> Counter[tuple[str, str]]:
                     kind = "_encode"
                 elif function.attr == "encode" and receiver in jwt_modules:
                     kind = "jwt_encode"
+                elif function.attr == "get_secret_value" and (
+                    isinstance(function.value, ast.Name)
+                    and aliases.get(function.value.id) == "identity_key"
+                    or isinstance(function.value, ast.Attribute)
+                    and function.value.attr == "signing_key"
+                    and ".mcp_identity" in ast.unparse(function.value.value)
+                ):
+                    kind = "key_extract"
             operation = {
                 "load_signing_key": "key_load",
                 "IdentitySigner": "signer",
@@ -127,6 +148,7 @@ def _read_calls(source: str, module: str) -> Counter[tuple[str, str]]:
                 "subject_token": "subject",
                 "_encode": "encoder_entry",
                 "jwt_encode": "encode",
+                "key_extract": "key_extract",
             }.get(kind)
             if operation is not None:
                 found[(operation, owner)] += 1
@@ -165,3 +187,21 @@ def test_identity_inventory_detects_aliases_and_extra_calls() -> None:
     assert _read_calls(source, "sample") == Counter(
         {("key_load", "sample.issue"): 1, ("identity", "sample.issue"): 2}
     )
+
+
+def test_identity_inventory_detects_new_consumers_and_key_extraction() -> None:
+    fourth = (
+        "from daimon.core.mcp_identity import IdentitySigner\n"
+        "def fourth(signer: IdentitySigner):\n"
+        "    issue = signer.token\n"
+        "    issue()\n"
+    )
+    assert _read_calls(fourth, "sample") == Counter({("identity", "sample.fourth"): 1})
+    raw_key = (
+        "def leak(settings):\n"
+        "    key = settings.mcp_identity.signing_key\n"
+        "    key.get_secret_value()\n"
+    )
+    assert _read_calls(raw_key, "sample") == Counter({("key_extract", "sample.leak"): 1})
+    ordinary_jwt = "import jwt\ndef operator_token(key):\n    jwt.encode({'sub': 'x'}, key)\n"
+    assert _read_calls(ordinary_jwt, "sample") == Counter()

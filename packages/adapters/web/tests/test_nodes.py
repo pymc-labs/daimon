@@ -25,10 +25,11 @@ from daimon.adapters.web.nodes.data_server import DataServerNode
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import agent_changes
 from daimon.core.agent_view import AgentConfigDoc, McpServer, ModelChoice
-from daimon.core.config import Settings
+from daimon.core.config import McpIdentitySettings, Settings
 from daimon.core.github_credentials import build_multifernet
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_identity import encode_seed, generate_signing_key, identity_signer
+from daimon.core.server_skills.node import skills_node_of
 from daimon.core.stores import agent_owners
 from daimon.core.stores import web_identities as identities_store
 from daimon.core.stores import web_sessions as sessions_store
@@ -209,6 +210,7 @@ def _settings(
     *,
     workspaces: list[str] | None = None,
     node: dict[str, str] = _NODE,
+    door: bool = False,
 ) -> Settings:
     server: dict[str, object] = {
         "name": "data",
@@ -224,13 +226,36 @@ def _settings(
         mcp={"public_url": "https://daimon.example.com/mcp"},  # pyright: ignore[reportArgumentType]
         mcp_identity={  # pyright: ignore[reportArgumentType]
             "signing_key": None if key is None else encode_seed(key),
-            "servers": [server],
+            "servers": [
+                server,
+                *(
+                    [
+                        {
+                            "name": "orchard-ledger",
+                            "url": "https://orchard.example/mcp",
+                            "issuer": "daimon",
+                            "audience": "orchard-ledger",
+                            "workspaces": ["discord:1"],
+                            "door": {"tools": []},
+                        }
+                    ]
+                    if door
+                    else []
+                ),
+            ],
         },
         web={  # pyright: ignore[reportArgumentType]
             "public_url": PUBLIC_URL,
             "nodes": {"data_server": node},
         },
     )
+
+
+def test_a_reserved_receiver_cannot_supply_a_skills_node() -> None:
+    settings = _settings(
+        generate_signing_key(), node={**_NODE, "identity_server": "orchard-ledger"}, door=True
+    )
+    assert skills_node_of(settings) is None
 
 
 @asynccontextmanager
@@ -264,12 +289,22 @@ async def _client(
             yield client
 
 
+@pytest.mark.parametrize("mixed", [False, True])
 async def test_connect_creates_the_server_agent_and_attaches_the_relay(
-    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    mixed: bool,
 ) -> None:
     agents, owner, _ = await _setup(db_session)
     server, key = _Server(), generate_signing_key()
-    async with _client(agents, server, db_session_factory, owner, key=key) as client:
+    async with _client(
+        agents,
+        server,
+        db_session_factory,
+        owner,
+        key=key,
+        settings=_settings(key, door=mixed),
+    ) as client:
         before = await client.get("/api/agents/ag_w")
         connected = await client.post(f"{_BASE_PATH}/connect", headers=_OWN)
         after = await client.get("/api/agents/ag_w")
@@ -300,6 +335,27 @@ async def test_connect_creates_the_server_agent_and_attaches_the_relay(
         "discord:g-1",
         _ISSUER,
     ), "the exchange names the chat account and its workspace"
+
+
+async def test_node_exchange_cannot_sign_a_forced_reserved_audience(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agents, owner, _ = await _setup(db_session)
+    server, key = _Server(), generate_signing_key()
+    settings = _settings(key, door=True)
+    forced = settings.mcp_identity.ordinary_servers[0].model_copy(
+        update={"audience": "orchard-ledger"}
+    )
+    monkeypatch.setattr(McpIdentitySettings, "ordinary_servers", property(lambda _self: (forced,)))
+    async with _client(
+        agents, server, db_session_factory, owner, key=key, settings=settings
+    ) as client:
+        response = await client.post(f"{_BASE_PATH}/connect", headers=_OWN)
+    assert response.status_code == 503
+    assert server.subject_tokens == []
+    assert server.calls == []
 
 
 async def test_the_token_is_exchanged_once_and_reused(
@@ -615,9 +671,14 @@ def test_attaching_the_relay_twice_changes_nothing() -> None:
         ({"identity_server": "data", "client_id": "c"}, True, "CLIENT_SECRET"),
         ({"client_secret": "s"}, True, "IDENTITY_SERVER, .*CLIENT_ID"),
         ({**_NODE, "identity_server": "missing"}, True, "IDENTITY_SERVER names 'missing'"),
+        (
+            {**_NODE, "identity_server": "orchard-ledger"},
+            True,
+            "IDENTITY_SERVER names 'orchard-ledger'",
+        ),
         (_NODE, False, "SIGNING_KEY"),
     ],
-    ids=["no-secret", "secret-only", "unknown-server", "no-signing-key"],
+    ids=["no-secret", "secret-only", "unknown-server", "reserved-server", "no-signing-key"],
 )
 async def test_the_web_app_refuses_to_start_with_an_incomplete_node(
     db_session: AsyncSession,
@@ -635,6 +696,8 @@ async def test_the_web_app_refuses_to_start_with_an_incomplete_node(
             db_session_factory,
             owner,
             key=generate_signing_key(),
-            settings=_settings(signing, node=node),
+            settings=_settings(
+                signing, node=node, door=node.get("identity_server") == "orchard-ledger"
+            ),
         ):
             pass

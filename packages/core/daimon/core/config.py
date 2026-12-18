@@ -39,12 +39,14 @@ from daimon_door import ToolKind, validate_tools
 from pydantic import (
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     HttpUrl,
     PostgresDsn,
     PrivateAttr,
     SecretStr,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -2805,6 +2807,29 @@ class DoorServer(SignedIdentityServer):
         return self
 
 
+def _identity_server_item(raw: object) -> object:
+    """Select door validation only when the decoded member is present."""
+    if not isinstance(raw, Mapping) or "door" not in raw:
+        return cast("object", raw)
+    try:
+        return DoorServer.model_validate(raw)
+    except ValidationError as exc:
+        issue = exc.errors(include_input=False)[0]
+        location = issue["loc"]
+        message = issue["msg"]
+        if location[:2] == ("door", "cannot_undo"):
+            category = "cannot_undo"
+        elif location[:1] == ("door",):
+            category = "registration" if raw["door"] is None else "tools"
+        elif location[:1] == ("workspaces",):
+            category = "workspace"
+        elif message.startswith("Value error, invalid door "):
+            category = message.removeprefix("Value error, invalid door ")
+        else:
+            category = "registration"
+        raise ValueError(f"invalid door {category}") from None
+
+
 class McpIdentitySettings(BaseModel):
     # The key is a secret: a validation error must not echo it.
     model_config = ConfigDict(hide_input_in_errors=True)
@@ -2820,7 +2845,9 @@ class McpIdentitySettings(BaseModel):
             "by any service that connects to those servers."
         ),
     )
-    servers: Annotated[list[SignedIdentityServer], NoDecode] = Field(
+    servers: Annotated[
+        list[Annotated[SignedIdentityServer, BeforeValidator(_identity_server_item)]], NoDecode
+    ] = Field(
         default_factory=list[SignedIdentityServer],
         description=(
             "Remote MCP servers that opt in to signed identity. A JSON array; each entry has "
@@ -2947,6 +2974,19 @@ class McpIdentitySettings(BaseModel):
     @field_validator("servers")
     @classmethod
     def _unique_names(cls, value: list[SignedIdentityServer]) -> list[SignedIdentityServer]:
+        doors = {server.name for server in value if isinstance(server, DoorServer)}
+        if doors:
+            seen: set[str] = set()
+            for index, server in enumerate(value):
+                if server.name in seen:
+                    raise ValueError(f"servers[{index}]: invalid door name")
+                seen.add(server.name)
+                if (
+                    not isinstance(server, DoorServer)
+                    and server.auth == "signed"
+                    and server.audience in doors
+                ):
+                    raise ValueError(f"servers[{index}]: invalid door audience")
         if len({server.name for server in value}) != len(value):
             raise ValueError("signed-identity server names must be unique")
         return value

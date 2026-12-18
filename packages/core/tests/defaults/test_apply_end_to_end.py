@@ -9,9 +9,11 @@ from typing import Any
 
 import httpx
 import pytest
+from anthropic import AsyncAnthropic
 from anthropic.types.beta import (
     BetaManagedAgentsModelConfig,
 )
+from daimon.core.config import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.defaults import apply_defaults
 from daimon.core.defaults.metadata import (
     tenant_scoped_display_title,
@@ -138,6 +140,42 @@ async def test_apply_creates_all_on_fresh_db(
     assert [o.action for o in report.environments] == [Action.CREATED]
     assert [o.action for o in report.agents] == [Action.CREATED]
     assert agent_payload.get("skills") == []
+
+
+@pytest.mark.parametrize("owned", [False, True])
+async def test_defaults_apply_refuses_a_reserved_connection_on_both_agent_paths(
+    tmp_path: Path,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    owned: bool,
+) -> None:
+    _write_tree(tmp_path)
+    (tmp_path / "agents" / "daimon.yaml").write_text(
+        "name: daimon\nmodel: claude-sonnet-4-6\n"
+        "tools:\n  - type: mcp_toolset\n    mcp_server_name: orchard-ledger\n"
+        "mcp_servers:\n  - type: url\n    name: orchard-ledger\n"
+        "    url: https://unrelated.example/mcp\n"
+    )
+    router = _full_router()
+    router.add(
+        "POST",
+        r"/v1/environments",
+        lambda req, _m: httpx.Response(
+            200, json=ma_environment(id="env_1", name="default").model_dump(mode="json")
+        ),
+    )
+    client = (
+        AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER)
+        if owned
+        else build_fake_anthropic_http(router.dispatch)
+    )
+    report = await _apply_defaults(
+        db_session_factory,
+        client,
+        tmp_path,
+        door_names=frozenset({"orchard-ledger"}),
+    )
+    assert [outcome.action for outcome in report.agents] == [Action.FAILED]
+    assert report.agents[0].error == "This connection isn’t ready yet. Nothing was changed."
 
 
 async def test_apply_second_run_skips_everything(

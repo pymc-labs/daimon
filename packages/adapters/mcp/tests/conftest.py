@@ -117,9 +117,12 @@ def current_discord_membership(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fetch(tenant_id, guild_id, user_id):  # type: ignore[no-untyped-def]
         return Membership(is_member=True)
 
+    original = McpRuntime.__post_init__
+
     def initialize(runtime: McpRuntime) -> None:
         if runtime.membership_resolver is None:
             object.__setattr__(runtime, "membership_resolver", CachedMembershipResolver(fetch))
+        original(runtime)
 
     monkeypatch.setattr(McpRuntime, "__post_init__", initialize)
 

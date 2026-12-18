@@ -29,6 +29,7 @@ from daimon.adapters.mcp.tools.agents import (
 from daimon.core import agent_fork
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_guidance import CREDENTIAL_GUIDANCE_BLOCK, SAFETY_BLOCK
+from daimon.core.config import McpIdentitySettings
 from daimon.core.constants import AGENT_MCP_CAP, AGENT_SKILL_CAP
 from daimon.core.continuity.messages import ConfigurationChange, render_change_confirmation
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED, tenant_scoped_display_title
@@ -1867,11 +1868,13 @@ async def test_create_agent_impl_stamps_daimon_account_when_called(
         ),
     ],
 )
+@pytest.mark.parametrize("with_door", [False, True])
 async def test_create_agent_merges_daimon_mcp_when_public_url_set(
     db_session_factory: async_sessionmaker[AsyncSession],
     supplied_servers: list[dict[str, str]],
     expected_names: list[str],
     expected_urls: list[str],
+    with_door: bool,
 ) -> None:
     """#139: create_agent via reconcile_agent merges daimon-mcp server + mcp_toolset
     into the create payload when public_url is set."""
@@ -1907,8 +1910,24 @@ async def test_create_agent_merges_daimon_mcp_when_public_url_set(
         }
     )
     auth = auth_identity(account_id, tenant_id)
+    runtime = _runtime(client, public_url=public_url, session_factory=db_session_factory)
+    if with_door:
+        runtime.settings.mcp_identity = McpIdentitySettings.model_validate(
+            {
+                "servers": [
+                    {
+                        "name": "orchard-ledger",
+                        "url": "https://orchard.example/mcp",
+                        "issuer": "daimon",
+                        "audience": "orchard-ledger",
+                        "workspaces": ["discord:1"],
+                        "door": {"tools": []},
+                    }
+                ]
+            }
+        )
     await _create_agent_impl(
-        _runtime(client, public_url=public_url, session_factory=db_session_factory),
+        runtime,
         auth,
         spec,
     )
@@ -4396,9 +4415,12 @@ def _conflict_response() -> httpx.Response:
 # ---------------------------------------------------------------------------
 
 
-async def test_attach_mcp_server_rejects_reserved_name() -> None:
+@pytest.mark.parametrize("door", [False, True])
+async def test_attach_mcp_server_rejects_reserved_name(
+    db_session_factory: async_sessionmaker[AsyncSession], door: bool
+) -> None:
     """#142: using 'daimon-mcp' as server_name raises ToolError with zero update calls."""
-    tenant_id = uuid.uuid4()
+    tenant_id = await _make_tenant_with_default_agent(db_session_factory, agent_name=None)
     account_id = uuid.uuid4()
 
     update_calls: list[str] = []
@@ -4434,12 +4456,31 @@ async def test_attach_mcp_server_rejects_reserved_name() -> None:
     client = build_fake_anthropic(router.dispatch)
 
     auth = auth_identity(account_id, tenant_id)
-    with pytest.raises(ToolError, match="reserved built-in daimon server"):
+    runtime = _runtime(client, session_factory=db_session_factory)
+    if door:
+        runtime.settings.mcp_identity = McpIdentitySettings.model_validate(
+            {
+                "servers": [
+                    {
+                        "name": "orchard-ledger",
+                        "url": "https://orchard.example/mcp",
+                        "issuer": "daimon",
+                        "audience": "orchard-ledger",
+                        "workspaces": ["discord:1"],
+                        "door": {"tools": []},
+                    }
+                ]
+            }
+        )
+    with pytest.raises(
+        ToolError,
+        match="This connection isn’t ready yet" if door else "reserved built-in daimon server",
+    ):
         await _attach_mcp_server_impl(
-            _runtime(client),
+            runtime,
             auth,
             agent_name="a",
-            server_name="daimon-mcp",
+            server_name="orchard-ledger" if door else "daimon-mcp",
             url="https://some.example/mcp",
         )
     assert update_calls == [], "#142: reserved name guard must fire before any update call"
@@ -6613,8 +6654,11 @@ async def test_update_agent_refuses_a_new_daimon_actions_connection_and_keeps_an
         assert not update_calls
 
 
+@pytest.mark.parametrize("door", [False, True])
 async def test_a_refused_update_moves_to_no_other_provider(
-    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    door: bool,
 ) -> None:
     """A model on another provider with a new reserved-name connection: nothing changes."""
     from daimon.adapters.mcp.tools import agents as agents_mod
@@ -6636,16 +6680,38 @@ async def test_a_refused_update_moves_to_no_other_provider(
         update_calls=update_calls,
     )
     client = build_fake_anthropic(router.dispatch)
-    with pytest.raises(ToolError, match="reserved"):
+    runtime = _runtime(client, session_factory=db_session_factory)
+    if door:
+        runtime.settings.mcp_identity = McpIdentitySettings.model_validate(
+            {
+                "servers": [
+                    {
+                        "name": "orchard-ledger",
+                        "url": "https://orchard.example/mcp",
+                        "issuer": "daimon",
+                        "audience": "orchard-ledger",
+                        "workspaces": ["discord:1"],
+                        "door": {"tools": []},
+                    }
+                ]
+            }
+        )
+    with pytest.raises(ToolError, match="This connection isn’t ready yet" if door else "reserved"):
         await _update_agent_impl(
-            _runtime(client, session_factory=db_session_factory),
+            runtime,
             auth_identity(account_id, tenant_id),
             name="a",
             model="other-provider-model",
             description=None,
             system=None,
             tools=None,
-            mcp_servers=[{"name": "daimon-actions", "type": "url", "url": "https://x.example/mcp"}],  # type: ignore[list-item]
+            mcp_servers=[
+                {
+                    "name": "orchard-ledger" if door else "daimon-actions",
+                    "type": "url",
+                    "url": "https://x.example/mcp",
+                }
+            ],  # type: ignore[list-item]
             skills=None,
         )
     assert moved == [] and update_calls == [], "a refused edit changes nothing"

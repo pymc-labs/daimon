@@ -415,6 +415,79 @@ async def test_agents_create_calls_sdk_create(
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["create", "update"])
+async def test_agents_spec_refuses_a_reserved_connection_before_writing(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+) -> None:
+    async with db_session_factory() as session, session.begin():
+        tenant = await make_tenant(session, platform="cli", workspace_id="local")
+        await get_or_create_cli_principal(session, tenant_id=tenant.id, os_user="testuser")
+        tenant_id = tenant.id
+
+    identity = McpIdentitySettings.model_validate(
+        {
+            "servers": [
+                {
+                    "name": "orchard-ledger",
+                    "url": "https://orchard.example/mcp",
+                    "issuer": "daimon",
+                    "audience": "orchard-ledger",
+                    "workspaces": ["discord:1"],
+                    "door": {"tools": []},
+                }
+            ]
+        }
+    )
+    settings = SimpleNamespace(
+        cli=_FakeCli(),
+        mcp=_FakeMcp(),
+        mcp_identity=identity,
+        tool_safety=SimpleNamespace(agent_rules=True),
+    )
+    writes: list[bytes] = []
+    agent_data = _agent_json(agent_id="ag_existing", name="new-agent", tenant_id=tenant_id)
+    router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/agents",
+        lambda req, match: list_response([] if action == "create" else [agent_data]),
+    )
+    router.add(
+        "GET", r"/v1/agents/ag_existing", lambda req, match: httpx.Response(200, json=agent_data)
+    )
+
+    def on_write(request: httpx.Request, _match: object) -> httpx.Response:
+        writes.append(request.content)
+        return httpx.Response(500)
+
+    router.add("POST", r"/v1/agents", on_write)
+    router.add("POST", r"/v1/agents/ag_existing", on_write)
+
+    async def forbidden_reconcile(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("the CLI must refuse before agent reconciliation")
+
+    monkeypatch.setattr(agents_cmd, "reconcile_agent", forbidden_reconcile)
+    runtime = build_cli_runtime(db_session_factory, router=router, settings=settings)
+    console = Console(file=StringIO(), force_terminal=False, highlight=False, width=80)
+    spec_path = tmp_path / "agent.yaml"
+    spec_path.write_text(
+        "name: new-agent\nmodel: claude-sonnet-4-6\nmcp_servers:\n"
+        "  - {name: orchard-ledger, type: url, url: 'https://orchard.example/mcp'}\n"
+        "tools:\n  - {type: mcp_toolset, mcp_server_name: orchard-ledger}\n"
+    )
+
+    with pytest.raises(SpecError, match="This connection isn’t ready yet. Nothing was changed."):
+        if action == "create":
+            await agents_create(rt=runtime, console=console, path=spec_path)
+        else:
+            await agents_update(rt=runtime, console=console, name="new-agent", path=spec_path)
+    assert writes == []
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [

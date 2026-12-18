@@ -22,6 +22,7 @@ from daimon.core.agent_editing import (
 from daimon.core.authz import Subject, Surface
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ChannelScopeRef
+from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_owners
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.scoped_config_read import get_scope
@@ -562,3 +563,35 @@ async def test_update_agent_keeps_a_connection_that_already_took_the_actions_nam
         expected_version=None,
     )
     assert updates, "a connection the agent already has under the name is written back"
+
+
+async def test_creation_refuses_a_reserved_connection_before_provider_write(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    actor = await _actor(db_session)
+    router = MARouter()
+    router.add(
+        "GET",
+        r"/v1/agents$",
+        lambda _request, _match: httpx.Response(200, json={"data": [], "has_more": False}),
+    )
+    deps = dataclasses.replace(
+        _deps(router, db_session_factory),
+        door_names=frozenset({"orchard-ledger"}),
+    )
+    spec = AgentSpec(
+        name="helper",
+        model="claude-sonnet-4-6",
+        tools=[{"type": "mcp_toolset", "mcp_server_name": "orchard-ledger"}],
+        mcp_servers=[
+            {
+                "type": "url",
+                "name": "orchard-ledger",
+                "url": "https://unrelated.example/mcp",
+            }
+        ],
+    )
+    with pytest.raises(AgentEditError) as caught:
+        await agent_editing.create_agent(deps, actor=actor, spec=spec, owner=False)
+    assert str(caught.value) == "This connection isn’t ready yet. Nothing was changed."

@@ -51,7 +51,9 @@ from daimon.core.mcp_identity import (
     IdentitySigner,
     RelayBinding,
     SigningKey,
+    encode_seed,
     generate_signing_key,
+    identity_signer,
 )
 from daimon.core.mcp_oauth.discovery import read_mcp_catalogue
 from daimon.core.mcp_vault import chat_mcp_credential, relay_read_token
@@ -519,13 +521,35 @@ async def _call(client: httpx.AsyncClient, token: str) -> httpx.Response:
     return await client.post("/mcp-identity/tools", headers={"authorization": f"Bearer {token}"})
 
 
+@pytest.mark.parametrize("mixed", [False, True])
 async def test_person_turn_is_signed_and_forwarded(
     db_session_factory: async_sessionmaker[AsyncSession],
+    mixed: bool,
 ) -> None:
     person = await _person(db_session_factory)
     token, _ = await _chat_session(db_session_factory, person, "thread-1")
     upstream, key = _Upstream(), generate_signing_key()
-    async with _relay(db_session_factory, upstream, key) as client:
+    signer = None
+    if mixed:
+        identity = McpIdentitySettings.model_validate(
+            {
+                "signing_key": encode_seed(key),
+                "servers": [
+                    SERVER.model_dump(),
+                    {
+                        "name": "orchard-ledger",
+                        "url": "https://orchard.example/mcp",
+                        "issuer": "daimon",
+                        "audience": "orchard-ledger",
+                        "workspaces": ["discord:1"],
+                        "door": {"tools": []},
+                    },
+                ],
+            }
+        )
+        assert tuple(server.name for server in identity.ordinary_servers) == ("tools",)
+        signer = identity_signer(identity)
+    async with _relay(db_session_factory, upstream, key, signer=signer) as client:
         response = await client.post(
             "/mcp-identity/tools",
             content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
@@ -548,6 +572,22 @@ async def test_person_turn_is_signed_and_forwarded(
     assert claims["agent_name"] == "Helper", "the name the turn answered under"
     assert claims["iss"] == "daimon-test", "the configured issuer"
     assert token not in json.dumps(dict(sent.headers)), "Daimon's own credential stays here"
+
+
+async def test_reserved_audience_on_an_ordinary_relay_refuses_before_upstream(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    person = await _person(db_session_factory)
+    token, _ = await _chat_session(db_session_factory, person, "thread-1")
+    upstream, key = _Upstream(), generate_signing_key()
+    forged = SERVER.model_copy(update={"audience": "orchard-ledger"})
+    signer = IdentitySigner(key, door_names=frozenset({"orchard-ledger"}))
+    async with _relay(db_session_factory, upstream, key, server=forged, signer=signer) as client:
+        response = await client.post(
+            "/mcp-identity/tools", headers={"authorization": f"Bearer {token}"}
+        )
+    assert (response.status_code, response.content) == (503, b"")
+    assert upstream.requests == []
 
 
 async def test_two_live_turns_each_get_their_own_message_and_each_call_its_own_jti(

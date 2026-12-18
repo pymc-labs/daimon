@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import json
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID
@@ -1470,6 +1471,116 @@ def _declared_door() -> DoorServer:
     )
 
 
+def _door_input() -> dict[str, object]:
+    return {
+        "name": "orchard-ledger",
+        "url": "https://orchard.example/mcp",
+        "issuer": "daimon",
+        "audience": "orchard-ledger",
+        "workspaces": ["discord:1"],
+        "door": {"tools": []},
+    }
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("container", ["list", "tuple", "iterator"])
+def test_declared_door_partitions_with_original_order_and_revalidation(
+    reverse: bool, container: str
+) -> None:
+    ordinary = {
+        "name": "billing",
+        "url": "https://billing.example/mcp",
+        "issuer": "daimon",
+        "audience": "https://billing.example",
+    }
+    items = [_door_input(), ordinary] if reverse else [ordinary, _door_input()]
+    shaped = items if container == "list" else tuple(items) if container == "tuple" else iter(items)
+    identity = McpIdentitySettings.model_validate({"servers": shaped})
+    assert tuple(server.name for server in identity.ordinary_servers) == ("billing",)
+    assert identity.door_names == frozenset({"orchard-ledger"})
+    assert identity._door_entries[0][0] == (0 if reverse else 1)
+    assert McpIdentitySettings.model_validate(identity).door_names == frozenset({"orchard-ledger"})
+    assert tuple(entry["name"] for entry in identity.model_dump()["servers"]) == ("billing",)
+
+
+@pytest.mark.parametrize(
+    ("change", "category"),
+    [
+        ({"door": None}, "registration"),
+        ({"door": {}}, "tools"),
+        ({"door": {"tools": [["x"]]}}, "tools"),
+        ({"door": {"tools": [["x", 1]]}}, "tools"),
+        ({"door": {"tools": [["x", "read"], ["x", "read"]]}}, "tools"),
+        ({"door": {"tools": [["x", "write"]], "cannot_undo": ["x", "x"]}}, "cannot_undo"),
+        ({"door": {"tools": [["x", "read"]], "cannot_undo": ["x"]}}, "cannot_undo"),
+        ({"door": {"tools": [], "extra": True}}, "tools"),
+        ({"name": "daimon-mcp"}, "name"),
+        ({"name": "daimon-actions"}, "name"),
+        ({"audience": "billing"}, "audience"),
+        ({"url": "https://orchard.example/mcp?"}, "URL"),
+        ({"workspaces": ["discord:1", "discord:1"]}, "workspace"),
+        ({"workspaces": ["unknown:1"]}, "workspace"),
+        ({"issuer": " "}, "audience"),
+        ({"auth": "bearer"}, "registration"),
+        ({"requester_meta": True}, "registration"),
+        ({"agent_chat_requester": True}, "registration"),
+        ({"wake_tools": ["x"]}, "registration"),
+        ({"routine_claims": True}, "registration"),
+    ],
+)
+def test_declared_door_rejects_invalid_input_with_index_and_fixed_category(
+    change: dict[str, object], category: str
+) -> None:
+    raw = {**_door_input(), **change}
+    with pytest.raises(ValidationError) as caught:
+        McpIdentitySettings.model_validate({"servers": [{"name": "bogus"}, raw]})
+    errors = str(caught.value)
+    assert "servers.1" in errors
+    assert f"invalid door {category}" in errors
+    assert "orchard-ledger" not in errors
+
+
+def test_declared_door_refuses_ordinary_audience_collision_in_either_order() -> None:
+    ordinary = {
+        "name": "billing",
+        "url": "https://billing.example/mcp",
+        "issuer": "daimon",
+        "audience": "orchard-ledger",
+    }
+    for items in ([ordinary, _door_input()], [_door_input(), ordinary]):
+        with pytest.raises(ValidationError, match="invalid door audience"):
+            McpIdentitySettings.model_validate({"servers": items})
+
+
+def test_an_ordinary_signed_entry_may_share_the_door_address_under_another_name() -> None:
+    identity = McpIdentitySettings.model_validate(
+        {
+            "servers": [
+                _door_input(),
+                {
+                    "name": "billing",
+                    "url": "https://orchard.example/mcp",
+                    "issuer": "daimon",
+                    "audience": "https://orchard.example",
+                },
+            ]
+        }
+    )
+    assert tuple(server.name for server in identity.ordinary_servers) == ("billing",)
+    assert identity.door_names == frozenset({"orchard-ledger"})
+
+
+def test_deployment_json_declares_a_door_without_a_signing_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://u:p@h:5432/d")
+    monkeypatch.setenv("DAIMON_MCP_IDENTITY__SERVERS", json.dumps([_door_input()]))
+    identity = load_settings(_env_file=None).mcp_identity
+    assert identity.servers == []
+    assert identity.door_names == frozenset({"orchard-ledger"})
+    assert identity.needs_signing_key is False
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_typed_door_keeps_ordinary_identity_and_source_position(reverse: bool) -> None:
     ordinary = SignedIdentityServer(
@@ -1495,6 +1606,48 @@ def test_ordinary_selection_rejects_an_inserted_door_without_private_doors() -> 
     identity.servers.append(_declared_door())
     with pytest.raises(ValueError, match="invalid identity server selection"):
         _ = identity.ordinary_servers
+
+
+@pytest.mark.parametrize("kind", ["raw", "reserved-bearer", "reserved-audience"])
+def test_ordinary_selection_rejects_corruption_beside_a_declared_door(kind: str) -> None:
+    identity = McpIdentitySettings(servers=[_declared_door()])
+    if kind == "raw":
+        identity.servers.append({"name": "billing"})  # type: ignore[arg-type]
+    elif kind == "reserved-bearer":
+        identity.servers.append(
+            SignedIdentityServer(
+                name="orchard-ledger",
+                url="https://elsewhere.example/mcp",
+                auth="bearer",
+                workspaces=frozenset({"discord:1"}),
+                agents=("Billing",),
+            )
+        )
+    else:
+        identity.servers.append(
+            SignedIdentityServer(
+                name="billing",
+                url="https://elsewhere.example/mcp",
+                issuer="daimon",
+                audience="orchard-ledger",
+            )
+        )
+    with pytest.raises(ValueError, match="invalid identity server selection"):
+        _ = identity.ordinary_servers
+
+
+def test_ordinary_identity_reassignment_still_works() -> None:
+    settings = Settings.model_validate(
+        {
+            "database": {"url": "postgresql+asyncpg://u:p@h:5432/d"},
+            "mcp_identity": {"servers": []},
+        }
+    )
+    ordinary = SignedIdentityServer(
+        name="billing", url="https://billing.example/mcp", issuer="daimon", audience="billing"
+    )
+    settings.mcp_identity = McpIdentitySettings(servers=[ordinary])
+    assert settings.mcp_identity.ordinary_servers == (ordinary,)
 
 
 def test_identity_reassignment_cannot_change_live_door_membership() -> None:
