@@ -961,7 +961,7 @@ HARNESS_EVENTS = [
 ]
 
 
-async def _replay(sessions, events, *, after, person):
+async def _replay(sessions, events, *, after, person, turn_id=None):
     from daimon.core.selfhosted_usage import replay_usage
     from mux.drivers.selfhosted import wire
 
@@ -978,6 +978,7 @@ async def _replay(sessions, events, *, after, person):
         events=[wire.Event.model_validate(event) for event in events],
         after=after,
         record=record_one,
+        turn_id=turn_id,
     )
 
 
@@ -1054,6 +1055,25 @@ async def test_the_scheduler_bills_usage_the_harness_reported_after_its_turn(
         cursor = await contexts.replay_cursor(db, tenant_id=TENANT, binding_id="selfhosted-binding")
     assert cursor == 3 and await balance(sessions) == Decimal("-0.004050")
     assert await run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(hours=1)) == 0
+
+
+@pytest.mark.parametrize("reply", ["turn-a", "turn-b"])
+async def test_a_reply_costs_only_its_own_turns_replayed_usage(sessions, reply):
+    """A reply that reads an earlier turn's late report bills it, but not in its own cost."""
+    await admit_selfhosted_usage(
+        sessionmaker=sessions,
+        tenant_id=TENANT,
+        binding_id="selfhosted-binding",
+        session_ref=observation().session,
+        admission_key="selfhosted:turn:turn-a",
+        tariff=TARIFF,
+    )
+    outcome = TurnObservation(sessions, TENANT, "teams", session_id="session")
+    with outcome.activate():
+        await _replay(sessions, HARNESS_EVENTS, after=0, person="person-a", turn_id=reply)
+    assert await balance(sessions) == Decimal("-0.004050")
+    expected = Decimal("0.004050") if reply == "turn-a" else None
+    assert outcome.billed_cost(Decimal("1.5")) == expected
 
 
 async def test_a_request_cut_in_a_later_read_than_its_start_stays_pending_without_error(

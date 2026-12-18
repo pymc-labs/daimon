@@ -574,13 +574,17 @@ async def replay_usage(
     events: Sequence[wire.Event],
     after: int,
     record: Callable[[UsageObservation], Awaitable[object]],
+    turn_id: str | None = None,
 ) -> int:
     """Record the newest usage of each request in `events` past `after`, then advance the
     binding's replay cursor to the last event; the cursor reached.
 
     Earlier turns' usage is included: a reader can stop before the harness reports it.
-    Two readers of one session record each revision once, and the cursor never moves back.
+    Only `turn_id`'s usage counts in the running reply's cost; another turn's is billed
+    as its own turn admitted. Two readers of one session record each revision once, and
+    the cursor never moves back.
     """
+    from daimon.core.turn.outcomes import current_outcome
     from mux.drivers.selfhosted.normalize import usage
 
     receipts: dict[str, UsageObservation] = {}
@@ -598,7 +602,14 @@ async def replay_usage(
             if prior is None or prior.revision < value.revision:
                 receipts[value.id] = value
     for value in receipts.values():
-        await record(value)
+        if turn_id is not None and value.turn_id == turn_id:
+            await record(value)
+            continue
+        token = current_outcome.set(None)
+        try:
+            await record(value)
+        finally:
+            current_outcome.reset(token)
     cursor = max((event.seq for event in events), default=after)
     if cursor > after:
         async with sessionmaker() as db, db.begin():

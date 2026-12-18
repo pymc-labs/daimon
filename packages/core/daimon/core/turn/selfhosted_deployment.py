@@ -646,6 +646,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             events=events,
             after=after,
             record=lambda value: record(value, binding_id),
+            turn_id=None if active_turn is None else active_turn[1],
         )
         ended_turns.update(
             event.turn_id for event in events if event.seq > after and event.type == "turn_ended"
