@@ -44,6 +44,7 @@ DISK_MB = 10240  # a conversation's files when HARNESS_DISK_MB is unset
 DISK_CHECK_S = 1.0  # command time between two counts of a conversation's files
 DISK_COUNT_TIMEOUT = 120.0
 FILE_MAX = 256 * 1024 * 1024  # the largest file a command writes
+DISK_RESERVE = 1 << 30  # free disk below which a command that writes is stopped
 # Shared scratch folders of the image: a single-session container lets tools write them.
 SCRATCH = (Path("/tmp"), Path("/var/tmp"), Path("/run/lock"))
 _uid_locks: dict[int, threading.Lock] = {}
@@ -83,6 +84,14 @@ def disk_note(used: float, limit: int) -> str:
         f"This conversation's files use {used / 2**20:,.0f} MiB of its {limit >> 20:,} MiB "
         "limit, so commands can read and delete files but not write them. "
         "Delete files to continue."
+    )
+
+
+def disk_full_note(free: int) -> str:
+    """What the model reads when the disk is almost full, whoever filled it."""
+    return (
+        f"The disk has {free / 2**20:,.0f} MiB free, under the {DISK_RESERVE >> 20:,} MiB "
+        "kept free, so commands that write are stopped. Delete files you do not need to continue."
     )
 
 
@@ -407,6 +416,17 @@ class TurnContext:
             used = await asyncio.shield(self.count_disk())
         return used
 
+    def disk_free(self) -> list[int]:
+        """The free space of each filesystem the conversation's tools write to; 0 if unread."""
+        free: list[int] = []
+        for root in (self.home, *SCRATCH):
+            try:
+                stat = os.statvfs(root)
+            except OSError:
+                stat = None
+            free.append(stat.f_bavail * stat.f_frsize if stat else 0)
+        return free
+
     async def _count_disk(self) -> float:
         """Count in `disk_exec.py` with the tool's file access and its own signal identity."""
         uid, gid, groups = tool_identity(self.home, self.tool_uid)
@@ -447,17 +467,40 @@ class TurnContext:
         self.disk_used = used
         return used
 
-    async def watch_disk(self, start: float, limit: int) -> float:
-        """Count while a command runs, pausing at least as long as a count takes; return the
-        count that stops it: over `limit` and grown since it started."""
+    async def watch_disk(self, start: float, limit: int) -> str:
+        """Watch while a command runs; return why it stops: the conversation's files over
+        `limit` and grown since `start`, or the disk under `DISK_RESERVE` free and filling."""
+        watches = [
+            asyncio.create_task(self.watch_count(start, limit)),
+            asyncio.create_task(self.watch_free()),
+        ]
+        try:
+            done, _ = await asyncio.wait(watches, return_when=asyncio.FIRST_COMPLETED)
+            return done.pop().result()
+        finally:
+            for watch in watches:
+                watch.cancel()
+
+    async def watch_count(self, start: float, limit: int) -> str:
+        """Count, pausing at least as long as a count takes."""
         loop, pause = asyncio.get_running_loop(), DISK_CHECK_S
         while True:
             await asyncio.sleep(pause)
             began = loop.time()
             used = await asyncio.shield(self.count_disk())
             if used > limit and used > start:
-                return used
+                return disk_note(used, limit)
             pause = max(DISK_CHECK_S, loop.time() - began)
+
+    async def watch_free(self) -> str:
+        """Read free space each second: it sees files the count cannot, such as deleted ones a
+        command still holds open. Under the reserve, a fall of over 1 MiB stops the command."""
+        start = self.disk_free()
+        while True:
+            await asyncio.sleep(DISK_CHECK_S)
+            for before, free in zip(start, self.disk_free(), strict=True):
+                if free < min(DISK_RESERVE, before - (1 << 20)):
+                    return disk_full_note(free)
 
     async def bash(self, command: str) -> str:
         uid, gid, groups = tool_identity(self.home, self.tool_uid)
@@ -544,7 +587,7 @@ class TurnContext:
         watch = asyncio.create_task(self.watch_disk(start, limit))
         watch.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         began = asyncio.get_running_loop().time()
-        stopped: float | None = None
+        stopped: str | None = None
         try:
             child = await asyncio.shield(spawn)
             process = child
@@ -577,7 +620,7 @@ class TurnContext:
         marker = "[output truncated]\n" if truncated else ""
         output = f"{marker}{tail.decode(errors='replace')}"
         if stopped is not None:
-            raise ToolErrorResult(f"The command was stopped. {disk_note(stopped, limit)}\n{output}")
+            raise ToolErrorResult(f"The command was stopped. {stopped}\n{output}")
         if timed_out:
             raise ToolErrorResult(f"timed out after {seconds:g} s and was stopped\n{output}")
         note = f"{disk_note(start, limit)}\n" if start >= limit else ""

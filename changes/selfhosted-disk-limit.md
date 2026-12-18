@@ -1,4 +1,5 @@
 - **A self-hosted conversation cannot fill the host's disk.** Its files stay
   under `HARNESS_DISK_MB` (10 GiB by default), on every loop, in a session pool
   or not. Over it, the agent's commands can only read and delete until it frees
-  space, and a command that keeps writing is stopped within seconds.
+  space, and a command that keeps writing is stopped within seconds, as is one
+  filling a disk with under 1 GiB free.

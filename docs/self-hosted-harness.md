@@ -178,12 +178,13 @@ These variables of the `harness` service tune it; set one in
   times the model's price waits in `daimon usage pending`. Unreported
   requests bill an estimate until reported; own keys add provider charges.
   [Billing](billing.md#what-is-metered) has the rest.
-- **Commands.** A command runs for 300 seconds at most, unless its turn sets
-  another limit, and never past the turn's deadline. When it ends, every process
-  it started is killed, background ones included.
-- **Disk.** A conversation's files stay under `HARNESS_DISK_MB`, in the pool or
-  not. Over it, commands only read and delete; one still writing stops within a
-  second, plus up to two seconds per 100,000 files.
+- **Commands.** A command stops after 300 seconds, or its turn's limit, and at
+  the turn's deadline. When it ends, all its processes are killed, background
+  ones included.
+- **Disk.** A conversation's files stay under `HARNESS_DISK_MB`. Over it,
+  commands only read and delete; one still writing stops within a second, plus
+  two seconds per 100,000 files. A command filling a disk under 1 GiB free stops
+  within a second.
 - **Connectors.** The agent's own connectors run through Daimon's relay, with
   the person's sign-in, and `github` with App tokens for that reply. The harness
   sees neither. The agent's working repo is cloned into `~/workspace/<owner>/<repo>`

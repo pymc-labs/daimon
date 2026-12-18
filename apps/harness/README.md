@@ -97,7 +97,9 @@ single-session mode) stay under `HARNESS_DISK_MB` (10240): a helper with the
 tool's file access counts them before a command, then each second of command
 time. A file grows only to the limit; over it, commands run with no room to write
 and file writes are refused until files are deleted, and a command still writing
-is stopped. Output
+is stopped. Free space, read each second, sees what the count cannot (deleted files a
+command holds open): under 1 GiB free, a command whose disk keeps filling is stopped,
+whichever conversation filled it. Output
 is bounded to 256 KiB with a truncation marker. Every command exit kills its process
 group, and turn cleanup kills any remaining processes of that session UID.
 

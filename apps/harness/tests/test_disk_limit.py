@@ -49,6 +49,21 @@ async def test_a_command_writing_past_the_limit_is_stopped_while_it_runs(
     assert count([str(runtime.work)], os.getuid()) < 64 << 20, "the overshoot is bounded"
 
 
+async def test_a_command_filling_a_deleted_file_is_stopped_when_the_disk_is_almost_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HARNESS_DISK_MB", "64")
+    monkeypatch.setattr(runtime_module, "DISK_CHECK_S", 0.1)
+    runtime = context(tmp_path)
+    # The count cannot see a deleted file; free space can. Pretend the disk is almost full.
+    monkeypatch.setattr(runtime_module, "DISK_RESERVE", max(runtime.disk_free()) + (1 << 30))
+    with pytest.raises(ToolErrorResult) as stopped:
+        await runtime.bash("exec 3>f; rm f; while :; do head -c 1M /dev/zero >&3; sleep 0.01; done")
+    assert str(stopped.value.output).startswith("The command was stopped. The disk has ")
+    assert "kept free, so commands that write are stopped." in str(stopped.value.output)
+    assert "exit_code=0" in await runtime.bash("ls"), "a command that does not write runs"
+
+
 async def test_over_the_limit_the_file_tools_read_but_do_not_write(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
