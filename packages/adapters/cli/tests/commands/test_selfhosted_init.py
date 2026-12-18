@@ -213,6 +213,28 @@ def test_a_rerun_without_model_flags_keeps_the_saved_models(cli_db, harness):
     assert setup is not None and (setup.default_model, setup.side_call_model) == (ASTRA, FLASH)
 
 
+def test_init_names_its_environment_after_the_deployment_default(cli_db, harness, monkeypatch):
+    from daimon.core.scope import DeploymentDefault
+
+    (tenant,) = _seed_tenants(cli_db, 1)
+    monkeypatch.setattr(
+        selfhosted,
+        "parse_deployment_default",
+        lambda root: DeploymentDefault(environment_name="primary"),
+    )
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 0, result.output
+    setup, _ = _stored(cli_db, tenant)
+    scope = Scope(
+        tenant_id=str(tenant),
+        account_id="operator",
+        principal_id="cli",
+        authorization_id="cli-deployment-operator",
+    )
+    found = asyncio.run(SelfHostedEnvironments(cli_db).resolve(scope, "primary"))
+    assert setup is not None and str(found.ref.id) == str(setup.environment_id)
+
+
 def test_init_refuses_a_default_model_the_harness_does_not_offer(cli_db, harness):
     (tenant,) = _seed_tenants(cli_db, 1)
     result = CliRunner().invoke(app, _args("--default-model", "openrouter/none/missing"))
@@ -443,7 +465,8 @@ def test_init_does_not_move_agents_while_the_provider_list_leaves_selfhosted_out
 
 
 @pytest.mark.parametrize(
-    "flag", ["--auth-mode", "--transport", "--agent-name", "--project-endpoint"]
+    "flag",
+    ["--auth-mode", "--transport", "--agent-name", "--project-endpoint", "--environment-name"],
 )
 def test_init_no_longer_takes_the_flags_that_could_only_refuse(flag, harness):
     result = CliRunner().invoke(app, _args(flag, "x"))

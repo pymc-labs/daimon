@@ -25,6 +25,7 @@ from daimon.core.channel_backend import record_born_backend
 from daimon.core.config import DatabaseSettings, Settings
 from daimon.core.db import build_engine
 from daimon.core.defaults.apply import apply_defaults
+from daimon.core.defaults.loader import parse_deployment_default
 from daimon.core.defaults.metadata import BUILTIN_AGENT_NAME
 from daimon.core.defaults.owned import builtin_record_name
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
@@ -329,7 +330,6 @@ def selfhosted_init_command(
         typer.Option("--agent", help="Agent to move to self-hosted models; repeatable."),
     ] = None,
     name: Annotated[str, typer.Option("--name")] = BUILTIN_AGENT_NAME,
-    environment_name: Annotated[str, typer.Option("--environment-name")] = "default",
     auth_ref: Annotated[
         str,
         typer.Option("--auth-ref", help="Name of the variable holding the harness token."),
@@ -422,6 +422,10 @@ def selfhosted_init_command(
                     param_hint="--default-model",
                 )
             settings = _settings(database_url)
+            # The environment turns resolve by name: the deployment default's.
+            environment_name = (
+                parse_deployment_default(settings.defaults_root).environment_name or "default"
+            )
             agent_id, environment_id = await initialize(
                 sessions,
                 tenant_id=tenant,

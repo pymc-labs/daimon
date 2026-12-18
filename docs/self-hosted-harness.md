@@ -70,7 +70,7 @@ first message is answered. It ends with one line for each thing left to do.
 | `--agent <name>` | Repeatable. Moves that agent to the self-hosted backend on the default model, with the same offer check and audit entry as an admin's change. |
 | `--infrastructure-usd` | Your audited cost per model request, added to each request's bill. Default 0. |
 | `--reply-limit-usd` | The most one reply may spend, in whole cents. Default 0.50. |
-| `--name`, `--environment-name` | Both default to `default`. |
+| `--name` | The agent's name. Default `default`. The environment takes the name in `defaults/config.yaml` (`default` when unset), the one turns look up. |
 | `--system-file` | Read the system prompt from a file. |
 | `--auth-ref` | A variable name, never its value. Default `DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY`. |
 | `--allow-insecure-http` | Permit HTTP on internal names and private addresses. |
