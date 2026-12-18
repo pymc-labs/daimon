@@ -204,7 +204,7 @@ _UNESCAPED_QUOTE = re.compile(r"""(?<!\\)((?:\\\\)*)(["'])""")
 _ESCAPED_QUOTE = re.compile(r"""(?<!\\)(?:\\\\)*\\(["'])""")
 
 
-def _is_secret_name(name: str, *, oauth: bool = False) -> bool:
+def is_secret_name(name: str, *, oauth: bool = False) -> bool:
     lowered = name.strip().lower()
     if oauth and lowered in _OAUTH_NAMES:
         return True
@@ -220,7 +220,7 @@ def _redact_value(value: object, *, oauth: bool = False, depth: int = 0) -> obje
     if isinstance(value, dict):
         out: dict[object, object] = {}
         for key, item in cast("dict[object, object]", value).items():
-            if isinstance(key, str) and _is_secret_name(key, oauth=oauth):
+            if isinstance(key, str) and is_secret_name(key, oauth=oauth):
                 out[key] = _REDACTED
             else:
                 out[key] = _redact_value(item, oauth=oauth, depth=depth + 1)
@@ -235,7 +235,7 @@ def _redact_value(value: object, *, oauth: bool = False, depth: int = 0) -> obje
                 continue
             # argv lists (CalledProcessError): `--password`, then its value.
             flag = _FLAG_NAME.match(item) if isinstance(item, str) else None
-            redact_next = flag is not None and _is_secret_name(flag.group(1), oauth=oauth)
+            redact_next = flag is not None and is_secret_name(flag.group(1), oauth=oauth)
             items.append(_redact_value(item, oauth=oauth, depth=depth + 1))
         return tuple(items) if isinstance(value, tuple) else items
     if isinstance(value, str):
@@ -424,14 +424,14 @@ def _secret_value_spans(text: str, *, oauth: bool) -> list[tuple[int, int]]:
     starts: list[int] = []
     if "'" in text or '"' in text:
         starts.extend(
-            m.end() for m in _QUOTED_KEY.finditer(text) if _is_secret_name(m.group(2), oauth=oauth)
+            m.end() for m in _QUOTED_KEY.finditer(text) if is_secret_name(m.group(2), oauth=oauth)
         )
     starts.extend(
-        m.end() for m in _NAME_VALUE.finditer(text) if _is_secret_name(m.group(1), oauth=oauth)
+        m.end() for m in _NAME_VALUE.finditer(text) if is_secret_name(m.group(1), oauth=oauth)
     )
     if "-" in text:
         starts.extend(
-            m.end() for m in _FLAG_VALUE.finditer(text) if _is_secret_name(m.group(1), oauth=oauth)
+            m.end() for m in _FLAG_VALUE.finditer(text) if is_secret_name(m.group(1), oauth=oauth)
         )
     if not starts:
         return []
@@ -552,7 +552,7 @@ def _redact_plain_text(text: str) -> str:
 def _redact_secret_keys(mapping: dict[str, object], *, oauth: bool = False) -> None:
     """Redact secret-named values in place, at any depth, including list items."""
     for key in list(mapping.keys()):
-        if _is_secret_name(key, oauth=oauth):
+        if is_secret_name(key, oauth=oauth):
             mapping[key] = _REDACTED
         else:
             mapping[key] = _redact_value(mapping[key], oauth=oauth)
@@ -697,7 +697,7 @@ def _scrub_request(request: dict[str, object]) -> None:
         typed = cast("dict[str, object]", headers)
         for name in list(typed.keys()):
             lowered = name.lower()
-            if _is_secret_name(lowered) or (
+            if is_secret_name(lowered) or (
                 lowered.startswith("x-") and ("token" in lowered or "key" in lowered)
             ):
                 typed[name] = _REDACTED
@@ -850,7 +850,7 @@ def _scrub_event_fields(event: Event, hint: Hint) -> Event | None:
     if isinstance(tags, dict):
         for key in list(tags.keys()):
             value = cast("object", tags[key])
-            if _is_secret_name(key):
+            if is_secret_name(key):
                 tags[key] = _REDACTED
             elif isinstance(value, str):
                 tags[key] = _redact_secret_text(value)
@@ -1136,7 +1136,7 @@ def _redact_log_field(key: str, value: object) -> object:
     """
     if value is None or isinstance(value, (bool, int, float)):
         return value
-    if key not in _LOG_EXEMPT_FIELDS and key not in _LOG_NAME_FIELDS and _is_secret_name(key):
+    if key not in _LOG_EXEMPT_FIELDS and key not in _LOG_NAME_FIELDS and is_secret_name(key):
         return _REDACTED
     if isinstance(value, str):
         return _redact_secret_text(value)

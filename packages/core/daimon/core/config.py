@@ -2609,6 +2609,9 @@ def env_admits(
     return env_dm_policy(policies, tenant_id).allows(user_id)
 
 
+SignedServerName = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
+
+
 class SignedIdentityServer(BaseModel):
     """One remote MCP server reached through the identity relay.
 
@@ -2621,7 +2624,7 @@ class SignedIdentityServer(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
+    name: SignedServerName
     url: str
     auth: Literal["signed", "bearer"] = "signed"
     issuer: str = ""
