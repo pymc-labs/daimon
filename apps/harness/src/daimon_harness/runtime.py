@@ -57,6 +57,12 @@ def command_limits(limits: Limits, cpus: int) -> tuple[float, int]:
     return seconds, (math.ceil(seconds) + 1) * cpus
 
 
+def tool_env() -> dict[str, str]:
+    """Variables every tool-identity process gets, a clone included: in a pool container the
+    egress proxy, its only way out; in an eval pod the agent's own environment."""
+    return json.loads(os.environ.get("HARNESS_TOOL_ENV", "{}"))
+
+
 async def discard_event(kind: EventType, data: dict[str, JsonValue]) -> None:
     """No-op event sink for standalone workspace probes."""
 
@@ -352,7 +358,7 @@ class TurnContext:
                 # Model and harness credentials must not be visible in child processes.
                 # An eval pod passes the agent's own environment (case vars, CA, clock).
                 env={
-                    **json.loads(os.environ.get("HARNESS_TOOL_ENV", "{}")),
+                    **tool_env(),
                     "HOME": str(self.work),
                     "TMPDIR": str(self.home / "tmp"),
                     "PYTHONUSERBASE": str(self.work / ".local"),

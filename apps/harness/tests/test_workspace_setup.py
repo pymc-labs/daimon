@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import io
@@ -205,6 +206,27 @@ def test_clone_copies_a_local_repository_once_and_never_fetches_it_again(tmp_pat
     assert (work / "owner/name/README").read_text() == "first", "and is never fetched"
     assert not clone(work, (tmp_path / "missing").as_uri(), "owner/missing", None)
     assert not (work / "owner/missing").exists()
+
+
+async def test_a_clone_goes_through_the_tool_environments_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pool container's only way out is its proxy, so the clone must be given it too."""
+    asked: list[bytes] = []
+
+    async def proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        asked.append(await reader.readline())
+        writer.close()
+
+    server = await asyncio.start_server(proxy, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    monkeypatch.setenv("HARNESS_TOOL_ENV", json.dumps({"HTTPS_PROXY": f"http://127.0.0.1:{port}"}))
+    monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
+    request = {**turn(), "repositories": [{"url": "https://example.invalid/o/r", "path": "o/r"}]}
+    async with server, serve_harness(tmp_path, FakeModelAdapter()) as (client, _, _):
+        ended = events((await client.post("/v0/turns", json=request)).text)[-1]
+    assert ended.data["outcome"] == "completed"
+    assert asked and asked[0].startswith(b"CONNECT example.invalid:443 ")
 
 
 def test_write_ahead_record_holds_no_secret_or_file_and_ignores_secrets(tmp_path: Path) -> None:

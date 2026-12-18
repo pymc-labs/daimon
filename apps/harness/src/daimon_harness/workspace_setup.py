@@ -17,7 +17,7 @@ from pydantic import BaseModel, ValidationError
 from .credentials import redact
 from .errors import HarnessError
 from .isolation import tool_identity
-from .runtime import TurnContext
+from .runtime import TurnContext, tool_env
 
 # Shorter keys-file values are too common to redact without mangling ordinary text.
 REDACTED_VALUE_MIN = 8
@@ -139,6 +139,7 @@ async def setup[Reply: BaseModel](
         cwd=context.home,  # the service cannot enter the tool-owned work directory
         start_new_session=True,
         env={
+            **tool_env(),  # a clone reaches the network only through the pool's proxy
             "PATH": "/usr/bin:/bin",
             "HOME": str(context.work),
             "LANG": "C.UTF-8",
