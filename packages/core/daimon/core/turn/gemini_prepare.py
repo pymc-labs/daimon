@@ -18,6 +18,7 @@ from daimon.core.mux_backend import TurnRuntime
 from daimon.core.pricing import ProviderPrice, provider_cost_of
 from daimon.core.session_compat import ChangeReason, ReplaceSession
 from daimon.core.shared_threads import shared_owner
+from daimon.core.skill_loading import loadable_digest, loader_refs
 from daimon.core.turn.admission import reauthorize
 from daimon.core.turn.carry_over import carry_on_adoption, replaced_session
 from daimon.core.turn.errors import AdmissionDenied
@@ -46,8 +47,9 @@ from daimon.core.turn.replace_binding import (
 )
 from daimon.core.turn.session_skills import (
     SessionSkillFiles,
-    attached_channel_skills,
+    session_channel_skills,
     tell_left_out,
+    tell_loadable,
     turn_session_skills,
 )
 from daimon.core.turn.unattended_capabilities import routine_builtins_withheld
@@ -203,7 +205,8 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         or request.deps.state_store is not journal.state_store
     ):
         raise UnsupportedCapability(("gemini_pinned_deployment",), PROFILE)
-    if attached_channel_skills(request) and (
+    split = session_channel_skills(request)
+    if split.attached and (
         deployment.max_output_tokens is not None
         if installs_skills
         else target is None or "skills" not in target.declared_drops
@@ -256,6 +259,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         else compile_environment(deployment.environment)
     )
     setup = "" if compiled in ({}, {"type": "remote", "sources": []}) else request_digest(compiled)
+    loadable = loadable_digest(split.loadable)
 
     # A routine fire without its opt-in runs a session that leaves the agent's built-in
     # tools out of every interaction, as Managed Agents disables them on its session.
@@ -322,6 +326,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         )
         if files is not None:
             await tell_left_out(request, files, session.native)
+        await tell_loadable(request, split.loadable, session.native)
         return session.binding.model_copy(
             update={
                 "legacy_account_id": None if shared is not None else scope.account_id,
@@ -329,6 +334,8 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                     **session.binding.native_refs,
                     **({ERA_REF: era} if era else {}),
                     **({SETUP_REF: setup} if setup else {}),
+                    **({"plan_digest": loadable} if loadable else {}),
+                    **loader_refs(split.identity, split.loadable, downloads=False),
                 },
             }
         )
@@ -358,7 +365,8 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
         if prior is None
         else binding_decision(
             replace(recorded_facts(prior), environment=prior.native_refs.get(SETUP_REF, "")),
-            # Gemini records no model, plan or scope ref: those follow config_revision.
+            # Gemini records no model or scope ref: those follow config_revision. Its plan
+            # is the skills it loads, so a changed set replaces it.
             BindingFacts(
                 profile=PROFILE,
                 provider=INLINE_REUSE.provider,
@@ -370,7 +378,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                 ),
                 account_scope="",
                 model="",
-                plan_digest="",
+                plan_digest=loadable,
                 environment=setup,
             ),
             reuse_existing=request.reuse_existing and request.transfer is None,

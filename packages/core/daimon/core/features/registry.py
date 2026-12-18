@@ -1983,9 +1983,22 @@ FEATURE_KEYS: Final[tuple[str, ...]] = tuple(FEATURES)
 DYNAMIC_KEYS: Final[tuple[str, ...]] = tuple(k for k, s in FEATURES.items() if DYNAMIC in s.values)
 
 
-def loads_skills_on(backend: str | None) -> bool:
-    """Whether Dynamic holds on `backend` (unknown: it may); elsewhere it runs as On."""
-    return backend is None or backend == _ANTHROPIC
+_LOADS_SKILLS: Final[Mapping[str, frozenset[str] | None]] = {
+    _ANTHROPIC: None,
+    # A template's skills: its agent's own are fixed On, the platform's are Claude's only.
+    _GEMINI: frozenset({"channel_skills"}),
+    _OPENAI: frozenset({"channel_skills"}),
+}
+"""The backends whose conversations can load skills, and for which skill features (None:
+every one)."""
+
+
+def loads_skills_on(backend: str | None, key: str) -> bool:
+    """Whether Dynamic holds for `key` on `backend` (unknown: it may); elsewhere it runs as On."""
+    if backend is None:
+        return True
+    keys = _LOADS_SKILLS.get(backend, frozenset[str]())
+    return keys is None or key in keys
 
 
 def feature(key: str) -> FeatureSpec | None:

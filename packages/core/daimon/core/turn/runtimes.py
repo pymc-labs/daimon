@@ -86,6 +86,9 @@ class HostedBackend:
     shares_agent_threads: bool = False
     # Side calls for installs without an Anthropic key, offered while its key is set.
     completions: CompletionsFactory | None = None
+    # Whether an agent's own copy's turn credential reaches the skill loader: a template's
+    # does (search and `call_tool`), a pinned deployment's lists its tools by name.
+    reaches_loader: Callable[[ProviderPreparationRequest], bool] | None = None
 
 
 #: Each hosted profile's module exports `BACKEND`; Anthropic is the default path.

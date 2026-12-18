@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import json
 import re
 import tarfile
 from collections import OrderedDict
@@ -24,13 +25,18 @@ import anthropic
 import jwt
 import structlog
 from daimon.core.features.registry import DYNAMIC
+from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
 from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import download_skill_version, list_skill_versions
+from daimon.core.session_snapshot import skill_versions
 from daimon.core.skills.ingest import SkillIngestError, retained_archive_files
 from daimon.core.stores.agent_daimon_tools import enabled_daimon_tools
+from daimon.core.stores.mux_state import get_binding
+from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
-from mux.contracts.ids import Scope, SkillRef
+from mux.contracts.ids import ChannelRef, Scope, SkillRef, ThreadRef
 from mux.errors import MuxError
+from mux.state.lease import Slot
 
 if TYPE_CHECKING:
     import uuid
@@ -40,7 +46,10 @@ if TYPE_CHECKING:
     from daimon.core.config import McpSettings
     from daimon.core.features.model_input import SessionToolset
     from daimon.core.features.session_identity import SessionIdentity
+    from daimon.core.session_snapshot import MaSkill
+    from daimon.core.stores.domain import TurnOriginRow
     from daimon.core.turn.admission import Admission
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
 
@@ -118,14 +127,92 @@ def session_identity(
 
 
 def admission_reaches_loader(admission: Admission, mcp: McpSettings | None) -> bool:
-    """`loader_reaches` for a chat session of `admission`: a shared thread has no account."""
-    return loader_reaches(
+    """`loader_reaches` for a chat session of `admission`: a shared thread has no account. A
+    workflow step's calls are its step's to decide (`capability_gate.step_refusal`)."""
+    return not isinstance(current_intake_execution.get(), WorkflowExecution) and loader_reaches(
         admission.agent,
         mcp,
         account_id=None if admission.shared_owner is not None else admission.account_id,
         toolset=admission.toolset,
         rule_tools=admission.daimon_rule_tools,
     )
+
+
+IDENTITY_REF: Final = "identity_features"
+LOADABLE_REF: Final = "loadable_skills"
+SKILL_FILES_REF: Final = "skill_files"
+"""What a provider conversation with skills to load records in its binding's `native_refs`:
+its identity values, its loadable skills, and "1" where its sandbox can fetch their files."""
+
+
+def loader_refs(
+    identity: SessionIdentity, loadable: Sequence[MaSkill], *, downloads: bool
+) -> dict[str, str]:
+    """A provider conversation's `native_refs` for the loader; none without skills to load."""
+    if not loadable:
+        return {}
+    return {
+        LOADABLE_REF: json.dumps(skill_versions(loadable)),
+        IDENTITY_REF: json.dumps(identity.stored()),
+        **({SKILL_FILES_REF: "1"} if downloads else {}),
+    }
+
+
+def recorded_identity(native_refs: Mapping[str, str]) -> tuple[tuple[str, str], ...] | None:
+    """The identity values a provider conversation recorded (`loader_refs`), if any."""
+    raw = native_refs.get(IDENTITY_REF)
+    return None if raw is None else tuple((k, v) for k, v in json.loads(raw))
+
+
+def loadable_digest(loadable: Sequence[MaSkill]) -> str:
+    """A provider conversation's loadable set as a binding fact: "" for none, so a
+    conversation with nothing to load keeps the facts it had."""
+    if not loadable:
+        return ""
+    return hashlib.sha256(json.dumps(sorted(skill_versions(loadable))).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class CallerSkills:
+    """The skills a caller's conversation loads, and whether it may fetch their files."""
+
+    skills: tuple[tuple[str, str], ...] = ()
+    downloads: bool = False
+
+
+async def caller_loadable_skills(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    chat_session_id: str,
+    origin: TurnOriginRow,
+) -> CallerSkills | None:
+    """What the conversation of the caller's running turn `origin` loads: a Claude thread
+    session whose grant is `chat_session_id`, or else the provider conversation bound at the
+    turn's own slot (`loader_refs`). None when neither has skills to load."""
+    thread = origin.session_thread_id
+    async with sessionmaker() as session:
+        live = await get_live_thread_session(
+            session,
+            tenant_id=tenant_id,
+            platform=origin.platform,
+            thread_id=thread,
+            account_id=account_id,
+        )
+        config = None if live is None else live.effective_config
+        if config is not None and config.chat_session_id == chat_session_id:
+            return CallerSkills(config.loadable_skills, downloads=True)
+        channel = ChannelRef(
+            tenant_id=str(tenant_id), platform=origin.platform, channel_id=origin.parent_channel_id
+        )
+        slot = Slot(thread=ThreadRef(channel=channel, thread_id=thread), account_id=str(account_id))
+        binding = await get_binding(session, slot)
+    raw = None if binding is None else binding.native_refs.get(LOADABLE_REF)
+    if binding is None or raw is None:
+        return None
+    skills = tuple((i, v) for i, v in json.loads(raw))
+    return CallerSkills(skills, downloads=binding.native_refs.get(SKILL_FILES_REF) == "1")
 
 
 _DESCRIBED: OrderedDict[tuple[Scope, str, str], LoadableSkill] = OrderedDict()

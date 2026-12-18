@@ -18,8 +18,10 @@ import re
 import uuid
 import zipfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
+from urllib.parse import urlsplit
 
 import structlog
 from anthropic import AnthropicError, AsyncAnthropic
@@ -52,11 +54,13 @@ from mux.contracts.resources import (
     SkillUploadFile,
 )
 from mux.errors import MuxError, ProviderError
+from mux.profiles import PERSISTENT_WORKSPACE, network_effect
 from pydantic import JsonValue
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
+    from daimon.core.features.session_identity import SessionIdentity
     from daimon.core.session_snapshot import MaSkill
     from daimon.core.turn.prepare import ProviderPreparationRequest
 
@@ -689,10 +693,45 @@ async def measure_carried_skills(
     return pins, sizes
 
 
-def attached_channel_skills(request: ProviderPreparationRequest) -> tuple[MaSkill, ...]:
-    """The turn's channel skills a template's conversation carries: none where they are Off."""
+@dataclass(frozen=True)
+class ChannelSkills:
+    """How a template's conversation takes the turn's channel skills: by the same rule as a
+    Claude session (`SessionIdentity`), attached, left to the loader, or Off."""
+
+    identity: SessionIdentity
+    attached: tuple[MaSkill, ...]
+    loadable: tuple[MaSkill, ...]
+
+
+def session_channel_skills(request: ProviderPreparationRequest) -> ChannelSkills:
+    """The split for `request`'s conversation. A live one keeps the values it recorded
+    (`Admission.recorded_identity`); a new one (a fresh start, a hand-over) takes the place's.
+    The loader is reached only by an agent's own template copy (`HostedBackend.reaches_loader`)."""
+    from daimon.core.channel_skills import fit_attached
+    from daimon.core.skill_loading import session_identity
+    from daimon.core.turn.runtimes import hosted_backend
+
     admission = request.admission
-    return admission.identity.extra_skills(admission.channel_skills, admission.platform_skill_ids)
+    keeps = request.reuse_existing and request.transfer is None
+    identity = session_identity(
+        admission, request.deps.mcp, admission.recorded_identity if keeps else None
+    )
+    if identity.loads_skills:
+        revision = admission.backend_revision
+        backend = None if revision is None else hosted_backend(revision.profile)
+        reaches = (
+            admission.backend_revision_origin == "agent"
+            and backend is not None
+            and backend.reaches_loader is not None
+            and backend.reaches_loader(request)
+        )
+        identity = replace(identity, loads_skills=reaches)
+    ids = admission.platform_skill_ids
+    return ChannelSkills(
+        identity,
+        identity.extra_skills(fit_attached(identity, admission), ids),
+        identity.loadable_skills(admission.agent.skills, admission.channel_skills, ids),
+    )
 
 
 async def channel_session_skills(
@@ -703,7 +742,7 @@ async def channel_session_skills(
     It has no capture, so they are measured here; one over the profile's limits,
     or unreadable, is a named `skill:` loss.
     """
-    deps, skills = request.deps, attached_channel_skills(request)
+    deps, skills = request.deps, session_channel_skills(request).attached
     if not attaches_session_skills(profile):
         return (), (), {}
     # The built-ins (a Teams turn's docx, pptx, xlsx) go as their open copies.
@@ -827,6 +866,54 @@ async def tell_left_out(
     )
     if losses := (*files.losses, *failed):
         await _tell_missing_skills(request, losses, files.names)
+
+
+async def tell_loadable(
+    request: ProviderPreparationRequest, loadable: Sequence[MaSkill], native: JsonValue
+) -> None:
+    """Tell a new conversation, once, the skills it loads (`loadable_skills_notice`): only
+    on mux's created mark, as `tell_left_out`."""
+    from daimon.core.turn.prepare import loadable_notice
+
+    if not loadable or not (isinstance(native, dict) and native.get(SESSION_CREATED)):
+        return
+    admission = request.admission
+    text = await loadable_notice(request.deps, admission, request.tenant_id, loadable)
+    if text is None:
+        return
+    try:
+        async with request.deps.sessionmaker.begin() as db:
+            await record_agent_notices(
+                db,
+                tenant_id=request.tenant_id,
+                platform=request.platform,
+                thread_id=request.thread_id,
+                agent_id=admission.agent.id,
+                texts=[text],
+            )
+    except SQLAlchemyError as error:  # the notice is advisory; never block the reply
+        log.warning("session_skills.notice_failed", causes=backend_refusal_causes(error))
+
+
+def fetches_skill_files(request: ProviderPreparationRequest, profile: Profile) -> bool:
+    """Whether the conversation can run the loader's download command (`files_download`):
+    only OpenAI's persistent workspace has a shell (Gemini's code execution runs Python with
+    no outbound network), and only a sandbox set up with egress that reaches Daimon's app
+    host. Its default sandbox's egress is not Daimon's to know, so it gets no command."""
+    from daimon.core.turn.runtime_manifest import represented_source
+
+    root, source = request.deps.mcp.app_root_url, request.source
+    if profile.profile_id != PERSISTENT_WORKSPACE.profile_id or root is None or source is None:
+        return False
+    represented = represented_source(source, request.target_spec)
+    kept = None if represented is None else represented.environment
+    if represented is None or not represented.provider_execution or kept is None:
+        return False
+    network = network_effect(kept.network)
+    host = urlsplit(root).hostname
+    return network.mode == "unrestricted" or (
+        network.mode == "limited" and host in network.allowed_hosts
+    )
 
 
 async def _tell_missing_skills(

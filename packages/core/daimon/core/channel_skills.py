@@ -81,7 +81,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.core.stores.user_skills import list_user_skills_for_tenant
 from mux.contracts.ids import Provider, Scope
 from mux.errors import ScopeViolation
-from mux.profiles import neutral_catalog_profile_for
+from mux.profiles import MANAGED_AGENTS, neutral_catalog_profile_for
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -579,6 +579,10 @@ async def channel_skill_leaves(
             session, tenant_id=tenant_id, agent_id=agent.id, agent_name=agent.name
         )
     )
+    # Off Claude a conversation loads only on the template copy its turn's deployment selects
+    # (`HostedBackend.reaches_loader`), which needs a turn: an add attaches them all as On.
+    if backend is not None and backend != MANAGED_AGENTS.provider:
+        return None
     features = await resolve_features(
         cast("Sessions", same),
         settings,

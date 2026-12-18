@@ -364,7 +364,7 @@ async def capture_preparation_source(
     from daimon.core.channel_backend import load_backend_agent
     from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
     from daimon.core.sessions import project_session_resources
-    from daimon.core.turn.session_skills import attached_channel_skills
+    from daimon.core.turn.session_skills import session_channel_skills
 
     mark = stage_timer(stage_ms)
     if fresh:
@@ -417,7 +417,7 @@ async def capture_preparation_source(
         resource_scope=request.scope,
         memory_read_only=request.admission.memory_read_only,
         fernet=request.deps.fernet,
-        channel_skills=attached_channel_skills(request),
+        channel_skills=session_channel_skills(request).attached,
         tool_safety=request.deps.tool_safety,
         legacy_memory_servers=request.admission.toolset.legacy_memory_servers(
             get_repo_memory_settings(request.deps).legacy_servers

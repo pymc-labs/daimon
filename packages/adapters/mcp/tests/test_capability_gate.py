@@ -45,7 +45,7 @@ from daimon.core.own_tools import LEAD_INTAKE_STEP_TOOLS
 from daimon.core.repo_memory_tools import REPO_MEMORY_TOOLS
 from daimon.core.scope import DeploymentDefault
 from daimon.core.session_snapshot import SessionSnapshot
-from daimon.core.skill_loading import SKILL_LOADER_TOOLS, LoadableSkill
+from daimon.core.skill_loading import SKILL_LOADER_TOOLS, CallerSkills, LoadableSkill
 from daimon.core.stores.agent_daimon_tools import record_enabled_daimon_tools
 from daimon.core.stores.domain import FeatureTarget, Role
 from daimon.core.stores.feature_values import set_feature_value
@@ -688,7 +688,7 @@ async def test_the_skill_loader_follows_the_calling_sessions_recorded_skills(
     search = {"query": "load_skill loadable skills this conversation loads only when needed"}
     reads: list[str | None] = []
 
-    async def counted(runtime: McpRuntime, auth: AuthIdentity) -> tuple[tuple[str, str], ...]:
+    async def counted(runtime: McpRuntime, auth: AuthIdentity) -> CallerSkills:
         reads.append(auth.chat_session_id)
         return await session_skills(runtime, auth)
 

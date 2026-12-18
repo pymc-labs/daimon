@@ -1,11 +1,12 @@
-"""Executable record: which backends load Dynamic skills, and why each other runs them as On.
+"""Executable record: which backends load Dynamic skills, for which features, and why each
+other runs them as On.
 
-A backend loads when its chat conversation records its loadable skills where the loader reads
-them (`SessionSnapshot.loadable_skills`) and its model can call the loader. Every other
-backend resolves Dynamic as On (`registry.loads_skills_on`, `fallback="backend"`), so its own
-attach path never sees Dynamic and no skill is left out. On a loading backend a session with
-no loader (a routine, agent chat, the CLI, a shared thread, an agent whose Daimon tools are
-picked one by one or ruled) attaches the skills as On too.
+A backend loads when its conversation records its loadable skills where the loader reads them
+(`caller_loadable_skills`: a Claude session's `loadable_skills`, a Gemini or OpenAI binding's
+`loader_refs`) and its model can call the loader. Every other backend, or feature, resolves
+Dynamic as On (`registry.loads_skills_on`, `fallback="backend"`), so its own attach path never
+sees Dynamic and no skill is left out. On a loading backend a conversation with no loader
+(`REACH`) attaches the skills as On too.
 """
 
 from __future__ import annotations
@@ -16,8 +17,9 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
+import pytest
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsCustomSkill
 from daimon.core.agent_skill_files import MAX_EDIT_BYTES
 from daimon.core.config import McpSettings
@@ -27,6 +29,8 @@ from daimon.core.features.registry import (
     DYNAMIC,
     DYNAMIC_KEYS,
     FEATURES,
+    GUIDE_SKILLS,
+    WORKSPACE_SKILLS,
     loads_skills_on,
 )
 from daimon.core.features.session_identity import SessionIdentity
@@ -44,13 +48,16 @@ _MCP = McpSettings(public_url=HttpUrl("https://daimon.example"), jwt_secret=Secr
 _SERVER = {"type": "url", "name": DAIMON_SERVER_NAME, "url": "https://daimon.example"}
 _CHANNEL = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_x", version="1")
 
-LOADS = frozenset({"anthropic"})
-"""Backends whose chat session records its loadable skills and mounts the loader."""
+LOADS: Mapping[str, frozenset[str] | None] = {
+    "anthropic": None,
+    "gemini": frozenset({"channel_skills"}),
+    "openai": frozenset({"channel_skills"}),
+}
+"""Backends whose conversations record loadable skills and reach the loader, and for which
+features (None: every one)."""
 _TEMPLATE = (
-    "the agent's copy there allows only the Daimon tools its capture listed, with a credential "
-    "that names no conversation, so the loader never reaches its model without a provider "
-    "agent per set of loadable skills; and its conversation is a provider binding, not the "
-    "thread session the loader reads"
+    "its template copy carries the agent's own skills in the agent (fixed On), and the "
+    "platform's and capability skills are Claude's only (`backend_platform_skills`)"
 )
 NO_LOADER: Mapping[str, str] = {
     "gemini": _TEMPLATE,
@@ -60,7 +67,16 @@ NO_LOADER: Mapping[str, str] = {
         "chat credential's tool list leaves the loader out (it is found by tool search only)"
     ),
 }
-"""Backends where Dynamic runs as On, and why (`registry.loads_skills_on`)."""
+"""Backends where some or all Dynamic features run as On, and why (`registry.loads_skills_on`)."""
+REACH: Mapping[str, str] = {
+    "a workflow step": "its step decides each call by its own tool list (`step_refusal`)",
+    "a shared thread": "its conversation carries no caller's credential (`loader_reaches`)",
+    "an agent with Daimon tools picked or ruled": "the loader may be off its list",
+    "a pinned or channel's own deployment": (
+        "its credential lists its tools by name or is no caller's (`reaches_loader`)"
+    ),
+}
+"""Conversations on a loading backend that cannot call the loader, so attach as On."""
 
 
 def _backends() -> set[str]:
@@ -96,20 +112,29 @@ def _resolved(key: str, backend: str, value: str) -> tuple[str, str | None]:
 def test_every_backend_loads_dynamic_skills_or_is_recorded_with_why() -> None:
     """Every backend, through the resolver: a loading one keeps Dynamic; the rest run it as
     On and say why (`fallback`), so a new backend must be added here, one way or the other."""
-    assert _backends() == LOADS | set(NO_LOADER), "every backend is recorded"
-    assert not LOADS & set(NO_LOADER), "never both"
-    assert all(why for why in NO_LOADER.values()), "each with its reason"
+    assert _backends() == set(LOADS) | set(NO_LOADER), "every backend is recorded"
+    assert all(LOADS.get(b) is not None for b in NO_LOADER if b in LOADS), "partly loading"
+    assert all(why for why in (*NO_LOADER.values(), *REACH.values())), "each with its reason"
     for backend in _backends():
-        assert loads_skills_on(backend) == (backend in LOADS), backend
         for key in DYNAMIC_KEYS:
+            keys = LOADS.get(backend, frozenset[str]())
+            loads = keys is None or key in keys
+            assert loads_skills_on(backend, key) == loads, (backend, key)
             got = _resolved(key, backend, DYNAMIC)
             on, fallback = _resolved(key, backend, "on")
             assert fallback is None, f"{key} on {backend}: On is no fallback"
             # A backend that fixes the value, or keeps the feature off, overrides any choice.
             fixed = on != "on" or backend in FEATURES[key].backend_fixed
             reason = None if fixed else "backend"
-            want = (DYNAMIC, None) if backend in LOADS else (on, reason)
+            want = (DYNAMIC, None) if loads else (on, reason)
             assert got == want, f"{key} on {backend}: {got}"
+
+
+def test_guide_and_workspace_skills_at_dynamic_run_as_on_off_claude() -> None:
+    """A capability's guide or seeded skill is Claude's only to load: Dynamic runs as On."""
+    for backend in ("gemini", "openai"):
+        for key in (*WORKSPACE_SKILLS.values(), *GUIDE_SKILLS.values()):
+            assert _resolved(key, backend, DYNAMIC) == ("on", "backend"), (key, backend)
 
 
 def test_each_skill_is_attached_or_loadable_on_every_backend() -> None:
@@ -177,6 +202,95 @@ def test_a_session_without_the_loader_attaches_dynamic_skills_as_on() -> None:
     assert not identity.loadable_skills(own.skills, (_CHANNEL,), frozenset()), "none loadable"
     served = replace(identity, loads_skills=True)
     assert len(served.loadable_skills(own.skills, (_CHANNEL,), frozenset())) == 3, "vs a loader"
+
+
+@pytest.mark.parametrize(
+    ("backend", "profile"),
+    [("gemini", "gemini.inline_reuse"), ("openai", "openai.persistent_workspace")],
+)
+def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
+    monkeypatch: pytest.MonkeyPatch, backend: str, profile: str
+) -> None:
+    """`session_channel_skills`, the one split every provider path reads: an agent's own
+    template copy leaves Dynamic skills to the loader; a pinned or channel's own deployment
+    and a workflow step attach them as On."""
+    from daimon.core.lead_intake_execution import WorkflowExecution, current_intake_execution
+    from daimon.core.turn import runtimes
+    from daimon.core.turn.session_skills import session_channel_skills
+
+    reaches = {"template": True}
+    hosted = runtimes.HostedBackend(reaches_loader=lambda _r: reaches["template"])
+    monkeypatch.setitem(runtimes._BACKENDS, profile, hosted)  # pyright: ignore[reportPrivateUsage]
+    identity = SessionIdentity.of(_found("channel_skills", backend, DYNAMIC))
+
+    def split(origin: str) -> tuple[tuple[object, ...], tuple[object, ...]]:
+        admission = SimpleNamespace(
+            identity=identity,
+            recorded_identity=None,
+            shared_owner=None,
+            account_id=_ACCOUNT,
+            agent=ma_agent(id="a", mcp_servers=[_SERVER]),
+            toolset=_TOOLSET,
+            daimon_rule_tools=frozenset[str](),
+            backend_revision=SimpleNamespace(profile=profile),
+            backend_revision_origin=origin,
+            channel_skills=(_CHANNEL,),
+            platform_skill_ids=frozenset[str](),
+        )
+        deps = SimpleNamespace(mcp=_MCP)
+        request = SimpleNamespace(
+            admission=admission, deps=deps, reuse_existing=True, transfer=None
+        )
+        found = session_channel_skills(cast(Any, request))
+        return found.attached, found.loadable
+
+    assert split("agent") == ((), (_CHANNEL,)), "a template copy loads"
+    assert split("channel") == ((_CHANNEL,), ()), "a channel's own deployment: On"
+    reaches["template"] = False
+    assert split("agent") == ((_CHANNEL,), ()), "a pinned deployment: On"
+    reaches["template"] = True
+    step = current_intake_execution.set(WorkflowExecution(uuid.uuid4(), uuid.uuid4()))
+    try:
+        assert split("agent") == ((_CHANNEL,), ()), "a workflow step: On"
+    finally:
+        current_intake_execution.reset(step)
+
+
+def test_only_a_shell_that_reaches_daimon_gets_the_download_command(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`fetches_skill_files`: OpenAI's persistent workspace with a sandbox Daimon set up, whose
+    egress reaches the app host; never Gemini (Python only, no network) or an unknown sandbox."""
+    from daimon.core.turn import runtime_manifest
+    from daimon.core.turn.session_skills import fetches_skill_files
+    from mux.contracts.resources import NetworkPolicy
+
+    kept: dict[str, Any] = {}
+
+    def represented(*_a: object) -> SimpleNamespace:
+        return SimpleNamespace(**kept)
+
+    monkeypatch.setattr(runtime_manifest, "represented_source", represented)
+    request = cast(
+        Any, SimpleNamespace(deps=SimpleNamespace(mcp=_MCP), source=object(), target_spec=None)
+    )
+
+    def fetches(profile: str, network: NetworkPolicy | None, *, carried: bool = True) -> bool:
+        environment = SimpleNamespace(network=network) if carried else None
+        kept.update(provider_execution=True, environment=environment)
+        return fetches_skill_files(request, PROFILES[profile])
+
+    workspace = "openai.persistent_workspace"
+
+    def limited(host: str) -> NetworkPolicy:
+        return NetworkPolicy(mode="limited", allowed_hosts=(host,))
+
+    assert fetches(workspace, None), "open egress"
+    assert fetches(workspace, limited("daimon.example"))
+    assert not fetches(workspace, limited("pypi.org")), "elsewhere"
+    assert not fetches(workspace, NetworkPolicy(mode="none")), "no egress"
+    assert not fetches(workspace, None, carried=False), "a default sandbox: egress unknown"
+    assert not fetches("gemini.inline_reuse", None), "Gemini runs Python only, offline"
 
 
 def test_the_docs_state_what_the_loader_can_load() -> None:

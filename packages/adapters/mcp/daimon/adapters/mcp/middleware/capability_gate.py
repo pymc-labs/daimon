@@ -277,7 +277,7 @@ async def _loads_skills(runtime: McpRuntime, auth: AuthIdentity) -> bool:
     if auth.chat_session_id is None:
         return False
     try:
-        return bool(await session_skills(runtime, auth))
+        return bool((await session_skills(runtime, auth)).skills)
     except Exception:  # named boundary: the loader stays hidden; its calls still refuse
         log.warning("capability_gate.loadable_read_failed", exc_info=True)
         return False

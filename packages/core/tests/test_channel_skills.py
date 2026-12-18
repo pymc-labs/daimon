@@ -46,7 +46,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_MANAGED,
     tenant_scoped_display_title,
 )
-from daimon.core.features.registry import DYNAMIC, loads_skills_on
+from daimon.core.features.registry import DYNAMIC
 from daimon.core.features.session_identity import SessionIdentity
 from daimon.core.ma_resolver import ResolverCache
 from daimon.core.session_snapshot import MaSkill
@@ -759,7 +759,7 @@ async def test_a_channel_with_dynamic_skills_takes_more_than_fifty_when_the_agen
     assert refused == "too_many_loadable", "the 201st"
     assert await choose(ma_agent(name="shared"), 60) == "too_many", "no loader: attached as On"
     for backend in PROVIDERS:
-        if loads_skills_on(backend):
+        if backend == "anthropic":
             continue
         place = channel_ref(tenant.id, "slack", "C1")
         selected = backend_selection(backend)
@@ -768,7 +768,7 @@ async def test_a_channel_with_dynamic_skills_takes_more_than_fifty_when_the_agen
             place,
             BackendConfig(backend=backend, profile=selected.profile, model=selected.model),
         )
-        assert await choose(loads, 60) == "too_many", f"{backend} attaches everything"
+        assert await choose(loads, 60) == "too_many", f"{backend}: no turn to read, so On"
         await clear_channel_backend(db_session, place)
         assert not isinstance(await choose(loads, 60), str), "a cleared pin runs on Claude again"
 

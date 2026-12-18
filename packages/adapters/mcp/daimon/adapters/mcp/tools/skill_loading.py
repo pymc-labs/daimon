@@ -1,7 +1,8 @@
 """The skill loader: what a conversation whose skills are Dynamic reads them through.
 
-Serves only the calling session's own `loadable_skills`, read off the live thread session of
-the caller's running turn whose signed grant (`chat_session_id`) it carries (`session_skills`).
+Serves only the calling conversation's own loadable skills, read for the caller's running turn
+whose signed grant (`chat_session_id`) it carries (`session_skills`): a Claude thread session's
+`loadable_skills`, or what a Gemini or OpenAI conversation recorded on its binding.
 Everything else is refused, so with no feature at Dynamic every call refuses, and
 `CapabilityGateMiddleware` shows the tools only to a session that has such skills.
 """
@@ -19,8 +20,10 @@ from daimon.core.agent_skill_files import MAX_EDIT_BYTES
 from daimon.core.mux_backend import resource_scope
 from daimon.core.skill_loading import (
     SKILL_FILES_TTL,
+    CallerSkills,
     LoadableSkill,
     SkillUnreadable,
+    caller_loadable_skills,
     fetch_loadable_skill,
     fetch_loadable_skills,
     fetch_skill_files,
@@ -28,7 +31,6 @@ from daimon.core.skill_loading import (
     search_loadable_skills,
     servable_text,
 )
-from daimon.core.stores.thread_sessions import get_live_thread_session
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
 from mux.contracts.ids import Scope
@@ -41,22 +43,22 @@ _NO_DOWNLOAD = (
 )
 
 
-async def session_skills(runtime: McpRuntime, auth: AuthIdentity) -> tuple[tuple[str, str], ...]:
-    """The calling session's loadable skills; empty when the call is not from one. Read by the
-    indexed caller lookup of each running turn, the grant compared here."""
+async def session_skills(runtime: McpRuntime, auth: AuthIdentity) -> CallerSkills:
+    """The calling conversation's loadable skills; none when the call is not from one. Read by
+    the indexed caller lookup of each running turn, the grant compared in core."""
+    if (grant := auth.chat_session_id) is None:
+        return CallerSkills()
     for origin in await list_running_origins(runtime, auth):
-        async with runtime.session_factory() as session:
-            live = await get_live_thread_session(
-                session,
-                tenant_id=auth.tenant_id,
-                platform=origin.platform,
-                thread_id=origin.session_thread_id,
-                account_id=auth.account_id,
-            )
-        config = None if live is None else live.effective_config
-        if config is not None and config.chat_session_id == auth.chat_session_id:
-            return config.loadable_skills
-    return ()
+        found = await caller_loadable_skills(
+            runtime.session_factory,
+            tenant_id=auth.tenant_id,
+            account_id=auth.account_id,
+            chat_session_id=grant,
+            origin=origin,
+        )
+        if found is not None:
+            return found
+    return CallerSkills()
 
 
 def _scope(auth: AuthIdentity) -> Scope:
@@ -64,14 +66,15 @@ def _scope(auth: AuthIdentity) -> Scope:
 
 
 async def _skills(runtime: McpRuntime, auth: AuthIdentity) -> tuple[LoadableSkill, ...]:
-    held = await session_skills(runtime, auth)
+    held = (await session_skills(runtime, auth)).skills
     if not held:
         raise ToolError(_NONE)
     return await fetch_loadable_skills(runtime.client, _scope(auth), held)
 
 
-async def _find(runtime: McpRuntime, auth: AuthIdentity, name: str) -> LoadableSkill:
-    held = await session_skills(runtime, auth)
+async def _find(
+    runtime: McpRuntime, auth: AuthIdentity, name: str, held: tuple[tuple[str, str], ...]
+) -> LoadableSkill:
     if not held:
         raise ToolError(_NONE)
     by_id = next((skill for skill in held if skill[0] == name), None)
@@ -91,12 +94,15 @@ async def _find(runtime: McpRuntime, auth: AuthIdentity, name: str) -> LoadableS
     return matches[0]
 
 
-def files_download(runtime: McpRuntime, auth: AuthIdentity, skill: LoadableSkill) -> str:
+def files_download(
+    runtime: McpRuntime, auth: AuthIdentity, skill: LoadableSkill, *, downloads: bool
+) -> str:
     """How the agent puts all of `skill`'s files on its disk: a 15-minute link its sandbox
-    fetches from Daimon, and the one command that unpacks them. Mint it only after `_find`
-    showed the skill is the caller's own. The app root, not `public_url`, as for uploads."""
+    fetches from Daimon, and the one command that unpacks them, where its conversation can
+    run it (`CallerSkills.downloads`). Mint it only after `_find` showed the skill is the
+    caller's own. The app root, not `public_url`, as for uploads."""
     root, secret = runtime.settings.mcp.app_root_url, runtime.settings.mcp.jwt_secret
-    if root is None or secret is None:
+    if not downloads or root is None or secret is None:
         return _NO_DOWNLOAD
     token = mint_skill_files_token(
         secret.get_secret_value(), _scope(auth), skill, now=datetime.now(UTC)
@@ -144,7 +150,8 @@ def register_skill_loading_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
         disk. Follow what it says; load another of its files by `path`.
         """
         auth = await _auth(ctx)
-        skill = await _find(runtime, auth, name)
+        held = await session_skills(runtime, auth)
+        skill = await _find(runtime, auth, name, held.skills)
         try:
             files = await fetch_skill_files(runtime.client, _scope(auth), skill)
         except SkillUnreadable as exc:
@@ -164,5 +171,5 @@ def register_skill_loading_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             raise ToolError(f"`{path}` {_UNSERVABLE}. Its files:\n{listing}")
         head = f"Skill `{skill.name}`, version {skill.version}. Its files:\n{listing}"
         if len(files) > 1:
-            head += f"\n\n{files_download(runtime, auth, skill)}"
+            head += f"\n\n{files_download(runtime, auth, skill, downloads=held.downloads)}"
         return f"{head}\n\n{path}:\n{text}"

@@ -957,3 +957,39 @@ async def test_a_workflow_step_with_its_own_skill_binds_on_its_own_pin(
     serve_skill(switched_request[5], "skill_team", archive.getvalue(), version="7")
     skill = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_team", version="7")
     await step_binds_on_its_own_pin(request, skills=(skill,))
+
+
+@pytest.mark.parametrize(
+    "switched_request",
+    [
+        {
+            **PARAMS,
+            "mcp_servers": [
+                {"type": "url", "name": "daimon-mcp", "url": "https://mcp.invalid/mcp"}
+            ],
+            # Daimon's tools on by default: one picked by name could keep the loader out.
+            "tools": [
+                PARAMS["tools"][0],
+                {
+                    **PARAMS["tools"][1],
+                    "default_config": {
+                        "enabled": True,
+                        "permission_policy": {"type": "always_allow"},
+                    },
+                },
+            ],
+        }
+    ],
+    indirect=True,
+)
+async def test_dynamic_channel_skills_load_through_a_template_conversation(
+    template, switched_request, monkeypatch
+):
+    """OpenAI: the capture, plan, create, binding decision and the loader's read, on its own
+    path (`dynamic_channel_skills_load`)."""
+    from .test_gemini_template_mcp import _bound, dynamic_channel_skills_load
+
+    request, *_ = template
+    await dynamic_channel_skills_load(
+        request, switched_request[5], monkeypatch, lambda a, **k: _bound(request, a, **k)
+    )

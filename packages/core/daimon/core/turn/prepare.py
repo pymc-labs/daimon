@@ -358,7 +358,7 @@ async def _skill_names(
     return tuple(skill.name for skill in found)
 
 
-async def _loadable_notice(
+async def loadable_notice(
     deps: TurnDeps, admission: Admission, tenant_id: uuid.UUID, loadable: Sequence[MaSkill]
 ) -> str | None:
     """The block naming the skills a new session loads on demand; None when it has none."""
@@ -571,7 +571,7 @@ async def create_ma_session(
         admission.agent.skills, admission.channel_skills, admission.platform_skill_ids
     )
     try:
-        skill_notice = await _loadable_notice(deps, admission, tenant_id, loadable)
+        skill_notice = await loadable_notice(deps, admission, tenant_id, loadable)
         left_out = await _skill_names(deps, admission, tenant_id, over) if over else ()
         async with deps.sessionmaker() as session:
             personal_memory_store_id = await get_personal_memory_store_id(
