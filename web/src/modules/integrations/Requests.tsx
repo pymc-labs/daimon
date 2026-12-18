@@ -25,7 +25,7 @@ export function RequestActions({ r, className }: { r: ConnectionRequest; classNa
   )
   const send = (body: Decision) => decide.mutate(body)
   return (
-    <span className={cn("flex justify-end gap-1.5 max-sm:[&>*]:flex-1", className)}>
+    <span className={cn("flex justify-end gap-1.5 max-sm:grid max-sm:grid-cols-2 max-sm:[&>*]:w-auto", className)}>
       <Button variant="outline" size="sm" className="w-20" disabled={decide.isPending} onClick={() => send({ approve: false })}>Decline</Button>
       {r.first_share ? <ApproveFirst onApprove={(skills) => send({ approve: true, skills })} disabled={decide.isPending} /> : (
         <Button size="sm" className={APPROVE} disabled={decide.isPending} onClick={() => send({ approve: true })}>Approve</Button>
@@ -51,7 +51,7 @@ export function Requests() {
           {rows.map((r) => (
             <TableRow key={r.id} {...(r.connection ? rowProps(() => open(r.connection!.id)) : {})}>
               <TableCell>
-                <span className="flex flex-col items-start gap-1 sm:flex-row sm:items-center sm:gap-2"><span className="max-w-full truncate font-medium">{(r.connection ?? r.agent)?.name}</span><Pill>{REQUEST_KIND[r.kind]}</Pill></span>
+                <span className="flex flex-wrap items-center gap-x-2 gap-y-1"><span className="max-w-full truncate font-medium">{(r.connection ?? r.agent)?.name}</span><Pill>{REQUEST_KIND[r.kind]}</Pill></span>
                 {r.detail.split("\n").map((line) => <span key={line} className="block max-w-xl text-xs break-words whitespace-normal text-muted-foreground">{line}</span>)}
                 <div className="mt-2 sm:hidden" onClick={(e) => e.stopPropagation()}><RequestActions r={r} /></div>
               </TableCell>
