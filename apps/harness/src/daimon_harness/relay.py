@@ -330,6 +330,9 @@ class Reply:
             else upstream.headers.get("content-type", "application/json")
         )
         self.meter = meter(style)
+        # A gateway that records generations names this one before the body: a request cut
+        # before its first byte still has it, and a messages body names the upstream message.
+        self.generation_id = text(upstream.headers.get("x-generation-id"))
 
     async def chunks(self) -> AsyncIterator[bytes]:
         if self.refused:
@@ -351,7 +354,12 @@ class Reply:
                 self.meter.feed(event)
 
     def usage(self) -> Usage | None:
-        return REFUSED if self.refused else self.meter.result()
+        if self.refused:
+            return REFUSED
+        usage = self.meter.result()
+        if usage is None or self.generation_id is None:
+            return usage
+        return replace(usage, generation_id=self.generation_id)
 
 
 async def settle(write: Awaitable[None]) -> None:
@@ -504,7 +512,7 @@ async def forward(
     and `web_search` add the provider's extras to the body (see `with_extras`); a
     refused option raises before anything is recorded. On exit exactly one usage
     outcome is emitted; `usage_unavailable` starts a lookup when the provider has one and
-    the stream named its generation. Transport failures raise `HarnessError` with a fixed
+    the gateway named its generation. Transport failures raise `HarnessError` with a fixed
     message, so no URL or upstream text travels on.
     """
     body = with_extras(provider, body, routing, web_search)
@@ -542,7 +550,9 @@ async def forward(
                     )
                 )
             finally:
-                generation_id = reply.meter.generation_id if reply is not None else None
+                generation_id = (
+                    reply.generation_id or reply.meter.generation_id if reply is not None else None
+                )
                 if provider.usage_lookup is not None and generation_id is not None:
                     # Its own task: a stop does not wait for the lookup, nor cancel it.
                     task = asyncio.create_task(

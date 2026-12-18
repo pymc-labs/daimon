@@ -7,6 +7,7 @@ import json
 from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict, dataclass, replace
 from decimal import Decimal
+from pathlib import Path
 
 import httpx
 import pytest
@@ -672,6 +673,45 @@ async def test_a_record_still_being_filled_in_is_asked_again(
     found = await relay_module.look_up(gateway, {}, "gen-1")
     assert found is not None and found.output_tokens == 11
     assert len(asks) == 3
+
+
+GATEWAY_MESSAGES = (Path(__file__).parent / "fixtures" / "gateway_messages.sse").read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("style", "answer"), [("messages", GATEWAY_MESSAGES), ("chat_completions", b"")]
+)
+async def test_the_gateway_header_names_the_generation(
+    monkeypatch: pytest.MonkeyPatch, style: ApiStyle, answer: bytes
+) -> None:
+    """A gateway's messages body names the upstream message, and a request cut before its first
+    byte names nothing: the response header names the generation the gateway records."""
+    asks: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            asks.append(request)
+            return httpx.Response(200, json={"data": RECORD})
+        headers = {"content-type": "text/event-stream", "x-generation-id": "gen-h"}
+        return httpx.Response(200, content=answer, headers=headers)
+
+    monkeypatch.setattr(relay_module, "upstream_transport", lambda: httpx.MockTransport(upstream))
+    monkeypatch.setattr(relay_module, "LOOKUP_DELAYS_S", (0,))
+    events: list[tuple[str, dict[str, JsonValue]]] = []
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        events.append((kind, data))
+
+    gateway = replace(provider(style), usage_lookup="generation")
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client,
+        forward(client, gateway, {}, "fake/m", b"{}", emit) as reply,
+    ):
+        assert b"".join([chunk async for chunk in reply.chunks()]) == answer
+    await asyncio.gather(*relay_module.lookups)
+    usages = [data for kind, data in events if kind == "usage"]
+    assert [u["generation_id"] for u in usages] == ["gen-h"]
+    assert [r.url.params["id"] for r in asks] == ([] if answer else ["gen-h"])
 
 
 NAMES = st.sampled_from(
