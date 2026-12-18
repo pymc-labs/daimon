@@ -89,31 +89,43 @@ def missing_skills_notice(names: Sequence[str]) -> str:
     )
 
 
-_NOTICE_BYTES = 1800
-"""Under the notice store's text key; past it the notice drops descriptions, then names."""
-
-
-_LOADABLE_HEAD = (
-    "This conversation loads these skills only when needed, instead of having them "
-    "attached. Before a task one of them fits, load it with the `load_skill` tool "
-    "(find it with `search_tools`) and follow it: "
+SKILLS_NOTICE_BYTES = 6000
+"""Bound on the skills block in a new conversation's first message: past it, entries lose
+their description one at a time from the last, then the block gives only their count."""
+_ABOUT_CHARS = 120
+_SKILLS_OPEN, _SKILLS_CLOSE = "<daimon_skills>", "</daimon_skills>"
+_SKILLS_HEAD = (
+    "From Daimon: this conversation loads these skills only when needed, instead of having "
+    "them attached. Before a task one of them fits, load it with the `load_skill` tool "
+    "(find it with `search_tools`) and follow it. `list_loadable_skills` lists them again "
+    "and searches them by words."
 )
 
 
-def loadable_skills_notice(skills: Sequence[tuple[str, str]]) -> str:
-    """The skills (name, description) this conversation loads instead of having attached."""
-    head = _LOADABLE_HEAD
-    tail = ". `list_loadable_skills` lists them again."
+def _about(description: str) -> str:
+    flat = " ".join(description.split())
+    return escape(flat if len(flat) <= _ABOUT_CHARS else flat[: _ABOUT_CHARS - 1] + "\u2026")
 
-    def entry(name: str, description: str, described: bool) -> str:
-        about = escape(" ".join(description.split())[:160]) if described else ""
-        return f"`{_server(name)}`" + (f" ({about})" if about else "")
 
-    for described in (True, False):
-        text = head + "; ".join(entry(*skill, described) for skill in skills) + tail
-        if len(text.encode()) <= _NOTICE_BYTES:
-            return text
-    return f"{head}{len(skills)} skills, listed by `list_loadable_skills`."
+def loadable_skills_notice(skills: Sequence[tuple[str, str]] | int) -> str:
+    """The block naming the skills (name, description) this conversation loads instead of
+    having attached, for the front of its first message; a count when they can't be named."""
+    if isinstance(skills, int):
+        lines = [f"- {skills} skills, listed by `list_loadable_skills`."]
+    else:
+        names = [f"- `{_server(name)}`" for name, _ in skills]
+        abouts = [f": {_about(about)}" if about.strip() else "" for _, about in skills]
+        fixed = len(f"{_SKILLS_OPEN}\n{_SKILLS_HEAD}\n{_SKILLS_CLOSE}".encode())
+        size = fixed + sum(len(f"{n}{a}\n".encode()) for n, a in zip(names, abouts, strict=True))
+        for index in reversed(range(len(abouts))):
+            if size <= SKILLS_NOTICE_BYTES:
+                break
+            size -= len(abouts[index].encode())
+            abouts[index] = ""
+        if size > SKILLS_NOTICE_BYTES:
+            return loadable_skills_notice(len(skills))
+        lines = [name + about for name, about in zip(names, abouts, strict=True)]
+    return "\n".join((_SKILLS_OPEN, _SKILLS_HEAD, *lines, _SKILLS_CLOSE))
 
 
 def render_agent_notices(notices: Sequence[str]) -> str:
@@ -131,8 +143,7 @@ def render_agent_notices(notices: Sequence[str]) -> str:
 
 
 def without_skill_notice(prefix: str) -> str:
-    """`prefix` without its rendered `loadable_skills_notice` block: a replaced session's,
-    which its replacement's own notice supersedes."""
-    start, head, end = render_agent_notices([_LOADABLE_HEAD]).partition(_LOADABLE_HEAD)
-    block = re.compile(re.escape(start + head) + r"[^\n]*" + re.escape(end))
+    """`prefix` without its `loadable_skills_notice` block: a replaced session's, which its
+    replacement's own notice supersedes."""
+    block = re.compile(re.escape(_SKILLS_OPEN) + r"\n.*\n" + re.escape(_SKILLS_CLOSE), re.S)
     return "\n\n".join(part for part in prefix.split("\n\n") if not block.fullmatch(part))

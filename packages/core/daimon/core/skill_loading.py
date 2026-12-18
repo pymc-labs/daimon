@@ -9,6 +9,8 @@ them through Daimon's loader tools (`SKILL_LOADER_TOOLS`). Built-in skills alway
 from __future__ import annotations
 
 import asyncio
+import re
+from collections import OrderedDict
 from collections.abc import Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, replace
@@ -16,30 +18,32 @@ from typing import TYPE_CHECKING, Final
 
 import anthropic
 import structlog
+from daimon.core.features.registry import DYNAMIC
 from daimon.core.mux_compat import download_skill_version, list_skill_versions
 from daimon.core.skills.ingest import SkillIngestError, retained_archive_files
 from daimon.core.stores.agent_daimon_tools import enabled_daimon_tools
 from daimon.core.tool_safety import DAIMON_SERVER_NAME
-from mux.contracts.errors import ScopeViolation
-from mux.errors import ProviderError
+from mux.contracts.ids import Scope, SkillRef
+from mux.errors import MuxError
 
 if TYPE_CHECKING:
     import uuid
 
     from anthropic import AsyncAnthropic
     from anthropic.types.beta import BetaManagedAgentsAgent
-    from anthropic.types.beta.skills import VersionListResponse
     from daimon.core.config import McpSettings
     from daimon.core.features.model_input import SessionToolset
     from daimon.core.features.session_identity import SessionIdentity
     from daimon.core.turn.admission import Admission
-    from mux.contracts.ids import Scope
 
 log = structlog.get_logger(__name__)
 
 SKILL_LOADER_TOOLS: Final = frozenset({"list_loadable_skills", "load_skill"})
 _LANES: Final = 4  # skill reads in flight at once
-_UNREADABLE = (anthropic.APIError, ProviderError, ScopeViolation, SkillIngestError)
+NOTICE_WAIT_S: Final = 3.0
+"""How long a new conversation's first reply waits to describe its skills; past it the
+notice gives their count (`loadable_skills_notice`)."""
+_UNREADABLE = (anthropic.APIError, MuxError, SkillIngestError)
 
 
 class SkillUnreadable(Exception):
@@ -82,7 +86,11 @@ def loader_reaches(
 
 
 def session_identity(admission: Admission, mcp: McpSettings | None) -> SessionIdentity:
-    """What a chat session created now for `admission` is built with, the loader included."""
+    """What a chat session created now for `admission` is built with, the loader included.
+    With nothing Dynamic the loader is not looked for: `loader_reaches` reads every tool."""
+    identity = admission.identity
+    if not identity.dynamic_skills and DYNAMIC not in identity.values.values():
+        return identity
     account = None if admission.shared_owner is not None else admission.account_id
     reaches = loader_reaches(
         admission.agent,
@@ -91,7 +99,13 @@ def session_identity(admission: Admission, mcp: McpSettings | None) -> SessionId
         toolset=admission.toolset,
         rule_tools=admission.daimon_rule_tools,
     )
-    return replace(admission.identity, loads_skills=reaches)
+    return replace(identity, loads_skills=reaches)
+
+
+_DESCRIBED: OrderedDict[tuple[Scope, str, str], LoadableSkill] = OrderedDict()
+"""Each skill version's name and description, as its caller's scope read them. A version
+never changes, so an entry never goes stale; the oldest goes past `_DESCRIBED_MAX`."""
+_DESCRIBED_MAX: Final = 4096
 
 
 async def fetch_loadable_skill(
@@ -99,26 +113,29 @@ async def fetch_loadable_skill(
 ) -> LoadableSkill:
     """Name, description and concrete version of one skill; raises `SkillUnreadable`.
 
-    A pinned version is read until it is found; `latest` is the newest of the first page,
-    as the agent editor reads it (`agent_skill_files.concrete_version`)."""
-    from daimon.core.agent_skill_files import version_order  # it imports the agent editor
+    `latest` is the skill's current version (`latest_version`, remembered for a while);
+    a version once described is kept (`_DESCRIBED`), so a warm process asks nothing."""
+    from daimon.core.turn.session_skills import latest_version  # it imports the turn
 
-    latest = version == "latest"
-    held: list[VersionListResponse] = []
     try:
-        rows = list_skill_versions(client, skill_id, limit=100 if latest else None, scope=scope)
+        if version == "latest":
+            ref = SkillRef(id=skill_id, source="custom", version="latest")
+            version = await latest_version(client, scope, ref)
+        key = (scope, skill_id, version)
+        if (found := _DESCRIBED.get(key)) is not None:
+            return found
+        rows = list_skill_versions(client, skill_id, scope=scope)
         async with aclosing(rows):
-            async for row in rows:
-                if latest or row.version == version:
-                    held.append(row)
-                if held and not latest:
-                    break
-    except _UNREADABLE as exc:
+            row = await anext((row async for row in rows if row.version == version), None)
+    except (*_UNREADABLE, ValueError) as exc:
         raise SkillUnreadable(skill_id) from exc
-    if not held:
+    if row is None:
         raise SkillUnreadable(skill_id)
-    row = max(held, key=lambda r: version_order(r.version))
-    return LoadableSkill(skill_id, row.version, row.name, row.description)
+    found = LoadableSkill(skill_id, row.version, row.name, row.description)
+    _DESCRIBED[key] = found
+    if len(_DESCRIBED) > _DESCRIBED_MAX:
+        _DESCRIBED.popitem(last=False)
+    return found
 
 
 async def fetch_loadable_skills(
@@ -137,6 +154,37 @@ async def fetch_loadable_skills(
             return LoadableSkill(skill_id, version, skill_id, "")
 
     return tuple(await asyncio.gather(*(one(*skill) for skill in skills)))
+
+
+async def fetch_loadable_skills_within(
+    client: AsyncAnthropic,
+    scope: Scope,
+    skills: Sequence[tuple[str, str]],
+    wait_s: float = NOTICE_WAIT_S,
+) -> tuple[LoadableSkill, ...] | None:
+    """`fetch_loadable_skills`, or None past `wait_s`: a new conversation's first reply
+    never waits longer than that to name its skills."""
+    try:
+        return await asyncio.wait_for(fetch_loadable_skills(client, scope, skills), wait_s)
+    except TimeoutError:
+        log.warning("skill_loading.describe_timed_out", skills=len(skills), wait_s=wait_s)
+        return None
+
+
+def search_loadable_skills(
+    skills: Sequence[LoadableSkill], query: str
+) -> tuple[LoadableSkill, ...]:
+    """The skills whose name or description holds a word of `query`, most words first
+    (a word in the name counts twice), else in their order. Pure."""
+    words = set(re.findall(r"\w+", query.lower()))
+
+    def score(skill: LoadableSkill) -> int:
+        name, about = skill.name.lower(), skill.description.lower()
+        return sum(2 * (word in name) + (word in about) for word in words)
+
+    scored = [(score(skill), skill) for skill in skills]
+    ranked = sorted(scored, key=lambda pair: -pair[0])
+    return tuple(skill for points, skill in ranked if points)
 
 
 async def fetch_skill_files(

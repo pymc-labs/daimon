@@ -77,7 +77,7 @@ from daimon.core.shared_threads import (
     record_shared_binding,
     resolve_shared_thread,
 )
-from daimon.core.skill_loading import fetch_loadable_skills, session_identity
+from daimon.core.skill_loading import fetch_loadable_skills_within, session_identity
 from daimon.core.skills.unresolved import SkillUnavailable
 from daimon.core.stores import mux_state
 from daimon.core.stores.access_policy import load_access_policy
@@ -91,7 +91,7 @@ from daimon.core.stores.thread_sessions import (
     record_session_seals,
 )
 from daimon.core.turn.admission import Admission, reauthorize, restrict_inherited_memory
-from daimon.core.turn.agent_notices import loadable_skills_notice, render_agent_notices
+from daimon.core.turn.agent_notices import loadable_skills_notice
 from daimon.core.turn.ceiling import ceiling_error, remaining_s, turn_deadline
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
@@ -338,7 +338,7 @@ class CreatedSession:
     # The id its mapping row is written under, chosen before the session exists
     # so the session's signed-identity relay credential can name it.
     mapping_id: uuid.UUID = field(default_factory=uuid.uuid4)
-    # The `<daimon_notices>` block naming the skills it loads instead, for its first send.
+    # The block naming the skills it loads instead (`loadable_skills_notice`), for its first send.
     skill_notice: str | None = None
 
 
@@ -349,9 +349,11 @@ async def _loadable_notice(
     if not loadable:
         return None
     scope = resource_scope(tenant_id=str(tenant_id), account_id=str(admission.account_id))
-    found = await fetch_loadable_skills(deps.anthropic, scope, skill_versions(loadable))
-    notice = loadable_skills_notice([(skill.name, skill.description) for skill in found])
-    return render_agent_notices([notice])
+    held = skill_versions(loadable)
+    found = await fetch_loadable_skills_within(deps.anthropic, scope, held)
+    if found is None:
+        return loadable_skills_notice(len(held))
+    return loadable_skills_notice([(skill.name, skill.description) for skill in found])
 
 
 async def create_ma_session(

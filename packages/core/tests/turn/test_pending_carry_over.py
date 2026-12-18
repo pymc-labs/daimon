@@ -19,7 +19,7 @@ from daimon.core.stores.pending_carry_overs import (
     record_pending_carry_over,
 )
 from daimon.core.turn import run as run_module
-from daimon.core.turn.agent_notices import loadable_skills_notice, render_agent_notices
+from daimon.core.turn.agent_notices import loadable_skills_notice
 from daimon.core.turn.driver import SEND_ATTEMPTED, SEND_CLAIM
 from daimon.core.turn.prepare import CONTINUED, ContinuityOutcome
 from daimon.core.turn.state import TurnState
@@ -245,7 +245,7 @@ async def test_an_unsent_new_session_replaced_hands_on_one_skill_notice(
         tenant = await make_tenant(db)
         account = await make_account(db, tenant=tenant)
     common: dict[str, Any] = {"tenant_id": tenant.id, "account_id": account.id, "origin": "chat"}
-    old, new = (render_agent_notices([loadable_skills_notice([(n, "")])]) for n in ("a", "b"))
+    old, new = (loadable_skills_notice([(n, "")]) for n in ("a", "b"))
     loads = SessionSnapshot.model_validate(
         {**_SNAPSHOT, "loadable_skills": [["skill_a", "latest"]]}
     )
