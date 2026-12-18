@@ -73,10 +73,10 @@ the skills' names and loads one only when a task needs it. Built-in skills stay 
 and a capability keeps its tools. Moving a capability between On and Dynamic reaches
 running conversations; the skill features wait for a new one.
 
-Loading a skill with other files gives a command that saves them to disk, except on Gemini
-and in an OpenAI sandbox that can't reach Daimon. If the command fails, the agent works from
-the skill's text and loads its other files one at a time. Binary files and files over
-200,000 bytes load only through the command.
+Loading a skill with other files gives a command that saves them to disk. A Gemini or
+OpenAI agent gets it only in a sandbox Daimon set up whose network reaches Daimon. If the
+command fails, the agent works from the skill's text and loads its other files one at a
+time. Binary files and files over 200,000 bytes load only through the command.
 
 Claude agents load every kind. Gemini and OpenAI agents load their own and channel skills;
 platform skills are Claude's only, and a capability's Dynamic runs as On. A conversation
