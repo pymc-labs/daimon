@@ -82,6 +82,27 @@ async def check_preconditions(
         )
 
 
+async def configured_names(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    agent_flag: str | None,
+    default: DeploymentDefault,
+) -> tuple[str, str | None]:
+    """The agent name (the flag, else the configured one) and the configured environment name."""
+    context = ScopeContext(account_id=account_id, tenant_id=tenant_id)
+    async with session_factory() as session:
+        resolved = await resolve(session, context=context, default=default)
+    agent_name = agent_flag or resolved.agent_name
+    if agent_name is None:
+        raise SessionBootstrapError(
+            "no_default_agent",
+            "no default agent configured. run: daimon defaults apply, or pass --agent NAME",
+        )
+    return agent_name, resolved.environment_name
+
+
 async def resolve_agent_and_environment(
     session_factory: async_sessionmaker[AsyncSession],
     anthropic: AsyncAnthropic,
@@ -98,18 +119,14 @@ async def resolve_agent_and_environment(
     full SDK objects (downstream callers consume BetaManagedAgentsAgent /
     BetaEnvironment fields beyond .id). MAResolverMissError is mapped to the
     existing SessionBootstrapError taxonomy so caller UX is unchanged."""
-    context = ScopeContext(account_id=account_id, tenant_id=tenant_id)
-    async with session_factory() as session:
-        resolved = await resolve(session, context=context, default=default)
-
-    agent_name = agent_flag or resolved.agent_name
-    env_name = environment_flag or resolved.environment_name
-
-    if agent_name is None:
-        raise SessionBootstrapError(
-            "no_default_agent",
-            "no default agent configured. run: daimon defaults apply, or pass --agent NAME",
-        )
+    agent_name, configured_env = await configured_names(
+        session_factory,
+        tenant_id=tenant_id,
+        account_id=account_id,
+        agent_flag=agent_flag,
+        default=default,
+    )
+    env_name = environment_flag or configured_env
     if env_name is None:
         raise SessionBootstrapError(
             "no_default_environment",

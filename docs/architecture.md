@@ -273,24 +273,23 @@ only if it could read it.
 
 ## Entry points that are not a chat message
 
-These paths skip `admit()` and `bind_session()` but reuse the same session
-creation and driver.
+These paths skip `admit()` and `bind_session()` but reuse session creation
+and the driver.
 
 - **Scheduled routines** run through `core/headless_runner.py` under the same
-  ceiling. The scheduler runs the balance, allowance and channel budget gates itself
+  ceiling. The scheduler runs the balance, allowance and channel budget gates
   before each fire. An owner-DM routine instead runs as a live DM turn. See
   [routines](routines.md).
 - **MCP agent-chat tools** drive a session directly. They re-run the balance
-  and allowance gates. Other providers run `admit()` unattended instead
-  (`core/agent_chat_turns.py`).
-- **`daimon run`** is a single-turn subprocess entry that calls the driver
-  directly, billing-exempt.
+  and allowance gates. Other providers run `admit()` unattended instead.
+- **`daimon run`** is a billing-exempt single-turn entry. It calls the driver
+  directly, or runs the `chat_` conversation `sessions create` opened.
 - **Wakes** run a turn in an existing thread with nobody mentioning the bot:
   a handoff's first turn, work unblocked by a private form, a timer, a
   finished [long job](long-jobs.md) or a [watch](watches.md) report. Each chat
   adapter polls for due wakes and dispatches them through the three stages,
-  so every gate applies. A wake interrupted mid-run is never run twice.
-- **Watch polls** run in the `watch-executor` service and start no turn.
+  so every gate applies. An interrupted wake never reruns.
+- **Watch polls** run in `watch-executor` and start no turn.
 - **The [away reaction](away.md)** is a Discord listener that starts no turn.
 
 Every entry point but a person's own message runs
