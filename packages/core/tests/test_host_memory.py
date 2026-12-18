@@ -6,6 +6,7 @@ import uuid
 
 import pytest
 from anthropic import AsyncAnthropic
+from daimon.core._models import ErasedAccount
 from daimon.core.anthropic_guard import (
     ANTHROPIC_UNCONFIGURED_PLACEHOLDER,
     anthropic_disabled,
@@ -30,6 +31,7 @@ from daimon.core.stores.agent_memory_stores import (
 from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, personal_scope
 from daimon.core.turn_hold import TurnHold
 from daimon.testing.factories import make_tenant
+from mux.errors import ScopeViolation
 from mux.testing.drivers.anthropic.ma import (
     FakeMemoryStoreState,
     build_fake_anthropic,
@@ -290,3 +292,24 @@ async def test_a_vanished_memory_reads_as_gone_not_empty(
     [record] = await store.records()
     assert await store.delete(record)
     assert await store.read(record) is None, "a deleted memory is gone, not empty"
+
+
+async def test_a_personal_store_is_never_made_for_an_erased_person(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await make_tenant(db_session)
+    account_id = uuid.uuid4()
+    db_session.add(ErasedAccount(account_id=account_id))
+    await db_session.commit()
+    place = _place(tenant.id, daimon_memory=True, account_id=account_id)
+    with pytest.raises(ScopeViolation, match="erased"):
+        await HostMemory(None, db_session_factory, place, "personal").create("/a.md", "x")
+    assert (
+        await selfhosted_store(
+            db_session_factory,
+            tenant_id=tenant.id,
+            agent_id=place.agent_id,
+            scope=personal_scope(account_id),
+        )
+        is None
+    ), "no store outlives the erasure"

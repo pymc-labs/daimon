@@ -13,6 +13,7 @@ import uuid
 from typing import Final
 
 from daimon.core._models import SelfHostedMemory, SelfHostedMemoryStore
+from daimon.core.stores import mux_erasure
 from sqlalchemy import ColumnElement, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -64,7 +65,13 @@ async def ensure_store(
     scope: str,
     account_id: uuid.UUID | None = None,
 ) -> uuid.UUID:
-    """The live store at `scope`, created on first use; concurrent callers get the same one."""
+    """The live store at `scope`, created on first use; concurrent callers get the same one.
+
+    A personal store (`account_id`) is fenced: refused for an erased person, and an erasure
+    waits until this transaction commits, so it never outlives the erasure.
+    """
+    if account_id is not None:
+        await mux_erasure.fence_writers(session, str(account_id))
     await session.execute(
         pg_insert(SelfHostedMemoryStore)
         .values(tenant_id=tenant_id, agent_id=agent_id, scope=scope, account_id=account_id)

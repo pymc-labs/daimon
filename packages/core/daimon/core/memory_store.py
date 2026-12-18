@@ -23,7 +23,7 @@ from daimon.core.mux_compat import (
     read_memory,
     update_memory,
 )
-from daimon.core.stores import selfhosted_memory
+from daimon.core.stores import mux_erasure, selfhosted_memory
 from mux.contracts.ids import Scope
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -143,7 +143,8 @@ class AnthropicMemoryStore:
 class SelfHostedMemoryStore:
     """A Daimon-owned memory store (`stores.selfhosted_memory`); never calls Anthropic.
 
-    A write is refused past the store's caps.
+    A write is refused past the store's caps, and for a personal store (`account_id`) once
+    its person is erased; it holds off an erasure until it commits.
     """
 
     def __init__(
@@ -151,13 +152,17 @@ class SelfHostedMemoryStore:
         session_factory: async_sessionmaker[AsyncSession],
         tenant_id: uuid.UUID,
         store_id: uuid.UUID,
+        account_id: uuid.UUID | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._tenant_id = tenant_id
         self._store_id = store_id
+        self._account_id = account_id
         self.id = str(store_id)
 
     async def _room(self, session: AsyncSession, content: str, replacing: str | None) -> None:
+        if self._account_id is not None:
+            await mux_erasure.fence_writers(session, str(self._account_id))
         await selfhosted_memory.check_room(
             session,
             tenant_id=self._tenant_id,
@@ -225,7 +230,10 @@ async def selfhosted_store(
     create: bool = False,
     account_id: uuid.UUID | None = None,
 ) -> SelfHostedMemoryStore | None:
-    """The agent's live Daimon store at `scope`; with `create`, made on first use."""
+    """The agent's live Daimon store at `scope`; with `create`, made on first use.
+
+    `account_id` names a personal store's person: its writes are fenced against erasure.
+    """
     async with session_factory() as session, session.begin():
         store_id = (
             await selfhosted_memory.ensure_store(
@@ -236,4 +244,6 @@ async def selfhosted_store(
                 session, tenant_id=tenant_id, agent_id=agent_id, scope=scope
             )
         )
-    return None if store_id is None else SelfHostedMemoryStore(session_factory, tenant_id, store_id)
+    if store_id is None:
+        return None
+    return SelfHostedMemoryStore(session_factory, tenant_id, store_id, account_id)
