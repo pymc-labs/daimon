@@ -795,6 +795,7 @@ def main() -> None:
         HOME / "models-cache.json",
         httpx.AsyncClient(timeout=MODELS_TIMEOUT_S),
         environ=keys,
+        ttl_s=float(environ.get("HARNESS_MODELS_TTL_S", "3600")),
     )
     headers = provider_auth(registry, keys)
     completions = Completions(
