@@ -1489,11 +1489,12 @@ async def run_prepared_turn(
     # Only this turn may open its reply; a turn it starts sees none.
     steering_token = steering.current.set(reply)
     try:
-        # Videos ride as native blocks only where the profile watches them; elsewhere the
-        # link already in the message is all the agent gets (`daimon.core.media.video`).
-        # Read inside the `try`, so a cancelled or stalled read still runs the cleanup.
+        # Videos ride as native blocks only where the profile and the admitted model watch
+        # them; elsewhere the link already in the message is all the agent gets
+        # (`daimon.core.media.video`). Read inside the `try`, so a cancelled or stalled read
+        # still runs the cleanup.
         user_message, media = await with_native_videos(
-            profile, user_message, image_blocks, video_attachments
+            profile, user_message, image_blocks, video_attachments, prepared.model_input
         )
         # A self-hosted agent gets files as bytes for its workspace: those that came with the
         # message, and a moved conversation's own (`daimon.core.media.files`).

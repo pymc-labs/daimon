@@ -755,6 +755,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         session_ref=ref,
         runtime=runtime,
         continuity=continuity,
+        model_input=request.selfhosted.model.input if request.selfhosted is not None else None,
         _scope=scope if shared is not None else None,
     )
 

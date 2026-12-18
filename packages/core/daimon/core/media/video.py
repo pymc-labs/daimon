@@ -1,10 +1,11 @@
 """Native video input: which clips a turn may carry as video blocks, and the blocks.
 
-Only a profile that declares `video_input` (Gemini) takes a video block; every other
-backend keeps the file's download link, which the turn text carries anyway. Adapters
-and `ask_helper` hand candidates in as `VideoAttachment`s with a lazy `read`, and
-`native_video_blocks` is the one rule that decides: profile, media type (from the
-bytes), and a per-turn byte cap, since inline base64 rides one request.
+Only a profile that declares `video_input` (Gemini, and a self-hosted model that lists video)
+takes a video block; every other backend keeps the file's download link, which the turn text
+carries anyway. Adapters and `ask_helper` hand candidates in as `VideoAttachment`s with a lazy
+`read`, and `native_video_blocks` is the one rule that decides: profile, the admitted model's
+inputs where the backend lists them, media type (from the bytes), and a per-turn byte cap,
+since inline base64 rides one request.
 """
 
 from __future__ import annotations
@@ -103,9 +104,12 @@ def build_video_block(data: bytes, media_type: VideoMediaType) -> VideoBlockPara
     )
 
 
-def takes_video(profile: str) -> bool:
-    """Whether a turn on `profile` can carry native video blocks."""
-    return get_profile(profile).support_for("video_input") in SUPPORTED
+def takes_video(profile: str, model_input: frozenset[str] | None = None) -> bool:
+    """Whether a turn on `profile` can carry native video blocks; with `model_input`, the
+    admitted model's input kinds where its backend lists them, only if they hold video."""
+    return get_profile(profile).support_for("video_input") in SUPPORTED and (
+        model_input is None or "video" in model_input
+    )
 
 
 @dataclass(frozen=True)
@@ -121,14 +125,18 @@ class NativeVideos:
         return f"[attachment] {listed} also attached as video you can watch directly."
 
 
-async def native_video_blocks(profile: str, videos: Sequence[VideoAttachment]) -> NativeVideos:
+async def native_video_blocks(
+    profile: str,
+    videos: Sequence[VideoAttachment],
+    model_input: frozenset[str] | None = None,
+) -> NativeVideos:
     """The clips a turn on `profile` carries natively, in order, within the caps.
 
     A clip that is too big, unreadable or not a recognised video is skipped: its link
-    stays in the turn text, so nothing is lost. No profile without `video_input` reads
+    stays in the turn text, so nothing is lost. No turn that `takes_video` refuses reads
     any bytes.
     """
-    if not videos or not takes_video(profile):
+    if not videos or not takes_video(profile, model_input):
         return NativeVideos()
     blocks: list[VideoBlockParam] = []
     names: list[str] = []
@@ -161,9 +169,11 @@ async def with_native_videos(
     user_message: str,
     image_blocks: Sequence[BetaManagedAgentsImageBlockParam] | None,
     videos: Sequence[VideoAttachment],
+    model_input: frozenset[str] | None = None,
 ) -> tuple[str, list[MediaBlockParam]]:
-    """A turn's message and media blocks once its videos are resolved for `profile`:
-    the images as given, then each inlined clip, with a line naming what it can watch."""
-    native = await native_video_blocks(profile, videos)
+    """A turn's message and media blocks once its videos are resolved for `profile` (and the
+    admitted model's `model_input`): the images as given, then each inlined clip, with a line
+    naming what it can watch."""
+    native = await native_video_blocks(profile, videos, model_input)
     media: list[MediaBlockParam] = [*(image_blocks or []), *native.blocks]
     return (f"{user_message}\n\n{native.note()}" if native.blocks else user_message), media

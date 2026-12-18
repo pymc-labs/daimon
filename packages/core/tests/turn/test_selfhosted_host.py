@@ -2375,6 +2375,66 @@ async def test_files_and_the_keys_file_reach_the_harness_and_nothing_else(compos
 
 
 @pytest.mark.parametrize("composed", ["memory"], indirect=True)
+@pytest.mark.parametrize("watches", [True, False], ids=["video-model", "text-model"])
+async def test_a_shared_video_is_watched_only_by_a_model_that_lists_video(composed, watches):
+    """The admitted model's inputs decide: a video model gets the clip to watch with its
+    message and the note; any other keeps the saved file only, with no bytes read for it."""
+    from types import SimpleNamespace
+
+    from daimon.core.media.files import WorkspaceFile, kept
+    from daimon.core.media.video import VideoAttachment
+    from daimon.core.turn.outcomes import drain_outcomes
+
+    request, wire, _, _ = composed
+    wire.capabilities += ["file_parts"]
+    inputs = frozenset({"text", "video"} if watches else {"text"})
+    request = replace(request, selfhosted=SimpleNamespace(model=SimpleNamespace(input=inputs)))
+    clip = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16
+    reads: list[str] = []
+
+    async def read():
+        reads.append("clip.mp4")
+        return clip
+
+    prepared = await prepare_selfhosted(request)
+    assert prepared.model_input == inputs, "the prepared turn carries the admitted inputs"
+
+    async def reseed():
+        return "question"
+
+    outcome = await run_prepared_turn(
+        request.deps,
+        prepared,
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        external_user_id="caller",
+        user_message="what happens here?",
+        video_attachments=[VideoAttachment("clip.mp4", len(clip), read, "video/mp4")],
+        workspace_files=[WorkspaceFile("clip.mp4", len(clip), kept(clip), "video/mp4")],
+        lifecycle=RecordingLifecycle(),
+        cancel=asyncio.Event(),
+        reseed_user_message=reseed,
+        recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+        render_interval_s=0.01,
+        operation_key="video-" + str(watches),
+    )
+    await drain_outcomes()
+    assert outcome.state.error is None, outcome.state.error
+    [body] = wire.turns.values()
+    files = [part for part in body["input"] if part["type"] == "file"]
+    text = " ".join(part["text"] for part in body["input"] if part["type"] == "text")
+    saved = {"type": "file", "media_type": "video/mp4", "filename": "clip.mp4"}
+    if watches:
+        assert [part.get("watch", False) for part in files] == [True, False], files
+        assert files[1].items() >= saved.items(), "the person's file is saved as before"
+        assert "`clip.mp4` also attached as video you can watch directly" in text
+    else:
+        assert [part.items() >= saved.items() for part in files] == [True], files
+        assert "watch directly" not in text and reads == [], "no clip bytes read for it"
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
 async def test_a_turn_without_files_or_keys_sends_neither(composed):
     from daimon.core.turn.outcomes import drain_outcomes
 

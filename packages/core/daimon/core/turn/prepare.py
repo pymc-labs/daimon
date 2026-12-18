@@ -229,6 +229,8 @@ class PreparedTurn:
     native_chat_session_id: str | None = field(default=None, kw_only=True)
     # The keys file a provider session holds (`provider_env`); Claude's is on its snapshot.
     env_sha256: str | None = field(default=None, kw_only=True)
+    # The admitted model's input kinds, where the backend lists them (self-hosted).
+    model_input: frozenset[str] | None = field(default=None, kw_only=True)
     _scope: Scope | None = field(default=None, kw_only=True, compare=False, repr=False)
     _native_spec: AgentSpec | None = field(default=None, kw_only=True, compare=False, repr=False)
     # The provider created this turn's session without the agent's built-in tools.

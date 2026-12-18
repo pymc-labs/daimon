@@ -49,6 +49,7 @@ from mux.contracts.events import (
     StatusRunningPayload,
     TextPart,
     TurnEndedPayload,
+    VideoPart,
 )
 from mux.contracts.ids import PageRequest, ResourceRef, Scope
 from mux.contracts.ports import ManagedAgents
@@ -124,18 +125,19 @@ def _inputs(
             raw = event.get("content")
             if not isinstance(raw, list) or not raw:
                 raise UnsupportedCapability(("host_input_content",), profile)
-            parts: list[TextPart | ImagePart | NativePart] = []
+            parts: list[TextPart | ImagePart | VideoPart | NativePart] = []
             for part in raw:
                 if not isinstance(part, dict):
                     raise UnsupportedCapability(("host_input_content",), profile)
                 if part.get("type") == "text":
                     parts.append(TextPart.model_validate(part))
-                elif part.get("type") == "image":
+                elif part.get("type") in ("image", "video"):
                     source = part.get("source")
                     if not isinstance(source, dict) or source.get("type") != "base64":
                         raise UnsupportedCapability(("host_input_image",), profile)
+                    media = ImagePart if part.get("type") == "image" else VideoPart
                     parts.append(
-                        ImagePart.model_validate(
+                        media.model_validate(
                             {
                                 "media_type": source.get("media_type"),
                                 "data_base64": source.get("data"),

@@ -1,7 +1,8 @@
 """Executable record of which inbound chat paths offer a shared clip as native video.
 
 `daimon.core.media.video` is the one rule: a turn's clips become video blocks only
-where the backend watches video (Gemini), and every clip keeps its download line.
+where the backend watches video (Gemini, and a self-hosted model that lists video), and
+every clip keeps its download line.
 Discord channels and DMs offer their clips. The other paths still hand a clip over by
 link only, which works on every backend; each is listed here with its reason, so a
 path that starts passing images without deciding about video fails this test.
