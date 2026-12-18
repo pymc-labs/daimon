@@ -294,7 +294,9 @@ class Listing:
             elif scope["path"] == "/ping":
                 body = b"pong"
             if body is not None:
-                head = {"type": "http.response.start", "status": 200, "headers": []}
+                # A stated length, not chunks: the probe's raw socket client reads the body as is.
+                length = [(b"content-length", str(len(body)).encode())]
+                head = {"type": "http.response.start", "status": 200, "headers": length}
                 await send(head)
                 await send({"type": "http.response.body", "body": body})
                 return
