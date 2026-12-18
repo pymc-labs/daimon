@@ -41,6 +41,7 @@ from daimon.adapters.mcp.tools.setup_target import (
 )
 from daimon.adapters.mcp.tools.skill_uploads import require_skill_change
 from daimon.core.agent_mcp_credentials import forget_mirrored_mcp_token
+from daimon.core.connections import agents as connection_agents
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
 from daimon.core.defaults.metadata import MA_METADATA_KEY_MANAGED, MA_METADATA_KEY_NAME
 from daimon.core.defaults.skills import resolve_custom_skill_titles
@@ -141,6 +142,11 @@ async def _detach_mcp_server_impl(
     await require_mcp_detach_allowed(
         runtime, auth, agent, agent_name=agent_name, server_name=server_name
     )
+
+    if refusal := await connection_agents.held_refusal(
+        runtime.session_factory, auth.tenant_id, agent.id, {server_name}
+    ):
+        raise ToolError(refusal)
 
     existing = list(agent.mcp_servers or [])
     target_server = next((s for s in existing if s.name == server_name), None)

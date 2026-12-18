@@ -21,6 +21,7 @@ from daimon.adapters.mcp.tools.agents import AgentInfo
 from daimon.core.defaults.mcp_merge import DAIMON_MCP_SERVER_NAME
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault, TenantScopeRef
+from daimon.core.stores import connections
 from daimon.core.stores.agent_files import put_agent_file
 from daimon.core.stores.scoped_config_write import set_fields
 from daimon.core.stores.user_skills import load_user_skill, upsert_user_skill
@@ -270,6 +271,40 @@ async def test_detach_mcp_server_impl_raises_when_not_attached_and_issues_no_upd
     assert "POST /v1/agents/{id}" not in request_log, (
         "a typo'd server name must not issue an update"
     )
+
+
+async def test_detach_mcp_server_impl_refuses_a_server_the_agent_holds_as_a_connection(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    tenant_id = await _make_tenant_with_default_agent(db_session_factory, agent_name=None)
+    account_id = uuid.uuid4()
+    url = "https://docs.example.com/mcp"
+    _captured, request_log, client = _spec_agent_router(
+        tenant_id=tenant_id,
+        account_id=account_id,
+        agent_name="demo",
+        mcp_servers=[{"name": "docs", "type": "url", "url": url}],
+    )
+    async with db_session_factory.begin() as session:
+        conn = await connections.create_connection(
+            session, tenant_id=tenant_id, key="docs", name="Docs", url=url, sign_in="none",
+            signed_server=None, added_by=None,
+        )  # fmt: skip
+        await connections.give_agent(
+            session, tenant_id=tenant_id, connection_id=conn.id, agent_id="ag_removal",
+            given_by=None,
+        )  # fmt: skip
+
+    with pytest.raises(ToolError) as raised:
+        await _detach_mcp_server_impl(
+            _runtime(client, session_factory=db_session_factory),
+            auth_identity(account_id, tenant_id, token_kind="cli"),
+            agent_name="demo",
+            server_name="docs",
+        )
+
+    assert str(raised.value) == "Docs is a connection. Take the connection from the agent instead."
+    assert "POST /v1/agents/{id}" not in request_log, "the server stays on the agent"
 
 
 async def test_detach_mcp_server_impl_rejects_reserved_server_before_any_request() -> None:
