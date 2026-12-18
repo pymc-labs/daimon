@@ -739,7 +739,12 @@ class IdentitySigner:
         door_names: frozenset[str],
         ttl: timedelta = TOKEN_TTL,
     ) -> None:
-        self._key = key
+        def encode(payload: dict[str, str | int]) -> str:
+            if payload["aud"] in door_names:
+                raise ReservedAudience("reserved identity audience")
+            return pyjwt.encode(payload, key, algorithm="EdDSA", headers={"typ": "JWT"})
+
+        self._encode = encode
         self._door_names = door_names
         self._ttl = ttl
 
@@ -775,12 +780,6 @@ class IdentitySigner:
             "ws": workspace,
         }
         return self._encode(payload)
-
-    def _encode(self, payload: dict[str, str | int]) -> str:
-        audience = payload["aud"]
-        if audience in self._door_names:
-            raise ReservedAudience("reserved identity audience")
-        return pyjwt.encode(payload, self._key, algorithm="EdDSA", headers={"typ": "JWT"})
 
 
 def identity_signer(identity: McpIdentitySettings) -> IdentitySigner | None:
