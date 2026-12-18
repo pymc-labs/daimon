@@ -6,6 +6,7 @@ import dataclasses
 import uuid
 from datetime import datetime
 
+import pytest
 from daimon.core._models import PlatformPrincipal
 from daimon.core.connections import chat_cards, inbox, requests
 from daimon.core.connections.model import Decided, Done, Waiting
@@ -153,6 +154,20 @@ async def test_the_card_of_an_operators_server_never_shows_its_address(world: Wo
 
     assert "Server: records" in card.facts
     assert not any("secret" in fact or "example.com" in fact for fact in card.facts)
+
+
+async def test_a_card_cuts_a_list_too_long_to_send(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    request_id = await _share_request(world)
+    entry = await inbox.asked(world.deps.sessions, world.tenant_id, request_id)
+    assert entry is not None
+    entry = dataclasses.replace(entry, request=entry.request.model_copy(update={"kind": "tools"}))
+    monkeypatch.setattr(inbox, "detail", lambda *_, **__: "search (read), " * 400)
+
+    card = chat_cards.request_card(entry, asker=None, who=None, owner=None, web=None)
+
+    assert sum(map(len, card.facts)) < 4000 and card.facts[-1].endswith("…")
 
 
 async def test_with_no_admin_to_reach_the_request_waits_and_its_requester_is_told_once(

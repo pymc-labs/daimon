@@ -61,6 +61,8 @@ _ASKS: Final[dict[str, str]] = {
     "tools": "Review new tools",
     "skills": "Review new skills",
 }
+#: A chat message holds about 4,000 characters; a longer card is never sent.
+_LIST_CHARS: Final = 2000
 _DETAIL: Final[dict[str, str]] = {
     "share": "Share with",
     "changes": "Setting",
@@ -115,10 +117,15 @@ def _facts(entry: Asked, *, asker: str | None, who: str | None, owner: str | Non
     if entry.request.kind == "share":
         facts.append(f"{_DETAIL['share']}: {inbox.audience(entry, who=who)}")
         if entry.tools:
-            facts.append(f"{inbox.TOOLS_IT_APPROVES}: {inbox.tool_list(entry.tools)}")
+            facts.append(f"{inbox.TOOLS_IT_APPROVES}: {_fit(inbox.tool_list(entry.tools))}")
     elif what := inbox.detail(entry, who=who):
-        facts.append(f"{_DETAIL[entry.request.kind]}: {what}")
+        facts.append(f"{_DETAIL[entry.request.kind]}: {_fit(what)}")
     return facts
+
+
+def _fit(names: str) -> str:
+    """A list of tools or skills cut to what a card can carry; the web app shows the rest."""
+    return names if len(names) <= _LIST_CHARS else names[: _LIST_CHARS - 1].rstrip() + "…"
 
 
 def request_card(
