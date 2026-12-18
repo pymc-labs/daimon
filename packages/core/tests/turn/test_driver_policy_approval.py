@@ -163,7 +163,7 @@ async def test_chat_write_shows_a_card_and_runs_only_after_confirm() -> None:
 
     assert len(prompts) == 1, "the write must surface as one card"
     prompt = prompts[0]
-    assert prompt.title == 'Create issue "Bug"?'
+    assert prompt.title == 'Create issue "Bug" on linear?'
     assert "Title: Bug" in prompt.detail_lines
     assert prompt.requester_platform_user_id == "U1"
     assert not turn.done(), "the turn waits on the card"

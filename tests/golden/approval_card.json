@@ -123,16 +123,16 @@
     {
       "operation": "prompt",
       "payload": {
-        "action": "Create issue \"Bug\"",
+        "action": "Create issue \"Bug\" on linear",
         "consequence": null,
-        "denied_action": "Create issue not completed",
+        "denied_action": "Create issue on linear not completed",
         "detail_lines": [
           "Title: Bug"
         ],
         "expires_at": "<time:anchor-906600s>",
         "requester_display_name": null,
         "requester_platform_user_id": "U1",
-        "title": "Create issue \"Bug\"?"
+        "title": "Create issue \"Bug\" on linear?"
       },
       "platform": "confirmation",
       "result": null
