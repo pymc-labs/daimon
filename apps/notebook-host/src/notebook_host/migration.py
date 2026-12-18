@@ -152,10 +152,13 @@ def migrate_flat_layout(
         migrated.append(slug)
 
     # Pass 3 — drop the disposable flat leftovers. Both are regenerated on
-    # the next spawn, and neither glob can match the nested equivalents
-    # (`data_dir/<slug>/workspace`, `data_dir/<slug>/marimo.log`), so this is
-    # idempotent by construction.
+    # the next spawn. Slugs may contain underscores, so `*_workspace` also
+    # matches a nested notebook whose slug ends in `_workspace`; that tree is
+    # a notebook, not debris, and must survive every boot. A slug name can't
+    # contain a dot, so `*.marimo.log` never matches a nested tree.
     for workspace_dir in data_dir.glob("*_workspace"):
+        if _is_nested_slug_tree(workspace_dir):
+            continue
         shutil.rmtree(workspace_dir, ignore_errors=True)
     for log_file in data_dir.glob("*.marimo.log"):
         log_file.unlink(missing_ok=True)
@@ -163,6 +166,24 @@ def migrate_flat_layout(
     if migrated:
         _log.info("migrated %d legacy slug(s) to the nested layout: %s", len(migrated), migrated)
     return migrated
+
+
+_NESTED_TREE_MARKERS = ("notebook.py", "data", "workspace", "home")
+
+
+def _is_nested_slug_tree(path: Path) -> bool:
+    """True if ``path`` holds a nested slug tree rather than a flat workspace.
+
+    A flat ``<slug>_workspace/`` was only ever marimo's scratch directory. A
+    nested tree always gets ``data/``, ``workspace/`` and ``home/`` when it is
+    created, and ``notebook.py`` once it has a source, so any one of them
+    marks a notebook to keep. If a flat workspace happens to hold one of
+    these names, keeping it costs only disk space; deleting a notebook loses
+    its source and attachments.
+    """
+    if path.is_symlink() or not path.is_dir():
+        return False
+    return any(os.path.lexists(path / name) for name in _NESTED_TREE_MARKERS)
 
 
 def _finish_staging(
