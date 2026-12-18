@@ -150,33 +150,84 @@ def test_secret_argument_names_are_refused(key: str, nested: bool) -> None:
 
 
 @pytest.mark.parametrize(
-    ("key", "reason"),
+    ("name", "refused"),
     [
-        ("top_k", "k is a secret name only on its own"),
-        ("k_folds", "k is a secret name only on its own"),
-        ("ks", "the plural of exact-only k is not a secret word"),
-        ("author_name", "author and name are ordinary words"),
-        ("authorName", "author and name are ordinary words"),
-        ("max_tokens", "max tokens is explicitly allowed count metadata"),
-        ("maxTokens", "max tokens is explicitly allowed count metadata"),
-        ("max-tokens", "max tokens is explicitly allowed count metadata"),
-        ("cache_read_input_tokens", "cache read input tokens is explicitly allowed count metadata"),
-        ("cacheReadInputTokens", "cache read input tokens is explicitly allowed count metadata"),
-        ("tokenizer", "tokenizer is one ordinary word"),
-        ("keyboard", "keyboard is one ordinary word"),
-        ("monkey", "monkey is one ordinary word"),
-        ("secretary", "secretary is one ordinary word"),
-        ("passwordless_login", "passwordless and login are ordinary words"),
+        ("accessToken", True),  # Contains token.
+        ("accesstoken", True),  # Contains token without a boundary.
+        ("ACCESS_TOKEN", True),  # Contains token after lowercasing.
+        ("clientSecret", True),  # Contains secret.
+        ("clientsecret", True),  # Contains secret without a boundary.
+        ("userPassword", True),  # Contains passw.
+        ("passwd", True),  # Matches the exact denylist.
+        ("passPhrase", True),  # Joins to passphrase.
+        ("pass_phrase", True),  # Joins to passphrase.
+        ("api_key", True),  # Joins to apikey.
+        ("apiKey", True),  # Joins to apikey.
+        ("x-api-key", True),  # Contains apikey.
+        ("signingKey", True),  # Joins to signingkey.
+        ("signingkey", True),  # Names a signing credential.
+        ("privateKeyPem", True),  # Contains privatekey.
+        ("SharedAccessSignature", True),  # Contains signature.
+        ("sessionToken", True),  # Contains token.
+        ("session_id", True),  # Session is a whole word.
+        ("sessions_deleted", True),  # Sessions is a whole plural.
+        ("auth", True),  # Matches the exact denylist.
+        ("authToken", True),  # Contains token.
+        ("oauth_code", True),  # Names an OAuth authorization code.
+        ("author_name", False),  # Auth is only a prefix of author.
+        ("authority", False),  # Auth is only a prefix.
+        ("key", True),  # Matches the exact denylist.
+        ("keys", True),  # Keys is a whole plural.
+        ("key_name", True),  # Key is a whole word.
+        ("sort_key", True),  # Key is a whole word.
+        ("primaryKey", True),  # Camel case separates Key.
+        ("idempotency_key", True),  # Key is a whole word.
+        ("keyboard", False),  # Key is only a prefix.
+        ("monkey", False),  # Key is only a suffix.
+        ("k", True),  # Matches the entire name.
+        ("top_k", False),  # k is only one part.
+        ("ks", False),  # k has no plural rule.
+        ("max_tokens", False),  # Named count.
+        ("maxTokens", False),  # Same named count.
+        ("cache_access_token", True),  # Contains token outside the count list.
+        ("tokenizer", True),  # Contains token.
+        ("token_count", True),  # Contains token outside the count list.
+        ("secretary", True),  # Contains secret.
+        ("design", False),  # Sig is inside a word.
+        ("sig", True),  # Matches the exact denylist.
+        ("signature_help", True),  # Contains signature.
+        ("dsn", True),  # Dsn is a whole word.
+        ("cookie_policy", True),  # Contains cookie.
+        ("credentials_ref", True),  # Contains credential.
+        ("bearer", True),  # Matches bearer.
+        ("verifier", True),  # Matches verifier.
+        ("code_verifier", True),  # Contains verifier.
+        ("passwords", True),
+        ("passwordless_login", True),
+        ("pass-phrase", True),
+        ("authtoken", True),
+        ("refreshtoken", True),
+        ("sessiontoken", True),
+        ("accesskey", True),
+        ("oauthState", True),
+        ("authorName", False),
+        ("k_folds", False),
+        ("max-tokens", False),
+        ("MAXTOKENS", False),
+        ("cache_read_input_tokens", False),
+        ("cacheReadInputTokens", False),
+        ("CACHE_READ_INPUT_TOKENS", False),
+        ("max_tokens_extra", True),
+        ("max_to_kens", True),
     ],
-    ids=lambda value: value if " " not in value else "",
 )
-def test_ordinary_argument_names_preserve_values(key: str, reason: str) -> None:
-    original = {key: "example"}
-    try:
-        args = prepare_arguments("sample", "change", original)
-    except ValueError as error:
-        pytest.fail(f"{key}: {reason} ({error})")
-    assert strict_json(args.ordered) == original, reason
+def test_approval_argument_names(name: str, refused: bool) -> None:
+    original = {name: "example"}
+    if refused:
+        with pytest.raises(ValueError, match="^unsafe argument key$"):
+            prepare_arguments("sample", "change", original)
+    else:
+        assert strict_json(prepare_arguments("sample", "change", original).ordered) == original
 
 
 @pytest.mark.parametrize("code", [*range(0x20), 0x7F], ids=lambda code: f"U+{code:04X}")

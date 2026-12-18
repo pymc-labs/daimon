@@ -122,22 +122,27 @@ _SECRET_NAME_ALLOW = re.compile(
     # `exempt_sessions`, `token_present`, `key_count`.
     r"|session_id$|^sessions_[a-z_]+$|^[a-z_]+_sessions$|_present$|_count$"
 )
-_APPROVAL_SECRET_WORDS = frozenset(
+_APPROVAL_WEAK = frozenset({"auth", "session", "key", "sig", "dsn"})
+_APPROVAL_STRONG = frozenset(
+    stem
+    for stem in _SECRET_NAME_STEMS.replace("[_-]?", "").split("|")
+    if stem not in _APPROVAL_WEAK
+) | {"signingkey", "accesskey", "oauthcode", "oauthstate"}
+_APPROVAL_EXACT = frozenset(
+    re.sub(r"[\W_]+", "", name) for name in _SECRET_NAME_EXACT if len(name) > 1
+)
+_APPROVAL_WORDS = frozenset(
     word
-    for name in _SECRET_NAME_EXACT.union(
-        _SECRET_NAME_STEMS.replace("[_-]?", "").split("|"),
-        _SECRET_NAME_SUFFIXES.replace("s?", "").split("|"),
-    )
-    if len(name) > 1 and name.isalnum()
-    for word in ((name,) if name.endswith("s") else (name, f"{name}s"))
+    for name in _APPROVAL_WEAK | _APPROVAL_EXACT
+    for word in (name, name.removesuffix("s") + "s")
 )
 _APPROVAL_WORD_BOUNDARY = regex.compile(
     r"[^\p{L}\p{N}]+|(?<=[\p{Lowercase}\p{Nd}\p{Numeric_Type=Digit}])(?=\p{Uppercase})"
     r"|(?<=\p{Uppercase})(?=\p{Uppercase}\p{Lowercase})"
 )
 _APPROVAL_TOKEN_COUNTS = re.compile(
-    rf"(?:{_TOKEN_COUNT_PREFIXES}|cache|cache_creation_input|cache_read|cache_read_input|"
-    r"cache_write|cache_write_input)_tokens"
+    rf"(?:{_TOKEN_COUNT_PREFIXES}|cache(?:[\W_]*(?:creation[\W_]*input|"
+    r"(?:read|write)(?:[\W_]*input)?))?)[\W_]*tokens"
 )
 # OAuth's `code` and `state` are bearer material, but common words in prose, so
 # they are secret only in a query string (handled there) or an OAuth context.
@@ -236,13 +241,18 @@ def is_secret_name(name: str, *, oauth: bool = False) -> bool:
 
 
 def is_approval_secret_name(name: str) -> bool:
-    """Match exact names and complete words in approval keys."""
-    if name.strip().lower() in _SECRET_NAME_EXACT:
+    """Refuse secret material before preparing any part of an approval."""
+    lowered = name.strip().lower()
+    if lowered in _SECRET_NAME_EXACT:
         return True
+    if _APPROVAL_TOKEN_COUNTS.fullmatch(lowered):
+        return False
     words = [word.lower() for word in _APPROVAL_WORD_BOUNDARY.split(name) if word]
+    compact = "".join(words)
     return (
-        not _APPROVAL_SECRET_WORDS.isdisjoint(words)
-        and _APPROVAL_TOKEN_COUNTS.fullmatch("_".join(words)) is None
+        compact in _APPROVAL_EXACT
+        or not _APPROVAL_WORDS.isdisjoint(words)
+        or any(stem in compact for stem in _APPROVAL_STRONG)
     )
 
 
