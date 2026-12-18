@@ -354,8 +354,12 @@ def _queued_name_keys(principals: Iterable[Principal]) -> list[platform_names.Us
     ]
 
 
+class _PrincipalMembershipChanged(Exception):
+    """An identity joined while account erasure was acquiring its locks."""
+
+
 async def _purge_account_transaction(
-    session: AsyncSession, *, account_id: uuid.UUID
+    session: AsyncSession, *, account_id: uuid.UUID, discovered: dict[uuid.UUID, Principal]
 ) -> tuple[
     PurgeReport,
     mux_erasure_store.MuxRetained,
@@ -368,30 +372,35 @@ async def _purge_account_transaction(
     order).
     """
     await privacy_deletes_store.lock_account(session, account_id=account_id)
-    # Who the person is, read once before anything goes: the account pass gets it whole,
-    # though the principal passes and earlier entries remove parts of it.
     subject = await subject_of(session, account_id)
-    cli_list, pp_list = list(subject.cli), list(subject.platform)
+    discovered.update((principal.id, principal) for principal in subject.principals)
     # The erasure locks, after the account lock above: from here no mux writer of this
     # account or its principals can start, and those already running have finished.
     await mux_erasure_store.lock_for_erasure(
         session,
         account_id=account_id,
-        principal_ids=[principal.id for principal in (*cli_list, *pp_list)],
+        principal_ids=list(discovered),
     )
     # Take the platform rows before deleting any proofs, in the same order as
     # principal-only erasure. Recheck linkage after a concurrent delete or relink.
-    pp_list = await identity_store.list_platform_principals_for_account(
-        session, account_id=account_id, lock_for_delete=[p.id for p in pp_list]
+    locked = await identity_store.lock_platform_principals_for_delete(
+        session,
+        principal_ids=[p.id for p in discovered.values() if isinstance(p, PlatformPrincipalRow)],
     )
-    subject = replace(subject, platform=tuple(pp_list))
     # An approval insert holds the shared fence before its account foreign-key lock.
     # The audit erasure locks that account row, so it must run after the fences.
     watches_count = await watches_store.delete_for_account(session, account_id=account_id)
     await security_audit_store.erase_account_for_privacy(session, account_id=account_id)
+    # The account row now excludes FK inserts. A new identity needs its fence before
+    # this row lock, so the whole transaction must restart in the original lock order.
+    subject = await subject_of(session, account_id)
+    new_principals = {p.id: p for p in subject.principals if p.id not in discovered}
+    if new_principals:
+        discovered.update(new_principals)
+        raise _PrincipalMembershipChanged
     # Capture every distinct tenant before the session closes — each
     # tenant's agents must be enumerated for upstream session deletion.
-    tenant_ids: set[uuid.UUID] = {principal.tenant_id for principal in (*cli_list, *pp_list)}
+    tenant_ids = {principal.tenant_id for principal in discovered.values()}
     if tenant_ids:
         await privacy_deletes_store.ensure_work(
             session, account_id=account_id, tenant_ids=tenant_ids
@@ -400,15 +409,16 @@ async def _purge_account_transaction(
     report = PurgeReport()
     github_account_link = await github_links_store.get_account_link(session, account_id=account_id)
     await routines_store.erase_sandbox_setter(session, ids=[str(account_id)])
-    for principal in (*cli_list, *pp_list):
+    for principal in subject.principals:
         sub = await _purge_principal_in_session(session, principal=principal)
         report = report.merge(sub)
 
     # The account's private provider slots, journal, leases, operations and release
     # requests. Shared conversations and settlement evidence stay (the retained
     # counts say so). Before the account row goes: operations are also matched by
-    # the principals gathered above.
-    principal_ids = [principal.id for principal in (*cli_list, *pp_list)]
+    # fenced principals, including those a principal-only purge already deleted.
+    moved = {principal.id for principal in locked if principal.account_id != account_id}
+    principal_ids = list(discovered.keys() - moved)
     mux_retained = (
         await mux_erasure_store.inventory(
             session, account_id=account_id, principal_ids=principal_ids
@@ -436,7 +446,7 @@ async def _purge_account_transaction(
         if github_account_link is not None and account_count
         else 0
     )
-    if account_count or mux_erased.total or mux_retained.total:
+    if account_count or principal_ids or mux_erased.total or mux_retained.total:
         await mux_erasure_store.mark_erased(
             session, account_id=account_id, principal_ids=principal_ids
         )
@@ -452,7 +462,7 @@ async def _purge_account_transaction(
             }
         )
     )
-    return db_report, mux_retained, _queued_name_keys((*cli_list, *pp_list)), provider_sessions
+    return db_report, mux_retained, _queued_name_keys(subject.principals), provider_sessions
 
 
 #: A purge that cannot get the account lock, or loses a deadlock, rolls back whole and
@@ -481,13 +491,16 @@ async def _purge_account_with_retries(
     list[platform_names.UserKey],
     tuple[mux_erasure_store.ProviderSession, ...],
 ]:
+    discovered: dict[uuid.UUID, Principal] = {}
     for attempt in range(1, PURGE_ATTEMPTS + 1):
         try:
             async with sm() as session, session.begin():
                 await session.execute(text(f"SET LOCAL lock_timeout = '{PURGE_LOCK_TIMEOUT}'"))
-                return await _purge_account_transaction(session, account_id=account_id)
-        except DBAPIError as error:
-            if not _retryable(error):
+                return await _purge_account_transaction(
+                    session, account_id=account_id, discovered=discovered
+                )
+        except (DBAPIError, _PrincipalMembershipChanged) as error:
+            if isinstance(error, DBAPIError) and not _retryable(error):
                 raise
             log.warning(
                 "purge.account_retry", account_id=str(account_id), attempt=attempt, error=str(error)
@@ -497,7 +510,8 @@ async def _purge_account_with_retries(
                     "Deleting your account didn't finish, so nothing was deleted. "
                     "Try again in a minute."
                 ) from error
-            await asyncio.sleep(random.uniform(0.1, 0.4) * attempt)
+            if isinstance(error, DBAPIError):
+                await asyncio.sleep(random.uniform(0.1, 0.4) * attempt)
     raise AssertionError("unreachable")
 
 

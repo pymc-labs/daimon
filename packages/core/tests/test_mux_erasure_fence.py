@@ -22,10 +22,16 @@ import pytest
 from daimon.core import _erasure_guards, platform_names, thread_release
 from daimon.core import purge as purge_module
 from daimon.core.ma import SessionDeletionReport
-from daimon.core.purge import AccountPurgeFailed, purge_account
+from daimon.core.purge import AccountPurgeFailed, purge_account, purge_principal
 from daimon.core.stores import mux_erasure, mux_state, security_audit, thread_provider_releases
+from daimon.core.stores.accounts import get_account
+from daimon.core.stores.identity import find_platform_principal
 from daimon.core.stores.mux_state import PostgresStateStore
+from daimon.core.stores.privacy_session_deletes import get_work
 from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
+from daimon.core.stores.tenants import get_tenant
+from daimon.core.web_identity import VerifiedIdentity, link_web_identity
+from daimon.testing.factories import make_web_person
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import Scope
 from mux.contracts.resources import EnvironmentSpec
@@ -141,16 +147,97 @@ async def test_a_release_after_the_purge_is_refused(sm: Factory) -> None:
 # Operations owned by an erased principal
 
 
-async def test_an_operation_erased_by_its_principal_cannot_come_back(sm: Factory) -> None:
+@pytest.mark.parametrize("concurrent", ["none", "delete", "move"])
+async def test_an_operation_erased_by_its_principal_cannot_come_back(
+    sm: Factory, pause_purge_after_its_lock: tuple[asyncio.Event, asyncio.Event], concurrent: str
+) -> None:
     person = await make_person(sm, uuid.uuid4(), "principal-fence")
     store = PostgresStateStore(sm)
     scope = principal_only_scope(person)
     args = {"key": "principal-op", "request_digest": "d", "operation_id": "o", "now": NOW}
     await store.begin_operation(scope, **args)
-    assert (await purge_account(sm=sm, account_id=person.account_id)).db.mux_operations == 1
+    reached, release = pause_purge_after_its_lock
+    purge = asyncio.create_task(purge_account(sm=sm, account_id=person.account_id))
+    try:
+        await asyncio.wait_for(reached.wait(), 10)
+        if concurrent == "delete":
+            principal_purge = await purge_principal(
+                sm=sm, principal_id=person.principal_id, kind="platform"
+            )
+            assert principal_purge.db.platform_principals == 1, "the principal deletion won"
+        elif concurrent == "move":
+            other = await make_person(sm, person.tenant_id, "receiving-account")
+            async with sm.begin() as session:
+                await session.execute(
+                    text("UPDATE platform_principals SET account_id = :account WHERE id = :id"),
+                    {"account": other.account_id, "id": person.principal_id},
+                )
+    finally:
+        release.set()
+        result = await purge
+
+    async with sm() as session:
+        work = await get_work(session, account_id=person.account_id)
+    assert work is not None and work.tenant_ids == (person.tenant_id,), "upstream work is durable"
+    if concurrent == "move":
+        assert result.db.mux_operations == 0, "the moved principal keeps its own operation"
+        assert await count(sm, "operation", "key = 'principal-op'") == 1
+        assert not (await store.begin_operation(scope, **args)).fresh, "the principal still works"
+        return
+
+    assert result.db.mux_operations == 1, "account purge erases the fenced principal's operation"
     with pytest.raises(ScopeViolation, match="erased"):
         await store.begin_operation(scope, **args)
     assert await count(sm, "operation", "key = 'principal-op'") == 0
+
+
+async def test_account_purge_rediscovers_a_newly_linked_web_identity(
+    sm: Factory, pause_purge_after_its_lock: tuple[asyncio.Event, asyncio.Event]
+) -> None:
+    person = await make_person(sm, uuid.uuid4(), "existing-identity")
+    store = PostgresStateStore(sm)
+    scope = principal_only_scope(person)
+    args = {"key": "older-op", "request_digest": "d", "operation_id": "o", "now": NOW}
+    await store.begin_operation(scope, **args)
+    async with sm.begin() as session:
+        tenant = await get_tenant(session, person.tenant_id)
+        account = await get_account(session, person.account_id)
+        assert tenant is not None and account is not None, "the original account can link"
+        web_person = await make_web_person(session, tenant=tenant, account=account)
+    identity = VerifiedIdentity(
+        provider="discord",
+        subject="newly-linked",
+        display_name="Test Person",
+        workspaces=((tenant.external_id, "Test Workspace"),),
+    )
+    reached, release = pause_purge_after_its_lock
+    purge = asyncio.create_task(purge_account(sm=sm, account_id=person.account_id))
+    try:
+        await asyncio.wait_for(reached.wait(), 10)
+        linked = await link_web_identity(sm, person=web_person, identity=identity, now=NOW)
+        assert linked.account_id == person.account_id, (
+            "the new identity joined the original account"
+        )
+        await purge_principal(sm=sm, principal_id=person.principal_id, kind="platform")
+    finally:
+        release.set()
+        result = await purge
+
+    assert result.db.accounts == 1 and result.db.platform_principals == 1, (
+        "the account purge erased the newly joined identity"
+    )
+    assert result.db.mux_operations == 1, (
+        "rediscovery kept the deleted identity's operation in scope"
+    )
+    with pytest.raises(ScopeViolation, match="erased"):
+        await store.begin_operation(scope, **args)
+    async with sm() as session:
+        assert (
+            await find_platform_principal(
+                session, tenant_id=tenant.id, platform="discord", external_id=identity.chat_user_id
+            )
+            is None
+        ), "the new identity was erased"
 
 
 async def test_a_principal_that_was_never_erased_is_not_fenced(sm: Factory) -> None:

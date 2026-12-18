@@ -252,22 +252,24 @@ async def list_cli_principals_for_account(
 
 
 async def list_platform_principals_for_account(
-    session: AsyncSession,
-    *,
-    account_id: uuid.UUID,
-    lock_for_delete: Collection[uuid.UUID] | None = None,
+    session: AsyncSession, *, account_id: uuid.UUID
 ) -> list[PlatformPrincipalRow]:
     stmt = select(PlatformPrincipal).where(PlatformPrincipal.account_id == account_id)
-    if lock_for_delete is not None:
-        # Account erasure already holds these principals' advisory keys.
-        stmt = (
-            stmt.where(PlatformPrincipal.id.in_(lock_for_delete))
-            .order_by(PlatformPrincipal.id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-    rows = (await session.execute(stmt)).scalars().all()
-    return [PlatformPrincipalRow.model_validate(r) for r in rows]
+    return [PlatformPrincipalRow.model_validate(row) for row in await session.scalars(stmt)]
+
+
+async def lock_platform_principals_for_delete(
+    session: AsyncSession, *, principal_ids: Collection[uuid.UUID]
+) -> list[PlatformPrincipalRow]:
+    """Lock fenced identities by UUID so moved rows can be distinguished from absent rows."""
+    stmt = (
+        select(PlatformPrincipal)
+        .where(PlatformPrincipal.id.in_(principal_ids))
+        .order_by(PlatformPrincipal.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return [PlatformPrincipalRow.model_validate(row) for row in await session.scalars(stmt)]
 
 
 async def list_tenant_chat_platforms(
