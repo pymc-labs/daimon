@@ -335,10 +335,9 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
         binds="turn",
         doc=(
             "Before each chat message, the agent's connected servers that offer a context tool "
-            "see the message, and their answers go in front of it as quoted text. Claude agents "
-            "only."
+            "see the message, and their answers go in front of it as quoted text. Self-hosted: "
+            "needs connectors on."
         ),
-        backend_tiers=_MANAGED_AGENTS_ONLY,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         legacy_env=("DAIMON_MCP_CONTEXT__ENABLED",),
         page="features.md#connected-server-briefing",
@@ -1870,9 +1869,8 @@ FEATURES: Final[Mapping[str, FeatureSpec]] = _features(
         binds="turn",
         doc=(
             "A context provider set up for this channel or agent adds what it knows to each "
-            "message. Off skips it here. Claude agents only."
+            "message. Off skips it here."
         ),
-        backend_tiers=_MANAGED_AGENTS_ONLY,
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         page="context.md#bind-a-provider",
     ),

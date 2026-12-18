@@ -9,6 +9,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -678,6 +679,31 @@ async def test_prefix_asks_about_a_persons_chat_message_only() -> None:
         "thread_scope": SCOPE,
         "prompt": "what did we agree with acme?",
     }, "the words without the mention; a Slack thread is keyed by channel and timestamp"
+
+
+@pytest.mark.parametrize(
+    ("profile", "relay_on", "asked"),
+    [
+        ("selfhosted.loop", True, True),
+        ("selfhosted.loop", False, False),
+        ("gemini.inline_reuse", True, True),
+        ("gemini.inline_reuse", False, True),
+        ("anthropic.managed_agents", False, True),
+    ],
+)
+async def test_prefix_reaches_every_provider_and_a_self_hosted_one_follows_the_relay(
+    profile: str, relay_on: bool, asked: bool
+) -> None:
+    fetch = RecordingFetch()
+    revision = SimpleNamespace(profile=profile, backend=profile.split(".")[0])
+    admission = _admission(
+        backend_revision=revision,  # pyright: ignore[reportArgumentType]
+        backend_revision_origin="agent",
+    )
+
+    text = await _prefix(fetch, admission, relay_on=relay_on)
+
+    assert (text != "") is asked and bool(fetch.calls) is asked
 
 
 async def test_prefix_stops_waiting_when_the_turn_is_stopped() -> None:

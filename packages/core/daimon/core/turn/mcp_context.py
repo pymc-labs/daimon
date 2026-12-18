@@ -58,6 +58,7 @@ from daimon.core.mcp_server_url import canonical_mcp_url
 from daimon.core.tool_safety import ToolCall, ToolSafetyPolicy, decide_tool_call
 from daimon.core.turn.progress_plans import plan_thread_scope_id
 from daimon.core.untrusted import untrusted_block
+from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from pydantic import JsonValue
 
 if TYPE_CHECKING:
@@ -570,17 +571,22 @@ async def mcp_context_prefix(
     request_text: str | None,
     permitted: ToolPermitted,
     cancel: asyncio.Event,
+    relay_on: bool = True,
 ) -> str:
     """The servers' answers about this turn's message, else ``""``.
 
     Only a person's own chat message addressed to the agent is asked about
     (`request_text`, which the chat adapters pass): never a routine, a hand-off,
-    or a turn held to a shared channel or in a sealed one. Returns ``""`` as
-    soon as `cancel` is set.
+    or a turn held to a shared channel or in a sealed one. A self-hosted turn is
+    asked only while the connector relay is on (`relay_on`), so the briefing never
+    reaches servers the turn itself cannot. Returns ``""`` as soon as `cancel` is set.
     """
     if fetch is None or origin != "chat" or request_text is None or cancel.is_set():
         return ""
     if not admission.feature_on("mcp_briefing"):
+        return ""
+    revision = admission.backend_revision
+    if not relay_on and revision is not None and revision.profile == SELFHOSTED_LOOP.profile_id:
         return ""
     prompt = plain_text(request_text)
     if not prompt or admission.hold is not None or admission.shared_channel:

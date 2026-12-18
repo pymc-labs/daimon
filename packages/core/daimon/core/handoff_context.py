@@ -60,6 +60,16 @@ def supports_system_message(model_id: str) -> bool:
     return model_id.startswith(SYSTEM_MESSAGE_MODEL_PREFIXES)
 
 
+def takes_system_message(profile_id: str, model_id: str) -> bool:
+    """True when a session on `profile_id` running `model_id` accepts a `system.message` event.
+
+    Only a Managed Agents session does: a gateway serving a Claude model id never does.
+    """
+    from mux.profiles import MANAGED_AGENTS
+
+    return profile_id == MANAGED_AGENTS.profile_id and supports_system_message(model_id)
+
+
 def is_worth_checkpointing(events: Sequence[BetaManagedAgentsSessionEvent]) -> bool:
     """True when the old session produced work worth spending a billed turn on.
 

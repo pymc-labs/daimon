@@ -43,7 +43,7 @@ from daimon.core.handoff_context import (
     render_lost_workspace_framing,
     render_previous_session,
     select_recent_turns,
-    supports_system_message,
+    takes_system_message,
 )
 from daimon.core.legacy_workspace import with_legacy_fallback
 from daimon.core.ma_identity import derive_agent_uuid
@@ -1897,8 +1897,6 @@ async def run_prepared_turn_impl(
         if not admission.feature_on("context_provider"):
             return None
         revision = admission.backend_revision
-        if revision is not None and revision.profile != MANAGED_AGENTS.profile_id:
-            return None
         grant = admission.grant
         # No fabricated placement from message text or budget attribution.
         if grant is None or grant.tenant_id != tenant_id:
@@ -1925,7 +1923,10 @@ async def run_prepared_turn_impl(
                 message_text=(context_message_text or "") if platform == "discord" else "",
             ),
             load_context_config,
-            system_message_supported=supports_system_message(model_id or admission.agent.model.id),
+            system_message_supported=takes_system_message(
+                revision.profile if revision is not None else MANAGED_AGENTS.profile_id,
+                model_id or admission.agent.model.id,
+            ),
         )
 
     async def authorize_watch(admission: Admission, session_id: str) -> None:
@@ -1997,6 +1998,8 @@ async def run_prepared_turn_impl(
                 recheck=lambda: decide_before_send(deps, admission, attended=not unattended)(),
             ),
             cancel=attempt_cancel,
+            relay_on=deps.settings is None
+            or deployment_on(deps.settings, "mcp_connector_relay", platform),
         )
         briefing_cell[:] = [(admission, text)]
         return text
