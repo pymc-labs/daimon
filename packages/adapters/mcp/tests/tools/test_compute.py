@@ -630,8 +630,9 @@ async def test_a_selfhosted_launch_needs_its_approval_in_the_journal(monkeypatch
         harness_call.reset(token)
 
 
-async def test_a_selfhosted_background_command_is_keyed_afresh(monkeypatch):
-    """The harness runs it with no pause, so its record can arrive after the call."""
+async def test_a_selfhosted_background_command_is_keyed_on_its_harness_call(monkeypatch):
+    """The harness runs it with no pause, so its record can arrive after the call: the call
+    the request names keys it, so a retry of that call is the same request."""
     from contextlib import asynccontextmanager
 
     @asynccontextmanager
@@ -665,10 +666,20 @@ async def test_a_selfhosted_background_command_is_keyed_afresh(monkeypatch):
         {},
         approval=False,
     )
-    first, _ = await run()
-    again, _ = await run()
-    assert first.startswith("sh-session:") and again.startswith("sh-session:")
-    assert first != again
+
+    async def key(call_key: str | None) -> str:
+        sent = {"command": "python fit.py", "run_in_background": True}
+        named = None if call_key is None else HarnessCall(call_key, "compute_run_bash", sent)
+        token = harness_call.set(named)
+        try:
+            return (await run())[0]
+        finally:
+            harness_call.reset(token)
+
+    assert await key("w1/c1") == await key("w1/c1") == "sh-session:w1/c1"
+    assert await key("c2") == "sh-session:c2"
+    with pytest.raises(ToolError):
+        await key(None)  # a request that names no call
 
 
 def test_task_view_withholds_output_except_from_result():

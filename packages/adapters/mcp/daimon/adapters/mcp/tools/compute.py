@@ -184,25 +184,26 @@ async def _approved(
         and await _session_gate.session_card_gap(runtime, auth, origin, tool_name=tool) is not None
     ):
         raise ToolError("Approve this action in the owner's conversation first.")
-    # A self-hosted call that runs without a pause can arrive before its record: the
-    # turn's own credential proves where it came from, as agent chat's does.
-    if not approval and record.late_auto_calls:
-        key = record.session_id + ":" + uuid.uuid4().hex
-    else:
-        matches = [
-            call
-            for call in record.calls
-            if call.tool == tool
-            and {**defaults, **call.arguments} == arguments
-            and (call.approved or not asked)
-        ]
-        if not matches:
-            if skipped:
-                raise ToolError("Start or extend the machine from the owner's conversation.")
-            if not approval:
-                raise ToolError("Run the command from the owner's conversation.")
-            raise ToolError("Approval of this exact action and its limits is required.")
+    matches = [
+        call
+        for call in record.calls
+        if call.tool == tool
+        and {**defaults, **call.arguments} == arguments
+        and (call.approved or not asked)
+    ]
+    if matches:
         key = record.session_id + ":" + matches[-1].id
+    elif not approval and not record.calls and record.call_key is not None:
+        # A self-hosted call that runs without a pause can arrive before its record: the
+        # turn's own credential proves where it came from, and the harness call it names
+        # keys it, so a retry of that call is the same request.
+        key = record.session_id + ":" + record.call_key
+    elif skipped:
+        raise ToolError("Start or extend the machine from the owner's conversation.")
+    elif not approval:
+        raise ToolError("Run the command from the owner's conversation.")
+    else:
+        raise ToolError("Approval of this exact action and its limits is required.")
     # A provider turn's parent carries no seal metadata; its credential's seals do.
     seal = child_seal_ids(record.metadata, auth.seal_ids) if auth.seal_ids else ()
     return key, {
