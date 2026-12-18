@@ -58,6 +58,11 @@ class HarnessClient:
         self._http = httpx.AsyncClient(timeout=timeout_s, transport=transport)
         self._sessions: dict[str, str] = {}
 
+    @property
+    def submitted(self) -> list[str]:
+        """Every turn this client posted, oldest first."""
+        return list(self._sessions)
+
     def _turn_path(self, turn_id: str, action: str, session_id: str | None = None) -> str:
         session = self._sessions.get(turn_id, session_id)
         query = "" if session is None else "?" + urlencode({"session_id": session})

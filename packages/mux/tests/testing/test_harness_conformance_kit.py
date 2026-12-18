@@ -331,3 +331,23 @@ def test_a_scripted_call_is_found_under_the_id_the_harness_gave_it() -> None:
         )
     ]
     assert [ctx.tool_result(events, call).data["output"] for call in "ab"] == ["h1", "h2"]
+
+
+async def test_a_failed_case_cancels_the_turn_it_left_running() -> None:
+    from mux.testing.harness_conformance.target import CaseContext
+
+    paths: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(202 if request.url.path == "/v0/turns" else 200, json={})
+
+    async def fails(ctx: CaseContext) -> None:
+        await ctx.start(ctx.turn_request())
+        raise AssertionError("broken")
+
+    [result] = await run_conformance(target_with(handle), cases=[Case("c", fails)])
+    assert result.status == "fail"
+    [submitted, cancelled] = paths
+    assert submitted == "/v0/turns"
+    assert cancelled.startswith("/v0/turns/turn-conf-c-") and cancelled.endswith("-1/cancel")
