@@ -140,6 +140,8 @@ class SelfHostedHostRuntime(TurnRuntime):
     workers: Workers | None = None
     #: The agent's working repo for this reply, with a token minted for it (`_with_checkout`).
     repositories: tuple[RepositoryCheckout, ...] = ()
+    #: The connectors this reply mounts through Daimon's relay (`TurnTools.relayed`).
+    relayed: frozenset[str] = frozenset()
 
 
 def runtime_for(
@@ -349,7 +351,12 @@ async def _pin_planned_agent(
         # The agent was edited between planning and now; the plan's tools and
         # instructions no longer match it. The next message plans afresh.
         raise _busy(now, "agent_edited")
-    return replace(runtime, agents=_PinnedAgents(runtime.agents, agent))
+    from daimon.core.turn.selfhosted_tools import TurnTools
+
+    resolve = runtime.tools_resolver
+    tools = None if resolve is None else await resolve(scope, agent.spec)
+    relayed = tools.relayed if isinstance(tools, TurnTools) else ()
+    return replace(runtime, agents=_PinnedAgents(runtime.agents, agent), relayed=frozenset(relayed))
 
 
 async def _keys_file(request: ProviderPreparationRequest) -> str | None:

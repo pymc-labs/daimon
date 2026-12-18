@@ -213,6 +213,7 @@ from daimon.core.turn.web_search_sources import (
 from daimon.core.turn_origin import ExecutionFlags, current_origin_id, execution_origin
 from daimon.core.usage_billing import ObservationBilled, ObservationRecorder
 from daimon.core.usage_sweep import SETTLE_BUDGET_S, settle_session
+from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.events import Event
 from mux.contracts.ids import ResourceRef, Scope
 from mux.contracts.ports import ManagedAgents
@@ -675,6 +676,22 @@ def _unattended_entry(
     if job_row is not None:
         return "wake"
     return "watch" if watch_row is not None else unattended_entry_point(origin)
+
+
+def _mounted_connectors(prepared: PreparedTurn) -> frozenset[str] | None:
+    """The agent's connectors this reply mounts under Daimon's sign-in, by name; None on
+    Claude, which mounts them all. Read off the mount itself (`relayed_connectors`, the
+    harness's `TurnTools.relayed`), so the connector switch decides both alike."""
+    from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime
+
+    if isinstance(prepared.runtime, SelfHostedHostRuntime):
+        return prepared.runtime.relayed
+    revision = prepared.admission.backend_revision
+    if revision is None or revision.backend == DEFAULT_BACKEND:
+        return None
+    native = prepared._native_spec  # pyright: ignore[reportPrivateUsage]
+    servers = native.mcp_servers if native is not None else None
+    return frozenset(server.name for server in servers or ())
 
 
 def _web_search_sources(prepared: PreparedTurn, *, unattended: bool, builtins: bool) -> str:
@@ -2047,8 +2064,7 @@ async def run_prepared_turn_impl(
                 recheck=lambda: decide_before_send(deps, admission, attended=not unattended)(),
             ),
             cancel=attempt_cancel,
-            relay_on=deps.settings is None
-            or deployment_on(deps.settings, "mcp_connector_relay", platform),
+            mounted=_mounted_connectors(prepared),
         )
         briefing_cell[:] = [(admission, text)]
         return text

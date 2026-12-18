@@ -329,8 +329,8 @@ _MODEL_INPUT: Final[tuple[FeatureSpec, ...]] = (
         binds="turn",
         doc=(
             "Before each chat message, the agent's connected servers that offer a context tool "
-            "see the message, and their answers go in front of it as quoted text. Self-hosted: "
-            "needs connectors on."
+            "see the message, and their answers go in front of it as quoted text. Other "
+            "providers: needs connectors on."
         ),
         authority=Authority(DelegatedAction.AGENT_SETTINGS),
         legacy_env=("DAIMON_MCP_CONTEXT__ENABLED",),
@@ -983,7 +983,7 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
     ),
     FeatureSpec(
         key="mcp_connector_relay",
-        name="Connectors on OpenAI and Gemini",
+        name="Connectors on other providers",
         category="guardrails",
         effect="guardrail",
         values=_OFF_ON,
@@ -991,8 +991,8 @@ _GUARDRAILS: Final[tuple[FeatureSpec, ...]] = (
         tiers=("deployment",),
         binds="turn",
         doc=(
-            "An agent's own connectors work on OpenAI and Gemini agents with the person's "
-            "sign-in, and that provider receives what they return. Off leaves them out."
+            "An agent's connectors and their briefing work on OpenAI, Gemini and self-hosted "
+            "agents with the person's sign-in; the provider receives their answers. Off: none."
         ),
         platforms=_CALL_GATE_PLATFORMS,
         authority=_ADMIN,

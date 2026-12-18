@@ -150,8 +150,8 @@ OpenAI and Gemini memory shows as needing setup.
   last Reconnect. `github` reaches the agent's repositories with App tokens for
   that reply. Self-hosted agents get them too, and their harness asks before an
   `ask` tool.
-  The provider receives what the connectors return; turn the
-  `mcp_connector_relay` feature off to keep them out.
+  The provider receives what the connectors return, their briefing included;
+  the `mcp_connector_relay` feature off keeps both out, self-hosted too.
 - **Keys.** The agent's saved keys go with it as a `.env` file in the provider's
   sandbox, at `/workspace/.daimon/.env`, or `~/.daimon/.env` when self-hosted, so
   the provider receives them. Copies get none, except self-hosted workers. The
