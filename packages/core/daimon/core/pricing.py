@@ -327,7 +327,7 @@ class ProviderPrice:
     web_search: WebSearchPrice | None = None
     # USD per model request, on top of tokens and searches.
     request: Decimal = Decimal(0)
-    # `reported`: the provider's reported cost bills when below this price, the ceiling.
+    # `reported`: the provider's reported cost bills; this price bills when none is.
     # `free`: the rates are zero, so only infrastructure bills.
     source: Literal["reported", "table", "free"] = "table"
 
@@ -427,8 +427,7 @@ def provider_cost_of(
     A caller may explicitly supply zero for inapplicable infrastructure.
     Equal cached/uncached rates permit exact inclusive-input pricing even
     when the split is unreported. No missing native count is filled in.
-    A `reported` price bills the provider's reported cost when it is below the
-    price's own cost, which stays the ceiling.
+    A `reported` price bills the provider's reported cost, when there is one.
     """
     tokens = provider_usage_tokens(usage, price)
     if (
@@ -471,7 +470,7 @@ def provider_cost_of(
             model = _token_cost(tokens, price)
         model += searches + price.request
         if price.source == "reported" and usage.reported_cost_usd is not None:
-            model = min(model, usage.reported_cost_usd)
+            model = usage.reported_cost_usd
         return model + infrastructure_usd
 
 

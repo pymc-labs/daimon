@@ -138,39 +138,103 @@ class SelfhostedTariff(BaseModel):
         )
 
 
+#: A reported cost past this many times the listed price is held for the operator. A
+#: model's listed price is its cheapest endpoint, and the gateway may route to a dearer one
+#: (seen up to 7.5 times): a multiple holds every real charge, while a broken report waits.
+REPORTED_BOUND_TIMES = Decimal(10)
+
+#: One search's cost in that bound when the model lists no search rate.
+UNLISTED_SEARCH_USD = Decimal("0.05")
+
+
 def billable_price(usage: UsageObservation, price: ProviderPrice) -> ProviderPrice | None:
     """The price that bills this request; None while nothing bounds its cost: a search
     the price lists no rate for, with no reported cost.
 
-    A `free` price bills only infrastructure. A `reported` cost the price cannot bound
-    (a cache write or search it lists no rate for) bills as reported: the missing rate is
-    set so that its stage alone reaches that cost, the ceiling `provider_cost_of` caps
-    at. Otherwise a cache write with no listed rate bills as input."""
+    A `free` price bills only infrastructure, and a `reported` cost bills as reported
+    (`provider_cost_of`, held when past `reported_bound`). A cache write the price lists
+    no rate for bills as input, and one the record does not count as none: the record
+    counts that input as uncached. A search the price lists no rate for counts only
+    within a reported cost."""
     if price.source == "free":
         return price
-    writes = (usage.input_cache_write_tokens or 0) if price.cache_write is None else 0
-    searches = usage.web_searches if price.web_search is None else 0
-    reported = usage.reported_cost_usd
-    if not writes and not searches:
+    writes, rate = usage.input_cache_write_tokens, price.cache_write
+    cache_write = None if writes is None else price.input if writes and rate is None else rate
+    unlisted = bool(usage.web_searches) and price.web_search is None
+    if unlisted and (price.source != "reported" or usage.reported_cost_usd is None):
+        return None
+    if cache_write == rate and not unlisted:
         return price
+    search = WebSearchPrice(usd=Decimal(0)) if unlisted else price.web_search
+    return replace(price, cache_write=cache_write, web_search=search)
+
+
+def reported_bound(usage: UsageObservation, price: ProviderPrice) -> Decimal | None:
+    """The most a reported cost bills before it is held for the operator; None if the
+    record's counts cannot bound it. `REPORTED_BOUND_TIMES` the listed cost, each count
+    the record may lack at its dearest: all uncached input written to the cache, at the
+    dearer of the input and cache-write rates, and one search more than counted when the
+    model lists a search rate."""
+    write = max(price.input, price.cache_write or price.input)
+    uncached = (usage.input_tokens or 0) - (usage.input_cached_tokens or 0)
+    dearest = replace(
+        price,
+        source="table",
+        cache_write=write,
+        web_search=price.web_search or WebSearchPrice(usd=UNLISTED_SEARCH_USD),
+        # Past the priced input with no long-context rate: the base rate, multiplied.
+        max_priced_input_tokens=price.max_priced_input_tokens
+        if price.long_context_multipliers
+        else None,
+    )
+    counted = usage.model_copy(
+        update={
+            "input_cache_write_tokens": uncached,
+            "web_searches": usage.web_searches + (price.web_search is not None),
+            "reported_cost_usd": None,
+        }
+    )
+    try:
+        cost = provider_cost_of(counted, dearest, infrastructure_usd=Decimal(0))
+    except ValueError:
+        return None
+    return None if cost is None else cost * REPORTED_BOUND_TIMES
+
+
+def _unbillable(usage: UsageObservation, price: ProviderPrice) -> str | None:
+    """Why a measured request at its admitted price waits for the operator, if it does."""
+    if billable_price(usage, price) is None:
+        return "web_search_unpriced"
+    reported = usage.reported_cost_usd
     if price.source == "reported" and reported is not None:
-        return replace(
-            price,
-            cache_write=reported * 1_000_000 / writes if writes else price.cache_write,
-            web_search=WebSearchPrice(usd=reported) if searches else price.web_search,
-        )
-    return None if searches else replace(price, cache_write=price.input)
+        bound = reported_bound(usage, price)  # None: counts missing, never billed
+        if bound is not None and reported > bound:
+            return "reported_cost_above_bound"
+    return None
 
 
 def selfhosted_cost(
     usage: UsageObservation, price: ProviderPrice, *, infrastructure_usd: Decimal
 ) -> Decimal | None:
-    """One request's bill at a frozen price, as a turn's is settled; None, never billed,
-    while the price cannot bound it (a side call has no later settlement)."""
+    """One side call's bill at a frozen price; None while the price cannot bound it. A side
+    call has no later settlement: a reported cost past `reported_bound` bills the bound and
+    logs the rest for the operator."""
     billable = billable_price(usage, price)
     if billable is None:
         return None
-    return provider_cost_of(usage, billable, infrastructure_usd=infrastructure_usd)
+    cost = provider_cost_of(usage, billable, infrastructure_usd=infrastructure_usd)
+    reported, bound = usage.reported_cost_usd, reported_bound(usage, price)
+    if cost is None or price.source != "reported" or reported is None:
+        return cost
+    if bound is not None and reported <= bound:
+        return cost
+    log.warning(
+        "selfhosted.reported_cost_above_bound",
+        model=price.model,
+        reported_usd=str(reported),
+        bound_usd=str(bound),
+    )
+    return None if bound is None else bound + infrastructure_usd
 
 
 def _admitted_model(identity: _SelfhostedBillingIdentity) -> ModelRef:
@@ -329,7 +393,6 @@ async def record_selfhosted_usage(
     billing_observation = observation
     price: ProviderPrice | None = None
     reason: str | None = None
-    capped: tuple[Decimal, Decimal] | None = None
     async with sessionmaker() as db, db.begin():
         await contexts.check_session(
             db, tenant_id=tenant_id, binding_id=binding_id, native=observation.session
@@ -442,17 +505,8 @@ async def record_selfhosted_usage(
         elif reason is None and infrastructure_usd is None:
             reason = "infrastructure_unknown"
         elif reason is None and price is not None:
-            listed, price = price, billable_price(billing_observation, price)
-            if price is None:
-                reason = "web_search_unpriced"
-            elif price is not listed:
-                log.warning(
-                    "selfhosted.unlisted_rate_billed",
-                    tenant_id=str(tenant_id),
-                    model=listed.model,
-                    source=listed.source,
-                    reported_usd=str(observation.reported_cost_usd),
-                )
+            reason = _unbillable(billing_observation, price)
+            price = billable_price(billing_observation, price)
         if reason is None and price is not None and infrastructure_usd is not None:
             try:
                 billed = provider_cost_of(
@@ -460,23 +514,15 @@ async def record_selfhosted_usage(
                 )
             except (ValueError, ArithmeticError):
                 billed, reason = None, "pricing_invalid"
-            reported = observation.reported_cost_usd
             if billed is None:
                 reason = reason or "usage_counts_missing"
-            elif (
-                price.source == "reported"
-                and reported is not None
-                and reported + infrastructure_usd > billed
-            ):
-                # The frozen price bit: bill it, never silently.
-                capped = (reported, billed - infrastructure_usd)
-                log.warning(
-                    "selfhosted.cost_capped",
-                    tenant_id=str(tenant_id),
-                    model=price.model,
-                    reported_usd=str(capped[0]),
-                    frozen_usd=str(capped[1]),
-                )
+        if reason == "reported_cost_above_bound":
+            log.warning(
+                "selfhosted.reported_cost_above_bound",
+                tenant_id=str(tenant_id),
+                observation_id=observation.id,
+                reported_usd=str(observation.reported_cost_usd),
+            )
         if reason is not None:
             price = None
         settled = await record_observation_usage(
@@ -503,7 +549,6 @@ async def record_selfhosted_usage(
             revision=observation.revision,
             reason=reason,
             native_model=observation.model,
-            capped=capped if reason is None else None,
         )
         newest = await get_newest_usage_revision(db, binding_id, observation.id)
     if newest == observation.revision:  # a stale revision never replaces a newer debit

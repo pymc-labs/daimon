@@ -12,7 +12,6 @@ import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
 
 from daimon.core._models import (
     AccountingOutbox,
@@ -244,12 +243,8 @@ async def note_pending_reason(
     revision: int,
     reason: str | None,
     native_model: ModelRef | None,
-    capped: tuple[Decimal, Decimal] | None = None,
 ) -> None:
-    """Save revision status and source aliases without replacing the admitted tariff.
-
-    `capped` is (reported, frozen) USD when the frozen price capped a reported cost.
-    """
+    """Save revision status and source aliases without replacing the admitted tariff."""
     query = select(MuxOperation.record).where(
         MuxOperation.tenant_id == tenant_id,
         MuxOperation.account_id == context_account(binding_id),
@@ -284,15 +279,10 @@ async def note_pending_reason(
     models.setdefault(
         str(revision), native_model.model_dump(mode="json") if native_model is not None else None
     )
-    prior_caps = record.result.get("capped_costs")
-    caps: dict[str, JsonValue] = dict(prior_caps) if isinstance(prior_caps, dict) else {}
-    if capped is not None:
-        caps[str(revision)] = {"reported_usd": str(capped[0]), "frozen_usd": str(capped[1])}
     result: dict[str, JsonValue] = {
         **record.result,
         "pending_reasons": reasons,
         "native_models": models,
-        **({"capped_costs": caps} if caps else {}),
     }
     record = record.model_copy(update={"result": result})
     await session.execute(

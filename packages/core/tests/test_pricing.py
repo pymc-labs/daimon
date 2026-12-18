@@ -362,18 +362,18 @@ def _frozen(source: _Source, rate: str = "1", request: str = "0") -> ProviderPri
     ("source", "rate", "reported", "billed"),
     [
         ("reported", "1", "0.5", "0.5"),
-        ("reported", "1", "9", "2.01"),
+        ("reported", "1", "9", "9"),
         ("reported", "1", None, "2.01"),
         ("table", "1", "0.5", "2.01"),
         ("free", "0", "0.5", "0"),
     ],
-    ids=["reported_below", "capped", "not_reported", "table_ignores", "free"],
+    ids=["reported_below", "reported_above", "not_reported", "table_ignores", "free"],
 )
-def test_a_selfhosted_request_bills_at_most_its_frozen_price(
+def test_a_selfhosted_request_bills_its_reported_cost(
     source: _Source, rate: str, reported: str | None, billed: str
 ) -> None:
-    """A reported cost bills when lower; the frozen price is the ceiling; free bills
-    infrastructure only. Frozen: $1 input + $1 output + $0.01 request fee."""
+    """A reported cost bills, above the frozen price too; without one the frozen price
+    bills; free bills infrastructure only. Frozen: $1 input + $1 output + $0.01 request fee."""
     usage = _selfhosted(reported_cost_usd=reported)
     price = _frozen(source, rate, "0" if source == "free" else "0.01")
     cost = provider_cost_of(usage, price, infrastructure_usd=Decimal("0.01"))

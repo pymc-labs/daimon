@@ -6,7 +6,7 @@ Daimon records model usage and checks each tenant's balance before work runs. Ad
 
 The unit is one model call, not one turn. A turn can make several calls. Daimon records and debits each call once, including calls made after a stream disconnects or an interruption. Calls that use a model for media or classification are metered too.
 
-A self-hosted request is billed the cost its gateway reports, never more than the model's price when the turn was admitted, plus the infrastructure cost set in `daimon selfhosted init`. When the model lists no cache-write or search rate, the reported cost bills as reported. With none reported, cache writes bill at the input rate and a search stays pending. A free model bills only the infrastructure cost.
+A self-hosted request is billed the cost its gateway reports, plus the infrastructure cost set in `daimon selfhosted init`. A reported cost above ten times the model's price when the turn was admitted waits in `daimon usage pending` instead. With no cost reported, that price bills: cache writes with no listed rate at the input rate, and a search with no listed rate stays pending. A free model bills only the infrastructure cost.
 
 A self-hosted request bills the person, channel and agent of the reply that made it, even when the harness reports it later. If nobody writes in that conversation again, the scheduler reads it until that reply could have ended, retrying for up to a day while the harness is unreachable. Thread titles, reply checks and owner notices run on the setup's side-call model; each is checked against the balance and limits first and billed as one request. See [the self-hosted harness](self-hosted-harness.md#know-the-limits).
 

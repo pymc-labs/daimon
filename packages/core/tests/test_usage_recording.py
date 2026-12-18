@@ -740,8 +740,9 @@ async def test_a_selfhosted_side_call_is_billed_once_at_its_frozen_price(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    """The reported cost where it is lower, the frozen price as the ceiling, plus
-    infrastructure; kept on the row so caps count it; one debit per request id."""
+    """The reported cost, above the listed price too, up to the bound a side call bills
+    when past it, plus infrastructure; kept on the row so caps count it; one debit per
+    request id."""
     from typing import Any, cast
 
     from daimon.core.pricing import ProviderPrice
@@ -773,15 +774,25 @@ async def test_a_selfhosted_side_call_is_billed_once_at_its_frozen_price(
             reported_cost_usd=Decimal(reported),
         )
 
-    for request_id, reported in (("gen-1", "0.0004"), ("gen-1", "0.0004"), ("gen-2", "1")):
+    for request_id, reported in (
+        ("gen-1", "0.0004"),
+        ("gen-1", "0.0004"),
+        ("gen-2", "0.005"),
+        ("gen-3", "1"),
+    ):
         await bill(request_id, reported)
     settled = await db_session.execute(select(UsageEvent.event_id, UsageEvent.settled_usd))
     assert dict(settled.tuples().all()) == {
         "gen-1": Decimal("0.0005"),
-        "gen-2": Decimal("0.0013"),
-    }, "reported below the price bills; above it the price is the ceiling"
+        "gen-2": Decimal("0.0051"),
+        "gen-3": Decimal("0.0121"),
+    }, "reported bills, past the listed 0.0012 too; past ten times it, the bound"
     ledger = await tenant_ledger.list_for_tenant(db_session, tenant_id=tenant.id)
-    assert sorted(e.delta_usd for e in ledger) == [Decimal("-0.0026"), Decimal("-0.001")]
+    assert sorted(e.delta_usd for e in ledger) == [
+        Decimal("-0.0242"),
+        Decimal("-0.0102"),
+        Decimal("-0.001"),
+    ]
     with pytest.raises(ValueError):
         await usage_recording.record_auxiliary_usage(
             purpose="classifier",

@@ -169,11 +169,11 @@ These variables of the `harness` service tune it; set one in
 - **Spend limit.** Each reply and side call is checked against the balance
   and limits before it runs. A reply stops once its bill before markup,
   infrastructure included, passes the setup's reply limit, checked every few
-  seconds. The setup's tool-call and time limits also bound it; a
-  [long job's](long-jobs.md) own limit counts model cost only.
-- **Billing.** A request is billed what the gateway reports, capped at the
-  model's price when the turn was admitted, plus the infrastructure cost; a
-  free model bills only that cost. A stopped request is billed what OpenRouter
+  seconds. The setup's tool-call and time limits also bound it. A
+  [long job](long-jobs.md) stops once its bill passes its own limit.
+- **Billing.** A request is billed what the gateway reports, plus the
+  infrastructure cost; a free model bills only that cost. A report above ten
+  times the model's price waits in `daimon usage pending`. A stopped request is billed what OpenRouter
   reports later; elsewhere it stays unknown. [Billing](billing.md#what-is-metered)
   has the rest.
 - **Commands.** A command runs for 300 seconds at most, unless its turn sets

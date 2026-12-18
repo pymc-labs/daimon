@@ -272,32 +272,37 @@ async def test_an_unknown_cost_stays_pending_under_its_reason(sessions, tariff, 
 
 
 @pytest.mark.parametrize(
-    ("tariff", "reported", "debit", "capped"),
+    ("tariff", "reported", "debit"),
     [
-        (REPORTED, "0.001", "-0.001500", None),
-        (REPORTED, "0.01", "-0.005550", {"reported_usd": "0.01", "frozen_usd": "0.0037"}),
-        (TARIFF, "0.001", "-0.004050", None),
+        (REPORTED, "0.001", "-0.001500"),
+        # Above the listed 0.0037: the gateway routed to a dearer endpoint, and that bills.
+        (REPORTED, "0.01", "-0.015000"),
+        (TARIFF, "0.001", "-0.004050"),
     ],
-    ids=["reported_below", "frozen_caps", "table_ignores_reported"],
+    ids=["reported_below", "reported_above_listed", "table_ignores_reported"],
 )
-async def test_a_reported_cost_bills_up_to_the_frozen_price_once(
-    sessions, tariff, reported, debit, capped
-):
+async def test_a_reported_cost_bills_as_reported_once(sessions, tariff, reported, debit):
     await admit(sessions, tariff=tariff, key="priced")
     usage = observation(reported_cost_usd=Decimal(reported))
     assert await record(sessions, usage, admission_key="priced")
     assert not await record(sessions, usage, admission_key="priced"), "a replay is no receipt"
     assert await balance(sessions) == Decimal(debit), "billed once, with markup"
     assert await spent(sessions) == pytest.approx(float(Decimal(debit) / Decimal("-1.5")))
-    async with sessions() as db:
-        context = await contexts.read_context(
-            db,
-            tenant_id=TENANT,
-            binding_id="selfhosted-binding",
-            key=contexts.context_key("receipt", "selfhosted-binding", usage.id),
-        )
-    assert context is not None
-    assert context.get("capped_costs", {}).get("1") == capped, "a cap that bites is recorded"
+
+
+async def test_a_reported_cost_past_its_bound_is_held_for_the_operator(sessions):
+    """Ten times the listed 0.0037 bounds it, every count the record may lack at its
+    dearest. A side call has nowhere to wait: it bills the bound."""
+    from daimon.core.selfhosted_usage import reported_bound, selfhosted_cost
+
+    await admit(sessions, tariff=REPORTED, key="absurd")
+    price = REPORTED.price(NOW.date())
+    assert reported_bound(observation(), price) == Decimal("0.037")
+    usage = observation(reported_cost_usd=Decimal("0.04"))
+    assert not await record(sessions, usage, admission_key="absurd")
+    assert await balance(sessions) == 0, "never billed at a guess"
+    assert [gap.reason for gap in await pending(sessions)] == ["reported_cost_above_bound"]
+    assert selfhosted_cost(usage, price, infrastructure_usd=Decimal(0)) == Decimal("0.037")
 
 
 @pytest.mark.parametrize(
