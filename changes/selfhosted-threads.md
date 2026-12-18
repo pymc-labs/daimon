@@ -4,5 +4,5 @@
   be handed over to or from a self-hosted agent with the Hand over button, and a
   follow-up timer for a Daimon agent reaches a self-hosted conversation. The
   next agent reads each person's messages, including ones sent while a reply
-  ran. A hand-over to an Anthropic agent in a self-hosted conversation is
-  refused, with nothing changed.
+  ran. A self-hosted conversation can also be handed over to a Claude agent,
+  which answers it on its own model.

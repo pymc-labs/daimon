@@ -53,11 +53,7 @@ import anthropic as anthropic_pkg
 import structlog
 from daimon.core.access_policy import TenantAccessPolicy, agent_invoker_roles
 from daimon.core.admin_actions import DelegatedAction
-from daimon.core.anthropic_guard import (
-    AnthropicDisabled,
-    anthropic_disabled,
-    guard_selfhosted_channel,
-)
+from daimon.core.anthropic_guard import anthropic_disabled, independent_wake_provider_context
 from daimon.core.authz import (
     Action,
     AgentReach,
@@ -659,25 +655,12 @@ async def switch_thread_on_request(
     `dm_groups` is the platform's group lookup for a DM's grant check (`switch_dm_groups`).
     """
     try:
-        # A self-hosted conversation reads Daimon's own agents only, never Anthropic's.
-        async with guard_selfhosted_channel(
-            sessionmaker,
-            tenant_id=tenant_id,
-            platform=platform,
-            channel_id=parent_channel_id,
-            thread_id=thread_id,
-            caller_id=caller.platform_user_id,
-            force=ma_agent_id.startswith("sh_agent_"),
-        ):
+        # Each agent is read where it lives: a Daimon record locally, a Managed Agents
+        # one on Anthropic, whichever provider this conversation ran on so far.
+        async with independent_wake_provider_context():
             agent = await get_setup_agent(
                 anthropic, tenant_id=tenant_id, ma_agent_id=ma_agent_id, records=sessionmaker
             )
-    except AnthropicDisabled:
-        return SwitchOutcome(
-            switched=False,
-            text="That agent can't answer a self-hosted conversation. "
-            "Start a new conversation with it. Nothing was changed.",
-        )
     except DaimonError:
         return SwitchOutcome(
             switched=False,

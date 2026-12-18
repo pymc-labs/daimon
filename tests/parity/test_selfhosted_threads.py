@@ -38,11 +38,13 @@ from daimon.core.turn.runtimes import shares_agent_threads
 from daimon.core.turn.selfhosted_deployment import build_selfhosted_runtime
 from daimon.core.turn.selfhosted_tools import mint_turn_mcp_authorization
 from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from daimon.testing.ma_models import ma_agent
 from mux.contracts.config import BackendConfig
 from mux.contracts.ids import ModelRef, Provider, ResourceRef, ThreadRef
 from mux.contracts.resources import AgentSpec, ProviderBinding
 from mux.errors import ScopeViolation
 from mux.state.lease import Slot
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 SECRET = b"s" * 32
@@ -179,12 +181,17 @@ async def test_a_conversation_is_handed_over_to_and_from_a_selfhosted_agent(
     retained: str,
     destination: str,
 ) -> None:
-    """Never with an Anthropic call, and never to another tenant's agent."""
+    """A Daimon agent with no Anthropic call, a Claude agent read where it lives, never
+    another tenant's agent."""
     tenant_id, account_id = await _selfhosted_thread(db_session, retained=retained)
     foreign = await make_account(db_session, tenant=await make_tenant(db_session, platform="slack"))
     await db_session.commit()
+    client = cast(AsyncAnthropic, NoAnthropic())
     if destination == "anthropic":
         agent_id = "agent_research"
+        router = MARouter()
+        router.add_agent(ma_agent(id=agent_id, name="research", model="m", tenant_id=tenant_id))
+        client = build_fake_anthropic(router.dispatch)
     else:
         agent = await _agent(
             db_session_factory,
@@ -194,7 +201,7 @@ async def test_a_conversation_is_handed_over_to_and_from_a_selfhosted_agent(
         )
         agent_id = agent.id
     outcome = await switch_thread_on_request(
-        cast(AsyncAnthropic, NoAnthropic()),
+        client,
         db_session_factory,
         tenant_id=tenant_id,
         platform="slack",
@@ -206,7 +213,7 @@ async def test_a_conversation_is_handed_over_to_and_from_a_selfhosted_agent(
         channel="this channel",
         now=datetime.now(UTC),
     )
-    assert outcome.switched == (destination == "own"), outcome.text
+    assert outcome.switched == (destination != "foreign"), outcome.text
     async with db_session_factory() as session:
         responder = await get_binding(
             session,
@@ -216,7 +223,7 @@ async def test_a_conversation_is_handed_over_to_and_from_a_selfhosted_agent(
             thread_id="thread",
         )
     assert responder is not None
-    expected = agent_id if destination == "own" else "sh_agent_original"
+    expected = agent_id if outcome.switched else "sh_agent_original"
     assert responder.responder_ma_agent_id == expected
     assert not anthropic_disabled()
 
