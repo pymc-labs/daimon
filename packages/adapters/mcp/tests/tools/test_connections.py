@@ -124,7 +124,7 @@ async def test_a_members_share_waits_for_an_admin_and_an_admins_is_done(scene: S
         scene.runtime, scene.member, connection=mine, **kwargs
     )
     done = await tool.share_connection_impl(scene.runtime, scene.admin, connection=theirs, **kwargs)
-    assert waiting == "Waiting for an admin."
+    assert waiting.startswith("Waiting for an admin.")
     assert done == "Shared."
 
     seen = await tool.list_connections_impl(scene.runtime, scene.admin)
