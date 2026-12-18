@@ -990,7 +990,7 @@ def _pinned_to_agent(
     monkeypatch.setenv("DAIMON_TURN__PROVIDER_RUNTIME_FILE", str(tmp_path / "runtime.json"))
 
 
-@pytest.mark.parametrize("key", ["channel_skills", "agent_skills"])
+@pytest.mark.parametrize("key", ["channel_skills", "agent_skills", "platform_skills"])
 async def test_the_add_and_the_turns_split_agree_on_every_hosted_backend(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, key: str
 ) -> None:
@@ -998,7 +998,7 @@ async def test_the_add_and_the_turns_split_agree_on_every_hosted_backend(
     turn's split (`session_channel_skills`) does for a person's own conversation there, on
     each hosted backend (`hosted_profiles`): its own template, one without Daimon's tools,
     an operator's row pinned to the agent, and the channel's pin or own deployment; with the
-    channel's or the agent's own skills at Dynamic."""
+    channel's, the agent's own or the platform's skills at Dynamic."""
     from daimon.core.turn.session_skills import session_channel_skills
 
     agent = ma_agent(
@@ -1061,7 +1061,7 @@ async def test_the_add_and_the_turns_split_agree_on_every_hosted_backend(
                 backend_revision_origin=origin,
                 channel_skills=(_NEW,),
                 skills_left_out=(),
-                platform_skill_ids=frozenset[str](),
+                platform_skill_ids=frozenset({_NEW.skill_id} if key == "platform_skills" else ()),
             )
             request = SimpleNamespace(
                 admission=admission,

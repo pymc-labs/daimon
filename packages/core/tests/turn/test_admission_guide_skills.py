@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import httpx
+import pytest
 from daimon.core.channel_skills import PlatformSkillMemory
 from daimon.core.config import McpSettings
 from daimon.core.defaults.metadata import tenant_scoped_display_title
-from daimon.core.features.registry import DYNAMIC, GUIDE_SKILLS
+from daimon.core.features.registry import DYNAMIC, GUIDE_SKILLS, WORKSPACE_SKILLS
 from daimon.core.features.resolver import ResolvedFeature
 from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
 from daimon.core.scope import ResolvedConfig
@@ -24,13 +27,17 @@ from pydantic import HttpUrl, SecretStr
 
 _TENANT = uuid.uuid4()
 _with_guide_skills = admission_module._with_guide_skills  # pyright: ignore[reportPrivateUsage]
+_with_feature_skills = admission_module._with_feature_skills  # pyright: ignore[reportPrivateUsage]
 _MCP = McpSettings(public_url=HttpUrl("https://daimon.example"), jwt_secret=SecretStr("s"))
 _SERVER = {"type": "url", "name": DAIMON_SERVER_NAME, "url": "https://daimon.example"}
 
 
-def _admission(value: str) -> Admission:
+def _admission(value: str, artifacts: str = "off") -> Admission:
     place = FeaturePlace(_TENANT, "discord", "c1", agent_id="a")
-    features = {"notebooks": ResolvedFeature("notebooks", value, "channel")}
+    features = {
+        "notebooks": ResolvedFeature("notebooks", value, "channel"),
+        "artifacts": ResolvedFeature("artifacts", artifacts, "channel"),
+    }
     return Admission(
         account_id=uuid.uuid4(),
         agent=ma_agent(id="a", mcp_servers=[_SERVER]),
@@ -40,25 +47,30 @@ def _admission(value: str) -> Admission:
     )
 
 
-async def test_a_guide_id_is_read_only_where_its_capability_is_dynamic_and_loads() -> None:
-    """Inert: On, Off, or Dynamic without the loader reads no skills list and changes nothing;
-    Dynamic with the loader finds the seeded skill's id by its seeded title."""
-    reads: list[str] = []
-    name = next(name for name, key in GUIDE_SKILLS.items() if key == "notebooks")
-    title = tenant_scoped_display_title(tenant_id=_TENANT, name=name)
-    row = {
-        "id": "skill_marimo",
+def _row(skill_id: str, name: str) -> dict[str, str]:
+    return {
+        "id": skill_id,
         "created_at": "2026-01-01T00:00:00Z",
-        "display_title": title,
+        "display_title": tenant_scoped_display_title(tenant_id=_TENANT, name=name),
         "latest_version": "1",
         "source": "custom",
         "type": "skill",
         "updated_at": "2026-01-01T00:00:00Z",
     }
 
+
+_NOTEBOOKS = next(name for name, key in GUIDE_SKILLS.items() if key == "notebooks")
+_ROWS = [_row("skill_marimo", _NOTEBOOKS), _row("skill_artifacts", next(iter(WORKSPACE_SKILLS)))]
+
+
+async def test_a_guide_id_is_read_only_where_its_capability_is_dynamic_and_loads() -> None:
+    """Inert: On, Off, or Dynamic without the loader reads no skills list and changes nothing;
+    Dynamic with the loader finds the seeded skill's id by its seeded title."""
+    reads: list[str] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
         reads.append(request.url.path)
-        return httpx.Response(200, json={"data": [row], "next_page": None})
+        return httpx.Response(200, json={"data": _ROWS, "next_page": None})
 
     def deps(mcp: McpSettings | None) -> TurnDeps:
         fields = {
@@ -77,3 +89,46 @@ async def test_a_guide_id_is_read_only_where_its_capability_is_dynamic_and_loads
     got = await _with_guide_skills(deps(_MCP), _admission(DYNAMIC), tenant_id=_TENANT)
     assert got.dynamic_skill_ids == {"skill_marimo"}, "the guide leaves to the loader"
     assert reads == ["/v1/skills"], "one list read"
+
+
+@pytest.mark.parametrize(
+    ("profile", "carries"),
+    [
+        (None, True),
+        ("anthropic.managed_agents", True),
+        ("gemini.inline_reuse", True),
+        ("openai.persistent_workspace", True),
+        ("selfhosted.loop", False),
+    ],
+)
+async def test_every_backend_but_self_hosted_gets_the_capabilities_skills(
+    profile: str | None, carries: bool
+) -> None:
+    """A capability's skill joins the turn's platform skills, and its Dynamic guide goes to
+    the loader, on Claude, Gemini and OpenAI alike; self-hosted adds its own elsewhere."""
+    fields = {
+        "anthropic": build_fake_anthropic(
+            lambda _r: httpx.Response(200, json={"data": _ROWS, "next_page": None})
+        ),
+        "mcp": _MCP,
+        "platform_skill_memory": PlatformSkillMemory(),
+        "resolver_cache": None,
+    }
+    deps = cast(TurnDeps, SimpleNamespace(**fields))
+    revision = None if profile is None else cast(Any, SimpleNamespace(profile=profile))
+    admission = replace(
+        _admission(DYNAMIC, artifacts="on"),
+        backend_revision=revision,
+        backend_revision_origin="agent",
+    )
+    now = datetime.now(UTC)
+    got = await _with_feature_skills(
+        deps, admission, tenant_id=_TENANT, platform="discord", now=now
+    )
+    got = await _with_guide_skills(deps, got, tenant_id=_TENANT)
+    if not carries:
+        assert got is admission, "unchanged"
+        return
+    assert [s.skill_id for s in got.channel_skills] == ["skill_artifacts"], "the artifacts skill"
+    assert got.platform_skill_ids == {"skill_artifacts"}, "as a platform skill"
+    assert got.dynamic_skill_ids == {"skill_marimo"}, "the notebooks guide to the loader"

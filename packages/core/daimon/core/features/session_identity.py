@@ -35,11 +35,15 @@ class SessionIdentity:
     features existed reads as everything on, as it ran. `loads_skills`: the session can
     reach the skill loader (`skill_loading`), so Dynamic leaves its custom skills to it;
     without it Dynamic attaches them as On. `dynamic_skills`: the capability skills
-    (`WORKSPACE_SKILLS`, `GUIDE_SKILLS`) whose capability is Dynamic at the place."""
+    (`WORKSPACE_SKILLS`, `GUIDE_SKILLS`) whose capability is Dynamic at the place.
+    `carries_platform`: False for a Gemini or OpenAI conversation that goes without the
+    platform's and capabilities' skills: one not on the agent's own template copy, or one
+    made before they reached it (`recorded_identity`)."""
 
     values: Mapping[str, str] = field(default_factory=dict[str, str])
     loads_skills: bool = False
     dynamic_skills: frozenset[str] = frozenset()
+    carries_platform: bool = True
 
     @classmethod
     def of(cls, features: FeatureSnapshot | None) -> SessionIdentity:
@@ -74,14 +78,15 @@ class SessionIdentity:
         """Whether `skill`, which the skill feature `key` adds, goes to the loader instead of
         an attached slot: a custom skill whose feature, or capability, is Dynamic, whichever
         list (the agent's own, the platform's, the channel's) brings it."""
-        capability = skill.skill_id in self.dynamic_skills
+        capability = self.carries_platform and skill.skill_id in self.dynamic_skills
         loads = self._loads(key) or (self.loads_skills and capability)
         return loads and skill.type == "custom" and self.on(key)
 
     def _mode(self, skill: MaSkill, platform_skill_ids: Collection[str]) -> str:
         """ "on", "dynamic" (left to the loader) or "off" for one platform or channel skill."""
-        key = "platform_skills" if skill.skill_id in platform_skill_ids else "channel_skills"
-        if not self.on(key):
+        platform = skill.skill_id in platform_skill_ids
+        key = "platform_skills" if platform else "channel_skills"
+        if not self.on(key) or (platform and not self.carries_platform):
             return "off"
         return DYNAMIC if self.leaves(skill, key) else "on"
 

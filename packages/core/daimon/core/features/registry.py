@@ -403,10 +403,9 @@ _SESSION_IDENTITY: Final[tuple[FeatureSpec, ...]] = (
         tiers=TIERS,
         binds="session_identity",
         doc=(
-            "Daimon's skills for the chat app, such as its formatting; Dynamic loads them when "
-            f"needed. They need the read tool. {_KEPT} Claude agents only."
+            "Daimon's skills for the chat app, such as formatting; Dynamic loads them when "
+            f"needed. On Claude they need the read tool. {_KEPT}"
         ),
-        backend_tiers=_MANAGED_AGENTS_ONLY,
         platforms=EVERY_PLATFORM,
         depends_on=("tool.read",),
         authority=Authority(DelegatedAction.SKILLS),
@@ -1982,25 +1981,13 @@ FEATURE_KEYS: Final[tuple[str, ...]] = tuple(FEATURES)
 DYNAMIC_KEYS: Final[tuple[str, ...]] = tuple(k for k, s in FEATURES.items() if DYNAMIC in s.values)
 
 
-TEMPLATE_SKILL_KEYS: Final = frozenset({"agent_skills", "channel_skills"})
-"""The skill features a Gemini or OpenAI conversation reads: the platform's are Claude's only
-(`backend_platform_skills`)."""
-
-_LOADS_SKILLS: Final[Mapping[str, frozenset[str] | None]] = {
-    _ANTHROPIC: None,
-    _GEMINI: TEMPLATE_SKILL_KEYS,
-    _OPENAI: TEMPLATE_SKILL_KEYS,
-}
-"""The backends whose conversations can load skills, and for which skill features (None:
-every one)."""
+_LOADS_SKILLS: Final = frozenset({_ANTHROPIC, _GEMINI, _OPENAI})
+"""The backends whose conversations can load skills, for every skill feature."""
 
 
-def loads_skills_on(backend: str | None, key: str) -> bool:
-    """Whether Dynamic holds for `key` on `backend` (unknown: it may); elsewhere it runs as On."""
-    if backend is None:
-        return True
-    keys = _LOADS_SKILLS.get(backend, frozenset[str]())
-    return keys is None or key in keys
+def loads_skills_on(backend: str | None) -> bool:
+    """Whether Dynamic holds on `backend` (unknown: it may); elsewhere it runs as On."""
+    return backend is None or backend in _LOADS_SKILLS
 
 
 def depends_on_at(spec: FeatureSpec, backend: str | None) -> tuple[str, ...]:

@@ -234,10 +234,13 @@ def test_dynamic_combines_as_a_third_value() -> None:
     assert resolve_feature(FEATURES["channel_skills"], skills).value == DYNAMIC, "most specific"
 
 
+@pytest.mark.parametrize("key", DYNAMIC_KEYS)
 @pytest.mark.parametrize("backend", ["anthropic", "gemini", "openai"])
 @pytest.mark.parametrize("value", ["on", DYNAMIC, "off"])
-def test_agent_skills_take_each_value_on_claude_gemini_and_openai(backend: str, value: str) -> None:
-    """A Gemini or OpenAI template conversation carries the agent's own skills as its own copy
+def test_each_skill_value_holds_on_claude_gemini_and_openai(
+    key: str, backend: str, value: str
+) -> None:
+    """A Gemini or OpenAI template conversation carries every kind of skill per conversation
     (`session_channel_skills`), so Off and Dynamic hold there as on Claude, with no "runs as
     On" note (`fallback`)."""
     place = FeaturePlace(uuid.uuid4(), "discord", "c1", agent_id="a", backend=backend)
@@ -247,7 +250,7 @@ def test_agent_skills_take_each_value_on_claude_gemini_and_openai(backend: str, 
         agent_id="",
         channel_id="",
         thread_key="",
-        key="agent_skills",
+        key=key,
         value=value,
         locked=False,
         set_by=None,
@@ -255,8 +258,8 @@ def test_agent_skills_take_each_value_on_claude_gemini_and_openai(backend: str, 
         set_at=datetime.now(UTC),
         revision=1,
     )
-    found = resolve_one(FEATURES["agent_skills"], None, place, [row])
-    assert (found.value, found.fallback) == (value, None), f"{value} on {backend}"
+    found = resolve_one(FEATURES[key], None, place, [row])
+    assert (found.value, found.fallback) == (value, None), f"{key} {value} on {backend}"
 
 
 def test_a_lock_is_final_below() -> None:

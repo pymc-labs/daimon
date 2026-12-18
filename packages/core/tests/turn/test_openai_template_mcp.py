@@ -989,6 +989,19 @@ async def test_dynamic_channel_skills_load_through_a_template_conversation(
 
 
 @pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
+async def test_platform_skills_through_a_template_conversation(
+    template, switched_request, monkeypatch
+):
+    """OpenAI: the platform's skills, on its own path (`platform_skills_load`)."""
+    from .test_gemini_template_mcp import _bound, platform_skills_load
+
+    request, *_ = template
+    await platform_skills_load(
+        request, switched_request[5], monkeypatch, lambda a, **k: _bound(request, a, **k)
+    )
+
+
+@pytest.mark.parametrize("switched_request", [DAIMON_PARAMS], indirect=True)
 async def test_agent_skills_at_dynamic_and_off_through_a_template_conversation(
     template, switched_request, monkeypatch
 ):

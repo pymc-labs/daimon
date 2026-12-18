@@ -231,7 +231,7 @@ __all__ = [
     "DmSource",
     "MissingTurnConfigError",
     "admit",
-    "backend_platform_skills",
+    "carries_platform_skills",
     "StandingRequest",
     "reauthorize",
 ]
@@ -581,11 +581,9 @@ class Admission:
     # The turn-bound, session-tool and session-identity features at this place; None only
     # for hand-built admissions, which render every turn control and keep every tool.
     features: FeatureSnapshot | None = field(default=None, compare=False, repr=False)
-    # The identity values the thread's provider conversation recorded (`recorded_identity`);
-    # None when no provider conversation was read.
-    recorded_identity: tuple[tuple[str, str], ...] | None = field(
-        default=None, compare=False, repr=False
-    )
+    # What the thread's provider conversation recorded (`recorded_identity`); None when no
+    # provider conversation was read.
+    recorded_identity: SessionIdentity | None = field(default=None, compare=False, repr=False)
     # A routine fire whose admin opt-in matched this run keeps its built-in tools.
     routine_sandbox_tools: bool = field(default=False, compare=False, repr=False)
     # The GitHub answer of the room rule (`daimon.core.outside_access`), decided again by
@@ -1008,15 +1006,16 @@ async def admit_helper(
     )
 
 
-def backend_platform_skills(
-    platform_skills: tuple[MaSkill, ...], profile: str | None
-) -> tuple[MaSkill, ...]:
-    """The platform's skills a session on backend `profile` (None: the default) runs. Pure.
+def carries_platform_skills(profile: str | None) -> bool:
+    """Whether a turn on backend `profile` (None: the default) takes the platform's and the
+    capabilities' skills. Pure. Claude attaches them by id; Gemini and OpenAI carry them on
+    an agent's own template copy (`session_channel_skills` leaves them off elsewhere)."""
+    if profile in (None, MANAGED_AGENTS.profile_id):
+        return True
+    from daimon.core.turn.runtimes import hosted_backend
 
-    Another backend than Managed Agents has no Anthropic built-in skills and
-    carries a channel's skills only as a declared loss, so it gets none.
-    """
-    return platform_skills if profile in (None, MANAGED_AGENTS.profile_id) else ()
+    backend = hosted_backend(profile)
+    return backend is not None and backend.reaches_loader
 
 
 async def admit_impl(
@@ -2241,9 +2240,10 @@ async def _admit_gates(
         await resolve_preference()
         _name_backend(backend_revision)
     _refuse_managed_fallback(daimon_record=daimon_record, revision=backend_revision)
-    platform_skills = backend_platform_skills(
-        platform_skills, None if backend_revision is None else backend_revision.profile
+    carries = carries_platform_skills(
+        None if backend_revision is None else backend_revision.profile
     )
+    platform_skills = platform_skills if carries else ()
     channel_skills = (*platform_skills, *channel_skills)
 
     # The model this conversation's people chose, read fresh for every turn.
@@ -2326,9 +2326,7 @@ async def _admit_gates(
             preview.values.get(key) == DYNAMIC for key in SKILL_FEATURES
         ):
             platform_skills, extra, left_out = await gather_skills(result.agent, preview.leaves)
-            platform_skills = backend_platform_skills(
-                platform_skills, None if backend_revision is None else backend_revision.profile
-            )
+            platform_skills = platform_skills if carries else ()
             result = replace(
                 result,
                 channel_skills=(*platform_skills, *extra),
@@ -2520,7 +2518,7 @@ def _narrow_by_facts(audience: ChannelAudience | None, mode: AudienceMode) -> bo
     return mode == "on" and audience is not None and audience.source == "facts" and audience.narrow
 
 
-def _recorded(binding: ProviderBinding | None) -> tuple[tuple[str, str], ...] | None:
+def _recorded(binding: ProviderBinding | None) -> SessionIdentity | None:
     return None if binding is None else recorded_identity(binding.native_refs)
 
 
@@ -3509,7 +3507,7 @@ async def _with_feature_skills(
     a platform skill (`feature_skill_refs`): read from the turn's own features, under the
     caps (`fit_skills`), a skill the session leaves to the loader in no attached slot."""
     refs = feature_skill_refs(admission.features)
-    if not refs or not _managed(admission):
+    if not refs or not _carries(admission):
         return admission
     names = _dynamic_here(admission, WORKSPACE_SKILLS)
     memory = deps.platform_skill_memory
@@ -3569,7 +3567,7 @@ async def _with_guide_skills(
     Dynamic here, which a session leaves to the loader from whichever list brings them. The
     skills list is read only when one is Dynamic and the session reaches the loader."""
     names = _dynamic_here(admission, GUIDE_SKILLS)
-    if not names or not _managed(admission) or not admission_reaches_loader(admission, deps.mcp):
+    if not names or not _carries(admission) or not admission_reaches_loader(admission, deps.mcp):
         return admission
     memory = deps.platform_skill_memory
     await remember_seeded_skills(
@@ -3580,10 +3578,9 @@ async def _with_guide_skills(
     return replace(admission, dynamic_skill_ids=admission.dynamic_skill_ids | ids)
 
 
-def _managed(admission: Admission) -> bool:
-    """The turn runs on Managed Agents, which attaches seeded skills by id."""
+def _carries(admission: Admission) -> bool:
     revision = admission.backend_revision
-    return revision is None or revision.profile == MANAGED_AGENTS.profile_id
+    return carries_platform_skills(None if revision is None else revision.profile)
 
 
 def _dynamic_here(admission: Admission, skills: Mapping[str, str]) -> list[str]:
