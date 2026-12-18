@@ -18,9 +18,14 @@ SCOPE = Scope.legacy_host_authorized(call_site="test")
 
 class Harness:
     def __init__(
-        self, capabilities: list[str], state: str = "completed", cut: str = "", running: int = 0
+        self,
+        capabilities: list[str],
+        state: str = "completed",
+        cut: str = "",
+        running: int = 0,
+        text: str = "Hi",
     ) -> None:
-        self.capabilities, self.state = capabilities, state
+        self.capabilities, self.state, self.text = capabilities, state, text
         self.health_reads, self.requests = 0, list[dict[str, Any]]()
         # `cut` drops the send "before" or "after" the harness took it; the first `running`
         # reads of a call's state find it still running.
@@ -58,7 +63,7 @@ class Harness:
         answer = {
             "request_id": body["request_id"],
             "state": self.state,
-            "text": "" if lost else "Hi",
+            "text": "" if lost else self.text,
         }
         self.answers[body["request_id"]] = answer | ({} if lost else {"usage": usage})
         if self.cut == "after":
@@ -101,6 +106,14 @@ async def test_a_lost_call_is_an_error_with_nothing_to_bill() -> None:
     with pytest.raises(ProviderError) as raised:
         await _calls(Harness(["complete", "providers"], state="lost"))
     assert raised.value.native_code == "complete_lost"
+
+
+async def test_a_call_that_failed_after_it_was_sent_is_billed_with_no_text() -> None:
+    """The harness answers such a call `completed` with no text and the usage it spent."""
+    (result,) = await _calls(Harness(["complete", "providers"], text=""))
+    assert result.text == ""
+    assert (result.usage.request_id, result.usage.cost_usd) == ("gen-1", Decimal("0.0012"))
+    assert (result.usage.input_tokens, result.usage.output_tokens) == (50, 7)
 
 
 @pytest.fixture
