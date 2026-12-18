@@ -36,6 +36,7 @@ from daimon.core.connections import calls
 from daimon.core.connections.access import reachable
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Offered, Person, Reach
+from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.connections.upstream import NeedsSignIn, Refused
 from daimon.core.features.snapshot import FeaturePlace, feature_in
 from daimon.core.hub_identity import HubTenant
@@ -414,6 +415,8 @@ class ConnectionsHub:
             )
         if knowledge:
             lines.append("  Knowledge: " + ", ".join(f"{name} ({uri})" for name, uri in knowledge))
+        if said := await calls.instructions(deps, scope.person, scope.reach):
+            lines.append(f"  {INSTRUCTIONS}: {said}")
         if len(lines) == 1:
             lines[0] += ": nothing to use yet."
         return "\n".join(lines)
@@ -514,7 +517,8 @@ def register_connection_tools(mcp: FastMCP, hub: ConnectionsHub) -> None:
     @mcp.tool
     async def what_can_i_use(ctx: Context) -> str:  # pyright: ignore[reportUnusedFunction]
         """Show the connections you can use, workspace by workspace: their tools (and which
-        change things), skills and knowledge, and where you must sign in first."""
+        change things), skills, knowledge and server instructions, and where you must sign in
+        first."""
         return await hub.what_can_i_use(await _hub_auth(ctx))
 
     @mcp.tool

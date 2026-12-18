@@ -871,7 +871,10 @@ def register_connection_chat_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     async def review_connection(  # pyright: ignore[reportUnusedFunction]
         ctx: Context,
         connection: Handle,
-        tool: Annotated[str | None, Field(description="One of the connection's tools.")] = None,
+        tool: Annotated[
+            str | None,
+            Field(description="One of the connection's tools, or its Server instructions."),
+        ] = None,
         kind: Annotated[
             requests.ToolChoice | None,
             Field(description="read, change or off. Goes with tool."),

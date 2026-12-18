@@ -1,7 +1,8 @@
 {
   "description": [
     "Show the connections you can use, workspace by workspace: their tools (and which",
-    "change things), skills and knowledge, and where you must sign in first."
+    "change things), skills, knowledge and server instructions, and where you must sign in",
+    "first."
   ],
   "parameters": {
     "additionalProperties": false,

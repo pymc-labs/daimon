@@ -26,6 +26,7 @@ from daimon.core.config import (
 from daimon.core.connections.calls import CallDeps
 from daimon.core.connections.model import Deps
 from daimon.core.connections.personal_route import NotYetRoute
+from daimon.core.connections.review import INSTRUCTIONS
 from daimon.core.connections.upstream import UpstreamDeps
 from daimon.core.connector_relay import ToolsCache
 from daimon.core.github_credentials import encrypt_token
@@ -52,6 +53,7 @@ class Server:
 
     def __init__(self, names: list[str]) -> None:
         self.names = names
+        self.instructions: str | None = None
         self.listed = 0
         self.listed_paths: list[str] = []
         self.called: list[str] = []
@@ -61,7 +63,11 @@ class Server:
         method = message["method"]
         if method == "notifications/initialized":
             return httpx.Response(202)
+        if method in ("server/discover", "resources/list"):  # no skills, no knowledge
+            return httpx.Response(404)
         result: dict[str, object] = {}
+        if method == "initialize" and self.instructions is not None:
+            result = {"instructions": self.instructions}
         if method == "tools/list":
             self.listed += 1
             self.listed_paths.append(request.url.path)
@@ -419,3 +425,39 @@ async def test_a_hidden_tool_a_guessed_tool_and_a_paused_connection_are_refused_
         ("docs/search", "paused"),
         ("docs/search", "tool_waiting"),
     ]
+
+
+async def test_server_instructions_reach_the_hub_only_as_an_admin_approved_them(
+    sessionmaker: async_sessionmaker[AsyncSession], hub: Hub
+) -> None:
+    ana, ben = await _workspace(sessionmaker, "Acme", members=2)
+    conn = await _connect(sessionmaker, ana)
+    await _share(sessionmaker, conn, ana)
+    hub.people["ben"] = [ben]
+    hub.server.instructions = "Search before you write."
+
+    async def waiting() -> list[store.ConnectionToolRow]:
+        async with sessionmaker() as session:
+            rows = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+        return [r for r in rows if r.name == INSTRUCTIONS and r.state == "waiting"]
+
+    async with hub.serving():
+        held, _ = await hub.call("ben", "what_can_i_use")
+        (row,) = await waiting()
+        async with sessionmaker.begin() as session:
+            await store.set_tool(
+                session, tenant_id=conn.tenant_id, connection_id=conn.id, name=INSTRUCTIONS,
+                state="approved", kind="read", by=ana.account_id, now=datetime.now(UTC),
+                digest=row.digest,
+            )  # fmt: skip
+        approved, _ = await hub.call("ben", "what_can_i_use")
+        hub.server.instructions = "Write before you search."
+        hub.now += 3600  # the cached listing is stale, so the server is asked again
+        changed, _ = await hub.call("ben", "what_can_i_use")
+
+    assert INSTRUCTIONS not in held, f"instructions nobody approved reached the hub: {held}"
+    assert f"{INSTRUCTIONS}: Search before you write." in approved, approved
+    assert INSTRUCTIONS not in changed, f"a changed text was offered unreviewed: {changed}"
+    assert [r.snapshot["description"] for r in await waiting()] == ["Write before you search."], (
+        "the changed text waits for review"
+    )
