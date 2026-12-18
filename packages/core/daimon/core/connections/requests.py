@@ -315,6 +315,8 @@ async def share(
             return Refused(agents.GONE)
         if not manages(actor, conn):
             return Refused(NOT_YOURS)
+        if audience == "person" and person_id == conn.added_by:
+            return Refused(f"The person who added {conn.name} already reaches it.")
         first = not conn.reviewed
         row = await store.add_share(
             session,
@@ -605,6 +607,8 @@ async def share_agent(
     if (refusal := await _agent_refusal(deps, actor.person.tenant_id, agent)) is not None:
         return Refused(refusal)
     me = actor.person.account_id
+    if actor.admin and person_id == me:
+        return Refused("You already see every agent from your coding tool.")
     async with deps.sessions.begin() as session:
         row = await store.add_share(
             session,

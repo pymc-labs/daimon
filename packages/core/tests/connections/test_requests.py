@@ -251,6 +251,30 @@ async def test_a_share_names_someone_of_this_workspace(world: World, who: str) -
     ), "so is a named Space of it"
 
 
+async def test_the_adder_is_not_offered_a_share(world: World) -> None:
+    conn = await _add(world, world.member)
+    adder = world.member.person.account_id
+    refused = await requests.share(
+        world.deps, world.admin, conn.id, audience="person", person_id=adder
+    )
+    assert refused == Refused("The person who added Docs already reaches it.")
+    async with world.deps.sessions() as session:
+        assert await store.list_shares(session, tenant_id=world.tenant_id) == []
+
+
+async def test_an_admin_is_not_offered_a_share_of_an_agent(world: World) -> None:
+    agent = await retrieve_agent(
+        world.deps.client, AGENT_ID, scope=resource_scope(tenant_id=str(world.tenant_id))
+    )
+    me = world.admin.person.account_id
+    refused = await requests.share_agent(
+        world.deps, world.admin, agent, audience="person", person_id=me
+    )
+    assert refused == Refused("You already see every agent from your coding tool.")
+    async with world.deps.sessions() as session:
+        assert await store.list_shares(session, tenant_id=world.tenant_id) == []
+
+
 async def test_a_member_cannot_add_a_signed_or_door_connection(world: World) -> None:
     entry = SignedIdentityServer(
         name="records",
