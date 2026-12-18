@@ -93,7 +93,15 @@ from .outputs import content, listing
 from .outputs import operate as output_operation
 from .pi_adapter import PiModelAdapter, check_pi_version
 from .providers import ProviderRegistry, UnknownModelError, load_registry
-from .relay import check_extras, provider_auth
+from .relay import (
+    check_extras,
+    lookups,
+    provider_auth,
+    recorded_estimate,
+    report,
+    unseen_ending,
+    usage_record,
+)
 from .runtime import PendingInput, TurnContext, current_thread, discard_event, thread_emit
 from .storage_worker import StorageWorker
 from .workspace_setup import (
@@ -274,6 +282,10 @@ class Supervisor:
         # Why a running turn is being stopped: the first reason stands (`turn_ended.reason`).
         self.stops: dict[str, str] = {}
         self.price_of: Callable[[str], Awaitable[ModelPrice | None]] = no_price
+        # Where a late report of a stopped request asks: the served providers and their keys.
+        self.registry = ProviderRegistry({}, None)
+        self.provider_keys: Mapping[str, Mapping[str, str]] = {}
+        self.reported: set[str] = set()  # sessions whose unsettled requests were taken up
 
     def stop(self, turn_id: str, reason: str) -> None:
         """End a turn from outside its task, or from inside it when the caller raises."""
@@ -471,11 +483,43 @@ class Supervisor:
             self.tasks.pop(turn_id, None)
 
     def busy(self) -> bool:
-        """A turn is running; one parked on an approval or host call is not."""
-        return any(
-            not task.done() and not (turn_id in self.contexts and self.contexts[turn_id].pending)
-            for turn_id, task in self.tasks.items()
-        ) or any(not cleanup.done() for cleanup in self.cleanups.values())
+        """A turn is running, or a stopped request's cost is still being looked up; a turn
+        parked on an approval or host call is not."""
+        return (
+            any(
+                not task.done()
+                and not (turn_id in self.contexts and self.contexts[turn_id].pending)
+                for turn_id, task in self.tasks.items()
+            )
+            or any(not cleanup.done() for cleanup in self.cleanups.values())
+            or any(not lookup.done() for lookup in lookups.values())
+        )
+
+    async def report_unsettled(self, session_id: str | None = None) -> None:
+        """Take up again each request the journal shows closed as `usage_unavailable` and not
+        yet reported, as a stop, restart or eviction left it (`relay.report`)."""
+        for request, error, model in await self.io(self.journal.unsettled, session_id):
+            request_id = str(error.data.get("request_id"))
+            estimate = recorded_estimate(error.data)
+            if request_id in lookups or estimate is None:
+                continue
+
+            async def emit(
+                kind: EventType,
+                data: dict[str, JsonValue],
+                request: TurnRequest = request,
+                thread_id: str | None = error.thread_id,
+            ) -> None:
+                await self.io(self.durable_append, request, kind, data, thread_id)
+                self.changed.set()
+
+            try:
+                provider = self.registry.resolve(model).provider
+            except UnknownModelError:  # a provider no longer served: the estimate stands
+                await emit("usage", usage_record(request_id, model, estimate))
+                continue
+            keys = self.provider_keys.get(provider.id, {})
+            report(provider, keys, emit, request_id, model, estimate)
 
     def refresh_unhealthy(self) -> None:
         self.unhealthy = any(
@@ -650,19 +694,14 @@ class Supervisor:
                 self.changed.set()
                 return
 
+    def close_unseen(self, request: TurnRequest, message: str) -> None:
+        """Close each model request of the turn that nobody saw end (`relay.unseen_ending`)."""
+        for started in self.journal.pending_starts(request).values():
+            for kind, data in unseen_ending(started.data, message):
+                self.journal.append(request, kind, data, started.thread_id)
+
     def finish_exhausted(self, request: TurnRequest) -> None:
-        for request_id, thread_id in self.journal.pending_requests(request).items():
-            self.journal.append(
-                request,
-                "error",
-                {
-                    "kind": "usage_unavailable",
-                    "message": "Model request ended without usage",
-                    "retryable": False,
-                    "request_id": request_id,
-                },
-                thread_id,
-            )
+        self.close_unseen(request, "Model request ended without usage")
         self.journal.append(
             request, "turn_ended", {"outcome": "errored", "error": self.cleanup_error()}
         )
@@ -796,6 +835,9 @@ class Supervisor:
                 await self.cleanup_failed_turns(session_id, admission=False)
                 await self.io(self.prepare_session, session_id, after_seq)
                 self.retry_pending_checkpoint(session_id)
+                if session_id not in self.reported:
+                    self.reported.add(session_id)
+                    await self.report_unsettled(session_id)
             except ConflictError:
                 raise HTTPException(status_code=409, detail="session_bound") from None
             except ValueError:
@@ -847,18 +889,7 @@ class Supervisor:
                             "retryable": False,
                         },
                     )
-                for request_id, thread_id in self.journal.pending_requests(request).items():
-                    self.journal.append(
-                        request,
-                        "error",
-                        {
-                            "kind": "usage_unavailable",
-                            "message": "Restart left model usage uncertain",
-                            "retryable": False,
-                            "request_id": request_id,
-                        },
-                        thread_id,
-                    )
+                self.close_unseen(request, "Restart left model usage uncertain")
                 self.journal.append(
                     request,
                     "turn_ended",
@@ -1092,17 +1123,12 @@ class Supervisor:
                         self.stops.pop(request.turn_id, None)
                         return
                 original_failure = failure
-                pending = await self.io(self.journal.pending_requests, request)
-                for request_id, thread_id in pending.items():
-                    await thread_emit(emit, thread_id)(
-                        "error",
-                        {
-                            "kind": "usage_unavailable",
-                            "message": "Model request ended without usage",
-                            "retryable": False,
-                            "request_id": request_id,
-                        },
-                    )
+                pending = await self.io(self.journal.pending_starts, request)
+                for started in pending.values():
+                    for kind, data in unseen_ending(
+                        started.data, "Model request ended without usage"
+                    ):
+                        await thread_emit(emit, started.thread_id)(kind, data)
                 if original_failure is not None:
                     failure = original_failure
                 if request.session_id in self.sealed_sessions:
@@ -1248,6 +1274,10 @@ class Supervisor:
                 return
 
     async def close(self) -> None:
+        # A pending late report is left to the next start (`report_unsettled`).
+        for lookup in list(lookups.values()):
+            lookup.cancel()
+        await asyncio.gather(*lookups.values(), return_exceptions=True)
         for context in self.contexts.values():
             context.suspend()  # a turn parked on its approval waits on after the restart
         for turn_id, task in self.tasks.items():
@@ -1429,11 +1459,12 @@ def create_app(
 
     supervisor.price_of = price_of
     # Key values are read here, before `protect_process` clears the environment.
+    supervisor.registry, supervisor.provider_keys = served, provider_auth(served, os.environ)
     completions = Completions(
         supervisor.journal.root,
         served,
         complete_client or httpx.AsyncClient(timeout=COMPLETE_TIMEOUT),
-        provider_auth(served, os.environ),
+        supervisor.provider_keys,
         offered,
     )
     if not test_mode:
@@ -1464,6 +1495,7 @@ def create_app(
             completions.recover()
             if supervisor.checkpoints is None:
                 await supervisor.io(supervisor.recover)
+                await supervisor.report_unsettled()
             egress_socket = os.environ.get("HARNESS_EGRESS_SOCKET")
             forwarder = (
                 await forward_loopback(EGRESS_PORT, Path(egress_socket)) if egress_socket else None

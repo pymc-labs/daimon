@@ -837,7 +837,12 @@ class Journal:
 
     def pending_requests(self, request: TurnRequest) -> dict[str, str | None]:
         """Model requests of the turn without a usage outcome, by request id: their thread."""
-        pending: dict[str, str | None] = {}
+        return {key: event.thread_id for key, event in self.pending_starts(request).items()}
+
+    def pending_starts(self, request: TurnRequest) -> dict[str, Event]:
+        """The `model_request_started` event of each model request of the turn without a
+        usage outcome, by request id."""
+        pending: dict[str, Event] = {}
         rows = self.connection(request.session_id).execute(
             "SELECT body FROM events WHERE turn_id=? AND type IN "
             "('model_request_started', 'usage', 'error') ORDER BY seq",
@@ -849,7 +854,7 @@ class Journal:
             if not isinstance(request_id, str):
                 continue
             if event.type == "model_request_started":
-                pending[request_id] = event.thread_id
+                pending[request_id] = event
             elif event.type == "usage" or event.data.get("kind") == "usage_unavailable":
                 pending.pop(request_id, None)
         for (request_id,) in self.connection(request.session_id).execute(
@@ -857,6 +862,43 @@ class Journal:
         ):
             pending.pop(request_id, None)
         return pending
+
+    def unmeasured(self, request: TurnRequest) -> int:
+        """The turn's model requests with no `usage` yet: running, or closed as
+        `usage_unavailable` and waiting for a late report."""
+        started = {
+            key
+            for (key,) in self.connection(request.session_id).execute(
+                "SELECT json_extract(body, '$.data.request_id') FROM events WHERE turn_id=? "
+                "AND type='model_request_started'",
+                (request.turn_id,),
+            )
+        }
+        return len(started - {str(usage.get("request_id")) for usage in self.usages(request)})
+
+    def unsettled(self, session_id: str | None = None) -> list[tuple[TurnRequest, Event, str]]:
+        """Requests closed as `usage_unavailable` with an estimate and no `usage` since: each
+        turn, its error event and the model its request named."""
+        found: list[tuple[TurnRequest, Event, str]] = []
+        sessions = self.db.execute(
+            "SELECT DISTINCT session_id FROM turns WHERE ? IS NULL OR session_id=?",
+            (session_id, session_id),
+        ).fetchall()
+        for (session,) in sessions:
+            db = self.connection(session)
+            for body, model in db.execute(
+                "SELECT e.body, (SELECT json_extract(s.body, '$.data.model') FROM events s "
+                "WHERE s.type='model_request_started' AND json_extract(s.body, '$.data.request_id')"
+                "=json_extract(e.body, '$.data.request_id')) FROM events e WHERE e.type='error' "
+                "AND json_extract(e.body, '$.data.kind')='usage_unavailable' "
+                "AND json_extract(e.body, '$.data.estimate') IS NOT NULL AND NOT EXISTS "
+                "(SELECT 1 FROM events u WHERE u.type='usage' AND json_extract(u.body, "
+                "'$.data.request_id')=json_extract(e.body, '$.data.request_id')) ORDER BY e.seq"
+            ):
+                event = Event.model_validate_json(body)
+                if (request := self.find(event.turn_id)) is not None:
+                    found.append((request, event, str(model or "")))
+        return found
 
     def close(self) -> None:
         for db in self.connections.values():

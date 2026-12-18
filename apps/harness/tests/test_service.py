@@ -10,8 +10,10 @@ from daimon_harness.codex_adapter import CodexModelAdapter
 from daimon_harness.journal import Journal
 from daimon_harness.pi_adapter import PiModelAdapter
 from daimon_harness.providers import ProviderRegistry, azure, openrouter
+from daimon_harness.relay import Usage, lookups, unavailable
 from daimon_harness.service import capabilities, create_app, loop_adapter
 from mux.drivers.selfhosted.wire import Event, TurnRequest, required_capabilities
+from pydantic import JsonValue
 
 from .conftest import FakeModelAdapter, serve_harness, turn
 
@@ -204,14 +206,16 @@ async def test_failure_never_claims_completion(
         assert unavailable[0].data["request_id"] == "req-1"
 
 
-async def test_restart_durability_and_no_rerun(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sent", [None, 120])
+async def test_restart_durability_and_no_rerun(tmp_path: Path, sent: int | None) -> None:
     journal = Journal(tmp_path)
     request = TurnRequest.model_validate(turn())
     assert journal.claim(request)
     journal.append(request, "status_running", {})
-    journal.append(
-        request, "model_request_started", {"request_id": "pending-request", "model": "gpt-6-luna"}
-    )
+    started: dict[str, JsonValue] = {"request_id": "pending-request", "model": "gpt-6-luna"}
+    if sent is not None:
+        started["estimated_input_tokens"] = sent
+    journal.append(request, "model_request_started", started)
     journal.save_history(request.session_id, [{"role": "user", "content": "persisted"}])
     journal.close()
     model = FakeModelAdapter()
@@ -229,7 +233,48 @@ async def test_restart_durability_and_no_rerun(tmp_path: Path) -> None:
         assert model.calls == 0
         journal2 = Journal(tmp_path)
         assert journal2.history("session-1") == [{"role": "user", "content": "persisted"}]
+        closed = [
+            e
+            for e in journal2.events("session-1")
+            if e.type == "usage" or e.data.get("kind") == "usage_unavailable"
+        ]
         journal2.close()
+    # A request the restart cut is closed once, with its estimate when the start recorded one.
+    assert closed[0].data["kind"] == "usage_unavailable"
+    if sent is None:
+        assert len(closed) == 1
+    else:
+        assert closed[0].data["estimate"] == {"input_tokens": 120, "output_tokens": 0}
+        assert closed[1].data["estimated"] is True
+        assert closed[1].data["input_tokens"] == 120
+
+
+async def test_a_lookup_cut_by_a_stop_is_taken_up_again_at_start(tmp_path: Path) -> None:
+    journal = Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+    assert journal.claim(request)
+    journal.append(request, "status_running", {})
+    journal.append(
+        request,
+        "model_request_started",
+        {"request_id": "cut", "model": "gpt-6-luna", "estimated_input_tokens": 50},
+    )
+    journal.append(request, "error", unavailable("cut", Usage(50, 0, 7, 0, generation_id="gen-1")))
+    journal.append(request, "turn_ended", {"outcome": "interrupted"})
+    journal.close()
+    app = create_app(home=tmp_path, token="test", adapter=FakeModelAdapter())
+    async with app.router.lifespan_context(app):
+        await asyncio.gather(*lookups.values())
+        journal2 = Journal(tmp_path)
+        usage = [e for e in journal2.events("session-1") if e.type == "usage"]
+        journal2.close()
+        # A lookup still running holds the worker busy (no eviction) and a stop cancels it.
+        lookups["slow"] = pending = asyncio.create_task(asyncio.Event().wait())
+        assert app.state.supervisor.busy()
+    assert pending.cancelled()
+    lookups.pop("slow", None)
+    # No provider serves the model any more, so the recorded estimate is what is reported.
+    assert [(e.data["output_tokens"], e.data["estimated"]) for e in usage] == [(7, True)]
 
 
 async def test_invocation_json_accept_poll_cancel_and_validation(
