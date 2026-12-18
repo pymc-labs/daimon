@@ -315,6 +315,12 @@ def server_rules(
     `daimon.core.stores.agent_tool_rules` reads them. A row no Space holds yet (the calling
     agent's own, which the caller reads for that agent alone: `stores.spaces.rule_rows`)
     holds wherever its room does, and only a deny or an ask of it, as a narrowing Space's."""
+    return resolve_server_matches(server_matches(place, spaces, rules=rules, server_url=server_url))
+
+
+def server_matches(
+    place: Place, spaces: Spaces, *, rules: Iterable[RuleRow], server_url: str
+) -> Iterable[tuple[str, RuleRow]]:
     visible = visible_spaces(place, spaces)
     sources = rule_sources(place, spaces)
     # Every row that may speak here, cleared and allowing ones included, so that a row under
@@ -326,7 +332,6 @@ def server_rules(
         and (r.space_id is None or r.space_id in sources)
     ]
     held = {(r.space_id, r.channel_id, r.tool_key) for r in rows}
-    found: dict[str, ResolvedAgentToolRule] = {}
     for r in rows:
         key = current_tool_key(r.tool_key)
         if key != r.tool_key and (r.space_id, r.channel_id, key) in held:
@@ -335,7 +340,16 @@ def server_rules(
             continue
         if r.space_id not in visible.order and r.rule not in ("deny", "ask"):
             continue  # outside the Spaces in reach, only a rule that narrows holds
-        tool, rule = _tool(key), ResolvedAgentToolRule(rule=r.rule, scope=r.rule_scope)
+        yield _tool(key), r
+
+
+def resolve_server_matches(
+    matches: Iterable[tuple[str, RuleRow]],
+) -> dict[str, ResolvedAgentToolRule]:
+    found: dict[str, ResolvedAgentToolRule] = {}
+    for tool, row in matches:
+        # The matching iterator excludes clears before yielding any row.
+        rule = ResolvedAgentToolRule.model_validate({"rule": row.rule, "scope": row.rule_scope})
         found[tool] = stricter_agent_tool_rule(found.get(tool), rule) or rule
     return found
 

@@ -40,7 +40,9 @@ from daimon.core.space_access import (
     resolve_credentials,
     resolve_place,
     resolve_repo_grants,
+    resolve_server_matches,
     rule_for,
+    server_matches,
     server_rules,
     visible_spaces,
 )
@@ -661,3 +663,15 @@ async def test_a_space_taken_out_of_the_policy_stops_resolving(db_session: Async
     await write({})
     undecided = Place(tenant.id, "discord", Room(pinned), person, known=True)
     assert set((await resolve_place(db_session, undecided)).credentials) == {WIKI}
+
+
+def test_server_matches_keep_the_rows_that_produced_the_room_answer() -> None:
+    place = at("open-room", standing=Standing((WORKSPACE,)))
+    global_row = RuleRow(WS, "find/lookup", FIND, None, "deny")
+    room_row = RuleRow(WS, "alias/lookup", FIND + "/", "open-room", "allow")
+    hidden = RuleRow(SET_A, "find/lookup", FIND, None, "ask")
+    rows = (global_row, room_row, hidden)
+    matches = tuple(server_matches(place, OPEN, rules=rows, server_url=FIND))
+    assert tuple(tool for tool, _ in matches) == ("lookup", "lookup")
+    assert matches[0][1] is global_row and matches[1][1] is room_row
+    assert resolve_server_matches(matches) == server_rules(place, OPEN, rules=rows, server_url=FIND)

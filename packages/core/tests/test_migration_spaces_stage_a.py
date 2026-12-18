@@ -17,8 +17,9 @@ from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from daimon.core._models import Base
+from daimon.core.authz import Subject
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.stores import github_access
+from daimon.core.stores import agent_tool_rules, github_access
 from daimon.core.stores.agent_rekey import rekey_agent
 from daimon.core.stores.spaces import room_set_id, workspace_space_id
 from daimon.testing.factories import make_account, make_tenant
@@ -720,3 +721,37 @@ async def test_a_retry_after_a_cut_short_index_build_ends_with_every_index_valid
             )
 
     await connection.run_sync(cut_short_then_retried)
+
+
+async def test_rule_insert_preflight_reads_the_same_space_key_as_the_trigger(
+    db_session: AsyncSession,
+) -> None:
+    await _with_triggers(db_session)
+    tenant = (await make_tenant(db_session)).id
+    space = workspace_space_id(tenant)
+    agent = f"space:{space}"
+    key = "source/write"
+    assert (
+        await agent_tool_rules.rule_writer_space(db_session, tenant_id=tenant, agent_id=agent)
+        == space
+    )
+    await agent_tool_rules.set_rule(
+        db_session,
+        tenant_id=tenant,
+        agent_id=agent,
+        agent_name="Space",
+        tool_key=key,
+        server_url="https://source.example/mcp",
+        rule=None,
+        actor=Subject(is_admin=True),
+        set_by="admin",
+        expected_revision=0,
+    )
+    saved = await agent_tool_rules.get_space_rule(
+        db_session,
+        tenant_id=tenant,
+        space_id=space,
+        tool_key=key,
+    )
+    assert saved is not None
+    assert (saved.agent_id, saved.space_id, saved.rule, saved.revision) == (agent, space, None, 1)

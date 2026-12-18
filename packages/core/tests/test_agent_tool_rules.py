@@ -33,6 +33,7 @@ from daimon.core.turn.approvals import (
     channel_for_tool_rules,
     daimon_rule_tools_for,
     interactive_decider,
+    resolve_bound_rule,
     unattended_decider,
 )
 from sqlalchemy import Index, Table, select
@@ -1348,3 +1349,56 @@ async def test_a_rule_on_an_older_tool_holds_for_the_new_tool_call_that_stands_f
     assert not (await decide(call("schedules", action="remove", id="the digest"))).allow
     assert (await decide(call("schedules", action="list"))).allow
     assert len(prompts) == 1
+
+
+async def test_inventory_and_live_lookup_agree_on_exact_urls_and_clears(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    tenant = await _tenant(db_session)
+    await _set(db_session, tenant, _OLD_TOOL, "allow", channel_id="home")
+    await _set(db_session, tenant, _NEW_TOOL, None, channel_id="home")
+    await _set(db_session, tenant, _OLD_TOOL, "ask")
+    await _set(db_session, tenant, "*", "deny", url=_DAIMON_URL + "/")
+    saved = await store.list_stored_rules(db_session, tenant_id=tenant)
+    call = _call(_NEW_TOOL, _DAIMON)
+    urls = {_DAIMON: _DAIMON_URL}
+    also = {_DAIMON: _DAIMON_URL + "/"}
+
+    async def read(key: str, url: str, channel: str | None):
+        matched = store.call_matches(
+            saved,
+            tenant_id=tenant,
+            agent_id="ma-1",
+            tool_key=key,
+            server_url=url,
+            channel_id=channel,
+        )
+        return store.resolve_call(matched), matched
+
+    plain = agent_rule_lookup(
+        db_session_factory, tenant_id=tenant, agent_id="ma-1", server_urls=urls, channel_id="home"
+    )
+    healed = agent_rule_lookup(
+        db_session_factory,
+        tenant_id=tenant,
+        agent_id="ma-1",
+        server_urls=urls,
+        channel_id="home",
+        also_urls=also,
+    )
+    for extra, live, expected, keys in (
+        ({}, plain, "ask", (f"{_DAIMON}/{_OLD_TOOL}",)),
+        (also, healed, "deny", (f"{_DAIMON}/{_OLD_TOOL}", f"{_DAIMON}/*")),
+    ):
+        result, matches = await resolve_bound_rule(
+            call,
+            read,
+            server_urls=urls,
+            channel_id="home",
+            also_urls=extra,
+        )
+        assert result == await live(call) == ResolvedAgentToolRule(rule=expected)
+        assert tuple(row.tool_key for row in matches) == keys
+        assert all(row.channel_id is None and any(row is item for item in saved) for row in matches)
+
+    assert await resolve_bound_rule(call, read, server_urls={}) == (None, ())

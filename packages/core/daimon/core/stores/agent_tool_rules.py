@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Literal, Protocol
 
 import structlog
 from daimon.core._models import AgentToolRuleHistoryRecord, AgentToolRuleRecord, Tenant
@@ -22,8 +22,8 @@ from daimon.core.tool_safety import (
     ResolvedAgentToolRule,
     stricter_agent_tool_rule,
 )
-from pydantic import BaseModel
-from sqlalchemy import or_, select
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import Select, Uuid, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 _log = structlog.get_logger(__name__)
@@ -45,7 +45,24 @@ def _with_old_keys(tool_keys: Collection[str]) -> list[str]:
     return [*tool_keys, *(_OLD_KEY[key] for key in tool_keys if key in _OLD_KEY)]
 
 
-def _current(rows: Sequence[AgentToolRuleRecord]) -> list[AgentToolRuleRecord]:
+class RuleRecord(Protocol):
+    @property
+    def tenant_id(self) -> uuid.UUID: ...
+    @property
+    def agent_id(self) -> str: ...
+    @property
+    def channel_id(self) -> str | None: ...
+    @property
+    def tool_key(self) -> str: ...
+    @property
+    def server_url(self) -> str: ...
+    @property
+    def rule(self) -> str | None: ...
+    @property
+    def scope(self) -> str: ...
+
+
+def _current[Record: RuleRecord | AgentToolRuleRecord](rows: Sequence[Record]) -> list[Record]:
     """`rows` as the current tool names see them.
 
     A rule stored under a renamed tool's old key stands for the tool until the same
@@ -81,6 +98,12 @@ class AgentToolRule(BaseModel):
     revision: int
     set_by: str
     set_at: datetime
+
+
+class StoredAgentToolRule(AgentToolRule):
+    model_config = ConfigDict(frozen=True)
+
+    space_id: uuid.UUID | None
 
 
 class AgentToolRuleChange(BaseModel):
@@ -171,6 +194,34 @@ async def list_rules(
     return [_view(row) for row in _current(rows)]
 
 
+async def list_stored_rules(
+    session: AsyncSession, *, tenant_id: uuid.UUID
+) -> list[StoredAgentToolRule]:
+    """Include both saved aliases and tombstones with their original placement."""
+    row = AgentToolRuleRecord
+    query = (
+        select(
+            row.tenant_id,
+            row.space_id,
+            row.agent_id,
+            row.agent_name,
+            row.tool_key,
+            row.channel_id,
+            row.server_url,
+            row.rule,
+            row.scope,
+            row.revision,
+            row.set_by,
+            row.set_at,
+        )
+        .where(row.tenant_id == tenant_id)
+        .order_by(row.id)
+    )
+    with session.no_autoflush:
+        rows = (await session.execute(query)).mappings()
+    return [StoredAgentToolRule.model_validate(saved) for saved in rows]
+
+
 async def get_rule(
     session: AsyncSession,
     *,
@@ -179,15 +230,87 @@ async def get_rule(
     tool_key: str,
     channel_id: str | None = None,
 ) -> AgentToolRule | None:
-    row = await session.scalar(
-        select(AgentToolRuleRecord).where(
-            AgentToolRuleRecord.tenant_id == tenant_id,
-            AgentToolRuleRecord.agent_id == agent_id,
-            AgentToolRuleRecord.tool_key == tool_key,
-            AgentToolRuleRecord.channel_id.is_not_distinct_from(channel_id),
+    row = await session.scalar(_agent_key(tenant_id, agent_id, tool_key, channel_id))
+    return _view(row) if row is not None else None
+
+
+def _agent_key(
+    tenant_id: uuid.UUID, agent_id: str, tool_key: str, channel_id: str | None
+) -> Select[tuple[AgentToolRuleRecord]]:
+    row = AgentToolRuleRecord
+    return select(row).where(
+        row.tenant_id == tenant_id,
+        row.agent_id == agent_id,
+        row.tool_key == tool_key,
+        row.channel_id.is_not_distinct_from(channel_id),
+    )
+
+
+async def get_space_rule(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    space_id: uuid.UUID,
+    tool_key: str,
+    channel_id: str | None = None,
+) -> StoredAgentToolRule | None:
+    row = AgentToolRuleRecord
+    held = await session.scalar(
+        select(row).where(
+            row.tenant_id == tenant_id,
+            row.space_id == space_id,
+            row.tool_key == tool_key,
+            row.channel_id.is_not_distinct_from(channel_id),
         )
     )
-    return _view(row) if row is not None else None
+    if held is None:
+        return None
+    return StoredAgentToolRule(space_id=held.space_id, **_view(held).model_dump())
+
+
+async def rule_writer_space(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str
+) -> uuid.UUID | None:
+    return await session.scalar(select(func.space_of_rule_agent(tenant_id, agent_id, type_=Uuid())))
+
+
+def _call_channels(channel_id: str | None) -> tuple[str | None, ...]:
+    return (None,) if channel_id is None else (None, channel_id)
+
+
+def call_matches[Record: RuleRecord | AgentToolRuleRecord](
+    rows: Sequence[Record],
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    tool_key: str,
+    server_url: str,
+    channel_id: str | None = None,
+) -> tuple[Record, ...]:
+    keys = _with_old_keys((tool_key,))
+    channels = _call_channels(channel_id)
+    candidates = [
+        row
+        for row in rows
+        if row.tenant_id == tenant_id
+        and row.agent_id == agent_id
+        and row.tool_key in keys
+        and row.channel_id in channels
+    ]
+    return tuple(
+        row for row in _current(candidates) if row.server_url == server_url and row.rule is not None
+    )
+
+
+def resolve_call(
+    matches: Iterable[RuleRecord | AgentToolRuleRecord],
+) -> ResolvedAgentToolRule | None:
+    resolved: ResolvedAgentToolRule | None = None
+    for row in matches:
+        resolved = stricter_agent_tool_rule(
+            resolved, ResolvedAgentToolRule.model_validate({"rule": row.rule, "scope": row.scope})
+        )
+    return resolved
 
 
 async def get_for_call(
@@ -199,31 +322,31 @@ async def get_for_call(
     server_url: str,
     channel_id: str | None = None,
 ) -> ResolvedAgentToolRule | None:
-    channel_match = (
-        AgentToolRuleRecord.channel_id.is_(None)
-        if channel_id is None
-        else or_(
-            AgentToolRuleRecord.channel_id == channel_id,
-            AgentToolRuleRecord.channel_id.is_(None),
-        )
-    )
+    row = AgentToolRuleRecord
+    rooms = _call_channels(channel_id)
     rows = (
         await session.scalars(
-            select(AgentToolRuleRecord).where(
-                AgentToolRuleRecord.tenant_id == tenant_id,
-                AgentToolRuleRecord.agent_id == agent_id,
-                AgentToolRuleRecord.tool_key.in_(_with_old_keys([tool_key])),
-                channel_match,
+            select(row).where(
+                row.tenant_id == tenant_id,
+                row.agent_id == agent_id,
+                row.tool_key.in_(_with_old_keys((tool_key,))),
+                or_(
+                    row.channel_id.is_(None),
+                    *(row.channel_id == room for room in rooms if room is not None),
+                ),
             )
         )
     ).all()
-    rows = [row for row in _current(rows) if row.server_url == server_url and row.rule is not None]
-    resolved: ResolvedAgentToolRule | None = None
-    for row in rows:
-        resolved = stricter_agent_tool_rule(
-            resolved, ResolvedAgentToolRule.model_validate({"rule": row.rule, "scope": row.scope})
+    return resolve_call(
+        call_matches(
+            rows,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            tool_key=tool_key,
+            server_url=server_url,
+            channel_id=channel_id,
         )
-    return resolved
+    )
 
 
 async def deny_rules_for_trusted_tool(
@@ -333,26 +456,19 @@ async def daimon_rule_tools(
     return frozenset(names)
 
 
-async def set_rule(
+async def validate_rule_edit(
     session: AsyncSession,
     *,
     tenant_id: uuid.UUID,
-    agent_id: str,
     agent_name: str,
     tool_key: str,
-    channel_id: str | None = None,
+    channel_id: str | None,
     server_url: str,
     rule: Rule | None,
-    scope: Scope = "chat",
-    set_by: str,
+    scope: Scope,
     actor: Subject,
-    expected_revision: int | None = None,
-) -> AgentToolRule:
-    """Write a rule or tombstone and append history, serialized per tenant.
-
-    `expected_revision=None` is an unconditional admin edit. For CAS, zero
-    means no row yet. A clear of a missing row still writes revision one.
-    """
+) -> None:
+    """Check the same authorization and input constraints as the writer, without locking."""
     action = (
         Action.SET_AGENT_TOOL_RULE if channel_id is None else Action.SET_CHANNEL_AGENT_TOOL_RULE
     )
@@ -387,17 +503,43 @@ async def set_rule(
         raise ValueError("tool_key must be exactly server/tool with a server URL")
     if rule not in (None, "allow", "ask", "deny") or scope not in ("chat", "chat_and_routines"):
         raise ValueError("invalid agent tool rule or scope")
+
+
+async def set_rule(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    agent_name: str,
+    tool_key: str,
+    channel_id: str | None = None,
+    server_url: str,
+    rule: Rule | None,
+    scope: Scope = "chat",
+    set_by: str,
+    actor: Subject,
+    expected_revision: int | None = None,
+) -> AgentToolRule:
+    """Write a rule or tombstone and append history, serialized per tenant.
+
+    `expected_revision=None` is an unconditional admin edit. For CAS, zero
+    means no row yet. A clear of a missing row still writes revision one.
+    """
+    await validate_rule_edit(
+        session,
+        tenant_id=tenant_id,
+        agent_name=agent_name,
+        tool_key=tool_key,
+        channel_id=channel_id,
+        server_url=server_url,
+        rule=rule,
+        scope=scope,
+        actor=actor,
+    )
     await session.scalar(
         select(Tenant.id).where(Tenant.id == tenant_id).with_for_update(key_share=True)
     )
-    row = await session.scalar(
-        select(AgentToolRuleRecord).where(
-            AgentToolRuleRecord.tenant_id == tenant_id,
-            AgentToolRuleRecord.agent_id == agent_id,
-            AgentToolRuleRecord.tool_key == tool_key,
-            AgentToolRuleRecord.channel_id.is_not_distinct_from(channel_id),
-        )
-    )
+    row = await session.scalar(_agent_key(tenant_id, agent_id, tool_key, channel_id))
     revision = row.revision if row is not None else 0
     if expected_revision is not None and revision != expected_revision:
         raise StaleAgentToolRule(f"expected revision {expected_revision}, found {revision}")
