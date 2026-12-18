@@ -119,6 +119,7 @@ async def build_runtime(settings: Settings) -> AsyncIterator[WebRuntime]:
     """Open the database and HTTP client, and build the runtime around them."""
     if settings.web is None:
         raise ValueError("Web runtime requires configured web settings")
+    _ = settings.mcp_identity.ordinary_servers
     web = settings.web
     keys = tuple(k.get_secret_value() for k in settings.crypto.keys)
     engine = build_engine(

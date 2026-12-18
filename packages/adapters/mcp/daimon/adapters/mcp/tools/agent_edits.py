@@ -98,7 +98,7 @@ def _change_deps(runtime: McpRuntime, auth: AuthIdentity | None = None) -> Agent
             url=base,
             secret=secret.get_secret_value().encode(),
             now=now,
-            relay_names=frozenset(s.name for s in settings.mcp_identity.servers),
+            relay_names=frozenset(s.name for s in settings.mcp_identity.ordinary_servers),
         )
         if base is not None and secret is not None
         else None

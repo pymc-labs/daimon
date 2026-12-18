@@ -18,7 +18,7 @@ import pytest
 from cryptography.fernet import MultiFernet
 from daimon.core import mcp_tool_annotations
 from daimon.core.agent_mcp_credentials import ResolvedMcpCredential
-from daimon.core.config import McpIdentitySettings
+from daimon.core.config import DoorServer, McpIdentitySettings
 from daimon.core.mcp_identity import encode_seed, generate_signing_key, relay_url
 from daimon.core.mcp_oauth.discovery import read_mcp_catalogue
 from daimon.core.mcp_server_url import canonical_mcp_url
@@ -49,6 +49,24 @@ _ON = ToolSafetyPolicy(enabled=True, trusted_annotations=("bridge",))
 _UNTRUSTED = ToolSafetyPolicy(enabled=True)
 _BRIDGE_URL = "https://bridge.example.com/mcp"
 _SERVERS = {"bridge": _BRIDGE_URL}
+
+
+def test_a_typed_door_reserves_its_name_without_a_catalogue_entry() -> None:
+    door = DoorServer(
+        name="orchard-ledger",
+        url="https://orchard.example/mcp",
+        issuer="daimon",
+        audience="orchard-ledger",
+        workspaces=["discord:1"],
+        agents=["Orchard"],
+        door={"tools": []},
+    )
+    identity = McpIdentitySettings(servers=[door])
+    relays = relay_catalogues(
+        identity, public_url=None, workspace="discord:1", agent_name="Orchard"
+    )
+    assert relays.names == {"orchard-ledger"}, "the name is held without a public URL"
+    assert relays.entries == {}, "the declaration creates no ordinary catalogue entry"
 
 
 def _call(tool: str, server: str | None = "bridge") -> ToolCall:

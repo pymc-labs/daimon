@@ -42,7 +42,7 @@ from daimon.adapters.mcp.identity_relay import (
 )
 from daimon.adapters.mcp.tools import _session_gate
 from daimon.core.agent_chat_requester import EarlierTurn, record_driver
-from daimon.core.config import McpIdentitySettings, SignedIdentityServer
+from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.ma_identity import derive_agent_uuid
@@ -115,6 +115,22 @@ def test_known_servers_selects_configured_entries_in_order() -> None:
     for server in identity.servers:
         assert selected[server.name] is server, "select the configured entry itself"
     assert known_servers(McpIdentitySettings()) == {}, "empty settings select no servers"
+
+
+def test_known_servers_keeps_a_typed_door_without_an_ordinary_client() -> None:
+    door = DoorServer(
+        name="orchard-ledger",
+        url="https://orchard.example/mcp",
+        issuer="daimon",
+        audience="orchard-ledger",
+        workspaces=["discord:1"],
+        agents=["Orchard"],
+        door={"tools": []},
+    )
+    identity = McpIdentitySettings(servers=[SERVER, door])
+    assert identity.ordinary_servers == (SERVER,)
+    assert known_servers(identity) == {"tools": SERVER, "orchard-ledger": door}
+    assert known_servers(identity)["orchard-ledger"] is door
 
 
 def _public_ca() -> tuple[str, bytes]:

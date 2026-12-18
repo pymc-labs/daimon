@@ -540,7 +540,7 @@ async def _load_mcp_skill(
         relay_base=relay_base(str(public_url)) if public_url is not None else None,
         relay_servers={
             configured.name: configured
-            for configured in identity.servers
+            for configured in identity.ordinary_servers
             if configured.auth == "signed"
         },
         relay_token=relay_token,

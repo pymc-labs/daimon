@@ -49,7 +49,7 @@ def change_deps(runtime: WebRuntime, caller: WebCaller | None = None) -> AgentCh
             url=base,
             secret=secret.get_secret_value().encode(),
             now=runtime.now,
-            relay_names=frozenset(s.name for s in runtime.settings.mcp_identity.servers),
+            relay_names=frozenset(s.name for s in runtime.settings.mcp_identity.ordinary_servers),
         )
         if base is not None and secret is not None
         else None

@@ -226,7 +226,7 @@ def _validate_settings(
         )
     missing = [
         server.name
-        for server in settings.mcp_identity.servers
+        for server in settings.mcp_identity.ordinary_servers
         if server.auth == "bearer" and server.name not in settings.mcp_identity.bearers
     ]
     if missing:
@@ -464,10 +464,10 @@ def create_mcp_app(
 
     identity = effective_settings.mcp_identity
     relay_clients: dict[str, httpx.AsyncClient] = {}
-    if identity.servers:
+    if ordinary := identity.ordinary_servers:
         from daimon.adapters.mcp.identity_relay import build_relay_clients
 
-        relay_clients = build_relay_clients(identity.servers)
+        relay_clients = build_relay_clients(ordinary)
     # The GitHub MCP router serves sessions whose App grants need more than one
     # token. It decrypts those tokens, so it needs the App and the crypto keys.
     github_router_client: httpx.AsyncClient | None = None

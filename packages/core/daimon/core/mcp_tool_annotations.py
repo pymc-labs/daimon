@@ -232,7 +232,8 @@ def relay_catalogues(
     server: the relay URL itself, as only the relay signs callers (`RelayRead.SESSION`).
     A server the relay would refuse this workspace (`<platform>:<id>`) or agent is left
     out, as the relay route applies the same allowlists; its name is still recorded."""
-    names = frozenset(server.name for server in identity.servers)
+    ordinary = identity.ordinary_servers
+    names = frozenset(server.name for server in ordinary) | identity.door_names
     if public_url is None:
         return RelayCatalogues(names=names, own_reads=own_reads)
     base = relay_base(public_url)
@@ -249,7 +250,7 @@ def relay_catalogues(
         own_reads=own_reads,
         entries={
             canonical_mcp_url(base + server.name): entry(server)
-            for server in identity.servers
+            for server in ordinary
             if (server.workspaces is None or workspace in server.workspaces)
             and (not server.agents or agent_name in server.agents)
         },
@@ -265,7 +266,7 @@ async def tenant_relay_catalogues(
     agent_name: str,
 ) -> RelayCatalogues:
     """`relay_catalogues` for a tenant's workspace, read only when a relay server exists."""
-    if not identity.servers:
+    if not identity.ordinary_servers:
         return relay_catalogues(identity, public_url=public_url, workspace=None, agent_name="")
     async with sessionmaker() as db:
         tenant = await get_tenant(db, tenant_id)

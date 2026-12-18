@@ -13,6 +13,7 @@ from daimon.core.config import (
     ArtifactsSettings,
     DatabaseSettings,
     DiscordSettings,
+    DoorServer,
     HubSettings,
     McpIdentitySettings,
     McpOAuthClientSettings,
@@ -1455,3 +1456,55 @@ def test_overridden_identity_sources_keep_the_effective_empty_list(
     identity = load_settings(_env_file=None).mcp_identity
     assert identity.servers == [], "the effective ordinary list stays empty"
     assert identity.model_dump()["servers"] == [], "the empty list keeps its public rendering"
+
+
+def _declared_door() -> DoorServer:
+    return DoorServer(
+        name="orchard-ledger",
+        url="https://orchard.example/mcp",
+        issuer="daimon",
+        audience="orchard-ledger",
+        workspaces=["discord:1"],
+        agents=["Orchard"],
+        door={"tools": []},
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_typed_door_keeps_ordinary_identity_and_source_position(reverse: bool) -> None:
+    ordinary = SignedIdentityServer(
+        name="billing", url="https://tools.example/mcp", issuer="daimon", audience="billing"
+    )
+    door = _declared_door()
+    items = [door, ordinary] if reverse else [ordinary, door]
+    identity = McpIdentitySettings(servers=items)
+    assert identity.servers == [ordinary], "the public list contains only ordinary servers"
+    assert identity.ordinary_servers == (ordinary,), "ordinary selection keeps the instance"
+    assert identity.ordinary_servers[0] is ordinary, "the selected instance is unchanged"
+    assert identity.doors == (door,), "the door stays in the private partition"
+    assert identity.door_names == frozenset({"orchard-ledger"}), "the exact name is reserved"
+    assert identity._door_entries[0][0] == (0 if reverse else 1), "the source position is kept"
+    assert len(identity.model_dump()["servers"]) == 1, "the public dump excludes doors"
+    assert McpIdentitySettings.model_validate(identity).doors == (door,), (
+        "revalidation keeps the private partition"
+    )
+
+
+def test_ordinary_selection_rejects_an_inserted_door_without_private_doors() -> None:
+    identity = McpIdentitySettings()
+    identity.servers.append(_declared_door())
+    with pytest.raises(ValueError, match="invalid identity server selection"):
+        _ = identity.ordinary_servers
+
+
+def test_identity_reassignment_cannot_change_live_door_membership() -> None:
+    settings = Settings(
+        _env_file=None,
+        database=DatabaseSettings(url="postgresql+asyncpg://u:p@h:5432/d"),
+        mcp_identity=McpIdentitySettings(servers=[_declared_door()]),
+    )
+    with pytest.raises(ValueError, match="fresh settings"):
+        settings.mcp_identity = McpIdentitySettings()
+    with pytest.raises(ValueError, match="fresh settings"):
+        del settings.mcp_identity
+    assert settings.mcp_identity.door_names == frozenset({"orchard-ledger"})

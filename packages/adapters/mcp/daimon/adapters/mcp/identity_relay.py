@@ -489,7 +489,7 @@ def _relay_reads(
 
 def known_servers(identity: McpIdentitySettings) -> dict[str, SignedIdentityServer]:
     """Return which configured server each name selects."""
-    return {server.name: server for server in identity.servers}
+    return {server.name: server for server in (*identity.ordinary_servers, *identity.doors)}
 
 
 def build_identity_relay_route(

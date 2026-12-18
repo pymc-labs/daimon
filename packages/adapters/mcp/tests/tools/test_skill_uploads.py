@@ -35,7 +35,7 @@ from daimon.adapters.mcp.tools.skill_uploads import (
 )
 from daimon.core import mcp_identity
 from daimon.core.agent_mcp_credentials import save_agent_mcp_credential
-from daimon.core.config import SignedIdentityServer
+from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.defaults.metadata import tenant_scoped_display_title
 from daimon.core.github_credentials import encrypt_token
 from daimon.core.ma_identity import derive_agent_uuid
@@ -178,8 +178,7 @@ async def _world(factory: async_sessionmaker[AsyncSession], *, managed: bool = F
     settings.mcp.app_root_url = "https://daimon.example"
     settings.mcp.jwt_secret = SecretStr("proxy-secret")
     settings.microsoft_accounts.configured = False
-    settings.mcp_identity.signing_key = None
-    settings.mcp_identity.servers = []
+    settings.mcp_identity = McpIdentitySettings()
     runtime = McpRuntime(
         session_factory=factory,
         client=build_fake_anthropic(
