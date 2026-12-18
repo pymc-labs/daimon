@@ -6,11 +6,12 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon_harness import relay
 from mux.testing.fake_model_server import Usage, say
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
-from .selfhosted_e2e import E2E, MARKUP, cost, replying, selfhosted_e2e
+from .selfhosted_e2e import ASK, E2E, MARKUP, PROMPT, cost, replying, selfhosted_e2e
 
 
 @pytest.fixture
@@ -85,3 +86,23 @@ async def test_the_gateway_record_of_a_stopped_request_is_billed_exactly_once(
     assert (debit.reason, debit.estimate) == ("turn_debit", None)
     assert -debit.delta_usd == cost(1000, 200) * MARKUP
     assert not await e2e.estimated()
+
+
+@pytest.mark.parametrize("answer", ["approved", "denied"])
+async def test_a_call_that_needs_approval_waits_for_the_person(
+    e2e: E2E, answer: ConfirmationAnswer
+) -> None:
+    call = {"call_id": "c1", "name": "write", "arguments": {"path": "a.txt", "content": "x"}}
+    e2e.pi.script([PROMPT, ASK, {"tool": call}, *replying("Done")[2:]])
+    e2e.gateway.script([say("Writing")])
+    asked: list[ConfirmationPrompt] = []
+
+    async def confirm(prompt: ConfirmationPrompt) -> ConfirmationAnswer:
+        asked.append(prompt)
+        return answer
+
+    reply = await e2e.reply("Write a file", confirm=confirm)
+
+    assert len(asked) == 1, "the call waited for one decision"
+    assert bool(list(e2e.home.rglob("work/a.txt"))) is (answer == "approved")
+    assert reply.outcome.state.error is None
