@@ -318,11 +318,12 @@ class McpSettings(BaseModel):
     bundle_ttl_days: int = Field(
         default=90,
         description=(
-            "How long an uploaded bundle object is retained on the Files API "
-            "before deletion. Deletion is performed by the scheduler's "
+            "How long an uploaded bundle is retained before deletion. A Claude "
+            "agent's object on the Files API is deleted by the scheduler's "
             "pending-file sweeper, not by this process directly — a "
             "deployment running no scheduler will never reclaim these "
-            "objects."
+            "objects. For an agent on another provider, Daimon keeps the "
+            "bundle itself and its retention sweep deletes it."
         ),
     )
     operator_calls_per_minute: int = Field(

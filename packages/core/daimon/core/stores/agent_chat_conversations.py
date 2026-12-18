@@ -38,6 +38,7 @@ class AgentChatConversationRow(BaseModel):
     personal_memory: bool
     billing_exempt: str | None
     seal_ids: str
+    bundle_id: uuid.UUID | None
     agent_revision: str
     title: str | None
     session_id: str | None
@@ -93,11 +94,13 @@ async def create(
     personal_memory: bool,
     billing_exempt: str | None,
     seal_ids: str = "",
+    bundle_id: uuid.UUID | None = None,
     agent_revision: str,
     title: str | None,
     now: datetime,
 ) -> AgentChatConversationRow:
-    """A conversation with no turn yet (`begin_turn` starts one)."""
+    """A conversation with no turn yet (`begin_turn` starts one), whose turns carry the
+    report bundle `bundle_id` until one ends without error."""
     row = AgentChatConversation(
         id=conversation_id,
         tenant_id=tenant_id,
@@ -111,6 +114,7 @@ async def create(
         personal_memory=personal_memory,
         billing_exempt=billing_exempt,
         seal_ids=seal_ids,
+        bundle_id=bundle_id,
         agent_revision=agent_revision,
         title=title,
         status="idle",
@@ -237,6 +241,8 @@ async def finish_turn(
     )
     if current is None or current.status != "running":
         return None
+    if error is None:
+        current.bundle_id = None
     if current.next_message is not None and current.archived_at is None:
         current.turn_id, current.message = current.next_turn_id, current.next_message
         current.role, current.role_ids = current.next_role, current.next_role_ids

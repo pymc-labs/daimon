@@ -26,6 +26,7 @@ from daimon.core.features.snapshot import FeaturePlace, feature_in, resolve_one
 from daimon.core.monitoring_sweep import sweep_monitored_events
 from daimon.core.ops_events_sweep import sweep_ops_events
 from daimon.core.stores import (
+    agent_chat_conversations,
     agent_posts,
     delivered_files,
     file_uploads,
@@ -232,6 +233,13 @@ async def _uploads(sm: async_sessionmaker[AsyncSession], now: datetime) -> None:
         log.info("file_uploads.deleted", count=removed)
 
 
+async def _chat_bundles(sm: async_sessionmaker[AsyncSession], now: datetime) -> None:
+    async with sm.begin() as session:
+        removed = await agent_chat_conversations.delete_expired_bundles(session, now=now)
+    if removed:
+        log.info("agent_chat_bundles.deleted", count=removed)
+
+
 async def _logins(sm: async_sessionmaker[AsyncSession], now: datetime) -> None:
     removed = await _drain(sm, retention.delete_unreferenced_logins, before=now - LOGIN_GRACE)
     if removed:
@@ -297,6 +305,11 @@ def rules(settings: Settings) -> list[tuple[str, int, Run, timedelta]]:
     async def logins(sm: async_sessionmaker[AsyncSession], _: Settings, now: datetime) -> None:
         await _logins(sm, now)
 
+    async def chat_bundles(
+        sm: async_sessionmaker[AsyncSession], _: Settings, now: datetime
+    ) -> None:
+        await _chat_bundles(sm, now)
+
     async def monitored(sm: async_sessionmaker[AsyncSession], _: Settings, now: datetime) -> None:
         await sweep_monitored_events(sm, now=now, retention_days=settings.monitoring.retention_days)
 
@@ -312,6 +325,7 @@ def rules(settings: Settings) -> list[tuple[str, int, Run, timedelta]]:
         ("conversations", 1, _conversations, RERUN_EVERY),
         ("file_uploads", 1, uploads, RERUN_EVERY),
         ("web_logins", 1, logins, RERUN_EVERY),
+        ("agent_chat_bundles", 1, chat_bundles, HOURLY),
         ("archived_tenants", keep.archived_tenants_days, archived, RERUN_EVERY),
         ("monitored_events", settings.monitoring.retention_days, monitored, HOURLY),
         ("ops_events", settings.ops_events.retention_days, ops, HOURLY),

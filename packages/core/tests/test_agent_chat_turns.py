@@ -15,6 +15,7 @@ import pytest
 import pytest_asyncio
 from daimon.core import agent_chat_turns as chats
 from daimon.core.agent_chat_turns import AgentChats, ChatCaller, ConversationRefused, DriveRequest
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import ResolvedConfig
 from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores import agent_chat_conversations as conversations
@@ -176,6 +177,49 @@ async def test_a_replys_charts_stay_with_the_conversation_until_the_next_reply(w
         row.tenant_id, row.id, account_id=world.account.id, message="more", wait=True
     )
     assert await agent_chats.charts(row) == [], "the next reply has none of the last one's"
+
+
+async def test_a_report_bundle_rides_with_the_turns_until_one_ends(world) -> None:
+    harness = Harness()
+    harness.release.set()
+    fail = {"next": True}
+
+    async def drive(deps: TurnDeps, request: DriveRequest) -> TurnState:
+        if fail.pop("next", False):
+            await request.on_session("session-1")
+            raise RuntimeError("the provider failed")
+        return await harness(deps, request)
+
+    agent_chats = AgentChats(world.deps, drive=drive, clock=lambda: NOW)
+    tenant_id = world.account.tenant_id
+    owner = str(
+        derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=world.current["admission"].agent.id)
+    )
+    keep = {"tenant_id": tenant_id, "agent_id": owner, "sha256": "a" * 64}
+    async with world.deps.sessionmaker.begin() as db:
+        bundle = await conversations.put_bundle(
+            db, **keep, content=b"\x1f\x8barchive", expires_at=NOW + timedelta(days=1)
+        )
+        gone = await conversations.put_bundle(
+            db, **keep, content=b"x", expires_at=NOW - timedelta(seconds=1)
+        )
+    args = {"agent_name": "helper", "message": "read it", "wait": True}
+    row = await agent_chats.start(world.caller, bundle_id=bundle.id, **args)
+    assert row.status == "failed" and row.bundle_id == bundle.id, "a failed turn keeps its bundle"
+    row = await agent_chats.continue_(
+        tenant_id, row.id, account_id=world.account.id, message="again", wait=True
+    )
+    files = [request.files for request in harness.requests]
+    assert [await f.read() for f in files[0]] == [b"\x1f\x8barchive"], "the next turn carries it"
+    assert files[0][0].name == "bundle.tar.gz", "as a file of the workspace"
+    assert row.status == "idle" and row.bundle_id is None, "a turn that ends frees the row of it"
+    row = await agent_chats.continue_(
+        tenant_id, row.id, account_id=world.account.id, message="more", wait=True
+    )
+    assert harness.requests[-1].files == (), "later turns carry none"
+    row = await agent_chats.start(world.caller, bundle_id=gone.id, **args)
+    assert (row.status, row.error) == ("failed", chats.BUNDLE_EXPIRED), "an expired one is refused"
+    assert len(harness.requests) == 2, "and nothing was sent"
 
 
 async def test_a_message_sent_meanwhile_is_steered_or_runs_next(world) -> None:

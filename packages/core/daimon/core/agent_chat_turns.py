@@ -10,7 +10,9 @@ it does not take is queued and runs next. A runner whose process stopped is clai
 next reader: a self-hosted turn is re-attached under its own key, as the harness keeps
 running it; any other provider's fails with `RESTARTED`. The charts a turn leaves in its
 session's outputs are kept with the conversation, as a chat surface's reply keeps its files,
-until the next turn replaces them.
+until the next turn replaces them. A report bundle uploaded for the agent
+(`stores.agent_chat_conversations.put_bundle`) rides with the turns of a conversation started
+with it, as a file in the agent's workspace, until one ends without error.
 """
 
 from __future__ import annotations
@@ -28,6 +30,8 @@ from typing import Literal, cast, get_args
 import structlog
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from daimon.core.authz import Surface
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.media.files import WorkspaceFile, kept
 from daimon.core.output_delivery import (
     CHART_MAX_BYTES,
     CHART_SUFFIXES,
@@ -61,6 +65,7 @@ from mux.profiles import get_profile
 log = structlog.get_logger(__name__)
 
 HANDLE_PREFIX = "chat_"
+BUNDLE_EXPIRED = "The report bundle expired. Upload it again and start a new conversation."
 RESTARTED = "The service restarted during this turn. Use continue_turn to go on."
 AGENT_CHANGED = "This agent changed since this conversation started. Start a new one."
 HEARTBEAT_S = 10.0
@@ -216,6 +221,7 @@ class DriveRequest:
     lifecycle: TurnLifecycle
     on_session: Callable[[str], Awaitable[None]]
     on_outputs: Callable[[OutputRuntime | None], Awaitable[None]]
+    files: tuple[WorkspaceFile, ...] = ()
 
 
 type Drive = Callable[[TurnDeps, DriveRequest], Awaitable[TurnState]]
@@ -259,6 +265,7 @@ async def drive_turn(deps: TurnDeps, request: DriveRequest) -> TurnState:
         deadline=deadline,
         operation_key=request.operation_key,
         steerable=True,
+        workspace_files=request.files,
     )
     await request.on_outputs(outcome.outputs)
     return outcome.state
@@ -349,12 +356,13 @@ class AgentChats:
         title: str | None = None,
         personal_memory: bool = False,
         seal: Collection[str] = (),
+        bundle_id: uuid.UUID | None = None,
         lifecycle: TurnLifecycle | None = None,
         wait: bool = False,
     ) -> AgentChatConversationRow:
         """Open a conversation with `agent_name`, kept under the channel `seal` it starts in,
-        and, given a message, run its first turn (to its end with `wait`). Raises
-        `AdmissionDenied` as `admit` refuses."""
+        carrying the uploaded report bundle `bundle_id`, and, given a message, run its first
+        turn (to its end with `wait`). Raises `AdmissionDenied` as `admit` refuses."""
         conversation_id = uuid.uuid4()
         channel_id = caller.channel_id or f"{CHANNEL_SCOPE_PREFIX}{conversation_id}"
         admission = await admit_agent_chat(
@@ -375,6 +383,7 @@ class AgentChats:
                 personal_memory=personal_memory,
                 billing_exempt=caller.billing_exempt,
                 seal_ids=format_seal_ids(seal),
+                bundle_id=bundle_id,
                 agent_revision=agent_revision(admission),
                 title=title,
                 now=self._clock(),
@@ -573,6 +582,24 @@ class AgentChats:
             await self._keep_charts(row, outputs)
 
         await self._drop_charts(row.tenant_id, row.id)
+        files: tuple[WorkspaceFile, ...] = ()
+        if row.bundle_id is not None:
+            agent = str(derive_agent_uuid(tenant_id=row.tenant_id, ma_agent_id=row.agent_id))
+            async with self._deps.sessionmaker() as db:
+                bundle = await conversations.get_bundle(
+                    db,
+                    tenant_id=row.tenant_id,
+                    agent_id=agent,
+                    bundle_id=row.bundle_id,
+                    now=self._clock(),
+                )
+            if bundle is None:
+                return BUNDLE_EXPIRED, None
+            files = (
+                WorkspaceFile(
+                    "bundle.tar.gz", len(bundle.content), kept(bundle.content), "application/gzip"
+                ),
+            )
 
         request = DriveRequest(
             admission=admission,
@@ -585,6 +612,7 @@ class AgentChats:
             lifecycle=lifecycle,
             on_session=on_session,
             on_outputs=on_outputs,
+            files=files,
         )
         try:
             state = await self._drive(self._deps, request)

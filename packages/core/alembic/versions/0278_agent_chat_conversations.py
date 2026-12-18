@@ -5,7 +5,8 @@ an agent on OpenAI, Gemini or a self-hosted harness: whose it is, its billing po
 channel seal it started under, the agent revision and provider session it runs on, and its
 current turn (status, message, its sender's role facts, cost, a cancel request, the runner's
 last sign of life) plus one follow-up queued behind it, with its sender's. `agent_chat_bundle`
-holds a report bundle uploaded for such an agent until it expires. New tables; the previous
+holds a report bundle uploaded for such an agent until it expires; the conversation's
+`bundle_id` names the one its turns carry until one ends. New tables; the previous
 release reads neither.
 
 downgrade: destructive
@@ -42,6 +43,7 @@ def upgrade() -> None:
         sa.Column("personal_memory", sa.Boolean(), server_default=sa.false(), nullable=False),
         sa.Column("billing_exempt", sa.Text(), nullable=True),
         sa.Column("seal_ids", sa.Text(), server_default="", nullable=False),
+        sa.Column("bundle_id", _UUID, nullable=True),
         sa.Column("agent_revision", sa.Text(), nullable=False),
         sa.Column("title", sa.Text(), nullable=True),
         sa.Column("session_id", sa.Text(), nullable=True),
