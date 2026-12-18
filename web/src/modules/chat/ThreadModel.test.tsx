@@ -18,6 +18,7 @@ const models = {
   choices: [
     { value: "anthropic:claude-haiku-5-5", label: "Haiku 5.5", price: "$1 / $5", provider: "anthropic", group: "Anthropic" },
     { value: "openai:gpt-6-luna", label: "GPT-6 Luna", price: "$2 / $10", provider: "openai", group: "OpenAI" },
+    { value: "selfhosted:openrouter/qwen/qwen-coder:free", label: "Qwen Coder", price: "Free", provider: "selfhosted", group: "Self-hosted: openrouter" },
   ],
 }
 const open = async () => {
@@ -55,6 +56,13 @@ describe("ThreadModel", () => {
     expect(api.get, "no preview fetched").toHaveBeenCalledTimes(1)
     expect(toast.success, "the note names what is off").toHaveBeenCalledWith(expect.stringContaining("Memory is off there."))
     expect(screen.queryByRole("button", { name: "Switch" }), "no switch card").not.toBeInTheDocument()
+  })
+
+  it("keeps a self-hosted pick with its whole id", async () => {
+    await open()
+    expect(await screen.findByText("Self-hosted: openrouter")).toBeInTheDocument()
+    await userEvent.click(screen.getByText("Qwen Coder"))
+    await vi.waitFor(() => expect(api.put).toHaveBeenCalledWith("/api/chat/sessions/s1/model", { value: "selfhosted:openrouter/qwen/qwen-coder:free" }))
   })
 
   it("says why a refused pick was not kept", async () => {
