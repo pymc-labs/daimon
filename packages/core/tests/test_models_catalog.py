@@ -194,7 +194,10 @@ def test_catalog_lists_self_hosted_models_from_the_tenants_offer_only() -> None:
     assert [c.id for c in listed] == ["gateway/a:free", "gateway/b"], "the offer, in its order"
     assert [c.id for c in listed if c.is_default] == ["gateway/b"], "the default is flagged"
     assert listed[0].description == "~$1 input / $2 output per million tokens"
-    assert [(c.label, c.group) for c in listed][0] == ("Model gateway/a:free", "gateway")
+    assert [(c.label, c.group) for c in listed][0] == (
+        "Model gateway/a:free",
+        "Self-hosted: gateway",
+    ), "apart from a native provider's heading"
     assert {c.group for c in list_model_choices(offer=_offer(), default=None)} == {"Anthropic"}
     free = [replace(m, price_source="free") for m in mine.selfhosted.models]  # type: ignore[union-attr]
     shown = list_model_choices(offer=_offer_of(mine, free), default=None)
@@ -225,7 +228,7 @@ def test_a_long_selfhosted_id_is_picked_through_its_short_option_value() -> None
 def test_the_editor_lists_only_the_offered_selfhosted_models_with_their_group() -> None:
     mine = _offer(models=("gateway/a",))
     listed = {(m.backend, m.id): m for m in editor_models(offer=mine, priced=())}
-    assert listed[("selfhosted", "gateway/a")].group == "gateway"
+    assert listed[("selfhosted", "gateway/a")].group == "Self-hosted: gateway"
     assert ("selfhosted", "gateway/theirs") not in listed
     assert not any(m.backend == "selfhosted" for m in editor_models(offer=_offer(), priced=()))
 

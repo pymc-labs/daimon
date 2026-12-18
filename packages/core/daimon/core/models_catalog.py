@@ -57,7 +57,7 @@ class ModelChoice(BaseModel):
     provider: Provider = DEFAULT_BACKEND
     price: str | None = None
     #: The provider's display name, the heading a long list is grouped under; a self-hosted
-    #: model's is its catalog provider.
+    #: model's names its catalog provider under its own heading (`selfhosted_group`).
     group: str | None = None
 
     @property
@@ -120,6 +120,11 @@ def _runnable(entry: AgentModel, tenant: TenantBackendPolicy | None) -> bool:
     return True
 
 
+def selfhosted_group(provider: str) -> str:
+    """The heading of a self-hosted model's catalog provider, apart from the native ones."""
+    return f"Self-hosted: {provider}"
+
+
 def _offered_choice(model: OfferedModel, default: ModelRef | None) -> ModelChoice:
     """A self-hosted model as listed: its catalog name and price line, grouped by provider."""
     price = (
@@ -135,7 +140,7 @@ def _offered_choice(model: OfferedModel, default: ModelRef | None) -> ModelChoic
         is_default=ref == default,
         provider=SELFHOSTED,
         price=price,
-        group=model.provider,
+        group=selfhosted_group(model.provider),
     )
 
 
@@ -191,7 +196,7 @@ def editor_models(*, offer: ModelOffer | None, priced: Collection[str]) -> list[
                 id=m.id,
                 label=m.name,
                 backend=SELFHOSTED,
-                group=m.provider,
+                group=selfhosted_group(m.provider),
                 in_usd=float(m.price.input),
                 out_usd=float(m.price.output),
                 efforts=pickable_efforts(offer, SELFHOSTED, m.id),

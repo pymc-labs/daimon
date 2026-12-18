@@ -94,7 +94,7 @@ back. Earlier messages carry over, and so do saved files where the new provider
 keeps a workspace. A refusal names its cause and changes nothing.
 
 <!-- knowledge: web -->
-The web app's model editor, create form and chat header list the same models, grouped by provider, with a search box.
+The web app's model editor, create form and chat header list the same models, grouped by provider (self-hosted models under "Self-hosted: <their provider>"), with a search box.
 <!-- /knowledge -->
 
 Asking an agent in chat to move itself or the conversation to another provider
