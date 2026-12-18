@@ -474,4 +474,6 @@ def test_the_profile_declares_what_the_driver_does() -> None:
     assert LOOP.model_controls == ("effort",)
     assert dict(LOOP.effort_map) == {"low": "low", "medium": "medium", "high": "high"}
     assert LOOP.support_for("steer") == "native"
-    assert LOOP.support_for("multiagent") == "unsupported"
+    assert LOOP.support_for("multiagent") == "unsupported", (
+        "the host translates a [self] roster into the harness's workers only without it"
+    )
