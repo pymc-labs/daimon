@@ -7,8 +7,9 @@ when none comes, the scheduler does. It takes a binding once the newest request 
 waiting there was seen `TAKE_AFTER` ago, reads the session's events past the binding's
 replay cursor and records them as a turn does, billed to whom each turn's admission names.
 A read that succeeds once the reply could have ended (the setup's deadline plus
-`TAKE_AFTER`) is the binding's last: a failed request is never reported. A failed read
-backs off and retries; it gives up a day after the request was seen. Both log once.
+`TAKE_AFTER`) is the binding's last: a failed request is never reported. Each read runs in
+the background. A failed read backs off and retries; it gives up a day after the request was
+seen. Both log once.
 A turn reading the same session meanwhile records each revision once, and the replay
 cursor only moves forward.
 """
@@ -16,6 +17,7 @@ cursor only moves forward.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import os
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
@@ -44,7 +46,7 @@ DELAYS_S = (60.0, 120.0, 240.0, 480.0, 960.0, 1920.0)
 #: A request seen this long ago is given up on: logged once, left pending.
 GIVE_UP_AFTER = timedelta(days=1)
 
-#: Most sessions one pass reads, and bindings it looks at.
+#: Most sessions read at once, and bindings one pass looks at.
 PASS_READS, PASS_ROWS = 4, 200
 
 #: How long one read of a session's events may take.
@@ -52,7 +54,8 @@ READ_TIMEOUT_S = 20.0
 
 
 class SelfhostedRereads:
-    """The scheduler's re-reads of self-hosted sessions, one binding at a time."""
+    """The scheduler's re-reads of self-hosted sessions, one binding at a time, each in the
+    background so a slow harness never holds the scheduler's pass."""
 
     def __init__(
         self,
@@ -68,6 +71,7 @@ class SelfhostedRereads:
         self._due: dict[tuple[str, str], tuple[int, datetime]] = {}
         #: Requests given up on, or that no reply reads: listed still, never read again.
         self._ended: set[tuple[str, str]] = set()
+        self._tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
 
     async def run(
         self,
@@ -77,7 +81,7 @@ class SelfhostedRereads:
         now: datetime,
         environ: Mapping[str, str] = os.environ,
     ) -> int:
-        """One pass: the sessions read."""
+        """One pass: the reads started, at most `reads` running at once; never waits on one."""
         async with sessionmaker() as db:
             waiting = await contexts.awaited_usage(
                 db, seen_since=now - 2 * self._give_up_after, limit=PASS_ROWS
@@ -85,43 +89,67 @@ class SelfhostedRereads:
         listed = {(each.row.binding_id, each.row.observation.id) for each in waiting}
         self._due = {key: due for key, due in self._due.items() if key in listed}
         self._ended &= listed
-        due: list[tuple[AwaitedUsage, int]] = []
+        started = 0
         for each in waiting:
             key, seen = (
                 (each.row.binding_id, each.row.observation.id),
                 each.row.observation.observed_at,
             )
-            if key in self._ended or now - seen < self._take_after:
+            if key in self._tasks or key in self._ended or now - seen < self._take_after:
                 continue
             if now - seen > self._give_up_after:
                 self._ended.add(key)
                 log.warning("selfhosted_late_usage.gave_up", binding_id=key[0], seen_at=str(seen))
                 continue
             attempt, at = self._due.get(key, (0, now))
-            if at <= now and len(due) < self._reads:
-                due.append((each, attempt))
-        if not due:
-            return 0
-        async with httpx.AsyncClient(timeout=READ_TIMEOUT_S) as client:
-            for each, attempt in due:
-                key = (each.row.binding_id, each.row.observation.id)
-                try:
-                    async with asyncio.timeout(READ_TIMEOUT_S):
-                        if not await reread(
-                            sessionmaker, each, http=client, environ=environ, markup=markup, now=now
-                        ):
-                            self._ended.add(key)
-                except Exception as error:
-                    log.info(
-                        "selfhosted_late_usage.retry",
-                        causes=backend_refusal_causes(error),
-                        binding_id=key[0],
-                        attempt=attempt + 1,
-                        error_class=type(error).__name__,
-                    )
-                delay = self._delays[min(attempt, len(self._delays) - 1)]
-                self._due[key] = (attempt + 1, now + timedelta(seconds=delay))
-        return len(due)
+            if at <= now and len(self._tasks) < self._reads:
+                started += 1
+                # A fresh context: nothing of the scheduler's pass carries over.
+                task = asyncio.create_task(
+                    self._read(
+                        sessionmaker, each, attempt, markup=markup, now=now, environ=environ
+                    ),
+                    context=contextvars.Context(),
+                )
+                self._tasks[key] = task
+                task.add_done_callback(lambda _, key=key: self._tasks.pop(key, None))
+        return started
+
+    async def wait(self) -> None:
+        """Until every started read has finished."""
+        while self._tasks:
+            await asyncio.gather(*self._tasks.values(), return_exceptions=True)
+
+    async def _read(
+        self,
+        sessionmaker: async_sessionmaker[AsyncSession],
+        each: AwaitedUsage,
+        attempt: int,
+        *,
+        markup: Decimal,
+        now: datetime,
+        environ: Mapping[str, str],
+    ) -> None:
+        key = (each.row.binding_id, each.row.observation.id)
+        try:
+            async with (
+                httpx.AsyncClient(timeout=READ_TIMEOUT_S) as client,
+                asyncio.timeout(READ_TIMEOUT_S),
+            ):
+                if not await reread(
+                    sessionmaker, each, http=client, environ=environ, markup=markup, now=now
+                ):
+                    self._ended.add(key)
+        except Exception as error:
+            log.info(
+                "selfhosted_late_usage.retry",
+                causes=backend_refusal_causes(error),
+                binding_id=key[0],
+                attempt=attempt + 1,
+                error_class=type(error).__name__,
+            )
+        delay = self._delays[min(attempt, len(self._delays) - 1)]
+        self._due[key] = (attempt + 1, now + timedelta(seconds=delay))
 
 
 async def reread(

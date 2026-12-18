@@ -1041,6 +1041,7 @@ async def test_the_scheduler_bills_usage_the_harness_reported_after_its_turn(
     assert await run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(seconds=30)) == 0
     assert reads == [], "the reply's own reads come first"
     assert await run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(minutes=2)) == 1
+    await rereads.wait()
     assert reads == [("GET", "/v0/sessions/session/events?after_seq=1", 1)]
     assert await balance(sessions) == Decimal("-0.004050")
     assert await pending(sessions) == []
@@ -1148,6 +1149,7 @@ async def test_the_scheduler_stops_reading_a_failed_request_once_its_reply_could
         for minutes, up in ((10, False), (12, True), (20, True)):
             down[0] = not up
             await rereads.run(sessions, markup=Decimal(1), now=NOW + timedelta(minutes=minutes))
+            await rereads.wait()
     assert reads == [1, 1], "a failed read is retried, a late one that succeeds is the last"
     last = [log for log in logs if log["event"] == "selfhosted_late_usage.last_read"]
     assert len(last) == 1, "logged once"
@@ -1159,7 +1161,33 @@ async def test_the_scheduler_stops_reading_a_failed_request_once_its_reply_could
     events.append(newer)
     assert await _replay(sessions, [newer], after=2, person="person-a") == 3
     await rereads.run(sessions, markup=Decimal(1), now=later + timedelta(minutes=2))
+    await rereads.wait()
     assert reads == [1, 1, 3], "a newer request on an ended binding starts fresh"
+
+
+async def test_the_scheduler_reads_in_the_background_one_read_per_request(sessions, monkeypatch):
+    """A slow harness never holds the scheduler's pass, and a read still running is not
+    started again."""
+    from daimon.core.turn import selfhosted_late_usage
+
+    assert await _replay(sessions, HARNESS_EVENTS[:1], after=0, person="person-a") == 1
+    release, tried = asyncio.Event(), []
+
+    async def reread(*args, **_):
+        tried.append(args)
+        await release.wait()
+        return True
+
+    monkeypatch.setattr(selfhosted_late_usage, "reread", reread)
+    rereads = selfhosted_late_usage.SelfhostedRereads()
+    for minutes in (2, 3):
+        now = NOW + timedelta(minutes=minutes)
+        async with asyncio.timeout(5):
+            assert await rereads.run(sessions, markup=Decimal(1), now=now) == (minutes == 2)
+        await asyncio.sleep(0)
+    release.set()
+    await rereads.wait()
+    assert len(tried) == 1
 
 
 async def test_the_scheduler_gives_up_on_unreported_usage_after_a_day(sessions, monkeypatch):
