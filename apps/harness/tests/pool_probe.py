@@ -79,6 +79,7 @@ services:
       - "127.0.0.1:8088:8088"
     environment:
       HARNESS_POOL_IDLE_S: ${{POOL_IDLE_S:-900}}
+      HARNESS_DISK_MB: ${{PROBE_DISK_MB:-10240}}
       HARNESS_PROVIDERS_FILE: /etc/pool-probe/providers.json
       FAKE_PROVIDER_KEY: {PROVIDER_KEY}
     volumes:
@@ -750,6 +751,45 @@ async def eviction(fake: FakeModelServer) -> None:
     await start_manager(IDLE_S)
 
 
+async def disk_limit(fake: FakeModelServer) -> None:
+    """At a 64 MiB limit, a command that keeps writing into its folder and the container's
+    `/tmp` is stopped, a command over the limit reads and deletes but cannot write, and the
+    conversation writes again once its files are deleted."""
+    await compose("stop", "-t", "60", "harness")
+    await start_manager(IDLE_S, {"PROBE_DISK_MB": "64"})
+    flood = "i=0; while :; do head -c 4M /dev/zero > /tmp/f$i; i=$((i+1)); sleep 0.05; done"
+    steps = {
+        "fill": "head -c 40M /dev/zero > a && echo FILLED",
+        "flood": flood,
+        "over": "wc -c < a; du -sck ~ /tmp 2>/dev/null | tail -1; echo x > c",
+        "delete": "rm -f a c /tmp/f*; echo DELETED",
+        "again": "echo AGAIN > c && cat c",
+    }
+    async with conversation(fake, "disk", f"pool-{uuid4().hex[:10]}") as ctx:
+        calls = [call_tool(ctx.tool("bash"), {"command": c}, call_id=k) for k, c in steps.items()]
+        ctx.script(*calls, say("done"))
+        turn = await ctx.run_turn(ctx.turn_request(max_tool_calls=8, deadline_s=240, command_s=60))
+        need(turn.outcome == "completed", f"the disk turn ended {turn.outcome}")
+        shown = {k: tool_result(turn.events, k).data for k in steps}
+        need("FILLED" in text_of(shown["fill"]), f"a write under the limit failed: {shown['fill']}")
+        stopped = text_of(shown["flood"]["output"])
+        need(
+            shown["flood"]["is_error"] and "The command was stopped" in stopped,
+            f"a command writing past the limit was not stopped: {stopped[:600]}",
+        )
+        over = str(shown["over"]["output"])
+        need(
+            "Delete files to continue" in over and "41943040" in over,
+            f"a command over the limit did not read and hear why: {over[:600]}",
+        )
+        (kib,) = [int(line.split()[0]) for line in over.splitlines() if line.endswith("total")]
+        need(kib < 160 * 1024, f"the files grew to {kib} KiB, far past the 64 MiB limit")
+        need("DELETED" in text_of(shown["delete"]), f"deleting failed: {shown['delete']}")
+        need("AGAIN" in text_of(shown["again"]), f"no write after deleting: {shown['again']}")
+    await compose("stop", "-t", "60", "harness")
+    await start_manager(IDLE_S)
+
+
 async def second_manager() -> None:
     """A second manager on the same run volume refuses to start, so it removes nothing."""
     try:
@@ -846,6 +886,7 @@ async def main() -> int:
             await phase(
                 "a manager killed mid-reply is replaced and the reply finishes", recovery(fake)
             )
+            await phase("a conversation's files stay under its disk limit", disk_limit(fake))
             await phase("a second manager on the same volume is refused", second_manager())
             await phase("a manager on another image replaces old containers", upgrade(fake))
             await phase("an idle container is evicted and a busy one is not", eviction(fake))
