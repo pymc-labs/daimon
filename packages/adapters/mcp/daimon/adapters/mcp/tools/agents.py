@@ -1573,6 +1573,9 @@ async def _archive_agent_impl(
         scope=resource_scope(tenant_id=str(auth.tenant_id), account_id=str(auth.account_id)),
         records=runtime.session_factory,
     )
+    await forget_archived_agent(
+        runtime.session_factory, tenant_id=auth.tenant_id, name=name, agent=agent
+    )
     try:
         await archive_memory_store_for_agent(
             runtime.client,
@@ -1592,13 +1595,6 @@ async def _archive_agent_impl(
             ma_agent_id=agent.id,
             causes=backend_refusal_causes(error),
         )
-    # Outside the best-effort degrade on purpose: a transient memory-store
-    # failure must not skip the scope clear, or every turn in the affected
-    # channel — or the whole install, for the workspace row — keeps resolving
-    # to an archived agent. A failure here surfaces to the tool caller.
-    await forget_archived_agent(
-        runtime.session_factory, tenant_id=auth.tenant_id, name=name, agent=agent
-    )
 
 
 async def _capture_backend_source(

@@ -13,6 +13,7 @@ import structlog
 from daimon.core._models import WriteProof
 from daimon.core.door_approval import Decision, decision_id, proof_id, run_id
 from daimon.core.door_arguments import ExactArguments, prepare_arguments
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.session_fence_retry import retry_fences
 from daimon.core.stores.access_policy import (
     PolicyBusyError,
@@ -33,7 +34,6 @@ from daimon.core.stores.domain import (
 from daimon.core.stores.identity import lock_platform_principal
 from daimon.core.stores.mux_erasure import fence_writers
 from daimon.core.stores.mux_state import Clock, database_clock
-from daimon.core.turn.errors import SessionBusyError
 from daimon_door import strict_json
 from mux.errors import ScopeViolation
 from pydantic import TypeAdapter, ValidationError
@@ -964,6 +964,8 @@ async def _sweep_one(session: AsyncSession, facts: _Facts, row: WriteProofRow) -
 
 async def sweep(factory: async_sessionmaker[AsyncSession], *, clock: Clock = database_clock) -> int:
     """Expire unused approvals and settle abandoned claims. Return the number skipped."""
+    from daimon.core.turn.errors import SessionBusyError
+
     skipped = 0
     after: UUID | None = None
     while True:
@@ -1015,31 +1017,32 @@ async def _sweep_candidate(
     await retry_fences(attempt, label="write_proof_sweep")
 
 
-async def fence_agent(
-    session: AsyncSession, *, tenant: UUID, agent: UUID
-) -> tuple[FenceInput, ...]:
-    discovered = await _discover(
-        session, tenant, (WriteProof.agent_id == agent) & WriteProof.status.in_(_UNUSED)
-    )
-    try:
-        await _fence(session, discovered)
-    except ScopeViolation:
-        scope = (WriteProof.agent_id == agent) & WriteProof.status.in_(_UNUSED)
-        if await _discover(session, tenant, scope) != discovered:
-            raise Rediscover from None
-        raise
-    return discovered
-
-
 async def retire_agent(
-    session: AsyncSession, *, tenant: UUID, agent: UUID, discovered: tuple[FenceInput, ...]
+    factory: async_sessionmaker[AsyncSession], *, tenant: UUID, agent_id: str
 ) -> None:
-    """Retire unused proofs after acquiring the erasure and policy fences."""
-    await lock_access_policy(session, tenant_id=tenant)
-    principals = await _lock_principals(session, discovered)
-    rows = await _lock_rows(
-        session, tenant, (WriteProof.agent_id == agent) & WriteProof.status.in_(_UNUSED), discovered
-    )
-    if any(principal is None for principal in principals.values()):
-        return
-    await _retire_unused(session, rows, await database_clock(session))
+    """Retire an archived agent's unused approvals by id, in a fresh transaction."""
+    agent = derive_agent_uuid(tenant_id=tenant, ma_agent_id=agent_id)
+    scope = (WriteProof.agent_id == agent) & WriteProof.status.in_(_UNUSED)
+
+    async def attempt() -> None:
+        while True:
+            try:
+                async with factory.begin() as session:
+                    discovered = await _discover(session, tenant, scope)
+                    try:
+                        await _fence(session, discovered)
+                    except ScopeViolation:
+                        if await _discover(session, tenant, scope) != discovered:
+                            raise Rediscover from None
+                        raise
+                    await lock_policy_writes_shared(session, tenant_id=tenant)
+                    await lock_access_policy(session, tenant_id=tenant)
+                    await _lock_principals(session, discovered)
+                    rows = await _lock_rows(session, tenant, scope, discovered)
+                    if rows:
+                        await _retire_unused(session, rows, await database_clock(session))
+                return
+            except Rediscover:
+                continue
+
+    await retry_fences(attempt, busy_error=PolicyBusyError, label="agent_archive")

@@ -1345,9 +1345,8 @@ async def agents_archive(
 ) -> None:
     """Archive an agent, its memory store, its rule and every scope row that names it.
 
-    Same three-step shape as the MCP archive tool and the Slack panel delete:
-    archive the MA agent, archive its memory store best-effort, then drop its
-    rule and clear the scope rows (`forget_archived_agent`).
+    Archive the agent, clear its approvals, rule and scope rows, then archive
+    its memory store best-effort.
     Without the clear, a channel or tenant default naming this agent survives
     the archive and turn resolution misses instead of falling through the
     cascade.
@@ -1375,6 +1374,7 @@ async def agents_archive(
         scope=resource_scope(tenant_id=str(tenant_id)),
         records=rt.sessionmaker,
     )
+    await forget_archived_agent(rt.sessionmaker, tenant_id=tenant_id, name=name, agent=agent)
     await archive_memory_store_best_effort(
         anthropic=rt.anthropic,
         sessionmaker=rt.sessionmaker,
@@ -1382,11 +1382,6 @@ async def agents_archive(
         agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
         log_context={"tenant_id": str(tenant_id), "agent_name": name, "ma_agent_id": agent.id},
     )
-    # After the MA archive, never before: a failure here leaves an archived
-    # agent with a stale rule and scope rows rather than a live agent with cleared ones.
-    # Deliberately unguarded — a failure must reach run_cli's error boundary
-    # rather than degrade silently.
-    await forget_archived_agent(rt.sessionmaker, tenant_id=tenant_id, name=name, agent=agent)
 
     console.print(f"[green]✓ archived agent {name!r}[/green]")
 

@@ -32,6 +32,7 @@ from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import archive_agent
 from daimon.core.permissions import SEALED_REFUSAL, without_agent_rules
 from daimon.core.scope import ChannelConfigRow, DeploymentDefault, TenantConfigRow
+from daimon.core.stores import write_proofs
 from daimon.core.stores.access_policy import (
     load_access_policy,
     lock_access_policy,
@@ -165,45 +166,55 @@ async def archive_channel_copy(
         expected_ma_agent_id=expected_ma_agent_id,
     )
     names = {n for n in agent_pin_names(agent.name, agent.metadata) if n}
-    async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
-        await lock_access_policy(session, tenant_id=tenant_id)
-        policy = await load_access_policy(session, tenant_id=tenant_id)
-        decision = authorize(
-            policy,
-            subject=subject,
-            action=Action.ARCHIVE_CHANNEL_COPY,
-            agent=AgentRef.of(name, *names),
-        )
-        if not decision:
-            raise ChannelCopyArchiveRefused(
-                "sealed_channel" if decision.reason == "sealed_channel" else "admin_required"
+    agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
+    archived = False
+    try:
+        async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
+            await lock_access_policy(session, tenant_id=tenant_id)
+            policy = await load_access_policy(session, tenant_id=tenant_id)
+            decision = authorize(
+                policy,
+                subject=subject,
+                action=Action.ARCHIVE_CHANNEL_COPY,
+                agent=AgentRef.of(name, *names),
             )
-        tenant, channels = await list_propagations_for_tenant(session, tenant_id=tenant_id)
-        refusal = archive_refusal(
-            name=name,
-            metadata=agent.metadata,
-            policy=policy,
-            tenant=tenant,
-            channels=channels,
-            default=default,
-            closing_channel_id=closing_channel_id,
-        )
-        if refusal is not None:
-            raise ChannelCopyArchiveRefused(refusal)
-        await archive_agent(
-            client, agent.id, scope=resource_scope(tenant_id=str(tenant_id)), records=sessionmaker
-        )
-        updated = without_agent_rules(policy, names)
-        if updated != policy:
-            await set_access_policy(session, tenant_id=tenant_id, policy=updated)
-        for each in names:
-            await clear_agent_references(session, tenant_id=tenant_id, agent_name=each)
+            if not decision:
+                raise ChannelCopyArchiveRefused(
+                    "sealed_channel" if decision.reason == "sealed_channel" else "admin_required"
+                )
+            tenant, channels = await list_propagations_for_tenant(session, tenant_id=tenant_id)
+            refusal = archive_refusal(
+                name=name,
+                metadata=agent.metadata,
+                policy=policy,
+                tenant=tenant,
+                channels=channels,
+                default=default,
+                closing_channel_id=closing_channel_id,
+            )
+            if refusal is not None:
+                raise ChannelCopyArchiveRefused(refusal)
+            await archive_agent(
+                client,
+                agent.id,
+                scope=resource_scope(tenant_id=str(tenant_id)),
+                records=sessionmaker,
+            )
+            archived = True
+            updated = without_agent_rules(policy, names)
+            if updated != policy:
+                await set_access_policy(session, tenant_id=tenant_id, policy=updated)
+            for each in names:
+                await clear_agent_references(session, tenant_id=tenant_id, agent_name=each)
+    finally:
+        if archived:
+            await write_proofs.retire_agent(sessionmaker, tenant=tenant_id, agent_id=agent.id)
     try:
         await archive_memory_store_for_agent(
             client,
             sessionmaker,
             tenant_id=tenant_id,
-            agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id),
+            agent_id=agent_uuid,
         )
     except anthropic.APIError as error:
         # The agent is archived already; its store is an audit trail, kept.

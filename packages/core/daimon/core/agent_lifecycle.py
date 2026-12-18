@@ -36,7 +36,6 @@ from daimon.core.mcp_server_url import canonical_mcp_url
 from daimon.core.memory_resource import archive_memory_store_for_agent
 from daimon.core.permissions import without_agent_rules
 from daimon.core.reader_agent import refuse_reader_name_in_tenant
-from daimon.core.session_fence_retry import retry_fences
 from daimon.core.specs import AgentSpec
 from daimon.core.stores import agent_mcp_credentials as mcp_credentials_store
 from daimon.core.stores import (
@@ -50,7 +49,6 @@ from daimon.core.stores.access_policy import (
     AccessPolicyUnreadable,
     PolicyBusyError,
     load_access_policy,
-    lock_policy_writes_shared,
     policy_write_transaction,
     set_access_policy,
 )
@@ -311,20 +309,9 @@ async def forget_archived_agent(
     log_fields = {"tenant_id": str(tenant_id), "agent_name": name, "ma_agent_id": agent.id}
     agent_uuid = derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
 
-    async def attempt() -> tuple[str, ...]:
-        discovered: tuple[write_proofs.FenceInput, ...] = ()
-
-        async def fence(session: AsyncSession) -> None:
-            nonlocal discovered
-            discovered = await write_proofs.fence_agent(session, tenant=tenant_id, agent=agent_uuid)
-
+    try:
         try:
-            async with policy_write_transaction(
-                sessionmaker, tenant_id=tenant_id, before_fence=fence
-            ) as session:
-                await write_proofs.retire_agent(
-                    session, tenant=tenant_id, agent=agent_uuid, discovered=discovered
-                )
+            async with policy_write_transaction(sessionmaker, tenant_id=tenant_id) as session:
                 policy = await load_access_policy(session, tenant_id=tenant_id)
                 updated = without_agent_rules(policy, names)
                 if updated != policy:
@@ -335,35 +322,13 @@ async def forget_archived_agent(
             return tuple(n for n in names if n in policy.agent_rules)
         except (AccessPolicyUnreadable, PolicyBusyError):
             _log.warning("agent_lifecycle.agent_rule_kept", exc_info=True, **log_fields)
-
-        async def fallback() -> None:
-            async with sessionmaker.begin() as session:
-                await fence(session)
-                await lock_policy_writes_shared(session, tenant_id=tenant_id)
-                await write_proofs.retire_agent(
-                    session, tenant=tenant_id, agent=agent_uuid, discovered=discovered
-                )
-                await _clear_references(
-                    session, tenant_id=tenant_id, names=names, agent_uuid=agent_uuid
-                )
-
-        try:
-            await retry_fences(fallback, busy_error=PolicyBusyError, label="agent_archive")
-        except PolicyBusyError:
-            # Even a held exclusive fence must not leave channels pointing at an archived agent.
-            # The scheduler will still age unused approvals if their retirement cannot commit.
-            _log.warning("agent_lifecycle.approval_retirement_deferred", **log_fields)
             async with sessionmaker.begin() as session:
                 await _clear_references(
                     session, tenant_id=tenant_id, names=names, agent_uuid=agent_uuid
                 )
-        return ()
-
-    while True:
-        try:
-            return await attempt()
-        except write_proofs.Rediscover:
-            continue
+            return ()
+    finally:
+        await write_proofs.retire_agent(sessionmaker, tenant=tenant_id, agent_id=agent.id)
 
 
 async def _clear_references(
