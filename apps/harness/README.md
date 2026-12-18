@@ -582,6 +582,11 @@ its own: its model requests go through the metering relay, and its tool calls
 come back to the harness gate. It serves every configured provider, with
 effort, web search and the command limit; the other loops reach the Azure
 provider only. `service.capabilities` decides what each loop lists.
+pi carries no video, so a clip a person shares is saved like any file and
+leaves a marker with a fresh nonce in the prompt; for a chat-completions model
+that lists video, the relay attaches the clip to the user message holding that
+marker, at most four clips and 14,000,000 bytes a turn. The bytes never reach
+the journal.
 
 The Codex provider uses the Responses wire API through an authenticated
 loopback relay. The relay sends requests to
