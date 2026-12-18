@@ -141,6 +141,7 @@ class TurnContext:
     park: Callable[[list[JsonValue], Parked], Awaitable[None]] = discard_park
     on_ask: Callable[[str, str], Awaitable[bool]] | None = None
     resume: dict[str, ActionRequest] = field(default_factory=dict[str, ActionRequest])
+    resumed: Parked | None = None  # the parked call a continued turn runs first
     parked_call: str | None = None  # the parked call awaiting its decision
     suspended: str | None = None  # the parked call a shutdown stopped: it stays unanswered
 

@@ -68,7 +68,9 @@ class Parked:
     """A main-thread approval a pi turn waits on; while undecided it survives a restart."""
 
     action_id: str
-    call_id: str
+    call_id: str  # the harness's id for the call, as its events name it
+    tool_call_id: str  # pi's id for the call, which its result answers in pi's session
+    arguments: dict[str, JsonValue]  # as the bridge sent them and the person approved them
     decision: str | None = None  # "allow", "deny" or "result" once recorded
 
 

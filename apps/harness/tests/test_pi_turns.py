@@ -304,6 +304,34 @@ async def test_bridge_calls_go_through_the_gate_while_pi_waits(tmp_path, monkeyp
     assert_one_usage_outcome_each(events)
 
 
+async def test_each_bridge_call_runs_under_its_own_harness_id(tmp_path, monkeypatch):
+    """A model may leave a call's id empty or repeat it: each call still runs, under an id
+    of the harness's own that no two calls share."""
+    calls = [
+        {"tool": {"call_id": "", "name": "write", "arguments": {"path": path, "content": "x"}}}
+        for path in ("a.txt", "b.txt")
+    ]
+    async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
+        server.script([say("Asked"), say("Done")])
+        fake.script(
+            [
+                {"expect": "prompt"},
+                REQUEST,
+                *calls,
+                REQUEST,
+                *reply("Done"),
+                session("hi", "Done"),
+                SETTLED,
+            ]
+        )
+        events = stream_events(await client.post("/v0/turns", json=pi_turn()))
+    ids = [use["call_id"] for use in of(events, "tool_use")]
+    assert of(events, "turn_ended") == [{"outcome": "completed"}], "the turn goes on"
+    assert len(set(ids)) == 2 and "" not in ids, "two calls, two ids"
+    assert [result["call_id"] for result in of(events, "tool_result")] == ids
+    assert len(list((tmp_path / "home").rglob("work/*.txt"))) == 2, "both ran"
+
+
 async def test_bridge_answer_carries_tool_images(tmp_path):
     """Images a tool returns reach pi as image blocks after the text."""
 
@@ -322,7 +350,7 @@ async def test_bridge_answer_carries_tool_images(tmp_path):
     call = json.dumps({"call_id": "c1", "name": "shot", "arguments": {}})
     event = {"id": "d1", "method": "input", "title": "daimon.tool", "placeholder": call}
     pi = Replies()
-    await adapter.answer(pi, {"shot": tool}, set(), event)  # type: ignore[arg-type]
+    await adapter.answer(pi, {"shot": tool}, {}, event)  # type: ignore[arg-type]
     ((request_id, value),) = pi.sent
     assert request_id == "d1" and json.loads(str(value)) == {
         "content": [

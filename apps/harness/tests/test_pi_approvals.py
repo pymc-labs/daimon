@@ -52,9 +52,14 @@ def asked(call: JsonValue = CALL) -> JsonValue:
 
 
 async def park(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: JsonValue = CALL, **fields: object
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    call: JsonValue = CALL,
+    sent: JsonValue = None,
+    **fields: object,
 ) -> str:
-    """A turn parked on its `call` approval, then a harness shutdown; the action id."""
+    """A turn parked on its `call` approval, then a harness shutdown; the action id. The
+    bridge sends `sent` as the call's arguments (default: those in pi's session)."""
     assert isinstance(call, dict)
     part = {
         "type": "file",
@@ -70,7 +75,8 @@ async def park(
     )
     async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
         server.script([say("Asked")])
-        tool = {"call_id": call["id"], "name": call["name"], "arguments": call["arguments"]}
+        arguments = call["arguments"] if sent is None else sent
+        tool = {"call_id": call["id"], "name": call["name"], "arguments": arguments}
         fake.script([{"expect": "prompt"}, REQUEST, asked(call), {"tool": tool}])
         stream = asyncio.create_task(client.post("/v0/turns", json=body))
         action = await pending_action(client)
@@ -109,7 +115,10 @@ async def test_an_approval_outlives_a_restart_and_its_call_runs_once(
 ):
     action_id = await park(tmp_path, monkeypatch)
     parked, history, done = journal_state(tmp_path / "home")
-    assert parked == Parked(action_id, "c1") and not done, "parked, undecided, not ended"
+    assert parked is not None and not done, "parked, undecided, not ended"
+    assert (parked.action_id, parked.tool_call_id) == (action_id, "c1")
+    assert parked.arguments == CALL["arguments"] and parked.call_id not in ("", "c1")
+    assert parked.decision is None
     assert [call["id"] for call in open_tool_calls(history)] == ["c1"], "the snapshot waits"
     for path in (tmp_path / "home").rglob("*"):
         if path.is_file() and path.name != ".env" and "uploads" not in path.parts:
@@ -135,11 +144,25 @@ async def test_an_approval_outlives_a_restart_and_its_call_runs_once(
     assert len(of(events, "status_running")) == len(of(events, "tool_use")) == 1
     assert len(of(events, "requires_action")) == 1, "never asked again"
     (result,) = of(events, "tool_result")
+    assert result["call_id"] == parked.call_id, "the call runs under the id it parked with"
     assert result["is_error"] is (decision == "deny") and written(tmp_path) is (decision == "allow")
     resumed = [json.loads(line) for line in str(starts[1]["session"]).splitlines()]
     (answer,) = [e["message"] for e in resumed if e.get("message", {}).get("role") == "toolResult"]
     assert answer["toolCallId"] == "c1" and answer["isError"] is (decision == "deny")
     assert prompt["message"] == "/daimon-continue", "pi continues after the result"
+
+
+async def test_a_resumed_call_runs_the_arguments_the_bridge_sent(tmp_path, monkeypatch):
+    raw = {**CALL, "arguments": {"path": "a.txt", "content": "raw"}}
+    action_id = await park(tmp_path, monkeypatch, call=raw, sent=CALL["arguments"])
+    async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
+        server.script([say("Done")])
+        fake.script([{"expect": "prompt"}, REQUEST, *reply("Done"), SETTLED])
+        body = {"action_id": action_id, "decision": "allow"}
+        assert (await client.post("/v0/turns/turn-1/actions", json=body)).status_code == 200
+        await ended(client)
+    (path,) = (tmp_path / "home").rglob("work/a.txt")
+    assert path.read_text() == "x", "what the person approved, not the session's copy"
 
 
 async def test_a_decision_recorded_before_a_crash_ends_the_turn_without_the_call(

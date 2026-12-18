@@ -17,7 +17,7 @@ import threading
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -982,7 +982,10 @@ class Supervisor:
 
         async def park(history: list[JsonValue], parked: Parked) -> None:
             redacted = cast(list[JsonValue], redact(history, credentials))
-            await self.io(self.journal.park, request, redacted, parked)
+            arguments = cast(dict[str, JsonValue], redact(parked.arguments, credentials))
+            await self.io(
+                self.journal.park, request, redacted, replace(parked, arguments=arguments)
+            )
 
         outcome = "completed"
         context: TurnContext | None = None
@@ -1011,6 +1014,7 @@ class Supervisor:
                 _, usage_count, context.tool_calls = await self.io(self.journal.progress, request)
                 assert resume.decision is not None
                 context.resume[resume.parked.call_id] = resume.decision
+                context.resumed = resume.parked
                 context.decisions[resume.parked.action_id] = resume.decision
                 async with self.steering:
                     held = await self.io(self.journal.queued_inputs, request)

@@ -75,6 +75,8 @@ RESUME = "/daimon-continue"  # the bridge's command: continue after the tool res
 
 Effort = Literal["low", "medium", "high"]
 Message = dict[str, JsonValue]
+# The bridge calls running now, by the harness's id: pi's id and the arguments pi sent.
+Bridged = dict[str, tuple[str, dict[str, JsonValue]]]
 
 
 async def check_pi_version(binary: str = "pi") -> None:
@@ -538,6 +540,7 @@ class PiModelAdapter:
                             prompt,
                             thread_id,
                             held if thread_id is None else [],
+                            bridged,
                         )
                     except asyncio.CancelledError:
                         # Cancel or deadline: the turn ends interrupted, whatever the relay saw.
@@ -574,30 +577,34 @@ class PiModelAdapter:
             # The history an approval parks with: in memory until pi runs, then pi's file.
             snapshot: list[JsonValue] = history
             session: Path | None = None
+            bridged: Bridged = {}
 
             async def on_ask(action_id: str, call_id: str) -> bool:
-                if current_thread.get() is not None:
+                if current_thread.get() is not None or call_id not in bridged:
                     return False  # a worker's approval never outlives the process
+                tool_call_id, arguments = bridged[call_id]
                 try:
                     entries = from_jsonl(session.read_bytes()) if session else snapshot
                 except (OSError, HarnessError):
                     return False
-                if call_id not in {str(call.get("id")) for call in open_tool_calls(entries)}:
+                # Continuing answers the first open call of pi's session with the parked one.
+                if [str(call.get("id")) for call in open_tool_calls(entries)][:1] != [tool_call_id]:
                     return False
-                await context.park(entries, Parked(action_id, call_id))
+                await context.park(entries, Parked(action_id, call_id, tool_call_id, arguments))
                 return True
 
             context.on_ask = on_ask
             initial = pi_message(request.input)
             held: list[PendingInput] = []
-            if context.resume:
-                # The parked call first, by its recorded decision, then the later ones through
-                # the gate; one that asks parks with the results so far.
+            if (parked := context.resumed) is not None:
+                # The parked call first, as approved and by its recorded decision, then the
+                # later ones through the gate; one that asks parks with the results so far.
                 calls = open_tool_calls(history)
-                if not calls or str(calls[0].get("id")) not in context.resume:
+                if not calls or str(calls[0].get("id")) != parked.tool_call_id:
                     raise HarnessError("pi_history", "The parked history does not wait on it")
-                for call in calls:
-                    history = snapshot = append_message(history, await self.answered(tools, call))
+                for index, call in enumerate(calls):
+                    answer = await self.answered(tools, bridged, call, None if index else parked)
+                    history = snapshot = append_message(history, answer)
                 while not context.inputs.empty():
                     held.append(context.inputs.get_nowait())
                 parts = [part for item in held for part in item.parts]
@@ -606,16 +613,25 @@ class PiModelAdapter:
             return entries
         raise AssertionError("unreachable")
 
-    async def answered(self, tools: Mapping[str, HarnessTool], call: Message) -> Message:
-        """Run a call of the parked history through the gate: its `toolResult` message."""
-        call_id, name, arguments = str(call.get("id")), str(call.get("name")), call.get("arguments")
+    async def answered(
+        self,
+        tools: Mapping[str, HarnessTool],
+        bridged: Bridged,
+        call: Message,
+        parked: Parked | None = None,
+    ) -> Message:
+        """Run a call of the parked history through the gate: its `toolResult` message. The
+        `parked` call runs under its own id with the arguments its approval was given on."""
+        tool_call_id, name = str(call.get("id")), str(call.get("name"))
+        arguments = call.get("arguments") if parked is None else parked.arguments
         tool = tools.get(name)
         if tool is None or not isinstance(arguments, dict):
             raise HarnessError("pi_history", "The parked history calls a tool it was not given")
-        output = await tool.invoke(call_id, arguments)
+        call_id = None if parked is None else parked.call_id
+        output = await self.bridge(tool, bridged, tool_call_id, arguments, call_id)
         return {
             "role": "toolResult",
-            "toolCallId": call_id,
+            "toolCallId": tool_call_id,
             "toolName": name,
             "content": tool_content(output),
             "isError": output.is_error,
@@ -630,6 +646,7 @@ class PiModelAdapter:
         initial: Message,
         thread_id: str | None = None,
         held: Sequence[PendingInput] = (),
+        bridged: Bridged | None = None,
     ) -> Message:
         """Prompt pi, map its events to harness events and answer its tool calls until it
         settles with no steer input left. Returns the last assistant message.
@@ -647,7 +664,7 @@ class PiModelAdapter:
         sent: list[PendingInput] = []  # steers pi holds and has not started
         forwarder = asyncio.create_task(self.forward(steers, pi, sent))
         count, message_id, last = 0, "", cast(Message, {})
-        calls: set[str] = set()
+        bridged = {} if bridged is None else bridged
         try:
             async for event in pi.events():
                 kind = str(event.get("type"))
@@ -686,7 +703,7 @@ class PiModelAdapter:
                             {"message_id": message_id, "parts": [{"type": "text", "text": text}]},
                         )
                 elif kind == "extension_ui_request" and event.get("method") in DIALOGS:
-                    await self.answer(pi, tools, calls, event)
+                    await self.answer(pi, tools, bridged, event)
                 elif kind == "extension_error":
                     raise HarnessError("pi_extension", "The pi bridge extension failed")
                 elif kind.startswith(("auto_retry", "summarization_retry")):
@@ -719,23 +736,39 @@ class PiModelAdapter:
         return again
 
     async def answer(
-        self, pi: PiProcess, tools: Mapping[str, HarnessTool], calls: set[str], event: Message
+        self, pi: PiProcess, tools: Mapping[str, HarnessTool], bridged: Bridged, event: Message
     ) -> None:
         """Run one bridge call through the gate and give pi the result; refuse other dialogs."""
         request_id = str(event.get("id"))
         if event.get("method") != "input" or event.get("title") != "daimon.tool":
             await pi.reply(request_id, None)
             raise HarnessError("pi_protocol", "pi asked a question the harness does not answer")
-        call_id, name, arguments = bridge_call(event.get("placeholder"))
+        tool_call_id, name, arguments = bridge_call(event.get("placeholder"))
         tool = tools.get(name)
-        if tool is None or call_id in calls:
+        if tool is None:
             raise HarnessError("pi_protocol", "pi called a tool it was not given")
-        calls.add(call_id)
-        output = await tool.invoke(call_id, arguments)
+        output = await self.bridge(tool, bridged, tool_call_id, arguments)
         await pi.reply(
             request_id,
             json.dumps({"content": tool_content(output), "is_error": output.is_error}),
         )
+
+    async def bridge(
+        self,
+        tool: HarnessTool,
+        bridged: Bridged,
+        tool_call_id: str,
+        arguments: dict[str, JsonValue],
+        call_id: str | None = None,
+    ) -> ToolOutput:
+        """Run one of pi's calls through the gate under the harness's own id, never pi's,
+        which a model can leave empty or repeat: a new one, or a parked call's own."""
+        call_id = call_id or secrets.token_hex(16)
+        bridged[call_id] = (tool_call_id, arguments)
+        try:
+            return await tool.invoke(call_id, arguments)
+        finally:
+            del bridged[call_id]
 
     async def abort(self, pi: PiProcess) -> None:
         """Ask pi to stop; it answers once settled. A pi that does not is closed anyway."""
