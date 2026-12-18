@@ -328,15 +328,27 @@ async def test_sequence_ratchet_random_interleavings(tmp_path, monkeypatch, trac
         manager = harness(root / "0", blobs, ControlledModel())
         supervisor, client = await manager.__aenter__()
 
+        async def wait_for_signal(task: asyncio.Task[None], signal: asyncio.Event) -> None:
+            waiting = asyncio.create_task(signal.wait())
+            try:
+                await asyncio.wait({task, waiting}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                waiting.cancel()
+                await asyncio.gather(waiting, return_exceptions=True)
+
         async def settle():
-            for task in list(supervisor.tasks.values()):
-                async with asyncio.timeout(5):
-                    while not task.done() and not any(
-                        c.pending for c in supervisor.contexts.values()
+            changed = supervisor.changed
+            for turn_id, task in list(supervisor.tasks.items()):
+                while not task.done():
+                    changed.clear()
+                    context = supervisor.contexts.get(turn_id)
+                    if context and any(
+                        not decision.done() for decision in context.pending.values()
                     ):
-                        await asyncio.sleep(0.001)
-            # Polling is the only observation channel. Never inspect the journal
-            # to learn an event or advance a restoring client's cursor.
+                        # The action was queued for SQLite before the tool started waiting.
+                        await supervisor.io(lambda: None)
+                        break
+                    await wait_for_signal(task, changed)
 
         async def poll(cursor=0, *, expect_complete=False):
             response = await client.get(EVENTS, params={"after_seq": cursor, "replay_after_seq": 0})
@@ -540,7 +552,8 @@ async def test_sequence_ratchet_random_interleavings(tmp_path, monkeypatch, trac
                     result = await client.post("/v0/turns", json=turn(turn_id=special, key=special))
                     assert result.status_code == 202, result.text
                     if operation in {"remote_usage_crash", "recover_retry"}:
-                        await asyncio.wait_for(ready.wait(), 5)
+                        await wait_for_signal(supervisor.tasks[special], ready)
+                        assert ready.is_set(), "the model exited before the crash cut"
                         await poll()
                         await supervisor.io(clone_local, supervisor.journal, frozen_home)
                         if operation == "remote_usage_crash":

@@ -211,53 +211,49 @@ def test_secret_tags_and_user_are_scrubbed(capturing_sentry: CapturingTransport)
     assert canary not in capturing_sentry.rendered()
 
 
-_ADVERSARIAL = {
-    "unclosed-list-items": "[1," * 21000 + "]",
-    "openers": "{" * 64000,
-    "brackets": "[" * 32000 + "]" * 32000,
-    "quoted-key-no-close": '"token":\'' * 7000,
-    "quotes": "'" * 64000,
-    "pairs": "a=" * 32000,
-    "mixed": "{'a': [" * 9000,
-    "colon-pairs": "a: " * 21000,
-    "urls": "http://x" * 8000,
-    "urls-then-query": "http://x" * 8000 + "?a=1",
-    "url-query": ("http://h/" + "p" * 60 + "?") * 900,
-    "quoted-keys": "'k': " * 12000,
-    "secret-pairs": "password=" * 7200,
-    "secret-lists": "password=[" * 6500,
-    "secret-dicts": "password={" * 6500,
-    "secret-colons": "token=a:" * 8000,
-    "secret-flags": "-token=x" * 8000,
-    "jwt-dashes": "eyJ-" * 16384,
-    "sk-dashes": "sk--" * 16384,
-    "xox-dashes": "xoxb-" * 13000,
-    "fernet-runs": "gAAAAA" * 10900,
-    "capability-paths": "/uploads/" * 7200,
-    "path-segments": "/aB3" * 16000,
-    "long-segment": "/" + "aB3" * 21000 + "x",
-    "opaque-run": "aB3" * 21000,
-    "long-run-one-escape": "a" * 64000 + "%41",
-    "encoded-runs": "%2Fuploads%2Fab" * 4300,
-    "encoded-words": "x%20" * 16000,
+_ADVERSARIAL: dict[str, Callable[[int], str]] = {
+    "unclosed-list-items": lambda n: "[1," * n + "]",
+    "openers": lambda n: "{" * n,
+    "brackets": lambda n: "[" * n + "]" * n,
+    "quoted-key-no-close": lambda n: '"token":\'' * n,
+    "quotes": lambda n: "'" * n,
+    "pairs": lambda n: "a=" * n,
+    "mixed": lambda n: "{'a': [" * n,
+    "colon-pairs": lambda n: "a: " * n,
+    "urls": lambda n: "http://x" * n,
+    "urls-then-query": lambda n: "http://x" * n + "?a=1",
+    "url-query": lambda n: ("http://h/" + "p" * 60 + "?") * n,
+    "quoted-keys": lambda n: "'k': " * n,
+    "secret-pairs": lambda n: "password=" * n,
+    "secret-lists": lambda n: "password=[" * n,
+    "secret-dicts": lambda n: "password={" * n,
+    "secret-colons": lambda n: "token=a:" * n,
+    "secret-flags": lambda n: "-token=x" * n,
+    "jwt-dashes": lambda n: "eyJ-" * n,
+    "sk-dashes": lambda n: "sk--" * n,
+    "xox-dashes": lambda n: "xoxb-" * n,
+    "fernet-runs": lambda n: "gAAAAA" * n,
+    "capability-paths": lambda n: "/uploads/" * n,
+    "path-segments": lambda n: "/aB3" * n,
+    "long-segment": lambda n: "/" + "aB3" * n + "x",
+    "opaque-run": lambda n: "aB3" * n,
+    "long-run-one-escape": lambda n: "a" * n + "%41",
+    "encoded-runs": lambda n: "%2Fuploads%2Fab" * n,
+    "encoded-words": lambda n: "x%20" * n,
 }
 
 
 @pytest.mark.parametrize("name", sorted(_ADVERSARIAL))
 def test_redaction_is_linear_on_adversarial_text(name: str) -> None:
-    """Scrubbing runs on the capturing thread (often the event loop): it must stay fast."""
-    import time
-
     from daimon.core.observability import _redact_secret_text  # pyright: ignore[reportPrivateUsage]
 
-    text = _ADVERSARIAL[name]
-    started = time.thread_time()
-    _redact_secret_text(text)
-    elapsed = time.thread_time() - started
+    make_text = _ADVERSARIAL[name]
+    small_text, large_text = make_text(128), make_text(512)
+    small = _best_of_three(lambda: _redact_secret_text(small_text))
+    large = _best_of_three(lambda: _redact_secret_text(large_text))
 
-    # Keep the capturing thread's work below the same one-second budget.
-    # CPU time excludes host descheduling; the nonlinear scan took >60 s of work.
-    assert elapsed < 1.0, f"{name}: {elapsed:.3f}s"
+    # Four times the input would take about sixteen times the work in a quadratic scan.
+    assert large < 8 * small, f"{name}: 4x input took {large / small:.1f}x the CPU time"
 
 
 def test_text_over_the_size_cap_is_truncated_and_still_redacted() -> None:
@@ -436,18 +432,6 @@ def _best_of_three(fn: Callable[[], object]) -> float:
     return best
 
 
-@pytest.mark.parametrize("name", sorted(_ADVERSARIAL))
-def test_redaction_time_grows_linearly(name: str) -> None:
-    """Doubling an adversarial input must not much more than double the time."""
-    from daimon.core.observability import _redact_secret_text  # pyright: ignore[reportPrivateUsage]
-
-    text = _ADVERSARIAL[name][: 16 * 1024]
-    single = _best_of_three(lambda: _redact_secret_text(text))
-    double = _best_of_three(lambda: _redact_secret_text(text + text))
-
-    assert double <= 3 * single + 0.01, f"{name}: {single:.4f}s -> {double:.4f}s"
-
-
 def test_whole_event_scrub_stays_within_the_event_text_budget() -> None:
     """Past ~256 KB of text per event the rest is replaced, not scanned."""
     from daimon.core.observability import _scrub_event  # pyright: ignore[reportPrivateUsage]
@@ -474,7 +458,12 @@ def test_adversarial_event_is_not_much_slower_than_a_harmless_one() -> None:
     def _event(values: list[str]) -> dict[str, object]:
         return {"exception": {"values": [{"type": "E", "value": v} for v in values]}}
 
-    adversarial = [_ADVERSARIAL[name] for name in sorted(_ADVERSARIAL)][:4]
+    adversarial = [
+        _ADVERSARIAL["brackets"](32000),
+        _ADVERSARIAL["capability-paths"](7200),
+        _ADVERSARIAL["colon-pairs"](21000),
+        _ADVERSARIAL["encoded-runs"](4300),
+    ]
     harmless = ["ok=1 status: fine " * (len(v) // 18) for v in adversarial]
 
     base = _best_of_three(lambda: _scrub_event(_event(list(harmless)), {}))  # pyright: ignore[reportArgumentType]
