@@ -299,6 +299,10 @@ def test_usage_reaches_the_observation_with_reported_cost() -> None:
     assert normalize.usage(free, SESSION).reported_cost_usd == 0
     assert unreported.reported_cost_usd is None
     assert "reported_cost_usd" not in unreported.model_dump(mode="json"), "old observation bytes"
+    estimate = normalize.usage(event("usage", {**raw.data, "estimated": True}), SESSION)
+    assert (estimate.estimated, estimate.reported_cost_usd) == (True, None)
+    assert estimate.revision < observation.revision, "the exact report replaces the estimate"
+    assert "estimated" not in observation.model_dump(mode="json"), "old observation bytes"
     too_many = event("usage", {**raw.data, "cache_write_tokens": 11})
     with pytest.raises(ProviderError):
         normalize.usage(too_many, SESSION)

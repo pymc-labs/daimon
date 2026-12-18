@@ -340,6 +340,30 @@ async def test_a_rate_the_model_does_not_list_never_leaves_a_request_unbilled(
     assert priced_cents([usage], price, "selfhosted") == cost * 100, "the reply limit"
 
 
+@pytest.mark.parametrize(
+    ("changes", "debit"),
+    [
+        ({}, "-0.005550"),
+        # A search the model lists no rate for: 0.05 each, 0.0537 in all.
+        ({"web_searches": 1}, "-0.080550"),
+    ],
+    ids=["tokens", "unlisted_search"],
+)
+async def test_an_estimate_bills_at_the_listed_price_until_the_report_replaces_it(
+    sessions, changes, debit
+):
+    """The harness's estimate of a request the gateway never reported bills, never waits."""
+    await admit(sessions, tariff=REPORTED, key="estimate")
+    estimate = observation(revision=2, estimated=True, **changes)
+    assert await record(sessions, estimate, admission_key="estimate")
+    assert await pending(sessions) == []
+    assert await balance(sessions) == Decimal(debit)
+    exact = observation(revision=3, reported_cost_usd=Decimal("0.001"), **changes)
+    assert await record(sessions, exact, admission_key="estimate")
+    assert await balance(sessions) == Decimal("-0.001500"), "the report replaces it"
+    assert await spent(sessions) == pytest.approx(0.001)
+
+
 async def test_the_reply_limit_counts_each_requests_infrastructure():
     """A reply's limit counts what it is billed before markup, infrastructure included."""
     from daimon.core.turn.host_spend_cap import SpendGuard

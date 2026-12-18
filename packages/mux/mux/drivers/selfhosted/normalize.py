@@ -50,7 +50,8 @@ def usage(event: wire.Event, session: ResourceRef) -> UsageObservation:
         raise ProviderError("upstream", retryable=False, native_code="invalid_usage_subsets")
     return UsageObservation(
         id=f"selfhosted:{session.id}:{event.turn_id}:request:{data.request_id}",
-        revision=2,
+        # Unknown, then the harness's estimate, then the gateway's report.
+        revision=2 if data.estimated else 3,
         session=session,
         turn_id=event.turn_id,
         thread_id=thread_of(event),
@@ -64,7 +65,10 @@ def usage(event: wire.Event, session: ResourceRef) -> UsageObservation:
         output_tokens=data.output_tokens,
         output_reasoning_tokens=data.reasoning_tokens,
         web_searches=data.web_searches,
-        reported_cost_usd=None if data.cost_usd is None else Decimal(data.cost_usd),
+        reported_cost_usd=None
+        if data.cost_usd is None or data.estimated
+        else Decimal(data.cost_usd),
+        estimated=data.estimated,
         native_meter=event.data,
         observed_at=event.at,
     )

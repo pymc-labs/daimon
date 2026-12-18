@@ -155,17 +155,22 @@ def billable_price(usage: UsageObservation, price: ProviderPrice) -> ProviderPri
     (`provider_cost_of`, held when past `reported_bound`). A cache write the price lists
     no rate for bills as input, and one the record does not count as none: the record
     counts that input as uncached. A search the price lists no rate for counts only
-    within a reported cost."""
+    within a reported cost, or at `UNLISTED_SEARCH_USD` in an estimate."""
     if price.source == "free":
         return price
     writes, rate = usage.input_cache_write_tokens, price.cache_write
     cache_write = None if writes is None else price.input if writes and rate is None else rate
     unlisted = bool(usage.web_searches) and price.web_search is None
-    if unlisted and (price.source != "reported" or usage.reported_cost_usd is None):
+    reported = price.source == "reported" and usage.reported_cost_usd is not None
+    if unlisted and not (reported or usage.estimated):
         return None
     if cache_write == rate and not unlisted:
         return price
-    search = WebSearchPrice(usd=Decimal(0)) if unlisted else price.web_search
+    search = (
+        WebSearchPrice(usd=Decimal(0) if reported else UNLISTED_SEARCH_USD)
+        if unlisted
+        else price.web_search
+    )
     return replace(price, cache_write=cache_write, web_search=search)
 
 

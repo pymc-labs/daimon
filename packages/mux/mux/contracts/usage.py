@@ -34,7 +34,8 @@ class UsageObservation(Contract):
     like the tokens. `occurred_at` is when the provider says the work last
     ran, if it says; `observed_at` is when the driver read it. `reported_cost_usd`
     is the cost the provider itself reported for the work, when it reports one;
-    a free provider reports zero.
+    a free provider reports zero. `estimated` counts are the driver's estimate of work
+    the provider never reported; a later revision with its report replaces them.
     """
 
     id: str
@@ -59,6 +60,7 @@ class UsageObservation(Contract):
     final: bool = Field(default=False, exclude_if=lambda value: not value)
     web_searches: int = Field(default=0, ge=0, exclude_if=lambda value: not value)
     reported_cost_usd: Decimal | None = Field(default=None, ge=0, exclude_if=lambda v: v is None)
+    estimated: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
 __all__ = [

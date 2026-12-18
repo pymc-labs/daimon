@@ -574,6 +574,8 @@ class UsageData(ResponseModel):
     cost_usd: DecimalString | None = None  # as the provider reported it; "0" when free
     upstream_provider: str | None = None  # who served the request, not the registry id
     generation_id: str | None = None
+    #: The harness's estimate of a request the gateway never reported: no `cost_usd`.
+    estimated: bool = False
 
 
 class TurnError(ResponseModel):
