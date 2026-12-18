@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -11,7 +12,7 @@ import sqlite3
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import closing, suppress
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,8 +20,12 @@ from typing import Any
 
 import httpx
 import pytest
+from daimon.adapters.cli import agent_chat as cli_agent_chat
+from daimon.adapters.cli.run import chat as cli_chat
 from daimon.core import context_provider
+from daimon.core.agent_chat_turns import AgentChats, conversation_of, personless_caller
 from daimon.core.authz import Subject
+from daimon.core.channel_backend import record_born_backend
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.context_provider import (
     ContextProviders,
@@ -30,20 +35,24 @@ from daimon.core.context_provider import (
     ProviderConfig,
 )
 from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_ISOLATED,
     MA_METADATA_KEY_MANAGED,
     MA_METADATA_KEY_NAME,
 )
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.handoff_context import TOO_LARGE_TO_CARRY
+from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.media.files import WorkspaceFile, kept
 from daimon.core.scope import TenantScopeRef
 from daimon.core.selfhosted_models import refresh_catalog
 from daimon.core.specs import SkillRef as SeededSkill
+from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores import scoped_config_write, selfhosted_catalog
 from daimon.core.stores.access_policy import set_selfhosted_models
 from daimon.core.stores.context_providers import set_provider
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from daimon.core.stores.turn_usage import list_turn_usage
 from daimon.core.turn import steering
@@ -51,9 +60,11 @@ from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.notices import lost_files_copy, render_termination_notice
 from daimon.core.turn.steering import Attached
 from daimon.core.turn.termination import TerminationReason, termination_reason
+from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_harness import relay, workspace_archive
 from mux.contracts.ids import SkillRef
 from mux.contracts.resources import AgentPatch, ToolSpec
+from mux.profiles.selfhosted import LOOP
 from mux.testing.fake_model_server import Usage, say
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
@@ -62,6 +73,7 @@ from .selfhosted_e2e import (
     CHANNEL,
     E2E,
     MARKUP,
+    MODEL,
     PERSON,
     PROMPT,
     cost,
@@ -539,3 +551,113 @@ async def test_a_record_that_appears_after_the_quick_lookups_settles_the_estimat
     assert len(await e2e.ledger()) == 2, "the record bills the difference"
     assert await e2e.paid() == cost(1000, 200) * MARKUP
     assert not await e2e.estimated()
+
+
+async def on_its_own_backend(e2e: E2E) -> Any:
+    """The agent runs on the harness wherever it is asked, as `daimon selfhosted init` leaves
+    a team's own agent; an agent chat has no channel to name its backend."""
+    e2e.deps = replace(e2e.deps, agent_backends=True)
+    agents, scope = SelfHostedAgents(e2e.sessionmaker), owned_scope(e2e.tenant_id, None)
+    agent = await agents.resolve(scope, "e2e")
+    async with e2e.sessionmaker.begin() as db:
+        await record_born_backend(
+            db,
+            tenant_id=e2e.tenant_id,
+            record_id=agent.ref.id,
+            agent_name="e2e",
+            provider=LOOP.provider,
+            model=MODEL,
+        )
+    return agent
+
+
+@pytest.mark.parametrize("bundle", [False, True])
+async def test_an_operators_agent_chat_answers_isolated_only_when_started_with_a_bundle(
+    e2e: E2E, bundle: bool
+) -> None:
+    """`daimon sessions create` then `daimon run`, twice, as the CLI drives them."""
+    agents, scope = SelfHostedAgents(e2e.sessionmaker), owned_scope(e2e.tenant_id, None)
+    agent = await on_its_own_backend(e2e)
+    marked = AgentPatch(metadata={MA_METADATA_KEY_ISOLATED: "true"})
+    agent = await agents.update(scope, agent.ref, marked, expected=agent.revision, key="isolate")
+    bundle_id = None
+    if bundle:
+        async with e2e.sessionmaker.begin() as db:
+            held = await conversations.put_bundle(
+                db,
+                tenant_id=e2e.tenant_id,
+                agent_id=str(derive_agent_uuid(tenant_id=e2e.tenant_id, ma_agent_id=agent.ref.id)),
+                sha256=hashlib.sha256(b"report").hexdigest(),
+                content=b"report",
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+            )
+        bundle_id = held.id
+    e2e.pi.script(replying("Hi"))
+    e2e.gateway.script([say("Hi"), say("Hi")])
+    chats = AgentChats(e2e.deps)
+    caller = personless_caller(e2e.tenant_id, e2e.account_id, billing_exempt="cli-operator-run")
+
+    row = await chats.start(caller, agent_name="e2e", message=None, bundle_id=bundle_id)
+    answered: list[RecordingLifecycle] = []
+    for text in ("Hi", "Again"):
+        answered.append(RecordingLifecycle())
+        ended = await chats.continue_(
+            e2e.tenant_id,
+            row.id,
+            account_id=row.account_id,
+            message=text,
+            lifecycle=answered[-1],
+            wait=True,
+        )
+        assert ended.error is None
+
+    assert [len(lifecycle.terminal_success) for lifecycle in answered] == [1, 1]
+    starts = e2e.pi.records("start")
+    assert len(starts) == 2
+    for start in starts:
+        tools = {tool["name"] for tool in json.loads(start["bridge"])["tools"]}
+        assert any(name.startswith("daimon") for name in tools) is not bundle, tools
+    assert await e2e.ledger() == [], "an operator's run bills nobody"
+
+
+async def test_the_clis_sessions_create_and_run_reach_a_self_hosted_reply(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The CLI's own `sessions create` and `run` steps, on this deployment's turn parts."""
+
+    async def this_tenant(db: Any) -> Any:
+        return e2e.tenant_id
+
+    await on_its_own_backend(e2e)
+    monkeypatch.setattr(cli_agent_chat, "agent_chats", lambda rt: AgentChats(e2e.deps))
+    monkeypatch.setattr(cli_chat, "discover_tenant", this_tenant)
+    rt: Any = SimpleNamespace(
+        sessionmaker=e2e.sessionmaker,
+        settings=SimpleNamespace(cli=SimpleNamespace(local_user="op")),
+    )
+    async with e2e.sessionmaker.begin() as db:
+        operator = await get_or_create_cli_principal(db, tenant_id=e2e.tenant_id, os_user="op")
+    e2e.pi.script(replying("Hello there"))
+    e2e.gateway.script([say("Hello there")])
+
+    handle = await cli_agent_chat.create_conversation(
+        rt,
+        tenant_id=e2e.tenant_id,
+        account_id=operator.account_id,
+        agent_name="e2e",
+        provider="selfhosted",
+        environment_flag=None,
+        configured_environment=None,
+    )
+    conversation_id = conversation_of(handle)
+    assert conversation_id is not None
+    capsys.readouterr()
+    code = await cli_chat.run_conversation(
+        rt, conversation_id=conversation_id, user_message="Greet me"
+    )
+
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    [terminal] = [line for line in lines if line["kind"] == "terminal"]
+    assert code == 0 and "error" not in terminal, terminal
+    assert "Hello there" in json.dumps(terminal)
+    assert await e2e.ledger() == [], "an operator's run bills nobody"
