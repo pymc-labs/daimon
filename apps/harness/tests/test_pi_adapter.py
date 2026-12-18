@@ -19,6 +19,7 @@ from daimon_harness.errors import HarnessError
 from daimon_harness.pi_adapter import (
     BRIDGE,
     PI_VERSION,
+    PiModelAdapter,
     PiProcess,
     bridge_manifest,
     check_pi_version,
@@ -29,7 +30,7 @@ from daimon_harness.pi_adapter import (
     process_directory,
 )
 from daimon_harness.pi_history import from_jsonl, open_tool_calls
-from daimon_harness.providers import ModelFields, Provider
+from daimon_harness.providers import ModelFields, Provider, ProviderRegistry
 from daimon_harness.tools import HarnessTool, ToolOutput
 from mux.drivers.selfhosted.wire import ModelEntry
 from mux.testing.fake_model_server import call_tool, say
@@ -217,6 +218,18 @@ def test_pi_models_falls_back_to_provider_defaults_then_a_small_window():
     assert model["maxTokens"] == 32768, "the window, never pi's 16384, when the limit is unknown"
     model = defaulted["providers"]["proof"]["models"][0]  # type: ignore[index]
     assert (model["contextWindow"], model["reasoning"]) == (64000, True), "provider defaults"
+
+
+async def test_an_unlisted_model_takes_the_provider_default_input(tmp_path):
+    """A model no list names reads what the provider's defaults say, images included."""
+    provider = replace(PROVIDER, defaults=ModelFields(input=["text", "image"]))
+    registry = ProviderRegistry({"proof": provider}, None)
+    adapter = PiModelAdapter(registry, {}, "pi", tmp_path, None)
+    entry = await adapter.model_entry(registry.resolve("proof/up-model"))
+    model = pi_models(provider, entry, "http://relay", CAPABILITY)["providers"]["proof"]["models"][
+        0
+    ]  # type: ignore[index]
+    assert model["input"] == ["text", "image"]
 
 
 def test_process_directory_without_uid_switching_is_private_and_removed(tmp_path):

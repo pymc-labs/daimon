@@ -486,10 +486,13 @@ class PiModelAdapter:
             with suppress(ModelsUnavailableError):
                 entries = tuple((await self.catalog.get()).models)
         found = (entry for entry in entries if entry.id == resolved.qualified_id)
-        return next(
-            found,
-            ModelEntry(id=resolved.qualified_id, provider=provider.id, name=resolved.upstream_id),
+        unknown = ModelEntry(
+            id=resolved.qualified_id,
+            provider=provider.id,
+            name=resolved.upstream_id,
+            input=provider.defaults.input or ["text"],
         )
+        return next(found, unknown)
 
     async def run(self, context: TurnContext, history: list[JsonValue]) -> list[JsonValue]:
         request = context.request
