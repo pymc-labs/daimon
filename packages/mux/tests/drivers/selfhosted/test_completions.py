@@ -9,7 +9,7 @@ from typing import Any
 import httpx
 import pytest
 from mux.contracts.ids import Scope
-from mux.drivers.selfhosted import SelfHostedCompletions, wire
+from mux.drivers.selfhosted import SelfHostedCompletions, completions, wire
 from mux.drivers.selfhosted.transport import DirectTransport
 from mux.errors import ProviderError, UnsupportedCapability
 
@@ -17,16 +17,31 @@ SCOPE = Scope.legacy_host_authorized(call_site="test")
 
 
 class Harness:
-    def __init__(self, capabilities: list[str], state: str = "completed") -> None:
+    def __init__(
+        self, capabilities: list[str], state: str = "completed", cut: str = "", running: int = 0
+    ) -> None:
         self.capabilities, self.state = capabilities, state
         self.health_reads, self.requests = 0, list[dict[str, Any]]()
+        # `cut` drops the send "before" or "after" the harness took it; the first `running`
+        # reads of a call's state find it still running.
+        self.cut, self.running, self.answers = cut, running, dict[str, dict[str, Any]]()
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v0/healthz":
             self.health_reads += 1
             health = {"protocol": wire.PROTOCOL, "version": "t", "capabilities": self.capabilities}
             return httpx.Response(200, json=health)
+        if request.method == "GET":
+            call = request.url.path.removeprefix("/v0/complete/")
+            if call not in self.answers:
+                return httpx.Response(404, json={"detail": "unknown_request"})
+            if self.running:
+                self.running -= 1
+                return httpx.Response(200, json={"request_id": call, "state": "running"})
+            return httpx.Response(200, json=self.answers[call])
         assert request.url.path == "/v0/complete"
+        if self.cut == "before":
+            raise httpx.ConnectError("unreachable")
         body = json.loads(request.content)
         self.requests.append(body)
         usage = {
@@ -45,7 +60,12 @@ class Harness:
             "state": self.state,
             "text": "" if lost else "Hi",
         }
-        return httpx.Response(200, json=answer | ({} if lost else {"usage": usage}))
+        self.answers[body["request_id"]] = answer | ({} if lost else {"usage": usage})
+        if self.cut == "after":
+            raise httpx.ReadTimeout("the answer never came back")
+        if self.running:
+            return httpx.Response(200, json={"request_id": body["request_id"], "state": "running"})
+        return httpx.Response(200, json=self.answers[body["request_id"]])
 
 
 async def _calls(harness: Harness, n: int = 1) -> list[Any]:
@@ -81,3 +101,34 @@ async def test_a_lost_call_is_an_error_with_nothing_to_bill() -> None:
     with pytest.raises(ProviderError) as raised:
         await _calls(Harness(["complete", "providers"], state="lost"))
     assert raised.value.native_code == "complete_lost"
+
+
+@pytest.fixture
+def quick_follow_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(completions, "POLL_SECONDS", (0.001, 0.001))
+
+
+@pytest.mark.usefixtures("quick_follow_up")
+@pytest.mark.parametrize(("cut", "running"), [("after", 0), ("after", 2), ("", 2)])
+async def test_a_call_cut_off_or_still_running_is_read_back_and_billed(
+    cut: str, running: int
+) -> None:
+    harness = Harness(["complete", "providers"], cut=cut, running=running)
+    (result,) = await _calls(harness)
+    assert (result.text, result.usage.request_id) == ("Hi", "gen-1"), "the paid call is billed"
+    assert len(harness.requests) == 1, "the call is read back, never sent again"
+
+
+@pytest.mark.usefixtures("quick_follow_up")
+async def test_a_send_the_harness_never_took_keeps_its_own_error() -> None:
+    with pytest.raises(ProviderError) as raised:
+        await _calls(Harness(["complete", "providers"], cut="before"))
+    assert (raised.value.category, raised.value.retryable) == ("transient_network", True)
+
+
+@pytest.mark.usefixtures("quick_follow_up")
+async def test_a_call_that_never_ends_is_not_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(completions, "FOLLOW_UP_SECONDS", 0.01)
+    with pytest.raises(ProviderError) as raised:
+        await _calls(Harness(["complete", "providers"], cut="after", running=10**6))
+    assert (raised.value.native_code, raised.value.retryable) == ("complete_running", False)
