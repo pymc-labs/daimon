@@ -14,7 +14,8 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from daimon.core._models import (
@@ -62,6 +63,7 @@ class SkillVersion:
     principal_id: str
     display_title: str
     bundle: SkillBundle
+    created_at: datetime | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -73,6 +75,7 @@ class TenantSkill:
     agent_name: str
     display_title: str
     size: int  # decoded bytes, as the bundle's preview counts them
+    created_at: datetime
 
 
 type CatalogTable = type[NeutralAgentRevision] | type[NeutralSkillVersion]
@@ -176,6 +179,7 @@ class PostgresNeutralCatalog:
             row.principal_id,
             row.display_title,
             SkillBundle(SkillPreview.model_validate(row.preview), row.zip_bytes),
+            row.created_at,
         )
 
     async def get_agent(
@@ -527,13 +531,14 @@ async def list_tenant_skills(
             NeutralSkillVersion.agent_name,
             NeutralSkillVersion.display_title,
             NeutralSkillVersion.preview["total_bytes"].as_integer(),
+            NeutralSkillVersion.created_at,
         ).where(
             NeutralSkillVersion.tenant_id == tenant_id,
             NeutralSkillVersion.provider == provider,
             NeutralSkillVersion.account_scope_id == str(tenant_id),
         )
     )
-    unique = {(r[0], r[1]): TenantSkill(r[0], r[1], r[2], r[3], r[4]) for r in rows}
+    unique = {(r[0], r[1]): TenantSkill(*r) for r in rows}
     return tuple(unique.values())
 
 

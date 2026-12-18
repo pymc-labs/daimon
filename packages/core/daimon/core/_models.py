@@ -5057,6 +5057,7 @@ class NeutralSkillVersion(Base):
     display_title: Mapped[str]
     preview: Mapped[dict[str, Any]]
     zip_bytes: Mapped[bytes]
+    created_at: Mapped[TsNow]
 
 
 class DiscordMessageAdmission(Base):
