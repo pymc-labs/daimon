@@ -166,7 +166,8 @@ These variables of the `harness` service tune it; set one in
   Daimon's page-reading tool is available.
 - **Connectors.** The agent's own connectors run through Daimon's relay, with
   the person's sign-in, and `github` with App tokens for that reply. The harness
-  never sees either. A server with a
+  sees neither. The agent's working repo is cloned into `~/workspace/<owner>/<repo>`
+  with an App token that ends with the reply. A server with a
   `credential_ref` keeps the operator's own credential and is called directly.
   Outside a shared thread, the harness asks the person about `ask` rules itself;
   Daimon trusts the operator's harness to have asked and runs the call.
