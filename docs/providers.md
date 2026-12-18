@@ -26,7 +26,7 @@ in one conversation.
 | A message sent while it replies | Waits for the next reply | Waits for the next reply | Waits for the next reply | Its asker's is taken into the reply, marked 👀, unless it has files |
 | Reasoning effort | Yes | Low, medium, high | None | Low, medium, high, if the model lists it |
 | Spend limit for one reply | Yes | Daimon stops the reply | Daimon stops the reply | Not supported |
-| Routines | Yes | With sandbox tools turned on | Yes | Not supported |
+| Routines | Yes | With sandbox tools turned on | Yes | Yes |
 | Workspace export and import | Yes | Not supported | Not supported | Not supported |
 | Skills | Full | Custom and agent skills, up to 28 MiB each | Custom and channel skills, up to 28 MiB each; small text skills share 2 MiB | Custom and channel skills, 8 MiB each |
 
@@ -39,8 +39,8 @@ pypdf) instead.
 
 ### What is not supported yet
 
-- **Self-hosted:** routines and a
-  spend limit, workspace export and import.
+- **Self-hosted:** a spend limit,
+  workspace export and import.
 - **OpenAI and Gemini:** watch reports. OpenAI's hosted shell cannot be left
   out, so its routines need
   [sandbox tools](unattended.md#opt-a-routine-into-sandbox-tools) and its timers

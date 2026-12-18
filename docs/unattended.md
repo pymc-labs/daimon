@@ -180,8 +180,9 @@ OpenAI's persistent workspace always has a shell, so its unattended turns run
 only where sandbox tools are allowed, such as a long job. A timer has no
 sandbox opt-in, so an OpenAI timer is refused. With the feature off,
 native turns that need MCP, sandbox, bash or custom tools are refused before
-the first message. A self-hosted harness inspects every tool at the host, so
-allowed reads continue while sandbox calls and unapproved writes are refused.
+the first message. A self-hosted harness runs DM routines and timers the same
+way and checks every tool at the host: unattended, built-ins run only where
+sandbox tools are allowed, and each server tool call waits for the verdict.
 
 ## Reads from a signed server
 

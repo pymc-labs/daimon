@@ -160,8 +160,8 @@ These variables of the `harness` service tune it; set one in
   the harness offers; a channel pin outranks the agent's. A shared
   thread is one session for everyone, without each person's own sign-ins. `ask` rules and
   publishing confirmations pause for Daimon's Approve card.
-- **No spend limit.** A reply is bounded by the
-  row's `max_tool_calls` and `deadline_s`; a [long job](long-jobs.md) has one. Routines do not run on it.
+- **No spend limit.** A reply or routine is bounded by the
+  row's `max_tool_calls` and `deadline_s`; a [long job](long-jobs.md) has one.
   Daimon's page-reading tool is available.
 - **Commands.** A command runs for 300 seconds at most, unless its turn sets
   another limit on a harness that lists `command_limit`, and never past the
