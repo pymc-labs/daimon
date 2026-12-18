@@ -385,9 +385,11 @@ class Pool:
     async def evict(self) -> None:
         """Remove the least recently used container that is idle, else refuse with `pool_full`.
         The caller holds the capacity lock."""
-        candidates = [c for c in self.running() if not c.in_flight and not c.lock.locked()]
+        candidates = [c for c in self.running() if not c.in_flight]
         for victim in sorted(candidates, key=lambda c: c.last_seen):
-            async with victim.lock:
+            if victim.lock.locked():
+                continue  # its holder may be a start waiting for the capacity lock held here
+            async with victim.lock:  # free, so taken without yielding
                 if victim.nonce is None or victim.in_flight:
                     continue
                 if await self.state(victim) != "busy":

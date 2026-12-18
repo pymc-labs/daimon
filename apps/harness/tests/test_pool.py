@@ -42,6 +42,7 @@ from daimon_harness.providers import ProviderRegistry, load_registry
 from daimon_harness.relay import MAX_BODY_BYTES, provider_auth
 from daimon_harness.service import capabilities, create_app
 from mux.drivers.selfhosted.transport import sandbox_id
+from fastapi import HTTPException
 from mux.drivers.selfhosted.wire import ModelEntry
 from mux.testing.fake_model_server import say
 from mux.testing.fake_model_server.runner import serve
@@ -743,6 +744,32 @@ async def test_the_cap_evicts_the_least_recently_used_idle_container(
         assert set(setup.runtime.containers) == {key(2), key(3)}
         for n in (2, 3):
             await setup.client.post(f"/v0/turns/turn-1/cancel?session_id=session-{n}")
+
+
+async def test_eviction_passes_over_a_conversation_locked_while_it_probes(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A start that takes a key's lock and then waits for the capacity lock held by the eviction
+    must not leave the eviction waiting for that key's lock: every start would hang."""
+    monkeypatch.setenv("HARNESS_CONFIRM_TOOLS", "")
+    async with running(root, max_running=2) as setup:
+        await setup.client.get(events(1))
+        setup.clock.now += 1
+        await setup.client.get(events(2))
+        pool, later = setup.pool, setup.pool.conversations[key(2)]
+
+        async def probe(conversation: Any) -> str:
+            await later.lock.acquire()  # a request for key 2 arrives while key 1 is probed
+            return "busy"
+
+        monkeypatch.setattr(pool, "state", probe)
+        try:
+            async with asyncio.timeout(5), pool.capacity:
+                with pytest.raises(HTTPException) as refused:
+                    await pool.evict()
+        finally:
+            later.lock.release()
+        assert refused.value.detail == "pool_full"
 
 
 async def test_a_restarted_manager_adopts_running_containers(setup: Setup) -> None:
