@@ -256,8 +256,11 @@ async def test_a_step_on_a_selfhosted_place_publishes_as_on_other_providers(
     """A self-hosted harness runs agent steps; its shell needs no grant (the host denies
     built-ins a step was not granted), and its open models leave the lane's to decide."""
     nodes = {**FLOW, "a": {**STEP, "model": "gpt-6-luna"}}
-    errors, _ = await _codes(db_session, monkeypatch, {"nodes": nodes, "backend": SELFHOSTED})
+    errors, warnings = await _codes(
+        db_session, monkeypatch, {"nodes": nodes, "backend": SELFHOSTED}
+    )
     assert errors == [], errors
+    assert "provider_not_configured" in warnings, "no harness setup: the run would refuse"
 
 
 def test_every_preflight_refusal_has_a_publish_case() -> None:

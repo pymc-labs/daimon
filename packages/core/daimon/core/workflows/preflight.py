@@ -11,7 +11,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Final, Literal
 
@@ -25,6 +25,7 @@ from daimon.core.models_catalog import priced_claude_ids
 from daimon.core.permissions import agent_permissions, effective_channel_rule
 from daimon.core.pricing import SNAPSHOT_SUFFIX
 from daimon.core.provider_keys import DEFAULT_KEY_ENV, provider_key_present
+from daimon.core.selfhosted_models import load_model_offer
 from daimon.core.spend_gate import (
     SpendPerson,
     SpendRequest,
@@ -63,6 +64,7 @@ from daimon.core.workflows.validate import Grant, validate_spec
 from mux.contracts.config import DEFAULT_BACKEND
 from mux.contracts.ids import Provider
 from mux.profiles import PROVIDER_LABELS, backend_profile, open_models, selectable_models
+from mux.profiles.selfhosted import LOOP
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 log = structlog.get_logger(__name__)
@@ -340,12 +342,19 @@ async def provider_refusals(
             )
         )
     home = place.workflow.home_channel_id
+    harness: bool | None = None
     for node_id, node in place.spec.nodes.items():
         inner = node.do if isinstance(node, ForEachNode) else node
         if not isinstance(inner, AgentNode):
             continue
         provider = await _provider(session, settings, place, inner, platform, home)
-        if (refused := _step_refusal(node_id, inner, provider, place)) is not None:
+        if provider == LOOP.provider and harness is None:
+            # The tenant's own harness setup is its runtime, not a key of this process.
+            offer = await load_model_offer(
+                session, place.tenant_id, settings=settings, now=datetime.now(UTC)
+            )
+            harness = offer.selfhosted is not None
+        if (refused := _step_refusal(node_id, inner, provider, place, bool(harness))) is not None:
             found.append(refused)
         elif provider != DEFAULT_BACKEND and inner.model is not None:
             found += await _step_model(session, place, node_id, inner, provider, platform)
@@ -415,7 +424,7 @@ async def _step_model(
 
 
 def _step_refusal(
-    node_id: str, node: AgentNode, provider: Provider, place: Place
+    node_id: str, node: AgentNode, provider: Provider, place: Place, harness: bool
 ) -> Refusal | None:
     name = PROVIDER_LABELS.get(provider, provider)
     move = "Move it to a channel on Anthropic."
@@ -461,7 +470,7 @@ def _step_refusal(
             "Turn on built-in tools for it, or move it to a channel on Anthropic.",
             node_id,
         )
-    if not _provider_configured(place.tenant_id, provider):
+    if not _provider_configured(place.tenant_id, provider, harness):
         return Refusal(
             "provider_not_configured",
             f"Step {node_id} runs on {name}, which this server isn't set up for. "
@@ -535,10 +544,13 @@ async def _provider(
     return await place_provider(session, facts, platform=platform, home=home)
 
 
-def _provider_configured(tenant_id: uuid.UUID, provider: Provider) -> bool:
-    """Whether a turn on `provider` finds a runtime: the deployment's key for it, or an
-    operator manifest row for this workspace's profile (`select_runtime_manifest`). An
-    unreadable manifest is left to the turn, which refuses it."""
+def _provider_configured(tenant_id: uuid.UUID, provider: Provider, harness: bool) -> bool:
+    """Whether a turn on `provider` finds a runtime: the tenant's harness setup (`harness`)
+    for self-hosted, the deployment's key for it, or an operator manifest row for this
+    workspace's profile (`select_runtime_manifest`). An unreadable manifest is left to the
+    turn, which refuses it."""
+    if provider == LOOP.provider:
+        return harness
     if provider not in DEFAULT_KEY_ENV or provider_key_present(provider):
         return True
     profile = backend_profile(provider)
