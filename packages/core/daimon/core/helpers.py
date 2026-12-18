@@ -35,6 +35,7 @@ from daimon.core.anthropic_guard import (
     independent_wake_provider_context,
 )
 from daimon.core.billing_panel import spend_over_cap
+from daimon.core.channel_backend import AnsweringAgent
 from daimon.core.confirmation import ConfirmationHook
 from daimon.core.context_prompt import TurnContext
 from daimon.core.errors import UserFacingError
@@ -389,6 +390,7 @@ class _Desk:
                 thread_id=lane or helper_thread_key(asking.thread_id, ask.helper_agent_id),
                 caller_id=request.external_user_id,
                 force=ask.helper_agent_id.startswith("sh_agent_"),
+                agent=AnsweringAgent.of(request.tenant_id, ask.helper_agent_id),
             ),
         ):
             yield

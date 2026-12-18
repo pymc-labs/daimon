@@ -26,6 +26,7 @@ from daimon.core.turn.provider_actions import (
     ProviderActionPrompt,
     ProviderActionRequester,
 )
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 11, 2, tzinfo=UTC)
 
@@ -143,3 +144,39 @@ def test_a_hostile_file_name_cannot_inject_into_the_helpers_curl_line() -> None:
         "the name is a single word to the shell, so nothing in it runs"
     )
     assert not set(words[3]) & set('$`"; '), "and it holds no shell characters"
+
+
+async def test_a_helpers_turn_is_guarded_by_its_own_self_hosted_model(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    """A Claude helper whose own model is self-hosted runs with no side call to Anthropic."""
+    from types import SimpleNamespace
+
+    from daimon.core.anthropic_guard import anthropic_disabled
+    from daimon.core.helpers import _Desk  # pyright: ignore[reportPrivateUsage]
+    from daimon.core.stores import agent_backends
+    from daimon.testing.factories import make_tenant
+
+    tenant = await make_tenant(db_session, platform="slack")
+    await agent_backends.put_revision(
+        db_session,
+        tenant_id=tenant.id,
+        agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_helper"),
+        local=1,
+        backend="selfhosted",
+        digest="d",
+        previous_local=None,
+        agent_name="helper",
+        preview_digest="d",
+    )
+    await db_session.commit()
+    desk = SimpleNamespace(
+        request=SimpleNamespace(
+            tenant_id=tenant.id, platform="slack", channel_id="C", external_user_id="U"
+        ),
+        origin=SimpleNamespace(thread_id="T"),
+        deps=SimpleNamespace(sessionmaker=db_session_factory),
+    )
+    ask = SimpleNamespace(helper_agent_id="agent_helper")
+    async with _Desk._provider_context(desk, ask, None):  # type: ignore[arg-type]  # pyright: ignore[reportPrivateUsage, reportArgumentType]
+        assert anthropic_disabled()
