@@ -3754,6 +3754,14 @@ class DaimonBot(commands.Bot):
         self._thread_queue.enqueue(thread_id, message)
         generation = self._processing.generation(thread_id)
         notify = self._processing.should_notify(thread_id)
+        # 👀 says the running reply took it (`daimon.core.turn.steering`); files wait.
+        steered = (
+            not isinstance(message, ButtonMessage)
+            and not message.attachments
+            and await self._processing.offer(
+                thread_id, str(message.author.id), message.content, str(message.id)
+            )
+        )
         # 📨 says it joins the next turn, whose ⏳ replaces it; no notice is posted.
         mail = message.guild is not None and await self._message_feature_on(
             message,
@@ -3761,7 +3769,7 @@ class DaimonBot(commands.Bot):
             "status_reactions",
             per_agent=True,
         )
-        emoji = QUEUED if mail else "⌛"
+        emoji = "👀" if steered else QUEUED if mail else "⌛"
         if id(message) in self._queued_reactions:
             self._queued_reactions[id(message)] = emoji
         try:
@@ -3782,6 +3790,7 @@ class DaimonBot(commands.Bot):
         if (
             notify
             and not mail
+            and not steered
             and not self._thread_lost(message)
             and self._processing.is_current(thread_id, generation)
         ):
@@ -3941,8 +3950,13 @@ class DaimonBot(commands.Bot):
                 for message in messages:
                     draining.pop(id(message), None)
 
+        async def taken(messages: list[discord.Message]) -> None:
+            await self._drop_queued(messages, tenant_id)
+
         try:
-            await self._thread_queue.drain(thread_id, compose=compose, run=run)
+            await self._thread_queue.drain(
+                thread_id, compose=compose, run=run, steered=(lambda m: str(m.id), taken)
+            )
         finally:
             # A cancelled/escaping author turn can leave the rest of its popped
             # batch unrun. Those messages must not retain a queue marker either.

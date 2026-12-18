@@ -26,7 +26,7 @@ from anthropic.types.beta.sessions import (
 )
 from daimon.core.errors import TurnError
 from daimon.core.ma import REPLAY_TIMEOUT_S
-from daimon.core.turn import openai_state, selfhosted_state
+from daimon.core.turn import openai_state, selfhosted_state, steering
 from daimon.core.turn.host_spend_cap import SpendGuard
 from daimon.core.turn.hosted_codec import (
     OPENAI,
@@ -948,7 +948,24 @@ class SelfHostedTurnIO(HostedTurnIO):
     def _root_error(self, native_reason: str | None) -> ProviderError:
         return root_failed(native_reason)
 
+    async def send(self, events: Sequence[BetaManagedAgentsEventParams]) -> None:
+        await super().send(events)
+        if (reply := steering.current.get()) is not None:
+            reply.open(self._steer)
+
+    async def _steer(self, text: str, key: str) -> str:
+        """Steer a person's message into this reply's own turn, through its own admission."""
+        if self._root is None:
+            raise ProviderError("conflict", retryable=False, native_code="turn_not_running")
+        message = UserMessage(content=(TextPart(text=text),), mode="steer")
+        receipt = await self._backend.events.send(
+            self._scope, self._session, (message,), key=key, expected_turn=self._root
+        )
+        return receipt.status
+
     def _learn_actions(self, payload: RequiresActionPayload) -> None:
+        if (reply := steering.current.get()) is not None:
+            reply.park()
         for action in payload.actions:
             if action.call_id:
                 self._action_ids[action.call_id] = action.id

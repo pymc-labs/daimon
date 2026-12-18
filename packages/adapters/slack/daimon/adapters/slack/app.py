@@ -440,6 +440,11 @@ type _Submitted = tuple[dict[str, Any] | None, _SubmissionJob | None]
 type _SubmissionHandler = Callable[[dict[str, Any]], Awaitable[_Submitted]]
 
 
+def _reaction(event: dict[str, Any]) -> str:
+    """A queued message's mark: 👀 once a running reply took it, else ⌛."""
+    return "eyes" if event.get("_steered") else _PENDING_REACTION
+
+
 def _author_id(event: dict[str, Any]) -> str:
     """The Slack user id that authored an event, or "" when there is none.
 
@@ -503,6 +508,11 @@ def _revokes_bot_token(event: dict[str, Any]) -> bool:
     """
     tokens: dict[str, Any] = event.get("tokens") or {}
     return bool(tokens.get("bot"))
+
+
+def _steer_key(event: dict[str, Any]) -> str:
+    """The key a message is steered by (`daimon.core.turn.steering`)."""
+    return f"{event.get('channel')}:{event.get('event_ts') or event.get('ts')}"
 
 
 def _collect_files(events: list[dict[str, Any]]) -> list[SlackFile]:
@@ -2108,13 +2118,26 @@ class SlackApp:
             self._pending.setdefault(thread_key, []).append(event)
             generation = self._processing.generation(thread_key)
             notify = self._processing.should_notify(thread_key)
+            # 👀 says the running reply took it (`daimon.core.turn.steering`); files wait.
+            if (
+                not event.get("_handover_agent_id")
+                and not event.get("files")
+                and await self._processing.offer(
+                    thread_key, _author_id(event), str(event.get("text") or ""), _steer_key(event)
+                )
+            ):
+                event["_steered"] = True
             with contextlib.suppress(SlackApiError, aiohttp.ClientError, asyncio.TimeoutError):
                 await web_client.reactions_add(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
                     channel=channel,
                     timestamp=event.get("_reaction_ts") or event_ts,
-                    name=_PENDING_REACTION,
+                    name=_reaction(event),
                 )
-            if notify and self._processing.is_current(thread_key, generation):
+            if (
+                notify
+                and not event.get("_steered")
+                and self._processing.is_current(thread_key, generation)
+            ):
                 with contextlib.suppress(SlackApiError, aiohttp.ClientError, TimeoutError):
                     await web_client.chat_postMessage(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
                         channel=channel, thread_ts=thread_id, text=QUEUE_NOTICE
@@ -2300,8 +2323,16 @@ class SlackApp:
                     user_events, channel=channel, web_client=web_client
                 )
 
+        async def taken(events: list[dict[str, Any]]) -> None:
+            await self._clear_pending_reactions(events, channel=channel, web_client=web_client)
+
         try:
-            await self._thread_queue.drain((team_id, channel, thread_id), compose=compose, run=run)
+            await self._thread_queue.drain(
+                (team_id, channel, thread_id),
+                compose=compose,
+                run=run,
+                steered=(_steer_key, taken),
+            )
         finally:
             await self._clear_pending_reactions(
                 list(unsettled.values()), channel=channel, web_client=web_client
@@ -2327,7 +2358,7 @@ class SlackApp:
                 await web_client.reactions_remove(  # pyright: ignore[reportUnknownMemberType]  # slack_sdk **kwargs: Unknown
                     channel=q_channel,
                     timestamp=q_ts,
-                    name=_PENDING_REACTION,
+                    name=_reaction(event),
                 )
             except (SlackApiError, aiohttp.ClientError, TimeoutError) as exc:
                 log.info(

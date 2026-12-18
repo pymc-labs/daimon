@@ -222,7 +222,9 @@ class DirectMessageCog(commands.Cog):
         self._unloaded = False
         self._locks: WeakValueDictionary[tuple[int, int], asyncio.Lock] = WeakValueDictionary()
         self._pending: dict[tuple[int, int], _PendingSelection] = {}
-        self._bursts = DmBursts[tuple[int, int], discord.Message](lambda m: m.content)
+        self._bursts = DmBursts[tuple[int, int], discord.Message](
+            lambda m: m.content, lambda m: str(m.id)
+        )
         self._switch_views: dict[tuple[int, int], ServerSwitch] = {}
         self._buckets: TTLCache[int, tuple[float, float]] = TTLCache[int, tuple[float, float]](
             10_000, 300
@@ -1216,7 +1218,10 @@ class DirectMessageCog(commands.Cog):
             return
         key = (message.author.id, message.channel.id)
         if (burst := self._bursts.join(key, message)) is not None:
-            # The turn waiting or running here answers this message too.
+            # The turn waiting or running here answers this message too; a running one
+            # may take it at once (`daimon.core.turn.steering`). Files wait for the next.
+            if not message.attachments:
+                await burst.offer(str(message.author.id), message)
             await burst.mark(message, self._react)
             return
         # The whole accepted DM -- slot wait, preparation, the pick, the turn and its

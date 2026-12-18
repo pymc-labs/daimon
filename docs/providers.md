@@ -23,6 +23,7 @@ in one conversation.
 | Output files | Yes | Yes | Yes | Yes, from harness 0.2.0 |
 | Watches a shared video | No, it gets the link | No, it gets the link | Yes, up to 14 MB a message, from Discord and from another agent | No, it gets the link |
 | [Eval sandboxes](evals.md#sandboxes) | Yes | Yes | Yes | Yes |
+| A message sent while it replies | Waits for the next reply | Waits for the next reply | Waits for the next reply | Its asker's is taken into the reply, marked 👀, unless it has files |
 | Reasoning effort | Yes | Low, medium, high | None | Low, medium, high, if the model lists it |
 | Spend limit for one reply | Yes | Daimon stops the reply | Daimon stops the reply | Not supported |
 | Routines | Yes | With sandbox tools turned on | Yes | Not supported |

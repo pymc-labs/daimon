@@ -38,7 +38,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 def new_dm_bursts() -> DmBursts[tuple[str, str, str], dict[str, Any]]:
     """No open bursts, keyed by (team, channel, user) and read by each event's text."""
-    return DmBursts(lambda event: str(event.get("text") or ""))
+    return DmBursts(
+        lambda event: str(event.get("text") or ""),
+        lambda event: f"{event.get('channel')}:{event.get('ts')}",
+    )
 
 
 @dataclass(frozen=True)

@@ -99,6 +99,7 @@ from daimon.core.stores.thread_sessions import (
 from daimon.core.stores.turn_origins import bind_origin_session
 from daimon.core.thread_models import MODEL_FALLBACK_NOTICE
 from daimon.core.tool_safety import daimon_endpoint, trusted_servers_for
+from daimon.core.turn import steering
 from daimon.core.turn.admission import (
     Admission,
     decide_before_send,
@@ -1462,6 +1463,15 @@ async def run_prepared_turn(
         if revision is not None
         else observation.model_by_session.get(prepared.ma_session_id),
     )
+    # A person waits on a chat reply: what they send meanwhile may be steered into it.
+    reply = (
+        steering.bind(external_user_id)
+        if origin in _CHAT_RENDERED_ORIGINS
+        and attended is not False
+        and watch_row is None
+        and job_row is None
+        else None
+    )
     try:
         # Videos ride as native blocks only where the profile watches them; elsewhere the
         # link already in the message is all the agent gets (`daimon.core.media.video`).
@@ -1556,6 +1566,7 @@ async def run_prepared_turn(
                     await asyncio.wait_for(asyncio.shield(pending), timeout=_FINALIZE_TIMEOUT_S)
                 except TimeoutError:
                     log.warning("turn.finalize_timeout", timeout_s=_FINALIZE_TIMEOUT_S)
+            await steering.settle(reply)
         finally:
             # Even when a second cancel or the finalizer itself raises: a caller
             # that carries on in this task must not inherit this turn's fields.
