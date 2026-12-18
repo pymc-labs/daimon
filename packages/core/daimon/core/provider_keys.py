@@ -1,9 +1,10 @@
 """Which providers this deployment holds its own key for, and the default allowlist.
 
 A key makes a provider available and, for a tenant whose admin never chose, on:
-Anthropic plus every keyed provider, whether or not an Anthropic key exists. An
-admin narrows or widens it with `request_provider_allowlist`, the web admin
-settings or the CLI, and that saved list wins. Self-hosted stays off by default.
+Anthropic plus every keyed provider, whether or not an Anthropic key exists, and
+self-hosted wherever the tenant has a setup. An admin narrows or widens it with
+`request_provider_allowlist`, the web admin settings or the CLI, and that saved
+list wins.
 
 Only deployment keys count (`DEFAULT_KEY_ENV`), never a tenant's runtime row: one
 tenant's row must not make a provider available to another. The code runtime

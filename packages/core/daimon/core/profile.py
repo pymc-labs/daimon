@@ -6,9 +6,10 @@ session and passes the acting `Subject`, which must not be an agent key: a long-
 manages a person's data on their behalf.
 
 Memory is the personal store each agent keeps for the person, with Anthropic or, for an
-agent's self-hosted turns, Daimon's own (`stores.selfhosted_memory`). A connected account is a saved
-Microsoft 365 or Slack access, or an MCP server the person signed in to. Disconnecting deletes
-what Daimon holds; it does not ask the other service to revoke the grant.
+agent whose record is Daimon's, in Daimon's own database (`stores.selfhosted_memory`). A
+connected account is a saved Microsoft 365 or Slack access, or an MCP server the person signed
+in to. Disconnecting deletes what Daimon holds; it does not ask the other service to revoke the
+grant.
 """
 
 from __future__ import annotations
@@ -100,10 +101,11 @@ async def forget_personal_memory(
     account_id: uuid.UUID,
     agent_id: uuid.UUID,
 ) -> int:
-    """Delete the memories listed now from the person's store with one agent; how many went.
+    """Delete the person's memories with one agent; how many went.
 
-    A memory written or changed since the listing stays, as in the `memory` command.
-    The store and its binding stay.
+    Daimon's store is cleared in one statement. On Anthropic each memory listed here is
+    deleted only while unchanged, so one written meanwhile stays, as in the `memory`
+    command. The stores and their bindings stay.
     """
     _own_data(subject)
     scope = resource_scope(tenant_id=str(tenant_id), account_id=str(account_id))
