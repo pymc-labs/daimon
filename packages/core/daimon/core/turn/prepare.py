@@ -42,6 +42,7 @@ from daimon.core.channel_backend import BackendUnsupported, backend_refusal_caus
 from daimon.core.channel_skills import PLATFORM_SKILL_RETRY_AFTER, fit_attached
 from daimon.core.config import get_repo_memory_settings
 from daimon.core.confirmation import confirmed_tools_for_tenant
+from daimon.core.constants import AGENT_SKILL_CAP
 from daimon.core.features.eval_key import EvalKey
 from daimon.core.github_app_session import AppSessionAccess, token_scopes_for_tokens
 from daimon.core.ma_identity import derive_agent_uuid
@@ -82,6 +83,7 @@ from daimon.core.skills.unresolved import SkillUnavailable
 from daimon.core.stores import mux_state
 from daimon.core.stores.access_policy import load_access_policy
 from daimon.core.stores.agent_memory_stores import get_personal_memory_store_id
+from daimon.core.stores.agent_notices import record_agent_notices
 from daimon.core.stores.domain import BackendAgent, SessionPlace, TransferKind
 from daimon.core.stores.thread_sessions import (
     create_thread_session,
@@ -91,7 +93,7 @@ from daimon.core.stores.thread_sessions import (
     record_session_seals,
 )
 from daimon.core.turn.admission import Admission, reauthorize, restrict_inherited_memory
-from daimon.core.turn.agent_notices import loadable_skills_notice
+from daimon.core.turn.agent_notices import loadable_skills_notice, missing_skills_notice
 from daimon.core.turn.ceiling import ceiling_error, remaining_s, turn_deadline
 from daimon.core.turn.deps import TurnDeps
 from daimon.core.turn.errors import AdmissionDenied, SessionBusyError, SessionPreparationFailed
@@ -340,6 +342,20 @@ class CreatedSession:
     mapping_id: uuid.UUID = field(default_factory=uuid.uuid4)
     # The block naming the skills it loads instead (`loadable_skills_notice`), for its first send.
     skill_notice: str | None = None
+    # Names of the channel's skills this session could not attach (`fit_attached`), told to
+    # its agent when its mapping row is written (`insert_mapping`).
+    left_out: tuple[str, ...] = ()
+
+
+async def _skill_names(
+    deps: TurnDeps, admission: Admission, tenant_id: uuid.UUID, skills: Sequence[MaSkill]
+) -> tuple[str, ...]:
+    """What to call `skills` in a notice: their names, or how many when they can't be read."""
+    scope = resource_scope(tenant_id=str(tenant_id), account_id=str(admission.account_id))
+    found = await fetch_loadable_skills_within(deps.anthropic, scope, skill_versions(skills))
+    if found is None:
+        return (f"{len(skills)} skills",)
+    return tuple(skill.name for skill in found)
 
 
 async def _loadable_notice(
@@ -460,7 +476,9 @@ async def create_ma_session(
 
     # A new session takes this place's current identity features and keeps them.
     identity = session_identity(admission, deps.mcp)
-    admission = replace(admission, channel_skills=fit_attached(identity, admission))
+    attached = fit_attached(identity, admission)
+    over = tuple(skill for skill in admission.channel_skills if skill not in attached)
+    admission = replace(admission, channel_skills=attached)
 
     async def create(skills: tuple[MaSkill, ...]) -> BetaManagedAgentsSession:
         return await create_session(
@@ -554,6 +572,7 @@ async def create_ma_session(
     )
     try:
         skill_notice = await _loadable_notice(deps, admission, tenant_id, loadable)
+        left_out = await _skill_names(deps, admission, tenant_id, over) if over else ()
         async with deps.sessionmaker() as session:
             personal_memory_store_id = await get_personal_memory_store_id(
                 session, tenant_id=tenant_id, agent_id=agent_uuid, account_id=admission.account_id
@@ -618,6 +637,7 @@ async def create_ma_session(
             seal_ids=frozenset(seal),
             mapping_id=mapping_id,
             skill_notice=skill_notice,
+            left_out=left_out,
         )
     except BaseException:
         from daimon.core.turn.run import (
@@ -693,6 +713,15 @@ async def insert_mapping(
             admission.grant is not None and admission.grant.public_thread,
         ),
     )
+    if created.left_out:
+        await record_agent_notices(
+            db,
+            tenant_id=tenant_id,
+            platform=platform,
+            thread_id=thread_id,
+            agent_id=admission.agent.id,
+            texts=[missing_skills_notice(created.left_out, attached_limit=AGENT_SKILL_CAP)],
+        )
     return FreshSession(
         ma_session_id=created.ma_session_id,
         mapping_id=row.id,

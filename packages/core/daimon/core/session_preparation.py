@@ -1016,7 +1016,9 @@ async def _prepare_session_for_turn_locked(
         keeps = not fresh_start and not handed_over
         values = recorded.identity_features if recorded is not None and keeps else None
         built_with = session_identity(admission, deps.mcp, values)
-        admission = replace(admission, channel_skills=fit_attached(built_with, admission))
+        # Only the desired snapshot is trimmed: a session created from `admission` trims
+        # its own and tells its agent what was left out (`create_ma_session`).
+        attached = fit_attached(built_with, admission)
         desired = await desired_snapshot_for(
             deps.sessionmaker,
             agent=admission.agent,
@@ -1043,11 +1045,9 @@ async def _prepare_session_for_turn_locked(
             confirmed_tools=await confirmed_tools_for_tenant(deps, tenant_id, admission.agent.id),
             daimon_rule_tools=admission.daimon_rule_tools,
             toolset=admission.toolset,
-            channel_skills=built_with.extra_skills(
-                admission.channel_skills, admission.platform_skill_ids
-            ),
+            channel_skills=built_with.extra_skills(attached, admission.platform_skill_ids),
             loadable_skills=built_with.loadable_skills(
-                admission.agent.skills, admission.channel_skills, admission.platform_skill_ids
+                admission.agent.skills, attached, admission.platform_skill_ids
             ),
             system_override=built_with.system(admission.agent.system, platform),
             identity=built_with,

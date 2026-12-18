@@ -80,12 +80,19 @@ def dm_report_notice(text: str) -> str:
     )
 
 
-def missing_skills_notice(names: Sequence[str]) -> str:
-    """Skills this conversation goes without: too large, unreadable or refused on upload."""
+def missing_skills_notice(names: Sequence[str], *, attached_limit: int | None = None) -> str:
+    """Skills this conversation goes without: too large, unreadable or refused on upload, or,
+    with `attached_limit`, more than a conversation can have attached."""
     listed = ", ".join(f"`{_server(name)}`" for name in names)
+    after = (
+        "An admin can check them."
+        if attached_limit is None
+        else f"A conversation here can have only {attached_limit} skills attached, so these "
+        "did not fit. An admin can remove other skills to make room."
+    )
     return (
         f"These skills could not be added to this conversation, so they are missing: {listed}. "
-        "An admin can check them."
+        f"{after}"
     )
 
 
