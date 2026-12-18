@@ -2091,7 +2091,8 @@ async def read_preparation_counterpart(
 
     try:
         selected = await prepare_source(request)
-        request = replace(request, deadline=selected.deadline)
+        # The source is captured again below with what the conversation recorded.
+        request = replace(request, admission=selected.admission, deadline=selected.deadline)
         source, revision = selected.source, selected.admission.backend_revision
         if source is None or revision is None:
             raise AdmissionDenied(reason="backend_unsupported")
