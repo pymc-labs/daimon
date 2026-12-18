@@ -733,9 +733,11 @@ async def test_the_loader_serves_only_the_calling_sessions_skills(
         tenant = await get_tenant(session, tenant_id)
         assert tenant is not None, "the tenant exists"
         other = (await make_account(session, tenant=tenant)).id
-    await _live_session(sessionmaker, tenant_id, account, "grant-a", (("skill_a", "1"),))
+    await _live_session(
+        sessionmaker, tenant_id, account, "grant-a", (("skill_a", "1"), ("skill_c", "1"))
+    )
     await _live_session(sessionmaker, tenant_id, other, "grant-b", (("skill_b", "1"),))
-    named = {"skill_a": "Report", "skill_b": "Secret"}
+    named = {"skill_a": "Report", "skill_b": "Secret", "skill_c": "Plain"}
 
     async def skills(
         _c: object, _s: object, held: tuple[tuple[str, str], ...]
@@ -746,7 +748,8 @@ async def test_the_loader_serves_only_the_calling_sessions_skills(
         return LoadableSkill(skill_id, version, named[skill_id], "")
 
     async def files(_c: object, _s: object, found: LoadableSkill) -> dict[str, bytes]:
-        return {"SKILL.md": f"# {found.name}".encode(), "logo.png": b"\x89PNG\xff"}
+        extra = {} if found.name == "Plain" else {"logo.png": b"\x89PNG\xff"}
+        return {"SKILL.md": f"# {found.name}".encode(), **extra}
 
     monkeypatch.setattr(tools, "fetch_loadable_skills", skills)
     monkeypatch.setattr(tools, "fetch_loadable_skill", skill)
@@ -765,7 +768,10 @@ async def test_the_loader_serves_only_the_calling_sessions_skills(
     by_id = await call("grant-a", account, "skill_a", **held)
     assert "# Report" in served and "logo.png" in served, served
     assert f"over {MAX_EDIT_BYTES:,} bytes" in served, "a file it can't serve is named"
-    assert "not on disk" in served and "save it before you run" in served, "how to use them"
+    link = re.search(r'curl -fsSL "https?://[^"]+/skill-files/([^"]+)" \| tar -xz', served)
+    assert link, f"a skill with other files gets the command that saves them: {served}"
+    assert "15 minutes" in served, "and how long its link works"
+    assert "skill-files" not in await call("grant-a", account, "Plain"), "none for SKILL.md alone"
     assert "# Report" in by_id, f"a held turn loads its own skill, by id too: {by_id}"
     assert (await call("grant-a", account, "Secret")).startswith("refused"), "another session's"
     assert (await call("grant-a", account, "skill_b")).startswith("refused"), "by id neither"

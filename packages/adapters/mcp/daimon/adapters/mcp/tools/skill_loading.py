@@ -8,6 +8,9 @@ Everything else is refused, so with no feature at Dynamic every call refuses, an
 
 from __future__ import annotations
 
+import re
+from datetime import UTC, datetime
+
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools._channel_policy import list_running_origins
@@ -15,11 +18,13 @@ from daimon.adapters.mcp.tools._ctx import _auth  # pyright: ignore[reportPrivat
 from daimon.core.agent_skill_files import MAX_EDIT_BYTES
 from daimon.core.mux_backend import resource_scope
 from daimon.core.skill_loading import (
+    SKILL_FILES_TTL,
     LoadableSkill,
     SkillUnreadable,
     fetch_loadable_skill,
     fetch_loadable_skills,
     fetch_skill_files,
+    mint_skill_files_token,
     search_loadable_skills,
     servable_text,
 )
@@ -30,9 +35,9 @@ from mux.contracts.ids import Scope
 
 _NONE = "This conversation has no skills to load: any skills it has are already attached."
 _UNSERVABLE = f"can't be loaded: binary or over {MAX_EDIT_BYTES:,} bytes"
-_NOT_ON_DISK = (
-    "These files are not on disk. Load one you need by `path`, and save it before you run "
-    f"it. Binary files and files over {MAX_EDIT_BYTES:,} bytes can't be loaded."
+_NO_DOWNLOAD = (
+    "The skill's other files can't be downloaded here. Load one you need by `path`, and save "
+    f"it before you run it. Binary files and files over {MAX_EDIT_BYTES:,} bytes can't be loaded."
 )
 
 
@@ -86,6 +91,26 @@ async def _find(runtime: McpRuntime, auth: AuthIdentity, name: str) -> LoadableS
     return matches[0]
 
 
+def files_download(runtime: McpRuntime, auth: AuthIdentity, skill: LoadableSkill) -> str:
+    """How the agent puts all of `skill`'s files on its disk: a 15-minute link its sandbox
+    fetches from Daimon, and the one command that unpacks them. Mint it only after `_find`
+    showed the skill is the caller's own. The app root, not `public_url`, as for uploads."""
+    root, secret = runtime.settings.mcp.app_root_url, runtime.settings.mcp.jwt_secret
+    if root is None or secret is None:
+        return _NO_DOWNLOAD
+    token = mint_skill_files_token(
+        secret.get_secret_value(), _scope(auth), skill, now=datetime.now(UTC)
+    )
+    folder = f"/tmp/skills/{re.sub(r'[^A-Za-z0-9._-]+', '-', skill.name).strip('-.') or 'skill'}"
+    minutes = int(SKILL_FILES_TTL.total_seconds() // 60)
+    return (
+        f"To run this skill's scripts or use its other files, save them all to `{folder}` with "
+        "this command. Paths in the skill then mean files under that folder.\n"
+        f'mkdir -p {folder} && curl -fsSL "{root}/skill-files/{token}" | tar -xz -C {folder}\n'
+        f"The link works for {minutes} minutes; load the skill again for a new one."
+    )
+
+
 def register_skill_loading_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
     @mcp.tool
     async def list_loadable_skills(  # pyright: ignore[reportUnusedFunction]
@@ -115,7 +140,8 @@ def register_skill_loading_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
 
         Returns its SKILL.md, or the file at `path` inside the skill, and the list of its
         files. Text files up to 200,000 bytes load; binary or larger files are listed but
-        can't be loaded. Follow what it says; load another of its files by `path`.
+        can't be loaded. A skill with other files also gets a command that saves them all to
+        disk. Follow what it says; load another of its files by `path`.
         """
         auth = await _auth(ctx)
         skill = await _find(runtime, auth, name)
@@ -138,5 +164,5 @@ def register_skill_loading_tools(mcp: FastMCP, runtime: McpRuntime) -> None:
             raise ToolError(f"`{path}` {_UNSERVABLE}. Its files:\n{listing}")
         head = f"Skill `{skill.name}`, version {skill.version}. Its files:\n{listing}"
         if len(files) > 1:
-            head += f"\n\n{_NOT_ON_DISK}"
+            head += f"\n\n{files_download(runtime, auth, skill)}"
         return f"{head}\n\n{path}:\n{text}"

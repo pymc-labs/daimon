@@ -56,6 +56,7 @@ from daimon.adapters.mcp.oauth_microsoft import build_oauth_microsoft_routes
 from daimon.adapters.mcp.oauth_slack import build_oauth_slack_routes
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.search_transform import AgentChatAwareBM25SearchTransform
+from daimon.adapters.mcp.skill_files import build_skill_files_route
 from daimon.adapters.mcp.slack_http import SlackHttpSession
 from daimon.adapters.mcp.staged import mount_staged_routes, register_staged_tools
 from daimon.adapters.mcp.tools import (
@@ -738,6 +739,15 @@ def create_mcp_app(
         build_helper_files_route(effective_sessionmaker),
         methods=["GET", "PUT"],
     )
+    if effective_settings.mcp.jwt_secret is not None:
+        app.add_route(
+            "/skill-files/{token}",
+            build_skill_files_route(
+                client=effective_anthropic,
+                secret=effective_settings.mcp.jwt_secret.get_secret_value(),
+            ),
+            methods=["GET"],
+        )
     # No token path segment (unlike /uploads/{token}): the bearer IS the
     # credential here, so there is nothing else to put in the path.
     app.add_route(

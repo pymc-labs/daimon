@@ -4,7 +4,8 @@
     "",
     "Returns its SKILL.md, or the file at `path` inside the skill, and the list of its",
     "files. Text files up to 200,000 bytes load; binary or larger files are listed but",
-    "can't be loaded. Follow what it says; load another of its files by `path`."
+    "can't be loaded. A skill with other files also gets a command that saves them all to",
+    "disk. Follow what it says; load another of its files by `path`."
   ],
   "parameters": {
     "additionalProperties": false,
