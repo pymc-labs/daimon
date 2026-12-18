@@ -998,6 +998,27 @@ async def test_the_scheduler_bills_usage_the_harness_reported_after_its_turn(
     assert await run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(hours=1)) == 0
 
 
+async def test_the_replay_cursor_never_moves_back_under_two_writers(db_clean, db_committing_engine):
+    """A reader that holds an older position waits for the newer one, then leaves the cursor."""
+    sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    where = {"tenant_id": TENANT, "binding_id": "selfhosted-binding"}
+    async with sessions() as seed, seed.begin():
+        await make_tenant(seed, id=TENANT)
+        await contexts.advance_replay_cursor(seed, seq=1, **where)
+    async with sessions() as newer, newer.begin():
+        await contexts.advance_replay_cursor(newer, seq=10, **where)
+
+        async def older() -> None:
+            async with sessions() as db, db.begin():
+                await contexts.advance_replay_cursor(db, seq=5, **where)
+
+        task = asyncio.create_task(older())
+        await asyncio.sleep(0.3)
+    await task
+    async with sessions() as db:
+        assert await contexts.replay_cursor(db, **where) == 10
+
+
 async def test_the_scheduler_stops_reading_a_failed_request_once_its_reply_could_end(
     sessions, monkeypatch
 ):
