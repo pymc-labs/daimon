@@ -120,6 +120,8 @@ const SPACES: Ref[] = [{ id: "sp_data", name: "Data science" }, { id: "sp_field"
 const IN_SPACE: Record<string, string[]> = { p_priya: ["sp_data"], p_jonas: ["sp_data", "sp_field"], p_maya: ["sp_data"] }
 const tool = (name: string, description: string, suggested: "read" | "change", state: ConnectionTool["state"] = "approved", kind: "read" | "change" | null = suggested): ConnectionTool =>
   ({ name, description, suggested, kind: state === "waiting" ? null : kind, state, instructions: false })
+const notes = (description: string, state: ConnectionTool["state"] = "approved"): ConnectionTool =>
+  ({ ...tool("Server instructions", description, "read", state), instructions: true })
 let seq = 0
 const share = (audience: Audience, who?: Ref, state: Share["state"] = "approved"): Share => ({
   id: `sh_${++seq}`, audience, person: audience === "person" ? who! : null, space: audience === "space" ? who! : null, state,
@@ -142,6 +144,7 @@ const recs: Rec[] = [
       tool("list_tables", "List the tables the warehouse exposes.", "read"), tool("describe_table", "Columns, types and row counts for one table.", "read"),
       tool("run_query", "Run a read-only SQL query and return up to 1000 rows.", "read"), tool("refresh_view", "Rebuild a materialized view from its source tables.", "change"),
       tool("export_csv", "Write a query result to a CSV file and return its link.", "change", "waiting"), tool("drop_table", "Remove a table.", "change", "off"),
+      notes("Start with list_tables, then describe_table before a query.\nQueries time out after 60 seconds; add a LIMIT to large tables.\nrefresh_view locks the view for a minute, so run it outside working hours.\nexport_csv links expire after a day."),
     ],
     skill_list: [{ uri: "skill://warehouse/dashboards", name: "Dashboards", state: "waiting" }, { uri: "skill://warehouse/sql-style", name: "SQL style", state: "approved" }],
     knowledge: [{ uri: "wh://schema", name: "Schema reference" }], agents: ["ag_mmm"], signed_in: new Set(),
@@ -157,7 +160,7 @@ const recs: Rec[] = [
   {
     id: "cn_pricing", name: "Pricing notes", url: "https://notes.example.com/mcp", sign_in: "key", signed_server: null, changes: "reads", requested_changes: null, skills: "review", paused: false,
     added_by: person("p_priya"), created_at: ago(30), key: true, shares: [share("everyone", undefined, "pending")],
-    tools: [tool("get_note", "Read one note by title.", "read", "waiting"), tool("search_notes", "Search all notes.", "read", "waiting"), tool("add_note", "Save a new note.", "change", "waiting")],
+    tools: [tool("get_note", "Read one note by title.", "read", "waiting"), tool("search_notes", "Search all notes.", "read", "waiting"), tool("add_note", "Save a new note.", "change", "waiting"), notes("Search before you add a note, so the same note is not saved twice.", "waiting")],
     skill_list: [], knowledge: [{ uri: "notes://index", name: "Index" }], agents: [], signed_in: new Set(), calls: [call(0.5, "p_priya", "search_notes")],
   },
   {
@@ -168,7 +171,7 @@ const recs: Rec[] = [
   },
 ]
 const reqs: Req[] = [
-  { id: "rq_1", kind: "share", connection: "cn_pricing", by: person("p_priya"), created_at: ago(4), detail: "Everyone\nTools it approves: add_note (change), get_note (read), search_notes (read)", share: recs[3]!.shares[0]!.id },
+  { id: "rq_1", kind: "share", connection: "cn_pricing", by: person("p_priya"), created_at: ago(4), detail: "Everyone\nTools it approves: add_note (change), get_note (read), search_notes (read), Server instructions", share: recs[3]!.shares[0]!.id },
   { id: "rq_2", kind: "changes", connection: "cn_tickets", by: person("p_priya"), created_at: ago(20), detail: "Changes allowed" },
   { id: "rq_3", kind: "tools", connection: "cn_warehouse", by: null, created_at: ago(30), detail: "export_csv (change)" },
   { id: "rq_4", kind: "skills", connection: "cn_warehouse", by: null, created_at: ago(31), detail: "Dashboards" },

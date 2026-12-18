@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query"
-import { Pause, Play, Plug, Trash2, TriangleAlert, X } from "lucide-react"
+import { ChevronDown, ChevronUp, Pause, Play, Plug, Trash2, TriangleAlert, X } from "lucide-react"
 import { useState } from "react"
 import { toast } from "sonner"
 
@@ -54,6 +54,8 @@ function Body({ c }: { c: Connection }) {
   const pause = useWrite(() => api.post(path(c, c.paused ? "/resume" : "/pause")), () => toast(c.paused ? "Resumed" : "Paused"))
   const remove = useWrite(() => api.del(path(c)), () => { open(null); toast("Connection removed") })
   const reviewing = c.tools.some((t) => t.state === "waiting") || c.skill_list.some((s) => s.state === "waiting")
+  const tools = c.tools.filter((t) => !t.instructions)
+  const notes = c.tools.filter((t) => t.instructions)
   return (
     <div className="flex flex-1 flex-col">
       <PanelHead
@@ -74,7 +76,8 @@ function Body({ c }: { c: Connection }) {
       {c.can.review && <PanelRequests c={c} />}
       <PanelSection><Details c={c} /></PanelSection>
       {c.can.edit && <Block title="Shared with"><Shares c={c} /></Block>}
-      <Block title="Tools">{c.tools.length ? <div className="-mx-2 divide-y">{c.tools.map((t, i) => <Tool key={`${t.name}-${i}`} c={c} t={t} />)}</div> : <None>None yet</None>}</Block>
+      <Block title="Tools">{tools.length ? <div className="-mx-2 divide-y">{tools.map((t, i) => <Tool key={`${t.name}-${i}`} c={c} t={t} />)}</div> : <None>None yet</None>}</Block>
+      {notes.length > 0 && <Block title="Server instructions"><div className="-mx-2 divide-y">{notes.map((t, i) => <Tool key={i} c={c} t={t} />)}</div></Block>}
       {(c.skill_list.length > 0 || reviewing) && (
         <Block title="Skills">{c.skill_list.length ? <div className="-mx-2 divide-y">{c.skill_list.map((s) => <Skill key={s.uri} c={c} s={s} />)}</div> : <None>None yet</None>}</Block>
       )}
@@ -179,11 +182,13 @@ function Tool({ c, t }: { c: Connection; t: ConnectionTool }) {
     </Select>
   )
   return (
-    <div className={cn("flex flex-wrap items-center gap-x-3 gap-y-1.5 px-2 py-2", t.state === "off" && "opacity-60")}>
-      <div className="min-w-0 flex-1 basis-40">
-        <div className="truncate font-mono text-[12.5px] font-medium">{t.name}</div>
-        <div className={cn("text-xs text-muted-foreground", t.instructions ? "whitespace-pre-wrap" : "truncate")} title={t.description}>{t.description}</div>
-      </div>
+    <div className={cn("flex flex-wrap gap-x-3 gap-y-1.5 px-2 py-2", t.instructions ? "items-start" : "items-center", t.state === "off" && "opacity-60")}>
+      {t.instructions ? <Notes text={t.description} /> : (
+        <div className="min-w-0 flex-1 basis-40">
+          <div className="truncate font-mono text-[12.5px] font-medium">{t.name}</div>
+          <div className="truncate text-xs text-muted-foreground" title={t.description}>{t.description}</div>
+        </div>
+      )}
       <div className="ml-auto flex flex-wrap items-center justify-end gap-x-3 gap-y-1.5">
         {waiting && (c.can.review || c.shares.length > 0) && <WaitingPill />}
         {c.can.review ? (
@@ -195,6 +200,18 @@ function Tool({ c, t }: { c: Connection; t: ConnectionTool }) {
           </>
         ) : !t.instructions && (t.kind ?? t.suggested) && <Pill>{KIND[(t.kind ?? t.suggested)!]}</Pill>}
       </div>
+    </div>
+  )
+}
+
+/** A server's instructions: the first lines, and the rest behind Show more. */
+function Notes({ text }: { text: string }) {
+  const [all, setAll] = useState(false)
+  const long = text.length > 240 || text.split("\n").length > 3
+  return (
+    <div className="min-w-0 flex-1 basis-60">
+      <div className={cn("text-sm break-words whitespace-pre-line", long && !all && "line-clamp-3")}>{text}</div>
+      {long && <Button variant="ghost" size="xs" className="-ml-2 text-muted-foreground" onClick={() => setAll(!all)}>{all ? <>Show less<ChevronUp /></> : <>Show more<ChevronDown /></>}</Button>}
     </div>
   )
 }
