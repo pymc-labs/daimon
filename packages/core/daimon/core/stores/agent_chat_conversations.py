@@ -1,0 +1,364 @@
+"""Agent chat conversations with agents on another provider, and their report bundles.
+
+A conversation runs one turn at a time (`turn_id`, `message`); a message sent meanwhile
+that the running turn does not take waits as the one follow-up (`next_turn_id`,
+`next_message`), later ones joined to it. Every write names the turn it expects, so a
+runner that lost its turn (resumed elsewhere, archived) changes nothing.
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from decimal import Decimal
+from typing import Literal
+
+from daimon.core._models import AgentChatBundle, AgentChatConversation
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import ColumnElement, Update, delete, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+ConversationStatus = Literal["running", "idle", "failed"]
+
+
+class AgentChatConversationRow(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    account_id: uuid.UUID
+    external_user_id: str
+    agent_id: str
+    agent_name: str
+    platform: str
+    channel_id: str
+    surface: str
+    personal_memory: bool
+    billing_exempt: str | None
+    agent_revision: str
+    title: str | None
+    session_id: str | None
+    status: ConversationStatus
+    turn_id: str | None
+    message: str | None
+    turn_started_at: datetime | None
+    next_turn_id: str | None
+    next_message: str | None
+    cancel_requested: bool
+    cost_usd: Decimal | None
+    error: str | None
+    runner_seen_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    archived_at: datetime | None
+
+
+class AgentChatBundleRow(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True)
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: str
+    sha256: str
+    content: bytes
+    expires_at: datetime
+
+
+def _where(tenant_id: uuid.UUID, conversation_id: uuid.UUID) -> tuple[ColumnElement[bool], ...]:
+    return (
+        AgentChatConversation.tenant_id == tenant_id,
+        AgentChatConversation.id == conversation_id,
+    )
+
+
+async def create(
+    session: AsyncSession,
+    *,
+    conversation_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    external_user_id: str,
+    agent_id: str,
+    agent_name: str,
+    platform: str,
+    channel_id: str,
+    surface: str,
+    personal_memory: bool,
+    billing_exempt: str | None,
+    agent_revision: str,
+    title: str | None,
+    now: datetime,
+) -> AgentChatConversationRow:
+    """A conversation with no turn yet (`begin_turn` starts one)."""
+    row = AgentChatConversation(
+        id=conversation_id,
+        tenant_id=tenant_id,
+        account_id=account_id,
+        external_user_id=external_user_id,
+        agent_id=agent_id,
+        agent_name=agent_name,
+        platform=platform,
+        channel_id=channel_id,
+        surface=surface,
+        personal_memory=personal_memory,
+        billing_exempt=billing_exempt,
+        agent_revision=agent_revision,
+        title=title,
+        status="idle",
+        created_at=now,
+        updated_at=now,
+    )
+    session.add(row)
+    await session.flush()
+    return AgentChatConversationRow.model_validate(row)
+
+
+async def get(
+    session: AsyncSession, *, tenant_id: uuid.UUID, conversation_id: uuid.UUID
+) -> AgentChatConversationRow | None:
+    row = await session.scalar(
+        select(AgentChatConversation).where(*_where(tenant_id, conversation_id))
+    )
+    return None if row is None else AgentChatConversationRow.model_validate(row)
+
+
+async def list_owned(
+    session: AsyncSession, *, tenant_id: uuid.UUID, account_id: uuid.UUID, agent_id: str
+) -> list[AgentChatConversationRow]:
+    """The account's conversations with the agent, newest first."""
+    rows = await session.scalars(
+        select(AgentChatConversation)
+        .where(
+            AgentChatConversation.tenant_id == tenant_id,
+            AgentChatConversation.account_id == account_id,
+            AgentChatConversation.agent_id == agent_id,
+        )
+        .order_by(AgentChatConversation.created_at.desc())
+    )
+    return [AgentChatConversationRow.model_validate(row) for row in rows]
+
+
+async def _updated(session: AsyncSession, statement: Update) -> AgentChatConversationRow | None:
+    row = await session.scalar(
+        statement.returning(AgentChatConversation).execution_options(synchronize_session="fetch")
+    )
+    return None if row is None else AgentChatConversationRow.model_validate(row)
+
+
+async def begin_turn(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    turn_id: str,
+    message: str,
+    now: datetime,
+) -> AgentChatConversationRow | None:
+    """Start a turn on a conversation with none running; None when one runs or it is archived."""
+    return await _updated(
+        session,
+        update(AgentChatConversation)
+        .where(
+            *_where(tenant_id, conversation_id),
+            AgentChatConversation.status != "running",
+            AgentChatConversation.archived_at.is_(None),
+        )
+        .values(
+            status="running",
+            turn_id=turn_id,
+            message=message,
+            turn_started_at=now,
+            cancel_requested=False,
+            cost_usd=None,
+            error=None,
+            runner_seen_at=now,
+            updated_at=now,
+        ),
+    )
+
+
+async def queue_next(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    turn_id: str,
+    message: str,
+    now: datetime,
+) -> AgentChatConversationRow | None:
+    """Queue `message` behind the running turn, joined to a follow-up already waiting (whose
+    turn id it keeps); None when no turn runs or it is archived."""
+    current = await session.scalar(
+        select(AgentChatConversation).where(*_where(tenant_id, conversation_id)).with_for_update()
+    )
+    if current is None or current.status != "running" or current.archived_at is not None:
+        return None
+    if current.next_message is None:
+        current.next_turn_id, current.next_message = turn_id, message
+    else:
+        current.next_message = f"{current.next_message}\n\n{message}"
+    current.updated_at = now
+    await session.flush()
+    return AgentChatConversationRow.model_validate(current)
+
+
+async def finish_turn(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    turn_id: str,
+    error: str | None,
+    cost_usd: Decimal | None,
+    now: datetime,
+) -> AgentChatConversationRow | None:
+    """End `turn_id`: its queued follow-up starts at once, else the conversation rests (idle,
+    or failed with `error`). None when `turn_id` is no longer the conversation's turn."""
+    current = await session.scalar(
+        select(AgentChatConversation)
+        .where(*_where(tenant_id, conversation_id), AgentChatConversation.turn_id == turn_id)
+        .with_for_update()
+    )
+    if current is None or current.status != "running":
+        return None
+    if current.next_message is not None and current.archived_at is None:
+        current.turn_id, current.message = current.next_turn_id, current.next_message
+        current.next_turn_id = current.next_message = None
+        current.turn_started_at = current.runner_seen_at = now
+        current.cost_usd = current.error = None
+        current.cancel_requested = False
+    else:
+        current.status = "idle" if error is None else "failed"
+        current.message = current.next_turn_id = current.next_message = None
+        current.cost_usd, current.error = cost_usd, error
+        current.cancel_requested = False
+    current.updated_at = now
+    await session.flush()
+    return AgentChatConversationRow.model_validate(current)
+
+
+async def set_cost(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    turn_id: str,
+    cost_usd: Decimal,
+) -> bool:
+    """A turn's cost settled after it ended; False once another turn started."""
+    result = await _updated(
+        session,
+        update(AgentChatConversation)
+        .where(
+            *_where(tenant_id, conversation_id),
+            AgentChatConversation.turn_id == turn_id,
+            AgentChatConversation.status != "running",
+        )
+        .values(cost_usd=cost_usd),
+    )
+    return result is not None
+
+
+async def heartbeat(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    conversation_id: uuid.UUID,
+    turn_id: str,
+    now: datetime,
+    stale_before: datetime | None = None,
+) -> AgentChatConversationRow | None:
+    """The runner of `turn_id` is alive at `now`; None once that turn is not running. With
+    `stale_before`, a claim: it succeeds only for a running turn whose runner was last seen
+    before then, so one process wins."""
+    conditions: list[ColumnElement[bool]] = [
+        *_where(tenant_id, conversation_id),
+        AgentChatConversation.turn_id == turn_id,
+        AgentChatConversation.status == "running",
+    ]
+    if stale_before is not None:
+        conditions.append(AgentChatConversation.runner_seen_at < stale_before)
+    return await _updated(
+        session, update(AgentChatConversation).where(*conditions).values(runner_seen_at=now)
+    )
+
+
+async def set_session(
+    session: AsyncSession, *, tenant_id: uuid.UUID, conversation_id: uuid.UUID, session_id: str
+) -> None:
+    """The provider session the conversation's turns run in."""
+    await session.execute(
+        update(AgentChatConversation)
+        .where(*_where(tenant_id, conversation_id))
+        .values(session_id=session_id)
+    )
+
+
+async def request_cancel(
+    session: AsyncSession, *, tenant_id: uuid.UUID, conversation_id: uuid.UUID, now: datetime
+) -> AgentChatConversationRow | None:
+    """Ask the running turn's runner to stop it; None when no turn runs."""
+    return await _updated(
+        session,
+        update(AgentChatConversation)
+        .where(*_where(tenant_id, conversation_id), AgentChatConversation.status == "running")
+        .values(cancel_requested=True, updated_at=now),
+    )
+
+
+async def archive(
+    session: AsyncSession, *, tenant_id: uuid.UUID, conversation_id: uuid.UUID, now: datetime
+) -> AgentChatConversationRow | None:
+    """Archive the conversation, dropping a queued follow-up; None when it was already."""
+    return await _updated(
+        session,
+        update(AgentChatConversation)
+        .where(*_where(tenant_id, conversation_id), AgentChatConversation.archived_at.is_(None))
+        .values(archived_at=now, next_turn_id=None, next_message=None, updated_at=now),
+    )
+
+
+async def put_bundle(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    sha256: str,
+    content: bytes,
+    expires_at: datetime,
+) -> AgentChatBundleRow:
+    row = AgentChatBundle(
+        tenant_id=tenant_id,
+        agent_id=agent_id,
+        sha256=sha256,
+        content=content,
+        expires_at=expires_at,
+    )
+    session.add(row)
+    await session.flush()
+    return AgentChatBundleRow.model_validate(row)
+
+
+async def get_bundle(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    bundle_id: uuid.UUID,
+    now: datetime,
+) -> AgentChatBundleRow | None:
+    """The agent's bundle while it has not expired."""
+    row = await session.scalar(
+        select(AgentChatBundle).where(
+            AgentChatBundle.tenant_id == tenant_id,
+            AgentChatBundle.agent_id == agent_id,
+            AgentChatBundle.id == bundle_id,
+            AgentChatBundle.expires_at > now,
+        )
+    )
+    return None if row is None else AgentChatBundleRow.model_validate(row)
+
+
+async def delete_expired_bundles(session: AsyncSession, *, now: datetime) -> int:
+    result = await session.execute(delete(AgentChatBundle).where(AgentChatBundle.expires_at <= now))
+    return int(getattr(result, "rowcount", 0) or 0)

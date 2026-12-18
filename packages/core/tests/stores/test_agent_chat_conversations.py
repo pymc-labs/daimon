@@ -1,0 +1,87 @@
+"""Agent chat conversations: one turn at a time, a queued follow-up, a claim on a stale runner."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+from daimon.core.stores import agent_chat_conversations as conversations
+from daimon.testing.factories import make_account
+from sqlalchemy.ext.asyncio import AsyncSession
+
+NOW = datetime(2026, 12, 18, 12, tzinfo=UTC)
+
+
+async def test_a_conversation_runs_one_turn_then_its_queued_follow_up(
+    db_session: AsyncSession,
+) -> None:
+    account = await make_account(db_session)
+    tenant, conversation = account.tenant_id, uuid.uuid4()
+    row = await conversations.create(
+        db_session,
+        conversation_id=conversation,
+        tenant_id=tenant,
+        account_id=account.id,
+        external_user_id="person",
+        agent_id="agent",
+        agent_name="helper",
+        platform="discord",
+        channel_id="channel",
+        surface="agent_chat",
+        personal_memory=False,
+        billing_exempt=None,
+        agent_revision="revision",
+        title=None,
+        now=NOW,
+    )
+    assert row.status == "idle", "a new conversation has no turn yet"
+    key = {"tenant_id": tenant, "conversation_id": conversation}
+    began = await conversations.begin_turn(db_session, **key, turn_id="t1", message="hi", now=NOW)
+    assert began is not None and began.status == "running", "its first turn starts"
+    assert await conversations.begin_turn(db_session, **key, turn_id="x", message="m", now=NOW) is (
+        None
+    ), "a second turn never starts while one runs"
+    await conversations.queue_next(db_session, **key, turn_id="t2", message="a", now=NOW)
+    queued = await conversations.queue_next(db_session, **key, turn_id="t3", message="b", now=NOW)
+    assert queued is not None and (queued.next_turn_id, queued.next_message) == ("t2", "a\n\nb"), (
+        "later messages join the one queued follow-up"
+    )
+    stale = await conversations.finish_turn(
+        db_session, **key, turn_id="old", error=None, cost_usd=None, now=NOW
+    )
+    assert stale is None, "a runner that lost its turn changes nothing"
+    after = await conversations.finish_turn(
+        db_session, **key, turn_id="t1", error=None, cost_usd=Decimal(1), now=NOW
+    )
+    assert after is not None and (after.status, after.turn_id, after.message) == (
+        "running",
+        "t2",
+        "a\n\nb",
+    ), "the follow-up starts as the turn ends"
+    later = NOW + timedelta(minutes=5)
+    assert await conversations.request_cancel(db_session, **key, now=NOW), "a stop is asked"
+    assert not await conversations.heartbeat(
+        db_session, **key, turn_id="t2", now=later, stale_before=NOW
+    ), "a runner seen at the cutoff is not stale"
+    claimed = await conversations.heartbeat(
+        db_session, **key, turn_id="t2", now=later, stale_before=later
+    )
+    assert claimed is not None and claimed.cancel_requested, "a stale runner is claimed once"
+    done = await conversations.finish_turn(
+        db_session, **key, turn_id="t2", error="boom", cost_usd=None, now=later
+    )
+    assert done is not None and (done.status, done.error, done.cancel_requested) == (
+        "failed",
+        "boom",
+        False,
+    ), "it rests failed, its stop answered"
+    assert await conversations.set_cost(db_session, **key, turn_id="t2", cost_usd=Decimal("0.5"))
+    assert await conversations.archive(db_session, **key, now=later) is not None, "archived once"
+    assert await conversations.begin_turn(
+        db_session, **key, turn_id="t4", message="m", now=later
+    ) is (None), "an archived conversation takes no turn"
+    owned = await conversations.list_owned(
+        db_session, tenant_id=tenant, account_id=account.id, agent_id="agent"
+    )
+    assert [each.cost_usd for each in owned] == [Decimal("0.5")], "the late cost is kept"
