@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
 import { Terminal } from "lucide-react"
+import { Fragment } from "react"
 
 import { CopyButton, Mono } from "@/components/common"
 import { Button } from "@/components/ui/button"
@@ -50,7 +51,7 @@ function CodingToolAddress({ address }: { address: string }) {
           <div key={r.label} className="space-y-1">
             <div className="text-xs text-muted-foreground">{r.label}</div>
             <div className="flex items-center gap-1 rounded-md border bg-muted py-1 pr-1 pl-3">
-              <Mono className="min-w-0 flex-1 break-words">{r.text}</Mono>
+              <Mono className="min-w-0 flex-1 break-words">{r.text.split("/").map((part, i) => <Fragment key={i}>{i > 0 && <>/<wbr /></>}{part}</Fragment>)}</Mono>
               <CopyButton text={r.text} label={r.copy} className="shrink-0" />
             </div>
           </div>
@@ -72,7 +73,7 @@ function List({ d }: { d: Data }) {
         <FilterBar className="px-0 pt-0">
           <SearchInput value={search} onChange={(v) => setSearch(v || null)} className="w-48" />
           <Facet label="Status" value={status} onChange={setStatus} options={Object.entries(STATUS).map(([value, label]) => ({ value, label }))} />
-          <span className="ml-auto text-xs text-muted-foreground tabular">{status.length || needle ? `${shown.length} of ${d.connections.length}` : plural(shown.length, "connection")}</span>
+          <span className="ml-auto text-xs text-muted-foreground tabular max-sm:hidden">{status.length || needle ? `${shown.length} of ${d.connections.length}` : plural(shown.length, "connection")}</span>
         </FilterBar>
       )}
       {!d.connections.length ? (

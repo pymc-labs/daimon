@@ -6,12 +6,13 @@ import { toast } from "sonner"
 import { Ago, CopyButton } from "@/components/common"
 import { AgentLink } from "@/components/links"
 import { PanelHead, PanelSection } from "@/components/panel"
+import { Empty } from "@/components/filters"
 import { QueryState, Rows } from "@/components/QueryState"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
-import { api } from "@/lib/api"
+import { ApiError, api } from "@/lib/api"
 import { useConfirm } from "@/lib/confirm"
 import { useParam } from "@/lib/filters"
 import { ENTITY_FALLBACK } from "@/lib/format"
@@ -42,6 +43,8 @@ const None = ({ children }: { children: React.ReactNode }) => <div className="te
 
 export function ConnectionPanel({ id }: { id: string }) {
   const q = useQuery({ queryKey: [...KEY, id], queryFn: () => api.get<Connection>(`${BASE}/${id}`), refetchOnWindowFocus: true })
+  // A connection that is gone cannot come back: say so, with no Retry.
+  if (q.error instanceof ApiError && q.error.status === 404) return <Empty className="p-5">{q.error.message}</Empty>
   return <QueryState query={q} className="p-5" skeleton={<div className="p-5"><Rows n={3} /></div>}>{(c) => <Body c={c} />}</QueryState>
 }
 
@@ -162,7 +165,7 @@ function KeyRow({ c }: { c: Connection }) {
 function Shares({ c }: { c: Connection }) {
   const add = useWrite((b: ShareBody) => api.post<Share>(path(c, "/shares"), b), (s) => toast(s.state === "pending" ? "Waiting for an admin" : "Shared"))
   const drop = useWrite((shareId: string) => api.del(path(c, `/shares/${shareId}`)))
-  return <ShareEditor shares={c.shares} disabled={add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
+  return <ShareEditor shares={c.shares} leaveOut={[c.added_by?.id]} disabled={add.isPending || drop.isPending} onAdd={(b) => add.mutate(b)} onRemove={(s) => drop.mutate(s.id)} />
 }
 
 function Tool({ c, t }: { c: Connection; t: ConnectionTool }) {
@@ -260,16 +263,19 @@ function PanelRequests({ c }: { c: Connection }) {
   if (!mine.length) return null
   return (
     <Block title="Requests">
-      <div className="space-y-3">
-        {mine.map((r) => (
-          <div key={r.id} className="flex flex-wrap items-center gap-x-3 gap-y-2">
-            <div className="min-w-0 flex-1 basis-40 space-y-1">
-              <Pill>{REQUEST_KIND[r.kind]}</Pill>
-              {r.detail.split("\n").map((line) => <div key={line} className="text-xs break-words text-muted-foreground">{line}</div>)}
+      <div className="-mx-2 divide-y">
+        {mine.map((r) => {
+          const [first, ...more] = r.detail.split("\n")
+          return (
+            <div key={r.id} className="flex flex-wrap items-center gap-x-3 gap-y-2 px-2 py-2">
+              <div className="min-w-0 flex-1 basis-40 space-y-1">
+                <div className="flex items-center gap-2 text-sm"><Pill>{REQUEST_KIND[r.kind]}</Pill><span className="min-w-0 break-words">{first}</span></div>
+                {more.map((line) => <div key={line} className="text-xs break-words text-muted-foreground">{line}</div>)}
+              </div>
+              <div className="ml-auto max-sm:w-full"><RequestActions r={r} /></div>
             </div>
-            <div className="ml-auto max-sm:w-full"><RequestActions r={r} className="max-sm:[&>button]:flex-1" /></div>
-          </div>
-        ))}
+          )
+        })}
       </div>
     </Block>
   )

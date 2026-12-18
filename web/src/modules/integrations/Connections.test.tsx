@@ -23,12 +23,14 @@ const open: Connection = {
   signed_in: true, tools: [], skill_list: [], knowledge: [], agents: [], can: { edit: false, resume: false, review: true }, note: null,
 }
 
-function show(capabilities: Capability[], requests: unknown[] = [request], data: Connections = list, at = "/integrations/mcp") {
+const people = { people: [{ id: "p1", name: "Ada" }, { id: "p2", name: "Bo" }], spaces: [] }
+
+function show(capabilities: Capability[], requests: unknown[] = [request], data: Connections = list, at = "/integrations/mcp", one: Connection = open) {
   Element.prototype.scrollIntoView = () => {}
   vi.mocked(api.get).mockImplementation(async (path: string) =>
     (path === "/api/me" ? { capabilities, workspace: { name: "Acme" } }
-      : path.endsWith("/requests") ? requests : path.includes("/calls") ? []
-        : path.endsWith("/connections/docs") ? open
+      : path.endsWith("/requests") ? requests : path.includes("/calls") ? [] : path.includes("/audience") ? people : path === "/api/agents" ? []
+        : path.endsWith("/connections/docs") ? one
           : path.endsWith("/connections") ? data : { servers: [] }) as never)
   renderAt(at, "/integrations/*", <TooltipProvider><Integrations /></TooltipProvider>)
 }
@@ -79,6 +81,26 @@ describe("Connections", () => {
     const panel = await screen.findByRole("dialog")
     await userEvent.click(await within(panel).findByRole("button", { name: "Approve" }))
     expect(api.post).toHaveBeenCalledWith("/api/integrations/connections/requests/r1/decision", { approve: true })
+  })
+
+  it("approves a first share in one press, and takes the other skills choice from the menu", async () => {
+    vi.mocked(api.post).mockResolvedValue(undefined as never)
+    show(["integrations.view", "integrations.manage", "connections.use"], [{ ...request, first_share: true }], list, "/integrations/mcp?connection=docs")
+    const panel = await screen.findByRole("dialog")
+    await userEvent.click(await within(panel).findByRole("button", { name: "Approve" }))
+    expect(api.post).toHaveBeenCalledWith("/api/integrations/connections/requests/r1/decision", { approve: true, skills: "review" })
+    await userEvent.click(within(panel).getByRole("button", { name: "Skills" }))
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Flow freely" }))
+    expect(api.post).toHaveBeenLastCalledWith("/api/integrations/connections/requests/r1/decision", { approve: true, skills: "free" })
+  })
+
+  it("does not offer a share to the person who added the connection", async () => {
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
+    show(["connections.use"], [], list, "/integrations/mcp?connection=docs", { ...open, can: { edit: true, resume: true, review: false } })
+    const panel = await screen.findByRole("dialog")
+    await userEvent.click(await within(panel).findByRole("button", { name: "Share" }))
+    expect(await screen.findByText("Bo")).toBeInTheDocument()
+    expect(screen.queryByRole("option", { name: /Ada/ })).not.toBeInTheDocument()
   })
 
   it("keeps the tab as Tool servers with the feature off", async () => {
