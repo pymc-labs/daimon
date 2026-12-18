@@ -149,6 +149,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     from daimon.core.config import load_settings
     from daimon.core.selfhosted_models import harness_matches
     from daimon.core.selfhosted_usage import (
+        ChargedTo,
         SelfhostedTariff,
         admit_selfhosted_usage,
         record_selfhosted_usage,
@@ -159,6 +160,11 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     model = revision.model
     settings = load_settings()
     tariff = SelfhostedTariff.offered(turn.model, setup)
+    charged_to = ChargedTo(
+        platform_user_id=request.external_user_id,
+        channel_id=revision.channel.channel_id,
+        agent_id=request.admission.agent.id,
+    )
     from daimon.core.mux_backend import owner_turn_scope
 
     # A shared thread's session is the thread owner's; its grant and credential stay the caller's.
@@ -413,6 +419,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             session_ref=ref,
             admission_key="selfhosted:turn:" + turn_id,
             tariff=tariff,
+            charged_to=charged_to,
         )
         return admitted.tariff.abilities()
 
@@ -486,6 +493,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                     session_ref=ref,
                     admission_key="selfhosted:turn:" + str(body["turn_id"]),
                     tariff=tariff,
+                    charged_to=charged_to,
                 )
                 active_turn = session_id, str(body["turn_id"])
                 session_bindings[session_id] = active.binding.id

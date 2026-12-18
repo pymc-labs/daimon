@@ -196,6 +196,17 @@ class _SelfhostedBillingIdentity(BaseModel):
         return cast(object, value)
 
 
+class ChargedTo(BaseModel):
+    """Whom a turn's requests are billed to, saved with its admission: usage of the turn
+    read later, by another person's turn or the scheduler, stays theirs."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    platform_user_id: str | None
+    channel_id: str | None
+    agent_id: str | None
+
+
 class SelfhostedTariffAdmission(_SelfhostedBillingIdentity):
     """Host-owned snapshot committed before paid work, separate from native meters."""
 
@@ -204,6 +215,8 @@ class SelfhostedTariffAdmission(_SelfhostedBillingIdentity):
     admission_key: str
     tariff: SelfhostedTariff
     admitted_at: datetime
+    #: None in a snapshot saved before it was kept: the recording caller's apply.
+    charged_to: ChargedTo | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -228,8 +241,10 @@ async def admit_selfhosted_usage(
     session_ref: ResourceRef,
     admission_key: str,
     tariff: SelfhostedTariff,
+    charged_to: ChargedTo | None = None,
 ) -> SelfhostedTariffAdmission:
-    """Commit one turn's tariff before any model I/O; retries return its snapshot.
+    """Commit one turn's tariff, and whom it bills, before any model I/O; retries return
+    its snapshot.
 
     admission_key is the durable input/send idempotency key. All requests in
     that admitted turn retain this context. Never generate a fresh key during
@@ -251,6 +266,7 @@ async def admit_selfhosted_usage(
                 model_id=tariff.model_id,
                 tariff=tariff,
                 admitted_at=datetime.now(UTC),
+                charged_to=charged_to,
             )
             prior = await contexts.create_context(
                 db,
@@ -288,8 +304,9 @@ async def record_selfhosted_usage(
     The first valid receipt association freezes the tariff for all corrections;
     an unassociated receipt may adopt an existing valid admission during replay.
     Absent/corrupt pricing context leaves a durable pending reason. Accounting
-    uses the admitted model and native meters stay untouched. The admitted
-    infrastructure cost wins; `infrastructure_usd` prices a snapshot from before
+    uses the admitted model and native meters stay untouched. The admitted person,
+    channel and agent win over the caller's, as does the admitted
+    infrastructure cost; `infrastructure_usd` prices a snapshot from before
     the upgrade, or usage without one. None is unknown; an explicit zero means
     the operator funds compute separately.
     """
@@ -380,11 +397,15 @@ async def record_selfhosted_usage(
                         update={"model": _admitted_model(identity)}
                     )
                 frozen = SelfhostedTariffAdmission.model_validate(snapshot)
-                if (
-                    frozen.binding_id != binding_id
-                    or frozen.session != observation.session
-                    or not _is_admitted(stored_model, frozen)
-                ):
+                same_session = (frozen.binding_id, frozen.session) == (
+                    binding_id,
+                    observation.session,
+                )
+                if same_session and (charged := frozen.charged_to) is not None:
+                    # Usage of an earlier turn, read now, bills whom that turn billed.
+                    platform_user_id, channel_id = charged.platform_user_id, charged.channel_id
+                    agent_id = charged.agent_id
+                if not same_session or not _is_admitted(stored_model, frozen):
                     reason = "tariff_context_invalid"
                 elif frozen.admitted_at > observation.observed_at + _CLOCK_SKEW:
                     reason = "admission_after_request"

@@ -358,6 +358,32 @@ async def test_the_reply_limit_counts_each_requests_infrastructure():
     assert not await tokens_only.exceeded(read), "0.81 cents of tokens alone does not"
 
 
+async def test_usage_read_in_a_later_turn_bills_whom_its_own_turn_billed(sessions):
+    """In a shared thread B's turn reads A's leftover request: it bills A, A's channel and
+    agent. An admission saved before it named them bills the caller, as before."""
+    from daimon.core.selfhosted_usage import ChargedTo
+
+    await admit_selfhosted_usage(
+        sessionmaker=sessions,
+        tenant_id=TENANT,
+        binding_id="selfhosted-binding",
+        session_ref=observation().session,
+        admission_key="turn-a",
+        tariff=TARIFF,
+        charged_to=ChargedTo(platform_user_id="person-a", channel_id="channel", agent_id="agent-a"),
+    )
+    leftover = observation(id="selfhosted:request:a-1")
+    assert await record(
+        sessions, leftover, admission_key="turn-a", platform_user_id="person-b", agent_id="agent-b"
+    )
+    older = observation(id="selfhosted:request:old-1")
+    assert await record(sessions, older, platform_user_id="person-b", agent_id="agent-b")
+    async with sessions() as session:
+        rows = await usage_events.list_for_tenant(session, tenant_id=TENANT)
+    billed = {row.event_id.rsplit(":", 1)[-1]: (row.platform_user_id, row.agent_id) for row in rows}
+    assert billed == {"a-1": ("person-a", "agent-a"), "old-1": ("person-b", "agent-b")}
+
+
 async def test_a_free_model_settles_infrastructure_only_whatever_it_reports(sessions):
     await admit(sessions, tariff=FREE, key="free")
     usage = observation(
