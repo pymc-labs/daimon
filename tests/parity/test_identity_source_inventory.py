@@ -126,7 +126,6 @@ _EXPECTED_READERS = Counter({
 def test_identity_source_inventory() -> None:
     """Accept both inventories exactly when the two complete production counters equal their reviewed literal expectations and every specified fixture produces its exact counter. A changed count requires review. Receiver identity, alias resolution and other data flow are outside this acceptance criterion."""
     files, found = production_inventory()
-    assert files == 2234
     selected = Counter({key: count for key, count in found.items() if key[2] != "servers"})
     assert selected == _EXPECTED_SIGNING
     readers = Counter({key: count for key, count in found.items() if key[2] == "servers"})
@@ -134,6 +133,7 @@ def test_identity_source_inventory() -> None:
 
     assert sum(found.values()) == 130
     assert len(found) == 103
+    assert files == 2234
 
 
 @pytest.mark.parametrize(
