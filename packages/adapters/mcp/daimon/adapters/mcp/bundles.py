@@ -29,17 +29,16 @@ from datetime import UTC, datetime, timedelta
 import structlog
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.resource_ports import upload_bundle_file
+from daimon.adapters.mcp.tools._provider_chat import runs_elsewhere
 from daimon.core import bundle_handle
 from daimon.core.config import McpSettings
 from daimon.core.media.files import MAX_FILE_BYTES
 from daimon.core.mux_backend import resource_scope
 from daimon.core.notebooks._rate_limit import RateLimiter
-from daimon.core.stores import agent_backends
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.pending_file_deletes import enqueue_pending_file_delete
 from fastmcp.server.auth import AccessToken
 from fastmcp.server.auth.auth import TokenVerifier
-from mux.contracts.config import DEFAULT_BACKEND
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
@@ -101,9 +100,7 @@ def build_bundles_route(
 
         # A kept bundle rides in a conversation's first message, which carries one file
         # of at most `MAX_FILE_BYTES`: a larger one is refused here, not dropped later.
-        async with session_factory() as session:
-            revision = await agent_backends.current(session, tenant_id, agent_id)
-        kept_here = revision is not None and revision.backend != DEFAULT_BACKEND
+        kept_here = await runs_elsewhere(session_factory, tenant_id, agent_id)
         max_bytes = (
             min(mcp_settings.bundle_max_bytes, MAX_FILE_BYTES)
             if kept_here

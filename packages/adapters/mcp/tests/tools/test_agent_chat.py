@@ -76,6 +76,7 @@ from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_BILLING_EXEMPT,
     MA_METADATA_KEY_BUDGET_CHANNEL,
     MA_METADATA_KEY_CHANNEL,
+    MA_METADATA_KEY_ISOLATED,
     MA_METADATA_KEY_SEALED,
 )
 from daimon.core.features.model_input import DEFAULT_TOOLSET
@@ -164,10 +165,10 @@ def _claude_agents_for_mock_db(monkeypatch: pytest.MonkeyPatch) -> None:
     chat_ cases below."""
     real = _provider_chat.runs_elsewhere
 
-    async def runs_elsewhere(runtime: Any, auth: Any, ma_agent_id: str) -> bool:
-        if isinstance(runtime.session_factory, MagicMock):
+    async def runs_elsewhere(session_factory: Any, tenant_id: Any, agent_id: Any) -> bool:
+        if isinstance(session_factory, MagicMock):
             return False
-        return await real(runtime, auth, ma_agent_id)
+        return await real(session_factory, tenant_id, agent_id)
 
     monkeypatch.setattr(_provider_chat, "runs_elsewhere", runs_elsewhere)
 
@@ -4303,9 +4304,12 @@ async def _chat_world(
     monkeypatch: pytest.MonkeyPatch,
     outputs: SessionOutputs | None = None,
     files: list[bytes] | None = None,
+    *,
+    isolated: bool = False,
 ) -> tuple[McpRuntime, AuthIdentity, dict[str, list[Event]]]:
-    """A self-hosted agent, its member's identity and the journal its turns read; each
-    turn leaves `outputs` in its session and adds the files it carries to `files`."""
+    """A self-hosted agent, marked `isolated` or not, its member's identity and the
+    journal its turns read; each turn leaves `outputs` in its session and adds the files
+    it carries to `files`."""
     async with db_session_factory.begin() as db:
         account = await make_account(db)
         agent_uuid = derive_agent_uuid(tenant_id=account.tenant_id, ma_agent_id=_MA_AGENT_ID)
@@ -4320,7 +4324,12 @@ async def _chat_world(
             agent_name="helper",
             preview_digest="d",
         )
-    agent = ma_agent(id=_MA_AGENT_ID, tenant_id=account.tenant_id, name="helper")
+    agent = ma_agent(
+        id=_MA_AGENT_ID,
+        tenant_id=account.tenant_id,
+        name="helper",
+        metadata={MA_METADATA_KEY_ISOLATED: "true"} if isolated else None,
+    )
     channel = ChannelRef(tenant_id="t", platform="slack", channel_id="c")
     config = BackendConfig.model_validate(
         {"backend": "selfhosted", "profile": "selfhosted.loop", "model": "m"}
@@ -4433,7 +4442,9 @@ async def test_a_report_bundle_rides_into_a_conversation_on_the_agents_provider(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     carried: list[bytes] = []
-    runtime, auth, _ = await _chat_world(db_session_factory, monkeypatch, files=carried)
+    runtime, auth, _ = await _chat_world(
+        db_session_factory, monkeypatch, files=carried, isolated=True
+    )
     runtime.settings.mcp.jwt_secret = SecretStr(_BUNDLE_SECRET)
     engine = runtime.agent_chats
     assert engine is not None and auth.agent_id is not None, "the world installs an engine"

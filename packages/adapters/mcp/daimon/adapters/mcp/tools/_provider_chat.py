@@ -8,6 +8,7 @@ stamp built from where they run.
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -44,6 +45,7 @@ from daimon.core.stores.agent_chat_conversations import AgentChatConversationRow
 from daimon.core.stores.mux_state import AgentThread
 from fastmcp.exceptions import ToolError
 from mux.contracts.config import DEFAULT_BACKEND
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 THREAD_PREFIX = "thread_"
 NOT_FOUND = "conversation not found"
@@ -84,12 +86,12 @@ def engine(runtime: McpRuntime) -> AgentChats:
     return runtime.agent_chats
 
 
-async def runs_elsewhere(runtime: McpRuntime, auth: AuthIdentity, ma_agent_id: str) -> bool:
+async def runs_elsewhere(
+    session_factory: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, agent_id: uuid.UUID
+) -> bool:
     """Whether the agent's backend is a provider other than Claude."""
-    async with runtime.session_factory() as db:
-        revision = await agent_backends.current(
-            db, auth.tenant_id, derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=ma_agent_id)
-        )
+    async with session_factory() as db:
+        revision = await agent_backends.current(db, tenant_id, agent_id)
     return revision is not None and revision.backend != DEFAULT_BACKEND
 
 

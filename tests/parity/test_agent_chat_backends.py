@@ -3,7 +3,8 @@
 One scripted conversation runs on a Claude fake and on a self-hosted fake: a start returns
 the same keys and charges a caller with no person on neither, and a follow-up is refused in
 the same words when the conversation is archived, its channel was sealed since it started,
-or its agent changed. Source checks stay only for what a run here cannot show: the pin and
+or its agent changed, its isolation mark included. A bundle for an agent that is not
+isolated is refused in the same words on both. Source checks stay only for what a run here cannot show: the pin and
 balance gate each tool passes before it picks a backend.
 """
 
@@ -19,13 +20,18 @@ from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from anthropic.types.beta import BetaManagedAgentsAgent
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.tools import agent_chat
 from daimon.core import agent_chat_turns as chats
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_chat_turns import conversation_of
-from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_AGENT_CHAT
+from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_ACCOUNT,
+    MA_METADATA_KEY_AGENT_CHAT,
+    MA_METADATA_KEY_ISOLATED,
+)
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.scope import DeploymentDefault, ResolvedConfig
 from daimon.core.stores import agent_backends
@@ -61,6 +67,10 @@ class _World:
     archived_at: dt.datetime | None = None
     created: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     sends: list[str] = field(default_factory=list[str])
+    #: Each agent's versions, oldest first: a read without a version gets the last one.
+    versions: dict[str, list[BetaManagedAgentsAgent]] = field(
+        default_factory=dict[str, list[BetaManagedAgentsAgent]]
+    )
 
     def auth(self, agent: str, *, person: str | None = "ann", channel: str | None = None):
         return AuthIdentity(
@@ -153,8 +163,15 @@ async def world(
         account_id=account.id,
         admissions=[first],
     )
-    for ma_id, name in agents.items():
-        router.add_agent(ma_agent(id=ma_id, tenant_id=tenant, name=name))
+    w.versions = {i: [ma_agent(id=i, tenant_id=tenant, name=n)] for i, n in agents.items()}
+
+    def agent(request: httpx.Request, match: Any) -> httpx.Response:
+        versions = w.versions[match.group(1)]
+        version = request.url.params.get("version")
+        chosen = versions[-1] if version is None else versions[int(version) - 1]
+        return httpx.Response(200, json=chosen.model_dump(mode="json"))
+
+    router.add("GET", r"/v1/agents/([^/]+)", agent)
     router.add(
         "GET",
         r"/v1/agents",
@@ -308,3 +325,50 @@ def test_pins_and_balance_gate_both_backends_before_the_dispatch(tool: str) -> N
         if isinstance(node, ast.AsyncFunctionDef) and node.name == tool
     ]
     assert "_check_admission" in _names(body), f"{tool} skips the pin and balance gate"
+
+
+def _marked(
+    agent: BetaManagedAgentsAgent, *, isolated: bool, version: int
+) -> BetaManagedAgentsAgent:
+    """`agent` at `version`, with its isolation mark set or not."""
+    metadata = {k: v for k, v in agent.metadata.items() if k != MA_METADATA_KEY_ISOLATED}
+    if isolated:
+        metadata[MA_METADATA_KEY_ISOLATED] = "true"
+    return agent.model_copy(update={"metadata": metadata, "version": version})
+
+
+@pytest.mark.parametrize("isolated", [True, False], ids=["mark set", "mark removed"])
+async def test_a_follow_up_after_the_isolation_mark_changed_is_refused_as_agent_changed(
+    world: _World, isolated: bool
+) -> None:
+    # Each conversation started on version 1; setting or removing the mark saved version 2.
+    for ma_id, versions in world.versions.items():
+        world.versions[ma_id] = [
+            _marked(versions[0], isolated=not isolated, version=1),
+            _marked(versions[0], isolated=isolated, version=2),
+        ]
+    first = world.admissions[0]
+    world.admissions[0] = replace(
+        first, agent=_marked(first.agent, isolated=not isolated, version=1)
+    )
+    handle = (await world.start(_CHAT, world.auth(_CHAT)))["handle"]
+    world.admissions.append(
+        replace(first, agent=_marked(first.agent, isolated=isolated, version=2))
+    )
+    world.sends.clear()
+    claude = await world.refusal(world.auth(_CLAUDE), _SESSION)
+    chat = await world.refusal(world.auth(_CHAT), handle)
+    assert claude == chat == _REFUSALS["agent changed"], "a changed mark ends the conversation"
+    assert world.sends == [], "nothing is sent to a refused Claude session"
+
+
+async def test_a_bundle_for_an_agent_not_isolated_is_refused_in_the_same_words_on_both_backends(
+    world: _World,
+) -> None:
+    refusals: list[str] = []
+    for ma_id in (_CLAUDE, _CHAT):
+        with pytest.raises(ToolError) as refused:
+            await agent_chat._start_turn_impl(world.runtime, world.auth(ma_id), "hi", "a-handle")  # pyright: ignore[reportPrivateUsage]
+        refusals.append(str(refused.value))
+    assert refusals == ["bundle requires an isolated agent"] * 2, "one refusal on both"
+    assert world.created == [], "no Claude session is opened"

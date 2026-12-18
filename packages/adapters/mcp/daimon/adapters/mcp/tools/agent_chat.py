@@ -924,7 +924,15 @@ async def _start_turn_impl(
     """
     require_outside_chat_turn(auth)
     ma_agent = await _resolve_ma_agent(runtime, auth)
-    if await _provider_chat.runs_elsewhere(runtime, auth, ma_agent.id):
+    is_isolated = ma_agent.metadata.get(MA_METADATA_KEY_ISOLATED) == "true"
+    # On every provider: a bundle is only ever an isolated agent's.
+    if bundle is not None and not is_isolated:
+        raise ToolError("bundle requires an isolated agent")
+    if await _provider_chat.runs_elsewhere(
+        runtime.session_factory,
+        auth.tenant_id,
+        derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=ma_agent.id),
+    ):
         return await _start_chat(
             runtime,
             auth,
@@ -948,14 +956,11 @@ async def _start_turn_impl(
     if environment is None:
         raise ToolError("environment not found")
 
-    is_isolated = ma_agent.metadata.get(MA_METADATA_KEY_ISOLATED) == "true"
     channel_id = token_channel_id(auth)
     budget_channel_id = await _budget_channel(runtime, auth, agent_names=agent_pin_names(ma_agent))
     await _github_answer(runtime, auth, agent_name=ma_agent.name)
 
     if bundle is not None:
-        if not is_isolated:
-            raise ToolError("bundle requires an isolated agent")
         claims = _bundle_claims(runtime, auth, bundle)
         try:
             await retrieve_file_metadata(runtime.client, claims.file_id, scope=mcp_scope(auth))
@@ -1136,7 +1141,11 @@ async def _continue_turn_impl(
     # An existing handle is judged again on each follow-up.
     await _github_answer(runtime, auth, agent_name=session.agent.name)
     # Switched since this session opened: agent chat never moves a conversation.
-    if await _provider_chat.runs_elsewhere(runtime, auth, session.agent.id):
+    if await _provider_chat.runs_elsewhere(
+        runtime.session_factory,
+        auth.tenant_id,
+        derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=session.agent.id),
+    ):
         raise ToolError(_AGENT_CHANGED_MSG)
 
     async def ready() -> BetaManagedAgentsSession:
@@ -2494,11 +2503,13 @@ def register_agent_chat_tools(
         reads ``list_events`` itself: pass ``created_at_gte=turn_started_at``
         and discard everything up to and including ``turn_event_id``.
 
-        ``bundle`` is an opaque handle returned by the bundle upload route.
-        Passing it mounts that archive read-only in the session's uploads
-        directory instead of the normal vault/repo/env mounts, and requires
-        an isolated agent — a non-isolated agent is refused outright with
-        the message 'bundle requires an isolated agent'. A handle that fails
+        ``bundle`` is an opaque handle returned by the bundle upload route,
+        and requires an isolated agent on every provider: any other agent is
+        refused outright with the message 'bundle requires an isolated agent'.
+        On Claude the archive is mounted read-only in the session's uploads
+        directory instead of the normal vault/repo/env mounts. On another
+        provider Daimon keeps it, and the first message carries it as a file
+        in the agent's uploads folder, up to 10 MiB. A handle that fails
         verification for any reason (tampered, expired, wrong tenant, wrong
         agent) is refused with the message 'bundle not found', one wording
         for every cause. A handle whose underlying file is gone is refused
