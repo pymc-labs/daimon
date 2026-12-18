@@ -82,7 +82,9 @@ The scheduler leases queued work, checks balance and spend allowances, and enfor
 running caps. Each job uses its owner's billing attribution, including live usage
 recording and catch-up settlement. The job dollar cap is checked on scheduler
 heartbeats; it is not an exact prepaid reservation. A self-hosted harness also
-stops the turn at it.
+stops the turn at it. A self-hosted job's model is checked at launch only: once
+it runs, it is still watched, stopped and billed at its launch price after its
+model leaves the team's list.
 
 After a scheduler restart, expired leases can be reclaimed. An existing worker is
 reattached by event replay. A session created before its ID was saved is recovered

@@ -153,7 +153,8 @@ class _Worker:
     scope: Scope
     session: ResourceRef
     binding: ProviderBinding
-    tariff: SelfhostedTariff
+    tariff: SelfhostedTariff | None
+    """The launch's price; None past it, when the job's admission prices each request."""
     infrastructure_usd: Decimal
 
 
@@ -209,20 +210,28 @@ class SelfHostedLongJobPort:
         )
 
     async def _worker(self, job: LongJob, *, pinned: bool = False) -> _Worker:
-        """The job's driver and session, built afresh; `pinned` also proves the approved
-        agent version and environment still hold, as a launch must."""
+        """The job's driver and session, built afresh. `pinned`, as a launch must, also
+        proves the model is still offered and the approved agent version and environment
+        still hold, and prices the turn; later calls bill on the job's admission."""
         model, agent_id = job.source_metadata.get(MODEL_KEY), harness_agent(job)
         if model is None or agent_id is None:
             raise WorkerVanished("Long jobs are not available for this agent")
+        tariff: SelfhostedTariff | None = None
         async with self.sm() as db:
-            try:
-                turn = await load_turn_setup(
-                    db, job.tenant_id, model, settings=self.settings, now=self.clock()
-                )
-            except AdmissionDenied as exc:
-                raise WorkerVanished("The job's model is no longer offered here") from exc
-        setup = turn.setup
-        if (setup.agent_id, setup.environment_id) != (agent_id, job.environment_id):
+            if not pinned:
+                setup = await selfhosted_catalog.get_setup(db, tenant_id=job.tenant_id)
+            else:
+                try:
+                    turn = await load_turn_setup(
+                        db, job.tenant_id, model, settings=self.settings, now=self.clock()
+                    )
+                except AdmissionDenied as exc:
+                    raise WorkerVanished("The job's model is no longer offered here") from exc
+                setup, tariff = turn.setup, SelfhostedTariff.offered(turn.model, turn.setup)
+        if setup is None or (setup.agent_id, setup.environment_id) != (
+            agent_id,
+            job.environment_id,
+        ):
             raise WorkerVanished("Approved agent or environment is no longer this harness's")
         if pinned and job.environment_updated_at != await approved_environment(
             self.sm, job.tenant_id, agent_id=agent_id, environment_id=job.environment_id
@@ -267,7 +276,7 @@ class SelfHostedLongJobPort:
             scope=scope,
             session=session.ref,
             binding=session.binding,
-            tariff=SelfhostedTariff.offered(turn.model, setup),
+            tariff=tariff,
             infrastructure_usd=setup.infrastructure_usd,
         )
 
@@ -317,7 +326,7 @@ class SelfHostedLongJobPort:
         send_guard: Callable[[], AbstractAsyncContextManager[None]],
     ) -> None:
         worker = await self._worker(job, pinned=not resume)
-        if not resume:
+        if worker.tariff is not None:  # a launch: price the turn, then send it
             await admit_selfhosted_usage(
                 sessionmaker=self.sm,
                 tenant_id=job.tenant_id,

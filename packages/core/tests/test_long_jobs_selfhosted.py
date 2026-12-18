@@ -17,6 +17,7 @@ from daimon.core import long_jobs_selfhosted as mod
 from daimon.core.config import DatabaseSettings, Settings
 from daimon.core.long_job_models import LongJob, LongJobManifest
 from daimon.core.long_jobs import WorkerBudgetReached, WorkerEnded, WorkerVanished
+from daimon.core.turn.errors import AdmissionDenied
 from mux.errors import UnsupportedCapability
 
 NOW = datetime(2026, 12, 18, 12, tzinfo=UTC)
@@ -153,7 +154,13 @@ class _Driver:
     def __init__(self, transport: object, **kwargs: Any) -> None:
         self.kwargs = kwargs
         self.sessions = SimpleNamespace(
-            create=AsyncMock(return_value=SimpleNamespace(ref="ref", binding="binding"))
+            create=AsyncMock(
+                return_value=SimpleNamespace(ref="ref", binding=SimpleNamespace(id="b"))
+            )
+        )
+        self.events = SimpleNamespace(
+            replay=AsyncMock(return_value=((), True)),
+            observations=lambda _ref: (SimpleNamespace(id="request-1", revision=1),),
         )
 
 
@@ -195,6 +202,29 @@ async def test_the_turn_is_capped_and_fenced_to_the_jobs_tenant(
     assert spec.agent.id == "sh_agent_1"
     assert not allowed(port.scope(make_job()), "session", None)
     assert spec.agent_revision.local == job.agent_version
+
+
+async def test_a_running_job_is_still_settled_once_its_model_is_no_longer_offered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    job = make_job()
+    setup = SimpleNamespace(
+        agent_id="sh_agent_1", environment_id=job.environment_id, infrastructure_usd=Decimal(0)
+    )
+    withdrawn = AdmissionDenied(reason="backend_unsupported", cause="model_unavailable")
+    monkeypatch.setattr(mod, "load_turn_setup", AsyncMock(side_effect=withdrawn))
+    monkeypatch.setattr(mod.selfhosted_catalog, "get_setup", AsyncMock(return_value=setup))
+    monkeypatch.setattr(mod, "harness_transport", AsyncMock(return_value="transport"))
+    monkeypatch.setattr(mod, "SelfHostedDriver", _Driver)
+    record = AsyncMock()
+    monkeypatch.setattr(mod, "record_selfhosted_usage", record)
+    sm: Any = lambda: _nothing()  # noqa: E731
+    port = mod.SelfHostedLongJobPort(sm, SETTINGS, http=AsyncMock(), clock=lambda: NOW)
+    with pytest.raises(WorkerVanished):  # a launch checks the offer
+        await port.create_or_find(job)
+    await port.archive(job)  # nothing runs: the stop holds
+    await port.settle(job)  # its requests bill on the admission stored at launch
+    assert record.await_args.kwargs["admission_key"] == f"long_job:{job.id}"
 
 
 async def test_jobs_go_to_their_own_agents_worker() -> None:

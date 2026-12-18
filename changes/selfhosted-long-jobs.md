@@ -2,4 +2,5 @@
   command as one turn on the agent's harness, under the job's deadline and
   dollar limit, billed to its owner like a reply. Status, cancel and the
   completion wake work as for Claude agents. A harness that does not list
-  `command_limit` fails the job with that reason.
+  `command_limit` fails the job with that reason. A running job is still
+  stopped and billed after its model leaves the team's list.
