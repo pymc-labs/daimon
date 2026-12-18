@@ -31,7 +31,6 @@ from functools import partial
 import structlog
 from anthropic.types.beta.sessions import BetaManagedAgentsImageBlockParam
 from daimon.core.anthropic_guard import (
-    anthropic_disabled,
     guard_selfhosted_channel,
     independent_wake_provider_context,
 )
@@ -270,8 +269,6 @@ class _Desk:
     deadline: datetime
     confirm_write: ConfirmationHook | None
     provider_action: ProviderActionHook | None
-    # The asking run is self-hosted: its guard does not carry over to a helper on another backend.
-    no_anthropic: bool
     # The asking agent's id when it may ask copies of itself.
     self_id: str | None = None
     # Runs an ask; `_run` unless a test hands in its own.
@@ -378,12 +375,9 @@ class _Desk:
     async def _provider_context(self, ask: HelperAskRow, lane: str | None) -> AsyncIterator[None]:
         """A helper's turn runs under its own backend's guard, as a wake does, never its asker's.
 
-        A self-hosted asker's helper on another backend may call that provider (it receives
-        the ask); a self-hosted helper never calls Anthropic.
+        Whoever asks, a self-hosted helper never calls Anthropic; a helper on another backend
+        may call that provider (it receives the ask).
         """
-        if not self.no_anthropic:
-            yield
-            return
         request, asking = self.request, self.origin
         async with (
             independent_wake_provider_context(),
@@ -634,7 +628,6 @@ async def serve_helpers(
         deadline=deadline or turn_deadline(now=datetime.now(UTC)),
         confirm_write=confirm_write,
         provider_action=provider_action,
-        no_anthropic=anthropic_disabled(),
         self_id=admission.agent.id if copies else None,
     )
     async with deps.sessionmaker.begin() as session:

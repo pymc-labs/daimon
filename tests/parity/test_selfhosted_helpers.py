@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import cast
@@ -25,9 +26,9 @@ OTHER_HELPER = "agent_claude"
 
 
 async def _asked(
-    engine: AsyncEngine, helper: str, *, pinned: bool = False
+    engine: AsyncEngine, helper: str, *, pinned: bool = False, asker_guarded: bool = True
 ) -> tuple[bool, HelperAskRow]:
-    """Whether the helper's turn runs under the self-hosted guard, when a self-hosted turn asks."""
+    """Whether the helper's turn runs under the self-hosted guard, whoever asks."""
     sm = async_sessionmaker(engine, expire_on_commit=False)
     async with sm.begin() as session:
         tenant = await make_tenant(session)
@@ -82,14 +83,14 @@ async def _asked(
         deadline=now + timedelta(minutes=5),
         confirm_write=None,
         provider_action=None,
-        no_anthropic=True,
         runner=runner,
     )
-    with without_anthropic():  # the asking turn's own guard
+    with without_anthropic() if asker_guarded else nullcontext():  # the asking turn's own guard
         await desk._answer(ask, asyncio.Event(), None)  # pyright: ignore[reportPrivateUsage]
     return seen[0], ask
 
 
+@pytest.mark.parametrize("asker_guarded", [True, False], ids=["self-hosted asker", "other asker"])
 @pytest.mark.parametrize(
     ("helper", "pinned", "guarded"),
     [
@@ -100,6 +101,7 @@ async def _asked(
     ids=["self-hosted helper", "helper on another backend", "channel pinned to self-hosted"],
 )
 async def test_a_helper_turn_is_guarded_by_its_own_backend_not_its_askers(
-    db_committing_engine: AsyncEngine, helper: str, pinned: bool, guarded: bool
+    db_committing_engine: AsyncEngine, helper: str, pinned: bool, guarded: bool, asker_guarded: bool
 ) -> None:
-    assert (await _asked(db_committing_engine, helper, pinned=pinned))[0] is guarded
+    got = await _asked(db_committing_engine, helper, pinned=pinned, asker_guarded=asker_guarded)
+    assert got[0] is guarded

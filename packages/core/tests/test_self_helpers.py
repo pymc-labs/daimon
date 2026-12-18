@@ -242,7 +242,6 @@ def _desk(sm: async_sessionmaker[AsyncSession], origin: TurnOriginRow, runner: A
         deadline=datetime.now(UTC) + timedelta(minutes=5),
         confirm_write=None,
         provider_action=None,
-        no_anthropic=False,
         self_id=LEAD,
         runner=runner,
     )
