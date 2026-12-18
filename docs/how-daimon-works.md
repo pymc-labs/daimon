@@ -78,9 +78,9 @@ Claude agents load every kind. Gemini and OpenAI agents load channel skills, and
 other skills stay attached. A conversation that can't load skills runs Dynamic as On: a
 routine, a workflow step, a shared thread or a self-hosted agent.
 
-A conversation attaches at most 50 skills. Dynamic ones take no slot, so a channel can
-add up to 200. A conversation that can't load skills attaches the first 50 and tells the
-agent which it left out. An agent's own skills stay at 50.
+A conversation attaches at most 50 skills. Dynamic ones take no slot, so a channel with a
+Claude agent can add up to 200. A conversation that can't load skills attaches the first 50
+and tells the agent which it left out. An agent's own skills stay at 50.
 
 See [Defaults](defaults.md#skills), [GitHub](github.md) and
 [MCP servers](mcp-servers.md#add-a-skill-a-server-serves).
