@@ -28,9 +28,9 @@ Routines and watches follow the [unattended rule](unattended.md#how-tool-calls-a
 ## Approvals per agent
 
 An agent's own Approvals sits between the workspace and the channel. One agent can
-Allow writes while the rest Ask, and a channel or thread setting still wins. When an agent asks another agent, a write skips its card only if both agents'
-values allow writes. See
-[Helpers and handoffs](helpers.md).
+Allow writes while the rest Ask, and a channel or thread setting still wins. When an
+agent asks another agent, a write skips its card only if both agents' values allow
+writes. See [Helpers and handoffs](helpers.md).
 
 ```bash
 daimon features set approvals off --tier agent --agent NAME --reason "trusted agent"

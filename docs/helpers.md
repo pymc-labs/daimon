@@ -18,7 +18,7 @@ no approval. It does this with three tools, which work on every model provider:
 
 Admins turn **Ask other agents** (`ask_agents`) off or on for the workspace, an agent
 or a channel; it is on by default. When it is off, the agent asks no other agents,
-but it can still ask copies of itself. To ask a copy of an agent on another model,
+though an agent set up to ask copies of itself still can. To ask a copy on another model,
 the agent calls `fork_agent` with `as_helper` set. Switching that copy's model never
 moves the conversation to it.
 
@@ -29,9 +29,9 @@ reply to the asking agent, and the person never sees it.
 
 ## Run helpers in parallel
 
-Pass `wait=false` to `ask_helper` to start a helper and ask others before waiting. A
-helper `self` gives a fresh copy of the asking agent for each ask, so one
-agent can fan out. Copies share no files with it. Files go both ways by link: the agent
+Pass `wait=false` to `ask_helper` to start a helper and ask others before waiting. An
+agent whose `multiagent` setting lists only itself also has the helper `self`: a fresh
+copy of it for each ask, so one agent can fan out. Copies share no files with it. Files go both ways by link: the agent
 uploads with `create_file_upload_url`, and a helper's files return as download links
 that expire after an hour.
 
