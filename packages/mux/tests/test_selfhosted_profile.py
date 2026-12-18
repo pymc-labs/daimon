@@ -54,10 +54,10 @@ def test_selfhosted_refuses_profiles_without_usage() -> None:
         "multiagent",
         "vaults",
         "memory_stores",
-        "workspace_export_import",
         "skills_versions",
     ):
         assert profile.support[capability] == "unsupported"
+    assert profile.support["workspace_export_import"] == "native", "on a harness listing it"
     config = ConfigRevision.create(
         ChannelRef(tenant_id="tenant", platform="test", channel_id="channel"),
         1,

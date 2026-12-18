@@ -46,7 +46,7 @@ LOOP = Profile(
         "multiagent": "unsupported",
         "vaults": "unsupported",
         "memory_stores": "unsupported",
-        "workspace_export_import": "unsupported",
+        "workspace_export_import": "native",  # only on a harness that lists workspace
         # The provider Skills port stays refused; Daimon versions its catalog skills itself.
         "skills_versions": "unsupported",
     },

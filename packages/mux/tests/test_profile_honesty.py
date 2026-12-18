@@ -16,6 +16,7 @@ hide behind an unrelated exception.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
@@ -694,6 +695,7 @@ class Harness:
         self.events: list[dict[str, Any]] = []
         self.requests: dict[str, dict[str, Any]] = {}
         self.turn: dict[str, Any] = {}
+        self.restored: dict[str, Any] | None = None
 
     def emit(self, type_: str, data: dict[str, Any]) -> None:
         if type_ in ("agent_message", "agent_message_delta"):
@@ -762,7 +764,7 @@ class Harness:
                     "ok": True,
                     "protocol": "daimon-harness/0",
                     "version": "test",
-                    "capabilities": ["file_parts", "steer", "video"],
+                    "capabilities": ["file_parts", "steer", "video", "workspace"],
                 },
             )
         if path.endswith("/events"):
@@ -790,6 +792,12 @@ class Harness:
             return httpx.Response(200, json={"cancelled": True})
         if path.endswith("/input"):
             return httpx.Response(202, json={"input_id": body["input_id"], "state": "queued"})
+        if path.endswith("/workspace") and request.method == "GET":
+            archive = {"content_b64": "", "sha256": hashlib.sha256(b"").hexdigest()}
+            return httpx.Response(200, json=archive)
+        if path.endswith("/workspace"):
+            self.restored = body
+            return httpx.Response(200, json={"restored": True})
         if path.endswith("/outputs"):
             output = {"id": "out", "path": "report.txt", "size_bytes": 2, "modified_at": _NOW}
             return httpx.Response(200, json={"outputs": [output], "truncated": False})
@@ -967,6 +975,22 @@ async def _selfhosted_video(rig: Rig) -> object:
     return body
 
 
+async def _selfhosted_workspace(rig: Rig) -> object:
+    """Working files are read from one session and written into a new one."""
+    from mux.contracts.resources import ExportRequirements
+
+    sessions = rig.driver.sessions
+    export = await sessions.export(
+        rig.scope, rig.session, requested=ExportRequirements(), key="export"
+    )
+    spec = await sessions.spec(rig.scope, rig.session)
+    receipt = await sessions.restore(
+        rig.scope, export, spec, accept_losses=frozenset(export.losses), key="successor"
+    )
+    assert receipt.session != rig.session and rig.harness.restored is not None
+    return receipt
+
+
 SELFHOSTED_PROBES: dict[Capability, Probe] = {
     "thread_workspace_persistence": _selfhosted_persistence,
     "skills_bundle": _selfhosted_skills,
@@ -983,6 +1007,7 @@ SELFHOSTED_PROBES: dict[Capability, Probe] = {
     "tool_confirmation": _selfhosted_confirmation,
     "artifacts": _selfhosted_outputs,
     "video_input": _selfhosted_video,
+    "workspace_export_import": _selfhosted_workspace,
 }
 
 # The rig a profile's probes run against; approval-mode probes pick their own harness.
