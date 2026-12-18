@@ -85,8 +85,8 @@ completes with its plain reply as its summary. A step that can finish early ends
 quietly when its reply starts or ends with `NO_POST`.
 
 An Agent step runs on the model provider of the place it works in. Its `model`
-must be one that provider offers. Outside Anthropic a step can't pick its own
-model: publish refuses any `model` other than its channel's. OpenAI always gives an agent a shell, so a step
+can be any model that provider offers, on every provider; publish and the run
+refuse one it doesn't. OpenAI always gives an agent a shell, so a step
 there needs built-in tools on. A test run gives it the shell only once the published
 step's built-in tools are approved and the draft step, its agent and its home are as
 published; else just that step fails.

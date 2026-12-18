@@ -123,11 +123,6 @@ CASES: dict[str, dict[str, Any]] = {
     },
     "backend_unsupported": {"backend": OPENAI, "keys": True},
     "provider_not_configured": {"backend": GEMINI},
-    "step_model": {
-        "nodes": {**FLOW, "a": {**STEP, "model": selectable_models("gemini")[1]}},
-        "backend": GEMINI,
-        "keys": True,
-    },
     "destination_unavailable": {
         "nodes": {**FLOW, "f": {"kind": "finish", "deliver": {"to": "999"}}},
         "gone": True,
@@ -998,16 +993,17 @@ async def test_a_request_filed_under_another_waiver_pin_is_refused_as_stale(
         await service.decide_publish_request(env, request.id, approve=True, comment=None)
 
 
-async def test_a_step_model_is_compared_with_its_agents_own_lane(
+async def test_a_step_picks_any_model_its_agents_own_lane_offers(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """C3: with no channel revision the lane runs the agent's own preference, so publish
-    compares a step's model with that, as the lane does."""
+    """With no channel revision the lane runs the agent's own preference; a step on it may
+    pick another model that provider offers, as the run takes it, and none it doesn't."""
     for key in KEYS:
         monkeypatch.setenv(key, "set")
     gemini = selectable_models("gemini")
-    nodes = {**FLOW, "a": {**STEP, "model": gemini[1]}}
-    world = await make_world(db_session, nodes, "a", home="111")
+    world = await make_world(
+        db_session, {**FLOW, "a": {**STEP, "model": gemini[1]}}, "a", home="111"
+    )
     await agent_backends.put_revision(
         db_session, tenant_id=world.tenant_id, agent_id=uuid.uuid4(), local=1, backend="gemini",
         digest="d", previous_local=None, agent_name="helper", preview_digest="p", model=gemini[0],
@@ -1015,4 +1011,8 @@ async def test_a_step_model_is_compared_with_its_agents_own_lane(
     await db_session.commit()
     draft = await service.get_draft(_env(world), world.workflow_id)
     errors = (await service.validate(_env(world), world.workflow_id, draft.spec)).errors
-    assert ("a", "step_model") in {(p.node, p.code) for p in errors}, errors
+    assert errors == [], errors
+    nodes = {**draft.spec["nodes"], "a": {**draft.spec["nodes"]["a"], "model": "gemini-0-none"}}
+    unoffered = {**draft.spec, "nodes": nodes}
+    errors = (await service.validate(_env(world), world.workflow_id, unoffered)).errors
+    assert {(p.node, p.code) for p in errors} == {("a", "model_unavailable")}, errors
