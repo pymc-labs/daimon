@@ -66,6 +66,7 @@ from daimon.core.turn.io import TurnEvent
 from daimon.testing import ma_agent, ma_environment, with_coordinator, with_hidden_capability
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma import MARouter
+from daimon.testing.settings_mock import bare_settings
 from fastmcp.exceptions import ToolError
 from mux.testing.drivers.anthropic.ma import (
     build_fake_anthropic,
@@ -433,15 +434,13 @@ def _runtime(
     *,
     public_url: str | None = None,
 ) -> McpRuntime:
-    settings = MagicMock()
+    settings = bare_settings()
     settings.tool_safety = policy
-    settings.mcp = McpSettings(public_url=public_url, jwt_secret=None)
-    settings.features = {}
-    settings.github.fallback_pat = None
+    settings.mcp = McpSettings(public_url=public_url)
     return McpRuntime(
         session_factory=factory,
         client=build_fake_anthropic(fake.router().dispatch),  # type: ignore[arg-type]
-        settings=settings,  # type: ignore[arg-type]
+        settings=settings,
         deployment_default=DeploymentDefault(environment_name="production"),
     )
 

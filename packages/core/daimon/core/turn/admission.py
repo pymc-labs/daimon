@@ -1628,6 +1628,7 @@ async def _admit_gates(
                 deps.defaults_root,
                 tenant_id=tenant_id,
                 public_url=deps.public_url,
+                door_names=deps.settings.mcp_identity.door_names if deps.settings else frozenset(),
             )
             try:
                 agent, environment = await resolve()
@@ -1654,6 +1655,7 @@ async def _admit_gates(
                 deps.defaults_root,
                 tenant_id=tenant_id,
                 public_url=deps.public_url,
+                door_names=deps.settings.mcp_identity.door_names if deps.settings else frozenset(),
             )
 
         # --- Resolve agent/environment via ma_resolver (self-heals on

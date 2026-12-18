@@ -36,6 +36,7 @@ from daimon.adapters.mcp.eval_mcp import (
 from daimon.adapters.mcp.hub.app import mount_hub_apps
 from daimon.adapters.mcp.middleware.call_origin import CallOriginMiddleware
 from daimon.adapters.mcp.middleware.capability_gate import CapabilityGateMiddleware
+from daimon.adapters.mcp.middleware.door_refusal import DoorRefusalMiddleware
 from daimon.adapters.mcp.middleware.eval_world import EvalWorldMiddleware
 from daimon.adapters.mcp.middleware.ma_errors import MaErrorMiddleware
 from daimon.adapters.mcp.middleware.mcp_identity import (
@@ -161,8 +162,8 @@ from daimon.core.github_credentials import build_multifernet
 from daimon.core.host_memory import HOST_MEMORY_TAG
 from daimon.core.host_web_fetch import HOST_WEB_FETCH_TAG, PINNED_HOST_TOOLS
 from daimon.core.logging_setup import configure_logging, mark_shutting_down
+from daimon.core.mcp_identity import identity_signer
 from daimon.core.mcp_tool_call import pinned_http_client
-from daimon.core.node_exchange import node_identity_key
 from daimon.core.notebooks._rate_limit import RateLimiter
 from daimon.core.observability import init_sentry
 from daimon.core.operator_tokens import scope_tag
@@ -185,6 +186,7 @@ from starlette.exceptions import HTTPException
 from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, PlainTextResponse, Response
+from starlette.routing import Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import Scope
 
@@ -226,7 +228,7 @@ def _validate_settings(
         )
     missing = [
         server.name
-        for server in settings.mcp_identity.servers
+        for server in settings.mcp_identity.ordinary_servers
         if server.auth == "bearer" and server.name not in settings.mcp_identity.bearers
     ]
     if missing:
@@ -355,6 +357,7 @@ def create_mcp_app(
         integrations=[StarletteIntegration()],
     )
     _validate_settings(effective_settings, skip_auth=auth is not None)
+    signer = identity_signer(effective_settings.mcp_identity)
     configure_environment_label(
         name=effective_settings.environment.name, label=effective_settings.environment.label
     )
@@ -464,10 +467,10 @@ def create_mcp_app(
 
     identity = effective_settings.mcp_identity
     relay_clients: dict[str, httpx.AsyncClient] = {}
-    if identity.servers:
+    if ordinary := identity.ordinary_servers:
         from daimon.adapters.mcp.identity_relay import build_relay_clients
 
-        relay_clients = build_relay_clients(identity.servers)
+        relay_clients = build_relay_clients(ordinary)
     # The GitHub MCP router serves sessions whose App grants need more than one
     # token. It decrypts those tokens, so it needs the App and the crypto keys.
     github_router_client: httpx.AsyncClient | None = None
@@ -593,7 +596,7 @@ def create_mcp_app(
         teams_client=teams_client,
         slack_http=slack_http,
         microsoft=microsoft,
-        identity_key=node_identity_key(effective_settings),
+        identity_signer=signer,
         eval_world=eval_world,
     )
     from daimon.adapters.mcp.middleware.host_call_gate import HostCallGate
@@ -761,6 +764,7 @@ def create_mcp_app(
                     if effective_settings.mcp.public_url is not None
                     else None
                 ),
+                door_names=effective_settings.mcp_identity.door_names,
                 denied_tools=effective_settings.tool_safety.denied,
                 resolver_cache=runtime.resolver_cache,
                 deployment_default=deployment_default,
@@ -772,39 +776,41 @@ def create_mcp_app(
         methods=["POST"],
     )
     app.add_route("/healthz", _healthz, methods=["GET"])
-    if relay_clients:
+    if relay_clients or identity.doors:
         from daimon.adapters.mcp.identity_relay import (
             RELAY_METHODS,
             RELAY_ROUTE,
             build_identity_relay_route,
             known_servers,
         )
-        from daimon.core.mcp_identity import IdentitySigner, load_signing_key
 
-        app.add_route(
-            RELAY_ROUTE,
-            build_identity_relay_route(
-                servers=known_servers(identity),
-                auth=effective_auth,
-                sessionmaker=effective_sessionmaker,
-                tokens=(
-                    IdentitySigner(load_signing_key(identity.signing_key.get_secret_value()))
-                    if identity.signing_key is not None
-                    else None
-                ),
-                bearers=identity.bearers,
-                anthropic=effective_anthropic,
-                clients=relay_clients,
-                clock=lambda: datetime.now(UTC),
-                world=eval_world,
-                public_url=(
-                    str(effective_settings.mcp.public_url)
-                    if effective_settings.mcp.public_url is not None
-                    else None
-                ),
+        relay_handler = build_identity_relay_route(
+            servers=known_servers(identity),
+            auth=effective_auth,
+            sessionmaker=effective_sessionmaker,
+            tokens=signer,
+            bearers=identity.bearers,
+            anthropic=effective_anthropic,
+            clients=relay_clients,
+            clock=lambda: datetime.now(UTC),
+            world=eval_world,
+            public_url=(
+                str(effective_settings.mcp.public_url)
+                if effective_settings.mcp.public_url is not None
+                else None
             ),
-            methods=RELAY_METHODS,
         )
+        relay_route = Route(RELAY_ROUTE, relay_handler, methods=RELAY_METHODS)
+        app.router.routes.append(relay_route)
+        if identity.doors:
+            app.add_middleware(
+                DoorRefusalMiddleware,
+                routes=(
+                    relay_route,
+                    Route(RELAY_ROUTE + "/", relay_handler, methods=RELAY_METHODS),
+                ),
+                doors={door.name: door for door in identity.doors},
+            )
     if github_router_client is not None:
         assert fernet is not None
         from daimon.adapters.mcp.github_router import (

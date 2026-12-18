@@ -1716,6 +1716,7 @@ class DaimonBot(commands.Bot):
                     self.runtime.settings.defaults_root,
                     tenant_id=tenant_id,
                     public_url=public_url,
+                    door_names=self.runtime.settings.mcp_identity.door_names,
                 )
             seed_ok = not report.is_failure()
             roster_failure_reason: str | None = None
@@ -1831,6 +1832,7 @@ class DaimonBot(commands.Bot):
                     self.runtime.settings.defaults_root,
                     tenant_id=tenant_id,
                     public_url=public_url,
+                    door_names=self.runtime.settings.mcp_identity.door_names,
                 )
             if report.is_failure():
                 log.warning(

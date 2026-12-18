@@ -14,14 +14,17 @@ import pytest
 from daimon.adapters.discord.credential_origin import resolve_credential_target
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_pins import PIN_WRITE_REFUSAL
+from daimon.core.config import McpSettings
 from daimon.core.discord_card import component_text
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import CredentialRequestRow
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import ma_agent
+from daimon.testing.settings_mock import bare_settings
 from daimon.testing.turn_fakes import deps_for
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 
@@ -136,12 +139,14 @@ async def test_a_pin_after_the_early_check_is_decided_inside_the_consume(
         return None
 
     monkeypatch.setattr(credential_origin, "request_pin_refusal", early_check_passes)
+    settings = bare_settings()
+    settings.mcp = McpSettings(
+        public_url="https://daimon.example.com/mcp", jwt_secret=SecretStr("s")
+    )
     runtime = SimpleNamespace(
         anthropic=build_fake_anthropic(router.dispatch),
         sessionmaker=db_session_factory,
-        settings=SimpleNamespace(
-            mcp=SimpleNamespace(app_root_url="https://daimon.example.com", jwt_secret="s")
-        ),
+        settings=settings,
         turn_deps=replace(deps_for(None, None), fernet=object()),
     )
     interaction = SimpleNamespace(

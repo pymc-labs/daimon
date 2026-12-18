@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Annotated, Literal, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
+import httpx
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.features.registry import FEATURES, deployment_key, parse_deployment
 from daimon.core.features.removed import (
@@ -33,15 +34,19 @@ from daimon.core.features.removed import (
 from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url
 from daimon.core.outbound.reach import DEFAULT_MAX_PEOPLE
 from daimon.core.scope_cascade import CascadeMode
-from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy
+from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy, is_daimon_server
+from daimon_door import ToolKind, validate_tools
 from pydantic import (
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     HttpUrl,
     PostgresDsn,
+    PrivateAttr,
     SecretStr,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -2687,9 +2692,150 @@ class SignedIdentityServer(BaseModel):
         return value
 
 
+class DoorSettings(BaseModel):
+    """A receiver's future tool declarations; they grant no execution authority."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    tools: tuple[tuple[str, ToolKind], ...]
+    cannot_undo: frozenset[str] = frozenset()
+
+    @field_validator("tools", mode="before")
+    @classmethod
+    def _declared_tools(cls, raw: object) -> tuple[tuple[str, ToolKind], ...]:
+        if type(raw) not in (list, tuple):
+            raise ValueError("invalid door tools")
+        pairs: list[tuple[str, ToolKind]] = []
+        for pair in cast("list[object] | tuple[object, ...]", raw):
+            if type(pair) not in (list, tuple):
+                raise ValueError("invalid door tools")
+            checked_pair = cast("list[object] | tuple[object, ...]", pair)
+            if len(checked_pair) != 2:
+                raise ValueError("invalid door tools")
+            name, kind = checked_pair
+            if type(name) is not str or type(kind) is not str:
+                raise ValueError("invalid door tools")
+            pairs.append((name, cast("ToolKind", kind)))
+        try:
+            return tuple(validate_tools(tuple(pairs)).items())
+        except ValueError:
+            raise ValueError("invalid door tools") from None
+
+    @field_validator("cannot_undo", mode="before")
+    @classmethod
+    def _declared_warnings(cls, raw: object, info: ValidationInfo) -> frozenset[str]:
+        if type(raw) not in (list, tuple, frozenset):
+            raise ValueError("invalid door cannot_undo")
+        names = cast("list[object] | tuple[object, ...] | frozenset[object]", raw)
+        if any(type(name) is not str for name in names):
+            raise ValueError("invalid door cannot_undo")
+        warnings = cast("list[str] | tuple[str, ...] | frozenset[str]", names)
+        declared = dict(cast("tuple[tuple[str, ToolKind], ...]", info.data.get("tools", ())))
+        if len(set(warnings)) != len(warnings) or any(
+            declared.get(name) not in ("write", "needs_a_person") for name in warnings
+        ):
+            raise ValueError("invalid door cannot_undo")
+        return frozenset(warnings)
+
+
+class DoorServer(SignedIdentityServer):
+    """A signed receiver reserved by name and excluded from ordinary selection."""
+
+    door: DoorSettings
+
+    @model_validator(mode="before")
+    @classmethod
+    def _raw_fields(cls, raw: object) -> object:
+        if not isinstance(raw, Mapping):
+            raise ValueError("invalid door registration")
+        fields = cast("Mapping[str, object]", raw)
+        for name in ("name", "url", "issuer", "audience"):
+            if name in fields and type(fields[name]) is not str:
+                raise ValueError("invalid door registration")
+        for name in ("channel_scoped", "requester_meta", "agent_chat_requester"):
+            if name in fields and type(fields[name]) is not bool:
+                raise ValueError("invalid door registration")
+        if "agents" in fields and (
+            type(fields["agents"]) not in (list, tuple)
+            or any(type(name) is not str for name in cast("list[object]", fields["agents"]))
+        ):
+            raise ValueError("invalid door registration")
+        return fields
+
+    @field_validator("workspaces", mode="before")
+    @classmethod
+    def _one_workspace(cls, raw: object) -> frozenset[str]:
+        if type(raw) not in (list, tuple, frozenset):
+            raise ValueError("invalid door workspace")
+        values = cast("list[object] | tuple[object, ...] | frozenset[object]", raw)
+        if len(values) != 1:
+            raise ValueError("invalid door workspace")
+        (workspace,) = values
+        if type(workspace) is not str or not re.fullmatch(
+            r"(?:discord|slack|teams):[^\s\x00-\x1f\x7f-\x9f]+", workspace
+        ):
+            raise ValueError("invalid door workspace")
+        return frozenset((workspace,))
+
+    @model_validator(mode="after")
+    def _reserved(self) -> DoorServer:
+        try:
+            parts = urlsplit(self.url)
+            port = parts.port
+            remote = httpx.URL(self.url)
+        except (ValueError, httpx.InvalidURL):
+            raise ValueError("invalid door URL") from None
+        valid_url = (
+            parts.scheme == "https"
+            and bool(parts.hostname and parts.path and remote.host)
+            and (port is None or 1 <= port <= 65535)
+            and parts.username is None
+            and parts.password is None
+            and not any(char in self.url for char in ("\\", "?", "#"))
+            and not any(
+                char.isspace() or ord(char) < 32 or 127 <= ord(char) <= 159 for char in self.url
+            )
+        )
+        if not valid_url:
+            raise ValueError("invalid door URL")
+        if is_daimon_server(self.name):
+            raise ValueError("invalid door name")
+        if self.auth != "signed" or not self.issuer.strip() or self.audience != self.name:
+            raise ValueError("invalid door audience")
+        if self.workspaces is None or len(self.workspaces) != 1:
+            raise ValueError("invalid door workspace")
+        if self.requester_meta or self.agent_chat_requester or self.wake_tools:
+            raise ValueError("invalid door registration")
+        return self
+
+
+def _identity_server_item(raw: object) -> object:
+    """Select door validation only when the decoded member is present."""
+    if not isinstance(raw, Mapping) or "door" not in raw:
+        return cast("object", raw)
+    try:
+        return DoorServer.model_validate(raw)
+    except ValidationError as exc:
+        issue = exc.errors(include_input=False)[0]
+        location = issue["loc"]
+        message = issue["msg"]
+        if location[:2] == ("door", "cannot_undo"):
+            category = "cannot_undo"
+        elif location[:1] == ("door",):
+            category = "registration" if raw["door"] is None else "tools"
+        elif location[:1] == ("workspaces",):
+            category = "workspace"
+        elif message.startswith("Value error, invalid door "):
+            category = message.removeprefix("Value error, invalid door ")
+        else:
+            category = "registration"
+        raise ValueError(f"invalid door {category}") from None
+
+
 class McpIdentitySettings(BaseModel):
     # The key is a secret: a validation error must not echo it.
     model_config = ConfigDict(hide_input_in_errors=True)
+    _door_entries: tuple[tuple[int, DoorServer], ...] = PrivateAttr(default=())
 
     signing_key: SecretStr | None = Field(
         default=None,
@@ -2701,7 +2847,9 @@ class McpIdentitySettings(BaseModel):
             "by any service that connects to those servers."
         ),
     )
-    servers: Annotated[list[SignedIdentityServer], NoDecode] = Field(
+    servers: Annotated[
+        list[Annotated[SignedIdentityServer, BeforeValidator(_identity_server_item)]], NoDecode
+    ] = Field(
         default_factory=list[SignedIdentityServer],
         description=(
             "Remote MCP servers that opt in to signed identity. A JSON array; each entry has "
@@ -2760,10 +2908,55 @@ class McpIdentitySettings(BaseModel):
         ),
     )
 
+    def model_post_init(self, _context: object) -> None:
+        """Keep the source positions while removing declarations from ordinary readers."""
+        all_servers = tuple(self.servers)
+        bearer_names = {server.name for server in all_servers if server.auth == "bearer"}
+        if not set(self.bearers) <= bearer_names:
+            raise ValueError(
+                "DAIMON_MCP_IDENTITY__BEARERS must name only servers whose auth is bearer"
+            )
+        self._door_entries = tuple(
+            (index, server)
+            for index, server in enumerate(all_servers)
+            if isinstance(server, DoorServer)
+        )
+        if self._door_entries:
+            self.servers = [server for server in all_servers if not isinstance(server, DoorServer)]
+
+    @property
+    def doors(self) -> tuple[DoorServer, ...]:
+        return tuple(server for _, server in self._door_entries)
+
+    @property
+    def door_names(self) -> frozenset[str]:
+        return frozenset(server.name for server in self.doors)
+
+    @property
+    def ordinary_servers(self) -> tuple[SignedIdentityServer, ...]:
+        """The validated ordinary entries, checked again after public list mutation."""
+        selected = tuple(self.servers)
+        if any(
+            not isinstance(cast("object", server), SignedIdentityServer)
+            or isinstance(server, DoorServer)
+            for server in selected
+        ):
+            raise ValueError("invalid identity server selection")
+        reserved = self.door_names
+        if reserved and (
+            any(
+                server.name in reserved or (server.auth == "signed" and server.audience in reserved)
+                for server in selected
+            )
+            or bool(set(self.bearers) & reserved)
+        ):
+            raise ValueError("invalid identity server selection")
+        return selected
+
     @property
     def unscoped_names(self) -> frozenset[str]:
         """Names of the servers that opted out of channel scoping."""
-        return frozenset(s.name for s in self.servers if not s.channel_scoped)
+        return frozenset(s.name for s in self.ordinary_servers if not s.channel_scoped)
 
     @field_validator("servers", "bearers", mode="before")
     @classmethod
@@ -2783,6 +2976,19 @@ class McpIdentitySettings(BaseModel):
     @field_validator("servers")
     @classmethod
     def _unique_names(cls, value: list[SignedIdentityServer]) -> list[SignedIdentityServer]:
+        doors = {server.name for server in value if isinstance(server, DoorServer)}
+        if doors:
+            seen: set[str] = set()
+            for index, server in enumerate(value):
+                if server.name in seen:
+                    raise ValueError(f"servers[{index}]: invalid door name")
+                seen.add(server.name)
+                if (
+                    not isinstance(server, DoorServer)
+                    and server.auth == "signed"
+                    and server.audience in doors
+                ):
+                    raise ValueError(f"servers[{index}]: invalid door audience")
         if len({server.name for server in value}) != len(value):
             raise ValueError("signed-identity server names must be unique")
         return value
@@ -2799,7 +3005,9 @@ class McpIdentitySettings(BaseModel):
     @model_validator(mode="after")
     def _bearers_match_servers(self) -> McpIdentitySettings:
         """A key is usable and names a bearer server; a signed server never has one."""
-        bearer_servers = {server.name for server in self.servers if server.auth == "bearer"}
+        bearer_servers = {
+            server.name for server in self.ordinary_servers if server.auth == "bearer"
+        }
         if not set(self.bearers) <= bearer_servers:
             raise ValueError(
                 "DAIMON_MCP_IDENTITY__BEARERS must name only servers whose auth is bearer"
@@ -2813,20 +3021,21 @@ class McpIdentitySettings(BaseModel):
     @property
     def names_requester(self) -> bool:
         """Whether any server is sent the requester's identity (`requester_meta`)."""
-        return any(server.requester_meta for server in self.servers)
+        return any(server.requester_meta for server in self.ordinary_servers)
 
     @property
     def names_agent_chat_requester(self) -> bool:
         """Whether any server is sent the person behind an agent-chat turn: stamped
         (`agent_chat_requester`) or signed (every signed server)."""
         return any(
-            server.agent_chat_requester or server.auth == "signed" for server in self.servers
+            server.agent_chat_requester or server.auth == "signed"
+            for server in self.ordinary_servers
         )
 
     @property
     def needs_signing_key(self) -> bool:
         """Whether any server is sent a signed identity, which needs `signing_key`."""
-        return any(server.auth == "signed" for server in self.servers)
+        return any(server.auth == "signed" for server in self.ordinary_servers)
 
 
 class AgentIdentitySettings(BaseModel):
@@ -3790,6 +3999,25 @@ class RetentionSettings(BaseModel):
 
 
 class Settings(BaseSettings):
+    def __setattr__(self, name: str, value: object) -> None:
+        if name == "mcp_identity" and self.__dict__:
+            previous = self.__dict__.get("mcp_identity")
+            previous_names = (
+                previous.door_names
+                if isinstance(previous, McpIdentitySettings)
+                else frozenset[str]()
+            )
+            if previous_names != (
+                value.door_names if isinstance(value, McpIdentitySettings) else frozenset()
+            ):
+                raise ValueError("door membership requires fresh settings")
+        super().__setattr__(name, value)
+
+    def __delattr__(self, name: str) -> None:
+        if name == "mcp_identity" and self.mcp_identity.door_names:
+            raise ValueError("door membership requires fresh settings")
+        super().__delattr__(name)
+
     compute: ComputeSettings = Field(default_factory=ComputeSettings)
     evals: EvalsSettings = Field(default_factory=EvalsSettings)
     long_jobs: LongJobsSettings = Field(default_factory=LongJobsSettings)

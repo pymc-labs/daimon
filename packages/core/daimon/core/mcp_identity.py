@@ -35,9 +35,11 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, same_ascii_mcp_url
 from daimon.core.stores.domain import ContinuationReason, TurnOriginRow
+from daimon.core.token_exchange import SUBJECT_TOKEN_TTL
 from daimon.core.turn_origin import origin_place
 
 if TYPE_CHECKING:
+    from daimon.core.config import McpIdentitySettings
     from daimon.core.fire.subject import RoutineFacts
     from daimon.core.signed_room import SignedRoom
     from daimon.core.stores.domain import WatchRow
@@ -723,34 +725,70 @@ def workflow_revision(
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def sign_identity(
-    claims: IdentityClaims,
-    *,
-    key: Ed25519PrivateKey,
-    now: datetime,
-    ttl: timedelta = TOKEN_TTL,
-    jti: str | None = None,
-) -> str:
-    """Compact JWS, header `{"alg":"EdDSA","typ":"JWT"}`, with a fresh `jti` unless one is given.
-
-    A server may accept each `jti` once, so every relayed request gets its own token: a
-    replayed one is refused there. That stops a replay, not a stale claim."""
-    payload: dict[str, str | int] = {
-        **claims.payload(now=now, ttl=ttl),
-        "jti": jti or uuid.uuid4().hex,
-    }
-    return pyjwt.encode(payload, key, algorithm="EdDSA", headers={"typ": "JWT"})
+class ReservedAudience(ValueError):
+    """The configured identity key cannot issue for this receiver name."""
 
 
 class IdentitySigner:
-    """Signs one token per relayed request (`sign_identity`); nothing is cached or reused."""
+    """Signs ordinary identity and exchange tokens for one validated identity."""
 
-    def __init__(self, key: Ed25519PrivateKey, *, ttl: timedelta = TOKEN_TTL) -> None:
-        self._key = key
+    def __init__(
+        self,
+        key: Ed25519PrivateKey,
+        *,
+        door_names: frozenset[str],
+        ttl: timedelta = TOKEN_TTL,
+    ) -> None:
+        def encode(payload: dict[str, str | int]) -> str:
+            if payload["aud"] in door_names:
+                raise ReservedAudience("reserved identity audience")
+            return pyjwt.encode(payload, key, algorithm="EdDSA", headers={"typ": "JWT"})
+
+        self._encode = encode
+        self._door_names = door_names
         self._ttl = ttl
 
-    def token(self, claims: IdentityClaims, *, now: datetime) -> str:
-        return sign_identity(claims, key=self._key, now=now, ttl=self._ttl)
+    @property
+    def door_names(self) -> frozenset[str]:
+        return self._door_names
+
+    def token(self, claims: IdentityClaims, *, now: datetime, jti: str | None = None) -> str:
+        payload: dict[str, str | int] = {
+            **claims.payload(now=now, ttl=self._ttl),
+            "jti": jti or uuid.uuid4().hex,
+        }
+        return self._encode(payload)
+
+    def subject_token(
+        self,
+        *,
+        issuer: str,
+        audience: str,
+        subject: str,
+        workspace: str,
+        now: datetime,
+        jti: str,
+    ) -> str:
+        issued = int(now.timestamp())
+        payload = {
+            "iss": issuer,
+            "aud": audience,
+            "iat": issued,
+            "exp": issued + int(SUBJECT_TOKEN_TTL.total_seconds()),
+            "jti": jti,
+            "sub": subject,
+            "ws": workspace,
+        }
+        return self._encode(payload)
+
+
+def identity_signer(identity: McpIdentitySettings) -> IdentitySigner | None:
+    """The sole issuing signer for a validated identity configuration."""
+    _ = identity.ordinary_servers
+    key = identity.signing_key
+    if key is None:
+        return None
+    return IdentitySigner(load_signing_key(key.get_secret_value()), door_names=identity.door_names)
 
 
 def matching_turn(

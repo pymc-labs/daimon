@@ -26,6 +26,8 @@ from daimon.adapters.mcp.tools.discord._credential_button import (
 from daimon.core.config import (
     AnthropicSettings,
     DatabaseSettings,
+    DoorServer,
+    McpIdentitySettings,
     McpOAuthClientSettings,
     McpOAuthSettings,
     McpSettings,
@@ -100,12 +102,16 @@ _CONFIGURED_CLIENT = McpOAuthClientSettings(
 )
 
 
-def _settings(clients: list[McpOAuthClientSettings] | None = None) -> Settings:
+def _settings(
+    clients: list[McpOAuthClientSettings] | None = None,
+    identity: McpIdentitySettings | None = None,
+) -> Settings:
     return Settings(
         database=DatabaseSettings(url=PostgresDsn("postgresql+asyncpg://u:p@h/d")),
         anthropic=AnthropicSettings(api_key=SecretStr("sk-test")),
         mcp=McpSettings(jwt_secret=SecretStr("x" * 32), public_url=HttpUrl(f"{_ROOT}/mcp")),
         mcp_oauth=McpOAuthSettings(clients=clients or []),
+        mcp_identity=identity or McpIdentitySettings(),
     )
 
 
@@ -258,7 +264,11 @@ def _fake_ma(
 
 
 async def _seed_flow(
-    session: AsyncSession, *, admin: bool = False, with_origin: bool = False
+    session: AsyncSession,
+    *,
+    admin: bool = False,
+    with_origin: bool = False,
+    target: str = "notion",
 ) -> tuple[McpOAuthFlowRow, uuid.UUID]:
     tenant = await make_tenant(session)
     account = await make_account(session, tenant=tenant)
@@ -275,7 +285,7 @@ async def _seed_flow(
         tenant_id=tenant.id,
         agent_id=agent_id,
         account_id=account.id,
-        target="notion",
+        target=target,
         mcp_server_url=_MCP_URL,
         requester_platform_user_id="requester-1",
         channel_id="thread-1" if with_origin else "chan-1",
@@ -313,11 +323,12 @@ def _app(
     now: datetime = _NOW,
     deployment_default: DeploymentDefault | None = None,
     clients: list[McpOAuthClientSettings] | None = None,
+    identity: McpIdentitySettings | None = None,
 ) -> Starlette:
     runtime = McpRuntime(
         session_factory=sessionmaker,
         client=anthropic,
-        settings=_settings(clients),
+        settings=_settings(clients, identity),
         deployment_default=deployment_default or DeploymentDefault(),
         fernet=make_fernet(),
     )
@@ -360,6 +371,47 @@ async def test_start_registers_a_client_and_redirects_to_the_authorization_serve
     async with db_session_factory() as session:
         saved = await flows_store.get_flow(session, state=flow.state)
     assert saved is not None and saved.client_id == "cid1", "the registered client is on the row"
+
+
+async def test_reserved_flow_stops_start_and_rolls_back_callback_consumption(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    flow, tenant_id = await _seed_flow(db_session, target="orchard-ledger")
+    await db_session.commit()
+    anthropic, created, updates = _fake_ma(
+        tenant_id, account_id=flow.account_id, agent_id=flow.agent_id
+    )
+    door = DoorServer(
+        name="orchard-ledger",
+        url="https://orchard.example/mcp",
+        issuer="daimon",
+        audience="orchard-ledger",
+        workspaces=["discord:1"],
+        door={"tools": []},
+    )
+
+    def forbidden_request(_request: httpx.Request) -> httpx.Response:
+        raise AssertionError("the reserved flow contacted its server")
+
+    app = _app(
+        db_session_factory,
+        anthropic=anthropic,
+        transport=httpx.MockTransport(forbidden_request),
+        identity=McpIdentitySettings(servers=[door]),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        start = await client.get(f"/oauth/mcp/start?state={flow.state}")
+        callback = await client.get(f"/oauth/mcp/callback?state={flow.state}&code=synthetic")
+    assert start.status_code == callback.status_code == 422
+    assert "This connection isn’t ready yet. Nothing was changed." in start.text
+    assert "This connection isn’t ready yet. Nothing was changed." in callback.text
+    async with db_session_factory() as session:
+        saved = await flows_store.get_flow(session, state=flow.state)
+    assert saved is not None and saved.used_at is None
+    assert created == [] and updates == []
+    assert await _grants(db_session_factory, flow) == ()
 
 
 async def test_start_answers_an_unknown_or_spent_state_with_the_expired_page(

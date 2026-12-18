@@ -130,7 +130,9 @@ async def _apply(
         return agents(request)
 
     client = build_fake_anthropic(handler)
-    return await apply_defaults(factory, client, root, dry_run=dry_run, run_preflight=False)
+    return await apply_defaults(
+        factory, client, root, dry_run=dry_run, run_preflight=False, door_names=frozenset()
+    )
 
 
 async def test_apply_when_fresh_tenant_then_creates_default_without_rename(
@@ -321,7 +323,7 @@ async def test_apply_when_selfhosted_rename_unsafe_then_defers_and_moves_nothing
         db_session,
         "SELECT name FROM selfhosted_agents WHERE tenant_id = :t AND archived_at IS NULL ORDER BY 1",
     )
-    assert records == sorted(names), "both self-hosted records keep their names"
+    assert sorted(records) == sorted(names), "both self-hosted records keep their names"
 
 
 async def test_rename_when_nothing_pending_then_returns_without_taking_the_lock(

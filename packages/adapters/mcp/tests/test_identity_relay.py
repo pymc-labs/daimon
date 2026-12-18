@@ -42,7 +42,7 @@ from daimon.adapters.mcp.identity_relay import (
 )
 from daimon.adapters.mcp.tools import _session_gate
 from daimon.core.agent_chat_requester import EarlierTurn, record_driver
-from daimon.core.config import McpIdentitySettings, SignedIdentityServer
+from daimon.core.config import DoorServer, McpIdentitySettings, SignedIdentityServer
 from daimon.core.continuity.continuation import ContinuationRequest
 from daimon.core.evals.world.dispatch import FakeWorld
 from daimon.core.ma_identity import derive_agent_uuid
@@ -51,7 +51,9 @@ from daimon.core.mcp_identity import (
     IdentitySigner,
     RelayBinding,
     SigningKey,
+    encode_seed,
     generate_signing_key,
+    identity_signer,
 )
 from daimon.core.mcp_oauth.discovery import read_mcp_catalogue
 from daimon.core.mcp_vault import chat_mcp_credential, relay_read_token
@@ -115,6 +117,22 @@ def test_known_servers_selects_configured_entries_in_order() -> None:
     for server in identity.servers:
         assert selected[server.name] is server, "select the configured entry itself"
     assert known_servers(McpIdentitySettings()) == {}, "empty settings select no servers"
+
+
+def test_known_servers_keeps_a_typed_door_without_an_ordinary_client() -> None:
+    door = DoorServer(
+        name="orchard-ledger",
+        url="https://orchard.example/mcp",
+        issuer="daimon",
+        audience="orchard-ledger",
+        workspaces=["discord:1"],
+        agents=["Orchard"],
+        door={"tools": []},
+    )
+    identity = McpIdentitySettings(servers=[SERVER, door])
+    assert identity.ordinary_servers == (SERVER,)
+    assert known_servers(identity) == {"tools": SERVER, "orchard-ledger": door}
+    assert known_servers(identity)["orchard-ledger"] is door
 
 
 def _public_ca() -> tuple[str, bytes]:
@@ -356,11 +374,21 @@ def _relay(
     app_out: list[Starlette] | None = None,
     jwt_secret: bytes = SECRET,
     expected_wire: list[dict[str, object]] | None = None,
+    identity: McpIdentitySettings | None = None,
 ) -> httpx.AsyncClient:
     """The relay route for `server`, and for the `beside` entries of the same deployment.
     The relay reads through `sessions` (the token check through `factory`) and signs with
     `signer`, else with `key`."""
-    servers = {listed.name: listed for listed in (server, *beside)}
+    servers = (
+        known_servers(identity)
+        if identity is not None
+        else {listed.name: listed for listed in (server, *beside)}
+    )
+    client_names = (
+        {entry.name for entry in identity.ordinary_servers}
+        if identity is not None
+        else set(servers)
+    )
     app = Starlette()
     if app_out is not None:
         app_out.append(app)
@@ -370,7 +398,12 @@ def _relay(
             servers=servers,
             auth=DaimonJWTVerifier(secret=jwt_secret, sessionmaker=factory),
             sessionmaker=sessions or factory,
-            tokens=signer or (IdentitySigner(key) if key is not None else None),
+            tokens=(
+                identity_signer(identity)
+                if identity is not None
+                else signer
+                or (IdentitySigner(key, door_names=frozenset()) if key is not None else None)
+            ),
             bearers=bearers,
             anthropic=anthropic,
             clients={
@@ -381,7 +414,7 @@ def _relay(
                         else httpx.MockTransport(upstream.handle)
                     )
                 )
-                for name in servers
+                for name in client_names
             },
             clock=clock,
             turn_wait=turn_wait,
@@ -502,13 +535,35 @@ async def _call(client: httpx.AsyncClient, token: str) -> httpx.Response:
     return await client.post("/mcp-identity/tools", headers={"authorization": f"Bearer {token}"})
 
 
+@pytest.mark.parametrize("mixed", [False, True])
 async def test_person_turn_is_signed_and_forwarded(
     db_session_factory: async_sessionmaker[AsyncSession],
+    mixed: bool,
 ) -> None:
     person = await _person(db_session_factory)
     token, _ = await _chat_session(db_session_factory, person, "thread-1")
     upstream, key = _Upstream(), generate_signing_key()
-    async with _relay(db_session_factory, upstream, key) as client:
+    if mixed:
+        identity = McpIdentitySettings.model_validate(
+            {
+                "signing_key": encode_seed(key),
+                "servers": [
+                    SERVER.model_dump(),
+                    {
+                        "name": "orchard-ledger",
+                        "url": "https://orchard.example/mcp",
+                        "issuer": "daimon",
+                        "audience": "orchard-ledger",
+                        "workspaces": ["discord:1"],
+                        "door": {"tools": []},
+                    },
+                ],
+            }
+        )
+        assert tuple(server.name for server in identity.ordinary_servers) == ("tools",)
+    async with _relay(
+        db_session_factory, upstream, key, identity=identity if mixed else None
+    ) as client:
         response = await client.post(
             "/mcp-identity/tools",
             content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
@@ -531,6 +586,22 @@ async def test_person_turn_is_signed_and_forwarded(
     assert claims["agent_name"] == "Helper", "the name the turn answered under"
     assert claims["iss"] == "daimon-test", "the configured issuer"
     assert token not in json.dumps(dict(sent.headers)), "Daimon's own credential stays here"
+
+
+async def test_reserved_audience_on_an_ordinary_relay_refuses_before_upstream(
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    person = await _person(db_session_factory)
+    token, _ = await _chat_session(db_session_factory, person, "thread-1")
+    upstream, key = _Upstream(), generate_signing_key()
+    forged = SERVER.model_copy(update={"audience": "orchard-ledger"})
+    signer = IdentitySigner(key, door_names=frozenset({"orchard-ledger"}))
+    async with _relay(db_session_factory, upstream, key, server=forged, signer=signer) as client:
+        response = await client.post(
+            "/mcp-identity/tools", headers={"authorization": f"Bearer {token}"}
+        )
+    assert (response.status_code, response.content) == (503, b"")
+    assert upstream.requests == []
 
 
 async def test_two_live_turns_each_get_their_own_message_and_each_call_its_own_jti(
@@ -2229,7 +2300,7 @@ async def test_a_new_agent_chats_first_listing_waits_for_its_driver(
                 server,
                 turn_wait=wait,
                 clock=lambda: fixed_now,
-                signer=PinnedSigner(key),
+                signer=PinnedSigner(key, door_names=frozenset()),
                 expected_wire=[expected[grant]] if signed_in is not None else [],
             ) as client:
                 listing = asyncio.create_task(_post(client, token, _LIST))

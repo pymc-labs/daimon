@@ -153,7 +153,12 @@ async def start_mcp_oauth_from_click(
     now = datetime.now(UTC)
     try:
         consumed, flow = await begin_oauth_submit(
-            runtime.sessionmaker, row=row, agent=agent, app_root_url=app_root_url, now=now
+            runtime.sessionmaker,
+            row=row,
+            agent=agent,
+            app_root_url=app_root_url,
+            now=now,
+            door_names=runtime.settings.mcp_identity.door_names,
         )
     except FormPinRefused as refused:
         await post_ephemeral(

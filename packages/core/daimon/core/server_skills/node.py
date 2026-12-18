@@ -107,7 +107,7 @@ def skills_node_of(settings: Settings) -> SkillsNode | None:
     server = next(
         (
             s
-            for s in settings.mcp_identity.servers
+            for s in settings.mcp_identity.ordinary_servers
             if s.name == config.identity_server and s.auth == "signed"
         ),
         None,

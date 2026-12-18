@@ -229,7 +229,12 @@ async def test_sessions_create_resolves_system_default_after_apply(
     # Step 1: run `defaults apply` against a fake MA; seeds MA agents/environments.
     apply_client = make_stub_anthropic(_apply_router().dispatch)
     report = await apply_defaults(
-        db_session_factory, apply_client, tmp_path, dry_run=False, run_preflight=False
+        db_session_factory,
+        apply_client,
+        tmp_path,
+        dry_run=False,
+        run_preflight=False,
+        door_names=frozenset(),
     )
     assert [o.action for o in report.agents], report.agents
     assert [o.action for o in report.environments], report.environments
@@ -284,7 +289,12 @@ async def test_sessions_create_resolves_via_resolver_after_archive(
 
     apply_client = make_stub_anthropic(_apply_router().dispatch)
     await apply_defaults(
-        db_session_factory, apply_client, tmp_path, dry_run=False, run_preflight=False
+        db_session_factory,
+        apply_client,
+        tmp_path,
+        dry_run=False,
+        run_preflight=False,
+        door_names=frozenset(),
     )
 
     async with db_session_factory() as s:

@@ -1599,6 +1599,7 @@ dependencies = [
     { name = "cel-python" },
     { name = "croniter" },
     { name = "cryptography" },
+    { name = "daimon-door" },
     { name = "daimon-mux", extra = ["anthropic"] },
     { name = "google-auth" },
     { name = "httpx" },
@@ -1639,6 +1640,7 @@ requires-dist = [
     { name = "cel-python", specifier = ">=0.5,<0.6" },
     { name = "croniter", specifier = ">=6.0,<7" },
     { name = "cryptography", specifier = ">=43" },
+    { name = "daimon-door", editable = "packages/door" },
     { name = "daimon-mux", extras = ["anthropic"], editable = "packages/mux" },
     { name = "google-auth", specifier = ">=2,<3" },
     { name = "graphql-core", marker = "extra == 'evals'", specifier = ">=3.2,<4" },
@@ -1665,7 +1667,7 @@ provides-extras = ["evals"]
 
 [[package]]
 name = "daimon-door"
-version = "0.5.0"
+version = "0.6.0"
 source = { editable = "packages/door" }
 dependencies = [
     { name = "pyjwt", extra = ["crypto"] },
