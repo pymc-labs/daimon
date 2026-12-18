@@ -171,7 +171,7 @@ async def test_personal_report_scans_memory_kept_by_self_hosted_turns(
     store = await selfhosted_store(
         db_session_factory,
         tenant_id=tenant_id,
-        agent_id=uuid.uuid4(),
+        agent_id=uuid.UUID(int=1),  # fixed: a random id could hold "77"
         scope=SHARED_SCOPE,
         create=True,
     )
