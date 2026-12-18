@@ -21,10 +21,10 @@ import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.tools import agents as agents_module
 from daimon.adapters.mcp.tools.agents import (
     _create_agent_impl,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.core import agent_editing
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
@@ -201,7 +201,7 @@ async def test_create_agent_impl_writes_a_selfhosted_agents_synced_skills_as_its
     async def created(*_args: object, **_kwargs: object) -> str:
         return record.ref.id
 
-    monkeypatch.setattr(agents_module.agent_editing, "create_agent", created)
+    monkeypatch.setattr(agent_editing, "create_agent", created)
     settings = MagicMock()  # type: ignore[var-annotated]
     settings.mcp.public_url = None
     settings.github.max_tarball_decompressed_bytes = 200 * 1024 * 1024
