@@ -547,9 +547,11 @@ async def remove(deps: Deps, actor: Actor, connection_id: uuid.UUID) -> Outcome:
                 await store.delete_connection(
                     session, tenant_id=conn.tenant_id, connection_id=conn.id
                 )
-                return Done(
-                    f"{conn.name} is removed.", notice=agents.KEY_COPIES_LEFT if leftovers else ""
-                )
+        if not held:
+            leftovers |= await _taken_again(deps, conn, taken)
+            return Done(
+                f"{conn.name} is removed.", notice=agents.KEY_COPIES_LEFT if leftovers else ""
+            )
         for agent_id in held:
             try:
                 leftovers |= not await agents.detach(deps, conn, agent_id)
@@ -560,6 +562,22 @@ async def remove(deps: Deps, actor: Actor, connection_id: uuid.UUID) -> Outcome:
                 return Refused(_AGENTS_KEPT)
             taken.add(agent_id)
     return Refused(_AGENTS_KEPT)
+
+
+async def _taken_again(deps: Deps, conn: ConnectionRow, taken: set[str]) -> bool:
+    """A give that was attaching while its agent was cleaned can end after the cleaning and
+    before the removal, and keep the server. Clean each agent once more, now that a give finds
+    the connection gone. True when something may be left on an agent."""
+    left = False
+    for agent_id in sorted(taken):
+        try:
+            left |= not await agents.detach(deps, conn, agent_id)
+        except Exception as err:  # boundary: the connection is removed already
+            log.warning(
+                "connection.remove_recheck_failed", agent_id=agent_id, error=type(err).__name__
+            )
+            left = True
+    return left
 
 
 async def _agent_refusal(

@@ -332,6 +332,26 @@ async def test_remove_takes_an_agent_given_the_connection_while_it_ran(
     assert isinstance(await agents.give(world.deps, world.member, conn.id, late.id), Refused)
 
 
+async def test_remove_cleans_an_agent_whose_give_ended_after_it_was_cleaned(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conn = await _add(world, world.member)
+    assert isinstance(await agents.give(world.deps, world.member, conn.id, AGENT_ID), Done)
+    late = iter([list(world.state.agents[AGENT_ID]["mcp_servers"])])
+    detach = agents.detach
+
+    async def detach_then_a_late_attach(deps: Deps, row: ConnectionRow, agent_id: str) -> bool:
+        clean = await detach(deps, row, agent_id)
+        for servers in late:  # once: a give that was attaching ends now
+            world.state.agents[agent_id]["mcp_servers"] = servers
+        return clean
+
+    monkeypatch.setattr(agents, "detach", detach_then_a_late_attach)
+
+    assert isinstance(await requests.remove(world.deps, world.member, conn.id), Done)
+    assert world.state.agents[AGENT_ID]["mcp_servers"] == []
+
+
 async def test_remove_takes_the_connection_from_agents_and_deletes_sign_ins(
     world: World,
 ) -> None:
