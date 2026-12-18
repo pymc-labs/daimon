@@ -78,11 +78,12 @@ and in an OpenAI sandbox that can't reach Daimon. If the command fails, the agen
 the skill's text and loads its other files one at a time. Binary files and files over
 200,000 bytes load only through the command.
 
-Claude agents load every kind. Gemini and OpenAI agents load channel skills, and their
-other skills stay attached. A conversation that can't load skills runs Dynamic as On: a
-routine, a workflow step, a shared thread or a self-hosted agent. So does a pinned Gemini
-or OpenAI agent, or one on a channel's own deployment. An agent whose Daimon tools are
-picked one by one, or ruled out, runs it as On too.
+Claude agents load every kind. Gemini and OpenAI agents load their own and channel skills;
+platform skills are Claude's only, and a capability's Dynamic runs as On. A conversation
+that can't load skills runs Dynamic as On: a routine, a workflow step, a shared thread or
+a self-hosted agent. So does a pinned Gemini or OpenAI agent, or one on a channel's own
+deployment, where Off also leaves the agent's own skills in place. An agent whose Daimon
+tools are picked one by one, or ruled out, runs it as On too.
 
 A conversation attaches at most 50 skills. Dynamic ones take no slot, so a channel whose
 conversations load them can add up to 200. A conversation that can't load skills attaches
