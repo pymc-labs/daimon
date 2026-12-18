@@ -365,6 +365,32 @@ async def test_the_reply_limit_counts_each_requests_infrastructure():
     assert not await tokens_only.exceeded(read), "0.81 cents of tokens alone does not"
 
 
+async def test_the_reply_limit_holds_a_started_request_at_the_dearest_measured_quietly():
+    """Requests running side by side, not yet measured, count at the dearest measured one,
+    so the reply stops before they all land; they are no miss to warn about."""
+    from daimon.core.turn.host_spend_cap import SpendGuard
+    from structlog.testing import capture_logs
+
+    async def notify() -> None: ...
+
+    # One measured request bills 0.27 cents; two started ones are held at as much: 0.81.
+    started = observation(completeness="unknown", input_tokens=None, output_tokens=None,
+                          input_cached_tokens=None, output_reasoning_tokens=None)  # fmt: skip
+    usage = [observation(), *(started.model_copy(update={"id": f"s-{n}"}) for n in range(2))]
+
+    async def read():
+        return usage
+
+    price = TARIFF.price(NOW.date())
+    with capture_logs() as logs:
+        guard = SpendGuard(limit_cents=1, price=price, notify=notify, provider="selfhosted")
+        assert not await guard.exceeded(read), "0.81 cents is under 1 cent"
+        usage.append(started.model_copy(update={"id": "s-2"}))
+        guard = SpendGuard(limit_cents=1, price=price, notify=notify, provider="selfhosted")
+        assert await guard.exceeded(read), "a third started request reaches 1.08 cents"
+    assert not [log for log in logs if log["event"] == "turn.host_spend_cap_missed"]
+
+
 async def test_the_reply_limit_counts_an_unlisted_cache_write_as_its_bill_does():
     """A cache write the tariff lists no rate for counts as input, as it is billed."""
     from daimon.core.turn.host_spend_cap import SpendGuard

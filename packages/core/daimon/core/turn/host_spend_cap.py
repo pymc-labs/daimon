@@ -109,8 +109,10 @@ class SpendGuard:
     """Says when a turn's priced usage passes `limit_cents`, asking the meter at most every
     `interval_s`. A meter that cannot be read keeps the last known total and warns; it
     never ends a turn on its own. A request that cannot be priced keeps its last known
-    cost (none at first) and warns, while the others count on. `infrastructure_usd` is
-    counted once per request, as it is billed."""
+    cost (none at first) and warns, while the others count on. A request started but not
+    yet measured, or stopped before it was, is held at the dearest one measured so far,
+    without a warning, so requests running side by side stop the turn before they all
+    land. `infrastructure_usd` is counted once per request, as it is billed."""
 
     def __init__(
         self,
@@ -130,7 +132,7 @@ class SpendGuard:
         self._infrastructure = infrastructure_usd
         self._clock, self._interval = clock, interval_s
         self._next = float("-inf")
-        self._spent, self._misses = Decimal(0), 0
+        self._spent, self._held, self._misses = Decimal(0), Decimal(0), 0
         self._counted: dict[str, Decimal] = {}
 
     async def exceeded(self, read: Callable[[], Awaitable[Iterable[UsageObservation]]]) -> bool:
@@ -138,8 +140,11 @@ class SpendGuard:
         if now < self._next:
             return False
         self._next = now + self._interval
-        unpriced = 0
+        unpriced, started = 0, 0
         for key, each in _latest(await read()).items():
+            if each.completeness == "unknown":
+                started += key not in self._counted
+                continue
             try:
                 cents = _cents(each, self._price, self._provider, self._infrastructure)
             except (ValueError, ArithmeticError):
@@ -149,10 +154,11 @@ class SpendGuard:
             else:
                 self._counted[key] = max(self._counted.get(key, Decimal(0)), cents)
         self._spent = max(self._spent, sum(self._counted.values(), Decimal(0)))
+        self._held = started * max(self._counted.values(), default=Decimal(0))
         if unpriced:
             return self._missed("unpriced")
         self._misses = 0
-        return self._spent > self._limit
+        return self._spent + self._held > self._limit
 
     def unread(self, error: Exception) -> bool:
         """The meter could not be read: keep the last known total."""
@@ -166,7 +172,7 @@ class SpendGuard:
             misses=self._misses,
             spent_cents=str(self._spent),
         )
-        return self._spent > self._limit
+        return self._spent + self._held > self._limit
 
 
 def spend_cap_notifier(request: ProviderPreparationRequest) -> Callable[[], Awaitable[None]]:
