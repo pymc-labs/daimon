@@ -2484,7 +2484,7 @@ def runtime_row(
 def template_reaches_loader(
     revision: ConfigRevision,
     place: RuntimePlace,
-    defaults: Callable[[], list[dict[str, JsonValue]]],
+    openai_project: str | None,
     *,
     key_checked: bool = True,
 ) -> bool:
@@ -2495,14 +2495,22 @@ def template_reaches_loader(
     (`SourceCapabilities.skills`), so none can be left off. A channel's pin or own
     deployment runs the row's fixed agent, with no Daimon tools under a caller's
     credential (`load_gemini_deployment`, `OpenAIDeployment`). A row its plan type refuses
-    refuses the turn itself (`select_runtime_manifest`)."""
+    refuses the turn itself (`select_runtime_manifest`). The code defaults are read as a
+    capture reads them (`capture_template_rows`), before the tenant's OpenAI environment is
+    known, so a capture, its turn and a skill add decide alike."""
+    from daimon.core.turn.runtime_defaults import capture_template_rows
     from daimon.core.turn.runtimes import hosted_backend
 
     backend = hosted_backend(revision.profile)
     if place.source is None or backend is None or not backend.reaches_loader:
         return False
     try:
-        row = runtime_row(revision, place, defaults, key_checked=key_checked)
+        row = runtime_row(
+            revision,
+            place,
+            lambda: capture_template_rows(place.tenant_id, openai_project=openai_project),
+            key_checked=key_checked,
+        )
     except AdmissionDenied:
         return False
     return row.get("root_materialization") is True and row.get("template_capabilities") == "mcp"

@@ -712,7 +712,6 @@ def session_channel_skills(request: ProviderPreparationRequest) -> ChannelSkills
     carries the agent's skills per conversation; elsewhere they are the provider agent's, On."""
     from daimon.core.channel_skills import fit_attached
     from daimon.core.skill_loading import session_identity
-    from daimon.core.turn.runtime_defaults import default_rows
     from daimon.core.turn.runtime_manifest import RuntimePlace, template_reaches_loader
 
     admission = request.admission
@@ -723,9 +722,7 @@ def session_channel_skills(request: ProviderPreparationRequest) -> ChannelSkills
     if identity.loads_skills or not identity.on("agent_skills"):
         revision = admission.backend_revision
         template = revision is not None and template_reaches_loader(
-            revision,
-            RuntimePlace.of(request),
-            lambda: default_rows(request.scope.tenant_id, request),
+            revision, RuntimePlace.of(request), request.deps.openai_project
         )
         identity = replace(identity, loads_skills=identity.loads_skills and template)
         if not template:

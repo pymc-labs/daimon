@@ -295,23 +295,30 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
             skills_left_out=(),
             platform_skill_ids=frozenset[str](),
         )
-        request = SimpleNamespace(
-            admission=admission,
-            deps=SimpleNamespace(mcp=_MCP, openai_project=None),
-            scope=SimpleNamespace(tenant_id=str(tenant), account_id=str(_ACCOUNT)),
-            tenant_id=tenant,
-            openai_environment_id="env_1",
-            reuse_existing=True,
-            transfer=None,
-        )
-        found = session_channel_skills(cast(Any, request))
-        return found.attached, found.loadable, found.identity.own_skills(admission.agent.skills)
+
+        def at(environment: str | None) -> tuple[object, ...]:
+            request = SimpleNamespace(
+                admission=admission,
+                deps=SimpleNamespace(mcp=_MCP, openai_project=None),
+                scope=SimpleNamespace(tenant_id=str(tenant), account_id=str(_ACCOUNT)),
+                tenant_id=tenant,
+                openai_environment_id=environment,
+                reuse_existing=True,
+                transfer=None,
+            )
+            found = session_channel_skills(cast(Any, request))
+            return found.attached, found.loadable, found.identity.own_skills(admission.agent.skills)
+
+        # A capture runs before the tenant's OpenAI environment is known; its turn knows it.
+        assert at(None) == at("env_1"), "the capture and its turn split alike"
+        return at("env_1")
 
     def agents(origin: str) -> tuple[object, ...]:
         """The agent's own skills at Dynamic, then Off."""
         return split(origin, "agent_skills", DYNAMIC), split(origin, "agent_skills", "off")
 
-    on, out = ((_CHANNEL,), (), None), ((_CHANNEL,), (), [])
+    on: tuple[object, ...] = ((_CHANNEL,), (), None)
+    out: tuple[object, ...] = ((_CHANNEL,), (), [])
     assert split("agent") == ((), (_CHANNEL,), None), "a template copy loads"
     assert agents("agent") == (((_CHANNEL,), (own,), []), out), "and leaves the agent's"
     assert split("channel") == on, "a channel's own deployment: On"
