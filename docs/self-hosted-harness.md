@@ -159,23 +159,24 @@ These variables of the `harness` service tune it; set one in
 
 ## Know the limits
 
-- **Models.** Whoever may change an agent's model, a conversation's or a
-  channel pin can pick any model the workspace offers, with no operator grant.
-  With none named, the setup's default is used. A channel pin outranks the
-  agent's.
+- **Models.** Anyone who may change a model can pick any model the workspace
+  offers, with no operator grant.
+  The setup's default fills in; a channel pin outranks the agent's.
 - **Where it applies.** A shared thread is one session for everyone, without
-  each person's own sign-ins. `ask` rules and publishing confirmations pause
-  for Daimon's Approve card.
-- **Spend limit.** Each reply and side call is checked against the balance
-  and limits before it runs. A reply stops once its bill before markup,
-  infrastructure included, passes the setup's reply limit, checked every few
-  seconds. The setup's tool-call and time limits also bound it. A
-  [long job](long-jobs.md) stops once its bill passes its own limit.
-- **Billing.** A request is billed what the gateway reports, plus the
-  infrastructure cost; a free model bills only that cost. A report above ten
-  times the model's price waits in `daimon usage pending`. A stopped request is billed what OpenRouter
-  reports later; elsewhere it stays unknown. [Billing](billing.md#what-is-metered)
-  has the rest.
+  personal sign-ins. `ask` rules and publishing confirmations pause for
+  Daimon's Approve card.
+- **Spend limit.** Each reply and side call checks the balance and limits
+  first. A reply stops once its bill before markup, infrastructure included,
+  passes the setup's reply limit, or at its tool-call or time limit. A [long job](long-jobs.md) stops at its own limit.
+  A team's turns on one model stop for the day at
+  [`DAIMON_BILLING__SELFHOSTED_DAILY_MODEL_CAP_USD`](configuration.md#daimon_billing__selfhosted_daily_model_cap_usd),
+  and all teams' at
+  [`DAIMON_PROVIDER_DAILY_CEILING_USD__SELFHOSTED`](configuration.md#daimon_provider_daily_ceiling_usd__selfhosted).
+- **Billing.** A request bills the gateway's reported cost plus
+  infrastructure; a free model bills only infrastructure. A report above ten
+  times the model's price waits in `daimon usage pending`. A stopped request
+  bills what OpenRouter reports later; elsewhere it stays unknown.
+  [Billing](billing.md#what-is-metered) has the rest.
 - **Commands.** A command runs for 300 seconds at most, unless its turn sets
   another limit, and never past the turn's deadline. Its CPU limit never stops it sooner. When the call ends,
   every process it started is killed, background ones included.
@@ -197,10 +198,10 @@ These variables of the `harness` service tune it; set one in
   environment, account scope or archived agent needs a new session.
 - **Files.** Files a person attaches, and the files of a conversation that moves
   here, are saved in `~/uploads`: up to 20 files, 10 MB each and 50 MB in all per
-  message. A larger one stays a download link. The agent's saved keys arrive as
+  message; a larger one stays a link. The agent's saved keys arrive as
   `~/.daimon/.env`, unless the `provider_keys_file` feature is off. Files the agent saves in its
   `outputs` folder are attached to its reply, then removed from the harness. A file
-  over 32 MB stays on the harness, and the reply says it was too large to attach.
+  over 32 MB stays on the harness, and the reply says so.
 
 The pool adds these limits:
 

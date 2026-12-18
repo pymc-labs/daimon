@@ -114,6 +114,17 @@ async def prepare_selfhosted_turn(
             settings=request.deps.settings,
             now=request.now(),
         )
+    from daimon.core.selfhosted_usage import SelfhostedTariff
+    from daimon.core.turn.daily_model_cap import check_daily_model_cap
+
+    # No harness call yet: the daily model cap and the deployment's ceiling refuse plainly.
+    await check_daily_model_cap(
+        request,
+        provider="selfhosted",
+        model=turn.model.id,
+        price=SelfhostedTariff.offered(turn.model, turn.setup).price(request.now().date()),
+        cap=request.deps.selfhosted_daily_model_cap_usd,
+    )
     return replace(request, selfhosted=turn)
 
 

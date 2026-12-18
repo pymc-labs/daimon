@@ -1915,6 +1915,15 @@ class ProviderDailyCeilingSettings(BaseModel):
             "UTC. 0 allows no Gemini turns."
         ),
     )
+    selfhosted: Decimal = Field(
+        default=Decimal("200"),
+        ge=0,
+        description=(
+            "Most all teams together may spend each UTC day on self-hosted models, in "
+            "provider USD as each request settled. Once reached, self-hosted turns are "
+            "refused until midnight UTC. 0 allows no self-hosted turns."
+        ),
+    )
 
 
 class BillingSettings(BaseModel):
@@ -1964,6 +1973,16 @@ class BillingSettings(BaseModel):
             "the guard. Checked as each turn starts, never mid-turn; a model "
             "with no current tariff is refused. It resets at midnight UTC. 0 allows no "
             "OpenAI turns."
+        ),
+    )
+    selfhosted_daily_model_cap_usd: Decimal = Field(
+        default=Decimal("20"),
+        ge=0,
+        description=(
+            "Most a team may spend each UTC day on any one self-hosted model, in "
+            "provider USD at its listed price, counted across every agent turn. Checked as "
+            "each turn starts, never mid-turn. It resets at midnight UTC. 0 allows no "
+            "self-hosted turns."
         ),
     )
 

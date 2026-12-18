@@ -32,3 +32,18 @@ def test_every_profile_has_a_per_turn_cap_or_a_named_reason(profile_id: str) -> 
         assert "SpendGuard(" in source
         return
     assert profile.provider in _DAILY_CAP_ONLY
+
+
+@pytest.mark.parametrize("profile_id", sorted(PROFILES))
+def test_every_profile_without_a_native_limit_has_a_daily_model_cap_and_ceiling(
+    profile_id: str,
+) -> None:
+    """Each such provider has its own daily cap per tenant and model, and the deployment's
+    daily ceiling; `packages/core/tests/test_daily_model_cap.py` drives each check."""
+    from daimon.core.config import BillingSettings, ProviderDailyCeilingSettings
+
+    profile = PROFILES[profile_id]
+    if profile.support_for("session_spend_control") == "native":
+        return
+    assert f"{profile.provider}_daily_model_cap_usd" in BillingSettings.model_fields
+    assert profile.provider in ProviderDailyCeilingSettings.model_fields

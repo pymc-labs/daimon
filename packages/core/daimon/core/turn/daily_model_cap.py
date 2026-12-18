@@ -1,4 +1,4 @@
-"""The daily spend cap per tenant per native model (OpenAI, Gemini), and the
+"""The daily spend cap per tenant per native model (OpenAI, Gemini, self-hosted), and the
 deployment's daily ceiling per provider across every tenant.
 
 The balance, allowance and channel gates count settled debits, which can trail a
