@@ -99,8 +99,6 @@ REKEYED: Final[frozenset[tuple[str, str]]] = frozenset(
 )
 
 KEPT: Final[dict[tuple[str, str], str]] = {
-    ("agent_helpers", "agent_id"): "nothing reads the old helper lists",
-    ("agent_helpers", "helper_agent_id"): "nothing reads the old helper lists",
     ("agent_backend_revision", "agent_id"): "the new record states its own provider",
     ("agent_versions", "agent_id"): "the old record's provider versions",
     ("agent_toolset_versions", "agent_id"): "the old record's versions; the new one counts its own",

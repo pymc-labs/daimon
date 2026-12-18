@@ -550,27 +550,6 @@ async def test_switching_helper_copies_never_moves_this_thread(fresh_chat):
         assert await _provider_of(chat, helper.name) == "openai"
 
 
-async def test_a_copy_on_the_old_helper_list_never_moves_this_thread(fresh_chat):
-    """A copy made here and put on the responder's old helper list works alongside it,
-    while that table exists: its switch leaves this thread with the responder."""
-    from sqlalchemy import text
-
-    chat = fresh_chat
-    copy = await _new_copy(chat)
-    async with chat.runtime.session_factory.begin() as session:
-        await session.execute(
-            text(
-                "INSERT INTO agent_helpers (tenant_id, agent_id, helper_agent_id) "
-                "VALUES (:t, 'agent_daimon', :h)"
-            ),
-            {"t": chat.auth.tenant_id, "h": copy.id},
-        )
-    changed = await _switch(chat, copy.name)
-    assert changed.status == "changed", changed
-    assert "This conversation moves" not in changed.summary, changed.summary
-    assert await _handed_to(chat) is None, "the thread stays with the responder"
-
-
 async def _answers_next(chat: Chat) -> str | None:
     """Who answers this thread's next message, as admission resolves it."""
     from daimon.core.scope import ScopeContext
