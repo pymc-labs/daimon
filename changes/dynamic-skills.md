@@ -8,5 +8,6 @@
   and loads its other files one at a time. Claude agents load
   every kind and Gemini and OpenAI agents load channel skills; built-in skills
   stay attached, and where nothing can load them (routines, workflow steps,
-  shared threads, agent chat, self-hosted agents) Dynamic attaches the skills
-  as On. With no feature at Dynamic, nothing changes.
+  shared threads, agent chat, self-hosted agents, pinned Gemini or OpenAI
+  agents, agents whose Daimon tools are picked or ruled out) Dynamic attaches
+  the skills as On. Self-hosted agents leave a channel's skills out when Off.
