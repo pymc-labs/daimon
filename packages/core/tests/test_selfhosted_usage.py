@@ -250,6 +250,31 @@ async def test_missing_infrastructure_and_unexpected_model_remain_pending(sessio
     assert len(gaps) == 1 and gaps[0].model == "surprise"
 
 
+def test_a_reported_image_request_is_within_its_token_bound():
+    """A live report for one image to qwen/qwen3.7-flash counts the image in its 85 input
+    tokens (one media item, no charge of its own): the reported cost is exactly its tokens
+    at the listed rates, so the bound, which prices tokens only, holds."""
+    from daimon.core.pricing import provider_cost_of
+    from daimon.core.selfhosted_usage import reported_bound
+
+    model = "qwen/qwen3.7-flash"
+    rates = {"model_id": model, "input": Decimal("0.03"), "output": Decimal("0.13")}
+    price = TARIFF.model_copy(update=rates).price(NOW.date())
+    usage = observation(
+        model=ModelRef(provider="selfhosted", id=model),
+        input_tokens=85,
+        input_cached_tokens=0,
+        output_tokens=99,
+        output_reasoning_tokens=94,
+        reported_cost_usd=Decimal("0.00001542"),
+    )
+    listed = observation(**{**usage.model_dump(), "reported_cost_usd": None})
+    assert provider_cost_of(listed, price, infrastructure_usd=Decimal(0)) == Decimal("0.00001542")
+    bound = reported_bound(usage, price)
+    assert bound is not None and usage.reported_cost_usd is not None
+    assert usage.reported_cost_usd <= bound
+
+
 @pytest.mark.parametrize(
     ("tariff", "changes", "reason"),
     [
