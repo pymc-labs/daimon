@@ -789,6 +789,12 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             if scenario == "retained_skills"
             else None,
             tools=(
+                # Skills need the read tool: without it the agent's own and the channel's are off.
+                *(
+                    (ToolSpec(name="read", kind="builtin", permission="ask"),)
+                    if scenario == "retained_skills"
+                    else ()
+                ),
                 ToolSpec(
                     name="write",
                     kind="builtin",
@@ -1147,7 +1153,7 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 **({"reports/delete_report": "deny"} if scenario == "host_deny" else {}),
                 **({"delegate": "auto"} if scenario == "proxy_default" else {}),
                 "bash": "deny",
-                "read": "deny",
+                "read": "ask" if scenario == "retained_skills" else "deny",
                 "edit": "deny",
                 # Unattended, the host denies built-ins unless a routine's opt-in allows them.
                 "write": "deny"
