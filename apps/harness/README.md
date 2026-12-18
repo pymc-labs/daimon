@@ -178,7 +178,8 @@ An own-key request's cost adds the provider's charge to the gateway's fee.
 `/v0/complete` streams its call and records the same way: a call cut or failed
 after it was sent answers `completed` with no text and its usage, also after a
 restart. A turn's cost limit holds each unmeasured request at the dearest
-measured one. Conversation
+measured one; on a model with no price, a request billed with no cost, an
+estimate included, stops it. Conversation
 history includes encrypted reasoning items requested for stateless Azure Responses
 continuity ([Azure reference](https://learn.microsoft.com/azure/cognitive-services/openai/quickstart#encrypted-reasoning-items))
 and is committed at successful turn completion. User input and redacted tool

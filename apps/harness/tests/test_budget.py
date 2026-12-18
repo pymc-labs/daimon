@@ -12,6 +12,7 @@ import httpx
 import pytest
 from daimon_harness.budget import spent, usage_cost
 from daimon_harness.journal import Journal
+from daimon_harness.relay import failed_ending
 from daimon_harness.runtime import TurnContext, thread_emit
 from daimon_harness.service import create_app
 from mux.drivers.selfhosted.wire import ModelPrice, TurnRequest
@@ -211,6 +212,55 @@ async def test_a_reported_cost_that_never_comes_stops_the_turn(tmp_path, monkeyp
         events = await run(client, limited("1", "rep/other"))
     assert model.started == 1, "nothing measures the first, so no second starts"
     assert ended(events) == {"outcome": "interrupted", "reason": "budget"}
+
+
+class Ending:
+    """A loop whose first request ends as `first` (`relay.failed_ending`), then one costed."""
+
+    def __init__(self, first: str) -> None:
+        self.first, self.started = first, 0
+
+    async def run(self, context: TurnContext, history: list[JsonValue]) -> list[JsonValue]:
+        sent = httpx.Request("POST", "http://127.0.0.1:9/v1/chat/completions")
+        failure = {
+            "refused": httpx.HTTPStatusError("429", request=sent, response=httpx.Response(429)),
+            "cut": httpx.ReadTimeout("cut", request=sent),
+        }[self.first]
+        started: dict[str, JsonValue] = {
+            "request_id": "req-0",
+            "model": "m",
+            "estimated_input_tokens": 1000,
+        }
+        await context.emit("model_request_started", started)
+        self.started += 1
+        for kind, data in failed_ending(started, failure, "cut"):
+            await context.emit(kind, data)
+        await context.emit("model_request_started", {"request_id": "req-1", "model": "m"})
+        self.started += 1
+        usage = {"input_tokens": 1, "cached_input_tokens": 0, "output_tokens": 1}
+        await context.emit(
+            "usage",
+            {
+                "request_id": "req-1",
+                "model": "m",
+                **usage,
+                "reasoning_tokens": 0,
+                "cost_usd": "0.1",
+            },
+        )
+        return history
+
+
+@pytest.mark.parametrize(("first", "made"), [("cut", 1), ("refused", 2)])
+async def test_an_estimate_stops_an_unpriced_cost_limited_turn_and_a_refusal_does_not(
+    tmp_path, monkeypatch, first, made
+):
+    model = Ending(first)
+    async with serving(tmp_path / "home", monkeypatch, model) as client:
+        events = await run(client, limited("1", "rep/other"))
+    assert model.started == made, "nothing measures an estimate, so no request follows it"
+    stopped = {"outcome": "interrupted", "reason": "budget"}
+    assert ended(events) == (stopped if made == 1 else {"outcome": "completed"})
 
 
 async def test_cost_limit_is_listed_for_pi_only(tmp_path, monkeypatch, harness):
