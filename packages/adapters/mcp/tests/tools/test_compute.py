@@ -108,7 +108,12 @@ def _managed_agents_record(monkeypatch, events):
     monkeypatch.setattr(calls.mux_state, "get_binding", AsyncMock(return_value=None))
     live = SimpleNamespace(ma_session_id="parent-session")
     monkeypatch.setattr(calls, "get_live_thread_session", AsyncMock(return_value=live))
-    parent = SimpleNamespace(id="parent-session", agent=SimpleNamespace(id="agent"), metadata={})
+    parent = SimpleNamespace(
+        id="parent-session",
+        agent=SimpleNamespace(id="agent", version=1),
+        environment_id="env",
+        metadata={},
+    )
     monkeypatch.setattr(calls, "retrieve_session", AsyncMock(return_value=parent))
     monkeypatch.setattr(calls, "turn_io", Mock(return_value=SimpleNamespace(replay=replay)))
     return replay
@@ -492,7 +497,10 @@ def _selfhosted_record(monkeypatch, journals):
     from daimon.core.stores import mux_state
 
     binding = SimpleNamespace(
-        provider="selfhosted", native_refs={"session": "sh-session", "agent": "agent"}
+        provider="selfhosted",
+        native_refs={"session": "sh-session", "agent": "agent"},
+        thread=SimpleNamespace(channel=None),
+        config_revision=0,
     )
 
     async def read_events(db, session_id, *, after=-1):
@@ -500,6 +508,7 @@ def _selfhosted_record(monkeypatch, journals):
         return [e.model_copy(update={"sequence": i}) for i, e in enumerate(journal) if i > after]
 
     monkeypatch.setattr(mux_state, "get_binding", AsyncMock(return_value=binding))
+    monkeypatch.setattr(mux_state, "config_agent_id", AsyncMock(return_value=None))
     monkeypatch.setattr(mux_state, "read_events", read_events)
     refuse = AsyncMock(side_effect=AssertionError("Anthropic was asked"))
     monkeypatch.setattr(_conversation_calls, "retrieve_session", refuse)

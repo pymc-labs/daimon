@@ -89,7 +89,10 @@ async def test_compute_child_stamp_is_sealed_by_the_provider_credential(
         "retrieve_session",
         AsyncMock(
             return_value=SimpleNamespace(
-                id="parent-session", agent=SimpleNamespace(id="agent"), metadata={}
+                id="parent-session",
+                agent=SimpleNamespace(id="agent", version=1),
+                environment_id="env",
+                metadata={},
             )
         ),
     )
