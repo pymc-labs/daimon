@@ -393,7 +393,6 @@ async def test_finish_cas_publishes_one_unattended_wake(db_engine, db_clean):
                     state="succeeded",
                     now=NOW,
                     manifest=LongJobManifest(exit_code=0, summary="done"),
-                    cost=Decimal("0.11"),
                 )
                 is expected
             )
@@ -406,7 +405,6 @@ async def test_finish_cas_publishes_one_unattended_wake(db_engine, db_clean):
     assert len(wakes) == 1
     assert wakes[0].reason == "job_finished" and not wakes[0].attended
     assert str(job.id) in wakes[0].requested_work
-    assert (await read(sm, job)).cost_usd == Decimal("0.11")
 
 
 async def test_owner_tenant_isolation_for_all_id_operations(db_engine, db_clean):

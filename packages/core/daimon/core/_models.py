@@ -6035,6 +6035,8 @@ class LongJobRecord(Base):
     exit_code: Mapped[int | None]
     output_files: Mapped[list[str]] = mapped_column(JSONB, server_default="[]")
     cost_usd: Mapped[Decimal] = mapped_column(Numeric(12, 6), server_default="0")
+    #: Whether `cost_usd` holds a request billed at an estimate (`UsageEvent.estimated`).
+    cost_estimated: Mapped[FalseFlag]
     created_at: Mapped[TsNow]
     finished_at: Mapped[datetime | None]
 

@@ -24,9 +24,6 @@ UNMARKED = {
     "packages/core/daimon/core/evals/runner/item.py:_costs": (
         "an eval item's own budget hold, billed to the run"
     ),
-    "packages/core/daimon/core/stores/long_jobs.py:session_cost": (
-        "a long job's cost, stored when it ends: its mark is the owner's choice"
-    ),
 }
 
 

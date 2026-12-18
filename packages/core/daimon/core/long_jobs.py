@@ -155,7 +155,6 @@ class LongJobExecutor:
         drive: asyncio.Task[None] | None = None
         outcome: LongJobState | None = job.stop_state
         manifest = LongJobManifest(exit_code=None, summary=job.summary or "")
-        cost = Decimal("0")
         try:
             if outcome is None and current.cancel_requested:
                 outcome = "cancelled"
@@ -354,12 +353,8 @@ class LongJobExecutor:
                 await self.port.settle(current)
             except WorkerVanished:
                 outcome = "lost"
-            async with self.sm.begin() as db:
-                cost = await store.session_cost(db, current)
         async with self.sm.begin() as db:
-            await store.finish(
-                db, current, state=outcome, now=self.clock(), manifest=manifest, cost=cost
-            )
+            await store.finish(db, current, state=outcome, now=self.clock(), manifest=manifest)
 
     async def close(self) -> None:
         tasks = list(self.tasks.values())

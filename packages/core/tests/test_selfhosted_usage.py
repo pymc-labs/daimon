@@ -410,6 +410,55 @@ async def test_an_estimate_bills_at_the_listed_price_until_the_report_replaces_i
     assert await spent(sessions) == pytest.approx(0.001)
 
 
+async def test_a_long_jobs_stored_cost_is_marked_until_its_report_is_read(sessions):
+    """A long job's stored cost follows its worker's requests: an estimate marks it, and
+    the report, read by whichever process, makes it exact and unmarked."""
+    from daimon.core._models import LongJobRecord, Tenant
+    from daimon.core.stores import long_jobs
+    from daimon.testing.factories import make_account
+
+    async with sessions.begin() as db:
+        account = await make_account(db, tenant=await db.get(Tenant, TENANT))
+        job = LongJobRecord(
+            tenant_id=TENANT,
+            owner_account_id=account.id,
+            owner_external_user_id="user",
+            agent_id="agent",
+            agent_name="a",
+            agent_version=1,
+            environment_id="env",
+            environment_updated_at=NOW,
+            platform="discord",
+            parent_channel_id="channel",
+            thread_id="thread",
+            parent_session_id="parent",
+            tool_use_id="tool",
+            command="true",
+            title="job",
+            deadline_minutes=60,
+            max_usd=Decimal(5),
+            state="succeeded",
+            worker_session_id="session",
+            finished_at=NOW,
+        )
+        db.add(job)
+
+    async def cost() -> tuple[Decimal, bool]:
+        async with sessions.begin() as db:
+            row = await long_jobs.get(db, job.id, tenant_id=TENANT, owner_account_id=account.id)
+        assert row is not None
+        return row.cost_usd, row.cost_estimated
+
+    await admit(sessions, tariff=REPORTED, key="estimate")
+    estimate = observation(revision=2, estimated=True)
+    assert await record(sessions, estimate, admission_key="estimate")
+    usd, marked = await cost()
+    assert marked and usd > 0
+    exact = observation(revision=3, reported_cost_usd=Decimal("0.001"))
+    assert await record(sessions, exact, admission_key="estimate")
+    assert await cost() == (Decimal("0.001"), False)
+
+
 async def test_the_reply_limit_counts_each_requests_infrastructure():
     """A reply's limit counts what it is billed before markup, infrastructure included."""
     from daimon.core.turn.host_spend_cap import SpendGuard

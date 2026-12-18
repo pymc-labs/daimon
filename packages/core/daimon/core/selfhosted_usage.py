@@ -13,6 +13,7 @@ import structlog
 from daimon.core.accounting_outbox import record_observation_usage
 from daimon.core.pricing import ProviderPrice, WebSearchPrice, provider_cost_of
 from daimon.core.stores import agent_chat_conversations as conversations
+from daimon.core.stores import long_jobs
 from daimon.core.stores import selfhosted_usage as contexts
 from daimon.core.stores import usage_events
 from daimon.core.stores.agent_chat_conversations import RequestCost
@@ -410,7 +411,8 @@ async def record_selfhosted_usage(
     channel and agent win over the caller's, as does the admitted
     infrastructure cost, and an admitted exemption records no usage, only a mark while
     unmeasured (`note_unmeasured_exempt`). Either way an agent chat conversation's cost
-    follows (`note_request_cost`), an unmeasured request at its estimate;
+    follows (`note_request_cost`), an unmeasured request at its estimate, as a long job's
+    stored cost does (`long_jobs.settle_cost`);
     `infrastructure_usd` prices a snapshot from before the upgrade, or usage
     without one. None is unknown; an explicit zero means
     the operator funds compute separately.
@@ -593,6 +595,8 @@ async def record_selfhosted_usage(
             await usage_events.mark_capped(
                 db, tenant_id=tenant_id, event_id=observation.id, capped=bound is not None
             )
+            # A long job's stored cost follows its worker's usage, read late or not.
+            await long_jobs.settle_cost(db, tenant_id=tenant_id, session_id=observation.session.id)
             if bound is not None:
                 capped_report(observation, bound, tenant_id=str(tenant_id))
         if exempt and observation.completeness == "unknown":

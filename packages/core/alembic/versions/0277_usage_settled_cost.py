@@ -4,7 +4,8 @@
 tariff admitted with its turn, which lives only in its receipt. Spend caps and summaries
 count it as is; NULL rows are priced from the tables as before. `usage_events.estimated`
 marks a row billed at an estimate until its exact report arrives, and `usage_events.capped`
-one billed at its bound because its gateway reported more. Columns with no backfill;
+one billed at its bound because its gateway reported more. `long_job.cost_estimated` marks
+a job's stored cost while it holds such an estimate. Columns with no backfill;
 the previous release ignores them. Downgrading drops them, so spend reads count self-hosted
 requests as zero again.
 
@@ -32,10 +33,15 @@ def upgrade() -> None:
         "usage_events",
         sa.Column("capped", sa.Boolean(), nullable=False, server_default=sa.false()),
     )
+    op.add_column(
+        "long_job",
+        sa.Column("cost_estimated", sa.Boolean(), nullable=False, server_default=sa.false()),
+    )
 
 
 def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
+    op.drop_column("long_job", "cost_estimated")
     op.drop_column("usage_events", "capped")
     op.drop_column("usage_events", "estimated")
     op.drop_column("usage_events", "settled_usd")

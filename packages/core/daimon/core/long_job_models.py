@@ -74,6 +74,8 @@ class LongJob(BaseModel):
     exit_code: int | None = None
     output_files: list[str] = Field(default_factory=list)
     cost_usd: Money = Decimal("0")
+    #: Whether `cost_usd` holds a request billed at an estimate until its gateway reports it.
+    cost_estimated: bool = False
     created_at: datetime
     finished_at: datetime | None = None
 

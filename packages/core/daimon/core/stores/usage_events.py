@@ -714,12 +714,22 @@ async def count_all(session: AsyncSession) -> int:
 
 
 async def cost_for_session(
-    session: AsyncSession, *, tenant_id: uuid.UUID, session_id: str
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    session_id: str,
+    estimated: set[str | None] | None = None,
 ) -> float:
-    """Price one tenant-owned session using the same buckets as the monthly cap."""
-    return await _cost_since(
-        session, UsageEvent.tenant_id == tenant_id, UsageEvent.managed_session_id == session_id
+    """Price one tenant-owned session using the same buckets as the monthly cap; `estimated`
+    gets an entry when that cost holds an estimate."""
+    costs = await _costs_by(
+        session,
+        None,
+        UsageEvent.tenant_id == tenant_id,
+        UsageEvent.managed_session_id == session_id,
+        estimated=estimated,
     )
+    return sum(costs.values(), 0.0)
 
 
 async def copy_channel_events(
