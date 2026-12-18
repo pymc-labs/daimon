@@ -10,11 +10,11 @@ from functools import reduce
 from itertools import combinations
 
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_view import is_tenant_agent
 from daimon.core.authz import Subject
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.channel_settings import tool_server_url
 from daimon.core.db import read_only_snapshot
-from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
 from daimon.core.mcp_attach import build_attached_spec, replaced_server_url
 from daimon.core.mcp_server_url import canonical_mcp_url, same_mcp_url
 from daimon.core.own_tools import REPLACED_BY, candidate_old_names, replacement_call_inputs
@@ -110,6 +110,9 @@ class Answer:
     address: str | None
     rule: ResolvedAgentToolRule | None
     matches: tuple[StoredAgentToolRule, ...] = ()
+
+    def reaches(self, endpoint: str) -> bool:
+        return self.address is not None and same_mcp_url(self.address, endpoint)
 
 
 @dataclass(frozen=True)
@@ -209,6 +212,7 @@ def _calls(
     before: Bindings,
     after: Bindings,
     also: Mapping[str, str],
+    destination_name: str,
     successors: Iterable[str],
 ) -> Iterable[Case]:
     rooms = {r.channel_id for r in rows if r.channel_id is not None} | spaces.pinned.keys()
@@ -247,7 +251,11 @@ def _calls(
             )
             for place in places:
                 for server in sorted(
-                    before[agent].keys() | after[agent].keys() | also.keys() | saved_names
+                    before[agent].keys()
+                    | after[agent].keys()
+                    | also.keys()
+                    | saved_names
+                    | {destination_name}
                 ):
                     for tool in sorted(
                         tools | (variants.keys() if server == DAIMON_SERVER_NAME else set())
@@ -343,26 +351,19 @@ def _mapped_answers(
     before: Observations,
     after: Observations,
     successors: Mapping[RowIdentity, str],
-    source: str,
     destination: str,
     name: str,
 ) -> SourceAnswers:
     destinations: dict[tuple[str, str | None, Place | None, str], list[Case]] = defaultdict(list)
     for case, answer in after.items():
-        if (
-            answer.address is not None
-            and same_mcp_url(answer.address, destination)
-            and (case.place is not None or case.call.server_name == name)
+        # Keep the requested name for each caller even if its binding is missing or occupied.
+        if case.call.server_name == name or (
+            case.place is not None and answer.reaches(destination)
         ):
             destinations[case.agent_id, case.room, case.place, case.call.tool_name].append(case)
     found: SourceAnswers = defaultdict(list)
     for case, answer in before.items():
-        if (
-            answer.rule is None
-            or answer.address is None
-            or not same_mcp_url(answer.address, source)
-            or current_tool_key(case.key) != case.key
-        ):
+        if answer.rule is None or current_tool_key(case.key) != case.key:
             continue
         for successor in sorted(
             {successors[_identity(r)] for r in answer.matches if _identity(r) in successors}
@@ -547,35 +548,40 @@ async def _report(
         for key, rename in renames.items()
         if rename.new is not None and rename.new in tools
     }
-    calls = tuple(_calls(tenant, rows, spaces, current, proposed, also, successors.values()))
+    calls = tuple(_calls(tenant, rows, spaces, current, proposed, also, name, successors.values()))
     before = await _observe(rows, spaces, current, also, calls)
     attached = await _observe(rows, spaces, proposed, also, calls)
-    mapped = _mapped_answers(before, attached, successors, source, destination, name)
     active = {
         _identity(r)
         for case, answer in before.items()
         if current_tool_key(case.key) == case.key
         for r in answer.matches
     }
-    if runtime is None:
-        for row in source_rows:
-            if row.tool_key.startswith(f"{DAIMON_SERVER_NAME}/"):
-                possible = call_matches(
-                    rows,
-                    tenant_id=tenant,
-                    agent_id=row.agent_id,
-                    tool_key=current_tool_key(row.tool_key),
-                    server_url=row.server_url,
-                    channel_id=row.channel_id,
-                )
-                if row in possible:
-                    active.add(_identity(row))
+    unknown_runtime = {
+        _identity(row)
+        for row in source_rows
+        if runtime is None
+        and row.rule is not None
+        and (
+            row.tool_key.startswith(f"{DAIMON_SERVER_NAME}/")
+            or (name == DAIMON_SERVER_NAME and _identity(row) in active)
+        )
+    }
+    mapped = _mapped_answers(
+        before,
+        attached,
+        {key: tool for key, tool in successors.items() if key not in unknown_runtime},
+        destination,
+        name,
+    )
     required = {
         case: rule
         for case, sources in mapped.items()
         if (
             rule := reduce(
-                stricter_agent_tool_rule, (a.rule for _, a in sources), before[case].rule
+                stricter_agent_tool_rule,
+                (a.rule for _, a in sources),
+                before[case].rule if before[case].reaches(destination) else None,
             )
         )
         is not None
@@ -588,6 +594,7 @@ async def _report(
     cleared: list[StoredAgentToolRule] = []
     inactive: list[StoredAgentToolRule] = []
     unmapped: list[UnmappedRule] = []
+    occupied: list[RuleMove] = []
     groups: dict[tuple[str, uuid.UUID | None, str | None, str], list[StoredAgentToolRule]] = (
         defaultdict(list)
     )
@@ -595,6 +602,20 @@ async def _report(
         key = _identity(row)
         if row.rule is None:
             cleared.append(row)
+        elif key in unknown_runtime:
+            tool = successors.get(key)
+            occupied.append(
+                RuleMove(
+                    f"{name}/{tool}" if tool is not None else row.tool_key,
+                    (row,),
+                    (),
+                    ResolvedAgentToolRule(rule=row.rule, scope=row.scope),
+                    already_at_destination=False,
+                    target=None,
+                    cases=(),
+                    reason="The deployment's own tool server address is needed for this rule.",
+                )
+            )
         elif key not in active:
             inactive.append(row)
         elif key not in successors:
@@ -621,15 +642,10 @@ async def _report(
             agent, by_agent.get(agent, sources[0].agent_name), space, room, key, address, rule
         )
         holders, reason = await _preflight(session, tenant, target)
-        if runtime is None and (
-            name == DAIMON_SERVER_NAME
-            or any(row.tool_key.startswith(f"{DAIMON_SERVER_NAME}/") for row in sources)
-        ):
-            reason = reason or "The deployment's own tool server address is needed for this rule."
-        elif agent in attachments or any(c.agent_id in attachments for c in relevant):
-            reason = reason or "A destination attachment would replace a different server."
-        elif not relevant:
-            reason = reason or "No call with this source rule reaches the proposed destination."
+        if agent in attachments or any(c.agent_id in attachments for c in relevant):
+            reason = "A destination attachment would replace a different server."
+        elif not relevant or any(not attached[case].reaches(destination) for case in relevant):
+            reason = "A call with this source rule cannot reach the proposed destination."
         elif (space is not None and space_keys[space, room, key] > 1) or agent_keys[
             agent, room, key
         ] > 1:
@@ -645,10 +661,15 @@ async def _report(
             )
 
         evidence = {_identity(row) for row in holders}
-        evidence.update(_identity(row) for case in relevant for row in before[case].matches)
+        evidence.update(
+            _identity(row)
+            for case in relevant
+            if before[case].reaches(destination)
+            for row in before[case].matches
+        )
         existing = tuple(row for row in rows if _identity(row) in evidence)
         already = bool(relevant) and all(
-            before[case].address is not None and before[case].rule == required[case]
+            before[case].reaches(destination) and before[case].rule == required[case]
             for case in relevant
         )
         proposals.append(Proposal(target, tuple(sources), relevant, existing, already, reason))
@@ -665,7 +686,6 @@ async def _report(
             f"Attaching this server would change the effective rule for {case.key}.",
         )
     moves: list[RuleMove] = []
-    occupied: list[RuleMove] = []
     for p in proposals:
         reason = p.reason or rejected.get(p.target)
         cases = tuple(
@@ -738,12 +758,7 @@ async def read_swap_report(
         ) from exc
     if len({a.id for a in inventory}) != len(inventory):
         raise IncompleteSwapRead("The agent list returned the same agent twice.")
-    if any(
-        not a.id
-        or a.archived_at is not None
-        or a.metadata.get(MA_METADATA_KEY_TENANT, str(tenant_id)) != str(tenant_id)
-        for a in inventory
-    ):
+    if any(not a.id or not is_tenant_agent(a, tenant_id) for a in inventory):
         raise IncompleteSwapRead("The agent list contains an invalid workspace identity.")
 
     bind = session.bind

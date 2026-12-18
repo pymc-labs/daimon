@@ -6,7 +6,7 @@ import asyncio
 import re
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterable, AsyncIterator
 from dataclasses import dataclass, replace
 
 import pytest
@@ -115,6 +115,7 @@ class World:
     public_url: str | None = None
     reserved_url: str | None = SOURCE
     second_source: bool = False
+    second_destination: str = DESTINATION
     named_space: bool = False
     moved_owner: bool = False
     policy: ToolSafetyPolicy | None = None
@@ -193,7 +194,7 @@ def world_agents(world: World, tenant: uuid.UUID) -> tuple[BetaManagedAgentsAgen
             version=7,
             metadata=tenant_metadata(tenant, "Second"),
             mcp_servers=[
-                {"type": "url", "name": "destination", "url": DESTINATION},
+                {"type": "url", "name": "destination", "url": world.second_destination},
                 *(
                     [{"type": "url", "name": "source", "url": SOURCE}]
                     if world.second_source
@@ -356,8 +357,10 @@ def identity(row: store.AgentToolRule) -> tuple[uuid.UUID, str, str | None, str,
 
 
 def assert_read_only(sent: list[str]) -> None:
-    assert all(
-        sql.lstrip().startswith(
+    writes = [
+        sql
+        for sql in sent
+        if not sql.lstrip().startswith(
             (
                 "SELECT",
                 "SET TRANSACTION ",
@@ -366,10 +369,12 @@ def assert_read_only(sent: list[str]) -> None:
                 "ROLLBACK TO SAVEPOINT ",
             )
         )
-        for sql in sent
-    ), sent
+    ]
+    assert not writes, writes
     assert not any(
-        re.search(r"\bFOR\s+(?:(?:NO\s+KEY\s+)?UPDATE|(?:KEY\s+)?SHARE)\b|pg_advisory", sql, re.I)
+        re.search(
+            r"\bFOR\s+(?:(?:NO\s+KEY\s+)?UPDATE|(?:KEY\s+)?SHARE)\b|pg_(?:try_)?advisory", sql, re.I
+        )
         for sql in sent
     ), sent
 
@@ -391,17 +396,21 @@ async def check_swap(
             for agent in agents:
                 yield agent
 
-        runtime = Runtime(
-            world.public_url,
-            verdict=(
-                (
-                    lambda case, rule, attended: decide_tool_call(
-                        world.policy, case.call, attended=attended, agent_rule=rule
+        runtime = (
+            None
+            if named == "unknown_reserved_endpoint"
+            else Runtime(
+                world.public_url,
+                verdict=(
+                    (
+                        lambda case, rule, attended: decide_tool_call(
+                            world.policy, case.call, attended=attended, agent_rule=rule
+                        )
                     )
-                )
-                if world.policy is not None
-                else None
-            ),
+                    if world.policy is not None
+                    else None
+                ),
+            )
         )
         with statements(connection.engine) as sent:
             report = await read_swap_report(
@@ -516,6 +525,22 @@ WORLDS = {
         reserved_url=UNRELATED,
         public_url=SOURCE,
     ),
+    "unknown_reserved_endpoint": World(
+        (
+            Saved("daimon-mcp/*", "deny"),
+            Saved("daimon-mcp/create_thread", "allow"),
+            Saved("destination/post_note", "allow", DESTINATION),
+        ),
+        public_url=SOURCE,
+    ),
+    "known_reserved_wildcard": World(
+        (
+            Saved("daimon-mcp/*", "deny"),
+            Saved("daimon-mcp/create_thread", "allow"),
+            Saved("destination/post_note", "allow", DESTINATION),
+        ),
+        public_url=SOURCE,
+    ),
     "space_stand_in_transfer": World(
         (Saved("source/send_note", "deny", agent="space"),), placed=True, second_source=True
     ),
@@ -524,6 +549,15 @@ WORLDS = {
             Saved("source/send_note", "ask"),
             Saved("destination/post_note", "deny", DESTINATION, "room-one"),
         )
+    ),
+    "shared_rule_has_a_blocked_caller": World(
+        (
+            Saved("source/send_note", "deny"),
+            Saved("destination/post_note", "deny", DESTINATION),
+        ),
+        placed=True,
+        second_source=True,
+        second_destination=UNRELATED,
     ),
     "unrelated_space_exposure": World((Saved("source/send_note", "deny"),), placed=True),
     "writer_placement_changed": World((Saved("source/send_note", "deny"),), moved_owner=True),
@@ -657,6 +691,23 @@ async def apply_and_check(
     if named == "room_keeps_stricter_destination":
         (move,) = report.moves
         assert move.rule == ResolvedAgentToolRule(rule="ask")
+    if named == "shared_rule_has_a_blocked_caller":
+        (collision,) = report.occupied
+        assert not collision.already_at_destination
+        assert collision.reason and collision.target is None
+        assert {case.case.agent_id for case in collision.cases} == {"agent-one", "agent-two"}
+    if named in {"unknown_reserved_endpoint", "known_reserved_wildcard"}:
+        assert before[ObservedCall("agent-one", None, "daimon-mcp/create_thread")] == (
+            ResolvedAgentToolRule(rule="deny")
+        )
+        (collision,) = [
+            item for item in report.occupied if item.tool_key == "destination/post_note"
+        ]
+        assert not collision.already_at_destination
+        if named == "unknown_reserved_endpoint":
+            assert collision.reason and "address is needed" in collision.reason
+        else:
+            assert {case.required.rule for case in collision.cases} == {"deny"}
     if named in {"unrelated_space_exposure", "writer_placement_changed"}:
         assert not inserts and report.occupied[0].reason
     if named == "overlapping_standings":
@@ -795,11 +846,16 @@ async def _agents(tenant: uuid.UUID) -> AsyncIterator[BetaManagedAgentsAgent]:
     )
 
 
-async def _report(session: AsyncSession, tenant_id: uuid.UUID) -> SwapReport:
+async def _report(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    *,
+    agents: AsyncIterable[BetaManagedAgentsAgent] | None = None,
+) -> SwapReport:
     return await read_swap_report(
         session,
         tenant_id=tenant_id,
-        agents=_agents(tenant_id),
+        agents=_agents(tenant_id) if agents is None else agents,
         source_url=SOURCE,
         destination_name="destination",
         destination_url=DESTINATION,
@@ -829,6 +885,21 @@ async def _save(
         set_by="admin",
         actor=Subject(is_admin=True),
     )
+
+
+@pytest.mark.parametrize("has_other_tag", [False, True], ids=["untagged", "other-workspace"])
+async def test_report_refuses_an_agent_without_the_requested_workspace_identity(
+    db_session: AsyncSession, has_other_tag: bool
+) -> None:
+    workspace = (await make_tenant(db_session)).id
+    await db_session.commit()
+
+    async def agent_stream() -> AsyncIterator[BetaManagedAgentsAgent]:
+        metadata = tenant_metadata(uuid.uuid4(), AGENT.name) if has_other_tag else {}
+        yield AGENT.model_copy(update={"metadata": metadata})
+
+    with pytest.raises(IncompleteSwapRead, match="invalid workspace identity"):
+        await _report(db_session, workspace, agents=agent_stream())
 
 
 @pytest.mark.fresh_schema
@@ -1067,23 +1138,34 @@ async def test_two_entries_account_for_each_rule_and_repeat_without_writes(
     assert sorted(identity(row) for row in move.sources) == [
         ("agent-one", None, "source/send_note", 1),
     ]
-    assert [
-        (item.tool_key, list(map(identity, item.sources)), item.rule, item.already_at_destination)
+    assert {
+        (
+            item.tool_key,
+            tuple(map(identity, item.sources)),
+            item.rule.rule,
+            item.already_at_destination,
+        )
         for item in first.occupied
-    ] == [
+    } == {
         (
             "destination/same_note",
-            [("agent-one", None, "source/same_note", 1)],
-            ResolvedAgentToolRule(rule="deny"),
+            (("agent-one", None, "source/same_note", 1),),
+            "deny",
             True,
         ),
         (
             "destination/show_files",
-            [("agent-one", None, "daimon-mcp/compute_list_files", 1)],
-            ResolvedAgentToolRule(rule="allow"),
+            (("agent-one", None, "daimon-mcp/compute_list_files", 1),),
+            "allow",
             False,
         ),
-    ]
+        (
+            "destination/show_files",
+            (("agent-one", None, "daimon-mcp/fly_list_files", 1),),
+            "deny",
+            False,
+        ),
+    }
     assert [
         (identity(item.source), item.requested_tool, item.guidance) for item in first.unmapped
     ] == [
@@ -1092,7 +1174,4 @@ async def test_two_entries_account_for_each_rule_and_repeat_without_writes(
         (("agent-one", None, "source/move_note", 1), "save_note", ""),
     ]
     assert list(map(identity, first.cleared)) == [("agent-one", None, "source/cleared_note", 1)]
-    assert list(map(identity, first.inactive)) == [
-        ("agent-one", None, "source-alias/push_note", 1),
-        ("agent-one", None, "daimon-mcp/fly_list_files", 1),
-    ]
+    assert list(map(identity, first.inactive)) == [("agent-one", None, "source-alias/push_note", 1)]
