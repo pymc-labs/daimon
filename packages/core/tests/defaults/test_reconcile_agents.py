@@ -24,7 +24,7 @@ from daimon.core.defaults.metadata import (
 from daimon.core.defaults.owned import AgentNameTaken
 from daimon.core.defaults.reconcile_agents import reconcile_agent
 from daimon.core.defaults.report import Action
-from daimon.core.specs import AgentSpec, SkillRef
+from daimon.core.specs import AgentSpec, SkillRef, SpecError
 from daimon.testing.builders import skill_listed
 from daimon.testing.ma_models import ma_agent
 from mux.testing.drivers.anthropic.ma import MARouter, list_response
@@ -1051,21 +1051,27 @@ async def test_reconcile_agent_stays_skipped_when_hash_matches_and_mcp_healthy()
     assert not update_called, "agents.update must NOT have been called for healthy agent"
 
 
-async def test_reconcile_agent_retries_once_on_version_conflict() -> None:
+@pytest.mark.parametrize("reserved_pair_disappears", [False, True])
+async def test_reconcile_agent_retries_once_on_version_conflict(
+    reserved_pair_disappears: bool,
+) -> None:
     """SYNC-03: reconcile_agent retries once via update_agent_with_version_retry
     on an MA 409 version conflict instead of failing the sync (Pitfall 2): the
     retried update's mcp_servers/skills must reflect the SECOND retrieve, not
     the first, so a concurrent writer's changes aren't dropped or duplicated.
     """
-    spec = _agent_spec()
+    door_pair = {"name": "orchard-ledger", "type": "url", "url": "https://orchard.example/mcp"}
+    spec = _agent_spec(mcp_servers=[door_pair]) if reserved_pair_disappears else _agent_spec()
     first_agent = _tagged_agent(id_="ag_conflict", name=spec.name, tenant_id=TENANT_ID, version=2)
+    if reserved_pair_disappears:
+        first_agent["mcp_servers"] = [door_pair]
     # The second retrieve (post-conflict) reflects a concurrent writer's
     # attached MCP server that the first ma_match read never saw.
     second_agent = {
         **_tagged_agent(id_="ag_conflict", name=spec.name, tenant_id=TENANT_ID, version=3),
-        "mcp_servers": [
-            {"name": "concurrent-mcp", "type": "url", "url": "https://concurrent.example/mcp"}
-        ],
+        "mcp_servers": []
+        if reserved_pair_disappears
+        else [{"name": "concurrent-mcp", "type": "url", "url": "https://concurrent.example/mcp"}],
     }
 
     retrieve_count = 0
@@ -1114,6 +1120,17 @@ async def test_reconcile_agent_retries_once_on_version_conflict() -> None:
         max_retries=0,
     )
 
+    if reserved_pair_disappears:
+        with pytest.raises(SpecError, match="isn’t ready yet"):
+            await reconcile_agent(
+                no_retry_client,
+                spec,
+                tenant_id=TENANT_ID,
+                dry_run=False,
+                door_names=frozenset({"orchard-ledger"}),
+            )
+        assert retrieve_count == 2 and update_count == 1
+        return
     outcome = await reconcile_agent(
         no_retry_client, spec, tenant_id=TENANT_ID, dry_run=False, door_names=frozenset()
     )

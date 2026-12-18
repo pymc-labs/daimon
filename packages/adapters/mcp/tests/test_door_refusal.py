@@ -117,6 +117,37 @@ async def test_mounted_door_refuses_all_methods_before_reading_the_body(
     settings = _settings(mixed=mixed)
     verifier = StaticTokenVerifier(tokens={})
     verifications = 0
+    effects: list[str] = []
+
+    class CountedSessions:
+        armed = False
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(sessionmaker, name)
+
+        def __call__(self, *args: object, **kwargs: object) -> object:
+            if self.armed:
+                effects.append("sql")
+                raise AssertionError("the reserved route opened SQL")
+            return sessionmaker(*args, **kwargs)
+
+        def begin(self) -> object:
+            if self.armed:
+                effects.append("sql")
+                raise AssertionError("the reserved route began SQL")
+            return sessionmaker.begin()
+
+    class CountedTransport:
+        async def send(self, *_args: object, **_kwargs: object) -> None:
+            effects.append("transport")
+            raise AssertionError("the reserved route sent upstream")
+
+    counted_sessions = CountedSessions()
+    monkeypatch.setattr(
+        identity_relay,
+        "build_relay_clients",
+        lambda _servers: {"orchard-ledger": CountedTransport()},
+    )
 
     async def forbidden_verify(_token: str) -> None:
         nonlocal verifications
@@ -124,7 +155,27 @@ async def test_mounted_door_refuses_all_methods_before_reading_the_body(
         raise AssertionError("verification reached")
 
     monkeypatch.setattr(verifier, "verify_token", forbidden_verify)
-    app = create_mcp_app(settings=settings, sessionmaker=sessionmaker, auth=verifier)
+    app = create_mcp_app(settings=settings, sessionmaker=counted_sessions, auth=verifier)  # type: ignore[arg-type]
+    counted_sessions.armed = True
+    for name in (
+        "_bearer_tenant",
+        "read_capped_body",
+        "_await_turn",
+        "_held_in_audience_mode_on",
+        "_listed_as_builtin",
+        "_wake_link",
+        "_relay_reads",
+        "_report_relay",
+        "answer_relayed",
+        "requester",
+        "verify",
+        "report_ops_event",
+    ):
+        monkeypatch.setattr(
+            identity_relay,
+            name,
+            lambda *_args, _name=name, **_kwargs: effects.append(_name) or pytest.fail(_name),
+        )
     mounted = Starlette(routes=[Mount(prefix, app=app)]) if prefix else app
     reads = 0
 
@@ -162,6 +213,7 @@ async def test_mounted_door_refuses_all_methods_before_reading_the_body(
                 assert reads == 0
                 assert not {"location", "retry-after", "www-authenticate"} & set(response.headers)
     assert verifications == 0
+    assert effects == []
 
 
 async def test_standalone_handler_refuses_a_typed_door_before_verification(
