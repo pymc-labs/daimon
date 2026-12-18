@@ -17,6 +17,7 @@ import tempfile
 import time
 from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AsyncExitStack, contextmanager, suppress
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
@@ -49,7 +50,7 @@ from .providers import (
 )
 from .relay import ModelRelay, settle, upstream_transport
 from .runtime import PendingInput, TurnContext, current_thread, thread_emit
-from .tools import HarnessTool, ToolOutput, delegate_tool, harness_tools
+from .tools import Args, HarnessTool, ToolOutput, delegate_tool, harness_tools
 
 PI_VERSION = "1.10.0"
 # Outside the tool range (10001-60000), next to the export UID and the proc GID.
@@ -581,7 +582,15 @@ class PiModelAdapter:
                         raise ToolErrorResult(str(error)) from None
                     return message_text(last)
 
-                tools["delegate"] = delegate_tool(context, request.workers.max_parallel, worker)
+                delegate = delegate_tool(context, request.workers.max_parallel, worker)
+
+                async def delegated(call_id: str, arguments: Args) -> ToolOutput:
+                    output = await delegate.invoke(call_id, arguments)
+                    if relay.failure is not None:
+                        raise relay.failure  # the gate made it a result; it ends the turn
+                    return output
+
+                tools["delegate"] = replace(delegate, invoke=delegated)
             resume = f"daimon-continue-{secrets.token_hex(8)}"
             # The history an approval parks with: in memory until pi runs, then pi's file.
             snapshot: list[JsonValue] = history

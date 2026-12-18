@@ -185,6 +185,7 @@ async def test_a_failed_turn_stops_every_worker(tmp_path, monkeypatch):
     assert outcomes == {first.thread_id: "errored", other: "interrupted"}
     (unmetered,) = [e for e in events if e.data.get("kind") == "usage_unavailable"]
     assert unmetered.thread_id == first.thread_id
+    assert not thread(events, None, "agent_message"), "the turn's own pi stops at the failure"
     assert_one_usage_outcome_each(events)
     assert not any(alive(start["pid"]) for start in starts)
 
