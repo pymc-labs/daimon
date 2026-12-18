@@ -18,16 +18,26 @@ import re
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import pytest
+from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools import agents as agents_module
 from daimon.adapters.mcp.tools.agents import (
     _create_agent_impl,  # pyright: ignore[reportPrivateUsage]
 )
+from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mux_backend import resource_scope
 from daimon.core.scope import DeploymentDefault
-from daimon.core.skill_sync import sync_agent_skills
-from daimon.core.specs import SkillRepo
+from daimon.core.specs import AgentSpec, SkillRepo
+from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+from daimon.core.stores.user_skills import list_user_skills_for_agent
 from daimon.testing import make_fernet
+from daimon.testing.archives import make_tarball
 from daimon.testing.factories import make_cli_principal
 from daimon.testing.ma_models import ma_agent_payload
+from mux.contracts.ids import ModelRef
+from mux.contracts.resources import AgentSpec as RecordSpec
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -146,8 +156,6 @@ async def test_create_agent_impl_returns_sync_warnings_on_partial_failure(
     )
     auth = auth_identity(account_id, tenant_id, is_platform_admin=False)
 
-    from daimon.core.specs import AgentSpec
-
     spec = AgentSpec(
         name=agent_name,
         model="claude-opus-4-5",
@@ -155,21 +163,12 @@ async def test_create_agent_impl_returns_sync_warnings_on_partial_failure(
     )
 
     # Simulate fetch failure by raising from fetch_tarball.
-    with (
-        patch("daimon.core.skill_sync.orchestrator.GitHubTarballFetcher") as mock_fetcher_cls,
-        patch(
-            "daimon.adapters.mcp.tools.agents.sync_agent_skills", wraps=sync_agent_skills
-        ) as synced,
-    ):
+    with patch("daimon.core.skill_sync.orchestrator.GitHubTarballFetcher") as mock_fetcher_cls:
         mock_fetcher_cls.return_value.fetch_tarball = AsyncMock(
             side_effect=Exception("simulated network error")
         )
         # tool must NOT raise even when sync fails entirely
         result = await _create_agent_impl(runtime, auth, spec)
-
-    assert synced.call_args.kwargs["account_id"] == account_id, (
-        "a self-hosted agent's skills are written as the person who made it"
-    )
 
     assert result.name == agent_name, "AgentInfo should still be returned on sync failure"
     assert result.id == agent_id, "AgentInfo should carry the MA-assigned id"
@@ -180,3 +179,60 @@ async def test_create_agent_impl_returns_sync_warnings_on_partial_failure(
     assert "https://github.com/orgB/skills" in failed_urls, (
         "failed repo URL must appear in sync_warnings"
     )
+
+
+async def test_create_agent_impl_writes_a_selfhosted_agents_synced_skills_as_its_creator(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no Anthropic key the agent is a Daimon record: its repo skills go to Daimon's
+    catalog, written as the person who made the agent."""
+    cli = await make_cli_principal(db_session, os_user="carol")
+    await db_session.commit()
+    tenant_id, account_id = cli.tenant_id, cli.account_id
+    scope = resource_scope(tenant_id=str(tenant_id), account_id=str(account_id))
+    record = await SelfHostedAgents(db_session_factory).create(
+        scope,
+        RecordSpec(name="helper", model=ModelRef(provider="selfhosted", id="gpt-6-luna")),
+        key="create",
+    )
+
+    async def created(*_args: object, **_kwargs: object) -> str:
+        return record.ref.id
+
+    monkeypatch.setattr(agents_module.agent_editing, "create_agent", created)
+    settings = MagicMock()  # type: ignore[var-annotated]
+    settings.mcp.public_url = None
+    settings.github.max_tarball_decompressed_bytes = 200 * 1024 * 1024
+    runtime = McpRuntime(
+        session_factory=db_session_factory,
+        client=AsyncAnthropic(api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER),
+        settings=settings,  # type: ignore[arg-type]
+        fernet=make_fernet(),
+        deployment_default=DeploymentDefault(),
+    )
+    tarball = make_tarball(
+        {"r-main/notes/SKILL.md": b"---\nname: notes\ndescription: Notes.\n---\nWrite."}
+    )
+    spec = AgentSpec(
+        name="helper",
+        model="gpt-6-luna",
+        skill_repos=[SkillRepo(url="https://github.com/o/r", branch="main", split=True)],
+    )
+
+    with patch("daimon.core.skill_sync.orchestrator.GitHubTarballFetcher") as fetcher:
+        fetcher.return_value.fetch_tarball = AsyncMock(return_value=tarball)
+        result = await _create_agent_impl(
+            runtime, auth_identity(account_id, tenant_id, is_platform_admin=False), spec
+        )
+
+    assert result.sync_warnings in (None, []), "the sync succeeds"
+    async with db_session_factory() as db:
+        rows = await list_user_skills_for_agent(
+            db,
+            tenant_id=tenant_id,
+            principal_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=record.ref.id),
+            agent_name="helper",
+        )
+    assert [(row.name, row.added_by_account_id) for row in rows] == [("notes", account_id)]
