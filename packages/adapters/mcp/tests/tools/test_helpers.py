@@ -139,13 +139,17 @@ async def test_a_self_hosted_agent_lists_its_self_hosted_helpers(
         for name in ("lead-sh", "argon-sh")
     ]
     async with committing_sessionmaker.begin() as session:
-        await set_helpers(session, tenant_id=auth.tenant_id, agent_id=ids[0], helper_ids=ids[1:])
+        await set_helpers(
+            session, tenant_id=auth.tenant_id, agent_id=ids[0], helper_ids=[*ids[1:], "ag_argon"]
+        )
     origin = origin.model_copy(update={"responder_ma_agent_id": ids[0]})
 
     with without_anthropic():
         roster = await tool._roster(world.runtime(), auth, origin)  # pyright: ignore[reportPrivateUsage]
 
-    assert [(h.agent_id, h.name) for h in roster] == [(ids[1], "argon-sh")]
+    assert [(h.agent_id, h.name) for h in roster] == [(ids[1], "argon-sh")], (
+        "an agent that lives on self-hosted never lists through Anthropic"
+    )
 
 
 async def test_a_self_hosted_agent_lists_a_helper_on_claude(

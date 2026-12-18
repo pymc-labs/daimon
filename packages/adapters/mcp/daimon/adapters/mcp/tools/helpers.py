@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from time import monotonic
 from typing import Annotated
@@ -108,9 +109,11 @@ async def _roster(
         )
     if not ids:
         return copy
-    # A self-hosted asker may name a helper on any backend: the listing is the tenant's
-    # agents, Claude's too, read in their own provider context.
-    async with independent_wake_provider_context():
+    # The listing is the tenant's agents, read in their own provider context, except
+    # for an asker that lives on self-hosted: it never reaches Anthropic, so it lists
+    # Daimon's own agents.
+    lives_selfhosted = origin.responder_ma_agent_id.startswith("sh_agent_")
+    async with nullcontext() if lives_selfhosted else independent_wake_provider_context():
         agents = await list_agents_by_tenant(
             runtime.client, tenant_id=auth.tenant_id, records=runtime.session_factory
         )
