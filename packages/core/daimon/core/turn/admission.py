@@ -44,6 +44,7 @@ from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.approval_gate import ApprovalGate, resolve_approval_gate
 from daimon.core.authz import (
     Action,
+    AgentReach,
     AgentRef,
     Place,
     Subject,
@@ -157,7 +158,7 @@ from daimon.core.spend_gate import (
     spend_gate,
     spend_gate_in_new_session,
 )
-from daimon.core.stores import agent_backends, mux_state
+from daimon.core.stores import agent_backends, agent_owners, mux_state
 from daimon.core.stores.access_policy import PolicyBusyError, load_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.audience_facts import FACTS_WAIT_S, wait_for_usable_facts
@@ -301,6 +302,10 @@ class AdmissionGrant:
     # A helper's turn: the agent that asked it (`HelperCall.asked_by`), whose Approvals
     # also decides this turn's writes.
     asked_by: str | None = None
+    # A helper's turn: its agent is the asker's copy or answers this channel, and
+    # whether the person owns it; `Action.ASK_AGENT` reads both.
+    helper_here: bool = False
+    helper_owned: bool = False
 
 
 @dataclass(frozen=True)
@@ -1812,6 +1817,11 @@ async def _admit_gates(
         public_thread=public_thread and not is_dm,
         asked_by=helper.asked_by if helper is not None else None,
     )
+    if helper is not None:
+        here, owned = await _helper_reach(
+            deps, tenant_id, platform, channel_id, helper, account_id=principal.account_id
+        )
+        grant = replace(grant, helper_here=here, helper_owned=owned)
     if agent_invoker_roles(policy, grant.agent.names):
         # Role gates always use fresh registered Discord membership, including
         # bound threads and routing/default changes discovered after selection.
@@ -2536,6 +2546,34 @@ def _require_turn_start(
         )
 
 
+async def _helper_reach(
+    deps: TurnDeps,
+    tenant_id: uuid.UUID,
+    platform: str,
+    channel_id: str,
+    helper: HelperCall,
+    *,
+    account_id: uuid.UUID,
+) -> tuple[bool, bool]:
+    """Whether a helper's agent is the asker's copy or the channel's own responder (no
+    thread binding), and whether the person owns it."""
+    target = helper.target
+    async with deps.sessionmaker() as session:
+        channel = await resolve_config(
+            session,
+            context=ScopeContext(tenant_id=tenant_id, channel_id=channel_id, platform=platform),
+            default=deps.deployment_default,
+        )
+        owned = await agent_owners.is_owner(
+            session,
+            tenant_id,
+            derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=target.ma_agent_id),
+            account_id,
+        )
+    here = target.ma_agent_id == helper.asked_by or channel.agent_name == target.name
+    return here, owned
+
+
 def _require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> None:
     """The agent pin, then channel isolation; any denial refuses the turn."""
     if (
@@ -2554,19 +2592,25 @@ def _require_run_agent(policy: TenantAccessPolicy, grant: AdmissionGrant) -> Non
         recipient_id=subject.platform_user_id,
     ):
         raise AdmissionDenied(reason="own_agents_only")
+    # A helper's turn: its agent must also belong here, as a hand-off's must.
     decision = authorize(
         policy,
         subject=subject,
-        action=Action.RUN_AGENT,
+        action=Action.RUN_AGENT if grant.asked_by is None else Action.ASK_AGENT,
         surface=grant.surface,
         agent=grant.agent,
         place=grant.run_place,
         hold=grant.hold,
+        answers_here=grant.helper_here,
+        reach=AgentReach(owned=grant.helper_owned),
     )
     if not decision:
+        if decision.reason in ("own_agents_only", "invoker_not_allowed"):
+            raise AdmissionDenied(reason=decision.reason)
+        # `admin_required`: a helper the person may not bring here.
         raise AdmissionDenied(
-            reason=decision.reason
-            if decision.reason in ("own_agents_only", "invoker_not_allowed")
+            reason="invoker_not_allowed"
+            if decision.reason == "admin_required"
             else "runs_elsewhere"
         )
 
