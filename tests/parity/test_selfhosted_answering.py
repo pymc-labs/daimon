@@ -134,7 +134,8 @@ async def test_approvals_watches_and_jobs_are_the_answering_agents_own(
         answering,
         True,
     )
-    assert (await watch(other, account_id)).agent_id is None, "another agent's conversation"
+    # A slot another agent answers leaves this one to its own (here absent) session.
+    assert await watch(other, account_id) is None, "another agent's conversation"
     assert await watch(answering, stranger) is None, "another account's thread"
     job: Any = SimpleNamespace(
         agent_id=answering, source_metadata={MODEL_KEY: "gpt-6-luna", AGENT_KEY: SETUP}
