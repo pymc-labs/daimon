@@ -2,4 +2,5 @@
   under `HARNESS_DISK_MB` (10 GiB by default), on every loop, in a session pool
   or not. Over it, the agent's commands can only read and delete until it frees
   space, and a command that keeps writing is stopped within seconds, as is one
-  filling a disk with under 1 GiB free.
+  filling a disk with under 1 GiB free. A clone that passes the limit is stopped
+  with a setup error, and files sent over it are refused.

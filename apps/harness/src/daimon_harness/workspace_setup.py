@@ -20,7 +20,7 @@ from .errors import HarnessError
 from .isolation import tool_identity
 from .relay import MAX_VIDEO_BYTES, MAX_VIDEOS
 from .repository_forward import RepositoryForwarder
-from .runtime import TurnContext, Video, tool_env
+from .runtime import TurnContext, Video, disk_limit, disk_note, tool_env
 
 # Shorter keys-file values are too common to redact without mangling ordinary text.
 REDACTED_VALUE_MIN = 8
@@ -172,7 +172,15 @@ def files(parts: list[Part]) -> list[list[str]]:
 async def setup[Reply: BaseModel](
     context: TurnContext, payload: dict[str, object], reply: type[Reply]
 ) -> Reply:
-    """Run `workspace_exec.py` as the tool identity; nothing it read is ever reported."""
+    """Run `workspace_exec.py` as the tool identity; nothing it read is ever reported.
+
+    It runs under a command's disk watch. Over the limit, files sent are refused.
+    """
+    limit = disk_limit()
+    start = await context.disk_usage(limit)
+    if start >= limit and payload.get("files"):
+        message = f"Files sent with this message were not saved. {disk_note(start, limit)}"
+        raise HarnessError("workspace_setup_failed", message)
     uid, gid, groups = tool_identity(context.home, context.tool_uid)
     process = await asyncio.create_subprocess_exec(
         sys.executable,
@@ -196,14 +204,25 @@ async def setup[Reply: BaseModel](
         },
     )
     context.process_groups.add(process.pid)
+    # Its own small files (keys, git config) never stop it, even over the limit.
+    watch = asyncio.create_task(context.watch_disk(start + (1 << 20), limit))
+    exchange = asyncio.create_task(process.communicate(json.dumps(payload).encode()))
     try:
-        output, _ = await process.communicate(json.dumps(payload).encode())
+        await asyncio.wait((watch, exchange), return_when=asyncio.FIRST_COMPLETED)
+        stopped = None if exchange.done() else watch.result()
     finally:
+        watch.cancel()
+        exchange.cancel()
         if process.returncode is None:
             with suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
             await process.wait()
         context.process_groups.discard(process.pid)
+        if payload.get("files") or payload.get("repositories"):
+            context.disk_used = None  # the next command counts what setup wrote
+    if stopped is not None:
+        raise HarnessError("workspace_setup_failed", f"Workspace setup was stopped. {stopped}")
+    output, _ = exchange.result()
     try:
         if process.returncode != 0:
             raise ValueError("workspace setup failed")

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import asyncio
+import base64
+import json
 import os
 from pathlib import Path
 
 import pytest
 from daimon_harness import runtime as runtime_module
 from daimon_harness.disk_exec import ENTRY_MIN, count
-from daimon_harness.errors import ToolErrorResult
+from daimon_harness.errors import HarnessError, ToolErrorResult
 from daimon_harness.runtime import TurnContext, discard_event
+from daimon_harness.workspace_setup import SetupReply, setup
 from mux.drivers.selfhosted.wire import TurnRequest
 
 from .conftest import turn
@@ -91,3 +95,35 @@ def test_the_count_sees_through_modes_and_counts_a_hard_link_once(tmp_path: Path
         hidden.chmod(0o700)
     data = (hidden / "data").stat().st_blocks * 512
     assert total == data + 2 * ENTRY_MIN, "the data once, the folder and the empty file"
+
+
+async def test_a_setup_is_stopped_by_the_disk_watch_and_files_over_the_limit_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def hold(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.read()  # the clone waits on its proxy until it is stopped
+        writer.close()
+
+    async def watch(self: TurnContext, start: float, limit: int) -> str:
+        await asyncio.sleep(0.2)
+        return "Over."
+
+    server = await asyncio.start_server(hold, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    monkeypatch.setenv("HARNESS_TOOL_ENV", json.dumps({"HTTPS_PROXY": f"http://127.0.0.1:{port}"}))
+    monkeypatch.setattr(TurnContext, "watch_disk", watch)
+    runtime = context(tmp_path)
+    clone = {
+        "files": [],
+        "repositories": [{"url": "https://example.invalid/o/r", "path": "o/r", "ref": None}],
+    }
+    async with server:
+        with pytest.raises(HarnessError, match=r"^Workspace setup was stopped\. Over\.$"):
+            await setup(runtime, clone, SetupReply)
+    assert not runtime.process_groups
+    await runtime.bash("head -c 2M /dev/zero > big")
+    monkeypatch.setenv("HARNESS_DISK_MB", "1")
+    upload = {"files": [["a.txt", base64.b64encode(b"a").decode()]]}
+    with pytest.raises(HarnessError, match="^Files sent with this message were not saved. "):
+        await setup(runtime, upload, SetupReply)
+    assert not (runtime.work / "uploads").exists()

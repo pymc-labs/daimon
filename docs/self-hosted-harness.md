@@ -179,12 +179,12 @@ These variables of the `harness` service tune it; set one in
   requests bill an estimate until reported; own keys add provider charges.
   [Billing](billing.md#what-is-metered) has the rest.
 - **Commands.** A command stops after 300 seconds, or its turn's limit, and at
-  the turn's deadline. When it ends, all its processes are killed, background
-  ones included.
+  the turn's deadline. Its processes, background ones included, are killed when
+  it ends.
 - **Disk.** A conversation's files stay under `HARNESS_DISK_MB`. Over it,
-  commands only read and delete; one still writing stops within a second, plus
-  two seconds per 100,000 files. A command filling a disk under 1 GiB free stops
-  within a second.
+  commands only read and delete; attachments are refused. A command or clone
+  still writing stops within a second, plus two seconds per 100,000 files; one
+  filling a disk under 1 GiB free does too.
 - **Connectors.** The agent's own connectors run through Daimon's relay, with
   the person's sign-in, and `github` with App tokens for that reply. The harness
   sees neither. The agent's working repo is cloned into `~/workspace/<owner>/<repo>`
@@ -203,7 +203,7 @@ These variables of the `harness` service tune it; set one in
   old configuration, and a message sent meanwhile is told to wait. A different
   environment, account scope or archived agent needs a new session.
 - **Files.** Files a person attaches, and the files of a conversation that moves
-  here, are saved in `~/uploads`: up to 20 files, 10 MB each and 50 MB in all per
+  here, are saved in `~/uploads`: up to 20 files, 10 MB each and 50 MB per
   message; a larger one stays a link. The agent's saved keys arrive as
   `~/.daimon/.env`, unless the `provider_keys_file` feature is off. Files the agent saves in its
   `outputs` folder are attached to its reply, then removed from the harness. A file
