@@ -56,7 +56,7 @@ from daimon.core.session_preparation_gate import PreparationGate
 from daimon.core.specs import SkillRef
 from daimon.core.tool_safety import ToolSafetyPolicy
 from daimon.core.turn.daily_model_cap import ProviderCeiling
-from daimon.core.turn.mcp_context import TurnContextFetch, build_turn_context_fetch
+from daimon.core.turn.mcp_context import Expiring, TurnContextFetch, build_turn_context_fetch
 from daimon.core.turn.running import RunningTurns
 from daimon.core.turn.runtimes import RuntimeFactory, build_channel_runtime
 from daimon.core.web_links import WebLinks
@@ -151,6 +151,11 @@ class TurnDeps:
     # `DAIMON_MCP_CONTEXT__ENABLED`: asks the agent's MCP servers about each chat
     # message (`daimon.core.turn.mcp_context`). None asks nothing.
     turn_context: TurnContextFetch | None = None
+    # A digest of the connection instructions this process last sent each session, by
+    # session id, so a session gets them once and again when they change.
+    instructions_sent: Expiring[str, str] = field(
+        default_factory=lambda: Expiring[str, str](size=4096)
+    )
     # Each default agent's platform-limited skills, read from `defaults_root`
     # once (`load_platform_skills`); admission adds them on their platforms.
     platform_skills: Mapping[str, tuple[SkillRef, ...]] = field(

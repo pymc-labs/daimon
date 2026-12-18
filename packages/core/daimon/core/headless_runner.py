@@ -73,6 +73,7 @@ from daimon.core.config import (
     RepoMemorySettings,
     Settings,
 )
+from daimon.core.connections.review import agent_instructions
 from daimon.core.context_prompt import TurnContext, context_prompt
 from daimon.core.features.model_input import DEFAULT_TOOLSET, turn_limit_minutes
 from daimon.core.features.session_identity import DEFAULT_IDENTITY
@@ -829,6 +830,12 @@ async def run_turn_impl(
                 account_id=None,
                 allowed=hold is None,
             )
+        # A run that opens its session sends the agent's connection instructions; a continued
+        # one (a workflow step's lane) was sent them when it opened.
+        said = ""
+        if session_id is None and session_factory is not None:
+            async with session_factory() as db:
+                said = await agent_instructions(db, tenant_id=tenant_id, agent_id=session.agent.id)
         if (observation := current_outcome.get()) is not None:
             observation.session_id = session.id
             observation.model_by_session[session.id] = model_choice_id(session.agent.model)
@@ -1045,6 +1052,7 @@ async def run_turn_impl(
                             [tool.model_dump(mode="json") for tool in session.agent.tools]
                         )
                     )
+                    + said
                     + routine_memory
                     + trigger_message
                 ),

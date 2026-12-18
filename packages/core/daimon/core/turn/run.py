@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Sequence
@@ -34,6 +35,7 @@ from daimon.core.confirmation import (
     ToolRuleCardReference,
     confirmed_tools_for_tenant,
 )
+from daimon.core.connections.review import agent_instructions
 from daimon.core.context_prompt import TurnContext, context_prompt
 from daimon.core.context_provider import ContextHook, ContextRequest, LoadedProvider
 from daimon.core.errors import TurnError
@@ -1657,6 +1659,29 @@ async def _repo_memory_state(
     )
 
 
+_INSTRUCTIONS_KEPT_S = 86_400.0
+"""How long this process remembers what it sent a session, before sending it again."""
+
+
+async def _connection_instructions(
+    deps: TurnDeps, *, tenant_id: uuid.UUID, agent_id: str, session_id: str
+) -> str:
+    """The agent's approved connection instructions unless this process already sent this
+    session the same text: a session gets them when it starts or is replaced and when an
+    admin approves a new wording, and once more after a restart. "" when there are none."""
+    async with deps.sessionmaker() as session:
+        text = await agent_instructions(session, tenant_id=tenant_id, agent_id=agent_id)
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    return "" if deps.instructions_sent.recall(session_id) == digest else text
+
+
+def _instructions_delivered(deps: TurnDeps, session_id: str, text: str) -> None:
+    """Remember a completed turn's instructions; a turn that did not complete sends them again."""
+    if text:
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        deps.instructions_sent.remember(session_id, digest, for_s=_INSTRUCTIONS_KEPT_S)
+
+
 async def _record_memory_state(
     deps: TurnDeps,
     *,
@@ -2502,6 +2527,12 @@ async def run_prepared_turn_impl(
             ) as attempt_confirmation:
                 with output_authorization(guard):
                     try:
+                        said = await _connection_instructions(
+                            deps,
+                            tenant_id=tenant_id,
+                            agent_id=prepared.admission.agent.id,
+                            session_id=ma_session_id,
+                        )
                         state = await run_turn(
                             **_turn_port_kwargs(
                                 deps,
@@ -2516,7 +2547,7 @@ async def run_prepared_turn_impl(
                             anthropic=deps.anthropic,
                             session_id=ma_session_id,
                             user_message=_frame_user_message(
-                                prefix=prefix + await briefing(prepared.admission, cancel),
+                                prefix=prefix + said + await briefing(prepared.admission, cancel),
                                 message=with_memory_prefix(user_message, repo_memory),
                                 context=context,
                                 origin=origin,
@@ -2542,6 +2573,7 @@ async def run_prepared_turn_impl(
                             ),
                         )
                         if state.error is None and state.termination == TerminationReason.COMPLETED:
+                            _instructions_delivered(deps, ma_session_id, said)
                             await _record_memory_state(
                                 deps,
                                 tenant_id=tenant_id,
@@ -2721,11 +2753,18 @@ async def run_prepared_turn_impl(
                     attempt_cancel=fresh_cancel,
                     confirmation=tool_confirmation,
                 ) as recovery_confirmation:
+                    recovery_said = await _connection_instructions(
+                        deps,
+                        tenant_id=tenant_id,
+                        agent_id=recovery_admission.agent.id,
+                        session_id=new_session_id,
+                    )
                     reseeded_message = _frame_user_message(
                         prefix=(
                             plans
                             + sources
                             + loss_user_prefix
+                            + recovery_said
                             + await briefing(recovery_admission, fresh_cancel)
                         ),
                         message=with_memory_prefix(reseed, recovery_memory),
@@ -2782,6 +2821,7 @@ async def run_prepared_turn_impl(
                         recovered_state.error is None
                         and recovered_state.termination == TerminationReason.COMPLETED
                     ):
+                        _instructions_delivered(deps, new_session_id, recovery_said)
                         await _record_memory_state(
                             deps,
                             tenant_id=tenant_id,
