@@ -241,11 +241,13 @@ async def _detach_agents(
     )
     for attachment in attachments.agents:
         held = records if is_selfhosted_agent(attachment.agent_id) else None
-        scope = (
-            resource_scope(tenant_id=attachment.tenant, account_id=attachment.owner)
-            if held is not None and attachment.tenant is not None and attachment.owner is not None
-            else backend_scope
-        )
+        scope = backend_scope
+        if held is not None:
+            if attachment.tenant is None or attachment.owner is None:
+                raise UserFacingError(
+                    f"{attachment.name} has no owner, so the skill can't be removed from it here."
+                )
+            scope = resource_scope(tenant_id=attachment.tenant, account_id=attachment.owner)
 
         async def _apply(
             fresh: BetaManagedAgentsAgent,
