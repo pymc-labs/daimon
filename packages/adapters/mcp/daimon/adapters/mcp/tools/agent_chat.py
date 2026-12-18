@@ -85,6 +85,7 @@ from daimon.adapters.mcp.resource_ports import (
     walk_sessions,
 )
 from daimon.adapters.mcp.runtime import McpRuntime
+from daimon.adapters.mcp.tools import _provider_chat
 from daimon.adapters.mcp.tools._agent_chat_safety import (
     PAUSED_HINT,
     RECHECK_S,
@@ -124,6 +125,7 @@ from daimon.adapters.mcp.tools._turn_observation import observed_agent_turn
 from daimon.adapters.mcp.tools.sessions import SessionEventOut, SessionInfo
 from daimon.core import bundle_handle
 from daimon.core.agent_chat_requester import UNREAD, record_driver, session_provenance
+from daimon.core.agent_chat_turns import ConversationRefused, conversation_of
 from daimon.core.agent_mcp_credentials import sync_agent_mcp_credentials
 from daimon.core.agent_pins import agent_pin_names as core_agent_pin_names
 from daimon.core.billing import BillingConfig
@@ -167,6 +169,7 @@ from daimon.core.stores import session_settle_state
 from daimon.core.stores.github_access import list_live_grant_repositories
 from daimon.core.stores.github_issued_tokens import touch_unmapped_app_session
 from daimon.core.stores.scoped_config_read import resolve
+from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.outcomes import current_outcome
 from daimon.core.turn.posture import ExemptReason
 from daimon.core.turn.reducers import refusal_error
@@ -655,36 +658,6 @@ async def _describe_agent_impl(
     )
 
 
-async def _refuse_another_provider(
-    runtime: McpRuntime,
-    auth: AuthIdentity,
-    *,
-    ma_agent_id: str,
-    name: str,
-    nothing: str = "Nothing was started.",
-) -> None:
-    """Agent keys and the hub open Managed Agents sessions, so an agent whose backend
-    is another provider is refused plainly here, never answered (and billed) on the
-    Claude record its definition is saved with. A session opened before a switch
-    doesn't continue on Claude either."""
-    from daimon.core.stores import agent_backends
-    from daimon.core.turn.notices import provider_name
-    from mux.contracts.config import DEFAULT_BACKEND
-
-    async with runtime.session_factory() as session:
-        revision = await agent_backends.current(
-            session,
-            auth.tenant_id,
-            derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=ma_agent_id),
-        )
-    backend = revision.backend if revision is not None else None
-    if backend is not None and backend != DEFAULT_BACKEND:
-        raise ToolError(
-            f"{name} runs on {provider_name(backend)}; agent keys and the hub can only "
-            f"talk to agents on Claude for now. Ask it in chat instead. {nothing}"
-        )
-
-
 def _canonical_setup(value: JsonValue) -> str:
     """`value` encoded with lists unordered and every `permission_policy` dropped.
 
@@ -949,12 +922,17 @@ async def _start_turn_impl(
     """
     require_outside_chat_turn(auth)
     ma_agent = await _resolve_ma_agent(runtime, auth)
-    await _refuse_another_provider(
-        runtime,
-        auth,
-        ma_agent_id=ma_agent.id,
-        name=ma_agent.metadata.get(MA_METADATA_KEY_NAME) or ma_agent.name,
-    )
+    if await _provider_chat.runs_elsewhere(runtime, auth, ma_agent.id):
+        if bundle is not None:
+            raise ToolError(_BUNDLE_ELSEWHERE_MSG)
+        return await _start_chat(
+            runtime,
+            auth,
+            ma_agent.metadata.get(MA_METADATA_KEY_NAME) or ma_agent.name,
+            message,
+            recheck=recheck,
+            personal_memory=personal_memory,
+        )
     billing_exempt: ExemptReason | None = (
         "mcp-internal-caller" if auth.platform_user_id is None else None
     )
@@ -1161,6 +1139,8 @@ async def _continue_turn_impl(
     own budget channel, which a billed follow-up is charged to, is gated too.
     """
     require_outside_chat_turn(auth)
+    if conversation_of(handle) is not None:
+        return await _continue_chat(runtime, auth, handle, message, recheck=recheck)
     session = await _verify_agent_owns_session(runtime, auth, handle)
     require_session_driver(session, auth)
     if (observation := current_outcome.get()) is not None:
@@ -1168,14 +1148,9 @@ async def _continue_turn_impl(
         observation.agent_id = str(session.agent.id)
     # An existing handle is judged again on each follow-up.
     await _github_answer(runtime, auth, agent_name=session.agent.name)
-    # Switched since this session opened: it would go on answering on Claude.
-    await _refuse_another_provider(
-        runtime,
-        auth,
-        ma_agent_id=session.agent.id,
-        name=session.agent.name,
-        nothing="Nothing was sent.",
-    )
+    # Switched since this session opened: agent chat never moves a conversation.
+    if await _provider_chat.runs_elsewhere(runtime, auth, session.agent.id):
+        raise ToolError(_AGENT_CHANGED_MSG)
 
     async def ready() -> BetaManagedAgentsSession:
         """Every check a send needs, then the gate, right before the send."""
@@ -1295,7 +1270,11 @@ async def _list_sessions_impl(
     async for s in walk_sessions(runtime.client, agent_id=str(ma_agent.id), scope=mcp_scope(auth)):
         if _owned_by_caller(s, auth):
             owned.append(s)
-    return [SessionInfo.from_ma(s) for s in await sessions_outside_seals(runtime, auth, owned)]
+    return [
+        SessionInfo.from_ma(s) for s in await sessions_outside_seals(runtime, auth, owned)
+    ] + await _provider_chat.listed(
+        runtime, auth, agent_id=str(ma_agent.id), agent_name=ma_agent.name
+    )
 
 
 async def _get_session_impl(
@@ -1316,6 +1295,8 @@ async def _get_session_impl(
     ``paused`` with a hint to resume it. Either way the turn has not ended,
     so ``on_read`` does not see it. This is a read: it answers nothing.
     """
+    if _elsewhere(handle):
+        return await _other_session(runtime, auth, handle)
     s = await _verify_agent_owns_session(runtime, auth, handle)
     info = SessionInfo.from_ma(s)
     paused = await turn_status(runtime, auth, s)
@@ -1341,6 +1322,10 @@ async def _archive_my_session_impl(
     cross-agent handles.
     """
     require_outside_chat_turn(auth)
+    if conversation_of(handle) is not None:
+        row = _provider_chat.owned(await _provider_chat.conversation(runtime, auth, handle), auth)
+        await _provider_chat.engine(runtime).archive(row.tenant_id, row.id)
+        return {"handle": handle, "archived": "true"}
     mounted = await _verify_agent_owns_session(runtime, auth, handle)
     require_session_driver(mounted, auth)
     async with session_mutation_fence(runtime.session_factory, handle):
@@ -1390,6 +1375,11 @@ async def _cancel_turn_impl(
     cross-agent handles before any send.
     """
     require_outside_chat_turn(auth)
+    if conversation_of(handle) is not None:
+        row = _provider_chat.owned(await _provider_chat.conversation(runtime, auth, handle), auth)
+        chats = _provider_chat.engine(runtime)
+        await chats.cancel(row.tenant_id, row.id)
+        return {"handle": handle, "status": "idle"}
     require_session_driver(await _verify_agent_owns_session(runtime, auth, handle), auth)
     async with session_mutation_fence(runtime.session_factory, handle):
         require_session_driver(await _verify_agent_owns_session(runtime, auth, handle), auth)
@@ -1434,6 +1424,11 @@ async def _get_turn_cost_impl(
     cross-agent handles; the session it returns is reused for the
     pricing lookup rather than retrieved twice.
     """
+    if conversation_of(handle) is not None:
+        # A provider turn's cost is its usage before markup, kept on the conversation.
+        row = await _provider_chat.conversation(runtime, auth, handle)
+        cost = str(row.cost_usd) if row.cost_usd is not None else None
+        return {"cost_usd": cost, "event_count": 0}
     session = await _verify_agent_owns_session(runtime, auth, handle)
     model_id = session.agent.model.id
     pricing = MODEL_PRICING.get(model_id)
@@ -1514,6 +1509,14 @@ async def _list_events_impl(
     ``types=["agent.message", "session.status_idle"]`` to see only this
     turn's reply and completion signal. ``on_read`` is as for ``_get_session_impl``.
     """
+    if _elsewhere(handle):
+        events = await _provider_chat.journal(
+            runtime, await _other_session_id(runtime, auth, handle)
+        )
+        await _require_live_result_access(runtime, auth)
+        return _provider_chat.page_of(
+            events, page=page, limit=limit, order=order, created_at_gte=created_at_gte, types=types
+        )
     session = await _verify_agent_owns_session(runtime, auth, handle)
     if on_read is not None:
         await on_read(session)
@@ -1572,6 +1575,11 @@ async def _deliver_turn_charts_impl(
     handle: str,
 ) -> AskResult:
     """Deliver the newest completed turn's text and charts without starting a turn."""
+    if conversation_of(handle) is not None:
+        news = await _chat_news(runtime, auth, handle, after=None)
+        if news.status == "running" or not news.messages:
+            raise ToolError(f"no finished reply found for conversation {handle}")
+        return AskResult(handle=handle, message=news.messages[-1])
     session = await _get_session_impl(runtime, auth, handle)
     if session.status not in {"idle", "terminated"}:
         raise ToolError(
@@ -1879,6 +1887,10 @@ async def _await_turn_impl(
     little past its wait (`_AWAIT_GRACE_S`); past that it returns ``running``.
     """
     bound = max(0.0, min(wait_seconds, AWAIT_TURN_MAX_S))
+    if conversation_of(handle) is not None:
+        return await _await_chat(
+            runtime, auth, handle, after=after, bound=bound, on_tick=on_tick, clock=clock
+        )
     feed = feed or TurnFeed(runtime, auth, handle)
     try:
         async with asyncio.timeout(bound + _AWAIT_GRACE_S):
@@ -2028,6 +2040,8 @@ async def _ask_impl(
             runtime, auth, handle, message, now=now, recheck=recheck
         )
     handle = started["handle"]
+    if conversation_of(handle) is not None:
+        return await _ask_chat(runtime, auth, handle, timeout_seconds=timeout_seconds, clock=clock)
     if (observation := current_outcome.get()) is not None:
         observation.session_id = handle
     turn_event_id = started["turn_event_id"]
@@ -2135,6 +2149,173 @@ async def _ask_impl(
         await feed.close()
 
 
+_BUNDLE_ELSEWHERE_MSG = (
+    "This agent runs on another provider, where a bundle can't be attached. "
+    "Start without one. Nothing was started."
+)
+_REFUSED: dict[str, str] = {
+    "not_found": _provider_chat.NOT_FOUND,
+    "archived": "This conversation is archived.",
+    "agent_changed": _AGENT_CHANGED_MSG,
+}
+
+
+def _elsewhere(handle: str) -> bool:
+    """Whether `handle` names a conversation on another provider, not a Claude session."""
+    return conversation_of(handle) is not None or handle.startswith(_provider_chat.THREAD_PREFIX)
+
+
+def _denied_text(denied: AdmissionDenied, nothing: str) -> str:
+    why = denied.detail or "this turn is not allowed. Ask an admin."
+    return f"This agent cannot run here: {why} {nothing}"
+
+
+async def _start_chat(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    agent_name: str,
+    message: str,
+    *,
+    recheck: Callable[[], Awaitable[None]] | None,
+    personal_memory: bool,
+) -> dict[str, str]:
+    """Open a conversation on the agent's provider, kept under the key's channel seal."""
+    if recheck is not None:
+        await recheck()
+    chat_caller = await _provider_chat.caller(runtime, auth)
+    try:
+        row = await _provider_chat.engine(runtime).start(
+            chat_caller,
+            agent_name=agent_name,
+            message=message,
+            personal_memory=personal_memory,
+            seal=await _bound_seal(runtime, auth),
+        )
+    except AdmissionDenied as denied:
+        raise ToolError(_denied_text(denied, "Nothing was started.")) from None
+    return _provider_chat.started(row)
+
+
+async def _continue_chat(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    handle: str,
+    message: str | None,
+    *,
+    recheck: Callable[[], Awaitable[None]] | None,
+) -> dict[str, str]:
+    """A follow-up in the caller's own conversation, refused as a Claude session's is."""
+    row = _provider_chat.owned(await _provider_chat.conversation(runtime, auth, handle), auth)
+    if message is None:
+        raise ToolError(_MESSAGE_REQUIRED_MSG)
+    if recheck is not None:
+        await recheck()
+    if not await _bound_seal(runtime, auth) <= _provider_chat.seal_of(row):
+        raise ToolError(_SEALED_SINCE_START_MSG)
+    try:
+        row = await _provider_chat.engine(runtime).continue_(
+            row.tenant_id, row.id, account_id=auth.account_id, message=message
+        )
+    except ConversationRefused as refused:
+        raise ToolError(_REFUSED[refused.reason]) from None
+    except AdmissionDenied as denied:
+        raise ToolError(_denied_text(denied, "Nothing was sent.")) from None
+    return _provider_chat.started(row)
+
+
+async def _other_session(runtime: McpRuntime, auth: AuthIdentity, handle: str) -> SessionInfo:
+    """A conversation or chat thread on another provider, read once."""
+    if conversation_of(handle) is None:
+        thread = await _provider_chat.thread(runtime, auth, handle)
+        agent = await _resolve_ma_agent(runtime, auth)
+        return _provider_chat.thread_info(thread, str(agent.id), agent.name)
+    row = await _provider_chat.conversation(runtime, auth, handle)
+    chats = _provider_chat.engine(runtime)
+    # A turn whose runner went silent is claimed by this read.
+    if await chats.reattach(row):
+        row = await chats.get(row.tenant_id, row.id) or row
+    return SessionInfo.from_conversation(row)
+
+
+async def _other_session_id(runtime: McpRuntime, auth: AuthIdentity, handle: str) -> str | None:
+    if conversation_of(handle) is None:
+        return (await _provider_chat.thread(runtime, auth, handle)).session_id
+    return (await _provider_chat.conversation(runtime, auth, handle)).session_id
+
+
+async def _chat_news(
+    runtime: McpRuntime, auth: AuthIdentity, handle: str, *, after: str | None
+) -> TurnNews:
+    """Where the conversation's newest turn stands, as `_await_turn` reports a session's."""
+    row = await _provider_chat.conversation(runtime, auth, handle)
+    chats = _provider_chat.engine(runtime)
+    if await chats.reattach(row):
+        row = await chats.get(row.tenant_id, row.id) or row
+    said = _provider_chat.newest_turn(await _provider_chat.journal(runtime, row.session_id))
+    ids = [event_id for event_id, _ in said]
+    new = said[ids.index(after) + 1 :] if after in ids else said
+    if row.status == "running":
+        return _news(
+            handle, new, after, "running", _NEW_MESSAGES_HINT if new else _STILL_RUNNING_HINT
+        )
+    if row.error is not None:
+        return _news(handle, new, after, "idle", row.error)
+    if not said:
+        return _news(handle, new, after, "idle", _ENDED_SILENT_HINT)
+    final_id, final_text = said[-1]
+    earlier = tuple(text for event_id, text in new if event_id != final_id)
+    return TurnNews(handle=handle, status="idle", messages=(*earlier, final_text), cursor=final_id)
+
+
+async def _await_chat(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    handle: str,
+    *,
+    after: str | None,
+    bound: float,
+    on_tick: OnTick | None,
+    clock: Callable[[], float],
+) -> TurnNews:
+    """`_await_turn` for a conversation on another provider: its row and journal are
+    read about every second until there is news or `bound` passed."""
+    deadline = clock() + bound
+    while True:
+        news = await _chat_news(runtime, auth, handle, after=after)
+        if news.status != "running" or news.messages or clock() >= deadline:
+            await _require_live_result_access(runtime, auth)
+            return news
+        await asyncio.sleep(min(1.0, deadline - clock()))
+        if on_tick is not None:
+            await on_tick()
+
+
+async def _ask_chat(
+    runtime: McpRuntime,
+    auth: AuthIdentity,
+    handle: str,
+    *,
+    timeout_seconds: float,
+    clock: Callable[[], float],
+) -> AskResult:
+    """`ask`'s wait for a conversation on another provider: its final reply, or an error."""
+    deadline = clock() + timeout_seconds
+    while True:
+        news = await _chat_news(runtime, auth, handle, after=None)
+        if news.status != "running":
+            if news.hint is not None or not news.messages:
+                raise ToolError(news.hint or _ENDED_SILENT_HINT)
+            await _require_live_result_access(runtime, auth)
+            return AskResult(handle=handle, message=news.messages[-1])
+        if clock() >= deadline:
+            raise ToolError(
+                f"Daimon did not finish a reply within "
+                f"{timeout_seconds:g} seconds and is still working; wait for it with "
+                f"await_turn and handle {handle}"
+            )
+        await asyncio.sleep(min(1.0, deadline - clock()))
+
+
 def still_waiting(ctx: Context) -> OnTick:
     """Tell a waiting call's client it is alive, with an MCP progress notification.
 
@@ -2190,6 +2371,8 @@ def register_agent_chat_tools(
     ``deliver_turn_charts`` is the one exception that performs a bounded
     artifact-store write when optional link delivery is configured.
     """
+
+    _provider_chat.install(runtime, billing_config)
 
     async def pin_names(auth: AuthIdentity) -> tuple[str | None, ...]:
         return agent_pin_names(await _resolve_ma_agent(runtime, auth))

@@ -22,11 +22,12 @@ ARRIVALS = {
     "slack/daimon/adapters/slack/app.py": "_orchestrate",
     "slack/daimon/adapters/slack/direct_messages.py": "handle_direct_message",
     "teams/daimon/adapters/teams/app.py": "_orchestrate",
+    # Agent chat over MCP, for agent keys and the hub, on any provider but Claude.
+    "../core/daimon/core/agent_chat_turns.py": "_send",
 }
 
 NOT_STEERED = {
     "web": "the web app refuses a message while a reply runs, on every backend",
-    "mcp": "agent chat over MCP serves Managed Agents agents only",
     "cli and scheduler": "no person sends a message into a running reply there",
     "dm wait off": "with the direct message wait Off, each message gets its own reply",
     "files, buttons and hand-overs": "a message carrying them waits for the next reply",
@@ -85,8 +86,6 @@ def test_each_direct_message_burst_knows_its_message_keys() -> None:
 def test_the_paths_that_never_steer_still_hold_their_reason() -> None:
     web = (ADAPTERS / "web/daimon/adapters/web/chat.py").read_text()
     assert "Wait for the answer to finish." in web, NOT_STEERED["web"]
-    mcp = _tree(ADAPTERS / "mcp/daimon/adapters/mcp/tools/agent_chat.py")
-    assert _calls(mcp, "_refuse_another_provider"), NOT_STEERED["mcp"]
     for platform in ("cli", "scheduler"):
         for path in (ADAPTERS / platform).glob("daimon/**/*.py"):
             assert not _calls(_tree(path), "offer"), NOT_STEERED["cli and scheduler"]

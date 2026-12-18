@@ -17,7 +17,7 @@ from anthropic.types.beta.sessions import BetaManagedAgentsSpanModelRequestEndEv
 from daimon.adapters.mcp import resource_ports
 from daimon.adapters.mcp.auth.resolver import AuthIdentity
 from daimon.adapters.mcp.runtime import McpRuntime
-from daimon.adapters.mcp.tools import _session_gate, agent_chat, sessions
+from daimon.adapters.mcp.tools import _provider_chat, _session_gate, agent_chat, sessions
 from daimon.adapters.mcp.tools.agent_chat import (
     _archive_my_session_impl,  # pyright: ignore[reportPrivateUsage]
     _cancel_turn_impl,  # pyright: ignore[reportPrivateUsage]
@@ -565,8 +565,8 @@ async def test_public_start_turn_keeps_bundle_probe_send_and_clock(
 ) -> None:
     isolated = ma_agent(id="agent", tenant_id=TENANT, metadata={"daimon_isolated": "true"})
     monkeypatch.setattr(agent_chat, "_resolve_ma_agent", AsyncMock(return_value=isolated))
-    # A Claude agent (the provider guard's own read is tested in test_j4_create_*).
-    monkeypatch.setattr(agent_chat, "_refuse_another_provider", AsyncMock(return_value=None))
+    # A Claude agent (the provider read is tested in test_agent_chat.py's chat_ cases).
+    monkeypatch.setattr(_provider_chat, "runs_elsewhere", AsyncMock(return_value=False))
     monkeypatch.setattr(agent_chat, "_resolve_environment_name", AsyncMock(return_value="env"))
     monkeypatch.setattr(
         agent_chat,
@@ -614,8 +614,8 @@ async def test_public_continue_turn_keeps_ownership_recheck_send_and_clock(
     host_guards: list[Scope],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A Claude agent (the provider guard's own read is tested in test_j4_create_*).
-    monkeypatch.setattr(agent_chat, "_refuse_another_provider", AsyncMock(return_value=None))
+    # A Claude agent (the provider read is tested in test_agent_chat.py's chat_ cases).
+    monkeypatch.setattr(_provider_chat, "runs_elsewhere", AsyncMock(return_value=False))
     clock = dt.datetime(2026, 10, 9, 12, tzinfo=dt.UTC)
     replies: list[tuple[str, str, int, dict[str, Any]]] = [
         ("GET", "/v1/sessions/session", 200, BODY),

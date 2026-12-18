@@ -74,7 +74,18 @@ from mux.state.store import (
 )
 from mux.state.usage_ledger import AppliedUsage, OutboxRow
 from pydantic import BaseModel, Field, JsonValue, TypeAdapter
-from sqlalchemy import ColumnElement, and_, func, literal, or_, select, text, tuple_, update
+from sqlalchemy import (
+    ColumnElement,
+    Integer,
+    and_,
+    func,
+    literal,
+    or_,
+    select,
+    text,
+    tuple_,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
@@ -1043,6 +1054,79 @@ async def slots_of_thread(
     return [
         (binding_slot(await _binding(session, row.binding_id, row.generation)), row.generation)
         for row in rows.all()
+    ]
+
+
+@dataclass(frozen=True)
+class AgentThread:
+    """One journaled session of a thread bound to an agent's provider revision."""
+
+    session_id: str
+    platform: str
+    channel_id: str
+    thread_id: str
+    account_id: str | None
+    created_at: datetime
+    last_appended_at: datetime
+
+
+async def agent_threads(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    session_id: str | None = None,
+) -> list[AgentThread]:
+    """The journaled sessions whose slot's current binding runs one of `agent_id`'s
+    backend revisions, newest first (only `session_id`, given one)."""
+    statement = (
+        select(
+            JournalSession.session_id,
+            JournalSession.last_appended_at,
+            ProviderBindingSlot.platform,
+            ProviderBindingSlot.channel_id,
+            ProviderBindingSlot.thread_id,
+            ProviderBindingSlot.account_id,
+            ProviderBinding.created_at,
+        )
+        .join(ProviderBindingSlot, ProviderBindingSlot.binding_id == JournalSession.binding_id)
+        .join(
+            ProviderBinding,
+            and_(
+                ProviderBinding.binding_id == ProviderBindingSlot.binding_id,
+                ProviderBinding.generation == ProviderBindingSlot.generation,
+            ),
+        )
+        .join(
+            ChannelConfigRevision,
+            and_(
+                ChannelConfigRevision.tenant_id == ProviderBindingSlot.tenant_id,
+                ChannelConfigRevision.platform == ProviderBindingSlot.platform,
+                ChannelConfigRevision.channel_id == ProviderBindingSlot.channel_id,
+                ChannelConfigRevision.local
+                == ProviderBinding.binding["config_revision"].astext.cast(Integer),
+            ),
+        )
+        .where(
+            JournalSession.tenant_id == tenant_id,
+            ChannelConfigRevision.origin.in_(("agent", "thread")),
+            ChannelConfigRevision.agent_backend_ref[0].astext == str(agent_id),
+        )
+        .order_by(JournalSession.last_appended_at.desc())
+    )
+    if session_id is not None:
+        statement = statement.where(JournalSession.session_id == session_id)
+    return [
+        AgentThread(
+            session_id=row.session_id,
+            platform=row.platform,
+            channel_id=row.channel_id,
+            thread_id=row.thread_id,
+            account_id=row.account_id,
+            created_at=row.created_at,
+            last_appended_at=row.last_appended_at,
+        )
+        for row in (await session.execute(statement)).all()
     ]
 
 
