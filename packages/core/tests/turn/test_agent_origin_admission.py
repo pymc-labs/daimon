@@ -114,6 +114,56 @@ async def test_real_admission_refuses_even_a_reader_accepting_the_native_compone
 
 @pytest.mark.parametrize("initial_backend", [None], indirect=True)
 @pytest.mark.parametrize("provider", ["openai", "gemini"])
+async def test_the_counterpart_is_pinned_with_the_turns_own_platform_skills(
+    selector_host, provider, monkeypatch
+):
+    """The pin reads the skill lists the turn's preparation reads: a platform skill with no
+    copy there (a built-in, a named loss) changes the target, so a pin without it would
+    refuse every turn (`read_counterpart`)."""
+    from anthropic.types.beta import BetaManagedAgentsAnthropicSkill
+    from daimon.core.channel_skills import FitSkills
+    from daimon.core.turn import admission as admission_module
+
+    host = selector_host
+    service, agent, actor = preference_for(host)
+    await service.set_backend(agent, provider, 0, actor)
+    pdf = BetaManagedAgentsAnthropicSkill(type="anthropic", skill_id="pdf", version="latest")
+
+    async def platform_skills(*_a: object, **_k: object) -> FitSkills:
+        return FitSkills((pdf,))
+
+    monkeypatch.setattr(admission_module, "turn_platform_skills", platform_skills)
+    pinned = []
+
+    async def proof(request):
+        pinned.append(request.admission)
+        raise RuntimeError("stop at the pin")
+
+    existing = next(iter(host.deps.turn_runtimes.values()))
+    profile = "openai.persistent_workspace" if provider == "openai" else "gemini.inline_reuse"
+    deps = replace(
+        host.deps,
+        agent_backends=True,
+        turn_runtimes={profile: replace(existing, read_agent_counterpart=proof)},
+    )
+    with pytest.raises(AdmissionDenied):
+        await admit_impl(
+            deps,
+            origin="chat",
+            tenant_id=TENANT,
+            requester_org=RequesterOrg.HOST,
+            platform="slack",
+            external_user_id="caller",
+            channel_id="channel",
+            thread_id="new",
+            now=datetime.now(UTC),
+        )
+    (admission,) = pinned
+    assert pdf in admission.channel_skills and admission.platform_skill_ids == {"pdf"}
+
+
+@pytest.mark.parametrize("initial_backend", [None], indirect=True)
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
 async def test_prewrite_source_projection_receives_effective_seal_and_memory_policy(
     selector_host, provider, monkeypatch
 ):
