@@ -470,21 +470,28 @@ class Pool:
     async def sweep(self) -> None:
         """Remove what no conversation owns: labelled containers that stopped or that the manager
         does not track, and run directories without a volume. A volume without a run directory
-        gets one back, so retention ages it out instead of losing it with the run volume."""
+        gets one back, so retention ages it out instead of losing it with the run volume.
+
+        Each key is decided under its lock, so no start runs meanwhile: an untracked container
+        is then one nobody starts, and a listed one with another nonce was already replaced."""
         for instance in await self.runtime.list():
-            conversation = self.conversations.get(instance.key)
-            if conversation is None or conversation.nonce != instance.nonce:
-                if conversation is None or not conversation.lock.locked():
+            conversation = self.conversation(instance.key)
+            async with conversation.lock:
+                if conversation.nonce is None:
                     await self.runtime.remove(instance.key)
-            elif not instance.running:
-                await self.remove(instance.key)
-        active = self.active_keys()
+                elif conversation.nonce == instance.nonce and not instance.running:
+                    await self.drop(conversation)
         directories = _keys(self.config.run_root / "conv")
         volumes = set(await self.runtime.volumes())
-        for key in volumes - directories - active:
-            self.directories(key)[0].mkdir(mode=0o700, exist_ok=True)
-        for key in directories - volumes - active:
-            shutil.rmtree(self.directories(key)[0])
+        for key in volumes ^ directories:
+            conversation = self.conversation(key)
+            async with conversation.lock:
+                if conversation.nonce is not None:
+                    continue
+                if key in volumes:
+                    self.directories(key)[0].mkdir(mode=0o700, exist_ok=True)
+                else:
+                    shutil.rmtree(self.directories(key)[0], ignore_errors=True)
         for conversation in self.running():
             for directory in self.directories(conversation.key):
                 os.utime(directory)
@@ -495,11 +502,15 @@ class Pool:
         cutoff = self.clock() - self.config.keep_days * 86400
         known = _keys(self.config.run_root / "conv") | _keys(self.config.checkpoint_root)
         for key in known - self.active_keys():
-            present = [path for path in self.directories(key) if path.exists()]
-            if present and max(path.stat().st_mtime for path in present) < cutoff:
-                await self.runtime.drop_volume(key)
-                for path in present:
-                    shutil.rmtree(path)
+            conversation = self.conversation(key)
+            async with conversation.lock:  # a start touches the directories under it
+                if conversation.nonce is not None:
+                    continue
+                present = [path for path in self.directories(key) if path.exists()]
+                if present and max(path.stat().st_mtime for path in present) < cutoff:
+                    await self.runtime.drop_volume(key)
+                    for path in present:
+                        shutil.rmtree(path)
 
     async def stop(self) -> None:
         await asyncio.gather(*(self.remove(c.key) for c in self.running()))

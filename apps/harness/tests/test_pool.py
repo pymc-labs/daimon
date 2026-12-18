@@ -898,6 +898,26 @@ async def test_the_sweep_removes_what_no_conversation_owns(setup: Setup) -> None
     assert (conv / key(1)).stat().st_mtime > 0, "a running conversation is touched"
 
 
+async def test_the_sweep_never_removes_a_container_started_while_it_runs(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup.containers.broken = True
+    await setup.runtime.start(key(5), "n5", {}, Limits(1, 1.0, 1))
+    await setup.runtime.start(key(2), "n2", {}, Limits(1, 1.0, 1))  # a leftover of key 2
+    setup.containers.broken = False
+    remove = setup.runtime.remove
+
+    async def slow(name: str) -> None:
+        if name == key(5):  # key 2 starts while the sweep removes another container
+            assert (await setup.client.get(events(2))).status_code == 200
+        await remove(name)
+
+    monkeypatch.setattr(setup.runtime, "remove", slow)
+    await setup.pool.sweep()
+    assert set(setup.runtime.containers) == {key(2)}
+    assert setup.nonce(key(2)) == setup.pool.conversations[key(2)].nonce
+
+
 async def test_retention_deletes_conversations_unused_for_keep_days(setup: Setup) -> None:
     await setup.client.get(events(1))
     day = 86400
