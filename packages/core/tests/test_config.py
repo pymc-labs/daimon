@@ -1609,6 +1609,7 @@ def test_registration_comparison_binds_its_exact_local_and_upstream_urls() -> No
         ("https://xn--bcher-kva.example/a/../%6dcp", True, True),
         ("https://other.example/mcp", False, False),
         ("https://xn--bcher-kva.example:9443/mcp", False, False),
+        ("https://xn--bcher-kva.example:0/mcp", False, True),
         ("https://xn--bcher-kva.example/tools", False, False),
         ("https://xn--bcher-kva.example:bad/mcp", None, False),
         ("/mcp", None, False),

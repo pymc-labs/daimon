@@ -122,19 +122,29 @@ def same_mcp_endpoint(candidate: str, public_url: str) -> bool:
 
     try:
         left, right = urlsplit(candidate.strip()), urlsplit(public_url.strip())
-        return _endpoint(left, left.hostname or "") == _endpoint(right, right.hostname or "")
+        # Preserve the ordinary exclusion check's treatment of a zero port as absent.
+        return _endpoint(left, left.hostname or "", left.port or None) == _endpoint(
+            right, right.hostname or "", right.port or None
+        )
     except ValueError:
         return False
 
 
-def _endpoint(parts: SplitResult, hostname: str) -> tuple[str, str, int | None, str]:
+def _endpoint(
+    parts: SplitResult, hostname: str, port: int | None
+) -> tuple[str, str, int | None, str]:
     path = parts.path
     for _ in range(3):
         path = unquote(path)
     path = "/".join(part.split(";", 1)[0] for part in path.replace("\\", "/").split("/"))
     path = posixpath.normpath("/" + path.lstrip("/")).casefold()
     scheme = parts.scheme.lower()
-    return scheme, hostname.lower().rstrip("."), parts.port or _DEFAULT_PORTS.get(scheme), path
+    return (
+        scheme,
+        hostname.lower().rstrip("."),
+        _DEFAULT_PORTS.get(scheme) if port is None else port,
+        path,
+    )
 
 
 def same_receiver_endpoint(left: str, right: str) -> bool | None:
@@ -146,7 +156,7 @@ def same_receiver_endpoint(left: str, right: str) -> bool | None:
             parts = urlsplit(value)
             if not url.raw_host.rstrip(b".") or url.scheme not in _DEFAULT_PORTS:
                 return None
-            endpoints.append(_endpoint(parts, url.raw_host.decode("ascii")))
+            endpoints.append(_endpoint(parts, url.raw_host.decode("ascii"), parts.port))
     except (httpx.InvalidURL, ValueError):
         return None
     return endpoints[0] == endpoints[1]
