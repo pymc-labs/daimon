@@ -85,6 +85,7 @@ RULES: tuple[tuple[str, str], ...] = (
     ("tests/", "tests"),
     ("qa/", "tests"),
     ("packages/mux/", "mux"),
+    ("packages/door/daimon_door/", "door-runtime"),
     ("packages/door/", "door"),
     ("packages/adapters/web/", "web"),
     ("packages/adapters/discord/", "discord"),
@@ -123,6 +124,7 @@ DAIMON = (
     "staging-config", "journeys", "lint", "shard-check", "simulated", "recorded",
 )  # fmt: skip
 _HOSTS = (*DAIMON, "image-daimon")
+_DOOR = ("door", "door-standalone", "core", "mcp", "lint")
 
 #: Suites (matrix `suite` values, or the job's own key) each area needs.
 #: tests/test_ci_plan.py checks the leaf areas against what the tests import.
@@ -185,8 +187,9 @@ SUITES: dict[str, tuple[str, ...]] = {
     "notebook-host": (*DAIMON, "notebook-host", "image-notebook-host"),
     "report-host": (*DAIMON, "report-host", "image-report-host"),
     "compute-session": ("compute-session", "image-compute-session", "lint"),
-    # Core settings and the MCP tests import the receiver package.
-    "door": ("door", "door-standalone", "core", "mcp", "lint"),
+    "door": _DOOR,
+    # Core settings import the receiver package when the image starts.
+    "door-runtime": (*_DOOR, "image-daimon"),
 }
 #: Suites every change runs, whatever its paths. Servers outside this repository are built against
 #: the door's contract and examples, so their replay and the cards' hash test run on every pull
@@ -276,6 +279,7 @@ COMPONENTS: dict[str, tuple[str, ...]] = {
     "core": ("daimon", "mcp", "workers:all"),
     "migrations": ("daimon", "migrate", "mcp", "workers:all"),
     "mux": ("daimon", "mcp", "workers:all"),
+    "door-runtime": ("daimon", "mcp", "workers:all"),
     "deploy-workflow": ("daimon", "notebook", "report", "migrate", "mcp", "workers:all"),
     "discord": ("daimon", "workers:discord"),
     "slack": ("daimon", "workers:slack"),
