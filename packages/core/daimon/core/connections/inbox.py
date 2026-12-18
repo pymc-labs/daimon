@@ -161,13 +161,13 @@ def audience(entry: Asked, *, who: str | None = None) -> str:
 
 
 def detail(entry: Asked, *, who: str | None = None) -> str:
-    """What the request asks, in a few words; a first share also names the tools it
-    approves."""
+    """What the request asks, in a few words; a first share names the tools it approves
+    on a second line."""
     request = entry.request
     match request.kind:
         case "share":
             said = audience(entry, who=who)
-            return f"{said}. {TOOLS_IT_APPROVES}: {tool_list(entry.tools)}" if entry.tools else said
+            return f"{said}\n{TOOLS_IT_APPROVES}: {tool_list(entry.tools)}" if entry.tools else said
         case "changes":
             return CHANGES_LABEL.get(str(request.payload.get("changes")), "")
         case "tools":
