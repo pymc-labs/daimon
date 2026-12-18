@@ -401,10 +401,16 @@ def tool_content(output: ToolOutput) -> list[JsonValue]:
     ]
 
 
+def started_as(text: str, sent: JsonValue) -> bool:
+    """Whether pi's user message `text` is the one sent as `sent`. pi appends a note per image
+    it resizes, converts or drops ("[Image: ...]") after a blank line."""
+    return text == sent or text.startswith(f"{sent}\n\n[Image")
+
+
 def take(sent: list[PendingInput], text: str) -> list[PendingInput]:
-    """The first input sent with `text`, removed from `sent`; none when no text matches."""
+    """The first input sent as `text`, removed from `sent`; none when no text matches."""
     for item in sent:
-        if pi_message(item.parts)["message"] == text:
+        if started_as(text, pi_message(item.parts)["message"]):
             sent.remove(item)
             return [item]
     return []
@@ -680,7 +686,9 @@ class PiModelAdapter:
                     forwarder = asyncio.create_task(self.forward(steers, pi, sent))
                 elif kind == "message_start" and message.get("role") == "user":
                     text = message_text(message)
-                    match = next((i for i, (t, _) in enumerate(prompts) if t == text), None)
+                    match = next(
+                        (i for i, (t, _) in enumerate(prompts) if started_as(text, t)), None
+                    )
                     started = take(sent, text) if match is None else prompts.pop(match)[1]
                     for item in started:
                         await context.deliver(item.input_id)

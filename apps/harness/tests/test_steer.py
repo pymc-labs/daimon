@@ -7,6 +7,8 @@ import asyncio
 import base64
 import hashlib
 import json
+import struct
+import zlib
 
 import pytest
 from daimon_harness.journal import ConflictError, Journal
@@ -17,7 +19,17 @@ from mux.testing.fake_model_server import say
 from pydantic import JsonValue
 
 from .conftest import FakeModelAdapter, serve_harness, turn
-from .test_pi_turns import REQUEST, SETTLED, Fake, of, pi_loop, pi_turn, reply, session
+from .test_pi_turns import (
+    REQUEST,
+    SETTLED,
+    Fake,
+    of,
+    pi_loop,
+    pi_turn,
+    real_binary,
+    reply,
+    session,
+)
 from .test_service import stream_events
 
 INPUT = "/v0/turns/turn-1/input"
@@ -33,6 +45,21 @@ def user(text: str) -> JsonValue:
 
 def steer(input_id: str = "in-1", text: str = "more", *parts: JsonValue) -> dict[str, JsonValue]:
     return {"input_id": input_id, "input": [{"type": "text", "text": text}, *parts]}
+
+
+def png(width: int, height: int) -> JsonValue:
+    """A blank grayscale PNG as an image part."""
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
+    rows = zlib.compress(bytes(height * (width + 1)))
+    data = (
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", rows) + chunk(b"IEND", b"")
+    )
+    return {"type": "image", "media_type": "image/png", "data_b64": base64.b64encode(data).decode()}
 
 
 async def prompted(fake: Fake) -> None:
@@ -75,6 +102,50 @@ async def test_a_steer_reaches_pi_once_is_announced_and_is_idempotent(tmp_path, 
     assert of(events, "turn_ended") == [{"outcome": "completed"}], "nothing left undelivered"
     assert again.json() == {"input_id": "in-1", "state": "delivered"}, "a retry reads its state"
     assert [other.status_code, late.status_code, unknown.status_code] == [409, 409, 404]
+
+
+async def test_a_steer_with_an_image_is_delivered_once_whatever_pi_notes_on_it(
+    tmp_path, monkeypatch
+):
+    """pi appends a note to the text of a message whose image it resized; that is still the
+    steer, delivered, and nothing is left for core to answer again."""
+    note = "more\n\n[Image: original 3000x2000, displayed at 2000x1333.]"
+    async with pi_loop(tmp_path, monkeypatch) as (client, server, fake):
+        server.script([say("Done")])
+        fake.script(
+            [
+                {"expect": "prompt"},
+                {"expect": "steer"},
+                user(note),
+                REQUEST,
+                *reply("Done"),
+                session("hi", "Done"),
+                SETTLED,
+            ]
+        )
+        stream = asyncio.create_task(client.post("/v0/turns", json=pi_turn(open_events=True)))
+        await prompted(fake)
+        assert (await client.post(INPUT, json=steer("in-1", "more", png(8, 8)))).status_code == 202
+        events = stream_events(await stream)
+    assert of(events, "user_input") == [{"input_id": "in-1"}], "delivered"
+    assert of(events, "turn_ended") == [{"outcome": "completed"}], "nothing left undelivered"
+
+
+async def test_real_pi_delivers_a_steer_with_a_large_image_once(tmp_path, monkeypatch):
+    """The pinned binary resizes the image and notes it in the text; the steer is delivered."""
+    binary = real_binary()
+    extras = '[[provider.model]]\nid = "up-model"\ninput = ["text", "image"]\n'
+    async with pi_loop(tmp_path, monkeypatch, binary=binary, extras=extras) as (client, server, _):
+        server.script([say("First", delay_s=2), say("Second")])
+        stream = asyncio.create_task(client.post("/v0/turns", json=pi_turn(open_events=True)))
+        await server.wait_for_requests(1)
+        body = steer("in-1", "look at this", png(3000, 2000))
+        assert (await client.post(INPUT, json=body)).status_code == 202
+        events = stream_events(await stream)
+    assert of(events, "user_input") == [{"input_id": "in-1"}], "delivered"
+    assert of(events, "turn_ended") == [{"outcome": "completed"}], "nothing left undelivered"
+    assert len(server.requests) == 2, "pi answered the steer in the same turn"
+    assert "[Image:" in json.dumps(server.requests[1].body), "pi noted the resize"
 
 
 @pytest.mark.parametrize("held", [True, False])
