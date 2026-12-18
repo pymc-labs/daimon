@@ -9,7 +9,7 @@ import json
 import httpx
 import pytest
 from mux.drivers.selfhosted.wire import Event
-from mux.testing.fake_model_server import say
+from mux.testing.fake_model_server import call_tool, say
 from pydantic import JsonValue
 
 from .test_pi_turns import (
@@ -20,6 +20,7 @@ from .test_pi_turns import (
     of,
     pi_loop,
     pi_turn,
+    real_binary,
     reply,
     session,
 )
@@ -208,4 +209,18 @@ async def test_a_failed_worker_never_reads_as_success_and_shares_the_tool_budget
         "Task 1 answer:\nwrote first\n\nTask 2 failed:\nMaximum tool calls exceeded"
     )
     assert thread(events, "w2", "thread_ended") == [{"thread_id": "w2", "outcome": "errored"}]
+    assert_one_usage_outcome_each(events)
+
+
+async def test_real_pi_runs_a_worker_and_reads_its_answer(tmp_path, monkeypatch):
+    binary = real_binary()
+    async with pi_loop(tmp_path, monkeypatch, binary=binary) as (client, server, _):
+        delegate = call_tool("delegate", {"tasks": ["first"]})
+        server.script([delegate, say("worker-answer-3b9d"), say("Done")])
+        events = stream_events(await client.post("/v0/turns", json=workers_turn(1)))
+    assert of(events, "turn_ended") == [{"outcome": "completed"}]
+    (result,) = thread(events, None, "tool_result")
+    assert result["output"] == "Task 1 answer:\nworker-answer-3b9d", "the worker's last answer"
+    assert len(thread(events, "w1", "usage")) == 1, "metered under its thread"
+    assert "worker-answer-3b9d" in json.dumps(server.requests[-1].body), "the turn reads it"
     assert_one_usage_outcome_each(events)

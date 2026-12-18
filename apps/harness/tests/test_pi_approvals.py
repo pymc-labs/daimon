@@ -304,3 +304,22 @@ async def test_real_pi_resumes_a_parked_turn_with_a_request_the_messages_api_acc
     messages = request.body["messages"]
     assert [m["role"] for m in messages][-3:] == ["assistant", "user", "user"], "the shape pi sends"
     assert_messages_api_accepts(messages)
+
+
+async def test_real_pi_waits_on_an_approval_dialog_and_runs_the_approved_call(
+    tmp_path, monkeypatch
+):
+    binary = real_binary()
+    body = pi_turn("write a.txt", tool_policy={"write": "ask"})
+    async with pi_loop(tmp_path, monkeypatch, binary=binary) as (client, server, _):
+        server.script([call_tool("write", {"path": "a.txt", "content": "x"}), say("Done")])
+        stream = asyncio.create_task(client.post("/v0/turns", json=body))
+        action = await pending_action(client)
+        decision = {"action_id": action["action_id"], "decision": "allow"}
+        assert (await client.post("/v0/turns/turn-1/actions", json=decision)).status_code == 200
+        events = await ended(client)
+        stream.cancel()
+    assert of(events, "turn_ended") == [{"outcome": "completed"}], "the turn goes on"
+    (result,) = of(events, "tool_result")
+    assert result["is_error"] is False and written(tmp_path), "the approved call ran"
+    assert len(server.requests) == 2, "and pi sent its result back"

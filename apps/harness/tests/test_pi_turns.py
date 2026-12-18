@@ -22,7 +22,7 @@ from daimon_harness.providers import load_registry
 from daimon_harness.relay import provider_auth
 from daimon_harness.tools import HarnessTool, ToolOutput
 from mux.drivers.selfhosted.wire import Event, TurnRequest
-from mux.testing.fake_model_server import FakeModelServer, call_tool, fail, say
+from mux.testing.fake_model_server import FakeModelServer, Usage, call_tool, fail, say
 from mux.testing.fake_model_server.runner import serve
 from pydantic import JsonValue
 
@@ -529,3 +529,24 @@ async def test_real_pi_gives_the_model_a_failed_call_and_its_reason(tmp_path, mo
     (result,) = of(events, "tool_result")
     assert result["is_error"] is True, "and it reads as failed"
     assert "no such file or directory" in json.dumps(server.requests[1].body), "with why"
+
+
+async def test_real_pi_compacts_a_long_conversation_through_the_relay(tmp_path, monkeypatch):
+    """Past its window, pi summarizes the conversation through the relay, metered; the next
+    turn's request carries the summary."""
+    binary = real_binary()
+    extras = '[[provider.model]]\nid = "up-model"\ncontext_window = 65536\n'
+    full = Usage(input_tokens=60_000)  # past the window less what pi reserves
+    async with pi_loop(tmp_path, monkeypatch, binary=binary, extras=extras) as (client, server, _):
+        long = say("word " * 20_000, usage=full)  # more than pi keeps unsummarized
+        server.script([long, say("summary-5e1f"), say("Done")])
+        first = stream_events(await client.post("/v0/turns", json=pi_turn("start")))
+        body = {**pi_turn("go on"), "turn_id": "turn-2", "idempotency_key": "key-2"}
+        second = stream_events(await client.post("/v0/turns", json=body))
+        history = Journal(tmp_path / "home").history("session-1")
+    for events in (first, second):
+        assert of(events, "turn_ended") == [{"outcome": "completed"}]
+        assert_one_usage_outcome_each(events)
+    assert len(of(first, "usage")) == 2, "the summary request is metered too"
+    assert any(entry.get("type") == "compaction" for entry in history), "pi kept its summary"
+    assert "summary-5e1f" in json.dumps(server.requests[-1].body), "and sends it on"
