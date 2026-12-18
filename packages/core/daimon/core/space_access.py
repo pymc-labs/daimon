@@ -46,6 +46,8 @@ from daimon.core.stores import spaces as space_store
 from daimon.core.stores.access_policy import load_access_policy, spaces_on
 from daimon.core.stores.agent_tool_rules import (
     _NEW_KEY,  # pyright: ignore[reportPrivateUsage]
+    StoredAgentToolRule,
+    current_rows,
 )
 from daimon.core.stores.spaces import GrantRow, KeyRow, RuleRow, SignInRow, SpaceIds, SpaceRows
 from daimon.core.tool_safety import ResolvedAgentToolRule, stricter_agent_tool_rule
@@ -331,16 +333,22 @@ def server_matches(
         if (r.channel_id is None or r.channel_id == visible.room)
         and (r.space_id is None or r.space_id in sources)
     ]
-    held = {(r.space_id, r.channel_id, r.tool_key) for r in rows}
-    for r in rows:
-        key = current_tool_key(r.tool_key)
-        if key != r.tool_key and (r.space_id, r.channel_id, key) in held:
-            continue
+    for r in current_rows(rows, key=lambda row: ((row.space_id, row.channel_id), row.tool_key)):
         if r.rule is None or not same_mcp_url(r.server_url, server_url):
             continue
         if r.space_id not in visible.order and r.rule not in ("deny", "ask"):
             continue  # outside the Spaces in reach, only a rule that narrows holds
-        yield _tool(key), r
+        yield _tool(current_tool_key(r.tool_key)), r
+
+
+def current_space_rows(rows: Iterable[StoredAgentToolRule]) -> list[StoredAgentToolRule]:
+    return current_rows(
+        rows,
+        key=lambda r: (
+            (r.tenant_id, r.space_id, r.agent_id if r.space_id is None else None, r.channel_id),
+            r.tool_key,
+        ),
+    )
 
 
 def resolve_server_matches(
@@ -519,6 +527,7 @@ __all__ = [
     "Spaces",
     "Standing",
     "Visible",
+    "current_space_rows",
     "current_tool_key",
     "load_spaces",
     "normalize_channel_id",
