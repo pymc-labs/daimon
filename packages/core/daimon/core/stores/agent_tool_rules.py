@@ -194,29 +194,28 @@ async def list_rules(
     return [_view(row) for row in _current(rows)]
 
 
+_STORED_RULE_COLUMNS = (
+    AgentToolRuleRecord.tenant_id,
+    AgentToolRuleRecord.space_id,
+    AgentToolRuleRecord.agent_id,
+    AgentToolRuleRecord.agent_name,
+    AgentToolRuleRecord.tool_key,
+    AgentToolRuleRecord.channel_id,
+    AgentToolRuleRecord.server_url,
+    AgentToolRuleRecord.rule,
+    AgentToolRuleRecord.scope,
+    AgentToolRuleRecord.revision,
+    AgentToolRuleRecord.set_by,
+    AgentToolRuleRecord.set_at,
+)
+
+
 async def list_stored_rules(
     session: AsyncSession, *, tenant_id: uuid.UUID
 ) -> list[StoredAgentToolRule]:
     """Include both saved aliases and tombstones with their original placement."""
     row = AgentToolRuleRecord
-    query = (
-        select(
-            row.tenant_id,
-            row.space_id,
-            row.agent_id,
-            row.agent_name,
-            row.tool_key,
-            row.channel_id,
-            row.server_url,
-            row.rule,
-            row.scope,
-            row.revision,
-            row.set_by,
-            row.set_at,
-        )
-        .where(row.tenant_id == tenant_id)
-        .order_by(row.id)
-    )
+    query = select(*_STORED_RULE_COLUMNS).where(row.tenant_id == tenant_id).order_by(row.id)
     with session.no_autoflush:
         rows = (await session.execute(query)).mappings()
     return [StoredAgentToolRule.model_validate(saved) for saved in rows]
@@ -255,17 +254,15 @@ async def get_space_rule(
     channel_id: str | None = None,
 ) -> StoredAgentToolRule | None:
     row = AgentToolRuleRecord
-    held = await session.scalar(
-        select(row).where(
-            row.tenant_id == tenant_id,
-            row.space_id == space_id,
-            row.tool_key == tool_key,
-            row.channel_id.is_not_distinct_from(channel_id),
-        )
+    query = select(*_STORED_RULE_COLUMNS).where(
+        row.tenant_id == tenant_id,
+        row.space_id == space_id,
+        row.tool_key == tool_key,
+        row.channel_id.is_not_distinct_from(channel_id),
     )
-    if held is None:
-        return None
-    return StoredAgentToolRule(space_id=held.space_id, **_view(held).model_dump())
+    with session.no_autoflush:
+        held = (await session.execute(query)).mappings().one_or_none()
+    return StoredAgentToolRule.model_validate(held) if held is not None else None
 
 
 async def rule_writer_space(
@@ -468,7 +465,35 @@ async def validate_rule_edit(
     scope: Scope,
     actor: Subject,
 ) -> None:
-    """Check the same authorization and input constraints as the writer, without locking."""
+    """Check authorization and inputs on a clean session without flushing or locking."""
+    # Even inside no_autoflush, the policy's shadow read can flush when it starts a savepoint.
+    if session.new or session.dirty or session.deleted:
+        raise ValueError("Rule edit validation requires a session without pending changes.")
+    await _check_rule_edit(
+        session,
+        tenant_id=tenant_id,
+        agent_name=agent_name,
+        tool_key=tool_key,
+        channel_id=channel_id,
+        server_url=server_url,
+        rule=rule,
+        scope=scope,
+        actor=actor,
+    )
+
+
+async def _check_rule_edit(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    agent_name: str,
+    tool_key: str,
+    channel_id: str | None,
+    server_url: str,
+    rule: Rule | None,
+    scope: Scope,
+    actor: Subject,
+) -> None:
     action = (
         Action.SET_AGENT_TOOL_RULE if channel_id is None else Action.SET_CHANNEL_AGENT_TOOL_RULE
     )
@@ -525,7 +550,7 @@ async def set_rule(
     `expected_revision=None` is an unconditional admin edit. For CAS, zero
     means no row yet. A clear of a missing row still writes revision one.
     """
-    await validate_rule_edit(
+    await _check_rule_edit(
         session,
         tenant_id=tenant_id,
         agent_name=agent_name,

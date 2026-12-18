@@ -30,8 +30,7 @@ record made by hand is only a value: nothing accepts one as permission.
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
@@ -40,6 +39,7 @@ from typing import Any, Final, Literal
 import structlog
 from daimon.core import spaces
 from daimon.core.call_place import CallPlace
+from daimon.core.db import read_only_snapshot
 from daimon.core.space_access import (
     NoRoom,
     Place,
@@ -290,7 +290,7 @@ async def decide_operation(
     if not on:
         return Off(caller, operation)
     try:
-        async with _snapshot(own) as session:
+        async with read_only_snapshot(own) as session:
             return await _decide_on(session, caller, operation, clock)
     except AccessPolicyUnreadable:
         return Unreadable(caller, operation, "policy", retryable=False)
@@ -317,14 +317,6 @@ async def _switch_on(sessions: async_sessionmaker[AsyncSession], tenant_id: uuid
     async with sessions() as session, session.begin():
         await session.execute(text(f"SET LOCAL statement_timeout = {SWITCH_STATEMENT_TIMEOUT_MS}"))
         return await spaces_on(session, tenant_id)
-
-
-@asynccontextmanager
-async def _snapshot(sessions: async_sessionmaker[AsyncSession]) -> AsyncIterator[AsyncSession]:
-    """A read-only REPEATABLE READ transaction of the decision's own."""
-    async with sessions() as session:
-        await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"))
-        yield session
 
 
 async def _decide_on(

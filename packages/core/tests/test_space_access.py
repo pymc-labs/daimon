@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
+from daimon.core import space_access
 from daimon.core._models import (
     AgentGitHubGrant,
     AgentMcpCredential,
@@ -674,4 +675,7 @@ def test_server_matches_keep_the_rows_that_produced_the_room_answer() -> None:
     matches = tuple(server_matches(place, OPEN, rules=rows, server_url=FIND))
     assert tuple(tool for tool, _ in matches) == ("lookup", "lookup")
     assert matches[0][1] is global_row and matches[1][1] is room_row
-    assert resolve_server_matches(matches) == server_rules(place, OPEN, rules=rows, server_url=FIND)
+    expected = {"lookup": ResolvedAgentToolRule(rule="deny")}
+    assert resolve_server_matches(matches) == expected
+    assert server_rules(place, OPEN, rules=rows, server_url=FIND) == expected
+    assert {"server_matches", "resolve_server_matches"} <= set(space_access.__all__)

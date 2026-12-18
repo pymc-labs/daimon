@@ -16,7 +16,7 @@ import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from daimon.core._models import Base
+from daimon.core._models import AgentToolRuleRecord, Base
 from daimon.core.authz import Subject
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.stores import agent_tool_rules, github_access
@@ -24,7 +24,15 @@ from daimon.core.stores.agent_rekey import rekey_agent
 from daimon.core.stores.spaces import room_set_id, workspace_space_id
 from daimon.testing.factories import make_account, make_tenant
 from daimon.testing.migrations import load_migration
-from sqlalchemy import Column, Connection, PrimaryKeyConstraint, Table, UniqueConstraint, text
+from sqlalchemy import (
+    Column,
+    Connection,
+    PrimaryKeyConstraint,
+    Table,
+    UniqueConstraint,
+    select,
+    text,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -755,3 +763,55 @@ async def test_rule_insert_preflight_reads_the_same_space_key_as_the_trigger(
     )
     assert saved is not None
     assert (saved.agent_id, saved.space_id, saved.rule, saved.revision) == (agent, space, None, 1)
+
+    await db_session.execute(
+        text(
+            "INSERT INTO space_agents (tenant_id, agent_uuid, ma_agent_id, agent_name, space_id)"
+            " VALUES (:tenant, :agent, 'agent-mapped', 'example', :space)"
+        ),
+        {"tenant": tenant, "agent": uuid.uuid4(), "space": space},
+    )
+    assert (
+        await agent_tool_rules.rule_writer_space(
+            db_session, tenant_id=tenant, agent_id="agent-mapped"
+        )
+        == space
+    )
+    assert (
+        await agent_tool_rules.rule_writer_space(
+            db_session, tenant_id=tenant, agent_id="agent-unmapped"
+        )
+        is None
+    )
+    await agent_tool_rules.set_rule(
+        db_session,
+        tenant_id=tenant,
+        agent_id="agent-unmapped",
+        agent_name="example",
+        tool_key=key,
+        channel_id="room-one",
+        server_url="https://source.example/mcp",
+        rule="deny",
+        actor=Subject(is_admin=True),
+        set_by="admin",
+        expected_revision=0,
+    )
+    room_key = dict(tenant_id=tenant, space_id=space, tool_key=key, channel_id="room-one")
+    assert await agent_tool_rules.get_space_rule(db_session, **room_key) is None
+    cached = await db_session.scalar(
+        select(AgentToolRuleRecord).where(AgentToolRuleRecord.channel_id == "room-one")
+    )
+    assert cached is not None and cached.space_id is None
+    await db_session.execute(
+        text("UPDATE agent_tool_rules SET space_id = :space WHERE id = :id"),
+        {"space": space, "id": cached.id},
+    )
+    occupied = await agent_tool_rules.get_space_rule(db_session, **room_key)
+    assert occupied is not None
+    assert (
+        occupied.agent_id,
+        occupied.space_id,
+        occupied.channel_id,
+        occupied.rule,
+        occupied.revision,
+    ) == ("agent-mapped", space, "room-one", "deny", 1)
