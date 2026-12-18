@@ -538,6 +538,7 @@ class PiModelAdapter:
                     request.model,
                     web_search=request.web_search,
                     videos=context.videos if thread_id is None and "video" in entry.input else None,
+                    named=context.named,
                 )
                 files = pi_files(
                     pi_models(provider, entry, relay.base_url(provider), capability),

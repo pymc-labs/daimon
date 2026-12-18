@@ -6,7 +6,8 @@ returned to the loop byte for byte, and closed by exactly one usage outcome: a
 `usage` event, a zero `usage` event when the provider refused the request, or a
 `usage_unavailable` error. A provider that can say later what a request cost may
 turn that error into a `usage` event, after the turn if need be (`report_late`).
-`forward` and `meter` work without a turn.
+When that report is an estimate, the provider's record still replaces it if it appears within
+about a day (`keep_looking`). `forward` and `meter` work without a turn.
 
 pi carries no video, so a clip the person shared reaches the model here: the harness binds its
 bytes to the turn under a marker with a fresh nonce, and the relay attaches the clip to the user
@@ -24,10 +25,11 @@ import re
 import secrets
 import socket
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from typing import Literal, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -44,6 +46,8 @@ from .runtime import Video
 logger = logging.getLogger("daimon_harness.relay")
 
 Emit = Callable[[EventType, dict[str, JsonValue]], Awaitable[None]]
+# Keeps a request's generation id, by request id, as soon as its answer names it.
+Named = Callable[[str, str], Awaitable[None]]
 
 # The path each API style posts to, under the provider's base URL. Messages
 # providers name their base URL without `/v1`, as the Anthropic SDK does.
@@ -373,8 +377,14 @@ def failed(event: Mapping[str, object]) -> bool:
 class Reply:
     """The upstream answer to one request. Read `chunks()` to the end for its usage."""
 
-    def __init__(self, upstream: httpx.Response, style: ApiStyle) -> None:
+    def __init__(
+        self,
+        upstream: httpx.Response,
+        style: ApiStyle,
+        named: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
         self.upstream = upstream
+        self.named = named
         self.status = upstream.status_code
         self.refused = self.status >= 400
         self.content_type = (
@@ -389,6 +399,12 @@ class Reply:
         # before its first byte still has it, and a messages body names the upstream message.
         self.generation_id = text(upstream.headers.get("x-generation-id"))
 
+    async def tell(self) -> None:
+        """Pass the generation id to `named` once, as soon as the answer names it."""
+        if self.named is not None and (found := self.generation_id or self.meter.generation_id):
+            named, self.named = self.named, None
+            await named(found)
+
     async def chunks(self) -> AsyncIterator[bytes]:
         """The answer as sent; a body or stream event that reports a failure keeps only its
         error's code, message and type."""
@@ -397,15 +413,21 @@ class Reply:
             return
         if "text/event-stream" not in self.content_type:
             body = b"".join([chunk async for chunk in self.upstream.aiter_bytes()])
-            yield self.read(body) or body
+            scrubbed = self.read(body)
+            await self.tell()
+            yield scrubbed or body
             return
         events = EventStream()
         async for chunk in self.upstream.aiter_bytes():
             for raw, payload in events.feed(chunk):
-                yield self.event(raw, payload)
+                sent = self.event(raw, payload)
+                await self.tell()
+                yield sent
         if rest := events.rest():  # a last event the stream did not close
             for raw, payload in events.feed(rest + b"\n\n"):
-                yield self.event(raw, payload)
+                sent = self.event(raw, payload)
+                await self.tell()
+                yield sent
 
     def event(self, raw: bytes, payload: bytes | None) -> bytes:
         scrubbed = self.read(payload) if payload is not None else None
@@ -478,6 +500,12 @@ LOOKUP_FIELDS = (
 )
 # Requests closed as `usage_unavailable` whose usage is still to come, by request id.
 lookups: dict[str, asyncio.Task[None]] = {}
+# A request billed by its estimate is asked about again 1, 2, 4 ... 1024 minutes after it, and
+# a day after it: the gateway's record replaces the estimate when it appears (`keep_looking`).
+SETTLE_AT_S = (*(60.0 * 2**n for n in range(11)), 86_400.0)
+# Those estimates still asked about, by request id. The journal keeps them (an estimated `usage`
+# naming its generation), so a restart asks on; they never hold the harness busy.
+settling: dict[str, asyncio.Task[None]] = {}
 
 # An estimate counts about 4 bytes a token, and an image (a long base64 run) at a typical
 # image's tokens rather than its bytes.
@@ -606,14 +634,20 @@ def generation_usage(record: Mapping[str, object], generation_id: str) -> Usage 
         return None
 
 
-async def look_up(provider: Provider, auth: Mapping[str, str], generation_id: str) -> Usage | None:
-    """Ask the provider what one request cost, a few times while it records it in full."""
+async def look_up(
+    provider: Provider,
+    auth: Mapping[str, str],
+    generation_id: str,
+    delays: Sequence[float] | None = None,
+) -> Usage | None:
+    """Ask the provider what one request cost, after each delay (`LOOKUP_DELAYS_S`) until it
+    has recorded it in full."""
     assert provider.usage_lookup is not None
     url = provider.base_url.rstrip("/") + "/" + provider.usage_lookup
     async with httpx.AsyncClient(
         transport=upstream_transport(), timeout=LOOKUP_TIMEOUT_S, follow_redirects=False
     ) as client:
-        for delay in LOOKUP_DELAYS_S:
+        for delay in LOOKUP_DELAYS_S if delays is None else delays:
             await asyncio.sleep(delay)
             with suppress(httpx.HTTPError):
                 found = await client.get(url, params={"id": generation_id}, headers=dict(auth))
@@ -641,10 +675,12 @@ def usage_event(
 
 
 def unseen_ending(
-    started: Mapping[str, JsonValue], message: str
+    started: Mapping[str, JsonValue], message: str, *, later: bool = False
 ) -> list[tuple[Literal["error", "usage"], dict[str, JsonValue]]]:
-    """How a request nobody saw end is closed, from its `model_request_started` data:
-    `usage_unavailable`, then its estimate when the start recorded what it sent."""
+    """How a request nobody saw end is closed, from its `model_request_started` data and the
+    generation its answer named (`Journal.pending_starts`): `usage_unavailable`, then its
+    estimate when the start recorded what it sent. `later` leaves the usage of a named
+    generation to `report_late`, as for a request seen cut."""
     request_id, sent = str(started.get("request_id")), started.get("estimated_input_tokens")
     if type(sent) is not int:  # a loop whose relay records no estimate
         return [
@@ -658,9 +694,13 @@ def unseen_ending(
                 },
             )
         ]
-    estimate = Usage(sent, 0, 0, 0, estimated=True)
+    named = text(started.get("generation_id"))
+    estimate = Usage(sent, 0, 0, 0, generation_id=named, estimated=True)
+    error = unavailable(request_id, estimate, message)
+    if later and named is not None:
+        return [("error", error)]
     return [
-        ("error", unavailable(request_id, estimate, message)),
+        ("error", error),
         ("usage", usage_record(request_id, str(started.get("model")), estimate)),
     ]
 
@@ -675,15 +715,21 @@ async def report_late(
 ) -> None:
     """The `usage` of a request already closed as `usage_unavailable`: the provider's record of
     it when the provider keeps one, else the estimate. It may land after the turn ended; the
-    host bills it then. A cancelled report emits nothing: the journal still shows the request
-    open, and the next start reports it (`Supervisor.report_unsettled`)."""
-    try:
-        found = None
-        if provider.usage_lookup is not None and estimate.generation_id is not None:
+    host bills it then. A lookup that fails reports the estimate. A cancelled report emits
+    nothing: the journal still shows the request open, and the next start reports it
+    (`Supervisor.report_unsettled`)."""
+    found = None
+    if provider.usage_lookup is not None and estimate.generation_id is not None:
+        try:
             found = await look_up(provider, auth, estimate.generation_id)
+        except Exception as exc:
+            logger.warning(
+                "relay.lookup_failed request_id=%s error=%s", request_id, type(exc).__name__
+            )
+    try:
         await emit("usage", usage_event(provider, request_id, model, found or estimate))
     except Exception as exc:
-        logger.warning("relay.lookup_failed request_id=%s error=%s", request_id, type(exc).__name__)
+        logger.warning("relay.report_failed request_id=%s error=%s", request_id, type(exc).__name__)
 
 
 def report(
@@ -702,6 +748,37 @@ def report(
     lookups[request_id] = task
     task.add_done_callback(lambda _: lookups.pop(request_id, None))
     return task
+
+
+def keep_looking(
+    provider: Provider,
+    auth: Mapping[str, str],
+    emit: Emit,
+    request_id: str,
+    model: str,
+    generation_id: str,
+    age: float = 0.0,
+) -> None:
+    """Ask again, at each `SETTLE_AT_S` mark past `age` seconds since a request was billed by
+    its estimate, for the provider's record of it, and emit it as the request's usage when
+    found. Once per request, in its own task; a provider with no lookup is never asked."""
+    if provider.usage_lookup is None or request_id in settling:
+        return
+    marks = [at for at in SETTLE_AT_S if at > age]
+    delays = [mark - before for before, mark in zip((age, *marks), marks, strict=False)]
+
+    async def ask() -> None:
+        try:
+            if (found := await look_up(provider, auth, generation_id, delays)) is not None:
+                await emit("usage", usage_event(provider, request_id, model, found))
+        except Exception as exc:
+            logger.warning(
+                "relay.settle_failed request_id=%s error=%s", request_id, type(exc).__name__
+            )
+
+    if marks:
+        settling[request_id] = task = asyncio.create_task(ask())
+        task.add_done_callback(lambda _: settling.pop(request_id, None))
 
 
 def with_videos(body: bytes, videos: Mapping[str, Video]) -> bytes:
@@ -777,10 +854,12 @@ async def forward(
     headers: Mapping[str, str] | None = None,
     web_search: bool = False,
     request_id: str | None = None,
+    named: Named | None = None,
 ) -> AsyncIterator[Reply]:
     """Send one metered model request upstream, never retried.
 
-    `auth` is the provider's key headers; `model` is the id events carry. `web_search`
+    `auth` is the provider's key headers; `model` is the id events carry. `named` keeps the
+    generation id as soon as the answer names it, so a restart can still look it up. `web_search`
     adds the provider's search tool to the body (see `with_extras`); a refused search raises
     before anything is recorded. On exit exactly one usage outcome is emitted: a request that
     never connected is a zero `usage`, and one that ended without usage is
@@ -806,7 +885,8 @@ async def forward(
             content=body,
             headers={"content-type": "application/json", **(headers or {}), **auth},
         ) as upstream:
-            reply = Reply(upstream, provider.api)
+            reply = Reply(upstream, provider.api, named and partial(named, request_id))
+            await reply.tell()  # a header names it before the body
             yield reply
     except httpx.HTTPError as exc:
         unsent = reply is None and isinstance(exc, httpx.ConnectError | httpx.ConnectTimeout)
@@ -854,6 +934,7 @@ class Grant:
     web_search: bool = False  # the turn's search switch
     # The turn's bound clips, by marker: a live view, so a steer's clip counts once bound.
     videos: Mapping[str, Video] = field(default_factory=dict[str, Video])
+    named: Named | None = None  # keeps each request's generation id (`forward`)
 
 
 class ModelRelay:
@@ -876,6 +957,7 @@ class ModelRelay:
         *,
         web_search: bool = False,
         videos: Mapping[str, Video] | None = None,
+        named: Named | None = None,
     ) -> str:
         """A new capability; the loop sends it as its API key.
 
@@ -889,6 +971,7 @@ class ModelRelay:
             emit,
             web_search,
             {} if videos is None else videos,
+            named,
         )
         return capability
 
@@ -991,6 +1074,7 @@ class ModelRelay:
                     name: request.headers[name] for name in LOOP_HEADERS if name in request.headers
                 },
                 web_search=grant.web_search,
+                named=grant.named,
             ) as reply:
                 downstream = web.StreamResponse(
                     status=reply.status, headers={"Content-Type": reply.content_type}

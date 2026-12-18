@@ -3,14 +3,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from pathlib import Path
+from typing import cast
 
 import httpx
 import pytest
+from daimon_harness import relay as relay_module
 from daimon_harness.codex_adapter import CodexModelAdapter
 from daimon_harness.journal import Journal
 from daimon_harness.pi_adapter import PiModelAdapter
 from daimon_harness.providers import ProviderRegistry, azure, openrouter
-from daimon_harness.relay import Usage, lookups, unavailable
+from daimon_harness.relay import SETTLE_AT_S, Usage, lookups, settling, unavailable, usage_record
 from daimon_harness.service import capabilities, create_app, loop_adapter
 from mux.drivers.selfhosted.wire import Event, TurnRequest, required_capabilities
 from pydantic import JsonValue
@@ -275,6 +277,77 @@ async def test_a_lookup_cut_by_a_stop_is_taken_up_again_at_start(tmp_path: Path)
     lookups.pop("slow", None)
     # No provider serves the model any more, so the recorded estimate is what is reported.
     assert [(e.data["output_tokens"], e.data["estimated"]) for e in usage] == [(7, True)]
+
+
+RECORDED = Usage(50, 0, 9, 0, cost_usd="0.0002", generation_id="gen-1")
+
+
+@pytest.fixture
+def gateway(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, list[float] | None]]:
+    """The pi loop on the gateway preset, whose lookup finds `RECORDED`: each ask's generation
+    and the waits it was given."""
+    monkeypatch.setenv("HARNESS_LOOP", "pi")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    asks: list[tuple[str, list[float] | None]] = []
+
+    async def look_up(_p: object, _a: object, generation_id: str, delays=None) -> Usage:
+        asks.append((generation_id, None if delays is None else list(delays)))
+        return RECORDED
+
+    monkeypatch.setattr(relay_module, "look_up", look_up)
+    return asks
+
+
+def usages(home: Path) -> list[tuple[int, bool]]:
+    journal = Journal(home)
+    try:
+        found = [e.data for e in journal.events("session-1") if e.type == "usage"]
+    finally:
+        journal.close()
+    return [
+        (int(cast(int, each["output_tokens"])), each.get("estimated") is True) for each in found
+    ]
+
+
+async def test_a_restart_looks_up_a_request_whose_answer_named_its_generation(
+    tmp_path: Path, gateway: list[tuple[str, list[float] | None]]
+) -> None:
+    journal = Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+    assert journal.claim(request)
+    journal.append(request, "status_running", {})
+    started = {"request_id": "cut", "model": "openrouter/m", "estimated_input_tokens": 50}
+    journal.append(request, "model_request_started", cast(dict[str, JsonValue], started))
+    journal.name_generation(request, "cut", "gen-1")
+    journal.close()
+    app = create_app(home=tmp_path, token="test", adapter=FakeModelAdapter())
+    async with app.router.lifespan_context(app):
+        await asyncio.gather(*lookups.values())
+    assert gateway == [("gen-1", None)]
+    assert usages(tmp_path) == [(9, False)], "the record, never the estimate first"
+
+
+async def test_a_restart_between_an_estimate_and_its_record_asks_on(
+    tmp_path: Path, gateway: list[tuple[str, list[float] | None]]
+) -> None:
+    journal = Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+    assert journal.claim(request)
+    journal.append(request, "status_running", {})
+    estimate = Usage(50, 0, 0, 0, generation_id="gen-1", estimated=True)
+    journal.append(request, "model_request_started", {"request_id": "cut", "model": "openrouter/m"})
+    journal.append(request, "error", unavailable("cut", estimate))
+    journal.append(request, "usage", usage_record("cut", "openrouter/m", estimate))
+    journal.append(request, "turn_ended", {"outcome": "interrupted"})
+    journal.close()
+    app = create_app(home=tmp_path, token="test", adapter=FakeModelAdapter())
+    async with app.router.lifespan_context(app):
+        assert not app.state.supervisor.busy(), "a request settling never holds the worker"
+        await asyncio.gather(*settling.values())
+    ((generation, delays),) = gateway
+    assert generation == "gen-1" and delays is not None
+    assert len(delays) == len(SETTLE_AT_S) and 0 < sum(delays) <= SETTLE_AT_S[-1]
+    assert usages(tmp_path) == [(0, True), (9, False)]
 
 
 async def test_invocation_json_accept_poll_cancel_and_validation(

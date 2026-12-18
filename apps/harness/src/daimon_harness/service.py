@@ -102,10 +102,12 @@ from .pi_adapter import PiModelAdapter, check_pi_version
 from .providers import ProviderRegistry, UnknownModelError, load_registry
 from .relay import (
     check_extras,
+    keep_looking,
     lookups,
     provider_auth,
     recorded_estimate,
     report,
+    settling,
     unseen_ending,
     usage_record,
 )
@@ -534,7 +536,12 @@ class Supervisor:
 
     async def report_unsettled(self, session_id: str | None = None) -> None:
         """Take up again each request the journal shows closed as `usage_unavailable` and not
-        yet reported, as a stop, restart or eviction left it (`relay.report`)."""
+        yet reported, as a stop, restart or eviction left it (`relay.report`), and each one
+        billed by its estimate whose record may still appear (`keep_looking`)."""
+        now = datetime.now(UTC)
+        for request, usage in await self.io(self.journal.estimated, session_id):
+            age = (now - usage.at).total_seconds()
+            self.keep_looking(request, usage.data, usage.thread_id, age)
         for request, error, model in await self.io(self.journal.unsettled, session_id):
             request_id = str(error.data.get("request_id"))
             estimate = recorded_estimate(error.data)
@@ -549,6 +556,8 @@ class Supervisor:
             ) -> None:
                 await self.io(self.durable_append, request, kind, data, thread_id)
                 self.changed.set()
+                if kind == "usage":
+                    self.keep_looking(request, data, thread_id)
 
             try:
                 provider = self.registry.resolve(model).provider
@@ -557,6 +566,31 @@ class Supervisor:
                 continue
             keys = self.provider_keys.get(provider.id, {})
             report(provider, keys, emit, request_id, model, estimate)
+
+    def keep_looking(
+        self,
+        request: TurnRequest,
+        usage: dict[str, JsonValue],
+        thread_id: str | None,
+        age: float = 0.0,
+    ) -> None:
+        """Ask on, for about a day, for the provider's record of a request billed by an
+        estimate that names its generation (`relay.keep_looking`)."""
+        generation, model = usage.get("generation_id"), str(usage.get("model"))
+        if usage.get("estimated") is not True or not isinstance(generation, str):
+            return
+        try:
+            provider = self.registry.resolve(model).provider
+        except UnknownModelError:
+            return
+
+        async def emit(kind: EventType, data: dict[str, JsonValue]) -> None:
+            await self.io(self.durable_append, request, kind, data, thread_id)
+            self.changed.set()
+
+        keys = self.provider_keys.get(provider.id, {})
+        request_id = str(usage.get("request_id"))
+        keep_looking(provider, keys, emit, request_id, model, generation, age)
 
     def refresh_unhealthy(self) -> None:
         self.unhealthy = any(
@@ -731,10 +765,10 @@ class Supervisor:
                 self.changed.set()
                 return
 
-    def close_unseen(self, request: TurnRequest, message: str) -> None:
+    def close_unseen(self, request: TurnRequest, message: str, *, later: bool = False) -> None:
         """Close each model request of the turn that nobody saw end (`relay.unseen_ending`)."""
         for started in self.journal.pending_starts(request).values():
-            for kind, data in unseen_ending(started.data, message):
+            for kind, data in unseen_ending(started.data, message, later=later):
                 self.journal.append(request, kind, data, started.thread_id)
 
     def finish_exhausted(self, request: TurnRequest) -> None:
@@ -926,7 +960,9 @@ class Supervisor:
                             "retryable": False,
                         },
                     )
-                self.close_unseen(request, "Restart left model usage uncertain")
+                # A request whose generation is known is looked up, as a cut one is.
+                self.close_unseen(request, "Restart left model usage uncertain", later=True)
+                self.reported.discard(request.session_id)
                 self.journal.append(
                     request,
                     "turn_ended",
@@ -1032,13 +1068,11 @@ class Supervisor:
                 raise HarnessError("budget_exceeded", "The turn's cost limit is reached")
             if kind == "error" and data.get("kind") != "checkpoint_warning":
                 failure = {"kind": data["kind"], "message": data["message"]}
-            snapshot = await self.io(
-                self.durable_append,
-                request,
-                kind,
-                cast(dict[str, JsonValue], redact(data, credentials)),
-                current_thread.get(),
-            )
+            data = cast(dict[str, JsonValue], redact(data, credentials))
+            thread_id = current_thread.get()
+            snapshot = await self.io(self.durable_append, request, kind, data, thread_id)
+            if kind == "usage":
+                self.keep_looking(request, data, thread_id)
             if kind == "turn_ended":
                 self.schedule_checkpoint(request.session_id, snapshot)
             self.changed.set()
@@ -1053,6 +1087,9 @@ class Supervisor:
             await self.io(
                 self.journal.park, request, redacted, replace(parked, arguments=arguments)
             )
+
+        async def named(request_id: str, generation_id: str) -> None:
+            await self.io(self.journal.name_generation, request, request_id, generation_id)
 
         outcome = "completed"
         context: TurnContext | None = None
@@ -1075,6 +1112,7 @@ class Supervisor:
                 state_dir=self.journal.root / "sessions" / request.session_id,
                 deliver=deliver,
                 park=park,
+                named=named,
             )
             if resume is not None:
                 # The parked snapshot is the history; counters go on from the journal's.
@@ -1319,9 +1357,10 @@ class Supervisor:
     async def close(self) -> None:
         self.repositories.close()
         # A pending late report is left to the next start (`report_unsettled`).
-        for lookup in list(lookups.values()):
+        asking = [*lookups.values(), *settling.values()]
+        for lookup in asking:
             lookup.cancel()
-        await asyncio.gather(*lookups.values(), return_exceptions=True)
+        await asyncio.gather(*asking, return_exceptions=True)
         for context in self.contexts.values():
             context.suspend()  # a turn parked on its approval waits on after the restart
         for turn_id, task in self.tasks.items():

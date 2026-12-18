@@ -72,6 +72,39 @@ def test_ended_turn_takes_late_usage_once_for_a_request_closed_without_usage(
         journal.close()
 
 
+def test_an_ended_turn_takes_the_record_of_a_request_billed_by_its_estimate_once(
+    tmp_path: Path,
+) -> None:
+    journal = Journal(tmp_path)
+    request = TurnRequest.model_validate(turn())
+    usage: dict[str, JsonValue] = {
+        "request_id": "r1",
+        "model": "m",
+        "input_tokens": 4,
+        "cached_input_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "generation_id": "gen-1",
+    }
+    estimate, record = {**usage, "estimated": True}, {**usage, "output_tokens": 2}
+    try:
+        journal.claim(request)
+        journal.append(request, "model_request_started", {"request_id": "r1", "model": "m"})
+        journal.append(request, "usage", estimate)
+        journal.append(request, "turn_ended", {"outcome": "interrupted"})
+        assert [each[0].turn_id for each in journal.estimated()] == [request.turn_id]
+        with pytest.raises(ConflictError, match="already ended"):
+            journal.append(request, "usage", estimate)  # an estimate never follows one
+        journal.append(request, "usage", record)
+        assert journal.events(request.session_id)[-1].data == record
+        assert journal.estimated() == []
+        for again in (record, estimate):
+            with pytest.raises(ConflictError, match="already ended"):
+                journal.append(request, "usage", again)
+    finally:
+        journal.close()
+
+
 def test_usage_held_back_by_a_failed_reservation_keeps_its_thread(tmp_path: Path) -> None:
     """A worker's usage that could not take a sequence is appended after a restart, still
     under the worker's thread."""

@@ -361,6 +361,16 @@ class Completions:
         self, request: CompleteRequest, provider: Provider, body: bytes, emit: Emit
     ) -> tuple[str, bool]:
         headers = {"anthropic-version": ANTHROPIC_VERSION} if provider.api == "messages" else None
+
+        async def named(request_id: str, generation_id: str) -> None:
+            """A restart can still find the record of the generation the answer named."""
+            self.db.execute(
+                "UPDATE completions SET meter_json=json_set(meter_json, '$.generation_id', ?) "
+                "WHERE request_id=?",
+                (generation_id, request_id),
+            )
+            self.db.commit()
+
         async with forward(
             self.client,
             provider,
@@ -370,14 +380,8 @@ class Completions:
             emit,
             headers=headers,
             request_id=request.request_id,
+            named=named,
         ) as reply:
-            if reply.generation_id is not None:  # a restart can still find its record
-                self.db.execute(
-                    "UPDATE completions SET meter_json=json_set(meter_json, '$.generation_id', ?) "
-                    "WHERE request_id=?",
-                    (reply.generation_id, request.request_id),
-                )
-                self.db.commit()
             answer = b"".join([chunk async for chunk in reply.chunks()])
             if reply.refused or reply.errored:
                 raise HarnessError("model_failed", "Model request failed")

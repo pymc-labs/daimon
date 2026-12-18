@@ -711,6 +711,90 @@ async def test_a_record_still_being_filled_in_is_asked_again(
     assert len(asks) == 3
 
 
+@pytest.mark.parametrize("recorded", [True, False])
+async def test_an_estimate_is_replaced_by_the_record_that_appears_later(
+    monkeypatch: pytest.MonkeyPatch, recorded: bool
+) -> None:
+    """After the quick lookups gave up, the gateway is asked at each settle mark; a record found
+    is the request's usage, and none found leaves the estimate standing."""
+    asks: list[httpx.Request] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        asks.append(request)
+        known = recorded and len(asks) > 1
+        return httpx.Response(200, json={"data": RECORD}) if known else httpx.Response(404)
+
+    monkeypatch.setattr(relay_module, "upstream_transport", lambda: httpx.MockTransport(upstream))
+    monkeypatch.setattr(relay_module, "SETTLE_AT_S", (0.001, 0.002, 0.003))
+    events: list[dict[str, JsonValue]] = []
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        events.append(data)
+
+    gateway = replace(provider("chat_completions"), usage_lookup="generation")
+    relay_module.keep_looking(provider("chat_completions"), {}, emit, "r1", "m", "gen-1")
+    assert "r1" not in relay_module.settling, "a provider without a lookup is never asked"
+    relay_module.keep_looking(gateway, {}, emit, "r1", "m", "gen-1", age=0.0015)
+    relay_module.keep_looking(gateway, {}, emit, "r1", "m", "gen-1")  # once per request
+    await relay_module.settling["r1"]
+    assert "r1" not in relay_module.settling
+    if recorded:
+        assert len(asks) == 2
+        assert events == [
+            {
+                "request_id": "r1",
+                "model": "m",
+                **reported(Usage(40, 8, 11, 3, None, 0, "0.000123", "Upstream", "gen-1")),
+            }
+        ]
+    else:
+        assert (len(asks), events) == (2, []), "only the marks past its age are asked"
+
+
+async def test_a_failed_lookup_still_reports_the_estimate(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def broken(*_: object, **__: object) -> Usage | None:
+        raise RuntimeError("lookup broke")
+
+    monkeypatch.setattr(relay_module, "look_up", broken)
+    events: list[dict[str, JsonValue]] = []
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        events.append(data)
+
+    gateway = replace(provider("chat_completions"), usage_lookup="generation")
+    estimate = Usage(50, 0, 7, 0, generation_id="gen-1", estimated=True)
+    await relay_module.report_late(gateway, {}, emit, "r1", "m", estimate)
+    assert [(each["output_tokens"], each["estimated"]) for each in events] == [(7, True)]
+
+
+async def test_the_generation_is_kept_as_soon_as_the_answer_names_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cut = b'data: {"id":"gen-1","choices":[{"delta":{"content":"par"}}]}\n\n'
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(200, content=cut, headers={"content-type": "text/event-stream"})
+    )
+    monkeypatch.setattr(relay_module, "LOOKUP_DELAYS_S", ())
+    named: list[tuple[str, str]] = []
+
+    async def keep(request_id: str, generation_id: str) -> None:
+        named.append((request_id, generation_id))
+
+    async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+        pass
+
+    body = json.dumps({"model": "m", "stream": True}).encode()
+    async with (
+        httpx.AsyncClient(transport=transport) as client,
+        forward(
+            client, provider("chat_completions"), {}, "m", body, emit, request_id="r1", named=keep
+        ) as reply,
+    ):
+        async for _ in reply.chunks():
+            assert named == [("r1", "gen-1")], "named before the loop reads on"
+    assert named == [("r1", "gen-1")]
+
+
 GATEWAY_MESSAGES = (Path(__file__).parent / "fixtures" / "gateway_messages.sse").read_bytes()
 
 

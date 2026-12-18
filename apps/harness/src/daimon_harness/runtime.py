@@ -121,6 +121,10 @@ async def discard_park(history: list[JsonValue], parked: Parked) -> None:
     """No-op park sink for contexts whose approvals never outlive the process."""
 
 
+async def discard_name(request_id: str, generation_id: str) -> None:
+    """No-op sink for contexts that keep no generation ids."""
+
+
 def thread_emit(emit: Emit, thread_id: str | None) -> Emit:
     """`emit` for one thread (None: the main one): its events, and the relay's usage through
     it, carry `thread_id`."""
@@ -196,6 +200,8 @@ class TurnContext:
     park: Callable[[list[JsonValue], Parked], Awaitable[None]] = discard_park
     on_ask: Callable[[str, str], Awaitable[bool]] | None = None
     resume: dict[str, ActionRequest] = field(default_factory=dict[str, ActionRequest])
+    # Keeps a model request's generation id as soon as its answer names it (`relay.forward`).
+    named: Callable[[str, str], Awaitable[None]] = discard_name
     resumed: Parked | None = None  # the parked call a continued turn runs first
     parked_call: str | None = None  # the parked call awaiting its decision
     suspended: str | None = None  # the parked call a shutdown stopped: it stays unanswered

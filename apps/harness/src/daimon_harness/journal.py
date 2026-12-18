@@ -218,6 +218,11 @@ class Journal:
                 "CREATE TABLE IF NOT EXISTS pending_usage "
                 "(request_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, body TEXT NOT NULL)"
             )
+            # The generation each model request's answer named, so a restart can look it up.
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS generations "
+                "(request_id TEXT PRIMARY KEY, generation_id TEXT NOT NULL)"
+            )
             # Steer inputs: queued until delivered or, at turn end, undelivered. The body is the
             # input as the loop takes it: files are a saved-path note, credentials redacted.
             db.execute(
@@ -546,13 +551,19 @@ class Journal:
     @staticmethod
     def late_usage(db: sqlite3.Connection, turn_id: str, data: dict[str, JsonValue]) -> bool:
         """Whether an ended turn takes this `usage`: once, for a request it closed as
-        `usage_unavailable` that its provider reported later (`relay.report_late`)."""
+        `usage_unavailable` that its provider reported later (`relay.report_late`), and once
+        more, measured, for one billed by its estimate (`relay.keep_looking`)."""
         found = db.execute(
-            "SELECT type, json_extract(body, '$.data.kind') FROM events WHERE turn_id=? "
-            "AND type IN ('usage', 'error') AND json_extract(body, '$.data.request_id')=?",
+            "SELECT type, json_extract(body, '$.data.kind'), "
+            "json_extract(body, '$.data.estimated') FROM events WHERE turn_id=? "
+            "AND type IN ('usage', 'error') "
+            "AND json_extract(body, '$.data.request_id')=?",
             (turn_id, data.get("request_id")),
         ).fetchall()
-        return ("error", "usage_unavailable") in found and all(t != "usage" for t, _ in found)
+        usages = [bool(estimated) for kind, _, estimated in found if kind == "usage"]
+        if usages:
+            return usages == [True] and data.get("estimated") is not True
+        return ("error", "usage_unavailable", None) in found
 
     def events(
         self, session_id: str, after: int = 0, *, include_pending: bool = False
@@ -839,10 +850,17 @@ class Journal:
         """Model requests of the turn without a usage outcome, by request id: their thread."""
         return {key: event.thread_id for key, event in self.pending_starts(request).items()}
 
+    def name_generation(self, request: TurnRequest, request_id: str, generation_id: str) -> None:
+        with self.connection(request.session_id) as db:
+            db.execute(
+                "INSERT OR REPLACE INTO generations VALUES (?, ?)", (request_id, generation_id)
+            )
+
     def pending_starts(self, request: TurnRequest) -> dict[str, Event]:
         """The `model_request_started` event of each model request of the turn without a
-        usage outcome, by request id."""
+        usage outcome, by request id, with the `generation_id` its answer named."""
         pending: dict[str, Event] = {}
+        named = dict(self.connection(request.session_id).execute("SELECT * FROM generations"))
         rows = self.connection(request.session_id).execute(
             "SELECT body FROM events WHERE turn_id=? AND type IN "
             "('model_request_started', 'usage', 'error') ORDER BY seq",
@@ -854,6 +872,10 @@ class Journal:
             if not isinstance(request_id, str):
                 continue
             if event.type == "model_request_started":
+                if (generation := named.get(request_id)) is not None:
+                    event = event.model_copy(
+                        update={"data": {**event.data, "generation_id": generation}}
+                    )
                 pending[request_id] = event
             elif event.type == "usage" or event.data.get("kind") == "usage_unavailable":
                 pending.pop(request_id, None)
@@ -876,15 +898,21 @@ class Journal:
         }
         return len(started - {str(usage.get("request_id")) for usage in self.usages(request)})
 
+    def sessions(self, session_id: str | None) -> list[str]:
+        """Every session with a turn, or only `session_id`."""
+        return [
+            row[0]
+            for row in self.db.execute(
+                "SELECT DISTINCT session_id FROM turns WHERE ? IS NULL OR session_id=?",
+                (session_id, session_id),
+            )
+        ]
+
     def unsettled(self, session_id: str | None = None) -> list[tuple[TurnRequest, Event, str]]:
         """Requests closed as `usage_unavailable` with an estimate and no `usage` since: each
         turn, its error event and the model its request named."""
         found: list[tuple[TurnRequest, Event, str]] = []
-        sessions = self.db.execute(
-            "SELECT DISTINCT session_id FROM turns WHERE ? IS NULL OR session_id=?",
-            (session_id, session_id),
-        ).fetchall()
-        for (session,) in sessions:
+        for session in self.sessions(session_id):
             db = self.connection(session)
             for body, model in db.execute(
                 "SELECT e.body, (SELECT json_extract(s.body, '$.data.model') FROM events s "
@@ -898,6 +926,24 @@ class Journal:
                 event = Event.model_validate_json(body)
                 if (request := self.find(event.turn_id)) is not None:
                     found.append((request, event, str(model or "")))
+        return found
+
+    def estimated(self, session_id: str | None = None) -> list[tuple[TurnRequest, Event]]:
+        """Requests billed by an estimate that names their generation, with no `usage` since:
+        each turn and its estimated `usage` event."""
+        found: list[tuple[TurnRequest, Event]] = []
+        for session in self.sessions(session_id):
+            for (body,) in self.connection(session).execute(
+                "SELECT e.body FROM events e WHERE e.type='usage' "
+                "AND json_extract(e.body, '$.data.estimated') "
+                "AND json_extract(e.body, '$.data.generation_id') IS NOT NULL AND NOT EXISTS "
+                "(SELECT 1 FROM events u WHERE u.type='usage' AND u.seq>e.seq AND json_extract("
+                "u.body, '$.data.request_id')=json_extract(e.body, '$.data.request_id')) "
+                "ORDER BY e.seq"
+            ):
+                event = Event.model_validate_json(body)
+                if (request := self.find(event.turn_id)) is not None:
+                    found.append((request, event))
         return found
 
     def close(self) -> None:
