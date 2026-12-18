@@ -7,8 +7,9 @@ with [How Daimon works](how-daimon-works.md).
 
 ## Ask other agents
 
-An agent may ask any other agent the person may use in that place, with no setup and
-no approval. It does this with three tools, which work on every model provider:
+An agent may ask any other agent the person may use in that place, with no admin
+step: the channel's agent, agents kept to that channel and the person's own agents. An
+admin may also ask agents no channel uses. It uses three tools, on every model provider:
 
 | Tool | What it does |
 | --- | --- |
@@ -30,7 +31,7 @@ reply to the asking agent, and the person never sees it.
 ## Run helpers in parallel
 
 Pass `wait=false` to `ask_helper` to start a helper and ask others before waiting. An
-agent whose `multiagent` setting lists only itself also has the helper `self`: a fresh
+agent set up to ask copies of itself also has the helper `self`: a fresh
 copy of it for each ask, so one agent can fan out. Copies share no files with it. Files go both ways by link: the agent
 uploads with `create_file_upload_url`, and a helper's files return as download links
 that expire after an hour.
@@ -45,7 +46,7 @@ Limits keep a turn bounded:
 
 Only a person's own message or a handoff starts a turn that may serve helpers. A
 routine, a watch or a relay turn asks none. A helper's write skips its approval card
-only when both the asking agent's and the helper's Approvals allow writes
+only when both the asking agent's and the helper's Approvals settings allow writes
 ([Approvals](approvals.md#approvals-per-agent)).
 
 ## Agent-to-agent requests
