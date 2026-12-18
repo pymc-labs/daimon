@@ -656,6 +656,7 @@ async def test_turn_finalizer_runs_when_the_turn_raises(composed, monkeypatch, f
         (False, False, "host_deny"),
         (False, False, "late_usage"),
         (False, False, "late_reconcile"),
+        (False, False, "unread_tail"),
         (False, False, "revoke_failure"),
         (False, False, "harness_off"),
         (False, False, "catalog_change"),
@@ -989,9 +990,10 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         cards.append(prompt)
         return "denied" if scenario == "ask_deny" else "approved"
 
-    late = scenario in ("late_usage", "late_reconcile")
+    late = scenario in ("late_usage", "late_reconcile", "unread_tail")
     deferred = []
     cancellations = []
+    failing = []
 
     original_http = httpx.AsyncClient.request
 
@@ -1000,6 +1002,8 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             return await original_http(self, method, url, **kwargs)
         call = httpx.Request(method, url, json=kwargs.get("json"), headers=kwargs["headers"])
         requests.append(call)
+        if failing and method == "GET":
+            return httpx.Response(503, request=call)
         if call.url.path.endswith("/actions"):
             body = json.loads(call.content)
             actions.append(body)
@@ -1015,6 +1019,18 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             if scenario == "late_usage":
                 wire.events.extend(deferred)
                 deferred.clear()
+            if scenario == "unread_tail":
+                # The harness ran a request after the reply's last read; the cancel and the
+                # final read both fail.
+                (ended,) = deferred
+                tail = {**ended, "type": "usage", "data": {
+                    "request_id": "request-tail", "model": "gpt-6-luna", "input_tokens": 10,
+                    "cached_input_tokens": 0, "output_tokens": 5, "reasoning_tokens": 0,
+                }}  # fmt: skip
+                wire.events.extend([tail, {**ended, "seq": ended["seq"] + 1}])
+                deferred.clear()
+                failing.append(True)
+                return httpx.Response(503, request=call)
             return httpx.Response(200, json={"cancelled": True}, request=call)
         if method == "POST" and call.url.path == "/v0/turns":
             body = json.loads(call.content)
@@ -1201,7 +1217,10 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 )
                 for event in deferred:
                     event["seq"] += 2
-        if late and method == "POST" and call.url.path == "/v0/turns":
+        if scenario == "unread_tail" and method == "POST" and call.url.path == "/v0/turns":
+            # Every request measured; only the turn's end is never read.
+            deferred.append(wire.events.pop())
+        elif late and method == "POST" and call.url.path == "/v0/turns":
             deferred.extend(wire.events[1:])
             measured = deferred[0]
             wire.events[:] = [
@@ -1330,6 +1349,31 @@ async def test_production_shell_admits_before_http_records_and_revokes(
     assert bool(dropped) == drop_stream
     if late:
         assert cancellations and wire.posts == 1
+        if scenario == "unread_tail":
+            from daimon.core._models import MuxOperation, UsageEvent
+            from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+            from sqlalchemy import func, select
+
+            failing.clear()
+            rereads = SelfhostedRereads()
+            later = datetime.now(UTC) + timedelta(hours=1)
+            for _ in range(2):
+                await rereads.run(request.deps.sessionmaker, markup=Decimal(1), now=later)
+                await rereads.wait()
+            async with request.deps.sessionmaker() as db:
+                billed = await db.scalar(
+                    select(func.count())
+                    .select_from(UsageEvent)
+                    .where(UsageEvent.event_id.contains("request-tail"))
+                )
+                marks = await db.scalar(
+                    select(func.count())
+                    .select_from(MuxOperation)
+                    .where(MuxOperation.account_id == contexts.UNREAD_TAILS)
+                )
+            assert billed == 1, "the request never seen starting is billed once"
+            assert marks == 0, "the tail read to its end is unmarked"
+            return
         if scenario == "late_reconcile":
             async with request.deps.sessionmaker() as db:
                 unresolved = await list_pending_usage(db, tenant_id=TENANT)

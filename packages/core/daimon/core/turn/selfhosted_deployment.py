@@ -697,8 +697,27 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             agent_id=request.admission.agent.id,
         )
 
+    async def mark_unread(session_id: str) -> None:
+        """Requests the harness ran after the reply's last read: the scheduler reads them."""
+        from daimon.core.stores.selfhosted_usage import note_unread_tail
+
+        binding_id = await replay_binding(session_id)
+        if binding_id is None:
+            return
+        async with request.deps.sessionmaker() as db, db.begin():
+            await note_unread_tail(
+                db,
+                tenant_id=request.tenant_id,
+                binding_id=binding_id,
+                native=session_ref(session_id),
+                platform_user_id=request.external_user_id,
+                channel_id=revision.channel.channel_id,
+                at=datetime.now(UTC),
+            )
+
     async def finalize() -> None:
         nonlocal minted, client, transport_impl
+        unread = False
         try:
             if active_turn is not None:
                 session_id, turn_id = active_turn
@@ -718,6 +737,8 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                                 ),
                             )
                         except Exception:
+                            # The turn may run on past this read.
+                            unread = True
                             logging.getLogger(__name__).warning(
                                 "self-hosted cancellation unconfirmed"
                             )
@@ -732,7 +753,13 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                         ),
                     )
         except Exception:
+            unread = True
             logging.getLogger(__name__).warning("self-hosted cleanup pending reconciliation")
+        if unread and active_turn is not None:
+            try:
+                await mark_unread(active_turn[0])
+            except Exception:
+                logging.getLogger(__name__).exception("self-hosted unread tail unmarked")
         try:
             if minted is not None:
                 from daimon.core.turn.template_mcp import end_turn_credential

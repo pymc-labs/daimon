@@ -8,7 +8,8 @@
   A request the gateway never reports bills the harness's estimate at the
   frozen price, marked as an estimate in the footer and `daimon usage turns`
   until the exact report replaces it. Usage reported after its reply ended bills
-  that reply's person, and the scheduler reads it when nobody writes again. A
+  that reply's person, and the scheduler reads every request, even one run
+  after the reply's last read failed, when nobody writes again. A
   reply stops once its bill before markup, infrastructure included, passes the
   setup's reply limit, 0.50 USD unless set. Spend limits, allowances and
   summaries count each request at the cost it billed, and requests billed

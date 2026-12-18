@@ -4,11 +4,13 @@ The harness can report a request after Daimon stopped reading its turn: a reply 
 mid-stream is reported some seconds after its turn ended, a reader cut off by its
 deadline misses the end, and a stopped long job reads no more. The next turn in that
 conversation reads it (`replay_usage`); when none comes, the scheduler does. It takes a
-binding once the newest request still waiting there was seen `TAKE_AFTER` ago, reads the
+binding once the newest request still waiting there was seen `TAKE_AFTER` ago, or once a
+reply whose last read or cancel failed marked its session's tail unread, reads the
 session's events past the binding's replay cursor (from the start for a long job, which
 keeps none) and records them as a turn does, billed to whom each turn's admission names.
 A read that succeeds once the reply could have ended (the setup's deadline plus
-`TAKE_AFTER`) is the binding's last: a failed request is never reported. Each read runs in
+`TAKE_AFTER`) is the binding's last: a failed request is never reported, and an unread
+tail is then read to its end. Each read runs in
 the background. A failed read backs off and retries; it gives up a day after the request was
 seen. Both log once.
 A turn reading the same session meanwhile records each revision once, and the replay
@@ -68,11 +70,12 @@ class SelfhostedRereads:
     ) -> None:
         self._delays, self._take_after = tuple(delays_s), take_after
         self._give_up_after, self._reads = give_up_after, reads
-        #: Keyed by binding and waiting request: a newer request on a binding starts fresh.
-        self._due: dict[tuple[str, str], tuple[int, datetime]] = {}
+        #: Keyed by binding and waiting request (None: its unread tail): a newer request on
+        #: a binding starts fresh.
+        self._due: dict[tuple[str, str | None], tuple[int, datetime]] = {}
         #: Requests given up on, or that no reply reads: listed still, never read again.
-        self._ended: set[tuple[str, str]] = set()
-        self._tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
+        self._ended: set[tuple[str, str | None]] = set()
+        self._tasks: dict[tuple[str, str | None], asyncio.Task[None]] = {}
 
     async def run(
         self,
@@ -87,15 +90,12 @@ class SelfhostedRereads:
             waiting = await contexts.awaited_usage(
                 db, seen_since=now - 2 * self._give_up_after, limit=PASS_ROWS
             )
-        listed = {(each.row.binding_id, each.row.observation.id) for each in waiting}
+        listed = {(each.binding_id, each.request_id) for each in waiting}
         self._due = {key: due for key, due in self._due.items() if key in listed}
         self._ended &= listed
         started = 0
         for each in waiting:
-            key, seen = (
-                (each.row.binding_id, each.row.observation.id),
-                each.row.observation.observed_at,
-            )
+            key, seen = (each.binding_id, each.request_id), each.seen_at
             if key in self._tasks or key in self._ended or now - seen < self._take_after:
                 continue
             if now - seen > self._give_up_after:
@@ -131,7 +131,7 @@ class SelfhostedRereads:
         now: datetime,
         environ: Mapping[str, str],
     ) -> None:
-        key = (each.row.binding_id, each.row.observation.id)
+        key = (each.binding_id, each.request_id)
         try:
             async with (
                 httpx.AsyncClient(timeout=READ_TIMEOUT_S) as client,
@@ -163,8 +163,8 @@ async def reread(
     now: datetime,
 ) -> bool:
     """Read the session's events past the binding's replay cursor and record their usage;
-    False when its thread moved to another session, or the waiting request is still
-    unmeasured once its reply could have ended."""
+    False when its thread moved to another session, or once its reply could have ended:
+    the waiting request still unmeasured, or the unread tail read to its end (unmarked)."""
     from daimon.core.selfhosted_models import harness_transport
     from daimon.core.selfhosted_usage import record_selfhosted_usage, replay_usage
     from daimon.core.stores import selfhosted_catalog
@@ -172,15 +172,23 @@ async def reread(
     from mux.drivers.selfhosted.events import segment
     from mux.errors import ScopeViolation
 
-    tenant_id, binding_id = waiting.tenant_id, waiting.row.binding_id
-    native = waiting.row.observation.session
+    tenant_id, binding_id, native = waiting.tenant_id, waiting.binding_id, waiting.session
+
+    async def done() -> bool:
+        if waiting.request_id is None:
+            async with sessionmaker() as db, db.begin():
+                await contexts.clear_unread_tail(
+                    db, tenant_id=tenant_id, binding_id=binding_id, at=waiting.seen_at
+                )
+        return False
+
     async with sessionmaker() as db:
         try:
             await contexts.check_session(
                 db, tenant_id=tenant_id, binding_id=binding_id, native=native
             )
         except ScopeViolation:
-            return False
+            return await done()
         after = await contexts.replay_cursor(db, tenant_id=tenant_id, binding_id=binding_id)
         setup = await selfhosted_catalog.get_setup(db, tenant_id=tenant_id)
     if setup is None:
@@ -222,13 +230,14 @@ async def reread(
         after=after,
         record=record,
     )
-    seen = waiting.row.observation.observed_at
-    if waiting.row.observation.id in measured or now - seen <= (
+    seen = waiting.seen_at
+    if waiting.request_id in measured or now - seen <= (
         timedelta(seconds=setup.deadline_s) + TAKE_AFTER
     ):
         return True
-    log.warning("selfhosted_late_usage.last_read", binding_id=binding_id, seen_at=str(seen))
-    return False
+    if waiting.request_id is not None:
+        log.warning("selfhosted_late_usage.last_read", binding_id=binding_id, seen_at=str(seen))
+    return await done()
 
 
 #: The scheduler's re-reads (one scheduler process drains).

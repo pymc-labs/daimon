@@ -18,6 +18,7 @@ from daimon.core._models import (
     JournalSession,
     MuxOperation,
     ProviderBinding,
+    SelfHostedSetup,
     UsageObservation,
 )
 from mux.contracts.ids import ModelRef, ResourceRef
@@ -26,7 +27,7 @@ from mux.errors import ScopeViolation
 from mux.state.operations import OperationRecord
 from mux.state.usage_ledger import AppliedUsage, OutboxRow
 from pydantic import JsonValue
-from sqlalchemy import and_, select, text, update
+from sqlalchemy import and_, delete, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -339,12 +340,83 @@ async def advance_replay_cursor(
     )
 
 
+#: The `operation` account of the marks of sessions a reply could not read to their end,
+#: one per binding (keyed by its id): found by primary key for each self-hosted team.
+UNREAD_TAILS = "selfhosted-billing:unread-tails"
+
+
+async def note_unread_tail(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    binding_id: str,
+    native: ResourceRef,
+    platform_user_id: str | None,
+    channel_id: str | None,
+    at: datetime,
+) -> None:
+    """Mark the binding's session as read short of its end (a reply's last read or its
+    cancel failed), so the scheduler reads it on; the newest mark wins."""
+    now = datetime.now(UTC)
+    record = OperationRecord(
+        tenant_id=str(tenant_id),
+        account_id=UNREAD_TAILS,
+        principal_id="host:selfhosted-billing",
+        operation=Operation(
+            id=binding_id,
+            key=binding_id,
+            request_digest=binding_id,
+            status="processed",
+            created_at=now,
+            updated_at=now,
+        ),
+        result={
+            "binding_id": binding_id,
+            "session": native.model_dump(mode="json"),
+            "platform_user_id": platform_user_id,
+            "channel_id": channel_id,
+            "at": at.isoformat(),
+        },
+    )
+    values = {"record": record.model_dump(mode="json"), "updated_at": now}
+    await session.execute(
+        insert(MuxOperation)
+        .values(
+            tenant_id=tenant_id,
+            account_id=UNREAD_TAILS,
+            key=binding_id,
+            principal_id=record.principal_id,
+            status="processed",
+            **values,
+        )
+        .on_conflict_do_update(index_elements=["tenant_id", "account_id", "key"], set_=values)
+    )
+
+
+async def clear_unread_tail(
+    session: AsyncSession, *, tenant_id: uuid.UUID, binding_id: str, at: datetime
+) -> None:
+    """Drop the mark of a tail read to its end, unless a later reply marked it again."""
+    await session.execute(
+        delete(MuxOperation).where(
+            MuxOperation.tenant_id == tenant_id,
+            MuxOperation.account_id == UNREAD_TAILS,
+            MuxOperation.key == binding_id,
+            MuxOperation.record["result"]["at"].astext == at.isoformat(),
+        )
+    )
+
+
 @dataclass(frozen=True)
 class AwaitedUsage:
-    """A self-hosted binding's newest request whose usage is still unknown."""
+    """A self-hosted binding the scheduler reads on: its newest request whose usage is
+    still unknown, or (`request_id` None) its session's tail a reply could not read."""
 
     tenant_id: uuid.UUID
-    row: OutboxRow
+    binding_id: str
+    request_id: str | None
+    session: ResourceRef
+    seen_at: datetime
     platform_user_id: str | None
     channel_id: str | None
 
@@ -353,7 +425,8 @@ async def awaited_usage(
     session: AsyncSession, *, seen_since: datetime, limit: int
 ) -> list[AwaitedUsage]:
     """One per self-hosted binding with a request seen since `seen_since` whose newest
-    revision is still unknown and unbilled: its newest such request, newest first."""
+    revision is still unknown and unbilled (its newest such request), and each unread
+    tail marked since; newest first."""
     newer = aliased(AccountingOutbox)
     superseded = (
         select(newer.revision)
@@ -394,12 +467,46 @@ async def awaited_usage(
         .subquery()
     )
     rows = await session.execute(select(newest).order_by(newest.c.seen_at.desc()).limit(limit))
-    return [
-        AwaitedUsage(
-            tenant_id=found.tenant_id,
-            row=OutboxRow.model_validate(found.row),
-            platform_user_id=found.platform_user_id,
-            channel_id=found.channel_id,
+    found: list[AwaitedUsage] = []
+    for each in rows:
+        row = OutboxRow.model_validate(each.row)
+        found.append(
+            AwaitedUsage(
+                tenant_id=each.tenant_id,
+                binding_id=row.binding_id,
+                request_id=row.observation.id,
+                session=row.observation.session,
+                seen_at=row.observation.observed_at,
+                platform_user_id=each.platform_user_id,
+                channel_id=each.channel_id,
+            )
         )
-        for found in rows
-    ]
+    tails = await session.scalars(
+        select(MuxOperation.record)
+        .where(
+            MuxOperation.tenant_id.in_(select(SelfHostedSetup.tenant_id)),
+            MuxOperation.account_id == UNREAD_TAILS,
+            MuxOperation.updated_at >= seen_since,
+        )
+        .order_by(MuxOperation.updated_at.desc())
+        .limit(limit)
+    )
+    for body in tails:
+        record = OperationRecord.model_validate(body)
+        tail = record.result
+        found.append(
+            AwaitedUsage(
+                tenant_id=uuid.UUID(record.tenant_id),
+                binding_id=str(tail["binding_id"]),
+                request_id=None,
+                session=ResourceRef.model_validate(tail["session"]),
+                seen_at=datetime.fromisoformat(str(tail["at"])),
+                platform_user_id=_text(tail.get("platform_user_id")),
+                channel_id=_text(tail.get("channel_id")),
+            )
+        )
+    return sorted(found, key=lambda each: each.seen_at, reverse=True)[:limit]
+
+
+def _text(value: JsonValue) -> str | None:
+    return value if isinstance(value, str) else None
