@@ -47,6 +47,15 @@ class ToolCall(BaseModel):
     call_id: str | None = None
 
 
+Shape = Literal["whole", "split_arguments", "error_midway", "cut_short"]
+"""How a streamed reply is framed, as a real gateway may: ``split_arguments`` sends each tool
+call's arguments in pieces of a few characters; ``error_midway`` sends the content, then the
+API's error event on the open HTTP 200 stream in place of its end and usage; ``cut_short``
+ends the stream after the content, with no end, usage or ``[DONE]``. Not streamed, an
+``error_midway`` reply is the API's error body on HTTP 200, a ``cut_short`` one is its body
+cut in half, and ``split_arguments`` is whole."""
+
+
 class Reply(BaseModel):
     """A successful model response: optional text, then optional tool calls.
 
@@ -61,6 +70,7 @@ class Reply(BaseModel):
     tool_calls: list[ToolCall] = Field(default_factory=list[ToolCall])
     usage: Usage = Field(default_factory=Usage)
     delay_s: float = Field(default=0, ge=0)
+    shape: Shape = "whole"
 
 
 class Fail(BaseModel):
@@ -81,9 +91,14 @@ Step = Annotated[Reply | Fail, Field(discriminator="kind")]
 
 
 def say(
-    text: str, *, usage: Usage | None = None, delay_s: float = 0, when: str | None = None
+    text: str,
+    *,
+    usage: Usage | None = None,
+    delay_s: float = 0,
+    when: str | None = None,
+    shape: Shape = "whole",
 ) -> Reply:
-    return Reply(text=text, usage=usage or Usage(), delay_s=delay_s, when=when)
+    return Reply(text=text, usage=usage or Usage(), delay_s=delay_s, when=when, shape=shape)
 
 
 def call_tool(
@@ -94,12 +109,14 @@ def call_tool(
     text: str = "",
     usage: Usage | None = None,
     delay_s: float = 0,
+    shape: Shape = "whole",
 ) -> Reply:
     return Reply(
         text=text,
         tool_calls=[ToolCall(name=name, arguments=arguments or {}, call_id=call_id)],
         usage=usage or Usage(),
         delay_s=delay_s,
+        shape=shape,
     )
 
 

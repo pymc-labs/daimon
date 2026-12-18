@@ -56,6 +56,13 @@ class Ids:
         return f"{prefix}_{self._counts[prefix]}"
 
 
+def argument_pieces(reply: Reply, arguments: str) -> list[str]:
+    """A tool call's arguments as streamed: whole, or in pieces for ``split_arguments``."""
+    if reply.shape != "split_arguments":
+        return [arguments]
+    return [arguments[at : at + 4] for at in range(0, len(arguments), 4)]
+
+
 def resolved_calls(reply: Reply, ids: Ids) -> list[ToolCall]:
     return [
         call if call.call_id else call.model_copy(update={"call_id": ids.next("call")})
@@ -200,12 +207,13 @@ def responses_frames(reply: Reply, model: str, ids: Ids) -> list[Frame]:
                 output_index=index,
                 item={**item, "status": "in_progress", "arguments": ""},
             )
-            emit(
-                "response.function_call_arguments.delta",
-                item_id=item["id"],
-                output_index=index,
-                delta=item["arguments"],
-            )
+            for piece in argument_pieces(reply, item["arguments"]):
+                emit(
+                    "response.function_call_arguments.delta",
+                    item_id=item["id"],
+                    output_index=index,
+                    delta=piece,
+                )
             emit(
                 "response.function_call_arguments.done",
                 item_id=item["id"],
@@ -301,8 +309,9 @@ def chat_frames(reply: Reply, model: str, ids: Ids, *, include_usage: bool) -> l
             "function": {"name": call.name, "arguments": ""},
         }
         frames.append(chunk({"tool_calls": [head]}))
-        args = {"index": index, "function": {"arguments": json.dumps(call.arguments)}}
-        frames.append(chunk({"tool_calls": [args]}))
+        for piece in argument_pieces(reply, json.dumps(call.arguments)):
+            args = {"index": index, "function": {"arguments": piece}}
+            frames.append(chunk({"tool_calls": [args]}))
     frames.append(chunk({}, _chat_finish(calls)))
     if include_usage:
         usage_chunk: dict[str, Any] = {
@@ -405,11 +414,12 @@ def anthropic_frames(reply: Reply, model: str, ids: Ids) -> list[Frame]:
         else:
             start: dict[str, Any] = {**block, "input": {}}
             emit("content_block_start", index=index, content_block=start)
-            emit(
-                "content_block_delta",
-                index=index,
-                delta={"type": "input_json_delta", "partial_json": json.dumps(block["input"])},
-            )
+            for piece in argument_pieces(reply, json.dumps(block["input"])):
+                emit(
+                    "content_block_delta",
+                    index=index,
+                    delta={"type": "input_json_delta", "partial_json": piece},
+                )
         emit("content_block_stop", index=index)
     emit(
         "message_delta",
@@ -466,12 +476,27 @@ BODY_RENDERERS: dict[Api, Renderer] = {
 }
 
 
+STREAM_FAILURE = Fail(message="scripted stream failure")
+
+
 def stream_frames(
     api: Api, reply: Reply, model: str, ids: Ids, request_body: dict[str, Any]
 ) -> list[Frame]:
+    include_usage = bool(as_dict(request_body.get("stream_options")).get("include_usage"))
     if api == "responses":
-        return responses_frames(reply, model, ids)
-    if api == "chat_completions":
-        options = as_dict(request_body.get("stream_options"))
-        return chat_frames(reply, model, ids, include_usage=bool(options.get("include_usage")))
-    return anthropic_frames(reply, model, ids)
+        frames, end = responses_frames(reply, model, ids), 1
+    elif api == "chat_completions":
+        frames = chat_frames(reply, model, ids, include_usage=include_usage)
+        end = 3 if include_usage else 2  # the finish chunk, the usage chunk and [DONE]
+    else:
+        frames, end = anthropic_frames(reply, model, ids), 2
+    if reply.shape not in ("error_midway", "cut_short"):
+        return frames
+    frames = frames[:-end]
+    if reply.shape == "error_midway":
+        error = error_body(api, STREAM_FAILURE)
+        if api == "responses":
+            fields = {key: error["error"][key] for key in ("code", "message", "param")}
+            error = {"type": "error", "sequence_number": len(frames), **fields}
+        frames.append((None if api == "chat_completions" else "error", error))
+    return frames

@@ -10,7 +10,16 @@ from urllib.parse import parse_qsl
 
 from pydantic import TypeAdapter
 
-from .render import BODY_RENDERERS, Api, Ids, dumps, encode_frame, error_body, stream_frames
+from .render import (
+    BODY_RENDERERS,
+    STREAM_FAILURE,
+    Api,
+    Ids,
+    dumps,
+    encode_frame,
+    error_body,
+    stream_frames,
+)
 from .script import (
     CONVERSATION_HEADER,
     DEFAULT_CONVERSATION,
@@ -155,7 +164,16 @@ class FakeModelServer:
     ) -> None:
         model = str(body.get("model") or "fake-model")
         if not stream:
-            await _json(send, 200, BODY_RENDERERS[api](reply, model, self._ids))
+            rendered = BODY_RENDERERS[api](reply, model, self._ids)
+            if reply.shape == "error_midway":
+                await _json(send, 200, error_body(api, STREAM_FAILURE))
+            elif reply.shape == "cut_short":
+                data = dumps(rendered).encode()
+                headers = [(b"content-type", b"application/json")]
+                await send({"type": "http.response.start", "status": 200, "headers": headers})
+                await send({"type": "http.response.body", "body": data[: len(data) // 2]})
+            else:
+                await _json(send, 200, rendered)
             return
         headers = [(b"content-type", b"text/event-stream"), (b"cache-control", b"no-cache")]
         await send({"type": "http.response.start", "status": 200, "headers": headers})
