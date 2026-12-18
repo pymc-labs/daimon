@@ -173,8 +173,8 @@ feature on, an OpenAI or Gemini turn nobody watches keeps its Daimon tools:
 each call gets the unattended verdict above. DM routines and DM timers run
 there too, as their owner's private turn, and channel timers as unattended
 replies. Before each send Daimon rechecks the source's seal and the owner's
-roles. Watch reports run only on Anthropic. Automatic custom tools are always
-refused before the first message.
+roles. Watch reports run only on Anthropic and self-hosted harnesses.
+Automatic custom tools are always refused before the first message.
 
 OpenAI's persistent workspace always has a shell, so its unattended turns run
 only where sandbox tools are allowed, such as a long job. A timer has no

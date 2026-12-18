@@ -63,9 +63,12 @@ class Wire:
         self.unmatched_start = False
         self.pending_checkpoint_warning = False
         self.capabilities: list[str] = []
+        self.intercept = None
 
     def handle(self, request):
         assert request.headers["authorization"] == "Bearer offline"
+        if self.intercept is not None and (scripted := self.intercept(request)) is not None:
+            return scripted
         if request.url.path == "/v0/healthz":
             return httpx.Response(200, json={"version": "test", "capabilities": self.capabilities})
         if request.method == "GET":
@@ -2237,3 +2240,166 @@ async def test_a_turn_without_files_or_keys_sends_neither(composed):
     [body] = wire.turns.values()
     assert not body.get("secrets")
     assert [part["type"] for part in body["input"]] == ["text"]
+
+
+@pytest.mark.parametrize("composed", ["memory"], indirect=True)
+async def test_a_watch_report_runs_read_only_and_the_host_refuses_each_write(composed, monkeypatch):
+    """A report's turn reaches the harness read-only and without its keys; every server
+    call pauses for the host, whose watch posture refuses a connector write and any
+    Daimon call. The watch's own send check (`require_watch_send`) is tested on its own."""
+    from daimon.core.continuity import watch_turn
+    from daimon.core.stores.domain import AgentFileRow, TaskContinuationRow
+    from daimon.core.turn import provider_env
+    from daimon.core.turn import run as run_module
+    from daimon.core.turn.admission import AdmitRequest
+    from daimon.core.turn.errors import AdmissionDenied
+    from daimon.core.turn.outcomes import drain_outcomes
+    from daimon.core.turn_hold import RequesterOrg
+
+    request, wire, _, _ = composed
+    wire.capabilities += ["keys_file"]
+    now = datetime.now(UTC)
+
+    async def listed(_session, *, tenant_id, agent_id):
+        return [
+            AgentFileRow(
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                key="API_KEY",
+                content=KEYS_SECRET,
+                created_at=now,
+                updated_at=now,
+            )
+        ]
+
+    checked = []
+
+    async def watch_send(*args, **kwargs):
+        checked.append(kwargs.get("session_id"))
+
+    monkeypatch.setattr(provider_env, "list_agent_files", listed)
+    monkeypatch.setattr(watch_turn, "require_watch_send", watch_send)
+    monkeypatch.setattr(run_module, "require_current_spend", watch_send)
+    calls = {"write": "docs/update_page", "daimon": "daimon-mcp/routine_list"}
+    actions = []
+
+    def event(body, kind, data):
+        return dict(
+            seq=len(wire.events) + 1,
+            session_id=body["session_id"],
+            turn_id=body["turn_id"],
+            at=datetime.now(UTC).isoformat(),
+            type=kind,
+            data=data,
+        )
+
+    def scripted(call):
+        if call.method != "POST" or call.url.path == "/v0/healthz":
+            return None
+        body = json.loads(call.content)
+        if call.url.path.endswith("/actions"):
+            actions.append(body)
+            if len(actions) == len(calls):
+                turn = wire.turns["report"]
+                usage = {"request_id": "r", "model": "gpt-6-luna", "input_tokens": 1}
+                usage |= {"cached_input_tokens": 0, "output_tokens": 1, "reasoning_tokens": 0}
+                text = {"message_id": "m", "parts": [{"type": "text", "text": "nothing changed"}]}
+                for kind, data in (
+                    ("usage", usage),
+                    ("agent_message", text),
+                    ("turn_ended", {"outcome": "completed"}),
+                ):
+                    wire.events.append(event(turn, kind, data))
+            return httpx.Response(200, json={"accepted": True})
+        wire.turns["report"] = body
+        wire.events.append(event(body, "status_running", {}))
+        for action, name in calls.items():
+            tool = {"call_id": action, "name": name, "input": {}, "executor": "mcp"}
+            wire.events.append(event(body, "tool_use", tool))
+            wire.events.append(event(body, "requires_action", {"action_id": action, **tool}))
+        return httpx.Response(202, json={"accepted": True, "turn_id": body["turn_id"]})
+
+    wire.intercept = scripted
+    admitted = AdmitRequest(
+        tenant_id=TENANT,
+        platform="slack",
+        external_user_id="caller",
+        channel_id=BASE.channel.channel_id,
+        thread_id="thread",
+        role=None,
+        role_ids=(),
+        verified_membership=None,
+        is_dm=False,
+        dm_source_channel_id=None,
+        category_id=None,
+        category_unresolved=False,
+        requester_org=RequesterOrg.HOST,
+        requester_home_id=None,
+        channel_shared=None,
+        origin="watch_fired",
+        attended=False,
+        spend_person=None,
+        surface=None,
+        principal_platform=None,
+    )
+    request = replace(request, admission=replace(request.admission, request=admitted))
+    prepared = await prepare_selfhosted(request)
+    row = TaskContinuationRow(
+        id=uuid.uuid4(),
+        tenant_id=TENANT,
+        platform="slack",
+        thread_id="thread",
+        parent_channel_id=BASE.channel.channel_id,
+        requester_account_id=ACCOUNT,
+        requester_external_user_id="caller",
+        target_ma_agent_id=prepared.admission.agent.id,
+        target_name="test",
+        requested_work="report",
+        reason="watch_fired",
+        status="claimed",
+        skip_reason=None,
+        idempotency_key=uuid.uuid4(),
+        created_at=now,
+        claimed_at=now,
+        delivered_at=None,
+    )
+
+    async def reseed():
+        return "report"
+
+    def report(prepared, key):
+        return run_prepared_turn(
+            request.deps,
+            prepared,
+            tenant_id=TENANT,
+            platform="slack",
+            thread_id="thread",
+            external_user_id="caller",
+            user_message="report",
+            lifecycle=RecordingLifecycle(),
+            cancel=asyncio.Event(),
+            reseed_user_message=reseed,
+            recovery_lifecycle=lambda cancel: RecordingLifecycle(),
+            render_interval_s=0.01,
+            operation_key=key,
+            attended=False,
+            watch_row=row,
+        )
+
+    writable = replace(prepared, runtime=replace(prepared.runtime, read_only=False))
+    with pytest.raises(AdmissionDenied, match="backend_unsupported"):
+        await report(writable, "watch-writable")
+    assert not wire.turns, "a report prepared to write never reaches the harness"
+    outcome = await report(prepared, "watch-report")
+    await drain_outcomes()
+    assert outcome.state.error is None, outcome.state.error
+    body = wire.turns["report"]
+    assert not body.get("secrets"), "a report's turn carries no keys"
+    policy = body["tool_policy"]
+    assert {policy[name] for name in ("bash", "read", "write", "edit")} == {"deny"}, policy
+    assert all(level != "auto" for level in policy.values()), "nothing runs unasked"
+    assert sorted((a["action_id"], a["decision"]) for a in actions) == [
+        ("daimon", "deny"),
+        ("write", "deny"),
+    ], "the host refuses a connector write and a Daimon call"
+    assert set(checked) == {prepared.ma_session_id, None}, "each send rechecks the watch"

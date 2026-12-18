@@ -274,3 +274,39 @@ async def test_a_dm_watch_report_opens_its_owners_dm_before_its_turn_only_when_a
         assert (binding.dm_channel, binding.routine_id, binding.execution) == ("555", None, None)
     else:
         assert relay is None
+
+
+@pytest.mark.parametrize(
+    ("profile", "backend", "runs"),
+    [("selfhosted.loop", "selfhosted", True), (INLINE_REUSE_ID, "gemini", False)],
+)
+async def test_a_dm_watch_report_runs_on_a_self_hosted_harness_not_on_gemini(
+    db_session_factory: async_sessionmaker, monkeypatch, profile: str, backend: str, runs: bool
+):
+    """A self-hosted report takes the read-only turn its host gates (`run_prepared_turn`);
+    an OpenAI or Gemini one is refused."""
+    tenant, account, row = await seed(db_session_factory, reason="watch_report")
+    admission = replace(
+        admission_for(tenant, account.id, "ag_target"),
+        backend_revision=SimpleNamespace(profile=profile, backend=backend),  # pyright: ignore[reportArgumentType]
+        backend_revision_origin="agent",
+    )
+    patch_world(monkeypatch, admission)
+    bound = SimpleNamespace(admission=admission, backend=object(), ma_session_id="sesn")
+    monkeypatch.setattr(direct_messages, "bind_session", AsyncMock(return_value=bound))
+    unattended = AsyncMock(return_value=SimpleNamespace(text="report"))
+    monkeypatch.setattr(direct_messages, "_run_unattended_turn", unattended)
+    monkeypatch.setattr(
+        "daimon.core.stores.watches.record_delivery_session", AsyncMock(return_value=True)
+    )
+    report = run_dm_watch(
+        deps_for(None, db_session_factory), row, owner_user_id=OWNER, prompt="p", source=None,
+        budget_channel_id=None,
+    )  # fmt: skip
+    if runs:
+        assert (await report).text == "report"
+        assert unattended.await_args.kwargs["watch_row"] is row
+    else:
+        with pytest.raises(DirectMessageAccessRevoked):
+            await report
+        unattended.assert_not_awaited()

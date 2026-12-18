@@ -1817,6 +1817,16 @@ async def run_prepared_turn_impl(
         watch_row.reason not in ("watch_fired", "watch_report") or attended is not False
     ):
         raise ValueError("Watch turns must be explicitly unattended")
+    from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime
+
+    if (
+        watch_row is not None
+        and isinstance(prepared.runtime, SelfHostedHostRuntime)
+        and not prepared.runtime.read_only
+    ):
+        # A report's harness runs no built-in and pauses every server tool for the watch
+        # posture below (`_prepare_selfhosted`); one prepared otherwise never runs.
+        raise AdmissionDenied(reason="backend_unsupported")
     effective_deadline = deadline if deadline is not None else turn_deadline(now=now())
     unattended = unattended_invocation(origin, attended)
     # Tracks the session/mapping id (and whether recovery has taken over) the
@@ -2088,6 +2098,9 @@ async def run_prepared_turn_impl(
                 if unattended:
                     revision = admission.backend_revision
                     managed = revision is None or revision.profile == MANAGED_AGENTS.profile_id
+                    selfhosted = (
+                        revision is not None and revision.profile == SELFHOSTED_LOOP.profile_id
+                    )
                     gateable = managed
                     read_session: Callable[[], Awaitable[BetaManagedAgentsSession]] | None = None
                     injected = backend or deps.backend
@@ -2118,7 +2131,9 @@ async def run_prepared_turn_impl(
 
                                 read_session = read_injected_session
 
-                    if (managed or watch_row is not None or job_row is not None) and not gateable:
+                    if (
+                        managed or job_row is not None or (watch_row is not None and not selfhosted)
+                    ) and not gateable:
                         # An unreadable unattended session cannot be constrained.
                         raise AdmissionDenied(reason="backend_unsupported")
                     if (
@@ -2226,7 +2241,7 @@ async def run_prepared_turn_impl(
                         # Selfhosted pauses every declared tool at the host boundary,
                         # including automatic tools when unattended. Keep the composed
                         # read/write and sandbox decider for those inspected actions.
-                        if revision is None or revision.profile != SELFHOSTED_LOOP.profile_id:
+                        if not selfhosted:
                             posture = PolicyApproval(decide=refuse_ungated_confirmation)
                             native_entry: UnattendedEntryPoint = (
                                 "long_job"
@@ -2263,8 +2278,13 @@ async def run_prepared_turn_impl(
                                     await owner_gate()
 
                             stack.enter_context(unattended_sends(native_gate))
-                        else:
+                        elif watch_row is None:
                             stack.enter_context(unattended_sends(None))
+                        else:
+                            # A report rechecks its watch before every send, as on Managed Agents.
+                            stack.enter_context(
+                                unattended_sends(lambda: authorize_watch(admission, session_id))
+                            )
                 persistence = await prepared_persistence(
                     deps,
                     admission,

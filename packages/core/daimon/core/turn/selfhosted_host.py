@@ -107,6 +107,8 @@ class SelfHostedHostRuntime(TurnRuntime):
     web_search: bool = False
     #: The agent's saved keys file for this reply, set per turn (`_prepare_selfhosted`).
     keys_file: str | None = field(default=None, repr=False)
+    #: A watch report's turn: it may only read (`_prepare_selfhosted`).
+    read_only: bool = False
 
 
 def runtime_for(
@@ -188,7 +190,10 @@ def driver(
         tools_resolver=runtime.tools_resolver,
         high_water=high_water if binding is not None and store is not None else None,
         turn=TurnOptions(
-            effort=revision.effort, web_search=runtime.web_search, keys_file=runtime.keys_file
+            effort=revision.effort,
+            web_search=runtime.web_search,
+            read_only=runtime.read_only,
+            keys_file=runtime.keys_file,
         ),
         abilities=runtime.abilities,
     )
@@ -452,7 +457,14 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
         ):
             raise ScopeViolation(ref.id, "self-hosted plan contains a foreign resource")
     runtime = await _pin_planned_agent(runtime, scope, spec, request.now())
-    runtime = replace(runtime, keys_file=await _keys_file(request))
+    from daimon.core.continuity.continuation import WATCH_REASONS
+
+    admitted = request.admission.request
+    # A watch report only reads and holds no keys; `run_prepared_turn` refuses it otherwise.
+    if admitted is not None and admitted.origin in WATCH_REASONS:
+        runtime = replace(runtime, read_only=True, keys_file=None)
+    else:
+        runtime = replace(runtime, keys_file=await _keys_file(request))
     store = request.deps.state_store or PostgresStateStore(request.deps.sessionmaker)
     if origin == "agent":
         # A generic write drops the agent's or the conversation's association and conflicts.

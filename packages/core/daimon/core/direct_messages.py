@@ -97,6 +97,7 @@ from daimon.core.turn.unattended import dm_routine_sandbox, is_provider_turn
 from daimon.core.turn_hold import RequesterOrg
 from daimon.core.turn_origin import render_turn_origin, turn_origin
 from mux.profiles import MANAGED_AGENTS
+from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
@@ -1310,7 +1311,7 @@ class DmRoutineReply:
     state: TurnState | None = None
 
 
-#: Recorded on a watch whose agent runs on another provider, or a fire on the
+#: Recorded on a watch whose agent runs on OpenAI or Gemini, or a fire on the
 #: self-hosted harness.
 MANAGED_AGENTS_ONLY = "This needs a Managed Agents agent"
 
@@ -1375,8 +1376,8 @@ async def run_dm_watch(
     """Run a DM watch's fire as a fresh private DM turn of its owner, under watch posture.
 
     The same cold-DM admission and `dm_enabled` rules as a DM routine, on Managed
-    Agents only, serialised per owner the same way. The turn reads and reports only
-    (`watch_turn.watch_posture`), never routine posture. The fresh session is
+    Agents or a self-hosted harness, serialised per owner the same way. The turn
+    reads and reports only (`watch_turn.watch_posture`), never routine posture. The fresh session is
     recorded on the firing before anything is sent, and each send checks it.
     `source` is the DM conversation's own source (`dm_watch_source`), None for a cold
     DM; nothing is posted there. While the
@@ -1591,12 +1592,19 @@ async def _run_dm_fire(
                 cold_dm=True,
             )
             # A routine or timer also runs on OpenAI or Gemini, gated at the host
-            # (`run_prepared_turn`); a watch's read-only posture needs Managed Agents.
+            # (`run_prepared_turn`); a watch's read-only turn needs Managed Agents or a
+            # self-hosted harness, which the host gates the same way.
             provider = is_provider_turn(admission) and watch_row is None
+            revision = admission.backend_revision
+            hosted = provider or (
+                watch_row is not None
+                and revision is not None
+                and revision.profile == SELFHOSTED_LOOP.profile_id
+            )
             if (
-                admission.backend_revision is not None
-                and admission.backend_revision.profile != MANAGED_AGENTS.profile_id
-                and not provider
+                revision is not None
+                and revision.profile != MANAGED_AGENTS.profile_id
+                and not hosted
             ):
                 raise DirectMessageAccessRevoked(MANAGED_AGENTS_ONLY, message=MANAGED_AGENTS_ONLY)
             if provider:
@@ -1624,7 +1632,7 @@ async def _run_dm_fire(
                 # Re-asked by `reauthorize` right before the session is built.
                 grant=replace(admission.grant, dm_source=source, act_for_creator=True),
             )
-            if deps.backend is not None and not provider:
+            if deps.backend is not None and not hosted:
                 from mux.drivers.anthropic import (
                     SESSION_READS_NAMESPACE,
                     SessionReads,
@@ -1640,7 +1648,7 @@ async def _run_dm_fire(
                         MANAGED_AGENTS_ONLY,
                         message="DM routines require a gateable Managed Agents runtime.",
                     ) from error
-            if relay is not None and open_dm is not None and not provider:
+            if relay is not None and open_dm is not None and not hosted:
                 admission = await _with_owner_dm(
                     deps, admission, relay, open_dm, tenant_id=tenant_id
                 )
@@ -1663,7 +1671,7 @@ async def _run_dm_fire(
         except (BoundAgentUnavailable, AccessPolicyUnreadable, MAResolverMissError) as error:
             raise _revoked(error) from error
         grant = prepared.admission.grant
-        if grant is None or (prepared.backend is not None) != provider:
+        if grant is None or (prepared.backend is not None) != hosted:
             raise DirectMessageAccessRevoked(MANAGED_AGENTS_ONLY, message=MANAGED_AGENTS_ONLY)
         if timer_row is not None and prepared.admission.agent.id != timer_row.target_ma_agent_id:
             raise DirectMessageAccessRevoked(
