@@ -246,7 +246,11 @@ async def test_a_card_and_an_answer_held_while_connections_are_off_go_out_when_o
 async def test_the_person_a_share_names_is_told_once_and_nobody_else(world: World) -> None:
     chat = await _chat(world)
     added = await requests.add(
-        world.deps, world.member, name="Docs", url="https://docs.example.com/mcp", sign_in="none"
+        world.deps,
+        world.other_member,
+        name="Docs",
+        url="https://docs.example.com/mcp",
+        sign_in="none",
     )
     assert isinstance(added, Done) and added.connection is not None
     conn = added.connection.id
