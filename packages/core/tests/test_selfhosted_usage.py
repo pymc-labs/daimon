@@ -1016,6 +1016,20 @@ async def test_the_scheduler_bills_usage_the_harness_reported_after_its_turn(
     assert await run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(hours=1)) == 0
 
 
+async def test_a_request_cut_in_a_later_read_than_its_start_stays_pending_without_error(
+    sessions,
+):
+    """The person stops a reply after one read saw its request start; the next read holds
+    the cut. Both are the request's unknown revision: the read records it and moves on."""
+    await admit(sessions, key="selfhosted:turn:turn-a")
+    assert await _replay(sessions, HARNESS_EVENTS[:1], after=0, person="person-a") == 1
+    cut = {**CUT, "seq": 2}
+    assert await _replay(sessions, [cut], after=1, person="person-a") == 2
+    assert [row.reason for row in await pending(sessions)] == ["usage_unknown"], (
+        "the cut request stays visible until its usage arrives"
+    )
+
+
 async def test_the_replay_cursor_never_moves_back_under_two_writers(db_clean, db_committing_engine):
     """A reader that holds an older position waits for the newer one, then leaves the cursor."""
     sessions = async_sessionmaker(db_committing_engine, expire_on_commit=False)

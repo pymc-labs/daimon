@@ -19,6 +19,7 @@ from mux.contracts.usage import UsageObservation
 from mux.drivers.selfhosted import ModelAbilities
 from mux.errors import ScopeViolation
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
@@ -333,6 +334,15 @@ async def record_selfhosted_usage(
         await contexts.check_session(
             db, tenant_id=tenant_id, binding_id=binding_id, native=observation.session
         )
+        if observation.completeness == "unknown":
+            # A request's start and its cut are one unknown revision, often read apart
+            # (a stop lands after the read that saw the start): the later adds nothing.
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"mux.usage\x1f{binding_id}\x1f{observation.id}"},
+            )
+            if await get_newest_usage_revision(db, binding_id, observation.id) is not None:
+                return False
         stored_model = await contexts.recorded_model(
             db, tenant_id=tenant_id, binding_id=binding_id, observation_id=observation.id
         )
