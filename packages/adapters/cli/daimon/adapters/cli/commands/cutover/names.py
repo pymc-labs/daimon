@@ -27,8 +27,8 @@ is someone else's and stays as it is.
 
 A replacement may not hold an old name or a server's name, so a second run changes nothing.
 Every key must be present, and nothing else may be. A bad entry fails with a message that
-names it. A run records the table it was planned with (`Table.document`), so carrying a run
-on or undoing it never reads the file again.
+names it. A run records its names table (`Table.document`) so it can resume without
+rereading the file.
 """
 
 from __future__ import annotations

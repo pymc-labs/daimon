@@ -20,7 +20,7 @@ routine run one after the other. Every function runs in the caller's session and
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, cast
@@ -242,43 +242,18 @@ async def move_revision(
     routine_id: uuid.UUID,
     old_revision: str,
     new_revision: str,
-    ids: Collection[uuid.UUID] | None = None,
 ) -> list[uuid.UUID]:
     """Carry the routine's live approvals at `old_revision` to `new_revision` (the rewording
-    step's own change of its prompt); the ids of those moved, each keeping its approver and
-    vendor account. With `ids`, only those of them still live at `old_revision` move (that
-    change's undo). One live approval per tool means none waits at `new_revision` already."""
+    step's own change of its prompt). Return the IDs of the approvals that moved.
+    Each keeps its approver and vendor account."""
     await _lock_routine(session, tenant_id, routine_id)
-    where = [*_live(tenant_id, routine_id), RoutineToolApproval.routine_revision == old_revision]
-    if ids is not None:
-        where.append(RoutineToolApproval.id.in_(list(ids)))
     moved = await session.scalars(
         update(RoutineToolApproval)
-        .where(*where)
+        .where(*_live(tenant_id, routine_id), RoutineToolApproval.routine_revision == old_revision)
         .values(routine_revision=new_revision)
         .returning(RoutineToolApproval.id)
     )
     return sorted(moved)
-
-
-async def live_at(
-    session: AsyncSession,
-    *,
-    tenant_id: uuid.UUID,
-    routine_id: uuid.UUID,
-    revision: str,
-    ids: Collection[uuid.UUID],
-) -> list[uuid.UUID]:
-    """Which of `ids` are live approvals of the routine at `revision`: what `move_revision`
-    with these `ids` would move."""
-    found = await session.scalars(
-        select(RoutineToolApproval.id).where(
-            *_live(tenant_id, routine_id),
-            RoutineToolApproval.routine_revision == revision,
-            RoutineToolApproval.id.in_(list(ids)),
-        )
-    )
-    return sorted(found)
 
 
 async def pin_vendor_account(
