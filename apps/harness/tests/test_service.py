@@ -50,6 +50,7 @@ async def test_health_lists_only_working_capabilities(
         "open_events",
         "repositories",
         "search_tools",
+        "workspace",
     ]
 
 
@@ -535,6 +536,7 @@ async def test_models_are_served_and_providers_listed_only_with_a_provider(
             "open_events",
             "repositories",
             "search_tools",
+            "workspace",
         ]
         assert (await client.get("/v0/models")).status_code == 404
 
