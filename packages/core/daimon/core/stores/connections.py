@@ -21,8 +21,11 @@ from daimon.core._models import (
     ConnectionShare,
     ConnectionSkill,
     ConnectionTool,
+    Tenant,
 )
 from daimon.core.errors import StoreError
+from daimon.core.stores import locked_batch_ids
+from daimon.core.stores.connection_requests import TELL_FOR
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import CursorResult, case, delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -64,6 +67,7 @@ class ConnectionRow(BaseModel):
     changes: Changes
     skills: SkillsMode
     paused: bool
+    reviewed: bool = False
     added_by: uuid.UUID | None
     created_at: datetime
 
@@ -264,6 +268,13 @@ async def set_paused(
     return await _update_connection(session, tenant_id, connection_id, paused=paused)
 
 
+async def mark_reviewed(
+    session: AsyncSession, *, tenant_id: uuid.UUID, connection_id: uuid.UUID
+) -> bool:
+    """An admin decided what the connection's tools do: a later share approves none."""
+    return await _update_connection(session, tenant_id, connection_id, reviewed=True)
+
+
 async def add_share(
     session: AsyncSession,
     *,
@@ -376,12 +387,55 @@ async def count_shares_for_account(session: AsyncSession, *, account_id: uuid.UU
     )
 
 
-async def delete_shares_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
-    """A privacy purge: every share made to the person. Requests about them go with them."""
-    result = await session.execute(
-        delete(ConnectionShare).where(ConnectionShare.person_id == account_id)
+async def delete_shares_for_account(
+    session: AsyncSession, *, account_id: uuid.UUID, tenant_id: uuid.UUID | None = None
+) -> int:
+    """A privacy purge: every share made to the person, or only those in `tenant_id` when they
+    left that workspace. Requests about them go with them."""
+    stmt = delete(ConnectionShare).where(ConnectionShare.person_id == account_id)
+    if tenant_id is not None:
+        stmt = stmt.where(ConnectionShare.tenant_id == tenant_id)
+    return cast(CursorResult[Any], await session.execute(stmt)).rowcount
+
+
+async def claim_untold_shares(
+    session: AsyncSession, *, platform: str, now: datetime, limit: int = 20
+) -> list[ShareRow]:
+    """Shares to one person on `platform`, approved within `TELL_FOR` and not yet told to them,
+    claimed (`told_at` set). The person who made or approved a share is never told it."""
+    ids = locked_batch_ids(
+        select(ConnectionShare.id)
+        .where(
+            ConnectionShare.state == "approved",
+            ConnectionShare.audience == "person",
+            ConnectionShare.told_at.is_(None),
+            (ConnectionShare.retry_at.is_(None)) | (ConnectionShare.retry_at <= now),
+            ConnectionShare.decided_at >= now - TELL_FOR,
+            ConnectionShare.person_id.is_distinct_from(ConnectionShare.requested_by),
+            ConnectionShare.person_id.is_distinct_from(ConnectionShare.decided_by),
+            ConnectionShare.tenant_id.in_(select(Tenant.id).where(Tenant.platform == platform)),
+        )
+        .order_by(ConnectionShare.decided_at),
+        limit,
     )
-    return cast(CursorResult[Any], result).rowcount
+    rows = await session.scalars(
+        update(ConnectionShare)
+        .where(ConnectionShare.id.in_(ids))
+        .values(told_at=now)
+        .returning(ConnectionShare)
+    )
+    return [ShareRow.model_validate(r) for r in rows]
+
+
+async def unclaim_share(
+    session: AsyncSession, share_id: uuid.UUID, *, retry_at: datetime | None = None
+) -> None:
+    """Give back a share's claim, to be tried again from `retry_at` (the next round if None)."""
+    await session.execute(
+        update(ConnectionShare)
+        .where(ConnectionShare.id == share_id)
+        .values(told_at=None, retry_at=retry_at)
+    )
 
 
 async def note_tools(
@@ -449,7 +503,9 @@ async def set_tool(
         )
         .values(state=state, kind=kind, reviewed_by=by, reviewed_at=now)
     )
-    return _changed(result)
+    if not _changed(result):
+        return False
+    return await mark_reviewed(session, tenant_id=tenant_id, connection_id=connection_id)
 
 
 async def list_tools(

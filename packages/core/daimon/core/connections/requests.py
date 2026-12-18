@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Collection
 from datetime import datetime
 from typing import Any, Final, Literal
 
@@ -38,6 +39,7 @@ from daimon.core.connections.model import (
     manages,
     may_resume,
 )
+from daimon.core.connections.personal_route import NOT_SET_UP_TEXT
 from daimon.core.connections.signing import DirectCallRefused, direct_claims
 from daimon.core.defaults.ma_index import find_agent_by_derived_uuid
 from daimon.core.defaults.mcp_merge import get_reserved_mcp_rejection
@@ -56,6 +58,7 @@ from daimon.core.stores.connections import (
     ShareRow,
 )
 from daimon.core.stores.connector_tokens import delete_connector_tokens_for_agent
+from daimon.core.stores.identity import list_principals_by_external_ids, platform_external_ids
 from daimon.core.stores.spaces import space_ids
 from daimon.core.tool_safety import get_mcp_server_name_rejection
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -128,6 +131,8 @@ async def add(
     if sign_in in ADMIN_ONLY_SIGN_IN:
         if not actor.admin:
             return Refused("Only an admin can add this kind of connection. Ask an admin.")
+        if sign_in == "door" and not deps.door_ready:
+            return Refused(NOT_SET_UP_TEXT)
         entry = next((s for s in deps.identity.servers if s.name == signed_server), None)
         if entry is None:
             return Refused("This server is not set up for connections. Ask whoever runs Daimon.")
@@ -175,32 +180,46 @@ async def add(
     return Done(f"{conn.name} is added.", connection=conn)
 
 
+async def _waiting_tools(session: AsyncSession, conn: ConnectionRow) -> dict[str, str]:
+    """Each waiting tool with its digest, as a first share request names them."""
+    tools = await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+    return {t.name: t.digest for t in tools if t.state == "waiting"}
+
+
 async def _first_share_effects(
     session: AsyncSession,
     conn: ConnectionRow,
     *,
+    named: dict[str, str],
     skills: SkillsMode | None,
     by: uuid.UUID,
     now: datetime,
-) -> None:
-    """The first approved share of a connection approves each tool then waiting by its
-    suggested kind, and sets the skills mode an admin chose."""
-    for tool in await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id):
-        if tool.state == "waiting":
-            await store.set_tool(
-                session,
-                tenant_id=conn.tenant_id,
-                connection_id=conn.id,
-                name=tool.name,
-                state="approved",
-                kind=tool.suggested,
-                by=by,
-                now=now,
-            )
+) -> list[ConnectionToolRow]:
+    """A connection's first share approves the waiting tools `named` (each by its digest) by
+    their suggested kind, sets the skills mode an admin chose, and marks the connection
+    reviewed, so no later share approves a tool. Returns the tools it approved."""
+    approved = [
+        tool
+        for tool in await store.list_tools(session, tenant_id=conn.tenant_id, connection_id=conn.id)
+        if tool.state == "waiting" and named.get(tool.name) == tool.digest
+    ]
+    for tool in approved:
+        await store.set_tool(
+            session,
+            tenant_id=conn.tenant_id,
+            connection_id=conn.id,
+            name=tool.name,
+            state="approved",
+            kind=tool.suggested,
+            by=by,
+            now=now,
+        )
+    await store.mark_reviewed(session, tenant_id=conn.tenant_id, connection_id=conn.id)
     if skills is not None:
         await store.set_skills_mode(
             session, tenant_id=conn.tenant_id, connection_id=conn.id, skills=skills
         )
+    return approved
 
 
 async def _has_approved_share(session: AsyncSession, conn: ConnectionRow) -> bool:
@@ -270,8 +289,9 @@ async def share(
     skills: SkillsMode | None = None,
 ) -> Outcome:
     """Share a connection with one person, everyone or a Space. An admin's own share applies
-    at once, and the first one of a connection also approves its waiting tools by their
-    suggested kind and sets `skills`. From anyone else it opens a request."""
+    at once; while no tool of the connection was reviewed, it also approves the waiting tools
+    by their suggested kind, says which, and sets `skills`. From anyone else it opens a
+    request, which names those tools then."""
     problem = await _audience_problem(deps, actor.person.tenant_id, audience, person_id, space_id)
     if problem is not None:
         return Refused(problem)
@@ -284,7 +304,7 @@ async def share(
             return Refused(agents.GONE)
         if not manages(actor, conn):
             return Refused(NOT_YOURS)
-        first = not await _has_approved_share(session, conn)
+        first = not conn.reviewed
         row = await store.add_share(
             session,
             tenant_id=conn.tenant_id,
@@ -300,8 +320,16 @@ async def share(
         if not actor.admin:
             if row.state == "approved":
                 return Done("Already shared.", share=row)
+            payload: dict[str, Any] = (
+                {"tools": await _waiting_tools(session, conn)} if first else {}
+            )
             return await _ask(
-                session, actor, kind="share", connection_id=conn.id, share_id=row.id, payload={}
+                session,
+                actor,
+                kind="share",
+                connection_id=conn.id,
+                share_id=row.id,
+                payload=payload,
             )
         if row.state == "pending":
             row = (
@@ -319,9 +347,20 @@ async def share(
                 by=me,
                 now=now,
             )
-        if first:
-            await _first_share_effects(session, conn, skills=skills, by=me, now=now)
-    done = await _synced(deps, conn, "Shared.") if first else Done("Shared.")
+        approved = (
+            await _first_share_effects(
+                session,
+                conn,
+                named=await _waiting_tools(session, conn),
+                skills=skills,
+                by=me,
+                now=now,
+            )
+            if first
+            else []
+        )
+    text = f"Shared. Tools approved: {inbox.tool_list(approved)}." if approved else "Shared."
+    done = await _synced(deps, conn, text) if first else Done(text)
     return Done(done.text, share=row, unsynced=done.unsynced)
 
 
@@ -666,13 +705,14 @@ async def _carry_out(
             if not approve:
                 await store.drop_share(session, tenant_id=tenant_id, share_id=req.share_id)
                 return None
-            first = conn is not None and not await _has_approved_share(session, conn)
             await store.approve_share(
                 session, tenant_id=tenant_id, share_id=req.share_id, by=by, now=now
             )
-            if conn is not None and first:
-                await _first_share_effects(session, conn, skills=skills, by=by, now=now)
-            return conn if first else None
+            if conn is None or conn.reviewed:
+                return None
+            named = inbox.named(req, "tools")
+            await _first_share_effects(session, conn, named=named, skills=skills, by=by, now=now)
+            return conn
         case "changes":
             assert conn is not None, "a changes request names its connection"
             wanted = req.payload.get("changes")
@@ -717,3 +757,33 @@ async def _carry_out(
                         state="approved",
                     )
             return None
+
+
+async def forget_left(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, user_ids: Collection[str]
+) -> None:
+    """People who left a workspace lose the shares made to them there and their open requests,
+    as erasure does in every workspace."""
+    principals = await list_principals_by_external_ids(
+        session, tenant_id=tenant_id, external_ids=user_ids
+    )
+    await _forget(session, tenant_id, {p.account_id for p in principals if p.platform == platform})
+
+
+async def forget_absent(
+    session: AsyncSession, *, tenant_id: uuid.UUID, platform: str, present: Collection[str]
+) -> None:
+    """After a full member list: whoever holds a share or an open request here and is not in
+    `present` left."""
+    held = {s.person_id for s in await store.list_shares(session, tenant_id=tenant_id)}
+    held |= {r.requested_by for r in await queue.list_open(session, tenant_id=tenant_id)}
+    users = await platform_external_ids(
+        session, tenant_id=tenant_id, platform=platform, account_ids={a for a in held if a}
+    )
+    await _forget(session, tenant_id, {a for a, user in users.items() if user not in present})
+
+
+async def _forget(session: AsyncSession, tenant_id: uuid.UUID, account_ids: set[uuid.UUID]) -> None:
+    for account_id in account_ids:
+        await store.delete_shares_for_account(session, account_id=account_id, tenant_id=tenant_id)
+        await queue.erase_for_account(session, account_id=account_id, tenant_id=tenant_id)

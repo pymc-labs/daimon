@@ -8284,7 +8284,9 @@ class Connection(Base):
     skills and knowledge. `sign_in` says how: nothing, a shared key, a person's own
     sign-in, a signed identity (`signed`) or a door entry (`door`). `key` is the short
     name people and tools use, and never changes. `signed_server` names the operator entry
-    a `signed` or `door` connection uses. Erasure only clears who added it."""
+    a `signed` or `door` connection uses. `reviewed` is set once an admin decided a tool of
+    it or it was first shared: a later share approves no tool. Erasure only clears who added
+    it."""
 
     __tablename__ = "connections"
     __table_args__ = (
@@ -8311,6 +8313,7 @@ class Connection(Base):
     changes: Mapped[str] = mapped_column(server_default="reads")
     skills: Mapped[str] = mapped_column(server_default="review")
     paused: Mapped[FalseFlag]
+    reviewed: Mapped[FalseFlag]
     added_by: Mapped[AccountSetNull]
     created_at: Mapped[TsNow]
 
@@ -8319,7 +8322,9 @@ class ConnectionShare(Base):
     """Who may reach a connection, or an agent: everyone, one person or a Space. A share
     waits (`pending`) until an admin approves it. `agent_id` is the hub's derived id for an
     agent, not a column of any table. A share to a Space that no longer exists grants
-    nothing, until a Space of that name returns. Erasure deletes the shares made to a person."""
+    nothing, until a Space of that name returns. `told_at` is when the person an approved
+    share names was told; `retry_at` holds back the next try. Erasure, and leaving the
+    workspace, delete the shares made to a person."""
 
     __tablename__ = "connection_shares"
     __table_args__ = (
@@ -8361,6 +8366,8 @@ class ConnectionShare(Base):
     requested_by: Mapped[AccountSetNull]
     decided_by: Mapped[AccountSetNull]
     decided_at: Mapped[datetime | None]
+    told_at: Mapped[datetime | None]
+    retry_at: Mapped[datetime | None]
     created_at: Mapped[TsNow]
 
 
@@ -8436,8 +8443,10 @@ class ConnectionRequest(Base):
     """A decision an admin is asked to make about a connection: a share, a looser `changes`
     setting, new tools or new skills. `requested_by` is NULL when Daimon raised it (tools,
     skills). At most one is open per connection, kind and share. A declined share request
-    keeps its row with `share_id` cleared, so the requester is still told. Erasure deletes the
-    account's open requests and clears the chat user id from the rest."""
+    keeps its row with `share_id` cleared, so the requester is still told. `retry_at` holds back
+    a card or an answer that could not go out yet; `no_admin_at` is when the requester was told
+    no admin could get the card. Erasure deletes the account's open requests and clears the
+    chat user id from the rest."""
 
     __tablename__ = "connection_requests"
     __table_args__ = (
@@ -8479,6 +8488,8 @@ class ConnectionRequest(Base):
     decided_at: Mapped[datetime | None]
     carded_at: Mapped[datetime | None]
     told_at: Mapped[datetime | None]
+    retry_at: Mapped[datetime | None]
+    no_admin_at: Mapped[datetime | None]
     created_at: Mapped[TsNow]
 
 

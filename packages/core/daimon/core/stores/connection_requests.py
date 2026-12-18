@@ -205,12 +205,33 @@ async def list_open(session: AsyncSession, *, tenant_id: uuid.UUID) -> list[Conn
 
 
 async def unclaim(
-    session: AsyncSession, request_id: uuid.UUID, claim: Literal["carded_at", "told_at"]
+    session: AsyncSession,
+    request_id: uuid.UUID,
+    claim: Literal["carded_at", "told_at"],
+    *,
+    retry_at: datetime | None = None,
 ) -> None:
-    """Give back a claim whose round failed, so the next round tries the request again."""
+    """Give back a claim, to be tried again from `retry_at` (the next round if None)."""
     await session.execute(
-        update(ConnectionRequest).where(ConnectionRequest.id == request_id).values({claim: None})
+        update(ConnectionRequest)
+        .where(ConnectionRequest.id == request_id)
+        .values({claim: None, "retry_at": retry_at})
     )
+
+
+async def mark_no_admin(session: AsyncSession, request_id: uuid.UUID, now: datetime) -> bool:
+    """Note that the requester is told no admin can get the card. False when they already were."""
+    found = await session.scalar(
+        update(ConnectionRequest)
+        .where(ConnectionRequest.id == request_id, ConnectionRequest.no_admin_at.is_(None))
+        .values(no_admin_at=now)
+        .returning(ConnectionRequest.id)
+    )
+    return found is not None
+
+
+def _due(now: datetime) -> ColumnElement[bool]:
+    return ConnectionRequest.retry_at.is_(None) | (ConnectionRequest.retry_at <= now)
 
 
 def _on(platform: str) -> ColumnElement[bool]:
@@ -226,6 +247,7 @@ async def claim_uncarded(
         .where(
             ConnectionRequest.state == "open",
             ConnectionRequest.carded_at.is_(None),
+            _due(now),
             _on(platform),
         )
         .order_by(ConnectionRequest.created_at),
@@ -253,6 +275,7 @@ async def claim_untold(
             ConnectionRequest.told_at.is_(None),
             ConnectionRequest.requester_platform_user_id.is_not(None),
             ConnectionRequest.decided_at >= now - TELL_FOR,
+            _due(now),
             _on(platform),
         )
         .order_by(ConnectionRequest.decided_at),
@@ -280,16 +303,21 @@ async def count_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> 
     )
 
 
-async def erase_for_account(session: AsyncSession, *, account_id: uuid.UUID) -> int:
-    """A privacy purge: the person's open requests go; the decided ones stay as the
-    workspace's record and lose the person's chat user id (the account id is cleared when the
-    account goes). Returns the rows touched."""
+async def erase_for_account(
+    session: AsyncSession, *, account_id: uuid.UUID, tenant_id: uuid.UUID | None = None
+) -> int:
+    """A privacy purge, or only `tenant_id` when the person left that workspace: the person's
+    open requests go; the decided ones stay as the workspace's record and lose the person's
+    chat user id (the account id is cleared when the account goes). Returns the rows touched."""
+    mine = _raised_by(account_id)
+    if tenant_id is not None:
+        mine = mine & (ConnectionRequest.tenant_id == tenant_id)
     opened = await session.execute(
-        delete(ConnectionRequest).where(_raised_by(account_id), ConnectionRequest.state == "open")
+        delete(ConnectionRequest).where(mine, ConnectionRequest.state == "open")
     )
     kept = await session.execute(
         update(ConnectionRequest)
-        .where(_raised_by(account_id))
+        .where(mine)
         .values(requester_platform=None, requester_platform_user_id=None)
     )
     return cast(CursorResult[Any], opened).rowcount + cast(CursorResult[Any], kept).rowcount

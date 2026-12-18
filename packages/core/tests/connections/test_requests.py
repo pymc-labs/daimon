@@ -10,6 +10,7 @@ import pytest
 from daimon.core.config import McpIdentitySettings, SignedIdentityServer
 from daimon.core.connections import agents, inbox, requests, views
 from daimon.core.connections.model import Actor, Decided, Done, Refused, Waiting
+from daimon.core.connections.personal_route import NOT_SET_UP_TEXT
 from daimon.core.connections.review import digest, note_listing
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.mux_backend import resource_scope
@@ -61,7 +62,10 @@ async def test_an_admins_share_applies_at_once_and_a_members_waits(world: World)
     conn = await _add(world, world.member)
 
     asked = await requests.share(world.deps, world.member, conn.id, audience="everyone")
-    assert isinstance(asked, Waiting) and asked.text == "Waiting for an admin."
+    assert isinstance(asked, Waiting) and asked.text == (
+        "Waiting for an admin. An admin gets a private message to decide it, "
+        "and you get one with the decision."
+    )
 
     shared = await requests.share(world.deps, world.admin, conn.id, audience="everyone")
     assert isinstance(shared, Done) and shared.share is not None
@@ -112,6 +116,39 @@ async def test_the_first_approved_share_applies_tool_kinds_and_the_skills_mode(
         "edit": ("approved", "change"),
     }
     assert (await _stored(world, conn)).skills == "free"
+
+
+async def test_only_the_first_share_approves_tools_and_only_those_it_named(world: World) -> None:
+    conn = await _add(world, world.member)
+    await _note_tools(world, conn)
+    asked = await requests.share(world.deps, world.member, conn.id, audience="everyone")
+    assert isinstance(asked, Waiting)
+    async with world.deps.sessions.begin() as session:
+        await store.note_tools(
+            session, tenant_id=conn.tenant_id, connection_id=conn.id,
+            listed=[ToolNote("edit", "d-edit-2", "change", {})],
+        )  # fmt: skip
+    decided = await requests.decide(world.deps, world.admin, asked.request.id, approve=True)
+    assert isinstance(decided, Decided) and decided.request.share_id is not None
+    assert await _tools(world, conn) == {
+        "look": ("approved", "read"),
+        "edit": ("waiting", None),
+    }, "a tool that changed after the request was named stays waiting"
+
+    assert isinstance(
+        await requests.unshare(world.deps, world.admin, decided.request.share_id), Done
+    )
+    again = await requests.share(world.deps, world.admin, conn.id, audience="everyone")
+    assert isinstance(again, Done) and again.text == "Shared.", "after a review, no share approves"
+    assert (await _tools(world, conn))["edit"] == ("waiting", None)
+
+
+async def test_an_admins_own_first_share_says_which_tools_it_approved(world: World) -> None:
+    conn = await _add(world, world.member)
+    await _note_tools(world, conn)
+    done = await requests.share(world.deps, world.admin, conn.id, audience="everyone")
+    assert isinstance(done, Done)
+    assert done.text == "Shared. Tools approved: edit (change), look (read)."
 
 
 async def test_a_declined_share_is_dropped_but_its_request_stays_to_tell_the_requester(
@@ -217,6 +254,10 @@ async def test_a_member_cannot_add_a_signed_or_door_connection(world: World) -> 
         direct_calls=True,
     )
     deps = dataclasses.replace(world.deps, identity=McpIdentitySettings(servers=[entry]))
+    door = await requests.add(
+        deps, world.admin, name="Records", url="", sign_in="door", signed_server="records"
+    )
+    assert door == Refused(NOT_SET_UP_TEXT), "a door connection waits for personal sign-in"
     for sign_in in ("signed", "door"):
         outcome = await requests.add(
             deps, world.member, name="Records", url="", sign_in=sign_in, signed_server="records"

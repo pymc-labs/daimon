@@ -45,7 +45,7 @@ async def test_open_requests_come_oldest_first_with_what_a_decision_needs(world:
     assert [a.request.id for a in waiting] == [first.request.id, loose.request.id, tools.id]
     share, changes, new_tools = waiting
     assert (share.name, share.space, share.first_share) == ("Docs", "Research", True)
-    assert inbox.detail(share) == "Research"
+    assert inbox.detail(share) == "Research. Tools it approves: edit (change), look (read)"
     assert inbox.detail(changes) == inbox.CHANGES_LABEL["ask"] == "Changes ask first"
     assert [t.name for t in new_tools.tools] == ["edit"], "only a waiting tool it names"
     assert inbox.detail(new_tools) == "edit (change)"

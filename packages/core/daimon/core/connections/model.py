@@ -69,7 +69,8 @@ class Actor:
 @dataclass(frozen=True, slots=True)
 class Deps:
     """What the rules that change a connection use: the database, the model client that
-    holds agents, the key that seals saved keys, the operator's servers and the clock."""
+    holds agents, the key that seals saved keys, the operator's servers, the clock, and
+    whether personal sign-in is set up (`door_ready`)."""
 
     sessions: async_sessionmaker[AsyncSession]
     client: AsyncAnthropic
@@ -77,6 +78,7 @@ class Deps:
     identity: McpIdentitySettings
     public_url: str | None
     clock: Callable[[], datetime]
+    door_ready: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +98,10 @@ class Waiting:
     """An admin has to decide; `request` is theirs to find."""
 
     request: ConnectionRequestRow
-    text: str = "Waiting for an admin."
+    text: str = (
+        "Waiting for an admin. An admin gets a private message to decide it, "
+        "and you get one with the decision."
+    )
 
 
 @dataclass(frozen=True, slots=True)

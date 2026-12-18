@@ -39,13 +39,13 @@ def build(
 ) -> CallDeps:
     """Deps for one process. Make it once: its listing cache is shared by every request.
     Sign-in links use the MCP server's own root (`app_root_url`, None where none is set)."""
-    mcp = settings.mcp
+    mcp, route = settings.mcp, NotYetRoute()
     return CallDeps(
         upstream=UpstreamDeps(
             sessions=sessions,
             fernet=fernet,
             identity=settings.mcp_identity,
-            route=NotYetRoute(),
+            route=route,
             clock=clock,
         ),
         tools=ToolsCache(),
@@ -57,6 +57,7 @@ def build(
             identity=settings.mcp_identity,
             public_url=None if mcp.public_url is None else str(mcp.public_url),
             clock=clock,
+            door_ready=route.ready,
         ),
         hub_address=hub_address(settings),
     )
