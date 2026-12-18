@@ -47,7 +47,14 @@ SUPPORT_PARAMETERS: Mapping[str, frozenset[str]] = {
     "tools": frozenset({"tools"}),
     "effort": frozenset({"reasoning", "reasoning_effort"}),
 }
-TOKEN_RATES = ("prompt", "completion", "input_cache_read", "input_cache_write")
+TOKEN_RATES = (
+    "prompt",
+    "completion",
+    "internal_reasoning",
+    "input_cache_read",
+    "input_cache_write",
+    "input_cache_write_1h",
+)
 MILLION = Decimal(1_000_000)
 MULTIPLIER_STEP = Decimal("0.0001")
 
@@ -119,7 +126,8 @@ def gateway_price(provider: Provider, pricing: Item, now: datetime) -> ModelPric
 
     Time-of-day windows can sit above the base rate, so each rate is the highest
     across the base and every window. A size tier becomes `long_context`. A model
-    with no per-token rate (an auto-router) has no price.
+    with no per-token rate (an auto-router) has no price. Output is the dearer of the
+    answer and thinking rates, a cache write the dearer of its two lifetimes.
     """
     base = {key: rate(pricing.get(key)) for key in TOKEN_RATES}
     if base["prompt"] is None and base["completion"] is None:
@@ -130,17 +138,17 @@ def gateway_price(provider: Provider, pricing: Item, now: datetime) -> ModelPric
     windows = [o for o in overrides if "min_prompt_tokens" not in o]
     top = {key: ceiling(base[key], *(rate(w.get(key)) for w in windows)) for key in TOKEN_RATES}
 
-    def per_million(key: str) -> str | None:
-        amount = top[key]
+    def per_million(*keys: str) -> str | None:
+        amount = ceiling(*(top[key] for key in keys))
         return plain(amount * MILLION) if amount is not None else None
 
     search = rate(pricing.get("web_search"))
     request = rate(pricing.get("request"))
     return ModelPrice(
         input=per_million("prompt"),
-        output=per_million("completion"),
+        output=per_million("completion", "internal_reasoning"),  # thinking is output
         cache_read=per_million("input_cache_read"),
-        cache_write=per_million("input_cache_write"),
+        cache_write=per_million("input_cache_write", "input_cache_write_1h"),
         web_search=plain(search) if search is not None else provider_search_price(provider),
         request=plain(request) if request else None,
         long_context=long_context(tiers, base),

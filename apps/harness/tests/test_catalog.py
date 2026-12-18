@@ -9,7 +9,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from daimon_harness.catalog import Catalog, ModelsUnavailableError, parse_models
+from daimon_harness.catalog import Catalog, ModelsUnavailableError, gateway_price, parse_models
 from daimon_harness.providers import ModelFields, Provider, ProviderRegistry, load_registry
 from mux.drivers.selfhosted.wire import ModelEntry
 from pydantic import JsonValue
@@ -41,6 +41,14 @@ def test_gateway_list_keeps_chat_text_models_only() -> None:
         "openrouter/auto",
         "~google/gemini-hydrogen-latest",
     }
+
+
+def test_thinking_and_hour_long_cache_writes_raise_their_ceilings() -> None:
+    provider = load_registry({"OPENROUTER_API_KEY": "k"}, NOW).providers["openrouter"]
+    pricing: dict[str, JsonValue] = {"prompt": "0.000001", "completion": "0.000002"}
+    pricing |= {"internal_reasoning": "0.000003", "input_cache_write": "0.0000012"}
+    price = gateway_price(provider, pricing | {"input_cache_write_1h": "0.000002"}, NOW)
+    assert price is not None and (price.output, price.cache_write) == ("3", "2")
 
 
 def test_gateway_entry_carries_prices_per_million_and_a_search_ceiling() -> None:
