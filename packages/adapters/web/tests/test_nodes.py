@@ -176,6 +176,31 @@ async def _setup(session: AsyncSession) -> tuple[_Agents, WebPersonRow, WebPerso
     return _Agents(agent), owner, other
 
 
+def _fill_connections(agents: _Agents, names: list[str]) -> None:
+    agents.agent = ma_agent(
+        id=agents.agent.id,
+        name=agents.agent.name,
+        metadata=agents.agent.metadata,
+        version=agents.agent.version,
+        updated_at=agents.agent.updated_at,
+        mcp_servers=[
+            {"type": "url", "name": name, "url": f"https://{name}.example/mcp"} for name in names
+        ],
+        tools=[
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": name,
+                "configs": [],
+                "default_config": {
+                    "enabled": True,
+                    "permission_policy": {"type": "always_allow"},
+                },
+            }
+            for name in names
+        ],
+    )
+
+
 async def _token(factory: async_sessionmaker[AsyncSession], person: WebPersonRow) -> str:
     token = new_session_token()
     async with factory() as db, db.begin():
@@ -211,6 +236,7 @@ def _settings(
     workspaces: list[str] | None = None,
     node: dict[str, str] = _NODE,
     door: bool = False,
+    reserved_names: tuple[str, ...] = (),
 ) -> Settings:
     server: dict[str, object] = {
         "name": "data",
@@ -241,6 +267,17 @@ def _settings(
                     ]
                     if door
                     else []
+                ),
+                *(
+                    {
+                        "name": name,
+                        "url": f"https://{name}.example/mcp",
+                        "issuer": "daimon",
+                        "audience": name,
+                        "workspaces": ["discord:1"],
+                        "door": {"tools": []},
+                    }
+                    for name in reserved_names
                 ),
             ],
         },
@@ -335,6 +372,101 @@ async def test_connect_creates_the_server_agent_and_attaches_the_relay(
         "discord:g-1",
         _ISSUER,
     ), "the exchange names the chat account and its workspace"
+
+
+@pytest.mark.parametrize("takeover", [False, True])
+@pytest.mark.parametrize("unrelated_reservation", [False, True])
+@pytest.mark.parametrize("link_status", [200, 409])
+async def test_connect_at_the_ordinary_limit_keeps_link_before_editor_refusal(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    takeover: bool,
+    unrelated_reservation: bool,
+    link_status: int,
+) -> None:
+    agents, owner, _ = await _setup(db_session)
+    _fill_connections(agents, ["data", *(f"other-{n}" for n in range(2, 21))])
+    original = agents.agent.model_dump(mode="json")
+    external = str(derive_agent_uuid(tenant_id=owner.tenant_id, ma_agent_id="ag_w"))
+    server = _Server(
+        agents={external: "sa-1"} if takeover else {},
+        manages=False,
+        link_status=link_status,
+    )
+    key = generate_signing_key()
+    settings = _settings(key, reserved_names=("data-8",) if unrelated_reservation else ())
+    async with _client(agents, server, db_session_factory, owner, key=key, settings=settings) as c:
+        response = await c.post(f"{_BASE_PATH}/connect", headers=_OWN)
+    assert response.status_code == (409 if link_status == 409 else 422), response.text
+    assert response.content == (
+        b'{"detail":"Another person manages"}'
+        if link_status == 409
+        else b'{"detail":"Cannot attach connections: the merged set (21) exceeds this '
+        b"organization's per-agent connection limit (20). Nothing was changed on "
+        b"'helper'. Attach fewer, or use detach_mcp_server before adding more.\"}"
+    )
+    if link_status == 200:
+        assert any(method == "POST" for method, _, _ in server.calls)
+    assert agents.agent.model_dump(mode="json") == original
+
+
+@pytest.mark.parametrize("takeover", [False, True])
+@pytest.mark.parametrize("full", [False, True])
+async def test_reserved_collision_is_planned_before_linking(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    takeover: bool,
+    full: bool,
+) -> None:
+    agents, owner, _ = await _setup(db_session)
+    _fill_connections(agents, ["data", *(f"other-{n}" for n in range(2, 21))] if full else ["data"])
+    original = agents.agent.model_dump(mode="json")
+    external = str(derive_agent_uuid(tenant_id=owner.tenant_id, ma_agent_id="ag_w"))
+    server = _Server(agents={external: "sa-1"} if takeover else {}, manages=False)
+    key = generate_signing_key()
+    async with _client(
+        agents,
+        server,
+        db_session_factory,
+        owner,
+        key=key,
+        settings=_settings(key, reserved_names=("data-2",)),
+    ) as c:
+        response = await c.post(f"{_BASE_PATH}/connect", headers=_OWN)
+    if full:
+        assert response.status_code == 422, response.text
+        assert server.calls == [] and server.subject_tokens == []
+        assert agents.agent.model_dump(mode="json") == original
+    else:
+        assert response.status_code == 200, response.text
+        assert [s.name for s in agents.agent.mcp_servers][-1] == "data-3"
+
+
+@pytest.mark.parametrize("takeover", [False, True])
+async def test_exhausted_reserved_names_refuse_before_remote_calls(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    takeover: bool,
+) -> None:
+    agents, owner, _ = await _setup(db_session)
+    _fill_connections(agents, ["data"])
+    original = agents.agent.model_dump(mode="json")
+    external = str(derive_agent_uuid(tenant_id=owner.tenant_id, ma_agent_id="ag_w"))
+    server = _Server(agents={external: "sa-1"} if takeover else {}, manages=False)
+    key = generate_signing_key()
+    async with _client(
+        agents,
+        server,
+        db_session_factory,
+        owner,
+        key=key,
+        settings=_settings(key, reserved_names=tuple(f"data-{n}" for n in range(2, 100))),
+    ) as c:
+        response = await c.post(f"{_BASE_PATH}/connect", headers=_OWN)
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == "This connection isn’t ready yet. Nothing was changed."
+    assert server.calls == [] and server.subject_tokens == []
+    assert agents.agent.model_dump(mode="json") == original
 
 
 async def test_node_exchange_cannot_sign_a_forced_reserved_audience(
@@ -658,8 +790,8 @@ def test_attaching_the_relay_twice_changes_nothing() -> None:
         mcp_servers=[],
         places=None,
     )
-    once = node._with_relay(empty, _RELAY)  # pyright: ignore[reportPrivateUsage]
-    twice = node._with_relay(once, _RELAY)  # pyright: ignore[reportPrivateUsage]
+    once = node._with_relay(empty, _RELAY, "data", frozenset())  # pyright: ignore[reportPrivateUsage]
+    twice = node._with_relay(once, _RELAY, "data", frozenset())  # pyright: ignore[reportPrivateUsage]
     assert len(once.mcp_servers) == 1, "the first attaches"
     assert twice == once, "the second leaves the config as it is"
     assert isinstance(once.mcp_servers[0], McpServer), "an MCP server entry"
