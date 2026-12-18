@@ -1820,12 +1820,12 @@ async def run_prepared_turn_impl(
     from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime
 
     if (
-        watch_row is not None
+        (watch_row is not None or job_row is not None)
         and isinstance(prepared.runtime, SelfHostedHostRuntime)
         and not prepared.runtime.read_only
     ):
-        # A report's harness runs no built-in and pauses every server tool for the watch
-        # posture below (`_prepare_selfhosted`); one prepared otherwise never runs.
+        # A report's or job wake's harness runs no built-in and pauses every server tool for
+        # the posture below (`_prepare_selfhosted`); one prepared otherwise never runs.
         raise AdmissionDenied(reason="backend_unsupported")
     effective_deadline = deadline if deadline is not None else turn_deadline(now=now())
     unattended = unattended_invocation(origin, attended)
@@ -2132,7 +2132,8 @@ async def run_prepared_turn_impl(
                                 read_session = read_injected_session
 
                     if (
-                        managed or job_row is not None or (watch_row is not None and not selfhosted)
+                        managed
+                        or ((job_row is not None or watch_row is not None) and not selfhosted)
                     ) and not gateable:
                         # An unreadable unattended session cannot be constrained.
                         raise AdmissionDenied(reason="backend_unsupported")

@@ -534,8 +534,9 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
     from daimon.core.continuity.continuation import WATCH_REASONS
 
     admitted = request.admission.request
-    # A watch report only reads and holds no keys; `run_prepared_turn` refuses it otherwise.
-    if admitted is not None and admitted.origin in WATCH_REASONS:
+    # A watch report or job wake only reads and holds no keys; `run_prepared_turn` refuses
+    # it otherwise.
+    if admitted is not None and admitted.origin in (*WATCH_REASONS, "job_finished"):
         runtime = replace(runtime, read_only=True, keys_file=None)
     else:
         runtime = replace(runtime, keys_file=await _keys_file(request))
