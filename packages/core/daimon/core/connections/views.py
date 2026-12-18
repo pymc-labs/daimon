@@ -89,10 +89,13 @@ def _entry(
     skills: list[ConnectionSkillRow],
 ) -> Entry:
     own = tuple(s for s in shares if s.connection_id == conn.id)
+    managed = manages(actor, conn)
+    # Whoever only reaches a connection can use it: review and waiting are not theirs to see.
+    state = status(conn, shares, tools, skills)
     return Entry(
         conn,
-        status(conn, shares, tools, skills),
-        own if manages(actor, conn) else (),
+        state if managed or state == "paused" else "ready",
+        own if managed else (),
         conn.added_by == actor.person.account_id,
     )
 

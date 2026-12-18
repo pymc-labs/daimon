@@ -86,6 +86,25 @@ async def test_a_list_holds_what_the_reader_reaches_and_shares_only_for_who_mana
     assert all(e.status == "ready" for e in adder) and wiki.key == "wiki"
 
 
+async def test_a_reader_who_only_reaches_a_connection_sees_it_ready_unless_paused(
+    scene: Scene,
+) -> None:
+    await scene.build()
+    await scene.share_with_everyone()
+    await scene.approve("search", "read")  # "delete" still waits
+    reader = Actor(scene.colleague, admin=False)
+
+    (adder,) = await listing(scene.sessions, Actor(scene.adder, admin=False), now=NOW)
+    (member,) = await listing(scene.sessions, reader, now=NOW)
+    async with scene.sessions.begin() as session:
+        await store.set_paused(
+            session, tenant_id=scene.conn.tenant_id, connection_id=scene.conn.id, paused=True
+        )
+    (paused,) = await listing(scene.sessions, reader, now=NOW)
+
+    assert (adder.status, member.status, paused.status) == ("review", "ready", "paused")
+
+
 async def test_one_connection_is_shown_fresh_and_only_as_much_as_the_reader_may_use(
     scene: Scene,
 ) -> None:
