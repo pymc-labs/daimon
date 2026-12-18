@@ -1846,8 +1846,11 @@ async def _bill_once(billing: BillingPosture, event: object, billed_event_ids: s
         if isinstance(billing, ObservationBilled):
             if await billing.record(observation=event) is False:
                 return  # durable pending; allow same-revision post-run retries
-        elif (outcome := current_outcome.get()) is not None:
-            outcome.note_usage(event, metered=False)
+        else:
+            if billing.observe is not None:
+                await billing.observe(observation=event)
+            if (outcome := current_outcome.get()) is not None:
+                outcome.note_usage(event, metered=False)
         billed_event_ids.add(key)
         return
     if not isinstance(event, BetaManagedAgentsSpanModelRequestEndEvent):

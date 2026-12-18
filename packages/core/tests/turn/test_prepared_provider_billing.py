@@ -188,6 +188,10 @@ def test_a_turn_no_person_pays_for_is_exempt_only_once_its_session_is_proved() -
     assert prepared_billing(prepared, tenant_id=TENANT) == BillingExempt(
         reason="mcp-internal-caller"
     ), "the admitted exemption decides the posture"
+    posture = prepared_billing(replace(prepared, observe_unbilled=record), tenant_id=TENANT)
+    assert isinstance(posture, BillingExempt) and posture.observe is record, (
+        "the turn's unbilled observations still reach its preparation"
+    )
     foreign = _prepared_turn(
         admission=exempt, ma_session_id=NATIVE.id, _record=record, session_ref=NATIVE
     )

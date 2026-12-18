@@ -242,7 +242,9 @@ def prepared_billing(prepared: PreparedTurn, *, tenant_id: uuid.UUID) -> Billing
     admitted as no person's (`Admission.billing_exempt`) is proved the same, then exempt."""
     posture = _proved_billing(prepared, tenant_id=tenant_id)
     exempt = prepared.admission.billing_exempt
-    return posture if exempt is None else BillingExempt(reason=exempt)
+    if exempt is None:
+        return posture
+    return BillingExempt(reason=exempt, observe=prepared.observe_unbilled)
 
 
 def _proved_billing(prepared: PreparedTurn, *, tenant_id: uuid.UUID) -> BillingPosture:

@@ -214,6 +214,10 @@ class PreparedTurn:
     session_account_id: uuid.UUID
     _record: UsageRecorder | ObservationRecorder
     continuity: ContinuityOutcome = CONTINUED
+    # Sees the observations of a turn no person pays for (`BillingExempt.observe`).
+    observe_unbilled: ObservationRecorder | None = field(
+        default=None, kw_only=True, compare=False, repr=False
+    )
     # Capability decisions follow the session snapshot, including reused sessions.
     session_model_id: str | None = field(default=None, kw_only=True)
     # The configuration the session froze, where the backend records one.

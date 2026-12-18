@@ -48,7 +48,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import TYPE_CHECKING, Literal, Protocol
 
@@ -56,7 +56,7 @@ from anthropic.types.beta.sessions.beta_managed_agents_span_model_request_end_ev
     BetaManagedAgentsSpanModelRequestEndEvent,
 )
 from daimon.core.tool_safety import ToolCall, ToolVerdict
-from daimon.core.usage_billing import ObservationBilled
+from daimon.core.usage_billing import ObservationBilled, ObservationRecorder
 from daimon.core.usage_recording import WebSearchCall
 
 if TYPE_CHECKING:
@@ -81,6 +81,9 @@ class Billed:
 @dataclass(frozen=True)
 class BillingExempt:
     reason: ExemptReason
+    #: Sees each provider observation the turn never bills, to end what the turn holds
+    #: (a Gemini reply's cap hold) as its billing would have.
+    observe: ObservationRecorder | None = field(default=None, compare=False)
 
 
 BillingPosture = Billed | ObservationBilled | BillingExempt
