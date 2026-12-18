@@ -137,3 +137,34 @@ def test_the_loader_is_looked_for_only_by_the_values_a_session_uses(
     channel = BetaManagedAgentsCustomSkill(type="custom", skill_id="skill_c", version="1")
     assert kept.loadable_skills((), (channel,), frozenset()) == (channel,), "still loadable"
     assert kept == session_identity(dynamic, None), "as it was created: no replacement"
+
+
+def test_a_download_link_names_one_skill_version_for_fifteen_minutes() -> None:
+    """The token carries the caller's scope, the skill and its concrete version; it opens
+    for 15 minutes and for nobody holding another secret or a changed token."""
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    scope = resource_scope(tenant_id="t", account_id="a")
+    token = skill_loading.mint_skill_files_token(
+        "k" * 32, scope, LoadableSkill("s", "3", "n", ""), now=now
+    )
+
+    def opens(secret: str, at: timedelta) -> skill_loading.SkillFilesGrant | None:
+        return skill_loading.verify_skill_files_token(secret, token, now=now + at)
+
+    grant = opens("k" * 32, timedelta(minutes=14))
+    assert grant == skill_loading.SkillFilesGrant(scope, "s", "3"), "what it names"
+    assert opens("k" * 32, timedelta(minutes=15)) is None, "expired"
+    assert opens("j" * 32, timedelta()) is None, "another secret"
+
+
+def test_packed_files_unpack_to_the_same_files() -> None:
+    import io
+    import tarfile
+
+    files = {"SKILL.md": b"# x", "assets/logo.png": b"\x89PNG\xff"}
+    packed = skill_loading.pack_skill_files(files)
+    with tarfile.open(fileobj=io.BytesIO(packed), mode="r:gz") as tar:
+        got = {m.name: (tar.extractfile(m) or io.BytesIO()).read() for m in tar.getmembers()}
+    assert got == files, "each file at its path"

@@ -9,16 +9,22 @@ them through Daimon's loader tools (`SKILL_LOADER_TOOLS`). Built-in skills alway
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import io
 import re
+import tarfile
 from collections import OrderedDict
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Final
 
 import anthropic
+import jwt
 import structlog
 from daimon.core.features.registry import DYNAMIC
+from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import download_skill_version, list_skill_versions
 from daimon.core.skills.ingest import SkillIngestError, retained_archive_files
 from daimon.core.stores.agent_daimon_tools import enabled_daimon_tools
@@ -40,6 +46,7 @@ log = structlog.get_logger(__name__)
 
 SKILL_LOADER_TOOLS: Final = frozenset({"list_loadable_skills", "load_skill"})
 _LANES: Final = 4  # skill reads in flight at once
+SKILL_FILES_TTL: Final = timedelta(minutes=15)
 NOTICE_WAIT_S: Final = 3.0
 """How long a new conversation's first reply waits to describe its skills; past it the
 notice gives their count (`loadable_skills_notice`)."""
@@ -217,3 +224,75 @@ def servable_text(body: bytes) -> str | None:
         return body.decode("utf-8")
     except UnicodeDecodeError:
         return None
+
+
+_FILES_AUDIENCE: Final = "daimon:skill-files"
+
+
+def _files_key(secret: str) -> bytes:
+    """A key of its own, so a link is never a credential for Daimon's tools or the reverse."""
+    return hashlib.sha256(b"daimon.skill-files\0" + secret.encode()).digest()
+
+
+@dataclass(frozen=True)
+class SkillFilesGrant:
+    """What a download link opens: one skill version, as one caller's scope reads it."""
+
+    scope: Scope
+    skill_id: str
+    version: str
+
+
+def mint_skill_files_token(
+    secret: str, scope: Scope, skill: LoadableSkill, *, now: datetime
+) -> str:
+    """A signed link token for `skill`'s concrete version, good for `SKILL_FILES_TTL`.
+    Mint it only for a skill the caller was shown to own: nothing here checks that."""
+    claims = {
+        "aud": _FILES_AUDIENCE,
+        "exp": now + SKILL_FILES_TTL,
+        "tid": scope.tenant_id,
+        "aid": scope.account_id,
+        "sid": skill.skill_id,
+        "ver": skill.version,
+    }
+    return jwt.encode(claims, _files_key(secret), algorithm="HS256")
+
+
+def verify_skill_files_token(secret: str, token: str, *, now: datetime) -> SkillFilesGrant | None:
+    """The grant a token carries, or None for any token that is forged, expired or malformed."""
+    try:
+        claims = jwt.decode(
+            token,
+            _files_key(secret),
+            algorithms=["HS256"],
+            audience=_FILES_AUDIENCE,
+            options={"require": ["exp", "tid", "aid", "sid", "ver"], "verify_exp": False},
+        )
+    except jwt.PyJWTError:
+        return None
+    exp, tid, aid, sid, ver = (claims[k] for k in ("exp", "tid", "aid", "sid", "ver"))
+    if not (isinstance(exp, int) and all(isinstance(v, str) for v in (tid, aid, sid, ver))):
+        return None
+    if exp <= int(now.timestamp()):
+        return None
+    return SkillFilesGrant(resource_scope(tenant_id=tid, account_id=aid), sid, ver)
+
+
+def pack_skill_files(files: Mapping[str, bytes]) -> bytes:
+    """`files` as one `.tar.gz`, each at its path. Pure."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w:gz", format=tarfile.PAX_FORMAT) as tar:
+        for path in sorted(files):
+            info = tarfile.TarInfo(path)
+            info.size, info.mode = len(files[path]), 0o644
+            tar.addfile(info, io.BytesIO(files[path]))
+    return out.getvalue()
+
+
+async def fetch_skill_archive(client: AsyncAnthropic, grant: SkillFilesGrant) -> bytes:
+    """The `.tar.gz` of a granted skill version's files, read with the grant's own scope;
+    raises `SkillUnreadable`. Bounded by the skill size limits of `retained_archive_files`."""
+    skill = LoadableSkill(grant.skill_id, grant.version, "", "")
+    files = await fetch_skill_files(client, grant.scope, skill)
+    return await asyncio.to_thread(pack_skill_files, files)
