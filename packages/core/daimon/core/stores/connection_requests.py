@@ -230,6 +230,13 @@ async def mark_no_admin(session: AsyncSession, request_id: uuid.UUID, now: datet
     return found is not None
 
 
+async def unmark_no_admin(session: AsyncSession, request_id: uuid.UUID) -> None:
+    """Take back `mark_no_admin`, because the requester's card did not go out."""
+    await session.execute(
+        update(ConnectionRequest).where(ConnectionRequest.id == request_id).values(no_admin_at=None)
+    )
+
+
 def _due(now: datetime) -> ColumnElement[bool]:
     return ConnectionRequest.retry_at.is_(None) | (ConnectionRequest.retry_at <= now)
 

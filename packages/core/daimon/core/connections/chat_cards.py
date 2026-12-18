@@ -361,7 +361,10 @@ async def _send_request(
         first = await queue.mark_no_admin(session, request.id, now)
     if first:
         headline = f"🔐 No admin can get your request about {entry.name} by private message."
-        await _tell_requester(sm, settings, request, platform, send, _card(headline, (NO_ADMIN,)))
+        card = _card(headline, (NO_ADMIN,))
+        if await _tell_requester(sm, settings, request, platform, send, card) is None:
+            async with sm.begin() as session:  # the send failed: tell them on a later try
+                await queue.unmark_no_admin(session, request.id)
     return None
 
 
@@ -382,7 +385,7 @@ async def _tell_outcome(
         return 0
     mark = "✅" if request.state == "approved" else "🚫"
     card = _card(f"{mark} {inbox.told(request, entry.name)}")
-    return await _tell_requester(sm, settings, request, platform, send, card)
+    return await _tell_requester(sm, settings, request, platform, send, card) or 0
 
 
 async def _tell_requester(
@@ -392,9 +395,10 @@ async def _tell_requester(
     platform: str,
     send: CardSender,
     card: PostedCard,
-) -> int:
+) -> int | None:
     """A card, by private message, to the requester where they asked on this platform and
-    the workspace and the deployment allow one."""
+    the workspace and the deployment allow one. 0 where none is allowed, None when the send
+    failed."""
     user = request.requester_platform_user_id
     if request.requester_platform != platform or user is None:
         return 0
@@ -407,7 +411,7 @@ async def _tell_requester(
     except Exception as err:
         # Boundary: a chat API call; the web app still shows the request.
         log.warning("connection.request_answer_failed", error=type(err).__name__)
-        return 0
+        return None
 
 
 def shared_card(name: str, *, agent: bool, address: str | None) -> PostedCard:

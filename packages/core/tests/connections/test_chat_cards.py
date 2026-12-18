@@ -28,9 +28,10 @@ class _Chat:
         self.sent: list[tuple[str, PostedCard]] = []
         self.broken = False
         self.down = False
+        self.requester_down = False
 
     async def _send(self, _: uuid.UUID, user: str, card: PostedCard) -> object:
-        if self.down and user != "u2":  # the requester
+        if self.down and (user != "u2" or self.requester_down):
             raise RuntimeError("the chat is down")
         self.sent.append((user, card))
         return object()
@@ -214,8 +215,11 @@ async def test_cards_that_fail_to_send_tell_the_requester_only_after_an_hour(
     chat.down = False
     assert not chat.sent
 
-    chat.down = True
+    chat.down = chat.requester_down = True
     assert await chat.round(NOW + chat_cards.TELL_AFTER) == 0
+    assert not chat.sent, "the requester's card failed"
+    chat.requester_down = False
+    assert await chat.round(NOW + 2 * chat_cards.TELL_AFTER) == 0
     chat.down = False
     [(user, card)] = chat.sent
     assert user == "u2" and card.headline.startswith("🔐 No admin can get your request")
