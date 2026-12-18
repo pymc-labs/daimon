@@ -18,6 +18,7 @@ from dataclasses import replace
 from typing import Final
 from xml.sax.saxutils import escape
 
+import structlog
 from daimon.core.connections.decide import decide_call, decide_read
 from daimon.core.connections.model import Held, Offered, Reach, ToolKind
 from daimon.core.mcp_skills.manifest import SkillEntry
@@ -33,7 +34,7 @@ from daimon.core.stores.connections import (
 from daimon.core.tool_safety import ToolAnnotations, ToolSafetyPolicy, classify_tool
 from daimon.core.untrusted import untrusted_block
 from pydantic import JsonValue
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 ASK_FIRST: Final = "Changes something: get the person's explicit OK first."
 """Put before a change tool's description under `ask`: nothing else enforces it."""
@@ -42,6 +43,8 @@ ASK_FIRST: Final = "Changes something: get the person's explicit OK first."
 #: connection's own key (which could be the name of one of Daimon's own servers).
 _SERVER: Final = "connection"
 _NO_POLICY: Final = ToolSafetyPolicy()
+
+log = structlog.get_logger(__name__)
 
 INSTRUCTIONS: Final = "Server instructions"
 """The name the server's instructions are reviewed under, beside its tools. No tool takes it:
@@ -225,10 +228,23 @@ def approved_instructions(rows: Sequence[ConnectionToolRow]) -> str | None:
     return said if isinstance(said, str) and said.strip() else None
 
 
-async def agent_instructions(session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str) -> str:
+async def agent_instructions(
+    sessionmaker: async_sessionmaker[AsyncSession], *, tenant_id: uuid.UUID, agent_id: str
+) -> str | None:
     """What each unpaused connection the agent holds says about using its tools, as an admin
-    approved it, quoted as data under the connection's name; "" when there is none. Read from
-    the review, never from the server, so a turn waits on no call to it."""
+    approved it, quoted as data under the connection's name; "" when there is none, None when
+    the read failed. Read from the review, never from the server, so a turn waits on no call."""
+    try:
+        async with sessionmaker() as session:
+            return await _agent_instructions(session, tenant_id=tenant_id, agent_id=agent_id)
+    except Exception as error:  # guidance only: a failed read never fails a turn
+        log.warning(
+            "connections.instructions_read_failed", agent_id=agent_id, error=type(error).__name__
+        )
+        return None
+
+
+async def _agent_instructions(session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: str) -> str:
     blocks: list[str] = []
     for conn in await store.agent_connections(session, tenant_id=tenant_id, agent_id=agent_id):
         rows = (

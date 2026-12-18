@@ -626,6 +626,7 @@ async def run_turn_impl(
     )
     fragments = True  # `origin_fragments` where the session is placed
     memory_on = False  # `repo_memory` where the session is placed
+    connections_on = False  # `connections` where the session is placed
 
     # Older MCP images reject the claim keys, so only a deployment with a server that reads
     # them sends them: the routine and owner for a requester or signed server, its
@@ -665,7 +666,7 @@ async def run_turn_impl(
     )
 
     async def _assemble_session() -> BetaManagedAgentsSession:
-        nonlocal fragments, memory_on
+        nonlocal fragments, memory_on, connections_on
         scope = resource_scope(
             tenant_id=str(tenant_id),
             account_id=str(account_id),
@@ -729,11 +730,11 @@ async def run_turn_impl(
             )
             toolset, identity = await place_session(session_factory, feature_settings, place, agent)
             memory_on = toolset.memory_on
-            fragments = (
-                await resolve_features(
-                    session_factory, feature_settings, place, keys=("origin_fragments",)
-                )
-            ).on("origin_fragments")
+            features = await resolve_features(
+                session_factory, feature_settings, place, keys=("origin_fragments", "connections")
+            )
+            fragments = features.on("origin_fragments")
+            connections_on = features.on("connections")
         return await create_session(
             anthropic,
             agent=agent,
@@ -832,10 +833,13 @@ async def run_turn_impl(
             )
         # A run that opens its session sends the agent's connection instructions; a continued
         # one (a workflow step's lane) was sent them when it opened.
-        said = ""
-        if session_id is None and session_factory is not None:
-            async with session_factory() as db:
-                said = await agent_instructions(db, tenant_id=tenant_id, agent_id=session.agent.id)
+        said = (
+            await agent_instructions(
+                session_factory, tenant_id=tenant_id, agent_id=session.agent.id
+            )
+            if session_id is None and session_factory is not None and connections_on
+            else None
+        ) or ""
         if (observation := current_outcome.get()) is not None:
             observation.session_id = session.id
             observation.model_by_session[session.id] = model_choice_id(session.agent.model)

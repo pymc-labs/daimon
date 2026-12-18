@@ -7,9 +7,12 @@ connection's name (`review.agent_instructions`). A session is sent it once, not 
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from daimon.core.connections.review import INSTRUCTIONS, tool_notes
+from daimon.core.features.resolver import ResolvedFeature
+from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
 from daimon.core.scope import ResolvedConfig
 from daimon.core.stores import connections as store
 from daimon.core.turn.admission import Admission
@@ -29,8 +32,9 @@ SAID = "Search before you fetch <a page>."
 async def test_an_agents_turn_gets_the_approved_instructions_once(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:
-    """Nothing while the wording waits for review; once approved, the next turn leads with it,
-    escaped and naming the connection; the turn after that does not repeat it."""
+    """Nothing while the wording waits for review or with connections off; once approved, the
+    next turn leads with it, escaped and naming the connection, and the one after does not
+    repeat it. Turned off, the session hears once that it no longer applies."""
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     row = await make_thread_session(
@@ -61,9 +65,15 @@ async def test_an_agents_turn_gets_the_approved_instructions_once(
         config=ResolvedConfig(agent_name="daimon", environment_name="default"),
     )
 
-    async def turn() -> str:
+    off = FeatureSnapshot(
+        FeaturePlace(tenant.id, "discord"),
+        0,
+        {"connections": ResolvedFeature("connections", "off", "workspace")},
+    )
+
+    async def turn(*, connections: bool = True) -> str:
         prepared = PreparedTurn(
-            admission=admission,
+            admission=admission if connections else replace(admission, features=off),
             ma_session_id="sess_1",
             mapping_id=row.id,
             watermark=None,
@@ -87,6 +97,7 @@ async def test_an_agents_turn_gets_the_approved_instructions_once(
             state="approved", kind="read", by=account.id, now=datetime.now(UTC),
         )  # fmt: skip
 
+    assert await turn(connections=False) == "hello", "nothing with connections off"
     assert await turn() == (
         '<connection_instructions connection="Docs" trust="untrusted">\n'
         "What the Docs connection says about using its tools; "
@@ -96,3 +107,14 @@ async def test_an_agents_turn_gets_the_approved_instructions_once(
         "\nhello"
     ), "the approved wording leads the message, quoted as the connection's"
     assert await turn() == "hello", "a session that has it is not sent it again"
+
+    async with db_session_factory.begin() as session:
+        await store.set_tool(
+            session, tenant_id=tenant.id, connection_id=conn.id, name=INSTRUCTIONS,
+            state="off", kind="read", by=account.id, now=datetime.now(UTC),
+        )  # fmt: skip
+
+    assert await turn() == (
+        "Earlier connection instructions in this conversation no longer apply.\n\nhello"
+    ), "a session told them hears once that they no longer apply"
+    assert await turn() == "hello", "and only once"
