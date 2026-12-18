@@ -577,9 +577,7 @@ async def _prepare_with_runtime(
             **({"loadable": loadable} if loadable else {}),
         }
     )
-    downloads = spec.environment is None and fetches_skill_files(
-        request, get_profile(revision.profile)
-    )
+    downloads = bool(split.loadable) and fetches_skill_files(request, get_profile(revision.profile))
     binding = await store.get_binding(slot)
     reused = binding is not None
     continuity = CONTINUED

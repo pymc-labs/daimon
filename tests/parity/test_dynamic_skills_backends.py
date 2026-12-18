@@ -343,8 +343,9 @@ def test_a_template_copy_alone_reaches_the_loader_on_gemini_and_openai(
 def test_only_a_shell_that_reaches_daimon_gets_the_download_command(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`fetches_skill_files`: OpenAI's persistent workspace with a sandbox Daimon set up, whose
-    egress reaches the app host; never Gemini (Python only, no network) or an unknown sandbox."""
+    """`fetches_skill_files`: OpenAI's persistent workspace and Gemini's code execution, both
+    shells, in a sandbox Daimon set up whose egress reaches the app host; never an operator's
+    own OpenAI environment or an unknown sandbox."""
     from daimon.core.turn import runtime_manifest
     from daimon.core.turn.session_skills import fetches_skill_files
     from mux.contracts.resources import NetworkPolicy
@@ -355,26 +356,28 @@ def test_only_a_shell_that_reaches_daimon_gets_the_download_command(
         return SimpleNamespace(**kept)
 
     monkeypatch.setattr(runtime_manifest, "represented_source", represented)
-    request = cast(
-        Any, SimpleNamespace(deps=SimpleNamespace(mcp=_MCP), source=object(), target_spec=None)
+    request = SimpleNamespace(
+        deps=SimpleNamespace(mcp=_MCP), source=object(), target_spec=None, openai_environment_id=""
     )
 
     def fetches(profile: str, network: NetworkPolicy | None, *, carried: bool = True) -> bool:
         environment = SimpleNamespace(network=network) if carried else None
         kept.update(provider_execution=True, environment=environment)
-        return fetches_skill_files(request, PROFILES[profile])
-
-    workspace = "openai.persistent_workspace"
+        return fetches_skill_files(cast(Any, request), PROFILES[profile])
 
     def limited(host: str) -> NetworkPolicy:
         return NetworkPolicy(mode="limited", allowed_hosts=(host,))
 
-    assert fetches(workspace, None), "open egress"
-    assert fetches(workspace, limited("daimon.example"))
-    assert not fetches(workspace, limited("pypi.org")), "elsewhere"
-    assert not fetches(workspace, NetworkPolicy(mode="none")), "no egress"
-    assert not fetches(workspace, None, carried=False), "a default sandbox: egress unknown"
-    assert not fetches("gemini.inline_reuse", None), "Gemini runs Python only, offline"
+    for profile in ("openai.persistent_workspace", "gemini.inline_reuse"):
+        request.openai_environment_id = "env_daimon"
+        assert fetches(profile, None), f"{profile}: open egress"
+        assert fetches(profile, limited("daimon.example")), profile
+        assert not fetches(profile, limited("pypi.org")), f"{profile}: elsewhere"
+        assert not fetches(profile, NetworkPolicy(mode="none")), f"{profile}: no egress"
+        assert not fetches(profile, None, carried=False), f"{profile}: egress unknown"
+        request.openai_environment_id = None
+    assert not fetches("openai.persistent_workspace", None), "an operator's own environment"
+    assert fetches("gemini.inline_reuse", None), "Gemini's sandbox is always Daimon's"
 
 
 def test_the_docs_state_what_the_loader_can_load() -> None:

@@ -54,7 +54,7 @@ from mux.contracts.resources import (
     SkillUploadFile,
 )
 from mux.errors import MuxError, ProviderError
-from mux.profiles import PERSISTENT_WORKSPACE, network_effect
+from mux.profiles import INLINE_REUSE, PERSISTENT_WORKSPACE, network_effect
 from pydantic import JsonValue
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -911,13 +911,18 @@ async def tell_skill_notices(
 
 def fetches_skill_files(request: ProviderPreparationRequest, profile: Profile) -> bool:
     """Whether the conversation can run the loader's download command (`files_download`):
-    only OpenAI's persistent workspace has a shell (Gemini's code execution runs Python with
-    no outbound network), and only a sandbox set up with egress that reaches Daimon's app
-    host. Its default sandbox's egress is not Daimon's to know, so it gets no command."""
+    a profile whose sandbox runs a shell (OpenAI's persistent workspace, Gemini's code
+    execution), set up as the source's environment with egress that reaches Daimon's app
+    host. A sandbox set up otherwise, as an operator's own OpenAI environment, is not
+    Daimon's to know, so it gets no command."""
     from daimon.core.turn.runtime_manifest import represented_source
 
     root, source = request.deps.mcp.app_root_url, request.source
-    if profile.profile_id != PERSISTENT_WORKSPACE.profile_id or root is None or source is None:
+    shells = (PERSISTENT_WORKSPACE.profile_id, INLINE_REUSE.profile_id)
+    if profile.profile_id not in shells or root is None or source is None:
+        return False
+    if profile.profile_id == PERSISTENT_WORKSPACE.profile_id and not request.openai_environment_id:
+        # Only the tenant's environment Daimon sets up (`prepare_tenant_environment`).
         return False
     represented = represented_source(source, request.target_spec)
     kept = None if represented is None else represented.environment

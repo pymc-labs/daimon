@@ -1614,7 +1614,7 @@ async def dynamic_channel_skills_load(request, router, monkeypatch, bound):
     from daimon.core.features.session_identity import SessionIdentity
     from daimon.core.skill_loading import CallerSkills, caller_loadable_skills
     from daimon.core.stores.agent_notices import take_agent_notices
-    from daimon.core.turn import session_skills
+    from daimon.core.turn import gemini_prepare, openai_host, session_skills
     from daimon.core.turn.admission import Admission
 
     from .test_openai_template_mcp import serve_skill
@@ -1669,6 +1669,9 @@ async def dynamic_channel_skills_load(request, router, monkeypatch, bound):
     assert live.native_refs == plain.native_refs, "a live conversation keeps On until /new"
     assert live.generation == plain.generation
     copied.clear()
+    # A sandbox that reaches Daimon (`fetches_skill_files`) gets the download command.
+    for host in (openai_host, gemini_prepare):
+        monkeypatch.setattr(host, "fetches_skill_files", lambda *_a: True)
     first = await bound(admission, reuse=False)
     assert first.generation > plain.generation, "a fresh start takes Dynamic"
     assert "skill_team" not in set().union(*copied), "Dynamic: left off the conversation"
@@ -1687,7 +1690,7 @@ async def dynamic_channel_skills_load(request, router, monkeypatch, bound):
         chat_session_id="turn-grant",
         origin=origin,
     )
-    assert found == CallerSkills((("skill_team", "7"),), downloads=False), found
+    assert found == CallerSkills((("skill_team", "7"),), downloads=True), found
 
     again = await bound(admission)
     assert again.generation == first.generation, "the same set keeps it"

@@ -47,6 +47,7 @@ from daimon.core.turn.replace_binding import (
 )
 from daimon.core.turn.session_skills import (
     SessionSkillFiles,
+    fetches_skill_files,
     session_channel_skills,
     tell_left_out,
     tell_skill_notices,
@@ -206,6 +207,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
     ):
         raise UnsupportedCapability(("gemini_pinned_deployment",), PROFILE)
     split = session_channel_skills(request)
+    downloads = bool(split.loadable) and fetches_skill_files(request, INLINE_REUSE)
     if split.attached and (
         deployment.max_output_tokens is not None
         if installs_skills
@@ -335,7 +337,7 @@ async def _prepare_gemini_turn(request: ProviderPreparationRequest) -> PreparedT
                     **({ERA_REF: era} if era else {}),
                     **({SETUP_REF: setup} if setup else {}),
                     **({"plan_digest": loadable} if loadable else {}),
-                    **loader_refs(split.identity, split.loadable, downloads=False),
+                    **loader_refs(split.identity, split.loadable, downloads=downloads),
                 },
             }
         )
