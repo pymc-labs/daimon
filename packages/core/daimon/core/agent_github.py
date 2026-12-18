@@ -852,6 +852,7 @@ async def _resync_one(
             tenant_id=actor.tenant_id,
             agent_name=agent_name,
             target_ma_agent_id=target.agent.id,
+            account_id=actor.account_id,
             repos=[SkillRepo(url=source.url, branch=source.branch, path=source.path)],
             sessionmaker=deps.session_factory,
             fernet=sync.fernet,

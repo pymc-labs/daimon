@@ -86,8 +86,10 @@ from daimon.core.skill_sync.fetcher import (
     GitHubUnreachable,
     TarballTooLarge,
 )
+from daimon.core.skill_sync.selfhosted import SelfHostedSkillSync, sync_writer
 from daimon.core.skill_zip import canonical_zip_bytes
 from daimon.core.skills.attachments import delete_skill_unless_attached
+from daimon.core.skills.selfhosted import is_selfhosted_agent
 from daimon.core.specs import SkillRepo, merge_default_agent_toolset
 from daimon.core.stores.user_skills import (
     delete_user_skill,
@@ -95,6 +97,7 @@ from daimon.core.stores.user_skills import (
     load_user_skill,
     upsert_user_skill,
 )
+from mux.contracts.ids import SkillRef
 from mux.errors import ScopeViolation
 from pydantic import BaseModel, SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -111,16 +114,23 @@ async def _get_sync_target_agent(
     tenant_id: uuid.UUID,
     agent_name: str,
     target_ma_agent_id: str | None,
+    records: async_sessionmaker[AsyncSession] | None = None,
 ) -> BetaManagedAgentsAgent | None:
-    """Resolve the sync target, pinning bound resyncs to their MA identity."""
+    """Resolve the sync target, pinning bound resyncs to their identity.
+
+    With `records`, a self-hosted agent (a Daimon record) is a target too.
+    """
     if target_ma_agent_id is None:
         return await find_agent_by_daimon_tag(
-            anthropic_client, tenant_id=tenant_id, name=agent_name
+            anthropic_client, tenant_id=tenant_id, name=agent_name, records=records
         )
 
     try:
         agent = await retrieve_agent(
-            anthropic_client, target_ma_agent_id, scope=resource_scope(tenant_id=str(tenant_id))
+            anthropic_client,
+            target_ma_agent_id,
+            scope=resource_scope(tenant_id=str(tenant_id)),
+            records=records,
         )
     except ScopeViolation:
         raise DaimonError(
@@ -134,7 +144,9 @@ async def _get_sync_target_agent(
             f"bound skill sync target {target_ma_agent_id} is archived or outside "
             f"tenant {tenant_id}"
         )
-    tenant_agents = await list_agents_by_tenant(anthropic_client, tenant_id=tenant_id)
+    tenant_agents = await list_agents_by_tenant(
+        anthropic_client, tenant_id=tenant_id, records=records
+    )
     target_is_active = any(str(candidate.id) == target_ma_agent_id for candidate in tenant_agents)
     same_name_ids = [
         str(candidate.id)
@@ -305,8 +317,11 @@ async def _process_one(
     anthropic_client: AsyncAnthropic,
     report: SyncReport,
     report_lock: asyncio.Lock,
+    selfhosted: SelfHostedSkillSync | None = None,
 ) -> None:
     """Build canonical zip, dedup, upload (create or version), upsert store row.
+
+    A self-hosted agent's skill is kept in Daimon's catalog instead of uploaded to MA.
 
     Raises on unexpected errors — the caller's wait_for+except block catches.
     """
@@ -346,6 +361,7 @@ async def _process_one(
         existing is not None
         and existing.content_hash == new_hash
         and existing.anthropic_id is not None
+        and (selfhosted is None or await selfhosted.holds(existing))
     ):
         # No change — short-circuit.
         _log.info("skill_sync.dedup_skip", name=pending.name, content_hash=new_hash)
@@ -354,7 +370,14 @@ async def _process_one(
     # 3. MA upload.
     anthropic_id: str
     latest_version: str | None
-    if existing is None or existing.anthropic_id is None:
+    if selfhosted is not None:
+        anthropic_id, latest_version, created = await selfhosted.store(
+            existing, name=pending.name, zip_bytes=zip_bytes
+        )
+        async with report_lock:
+            report.synced += created
+            report.updated += not created
+    elif existing is None or existing.anthropic_id is None:
         # Mount-name guard: MA accepts two skills with the same internal name
         # and only fails at SESSION create when both are attached to one agent.
         # Refuse to create the collider here instead.
@@ -447,6 +470,7 @@ async def _process_one(
             content_hash=new_hash,
             anthropic_id=anthropic_id,
             anthropic_latest_version=latest_version,
+            added_by_account_id=None if selfhosted is None else selfhosted.writer,
         )
 
 
@@ -460,6 +484,7 @@ async def _upload_all(
     anthropic_client: AsyncAnthropic,
     report: SyncReport,
     report_lock: asyncio.Lock,
+    selfhosted: SelfHostedSkillSync | None = None,
 ) -> None:
     sem = asyncio.Semaphore(_UPLOAD_CONCURRENCY)
 
@@ -476,6 +501,7 @@ async def _upload_all(
                         anthropic_client=anthropic_client,
                         report=report,
                         report_lock=report_lock,
+                        selfhosted=selfhosted,
                     ),
                     timeout=_PER_SKILL_TIMEOUT_S,
                 )
@@ -505,6 +531,7 @@ async def sync_agent_skills(
     http_client: httpx.AsyncClient,
     anthropic_client: AsyncAnthropic,
     target_ma_agent_id: str | None = None,
+    account_id: uuid.UUID | None = None,
     app_id: str | None = None,
     app_private_key: SecretStr | None = None,
     max_tarball_bytes: int = 50 * 1024 * 1024,
@@ -515,6 +542,10 @@ async def sync_agent_skills(
 
     A repo without a grant is fetched anonymously, allowing public skills.
     Private repos need a grant on this agent before their tarball can be read.
+
+    A self-hosted agent (a Daimon record, by id or name) keeps its skills in Daimon's
+    catalog and never reaches Managed Agents; `account_id` is the person its skills are
+    written as when the agent has none synced yet.
     """
     report = SyncReport()
     report_lock = asyncio.Lock()
@@ -531,6 +562,7 @@ async def sync_agent_skills(
         tenant_id=tenant_id,
         agent_name=agent_name,
         target_ma_agent_id=target_ma_agent_id,
+        records=sessionmaker,
     )
     resolved_agent_id: uuid.UUID | None
     if ma_agent is not None:
@@ -547,6 +579,22 @@ async def sync_agent_skills(
     # (resolved_agent_id is None, public-repo fallback), fall back to the caller's
     # principal_id so the ledger key stays non-null.
     ledger_principal_id = resolved_agent_id if resolved_agent_id is not None else principal_id
+    selfhosted: SelfHostedSkillSync | None = None
+    if ma_agent is not None and is_selfhosted_agent(ma_agent.id):
+        async with sessionmaker() as session:
+            ledger = await list_user_skills_for_agent(
+                session,
+                tenant_id=tenant_id,
+                principal_id=ledger_principal_id,
+                agent_name=agent_name,
+            )
+        selfhosted = SelfHostedSkillSync(
+            sessionmaker,
+            tenant_id=tenant_id,
+            record_id=ma_agent.id,
+            agent_name=agent_name,
+            writer=sync_writer(ledger, account_id),
+        )
 
     fetcher = GitHubTarballFetcher(http_client, max_tarball_bytes=max_tarball_bytes)
 
@@ -659,6 +707,7 @@ async def sync_agent_skills(
                 tenant_id=tenant_id,
                 agent_name=agent_name,
                 target_ma_agent_id=target_ma_agent_id,
+                records=sessionmaker,
             )
 
         # 3. Bounded-concurrent upload (in deterministic name order for test stability).
@@ -672,6 +721,7 @@ async def sync_agent_skills(
             anthropic_client=anthropic_client,
             report=report,
             report_lock=report_lock,
+            selfhosted=selfhosted,
         )
 
     # 4. Orphan delete — only for rows whose source repo was successfully
@@ -688,8 +738,28 @@ async def sync_agent_skills(
         for row in existing_rows
         if row.source_repo_url in successfully_fetched and row.name not in pending
     ]
+    if selfhosted is not None:
+        # Unpin before the ledger rows go, so a failed unpin is retried with them. The
+        # catalog keeps every version, so nothing else holding a skill loses it.
+        try:
+            await selfhosted.pin(
+                add=[
+                    SkillRef(id=row.anthropic_id, version=row.anthropic_latest_version)
+                    for row in existing_rows
+                    if row.anthropic_id is not None
+                    and row.anthropic_latest_version is not None
+                    and row.source != "upload"
+                    and row not in orphans
+                ],
+                drop={row.anthropic_id for row in orphans if row.anthropic_id is not None},
+            )
+        except DaimonError as err:
+            _log.warning("skill_sync.selfhosted_pin_failed", agent_name=agent_name, error=str(err))
+            async with report_lock:
+                report.attach_failures.append((agent_name, str(err)))
+            return report
     own_agent_ids: tuple[str, ...] = ()
-    if any(row.anthropic_id is not None for row in orphans):
+    if selfhosted is None and any(row.anthropic_id is not None for row in orphans):
         owner = await _get_sync_target_agent(
             anthropic_client=anthropic_client,
             tenant_id=tenant_id,
@@ -704,7 +774,7 @@ async def sync_agent_skills(
         # This agent's own pin goes with the skill, but another agent or a
         # channel rule still using it keeps it (and its row) so their turns
         # don't fail.
-        if row.anthropic_id is not None:
+        if row.anthropic_id is not None and selfhosted is None:
             try:
                 async with sessionmaker() as session, session.begin():
                     outcome = await delete_skill_unless_attached(
@@ -757,6 +827,9 @@ async def sync_agent_skills(
                 name=row.name,
             )
         report.deleted += 1
+
+    if selfhosted is not None:
+        return report
 
     # 5. Attach step: patch agent.skills to (existing ∪ user_skill anthropic_ids).
     # Bind uploaded skills to the agent so they are available to its turns.

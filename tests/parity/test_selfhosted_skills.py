@@ -8,6 +8,9 @@ agent pins is copied into the catalog once (`pin_library_skills`); a server skil
 and its followers repinned (`server_skills.selfhosted`); the display listings stay Anthropic-only.
 Change this record with the behaviour.
 
+Skills synced from a GitHub repo go to the catalog too, and are pinned on the record
+(`skill_sync.selfhosted`); every way to sync ends in `sync_agent_skills`.
+
 Sizes count decoded bytes everywhere (28 MiB a skill, 56 MiB a reply): a skill is refused when it
 is added, and a reply that still holds too many leaves the last ones out with a notice.
 """
@@ -66,6 +69,15 @@ CHANNEL_SKILL_PATHS = {
     "core/daimon/core/channel_settings.py",
     "testing/daimon/testing/admin_resources.py",
 }
+#: Modules that sync an agent's repo skills: all through `sync_agent_skills`, which takes a
+#: self-hosted agent by its id or name. The create-agent tool syncs only the Claude record
+#: it has just made.
+SYNC_PATHS = {
+    "adapters/cli/daimon/adapters/cli/commands/skills.py",
+    "adapters/mcp/daimon/adapters/mcp/tools/agents.py",
+    "core/daimon/core/agent_github.py",
+    "core/daimon/core/skill_sync/resync.py",
+}
 
 
 def callers(name: str) -> set[str]:
@@ -89,6 +101,7 @@ def callers(name: str) -> set[str]:
     [
         ("add_agent_skill", AGENT_SKILL_PATHS, "core/daimon/core/skills/add.py"),
         ("add_skill_to_channel", CHANNEL_SKILL_PATHS, "core/daimon/core/channel_skills.py"),
+        ("sync_agent_skills", SYNC_PATHS, "core/daimon/core/skill_sync/orchestrator.py"),
     ],
 )
 def test_every_add_path_is_a_recorded_one(name: str, expected: set[str], definer: str) -> None:

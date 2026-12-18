@@ -6,3 +6,5 @@
   added. Skills that still go over are left out of a reply with a notice.
   A team's library skill can be pinned too: Daimon copies it once, at the
   version a Claude agent would get, and anyone on the team can pin that copy.
+  A skill synced from a GitHub repo works the same way: Daimon keeps each version in
+  its catalog, pins it on the agent, and a push or **Resync** adds the next version.

@@ -188,8 +188,8 @@ These variables of the `harness` service tune it; set one in
   `credential_ref` keeps the operator's own credential and is called directly.
   Outside a shared thread, the harness asks the person about `ask` rules itself;
   Daimon trusts the operator's harness to have asked and runs the call.
-- **Skills.** Custom, channel and pinned library skills (copied once) stay in
-  Daimon's catalog, never at a provider. A skill is up to 28 MiB and a reply's
+- **Skills.** Custom, channel, GitHub-synced and pinned library skills (copied
+  once) stay in Daimon's catalog, never at a provider. A skill is up to 28 MiB and a reply's
   skills 56 MiB, unpacked; more is refused or left out. A skill is read only
   inside its workspace. Server skills are kept there too. Office skills are
   Daimon's open copies; skill settings apply.
