@@ -44,6 +44,22 @@ def test_exact_digests_and_scale() -> None:
 
 
 @pytest.mark.parametrize(
+    ("raw", "ordered", "comparison"),
+    [
+        (b'{"x":-0}', '{"x":0}', b'["sample","change",{"x":0}]'),
+        (b'{"x":1.2300e-3}', '{"x":0.0012300}', b'["sample","change",{"x":123e-5}]'),
+        (b'{"x":1e3}', '{"x":1000.0}', b'["sample","change",{"x":1e3}]'),
+    ],
+)
+def test_number_spelling_preserves_fractional_scale(
+    raw: bytes, ordered: str, comparison: bytes
+) -> None:
+    args = prepare_arguments("sample", "change", raw)
+    assert args.ordered == ordered, "the stored number preserves fractional scale"
+    assert args.comparison == comparison, "equivalent spellings compare by value"
+
+
+@pytest.mark.parametrize(
     "raw",
     [
         b'{"a":1,"\\u0061":2}',

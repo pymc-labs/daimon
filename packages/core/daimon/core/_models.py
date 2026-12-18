@@ -4929,7 +4929,7 @@ class WriteProof(Base):
             evidence #> '{attachment,upstream_url}', evidence #> '{attachment,relay_url}'),
             'strict $[*] ? (@.type() != "string"
                 || !(@ like_regex "^https://[^/@?#[:space:][:cntrl:]]+/[^?#[:space:][:cntrl:]]*$"
-                    flag "i"))')
+                    flag "i"))', '{}', true)
         AND strpos(evidence #>> '{attachment,upstream_url}', chr(92)) = 0
         AND strpos(evidence #>> '{attachment,relay_url}', chr(92)) = 0
         AND jsonb_typeof(evidence->'authority') = 'object'
@@ -4941,7 +4941,7 @@ class WriteProof(Base):
             evidence #> '{attachment,registration_digest}',
             evidence #> '{authority,authority_digest}'),
             'strict $[*] ? (@.type() != "string"
-                || !(@ like_regex "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"))')
+                || !(@ like_regex "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"))', '{}', true)
         AND jsonb_typeof(evidence->'declaration') = 'object'
         AND (evidence->'declaration') - ARRAY['kind','cannot_undo'] = '{}'::jsonb
         AND evidence #>> '{declaration,kind}' IN ('write','needs_a_person')
@@ -4996,7 +4996,8 @@ class WriteProof(Base):
 
 _WRITE_PROOF_UNCERTAINTY_GUARD = (
     """
-    CREATE FUNCTION guard_write_proof_uncertainty() RETURNS trigger LANGUAGE plpgsql AS $$
+    CREATE OR REPLACE FUNCTION guard_write_proof_uncertainty() RETURNS trigger
+    LANGUAGE plpgsql AS $$
     BEGIN
         IF OLD.unconfirmed_at IS NOT NULL
            AND NEW.unconfirmed_at IS DISTINCT FROM OLD.unconfirmed_at THEN

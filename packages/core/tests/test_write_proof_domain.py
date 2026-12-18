@@ -18,11 +18,15 @@ from .factories.write_proofs import proof_evidence, proof_values
 
 
 def test_record_round_trips_without_coercions() -> None:
-    values = proof_values(uuid4(), uuid4(), uuid4())
+    evidence = proof_evidence(uuid4())
+    evidence["execution"]["recovery_deadline"] = "2026-01-15T00:05:00.123456Z"
+    values = proof_values(uuid4(), uuid4(), uuid4()) | {"evidence": evidence}
     row = WriteProofRow.model_validate(values)
     assert row.arguments == '{"name":"example"}'
     assert row.evidence.authority.destination_key == INDISTINGUISHABLE_DESTINATION
-    assert row.evidence.execution.recovery_deadline == datetime(2026, 1, 15, 0, 5, tzinfo=UTC)
+    assert row.evidence.execution.recovery_deadline == datetime(
+        2026, 1, 15, 0, 5, microsecond=123456, tzinfo=UTC
+    ), "the stored UTC deadline preserves its microseconds"
     assert WriteProofRow.model_validate_json(row.model_dump_json()) == row
     assert ProofCard(message_ids=("first", "second"), posted=True).message_ids == (
         "first",

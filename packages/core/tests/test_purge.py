@@ -104,8 +104,11 @@ async def test_write_proof_erasure_follows_original_account_and_relinked_princip
     same_tenant = proof_values(
         tenant.id, neighbor.account_id, neighbor.id, platform_user_id=neighbor.external_id
     )
+    prior_identity = proof_values(
+        tenant.id, neighbor.account_id, uuid.uuid4(), platform_user_id=requester.external_id
+    )
     other_tenant = proof_values(elsewhere.tenant_id, elsewhere.account_id, elsewhere.id)
-    await db_session.execute(insert(table), [after, same_tenant, other_tenant])
+    await db_session.execute(insert(table), [after, same_tenant, prior_identity, other_tenant])
     await db_session.commit()
 
     if erase == "principal":
@@ -121,13 +124,15 @@ async def test_write_proof_erasure_follows_original_account_and_relinked_princip
         assert label in held_lines(preview)
         result = await purge_account(sm=db_session_factory, account_id=account_id)
 
-    survivors = {same_tenant["id"], other_tenant["id"]}
+    survivors = {same_tenant["id"], prior_identity["id"], other_tenant["id"]}
     if erase == "original-account":
         survivors.add(after["id"])
         assert result.db.write_proofs == 1
     else:
         assert result.db.write_proofs == 2
-    assert set(await db_session.scalars(select(WriteProof.id))) == survivors
+    assert set(await db_session.scalars(select(WriteProof.id))) == survivors, (
+        "a prior principal's record survives reuse of the same external ID in the same tenant"
+    )
 
 
 async def test_principal_erasure_locks_identity_before_deleting_approval_history(

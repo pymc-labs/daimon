@@ -859,11 +859,13 @@ def _proof_catalog(sync: Connection, schema: str) -> tuple[object, ...]:
         inspector.get_unique_constraints("write_proofs", schema=schema),
         inspector.get_foreign_keys("write_proofs", schema=schema),
         inspector.get_indexes("write_proofs", schema=schema),
-        sync.scalars(
+        sync.execute(
             text(
-                "SELECT pg_get_triggerdef(oid) FROM pg_trigger "
-                "WHERE tgrelid = 'write_proofs'::regclass AND NOT tgisinternal ORDER BY tgname"
-            )
+                "SELECT pg_get_triggerdef(oid), pg_get_functiondef(tgfoid) FROM pg_trigger "
+                "WHERE tgrelid = to_regclass(format('%I.write_proofs', CAST(:schema AS text))) "
+                "AND NOT tgisinternal ORDER BY tgname"
+            ),
+            {"schema": schema},
         ).all(),
     )
 
@@ -919,6 +921,7 @@ async def test_write_proof_migration_constraints_and_model_parity(db_session: As
             ({"answered_at": answer}, "states"),
             ({"status": "approved", "answered_at": answer}, "states"),
             ({"created_at": current["expires_at"]}, "chronology"),
+            ({"receipt": {"text": "Premature"}}, "receipt"),
             ({"card": {"posted": True, "message_ids": []}}, "card"),
             ({"card": {"posted": False, "message_ids": [["one"]]}}, "card"),
             ({"evidence": proof_evidence(principal_id) | {"unknown": {}}}, "evidence"),
@@ -929,6 +932,28 @@ async def test_write_proof_migration_constraints_and_model_parity(db_session: As
                 current | {"id": uuid4(), "run_id": uuid4()} | changes,
                 f"ck_write_proofs_{constraint}",
             )
+        for group, field, invalid in (
+            ("attachment", "upstream_url", "https://user:example@receiver.example/tools"),
+            ("attachment", "relay_url", "https://receiver.example/tools?key=example"),
+            ("execution", "attempt_digest", "A" * 42 + "B"),
+            ("source", "principal_id", "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"),
+            ("execution", "recovery_deadline", "2026-02-30T00:00:00Z"),
+        ):
+            evidence = proof_evidence(principal_id)
+            evidence[group][field] = invalid
+            refuses(
+                current | {"id": uuid4(), "run_id": uuid4(), "evidence": evidence},
+                "ck_write_proofs_evidence",
+            )
+        approved_at_expiry = current | {
+            "id": uuid4(),
+            "run_id": uuid4(),
+            "status": "approved",
+            "answered_at": current["expires_at"],
+            "card": {"posted": True, "message_ids": ["one"]},
+        }
+        refuses(approved_at_expiry, "ck_write_proofs_chronology")
+        refuses(claimed | {"claimed_at": created}, "ck_write_proofs_chronology")
         refuses(claimed | {"claimed_at": current["expires_at"]}, "ck_write_proofs_chronology")
         refuses(unconfirmed | {"finished_at": None}, "ck_write_proofs_states")
         refuses(
@@ -938,20 +963,27 @@ async def test_write_proof_migration_constraints_and_model_parity(db_session: As
         for receipt in (None, JSON.NULL, {"reason": None}, {"text": "x" * 1_048_576}):
             refuses(unconfirmed | {"receipt": receipt}, "ck_write_proofs_receipt")
 
-        sync.execute(insert(table).values(unconfirmed))
-        target = update(table).where(table.c.id == unconfirmed["id"])
         later = uncertain + timedelta(seconds=1)
-        sync.execute(target.values(status="done", finished_at=later, receipt={"text": "Done"}))
-        for changed in (None, later):
-            with pytest.raises(IntegrityError) as error, sync.begin_nested():
-                sync.execute(target.values(unconfirmed_at=changed))
-            assert error.value.orig.__cause__.constraint_name == "ck_write_proofs_uncertainty"
-        row = sync.execute(select(table).where(table.c.id == unconfirmed["id"])).mappings().one()
-        assert (row["status"], row["finished_at"], row["unconfirmed_at"]) == (
-            "done",
-            later,
-            uncertain,
-        )
+        for status, receipt in (("done", {"text": "Done"}), ("failed", {"reason": "upstream"})):
+            proof_id = uuid4()
+            sync.execute(insert(table).values(unconfirmed | {"id": proof_id, "run_id": uuid4()}))
+            target = update(table).where(table.c.id == proof_id)
+            sync.execute(target.values(status=status, finished_at=later, receipt=receipt))
+            for changed in (None, later):
+                with pytest.raises(IntegrityError) as error, sync.begin_nested():
+                    sync.execute(target.values(unconfirmed_at=changed))
+                assert error.value.orig.__cause__.constraint_name == "ck_write_proofs_uncertainty"
+            row = sync.execute(select(table).where(table.c.id == proof_id)).mappings().one()
+            assert (row["status"], row["finished_at"], row["unconfirmed_at"]) == (
+                status,
+                later,
+                uncertain,
+            ), "a later result preserves the first uncertainty timestamp"
+        assert _proof_catalog(sync, schema) == orm
+
+        # A table can be restored while its trigger function remains in the schema.
+        sync.execute(text("DROP TABLE write_proofs"))
+        table.create(sync)
         assert _proof_catalog(sync, schema) == orm
 
     await db_session.run_sync(lambda session: exercise(session.connection()))
