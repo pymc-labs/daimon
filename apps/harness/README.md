@@ -92,7 +92,12 @@ Each command stops at the turn's `limits.command_s` (300 seconds unset), never
 past its deadline; its CPU limit never stops it first. The model reads that a stopped
 command timed out, with its output so far. Tools also have 4 GiB address
 space, 1024 processes, 256 open files and 256 MiB output-file limits; core dumps
-are disabled. Output
+are disabled. A session's files (`work`, `tmp`, and the shared scratch folders in
+single-session mode) stay under `HARNESS_DISK_MB` (10240): a helper with the
+tool's file access counts them before a command, then each second of command
+time. A file grows only to the limit; over it, commands run with no room to write
+and file writes are refused until files are deleted, and a command still writing
+is stopped. Output
 is bounded to 256 KiB with a truncation marker. Every command exit kills its process
 group, and turn cleanup kills any remaining processes of that session UID.
 
@@ -286,6 +291,7 @@ route and logs one `pool.model_request` line per request.
 | `HARNESS_POOL_MEMORY_MB`, `HARNESS_POOL_CPUS`, `HARNESS_POOL_PIDS` | Per-container limits (2048, 1, 512) |
 | `HARNESS_POOL_KEEP_DAYS` | Days a conversation may sit unused before deletion (30) |
 | `HARNESS_POOL_EGRESS_ALLOW` | Comma-separated `host:port` pairs the egress proxy allows beyond public addresses on ports 80 and 443 |
+| `HARNESS_DISK_MB` | The most one conversation's files take on disk (10240), passed to every container |
 | `HARNESS_MCP_CRED_*` | Operator MCP credentials, passed to every container |
 | `DOCKER_HOST`, `DOCKER_CERT_PATH` | Docker endpoint (default the local socket); TLS files for tcp |
 

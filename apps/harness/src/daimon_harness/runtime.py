@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -40,6 +40,12 @@ from .journal import Parked, identifier
 CLEANUP_WAIT_TIMEOUT = 2.0
 COMMAND_S = 300  # how long one command may run when the turn does not say
 VERIFY_WAIT_TIMEOUT = 9.0
+DISK_MB = 10240  # a conversation's files when HARNESS_DISK_MB is unset
+DISK_CHECK_S = 1.0  # command time between two counts of a conversation's files
+DISK_COUNT_TIMEOUT = 120.0
+FILE_MAX = 256 * 1024 * 1024  # the largest file a command writes
+# Shared scratch folders of the image: a single-session container lets tools write them.
+SCRATCH = (Path("/tmp"), Path("/var/tmp"), Path("/run/lock"))
 _uid_locks: dict[int, threading.Lock] = {}
 _uid_locks_guard = threading.Lock()
 
@@ -55,6 +61,29 @@ def command_limits(limits: Limits, cpus: int) -> tuple[float, int]:
     the CPU limit adds a second for its start."""
     seconds = min(limits.command_s or COMMAND_S, limits.deadline_s)
     return seconds, (math.ceil(seconds) + 1) * cpus
+
+
+def disk_limit(environ: Mapping[str, str] = os.environ) -> int:
+    """`HARNESS_DISK_MB` in bytes: the most a conversation's files may take on disk."""
+    value = environ.get("HARNESS_DISK_MB") or str(DISK_MB)
+    if not value.isdecimal() or int(value) == 0:
+        raise RuntimeError("HARNESS_DISK_MB must be a positive whole number")
+    return int(value) << 20
+
+
+def disk_note(used: float, limit: int) -> str:
+    """What the model reads when a conversation's files are at or over their limit."""
+    if math.isinf(used):
+        return (
+            "This conversation's files could not be counted (a folder nested too deep?), "
+            "so commands can read and delete files but not write them. "
+            "Delete deeply nested folders to continue."
+        )
+    return (
+        f"This conversation's files use {used / 2**20:,.0f} MiB of its {limit >> 20:,} MiB "
+        "limit, so commands can read and delete files but not write them. "
+        "Delete files to continue."
+    )
 
 
 def file_refusal(stdout: str | bytes) -> ToolErrorResult:
@@ -152,6 +181,11 @@ class TurnContext:
     resumed: Parked | None = None  # the parked call a continued turn runs first
     parked_call: str | None = None  # the parked call awaiting its decision
     suspended: str | None = None  # the parked call a shutdown stopped: it stays unanswered
+    # The conversation's files: bytes at the last count (inf: they could not be counted), the
+    # running count, and command seconds since a count last started.
+    disk_used: float | None = None
+    disk_count: asyncio.Task[float] | None = field(default=None, repr=False)
+    disk_unmeasured: float = 0.0
 
     async def verify_processes(self) -> None:
         # Shield the actual thread future: timeout/cancellation is not evidence
@@ -210,6 +244,8 @@ class TurnContext:
     async def stop_workers(self) -> None:
         """Drain workers before publishing a terminal event or reusing a session."""
         self.stopping = True
+        if self.disk_count is not None:
+            self.disk_count.cancel()  # its helper is killed; a later turn counts afresh
         if self.spawns:
             _, spawning = await asyncio.wait(self.spawns, timeout=CLEANUP_WAIT_TIMEOUT)
             if spawning:
@@ -345,9 +381,80 @@ class TurnContext:
             raise ValueError("path is outside workspace")
         return path
 
+    def count_disk(self) -> asyncio.Task[float]:
+        """The running count of the conversation's files, or a new one."""
+        if self.disk_count is None or self.disk_count.done():
+            self.disk_count = asyncio.create_task(self._count_disk())
+            self.disk_unmeasured = 0.0
+        return self.disk_count
+
+    async def disk_usage(self, limit: int) -> float:
+        """The conversation's files in bytes: the last count, or a new one when none ran yet,
+        a second of command time passed since, or a file could not grow by `FILE_MAX`."""
+        used = self.disk_used
+        if used is None or self.disk_unmeasured >= DISK_CHECK_S or limit - used < FILE_MAX:
+            used = await asyncio.shield(self.count_disk())
+        return used
+
+    async def _count_disk(self) -> float:
+        """Count in `disk_exec.py` with the tool's file access and its own signal identity."""
+        uid, gid, groups = tool_identity(self.home, self.tool_uid)
+        roots = [self.home / "work", self.home / "tmp"]
+        if uid is not None and os.environ.get("HARNESS_SESSION_MODE", "single") == "single":
+            roots.extend(SCRATCH)  # multi-session startup refuses them writable
+        used = math.inf
+        try:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-I",
+                "-m",
+                "daimon_harness.disk_exec",
+                str(os.getuid() if uid is None else uid),
+                "0" if uid is None else "1",
+                *map(str, roots),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                user=None if uid is None else 0,
+                group=None if gid is None else 0,
+                extra_groups=groups,
+                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+            )
+        except OSError:
+            self.disk_used = used
+            return used
+        try:
+            async with asyncio.timeout(DISK_COUNT_TIMEOUT):
+                output, _ = await process.communicate()
+            if process.returncode == 0:
+                used = float(int(output))
+        except TimeoutError:
+            pass
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        self.disk_used = used
+        return used
+
+    async def watch_disk(self, start: float, limit: int) -> float:
+        """Count while a command runs, pausing at least as long as a count takes; return the
+        count that stops it: over `limit` and grown since it started."""
+        loop, pause = asyncio.get_running_loop(), DISK_CHECK_S
+        while True:
+            await asyncio.sleep(pause)
+            began = loop.time()
+            used = await asyncio.shield(self.count_disk())
+            if used > limit and used > start:
+                return used
+            pause = max(DISK_CHECK_S, loop.time() - began)
+
     async def bash(self, command: str) -> str:
         uid, gid, groups = tool_identity(self.home, self.tool_uid)
         seconds, cpu = command_limits(self.request.limits, os.cpu_count() or 1)
+        limit = disk_limit()
+        start = await self.disk_usage(limit)
+        # A file grows to the limit at most; over it, a command can read and delete only.
+        writable = int(min(FILE_MAX, max(0, limit - start)))
         spawn = asyncio.create_task(
             asyncio.create_subprocess_exec(
                 sys.executable,
@@ -356,6 +463,7 @@ class TurnContext:
                 str(cpu),
                 str(4 * 1024 * 1024 * 1024),
                 "1024" if uid is not None else "16384",
+                str(writable),
                 command,
                 user=uid,
                 group=gid,
@@ -422,6 +530,10 @@ class TurnContext:
                         await asyncio.wait_for(child.communicate(), timeout=CLEANUP_WAIT_TIMEOUT)
                     self.process_groups.discard(child.pid)
 
+        watch = asyncio.create_task(self.watch_disk(start, limit))
+        watch.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        began = asyncio.get_running_loop().time()
+        stopped: float | None = None
         try:
             child = await asyncio.shield(spawn)
             process = child
@@ -431,11 +543,15 @@ class TurnContext:
                 async with asyncio.timeout(seconds):
                     # Process.wait() can also wait for inherited stdout pipes. The
                     # return code is set at SIGCHLD independently of pipe closure.
-                    while child.returncode is None:
+                    while child.returncode is None and not watch.done():
                         await asyncio.sleep(0.01)
             except TimeoutError:
                 timed_out = True
+            if watch.done():
+                stopped = watch.result()
         finally:
+            watch.cancel()
+            self.disk_unmeasured += asyncio.get_running_loop().time() - began
             finalization = asyncio.create_task(cleanup())
             interrupted = False
             while not finalization.done():
@@ -449,9 +565,12 @@ class TurnContext:
         assert process is not None
         marker = "[output truncated]\n" if truncated else ""
         output = f"{marker}{tail.decode(errors='replace')}"
+        if stopped is not None:
+            raise ToolErrorResult(f"The command was stopped. {disk_note(stopped, limit)}\n{output}")
         if timed_out:
             raise ToolErrorResult(f"timed out after {seconds:g} s and was stopped\n{output}")
-        return f"exit_code={process.returncode}\n{output}"
+        note = f"{disk_note(start, limit)}\n" if start >= limit else ""
+        return f"{note}exit_code={process.returncode}\n{output}"
 
     def stop_processes(self) -> None:
         # Timed-out to_thread callers may still own a verifier. Serialize the
@@ -508,6 +627,10 @@ class TurnContext:
         `images` collects the (media type, base64) pairs a read returns beside its text."""
         if self.stopping:
             raise HarnessError("turn_stopped", "Turn no longer accepts file operations")
+        if operation in {"write", "edit"}:
+            limit = disk_limit()
+            if (used := await self.disk_usage(limit)) >= limit:
+                raise ToolErrorResult(disk_note(used, limit))
         uid, gid, groups = tool_identity(self.home, self.tool_uid)
         spawn = asyncio.create_task(
             asyncio.create_subprocess_exec(

@@ -151,6 +151,7 @@ These variables of the `harness` service tune it; set one in
 | `HARNESS_POOL_MAX_RUNNING` | 4 | Containers that run at once. An idle one is removed to make room; if all are busy the call is refused with `pool_full`. One still busy 15 minutes past its turns' deadlines counts as idle. |
 | `HARNESS_POOL_IDLE_S` | 900 | Seconds without a turn before a container is removed. The conversation resumes on its next message. |
 | `HARNESS_POOL_MEMORY_MB`, `HARNESS_POOL_CPUS`, `HARNESS_POOL_PIDS` | 2048, 1, 512 | The limits of each container. |
+| `HARNESS_DISK_MB` | 10240 | The most one conversation's files take on disk. |
 | `HARNESS_POOL_KEEP_DAYS` | 30 | Days a conversation unused for that long is deleted with its volume. |
 | `HARNESS_POOL_EGRESS_ALLOW` | empty | Comma-separated `host:port` pairs a container may reach beyond public addresses. |
 | `HARNESS_PROVIDERS_FILE` | unset | A file that adds or overrides providers. Mount it in the override file; name keys by variable, never inline. |
@@ -178,8 +179,11 @@ These variables of the `harness` service tune it; set one in
   requests bill an estimate until reported; own keys add provider charges.
   [Billing](billing.md#what-is-metered) has the rest.
 - **Commands.** A command runs for 300 seconds at most, unless its turn sets
-  another limit, and never past the turn's deadline. Its CPU limit never stops it sooner. When the call ends,
-  every process it started is killed, background ones included.
+  another limit, and never past the turn's deadline. When it ends, every process
+  it started is killed, background ones included.
+- **Disk.** A conversation's files stay under `HARNESS_DISK_MB`, in the pool or
+  not. Over it, commands only read and delete; one still writing stops within a
+  second, plus up to two seconds per 100,000 files.
 - **Connectors.** The agent's own connectors run through Daimon's relay, with
   the person's sign-in, and `github` with App tokens for that reply. The harness
   sees neither. The agent's working repo is cloned into `~/workspace/<owner>/<repo>`
@@ -213,9 +217,7 @@ The pool adds these limits:
   proxy variables, SSH git remotes and raw sockets have no network. A container
   holds 64 connections at most; one idle for five minutes closes. Unknown names
   are refused.
-- **Shared host.** Containers share the kernel and the disk. Docker volumes have
-  no quota, so keep Docker's data directory on its own filesystem. A tool cannot
-  write a file over 256 MiB.
+- **Shared host.** Containers share the kernel.
 - **Restarts.** Stopping the manager removes every container and ends running
   replies with the reason `restart`; waiting approvals survive. After a crash it
   keeps containers on its own image. A second manager in the project refuses to

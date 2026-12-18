@@ -392,7 +392,7 @@ async def test_a_turn_runs_in_its_own_container_behind_a_derived_bearer(setup: S
         SECRET,
         KEY,
         setup.nonce(KEY),
-        {"HARNESS_MCP_CRED_GITHUB": OPERATOR_CREDENTIAL},
+        {"HARNESS_MCP_CRED_GITHUB": OPERATOR_CREDENTIAL, "HARNESS_DISK_MB": "10240"},
     ) | {"HARNESS_PROVIDERS_FILE": f"{CONV_TARGET}/providers.json"}, (
         "the container environment is the fixed template"
     )

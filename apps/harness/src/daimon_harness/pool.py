@@ -97,6 +97,7 @@ from .relay import (
     parse,
     provider_auth,
 )
+from .runtime import disk_limit
 from .service import COMPLETE_TIMEOUT, MODELS_TIMEOUT_S, capabilities
 
 logger = logging.getLogger("daimon_harness.pool")
@@ -165,9 +166,10 @@ class PoolConfig:
 
 
 def passed_environment(environ: Mapping[str, str]) -> dict[str, str]:
-    """The operator's MCP credentials, which every conversation inherits. Read once, before the
-    manager clears its own environment."""
-    return {name: value for name, value in environ.items() if name.startswith("HARNESS_MCP_CRED_")}
+    """The operator's MCP credentials and disk limit, which every conversation inherits. Read
+    once, before the manager clears its own environment; a bad limit stops the manager."""
+    passed = {n: v for n, v in environ.items() if n.startswith("HARNESS_MCP_CRED_")}
+    return passed | {"HARNESS_DISK_MB": str(disk_limit(environ) >> 20)}
 
 
 def container_env(secret: bytes, key: str, nonce: str, passed: Mapping[str, str]) -> dict[str, str]:

@@ -31,6 +31,7 @@ def main(argv: list[str]) -> None:
     if argv:
         raise SystemExit("usage: python -m daimon_harness [pool]")
     options = listen_options(os.environ.get("HARNESS_LISTEN") or DEFAULT_LISTEN)
+    importlib.import_module("daimon_harness.runtime").disk_limit()  # a bad value stops startup
     if "uds" in options:
         # A stale socket from an earlier run would make the bind fail.
         Path(options["uds"]).unlink(missing_ok=True)

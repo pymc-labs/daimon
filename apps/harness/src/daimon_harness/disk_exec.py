@@ -1,0 +1,101 @@
+"""Count the disk space a conversation's files take, with the tool's file access only."""
+
+from __future__ import annotations
+
+import os
+import resource
+import stat
+import sys
+
+from .checkpoint_archive import EXPORT_UID, isolate_exporter
+
+ENTRY_MIN = 4096  # a file or folder counts as at least the one block most filesystems give it
+OPEN = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+GONE = (FileNotFoundError, NotADirectoryError)
+
+
+def count(roots: list[str], uid: int) -> int:
+    """Bytes of every file and folder `uid` owns below `roots`, a hard-linked file once.
+
+    A folder of its own it cannot read or enter is opened for the count and gets its mode
+    back after, so a mode never hides files. Other owners' folders it cannot read are skipped:
+    nothing of `uid` can be in them."""
+    total = 0
+    linked: set[tuple[int, int]] = set()
+
+    def scan(directory: int) -> list[tuple[str, int, int]]:
+        nonlocal total
+        folders: list[tuple[str, int, int]] = []
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except (*GONE, PermissionError):
+                    continue
+                folder = stat.S_ISDIR(info.st_mode)
+                if info.st_uid == uid and (folder or info.st_nlink == 1 or _first(info, linked)):
+                    total += max(info.st_blocks * 512, ENTRY_MIN)
+                if folder:
+                    folders.append((entry.name, info.st_mode, info.st_uid))
+        return folders
+
+    def enter(parent: int, name: str, mode: int, owner: int) -> tuple[int, int | None] | None:
+        restore = None
+        if owner == uid and mode & 0o500 != 0o500:
+            os.chmod(name, mode | 0o500, dir_fd=parent)
+            restore = stat.S_IMODE(mode)
+        try:
+            return os.open(name, OPEN, dir_fd=parent), restore
+        except (*GONE, OSError) as error:
+            if isinstance(error, PermissionError) and owner == uid:
+                raise
+            return None
+
+    frames: list[tuple[int, int | None, list[tuple[str, int, int]]]] = []
+    try:
+        for root in roots:
+            try:
+                descriptor = os.open(root, OPEN)
+            except GONE:
+                continue
+            frames.append((descriptor, None, scan(descriptor)))
+            while frames:
+                descriptor, restore, folders = frames[-1]
+                if folders:
+                    if (child := enter(descriptor, *folders.pop())) is not None:
+                        frames.append((*child, scan(child[0])))
+                    continue
+                frames.pop()
+                _close(descriptor, restore)
+    finally:
+        for descriptor, restore, _ in frames:
+            _close(descriptor, restore)
+    return total
+
+
+def _first(info: os.stat_result, linked: set[tuple[int, int]]) -> bool:
+    identity = (info.st_dev, info.st_ino)
+    found = identity in linked
+    linked.add(identity)
+    return not found
+
+
+def _close(descriptor: int, restore: int | None) -> None:
+    try:
+        if restore is not None:
+            os.fchmod(descriptor, restore)
+    finally:
+        os.close(descriptor)
+
+
+def main() -> None:
+    uid, isolated, roots = int(sys.argv[1]), sys.argv[2] == "1", sys.argv[3:]
+    if isolated:
+        isolate_exporter(uid, EXPORT_UID)
+    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))  # one open folder per level
+    print(count(roots, uid))
+
+
+if __name__ == "__main__":
+    main()
