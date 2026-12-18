@@ -246,8 +246,11 @@ async def test_a_silent_runner_is_claimed_by_the_next_reader(
         world.current["admission"], backend_revision=revision(backend, profile, "gemini-3.8-flash")
     )
     stopped = Harness()
-    gone = AgentChats(world.deps, drive=stopped)
+    # A process that died: its runner never beats again, so only the stale mark below
+    # speaks for it. A live runner's beat would rightly keep any reader off it.
+    gone = AgentChats(world.deps, drive=stopped, heartbeat_s=timedelta(days=1).total_seconds())
     row = await gone.start(world.caller, agent_name="helper", message="hi")
+    assert row.turn_id is not None, "the started turn runs"
     await stopped.started.wait()
     stale = datetime.now(UTC) - timedelta(minutes=5)
     async with db_session_factory.begin() as db:
