@@ -23,7 +23,7 @@ import pytest
 from daimon.core import helpers
 from daimon.core.config import McpSettings
 from daimon.core.helpers import helper_thread_key
-from daimon.core.stores import agent_helpers, file_uploads, helper_asks
+from daimon.core.stores import file_uploads, helper_asks
 from daimon.core.stores.domain import HelperAskRow, Role, TenantRow, UploadedFile
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.thread_sessions import get_live_thread_session
@@ -135,13 +135,11 @@ async def run_asking_turn(
 ) -> Run:
     """Run one chat turn of agent `daimon` whose stream calls `on_stream` before it answers."""
     monkeypatch.setattr(helpers, "POLL_S", poll_s)
+    monkeypatch.setattr(helpers, "IDLE_POLL_S", poll_s)
     async with db_session_factory.begin() as db:
         tenant = await make_tenant(db)
         await make_tenant_config(db, tenant=tenant, agent_name="daimon", environment_name="default")
         await make_ledger_entry(db, tenant=tenant, delta_usd=Decimal(10))
-        await agent_helpers.set_helpers(
-            db, tenant_id=tenant.id, agent_id=PARENT_ID, helper_ids=[HELPER_ID]
-        )
 
     parent = ma_agent(id=PARENT_ID, name="daimon", tenant_id=tenant.id)
     helper = ma_agent(id=HELPER_ID, name="helper", tenant_id=tenant.id)

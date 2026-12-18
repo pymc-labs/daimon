@@ -254,6 +254,7 @@ async def _settled(
 @pytest.fixture
 def fast_poll(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(helpers, "POLL_S", 0.02)
+    monkeypatch.setattr(helpers, "IDLE_POLL_S", 0.02)
 
 
 @pytest.mark.usefixtures("fast_poll")
@@ -371,3 +372,42 @@ def test_running_copies_hold_budget_before_another_starts() -> None:
     assert desk.copies_refusal() is None, "4 spent plus 4 held is under the budget"
     desk.lanes.add("lane-2")
     assert desk.copies_refusal() == SELF_BUDGET_SPENT, "4 spent plus 8 held passes it"
+
+
+async def test_an_idle_desk_polls_slowly_until_it_sees_an_ask(
+    db_committing_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    origin = await _desk_origin(sm)
+    monkeypatch.setattr(helpers, "POLL_S", 0.011)
+    monkeypatch.setattr(helpers, "IDLE_POLL_S", 0.033)
+    real_sleep, pauses = asyncio.sleep, list[float]()
+
+    async def sleep(delay: float, *args: Any) -> None:
+        if delay in (0.011, 0.033):
+            pauses.append(delay)
+            delay = 0.001
+        await real_sleep(delay, *args)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    async def runner(ask: HelperAskRow, cancel: asyncio.Event, lane: str | None):
+        return "done", "ok", Decimal("0.1")
+
+    desk = _desk(sm, origin, runner)
+    serving = asyncio.create_task(desk.serve())
+    try:
+        while len(pauses) < 2:
+            await real_sleep(0.005)
+        await _ask_self(sm, origin, "go")
+        await _settled(sm, origin, 1)
+        seen = len(pauses)
+        while len(pauses) < seen + 2:
+            await real_sleep(0.005)
+    finally:
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+        await desk.stop()
+    fast = pauses.index(0.011)
+    assert set(pauses[:fast]) == {0.033} and fast >= 2, "an idle turn reads every few seconds"
+    assert set(pauses[fast:]) == {0.011}, "once an ask was seen, every second"

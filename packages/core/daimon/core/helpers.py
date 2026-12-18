@@ -11,6 +11,7 @@ and uploads its own with curl, so any backend whose sandbox reaches Daimon works
 Images and videos also ride the helper's turn directly (`helper_media`): images on
 every backend, videos where the helper's backend watches them (`video_input`).
 Everything stops when the asking turn ends; a helper's turn asks no helpers.
+An agent may ask any other agent the person may use there while `ask_agents` is on.
 An agent whose roster is `[self]` on a provider without native multiagent asks
 copies of itself the same way (`daimon.core.self_helpers`), each under its own key.
 """
@@ -53,7 +54,7 @@ from daimon.core.self_helpers import (
     self_helper_thread_key,
     translates_self_roster,
 )
-from daimon.core.stores import agent_helpers, file_uploads, helper_asks
+from daimon.core.stores import file_uploads, helper_asks
 from daimon.core.stores.domain import (
     HelperAskRow,
     HelperAskStatus,
@@ -84,8 +85,10 @@ log = structlog.get_logger(__name__)
 MAX_RUNNING = 3
 #: Asks one turn may make, so a looping agent cannot run up the person's bill.
 MAX_ASKS = 20
-#: How often the asking turn's process looks for new asks.
+#: How often the asking turn's process looks for new asks once it has seen one, and
+#: before that: most turns ask no agent, so an idle turn reads the database less.
 POLL_S = 1.0
+IDLE_POLL_S = 3.0
 #: How long a stopped helper gets to end its turn before it is cancelled.
 STOP_GRACE_S = 15.0
 #: Turns that serve helpers: a person's own messages. A helper's, a routine's or a
@@ -287,6 +290,7 @@ class _Desk:
         return SELF_BUDGET_SPENT if spend_over_cap(float(held), TURN_BUDGET_USD) else None
 
     async def serve(self) -> None:
+        seen = False
         while True:
             for helper_id, task in list(self.running.items()):
                 if task.done():
@@ -310,6 +314,7 @@ class _Desk:
             except Exception as error:
                 log.warning("helpers.poll_failed", err_type=type(error).__name__, exc_info=error)
                 claimed = []
+            seen = seen or bool(claimed)
             for ask in claimed:
                 lane = None
                 if ask.helper_agent_id == self.self_id:
@@ -328,7 +333,7 @@ class _Desk:
                 self.running[key] = asyncio.create_task(
                     self._answer(ask, cancel, lane), context=contextvars.Context()
                 )
-            await asyncio.sleep(POLL_S)
+            await asyncio.sleep(POLL_S if seen else IDLE_POLL_S)
 
     async def stop(self) -> None:
         for events in self.stops.values():
@@ -399,6 +404,7 @@ class _Desk:
         call = HelperCall(
             target=HelperTarget(ma_agent_id=ask.helper_agent_id, name=ask.helper_name),
             thread_key=lane or helper_thread_key(asking.thread_id, ask.helper_agent_id),
+            asked_by=asking.responder_ma_agent_id,
         )
         admission = await admit_helper(deps, request, call, now=datetime.now(UTC))
         revision = admission.backend_revision
@@ -545,7 +551,8 @@ async def serve_helpers(
     """Run this turn's helper asks while the turn runs; stop them all when it ends.
 
     A no-op unless a person invoked the turn (a message, not a wake), it has a
-    trusted origin and its agent has helpers, so other turns pay one query at most.
+    trusted origin, and its agent may ask other agents here (`ask_agents`) or copies
+    of itself.
     """
     origin_id = current_origin_id.get()
     if (
@@ -558,21 +565,17 @@ async def serve_helpers(
         yield
         return
     copies = asks_copies(admission)
+    if not copies and not admission.feature_on("ask_agents"):
+        yield
+        return
     async with deps.sessionmaker() as session:
-        helpers = copies or await agent_helpers.list_helper_ids(
-            session, tenant_id=admission.request.tenant_id, agent_id=admission.agent.id
-        )
-        asking = (
-            await get_active_origin(
-                session,
-                origin_id=origin_id,
-                tenant_id=admission.request.tenant_id,
-                account_id=admission.account_id,
-                platform=admission.request.platform,
-                now=datetime.now(UTC),
-            )
-            if helpers
-            else None
+        asking = await get_active_origin(
+            session,
+            origin_id=origin_id,
+            tenant_id=admission.request.tenant_id,
+            account_id=admission.account_id,
+            platform=admission.request.platform,
+            now=datetime.now(UTC),
         )
     if asking is None or asking.helper_of is not None:
         yield

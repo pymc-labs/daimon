@@ -157,7 +157,7 @@ from daimon.core.spend_gate import (
     spend_gate,
     spend_gate_in_new_session,
 )
-from daimon.core.stores import agent_backends, agent_helpers, mux_state
+from daimon.core.stores import agent_backends, mux_state
 from daimon.core.stores.access_policy import PolicyBusyError, load_access_policy
 from daimon.core.stores.accounts import set_role
 from daimon.core.stores.audience_facts import FACTS_WAIT_S, wait_for_usable_facts
@@ -298,6 +298,9 @@ class AdmissionGrant:
     # The platform said `thread_id` is a public thread, so a thread with no room fact yet
     # is judged by its parent (`with_public_thread_room`).
     public_thread: bool = False
+    # A helper's turn: the agent that asked it (`HelperCall.asked_by`), whose Approvals
+    # also decides this turn's writes.
+    asked_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -413,6 +416,8 @@ class HelperCall:
     # The standing of the person the asking turn is for, as it read it: the room rule
     # judges the helper's session on the same person (`daimon.core.outside_access`).
     person: Standing | None = None
+    # The asking agent's MA id: its Approvals also decides the helper's writes.
+    asked_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1805,6 +1810,7 @@ async def _admit_gates(
         dm_no_source=dm_no_source,
         narrow_room=_narrow_by_facts(audience, mode) and not is_dm,
         public_thread=public_thread and not is_dm,
+        asked_by=helper.asked_by if helper is not None else None,
     )
     if agent_invoker_roles(policy, grant.agent.names):
         # Role gates always use fresh registered Discord membership, including
@@ -2574,17 +2580,27 @@ def _approval_gate_for(
     dm_follows: bool = False,
 ) -> ApprovalGate | None:
     """None for a DM unless `dm_approvals` is on; a DM then reads the agent's or the
-    workspace value, as it has no channel or thread rule of its own."""
+    workspace value, as it has no channel or thread rule of its own. A helper's turn
+    reads the stricter of its own agent's and the asking agent's value here."""
     if (grant.is_dm and not dm_follows) or grant.platform is None or not deps.tool_safety.enabled:
         return None
-    gate = resolve_approval_gate(
-        policy,
-        platform=grant.platform,
-        channel_id=None if grant.is_dm else grant.channel_id,
-        thread_id=None if grant.is_dm else grant.thread_id,
-        agent_id=agent_id,
-    )
-    return replace(gate, tenant_id=grant.tenant_id)
+    platform = grant.platform
+    gates = [
+        resolve_approval_gate(
+            policy,
+            platform=platform,
+            channel_id=None if grant.is_dm else grant.channel_id,
+            thread_id=None if grant.is_dm else grant.thread_id,
+            agent_id=agent,
+        )
+        for agent in dict.fromkeys((agent_id, grant.asked_by or agent_id))
+    ]
+    return replace(stricter_gate(*gates), tenant_id=grant.tenant_id)
+
+
+def stricter_gate(gate: ApprovalGate, *others: ApprovalGate) -> ApprovalGate:
+    """The gate that asks: one allowing writes (Off, set by someone) only when all do. Pure."""
+    return next((g for g in (gate, *others) if not (g.value == "off" and g.set_by)), gate)
 
 
 async def refresh_approval_gate(deps: TurnDeps, admission: Admission) -> ApprovalGate | None:
@@ -3028,46 +3044,23 @@ async def _awaits_its_switch_here(
     *,
     responder_ma_agent_id: str | None,
 ) -> bool:
-    """`source` is a copy fork_agent made of this place's responder, in this place, still
-    on the responder's provider: its confirmed switch hands it this place (J1). The MCP
-    tool decides the same (`copy_awaiting_its_switch`); a hand-off to it already made
-    reads it as this place's responder before this is asked. A copy on the responder's
-    helper list works alongside it, so its switch never hands it this place."""
-    from daimon.core.defaults.metadata import (
-        MA_METADATA_KEY_FORKED_FROM,
-        MA_METADATA_KEY_FORKED_IN,
-        forked_in,
-    )
-    from daimon.core.ma_identity import derive_agent_uuid
-    from mux.contracts.config import DEFAULT_BACKEND
+    """`source` is a copy awaiting its switch to answer this place (J1,
+    `agent_fork.awaits_its_switch`, which the MCP tools ask too)."""
+    from daimon.core.agent_fork import awaits_its_switch
 
-    stamp = (source.source.spec.metadata if source.source is not None else None) or {}
-    if (
-        responder_ma_agent_id is None
-        or stamp.get(MA_METADATA_KEY_FORKED_FROM) != responder_ma_agent_id
-        or stamp.get(MA_METADATA_KEY_FORKED_IN)
-        != forked_in(context.platform, context.channel_id, context.thread_id)
-    ):
+    if source.source is None:
         return False
     async with deps.sessionmaker() as db:
-        helpers = await agent_helpers.list_helper_ids(
-            db, tenant_id=context.tenant_id, agent_id=responder_ma_agent_id
+        return await awaits_its_switch(
+            db,
+            tenant_id=context.tenant_id,
+            copy_ma_agent_id=source.source.ref.id,
+            metadata=source.source.spec.metadata,
+            responder_ma_agent_id=responder_ma_agent_id,
+            platform=context.platform,
+            parent_channel_id=context.channel_id,
+            thread_id=context.thread_id,
         )
-        if source.source is not None and source.source.ref.id in helpers:
-            return False
-        copy, responder = (
-            (revision.backend if revision is not None else None) or DEFAULT_BACKEND
-            for revision in [
-                await agent_backends.current(db, context.tenant_id, agent)
-                for agent in (
-                    source.agent_id,
-                    derive_agent_uuid(
-                        tenant_id=context.tenant_id, ma_agent_id=responder_ma_agent_id
-                    ),
-                )
-            ]
-        )
-    return copy == responder
 
 
 async def capture_backend_source(
