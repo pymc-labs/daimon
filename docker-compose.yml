@@ -246,6 +246,9 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
+    # Room for every container's egress tunnels and model streams.
+    ulimits:
+      nofile: 65536
     # Running replies are interrupted when the manager stops.
     stop_grace_period: 60s
     restart: unless-stopped

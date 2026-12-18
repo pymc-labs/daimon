@@ -12,7 +12,7 @@ import httpx
 import pytest
 import uvicorn
 from daimon_harness.__main__ import listen_options, main
-from daimon_harness.egress_forward import forward_loopback
+from daimon_harness.egress_forward import BUSY, forward_loopback
 from daimon_harness.service import create_app
 
 from .conftest import FakeModelAdapter, serve_harness, turn
@@ -148,3 +148,27 @@ async def test_forwarder_drops_clients_when_the_socket_is_unreachable(tmp_path: 
         writer.close()
     finally:
         forwarder.close()
+
+
+async def test_forwarder_refuses_connections_over_its_limit_until_one_closes(
+    tmp_path: Path,
+) -> None:
+    upstream = await serve_unix(tmp_path / "egress.sock", [])
+    forwarder = await forward_loopback(0, tmp_path / "egress.sock", limit=1)
+    port = forwarder.sockets[0].getsockname()[1]
+    try:
+        _, held = await asyncio.open_connection("127.0.0.1", port)
+        await asyncio.sleep(0.05)
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"CONNECT a.example:443 HTTP/1.1\r\n\r\n")
+        assert await reader.read() == BUSY, "one conversation cannot hold more"
+        writer.close()
+        held.close()
+        await asyncio.sleep(0.05)
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"ok")
+        assert await reader.read(2) == b"OK", "a closed connection frees its place"
+        writer.close()
+    finally:
+        forwarder.close()
+        upstream.close()

@@ -52,7 +52,7 @@ from .__main__ import DEFAULT_LISTEN, listen_options
 from .auth import Authenticator
 from .catalog import Catalog, ModelsUnavailableError
 from .completions import CompleteRefused, Completions
-from .egress_forward import EGRESS_PORT
+from .egress_forward import EGRESS_PORT, TUNNELS
 from .errors import HarnessError
 from .isolation import can_switch_uid, protect_process
 from .pool_egress import Destination, allowlist, serve_egress
@@ -819,7 +819,11 @@ async def serve(
     completions.recover()
     host, conversations = create_pool_apps(pool, completions, auth, version)
     shared = pool.config.run_root / "shared"
-    egress = await serve_egress(shared / "egress.sock", pool.config.egress_allow)
+    egress = await serve_egress(
+        shared / "egress.sock",
+        pool.config.egress_allow,
+        limit=TUNNELS * pool.config.max_running,  # what every container's forwarder may hold
+    )
     pool_socket = shared / "pool.sock"
     pool_socket.unlink(missing_ok=True)
     servers = [

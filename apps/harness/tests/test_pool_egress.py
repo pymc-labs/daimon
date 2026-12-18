@@ -12,6 +12,7 @@ from ipaddress import IPv4Address, IPv6Address, ip_address
 from pathlib import Path
 
 import pytest
+from daimon_harness import pool_egress
 from daimon_harness.pool_egress import (
     _Refused,  # pyright: ignore[reportPrivateUsage]
     _request,  # pyright: ignore[reportPrivateUsage]
@@ -141,6 +142,7 @@ async def start(tmp_path: Path) -> AsyncIterator[Start]:
     async def run(
         names: dict[str, list[list[str]]] | None = None,
         allow: frozenset[tuple[str, int]] = frozenset(),
+        limit: int = 64,
     ) -> Egress:
         egress = Egress(tmp_path / "e.sock")
         answers = names or {}
@@ -168,7 +170,9 @@ async def start(tmp_path: Path) -> AsyncIterator[Start]:
             return await asyncio.open_unix_connection(tmp_path / "u.sock")
 
         servers.append(await asyncio.start_unix_server(upstream, tmp_path / "u.sock"))
-        servers.append(await serve_egress(egress.path, allow, resolve=resolve, connect=connect))
+        servers.append(
+            await serve_egress(egress.path, allow, limit=limit, resolve=resolve, connect=connect)
+        )
         return egress
 
     yield run
@@ -270,3 +274,29 @@ async def test_logs_hold_no_query_header_value_or_body(
     assert "egress.refused" in caplog.text, "the refusal is logged"
     for secret in ("query-secret", "header-secret", "body-secret"):
         assert secret not in caplog.text, f"{secret} must not be logged"
+
+
+async def test_connections_over_the_limit_are_refused_until_one_closes(start: Start) -> None:
+    egress = await start({"api.example": [[PUBLIC]]}, limit=1)
+    reader, held = await asyncio.open_unix_connection(egress.path)
+    held.write(b"CONNECT api.example:443 HTTP/1.1\r\n\r\n")
+    assert (await reader.readline()).startswith(b"HTTP/1.1 200")
+    refused = await egress.exchange(b"CONNECT api.example:443 HTTP/1.1\r\n\r\n")
+    assert refused.startswith(b"HTTP/1.1 503"), "the manager's descriptors are bounded"
+    held.write_eof()
+    await reader.read()
+    held.close()
+    answer = await egress.exchange(b"CONNECT api.example:443 HTTP/1.1\r\n\r\n")
+    assert answer.startswith(b"HTTP/1.1 200"), "a closed connection frees its place"
+
+
+async def test_a_tunnel_quiet_both_ways_is_closed(
+    start: Start, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pool_egress, "IDLE_TIMEOUT_S", 0.1)
+    egress = await start({"api.example": [[PUBLIC]]})
+    reader, writer = await asyncio.open_unix_connection(egress.path)
+    writer.write(b"CONNECT api.example:443 HTTP/1.1\r\n\r\n")
+    answer = await asyncio.wait_for(reader.read(), 5)
+    assert answer.startswith(b"HTTP/1.1 200"), "opened, then closed once idle"
+    writer.close()

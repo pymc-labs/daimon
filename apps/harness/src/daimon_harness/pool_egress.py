@@ -16,11 +16,12 @@ import contextlib
 import logging
 import socket
 from collections.abc import Awaitable, Callable, Sequence
-from functools import partial
 from ipaddress import IPv4Address, IPv6Address, IPv6Network, ip_address
 from pathlib import Path
 from typing import Final
 from urllib.parse import urlsplit
+
+from .egress_forward import TUNNELS, refuse_busy
 
 logger = logging.getLogger("daimon_harness.pool_egress")
 
@@ -32,6 +33,7 @@ type Connector = Callable[[str, int], Awaitable[tuple[asyncio.StreamReader, asyn
 PORTS: Final = frozenset({80, 443})
 HEAD_TIMEOUT_S: Final = 30.0
 CONNECT_TIMEOUT_S: Final = 10.0
+IDLE_TIMEOUT_S: Final = 300.0  # a connection quiet both ways for this long is closed
 CHUNK: Final = 64 * 1024
 NAT64: Final = IPv6Network("64:ff9b::/96")
 DROPPED: Final = (b"connection", b"keep-alive", b"proxy-")
@@ -163,9 +165,25 @@ async def _open(
     raise _Refused(502, "destination unreachable", destination)
 
 
-async def _pipe(source: asyncio.StreamReader, target: asyncio.StreamWriter) -> None:
+async def _pipe(
+    source: asyncio.StreamReader, target: asyncio.StreamWriter, active: list[float]
+) -> None:
+    """Copy until EOF. `active` is when either direction last moved data: when both have been
+    quiet for `IDLE_TIMEOUT_S`, `target` is closed, which ends the other direction too."""
+    loop = asyncio.get_running_loop()
     with contextlib.suppress(OSError):
-        while data := await source.read(CHUNK):
+        while True:
+            try:
+                async with asyncio.timeout(IDLE_TIMEOUT_S):
+                    data = await source.read(CHUNK)
+            except TimeoutError:
+                if loop.time() - active[0] < IDLE_TIMEOUT_S:
+                    continue
+                target.close()
+                return
+            if not data:
+                break
+            active[0] = loop.time()
             target.write(data)
             await target.drain()
         if target.can_write_eof():
@@ -204,9 +222,10 @@ async def _handle(
             writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
         else:
             upstream_writer.write(upstream_head)
-        sending = asyncio.create_task(_pipe(reader, upstream_writer))
+        active = [asyncio.get_running_loop().time()]
+        sending = asyncio.create_task(_pipe(reader, upstream_writer, active))
         try:
-            await _pipe(upstream_reader, writer)
+            await _pipe(upstream_reader, writer, active)
         finally:
             sending.cancel()
             upstream_writer.close()
@@ -218,10 +237,25 @@ async def serve_egress(
     path: Path,
     allow: frozenset[Destination] = frozenset(),
     *,
+    limit: int = TUNNELS,
     resolve: Resolver = _resolve,
     connect: Connector = asyncio.open_connection,
 ) -> asyncio.Server:
-    """Serve the egress proxy on the Unix socket `path` (the containers' `egress.sock`).
-    `allow` is `allowlist(HARNESS_POOL_EGRESS_ALLOW)`; `resolve` and `connect` are for tests."""
+    """Serve the egress proxy on the Unix socket `path` (the containers' `egress.sock`), with at
+    most `limit` connections open at once. `allow` is `allowlist(HARNESS_POOL_EGRESS_ALLOW)`;
+    `resolve` and `connect` are for tests."""
+    held = 0
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal held
+        if held >= limit:
+            await refuse_busy(reader, writer)
+            return
+        held += 1
+        try:
+            await _handle(allow, resolve, connect, reader, writer)
+        finally:
+            held -= 1
+
     path.unlink(missing_ok=True)
-    return await asyncio.start_unix_server(partial(_handle, allow, resolve, connect), path)
+    return await asyncio.start_unix_server(handle, path)

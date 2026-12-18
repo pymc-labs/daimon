@@ -209,7 +209,9 @@ The pool adds these limits:
   over is root on the host. Rootless Docker narrows this.
 - **Public internet.** A container can send its own data to any public address
   on ports 80 and 443. Tools that ignore proxy variables have no network, and
-  SSH git remotes and raw sockets do not work. Names are resolved by the manager,
+  SSH git remotes and raw sockets do not work. A container holds at most 64
+  connections at once, and one quiet both ways for five minutes is closed.
+  Names are resolved by the manager,
   so DNS lookups can still leak.
 - **Shared host.** Containers share the kernel and the disk. Docker volumes have
   no quota, so keep Docker's data directory on its own filesystem. A tool cannot
