@@ -2217,7 +2217,12 @@ async def _continue_chat(
         raise ToolError(_SEALED_SINCE_START_MSG)
     try:
         row = await _provider_chat.engine(runtime).continue_(
-            row.tenant_id, row.id, account_id=auth.account_id, message=message
+            row.tenant_id,
+            row.id,
+            account_id=auth.account_id,
+            message=message,
+            role=auth.role,
+            role_ids=auth.verified_role_ids,
         )
     except ConversationRefused as refused:
         raise ToolError(_REFUSED[refused.reason]) from None

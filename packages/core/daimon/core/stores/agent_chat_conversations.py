@@ -1,14 +1,16 @@
 """Agent chat conversations with agents on another provider, and their report bundles.
 
-A conversation runs one turn at a time (`turn_id`, `message`); a message sent meanwhile
-that the running turn does not take waits as the one follow-up (`next_turn_id`,
-`next_message`), later ones joined to it. Every write names the turn it expects, so a
+A conversation runs one turn at a time (`turn_id`, `message`, its sender's `role` facts); a
+message sent meanwhile that the running turn does not take waits as the one follow-up
+(`next_turn_id`, `next_message`, `next_role`), later ones joined to it under the newest
+sender's role facts. Every write names the turn it expects, so a
 runner that lost its turn (resumed elsewhere, archived) changes nothing.
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Literal
@@ -42,9 +44,13 @@ class AgentChatConversationRow(BaseModel):
     status: ConversationStatus
     turn_id: str | None
     message: str | None
+    role: str | None
+    role_ids: list[str]
     turn_started_at: datetime | None
     next_turn_id: str | None
     next_message: str | None
+    next_role: str | None
+    next_role_ids: list[str]
     cancel_requested: bool
     cost_usd: Decimal | None
     error: str | None
@@ -156,6 +162,8 @@ async def begin_turn(
     turn_id: str,
     message: str,
     now: datetime,
+    role: str | None = None,
+    role_ids: Sequence[str] = (),
 ) -> AgentChatConversationRow | None:
     """Start a turn on a conversation with none running; None when one runs or it is archived."""
     return await _updated(
@@ -170,6 +178,8 @@ async def begin_turn(
             status="running",
             turn_id=turn_id,
             message=message,
+            role=role,
+            role_ids=list(role_ids),
             turn_started_at=now,
             cancel_requested=False,
             cost_usd=None,
@@ -188,6 +198,8 @@ async def queue_next(
     turn_id: str,
     message: str,
     now: datetime,
+    role: str | None = None,
+    role_ids: Sequence[str] = (),
 ) -> AgentChatConversationRow | None:
     """Queue `message` behind the running turn, joined to a follow-up already waiting (whose
     turn id it keeps); None when no turn runs or it is archived."""
@@ -200,6 +212,7 @@ async def queue_next(
         current.next_turn_id, current.next_message = turn_id, message
     else:
         current.next_message = f"{current.next_message}\n\n{message}"
+    current.next_role, current.next_role_ids = role, list(role_ids)
     current.updated_at = now
     await session.flush()
     return AgentChatConversationRow.model_validate(current)
@@ -226,13 +239,16 @@ async def finish_turn(
         return None
     if current.next_message is not None and current.archived_at is None:
         current.turn_id, current.message = current.next_turn_id, current.next_message
-        current.next_turn_id = current.next_message = None
+        current.role, current.role_ids = current.next_role, current.next_role_ids
+        current.next_turn_id = current.next_message = current.next_role = None
+        current.next_role_ids = []
         current.turn_started_at = current.runner_seen_at = now
         current.cost_usd = current.error = None
         current.cancel_requested = False
     else:
         current.status = "idle" if error is None else "failed"
-        current.message = current.next_turn_id = current.next_message = None
+        current.message = current.next_turn_id = current.next_message = current.next_role = None
+        current.next_role_ids = []
         current.cost_usd, current.error = cost_usd, error
         current.cancel_requested = False
     current.updated_at = now

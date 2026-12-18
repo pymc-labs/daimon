@@ -196,6 +196,31 @@ async def test_a_message_sent_meanwhile_is_steered_or_runs_next(world) -> None:
     assert done is not None and done.status == "idle", "then the conversation rests"
 
 
+async def test_each_message_is_admitted_with_its_own_senders_role(world, monkeypatch) -> None:
+    async def admit(deps: Any, **facts: Any) -> Admission:
+        if "R1" not in facts["role_ids"]:
+            raise AdmissionDenied(reason="invoker_not_allowed")
+        return world.current["admission"]
+
+    monkeypatch.setattr(chats, "admit", admit)
+    harness = Harness()
+    harness.take = False
+    agent_chats = AgentChats(world.deps, drive=harness)
+    member = replace(world.caller, role_ids=("R1",))
+    row = await agent_chats.start(member, agent_name="helper", message="first")
+    await harness.started.wait()
+    key = {"account_id": world.account.id}
+    await agent_chats.continue_(row.tenant_id, row.id, **key, message="later", role_ids=("R1",))
+    with pytest.raises(AdmissionDenied):
+        await agent_chats.continue_(row.tenant_id, row.id, **key, message="no role")
+    harness.release.set()
+    await agent_chats.wait()
+    assert [r.message for r in harness.requests] == ["first", "later"], (
+        "the queued message is admitted with the role its sender had"
+    )
+    assert [r.caller.role_ids for r in harness.requests] == [("R1",), ("R1",)]
+
+
 async def test_a_stop_reaches_the_turn_from_another_process(world) -> None:
     harness = Harness()
     running = AgentChats(world.deps, drive=harness, heartbeat_s=0.01)

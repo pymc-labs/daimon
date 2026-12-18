@@ -19,7 +19,7 @@ import asyncio
 import contextvars
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import PurePosixPath
@@ -282,7 +282,9 @@ class _Runner:
     turn_id: str
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
     reply: steering.Reply | None = None
-    offered: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+    offered: list[tuple[str, str, ChatCaller]] = field(
+        default_factory=list[tuple[str, str, ChatCaller]]
+    )
 
 
 def _caller_of(row: AgentChatConversationRow) -> ChatCaller:
@@ -294,8 +296,16 @@ def _caller_of(row: AgentChatConversationRow) -> ChatCaller:
         channel_id=row.channel_id,
         surface=Surface(row.surface),
         billing_exempt=_exempt(row.billing_exempt),
+        role=Role(row.role) if row.role is not None else None,
+        role_ids=tuple(row.role_ids),
         personless_account_id=row.account_id if personless else None,
     )
+
+
+def _role_of(caller: ChatCaller) -> str | None:
+    """The role a message keeps of its sender (with `role_ids`), so a later admission of it
+    decides alike."""
+    return caller.role.value if caller.role is not None else None
 
 
 def _exempt(value: str | None) -> ExemptReason | None:
@@ -371,7 +381,7 @@ class AgentChats:
             )
         if message is None:
             return row
-        return await self._send(row, admission, message, lifecycle=lifecycle, wait=wait)
+        return await self._send(row, admission, caller, message, lifecycle=lifecycle, wait=wait)
 
     async def continue_(
         self,
@@ -380,25 +390,32 @@ class AgentChats:
         *,
         account_id: uuid.UUID,
         message: str,
+        role: Role | None = None,
+        role_ids: tuple[str, ...] = (),
         lifecycle: TurnLifecycle | None = None,
         wait: bool = False,
     ) -> AgentChatConversationRow:
         """Send `message` in the account's own conversation, admitted again for the caller
-        that opened it: taken by the running turn, queued behind it, or run as the next."""
+        that opened it with the sender's `role` facts: taken by the running turn, queued
+        behind it, or run as the next."""
         row = await self.get(tenant_id, conversation_id)
         if row is None or row.account_id != account_id:
             raise ConversationRefused("not_found")
         if row.archived_at is not None:
             raise ConversationRefused("archived")
-        admission = await self._admit(row)
+        caller = replace(_caller_of(row), role=role, role_ids=role_ids)
+        admission = await self._admit(row, caller)
         if agent_revision(admission) != row.agent_revision:
             raise ConversationRefused("agent_changed")
-        return await self._send(row, admission, message, lifecycle=lifecycle, wait=wait)
+        return await self._send(row, admission, caller, message, lifecycle=lifecycle, wait=wait)
 
-    async def _admit(self, row: AgentChatConversationRow) -> Admission:
+    async def _admit(
+        self, row: AgentChatConversationRow, caller: ChatCaller | None = None
+    ) -> Admission:
+        """Admit a turn of `row` for `caller`, by default its message's own sender."""
         return await admit_agent_chat(
             self._deps,
-            _caller_of(row),
+            caller or _caller_of(row),
             agent_name=row.agent_name,
             channel_id=row.channel_id,
             now=self._clock(),
@@ -408,6 +425,7 @@ class AgentChats:
         self,
         row: AgentChatConversationRow,
         admission: Admission,
+        caller: ChatCaller,
         message: str,
         *,
         lifecycle: TurnLifecycle | None,
@@ -417,19 +435,32 @@ class AgentChats:
         runner = self._runners.get(row.id)
         person = row.external_user_id
         if runner is not None and await steering.offer(runner.reply, person, message, turn_id):
-            runner.offered.append((turn_id, message))
+            runner.offered.append((turn_id, message, caller))
             current = await self.get(row.tenant_id, row.id)
             assert current is not None, "a conversation is never deleted while it runs"
             return current
         key = {"tenant_id": row.tenant_id, "conversation_id": row.id}
+        role, role_ids = _role_of(caller), caller.role_ids
         for _ in range(3):  # a turn may end between the two writes
             async with self._deps.sessionmaker.begin() as db:
                 began = await conversations.begin_turn(
-                    db, **key, turn_id=turn_id, message=message, now=self._clock()
+                    db,
+                    **key,
+                    turn_id=turn_id,
+                    message=message,
+                    now=self._clock(),
+                    role=role,
+                    role_ids=role_ids,
                 )
                 if began is None:
                     queued = await conversations.queue_next(
-                        db, **key, turn_id=turn_id, message=message, now=self._clock()
+                        db,
+                        **key,
+                        turn_id=turn_id,
+                        message=message,
+                        now=self._clock(),
+                        role=role,
+                        role_ids=role_ids,
                     )
                     if queued is not None:
                         return queued
@@ -474,11 +505,17 @@ class AgentChats:
                 error, state = await self._turn(row, admission, lifecycle, runner)
                 if runner.cancel.is_set():
                     error = None
-                for offered, text in runner.offered:
+                for offered, text, sender in runner.offered:
                     if not await steering.took(offered):
                         async with self._deps.sessionmaker.begin() as db:
                             await conversations.queue_next(
-                                db, **key, turn_id=offered, message=text, now=self._clock()
+                                db,
+                                **key,
+                                turn_id=offered,
+                                message=text,
+                                now=self._clock(),
+                                role=_role_of(sender),
+                                role_ids=sender.role_ids,
                             )
                 cost = None if state is None else self._cost(state, row, runner.turn_id)
                 async with self._deps.sessionmaker.begin() as db:

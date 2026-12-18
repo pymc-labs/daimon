@@ -3,9 +3,10 @@
 `agent_chat_conversation` is one conversation an agent key, the hub or the CLI opened with
 an agent on OpenAI, Gemini or a self-hosted harness: whose it is, its billing posture, the
 channel seal it started under, the agent revision and provider session it runs on, and its
-current turn (status, message, cost, a cancel request, the runner's last sign of life) plus
-one follow-up queued behind it. `agent_chat_bundle` holds a report bundle uploaded for such
-an agent until it expires. New tables; the previous release reads neither.
+current turn (status, message, its sender's role facts, cost, a cancel request, the runner's
+last sign of life) plus one follow-up queued behind it, with its sender's. `agent_chat_bundle`
+holds a report bundle uploaded for such an agent until it expires. New tables; the previous
+release reads neither.
 
 downgrade: destructive
 schema: expand
@@ -47,9 +48,15 @@ def upgrade() -> None:
         sa.Column("status", sa.Text(), server_default="idle", nullable=False),
         sa.Column("turn_id", sa.Text(), nullable=True),
         sa.Column("message", sa.Text(), nullable=True),
+        sa.Column("role", sa.Text(), nullable=True),
+        sa.Column("role_ids", postgresql.ARRAY(sa.Text()), server_default="{}", nullable=False),
         sa.Column("turn_started_at", _TS, nullable=True),
         sa.Column("next_turn_id", sa.Text(), nullable=True),
         sa.Column("next_message", sa.Text(), nullable=True),
+        sa.Column("next_role", sa.Text(), nullable=True),
+        sa.Column(
+            "next_role_ids", postgresql.ARRAY(sa.Text()), server_default="{}", nullable=False
+        ),
         sa.Column("cancel_requested", sa.Boolean(), server_default=sa.false(), nullable=False),
         sa.Column("cost_usd", sa.Numeric(), nullable=True),
         sa.Column("error", sa.Text(), nullable=True),

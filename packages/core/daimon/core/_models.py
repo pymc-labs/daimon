@@ -8477,9 +8477,14 @@ class AgentChatConversation(Base):
     status: Mapped[str] = mapped_column(server_default="idle")
     turn_id: Mapped[str | None]
     message: Mapped[str | None]
+    # The role facts its message was admitted with, so a later admission of it decides alike.
+    role: Mapped[str | None]
+    role_ids: Mapped[list[str]] = mapped_column(server_default="{}")
     turn_started_at: Mapped[datetime | None]
     next_turn_id: Mapped[str | None]
     next_message: Mapped[str | None]
+    next_role: Mapped[str | None]
+    next_role_ids: Mapped[list[str]] = mapped_column(server_default="{}")
     cancel_requested: Mapped[FalseFlag]
     cost_usd: Mapped[Decimal | None] = mapped_column(Numeric)
     error: Mapped[str | None]
