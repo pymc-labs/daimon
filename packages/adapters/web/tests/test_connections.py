@@ -15,6 +15,9 @@ from daimon.core.connections import agents, calls
 from daimon.core.connections.upstream import Refused as Unreached
 from daimon.core.connections.words import UNSYNCED
 from daimon.core.stores import connections, security_audit
+from daimon.core.stores.platform_names import KnownName, upsert_user_names
+from daimon.core.stores.tenants import get_tenant
+from daimon.testing.factories import make_platform_principal
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .agent_support import OWN, agent_client, agent_people, make_admin, sign_in_token
@@ -221,3 +224,28 @@ async def test_removing_a_connection_says_when_copies_of_its_key_are_left(
         removed = await member.delete(f"{BASE}/{conn['id']}", headers=OWN)
     assert removed.status_code == 204, removed.text
     assert removed.headers["X-Daimon-Notice"] == agents.KEY_COPIES_LEFT
+
+
+async def test_a_share_may_name_a_person_met_in_chat_and_shows_the_name_chat_knows(
+    db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
+) -> None:
+    async with _two_clients(db_session, db_session_factory) as (admin, _member, owner):
+        async with db_session_factory.begin() as session:
+            met = await make_platform_principal(
+                session, platform="discord", external_id="u-77", tenant=await get_tenant(session, owner.tenant_id)
+            )  # fmt: skip
+            await upsert_user_names(
+                session, tenant_id=owner.tenant_id, platform="discord",
+                names={"u-77": KnownName("Chat Only")},
+            )  # fmt: skip
+        conn = await _add(admin)
+        options = (await admin.get(f"{BASE}/audience?q=chat")).json()
+        shared = await admin.post(
+            f"{BASE}/{conn['id']}/shares",
+            json={"audience": "person", "person_id": str(met.account_id)},
+            headers=OWN,
+        )
+        listed = (await admin.get(BASE)).json()
+    assert [p["name"] for p in options["people"]] == ["Chat Only"], options
+    assert shared.json()["person"]["name"] == "Chat Only", shared.text
+    assert (listed["door"], listed["signed_servers"]) == (False, []), "nothing is set up here"

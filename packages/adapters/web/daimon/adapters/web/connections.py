@@ -43,7 +43,6 @@ from daimon.core.connections.model import (
     shown_host,
 )
 from daimon.core.connections.requests import ConnectionStatus
-from daimon.core.connections.signing import DirectCallRefused, direct_claims
 from daimon.core.connections.upstream import Refused as Unreached
 from daimon.core.connections.words import UNSYNCED
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
@@ -52,8 +51,8 @@ from daimon.core.panel_audit import record_panel_write
 from daimon.core.stores import connection_requests as queue
 from daimon.core.stores import connections as store
 from daimon.core.stores import tenants as tenants_store
-from daimon.core.stores import web_people as people_store
 from daimon.core.stores.connections import ShareRow
+from daimon.core.stores.platform_names import account_names
 from daimon.core.stores.spaces import space_ids
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
@@ -133,6 +132,8 @@ class Listing(BaseModel):
     connections: list[Row]
     pending: int
     signed_servers: list[str]
+    door: bool
+    hub_address: str | None
 
 
 class Can(BaseModel):
@@ -321,9 +322,18 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         )
         return Actor(person, admin="integrations.manage" in caller.capabilities)
 
-    async def names(tenant_id: uuid.UUID) -> _Names:
+    async def names(tenant_id: uuid.UUID, *accounts: uuid.UUID | None) -> _Names:
+        """The names of the people the answer mentions: those who joined the web app by the
+        name they gave, the rest by the name chat knows them by."""
         async with runtime.sessionmaker() as db:
             people = await names_by_account(db, tenant_id)
+            people.update(
+                await account_names(
+                    db,
+                    tenant_id=tenant_id,
+                    account_ids={a for a in accounts if a is not None and a not in people},
+                )
+            )
             named = (await space_ids(db, tenant_id=tenant_id)).named
         return _Names(people, {id_: label for label, id_ in named.items()})
 
@@ -362,11 +372,11 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
         if found is None:
             raise HTTPException(status_code=404, detail=agents.GONE)
         tenant_id = actor.person.tenant_id
-        known = await names(tenant_id)
+        conn = found.entry.connection
+        known = await names(tenant_id, conn.added_by, *(s.person_id for s in found.entry.shares))
         listed = {a.id: a for a in await listed_agents(runtime, tenant_id)}
         held = [listed[a] for a in found.agents if a in listed]
         faces = await avatars_of(runtime, tenant_id, held)
-        conn = found.entry.connection
         return Connection(
             **known.row(found.entry).model_dump(),
             url=shown_address(actor, conn),
@@ -401,7 +411,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             )
         if row is None:
             raise HTTPException(status_code=404, detail="This share is gone. Nothing changed.")
-        return (await names(actor.person.tenant_id)).share(row)
+        return (await names(actor.person.tenant_id, row.person_id)).share(row)
 
     async def editable(caller: WebCaller, agent_id: str) -> BetaManagedAgentsAgent:
         """The agent, if this person may change it: the core does not ask."""
@@ -419,7 +429,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             return await share_doc(actor, done.request.share_id)
         assert isinstance(done, Done), "a share is done or waiting"
         return (
-            (await names(actor.person.tenant_id)).share(done.share)
+            (await names(actor.person.tenant_id, done.share.person_id)).share(done.share)
             if done.share
             else await share_doc(actor, None)
         )
@@ -428,19 +438,22 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     async def listing(caller: User) -> Listing:  # pyright: ignore[reportUnusedFunction]
         actor = await asker(caller)
         entries = await views.listing(runtime.sessionmaker, actor, now=runtime.now())
-        known = await names(actor.person.tenant_id)
-        pending, signed = 0, list[str]()
+        known = await names(
+            actor.person.tenant_id,
+            *(e.connection.added_by for e in entries),
+            *(s.person_id for e in entries for s in e.shares),
+        )
+        pending = 0
         if actor.admin:
             async with runtime.sessionmaker() as db:
                 pending = await queue.count_pending(db, tenant_id=actor.person.tenant_id)
-            for server in runtime.settings.mcp_identity.servers:
-                try:
-                    direct_claims(server, actor.person)
-                except DirectCallRefused:
-                    continue
-                signed.append(server.name)
+        call_deps = deps()
         return Listing(
-            connections=[known.row(e) for e in entries], pending=pending, signed_servers=signed
+            connections=[known.row(e) for e in entries],
+            pending=pending,
+            signed_servers=list(views.signed_servers(call_deps, actor)),
+            door=views.door_offered(call_deps),
+            hub_address=call_deps.hub_address,
         )
 
     @router.post(base, status_code=201)
@@ -465,7 +478,11 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
     async def open_requests(caller: Manager) -> list[Request]:  # pyright: ignore[reportUnusedFunction]
         tenant_id = caller.person.tenant_id
         asked = await inbox.open_requests(runtime.sessionmaker, tenant_id)
-        known = await names(tenant_id)
+        known = await names(
+            tenant_id,
+            *(a.request.requested_by for a in asked),
+            *(a.share.person_id for a in asked if a.share),
+        )
         agents_by_share = {
             derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=a.id): a
             for a in await listed_agents(runtime, tenant_id)
@@ -534,7 +551,7 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
             account_id=person,
             limit=_CALLS_SHOWN,
         )
-        known = await names(tenant_id)
+        known = await names(tenant_id, *(c.account_id for c in found))
         return [
             Call(
                 id=str(c.id),
@@ -549,24 +566,16 @@ def connections_router(runtime: WebRuntime) -> APIRouter:
 
     @router.get(f"{base}/audience")
     async def audience(caller: User, q: str = "") -> Options:  # pyright: ignore[reportUnusedFunction]
-        tenant_id = caller.person.tenant_id
-        async with runtime.sessionmaker() as db:
-            people = await people_store.list_people(
-                db, tenant_id=tenant_id, limit=_PEOPLE_SHOWN, search=q.strip() or None
-            )
-        needle = q.strip().lower()
-        known = await names(tenant_id)
+        found = await views.audience_options(
+            runtime.sessionmaker,
+            await asker(caller),
+            query=q,
+            limit=_PEOPLE_SHOWN,
+            now=runtime.now(),
+        )
         return Options(
-            people=[
-                Ref(id=str(p.account_id), name=p.display_name)
-                for p in people
-                if p.kind != "visitor"
-            ],
-            spaces=[
-                Ref(id=str(id_), name=name)
-                for id_, name in known.spaces.items()
-                if needle in name.lower()
-            ],
+            people=[Ref(id=str(id_), name=name) for id_, name in found.people],
+            spaces=[Ref(id=str(id_), name=name) for id_, name in found.spaces],
         )
 
     @router.get(f"{base}/{{connection_id}}")
