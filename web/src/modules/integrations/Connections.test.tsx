@@ -1,4 +1,5 @@
-import { screen } from "@testing-library/react"
+import { screen, within } from "@testing-library/react"
+import userEvent from "@testing-library/user-event"
 import { describe, expect, it, vi } from "vitest"
 
 import { TooltipProvider } from "@/components/ui/tooltip"
@@ -6,9 +7,9 @@ import { api } from "@/lib/api"
 import type { Capability } from "@/lib/types"
 import { renderAt } from "@/test/render"
 import { Integrations } from "./Integrations"
-import type { Connections, ConnectionRow } from "./types"
+import type { Connection, Connections, ConnectionRow } from "./types"
 
-vi.mock("@/lib/api", async (orig) => ({ ...(await orig<typeof import("@/lib/api")>()), api: { get: vi.fn() } }))
+vi.mock("@/lib/api", async (orig) => ({ ...(await orig<typeof import("@/lib/api")>()), api: { get: vi.fn(), post: vi.fn() } }))
 
 const row = (id: string, name: string): ConnectionRow => ({
   id, name, host: `${id}.example.com`, sign_in: "none", changes: "reads", paused: false, status: "ready",
@@ -17,13 +18,19 @@ const row = (id: string, name: string): ConnectionRow => ({
 const list: Connections = { connections: [row("docs", "Docs search"), { ...row("wiki", "Team wiki"), mine: false }], pending: 1, signed_servers: [], door: false, hub_address: "https://daimon.example.com/discord/mcp" }
 const request = { id: "r1", kind: "share", connection: { id: "docs", name: "Docs search", host: "docs.example.com" }, agent: null, requested_by: null, created_at: new Date().toISOString(), detail: "Everyone", first_share: false }
 
-function show(capabilities: Capability[], requests: unknown[] = [request], data: Connections = list) {
+const open: Connection = {
+  ...row("docs", "Docs search"), url: "https://docs.example.com/mcp", signed_server: null, skills: "review", created_at: new Date().toISOString(), requested_changes: null, has_key: false,
+  signed_in: true, tools: [], skill_list: [], knowledge: [], agents: [], can: { edit: false, resume: false, review: true }, note: null,
+}
+
+function show(capabilities: Capability[], requests: unknown[] = [request], data: Connections = list, at = "/integrations/mcp") {
   Element.prototype.scrollIntoView = () => {}
   vi.mocked(api.get).mockImplementation(async (path: string) =>
     (path === "/api/me" ? { capabilities, workspace: { name: "Acme" } }
-      : path.endsWith("/requests") ? requests
-        : path.endsWith("/connections") ? data : { servers: [] }) as never)
-  renderAt("/integrations/mcp", "/integrations/*", <TooltipProvider><Integrations /></TooltipProvider>)
+      : path.endsWith("/requests") ? requests : path.includes("/calls") ? []
+        : path.endsWith("/connections/docs") ? open
+          : path.endsWith("/connections") ? data : { servers: [] }) as never)
+  renderAt(at, "/integrations/*", <TooltipProvider><Integrations /></TooltipProvider>)
 }
 
 describe("Connections", () => {
@@ -52,16 +59,26 @@ describe("Connections", () => {
     expect(screen.getAllByText("Not shared")).toHaveLength(1)
   })
 
-  it("shows the address to add to a coding tool only where there is one", async () => {
+  it("shows the address to add to a coding tool, and how to add it to Claude Code, only where there is one", async () => {
     show(["connections.use"])
+    await userEvent.click(await screen.findByRole("button", { name: "Use from a coding tool" }))
     expect(await screen.findByText("https://daimon.example.com/discord/mcp")).toBeInTheDocument()
+    expect(screen.getByText('claude mcp add --transport http daimon "https://daimon.example.com/discord/mcp"')).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Copy coding tool address" })).toBeInTheDocument()
   })
 
-  it("shows no address where the hub is not set up", async () => {
+  it("offers no coding tool address where the hub is not set up", async () => {
     show(["connections.use"], [], { ...list, hub_address: null })
     expect(await screen.findByText("Docs search")).toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: "Copy coding tool address" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Use from a coding tool" })).not.toBeInTheDocument()
+  })
+
+  it("approves a request from the open connection", async () => {
+    vi.mocked(api.post).mockResolvedValue(undefined as never)
+    show(["integrations.view", "integrations.manage", "connections.use"], [request], list, "/integrations/mcp?connection=docs")
+    const panel = await screen.findByRole("dialog")
+    await userEvent.click(await within(panel).findByRole("button", { name: "Approve" }))
+    expect(api.post).toHaveBeenCalledWith("/api/integrations/connections/requests/r1/decision", { approve: true })
   })
 
   it("keeps the tab as Tool servers with the feature off", async () => {

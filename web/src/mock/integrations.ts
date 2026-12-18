@@ -207,7 +207,7 @@ function status(r: Rec): ConnectionStatus {
 const row = (r: Rec): ConnectionRow => {
   const mine = r.added_by.id === me()!.id
   return {
-    id: r.id, name: r.name, host: r.signed_server ?? new URL(r.url).hostname, sign_in: r.sign_in, changes: r.changes, paused: r.paused, status: status(r),
+    id: r.id, name: r.name, host: r.signed_server ?? new URL(r.url).hostname, sign_in: r.sign_in, changes: r.changes, paused: r.paused, status: writer() || mine ? status(r) : r.paused ? "paused" : "ready",
     shares: writer() || mine ? r.shares : [], added_by: r.added_by, mine,
   }
 }
@@ -220,6 +220,7 @@ function detail(r: Rec): Connection {
     tools: all ? r.tools : r.tools.filter((t) => t.state === "approved"), skill_list: all ? r.skill_list : r.skill_list.filter((k) => k.state === "approved"),
     knowledge: r.knowledge, agents: r.agents.map((id) => { const a = AGENTS.find((x) => x.id === id)!; return { id, name: a.name, avatar: a.avatar ?? null } }),
     can: { edit: !!writer() || mine, resume: !!writer() || (mine && !approved(r)), review: !!writer() },
+    note: connectionsMode() === "down" ? `${r.name} did not answer. Try again in a moment.` : null,
   }
 }
 const invalid = (detail: string) => HttpResponse.json({ detail }, { status: 422 })

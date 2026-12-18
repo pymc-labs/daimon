@@ -1,10 +1,12 @@
 import { useQuery } from "@tanstack/react-query"
+import { Terminal } from "lucide-react"
 
 import { CopyButton, Mono } from "@/components/common"
 import { Button } from "@/components/ui/button"
 import { Drawer } from "@/components/Drawer"
 import { Empty, Facet, FilterBar, SearchInput } from "@/components/filters"
 import { QueryState } from "@/components/QueryState"
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { api } from "@/lib/api"
 import { rowProps, useListParam, useParam } from "@/lib/filters"
@@ -36,7 +38,26 @@ export function Connections() {
 
 /** What a person adds to their coding tool to use their connections there. */
 function CodingToolAddress({ address }: { address: string }) {
-  return <span className="flex items-center gap-1"><span className="shrink-0">Coding tool address</span><Mono className="min-w-0 truncate">{address}</Mono><CopyButton text={address} label="Copy coding tool address" className="size-6 shrink-0" /></span>
+  const rows = [
+    { label: "Coding tool address", copy: "Copy coding tool address", text: address },
+    { label: "Claude Code", copy: "Copy Claude Code command", text: `claude mcp add --transport http daimon "${address}"` },
+  ]
+  return (
+    <Popover>
+      <PopoverTrigger asChild><Button variant="outline" size="sm"><Terminal />Use from a coding tool</Button></PopoverTrigger>
+      <PopoverContent align="end" className="w-[26rem] max-w-[calc(100vw-2rem)] space-y-3">
+        {rows.map((r) => (
+          <div key={r.label} className="space-y-1">
+            <div className="text-xs text-muted-foreground">{r.label}</div>
+            <div className="flex items-center gap-1 rounded-md border bg-muted py-1 pr-1 pl-3">
+              <Mono className="min-w-0 flex-1 break-all">{r.text}</Mono>
+              <CopyButton text={r.text} label={r.copy} className="shrink-0" />
+            </div>
+          </div>
+        ))}
+      </PopoverContent>
+    </Popover>
+  )
 }
 
 function List({ d }: { d: Data }) {
@@ -68,11 +89,12 @@ function Rows({ rows, onOpen }: { rows: ConnectionRow[]; onOpen: (id: string) =>
   const can = useCan()
   // Shares are sent only to whoever manages a connection: the person who added it, or an admin.
   const manages = (c: ConnectionRow) => c.mine || can("integrations.manage")
+  const shares = rows.some(manages)
   return (
     <Table>
       <TableHeader>
         <TableRow className="hover:bg-transparent">
-          <TableHead>Name</TableHead><TableHead className="max-md:hidden">Sign-in</TableHead><TableHead className="max-sm:hidden">Shared with</TableHead>
+          <TableHead>Name</TableHead><TableHead className="max-md:hidden">Sign-in</TableHead>{shares && <TableHead className="max-sm:hidden">Shared with</TableHead>}
           <TableHead className="max-lg:hidden">Changes</TableHead><TableHead className="text-right">Status</TableHead>
         </TableRow>
       </TableHeader>
@@ -84,7 +106,7 @@ function Rows({ rows, onOpen }: { rows: ConnectionRow[]; onOpen: (id: string) =>
               <div className="max-w-44 truncate font-mono text-[12px] text-muted-foreground sm:max-w-[320px]">{c.host}</div>
             </TableCell>
             <TableCell className="max-md:hidden">{SIGN_IN[c.sign_in]}</TableCell>
-            <TableCell className="max-w-52 truncate max-sm:hidden">{sharedWith(c.shares) ?? (manages(c) && <span className="text-faint">Not shared</span>)}</TableCell>
+            {shares && <TableCell className="max-w-52 truncate max-sm:hidden">{sharedWith(c.shares) ?? (manages(c) && <span className="text-faint">Not shared</span>)}</TableCell>}
             <TableCell className="max-lg:hidden">{CHANGES[c.changes]}</TableCell>
             <TableCell className="text-right"><StatusPill status={c.status} /></TableCell>
           </TableRow>

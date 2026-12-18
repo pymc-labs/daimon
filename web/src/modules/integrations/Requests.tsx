@@ -15,15 +15,32 @@ import type { ConnectionRequest, Decision, RequestKind, SkillsMode } from "./typ
 
 /** Both Approve buttons share one width, so Decline lines up down the column. */
 const APPROVE = "w-28"
-const KIND: Record<RequestKind, string> = { share: "Share", changes: "Looser changes", tools: "New tools", skills: "New skills" }
+export const KIND: Record<RequestKind, string> = { share: "Share", changes: "Looser changes", tools: "New tools", skills: "New skills" }
+
+export const useRequests = () => useQuery({ queryKey: [...KEY, "requests"], queryFn: () => api.get<ConnectionRequest[]>(`${BASE}/requests`) })
+
+/** Decline and Approve for one request; the first share offers what happens to skills. */
+export function RequestActions({ r }: { r: ConnectionRequest }) {
+  // The row goes once the screen refreshes, so the toast comes from the write, not the click.
+  const decide = useWrite(
+    async (body: Decision) => { await api.post(`${BASE}/requests/${r.id}/decision`, body); return body },
+    (body) => toast(body.approve ? "Approved" : "Declined"),
+  )
+  const send = (body: Decision) => decide.mutate(body)
+  return (
+    <span className="flex justify-end gap-1.5">
+      <Button variant="outline" size="sm" className="w-20" disabled={decide.isPending} onClick={() => send({ approve: false })}>Decline</Button>
+      {r.first_share ? <ApproveFirst onApprove={(skills) => send({ approve: true, skills })} disabled={decide.isPending} /> : (
+        <Button size="sm" className={APPROVE} disabled={decide.isPending} onClick={() => send({ approve: true })}>Approve</Button>
+      )}
+    </span>
+  )
+}
 
 /** What admins decide: shares, looser changes, and the tools and skills Daimon found waiting. */
 export function Requests() {
   const [, open] = useParam("connection")
-  const q = useQuery({ queryKey: [...KEY, "requests"], queryFn: () => api.get<ConnectionRequest[]>(`${BASE}/requests`) })
-  const decide = useWrite((v: { id: string; body: Decision }) => api.post(`${BASE}/requests/${v.id}/decision`, v.body))
-  const send = (r: ConnectionRequest, body: Decision) => decide.mutate({ id: r.id, body }, { onSuccess: () => toast(body.approve ? "Approved" : "Declined") })
-  const rows = q.data ?? []
+  const rows = useRequests().data ?? []
   if (!rows.length) return null
   return (
     <Section title={`Requests (${rows.length})`}>
@@ -42,14 +59,7 @@ export function Requests() {
               </TableCell>
               <TableCell className="text-muted-foreground max-sm:hidden">{r.requested_by?.name ?? "Daimon"}</TableCell>
               <TableCell className="text-muted-foreground max-md:hidden"><Ago iso={r.created_at} /></TableCell>
-              <TableCell onClick={(e) => e.stopPropagation()}>
-                <span className="flex justify-end gap-1.5">
-                  <Button variant="outline" size="sm" className="w-20" disabled={decide.isPending} onClick={() => send(r, { approve: false })}>Decline</Button>
-                  {r.first_share ? <ApproveFirst onApprove={(skills) => send(r, { approve: true, skills })} disabled={decide.isPending} /> : (
-                    <Button size="sm" className={APPROVE} disabled={decide.isPending} onClick={() => send(r, { approve: true })}>Approve</Button>
-                  )}
-                </span>
-              </TableCell>
+              <TableCell onClick={(e) => e.stopPropagation()}><RequestActions r={r} /></TableCell>
             </TableRow>
           ))}
         </TableBody>

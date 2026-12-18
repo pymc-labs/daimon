@@ -38,7 +38,7 @@ export type SignIn = "none" | "key" | "person" | "signed" | "door"
 export type Changes = "reads" | "ask" | "allowed"
 export type SkillsMode = "review" | "free"
 export type Audience = "person" | "everyone" | "space"
-/** What the Status pill says: a share waits, something new needs review, paused, or ready to use. */
+/** What the Status pill says: paused, or ready to use; for who manages the connection also a share that waits or something new to review. */
 export type ConnectionStatus = "ready" | "waiting" | "review" | "paused"
 export type ToolKind = "read" | "change"
 
@@ -92,6 +92,8 @@ export type Connection = ConnectionRow & {
   knowledge: { uri: string; name: string }[]
   agents: { id: string; name: string; avatar: string | null }[]
   can: { edit: boolean; resume: boolean; review: boolean }
+  /** Why what is shown may be out of date, in plain words. */
+  note: string | null
 }
 /** `url` is left out for the signed kinds: they take the operator's server address. */
 export type NewConnection = { name: string; url?: string; sign_in: SignIn; signed_server?: string }

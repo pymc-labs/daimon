@@ -1,9 +1,9 @@
 import { useQuery } from "@tanstack/react-query"
-import { Pause, Play, Plug, Trash2, X } from "lucide-react"
+import { Pause, Play, Plug, Trash2, TriangleAlert, X } from "lucide-react"
 import { useState } from "react"
 import { toast } from "sonner"
 
-import { Ago, AgentAvatar, CopyButton } from "@/components/common"
+import { Ago, CopyButton } from "@/components/common"
 import { AgentLink } from "@/components/links"
 import { PanelHead, PanelSection } from "@/components/panel"
 import { QueryState, Rows } from "@/components/QueryState"
@@ -20,6 +20,7 @@ import { useAgents } from "../agents/api"
 import { Pill } from "../agents/bits"
 import { BASE, CHANGES, KEY, SIGN_IN, SKILLS, useWrite } from "./connection-words"
 import { ShareEditor, StatusPill, WaitingPill } from "./connection-bits"
+import { KIND as REQUEST_KIND, RequestActions, useRequests } from "./Requests"
 import type { Changes, Connection, ConnectionCall, ConnectionSkill, ConnectionTool, Share, ShareBody, SkillsMode, ToolKind } from "./types"
 
 const path = (c: Pick<Connection, "id">, rest = "") => `${BASE}/${c.id}${rest}`
@@ -40,7 +41,7 @@ function Block({ title, action, children }: { title: string; action?: React.Reac
 const None = ({ children }: { children: React.ReactNode }) => <div className="text-sm text-faint">{children}</div>
 
 export function ConnectionPanel({ id }: { id: string }) {
-  const q = useQuery({ queryKey: [...KEY, id], queryFn: () => api.get<Connection>(`${BASE}/${id}`) })
+  const q = useQuery({ queryKey: [...KEY, id], queryFn: () => api.get<Connection>(`${BASE}/${id}`), refetchOnWindowFocus: true })
   return <QueryState query={q} className="p-5" skeleton={<div className="p-5"><Rows n={3} /></div>}>{(c) => <Body c={c} />}</QueryState>
 }
 
@@ -64,6 +65,10 @@ function Body({ c }: { c: Connection }) {
           onSelect: async () => { if (await confirm({ title: `Remove ${c.name}?`, body: "Agents lose it and people stop seeing it.", action: "Remove", destructive: true })) remove.mutate() },
         }] : undefined}
       />
+      {c.note && !(c.sign_in === "person" && !c.signed_in) && (
+        <div role="status" className="flex items-center gap-2 border-t bg-warning/5 px-5 py-2.5 text-sm text-warning"><TriangleAlert className="size-4 shrink-0" />{c.note}</div>
+      )}
+      {c.can.review && <PanelRequests c={c} />}
       <PanelSection><Details c={c} /></PanelSection>
       {c.can.edit && <Block title="Shared with"><Shares c={c} /></Block>}
       <Block title="Tools">{c.tools.length ? <div className="-mx-2 divide-y">{c.tools.map((t) => <Tool key={t.name} c={c} t={t} />)}</div> : <None>None yet</None>}</Block>
@@ -78,7 +83,6 @@ function Body({ c }: { c: Connection }) {
         </Block>
       )}
       {c.can.edit && <Agents c={c} />}
-      {c.sign_in === "person" && <SignInRow c={c} />}
       {c.can.review && <Calls c={c} />}
     </div>
   )
@@ -97,6 +101,7 @@ function Details({ c }: { c: Connection }) {
         </Row>
       )}
       <Row label="Sign-in">{SIGN_IN[c.sign_in]}</Row>
+      {c.sign_in === "person" && <Row label="Your sign-in"><SignInRow c={c} /></Row>}
       {c.signed_server && <Row label="Server">{c.signed_server}</Row>}
       <Row label="Changes">
         {c.can.edit ? (
@@ -177,7 +182,7 @@ function Tool({ c, t }: { c: Connection; t: ConnectionTool }) {
         <div className="truncate text-xs text-muted-foreground" title={t.description}>{t.description}</div>
       </div>
       <div className="ml-auto flex flex-wrap items-center justify-end gap-x-3 gap-y-1.5">
-        {waiting && <WaitingPill />}
+        {waiting && (c.can.review || c.shares.length > 0) && <WaitingPill />}
         {c.can.review ? (
           <>
             {choose}
@@ -185,7 +190,7 @@ function Tool({ c, t }: { c: Connection; t: ConnectionTool }) {
               ? <Button size="sm" variant="outline" disabled={set.isPending} onClick={() => set.mutate({ kind, state: "approved" })}>Approve</Button>
               : <Switch checked={t.state === "approved"} disabled={set.isPending} aria-label={`${t.name} on`} onCheckedChange={(on) => set.mutate({ kind, state: on ? "approved" : "off" })} />}
           </>
-        ) : !waiting && t.kind && <Pill>{KIND[t.kind]}</Pill>}
+        ) : (t.kind ?? t.suggested) && <Pill>{KIND[(t.kind ?? t.suggested)!]}</Pill>}
       </div>
     </div>
   )
@@ -194,7 +199,7 @@ function Tool({ c, t }: { c: Connection; t: ConnectionTool }) {
 function Skill({ c, s }: { c: Connection; s: ConnectionSkill }) {
   const approve = useWrite(() => api.put(path(c, `/skills/${encodeURIComponent(s.uri)}`), { state: "approved" }))
   return (
-    <div className="flex min-h-12 flex-wrap items-center gap-x-3 gap-y-1.5 px-2 py-2 text-sm">
+    <div className="flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 px-2 py-1 text-sm">
       <span className="min-w-0 flex-1 basis-40 truncate">{s.name}</span>
       {s.state === "waiting" && <WaitingPill />}
       {s.state === "waiting" && c.can.review && <Button size="sm" variant="outline" disabled={approve.isPending} onClick={() => approve.mutate()}>Approve</Button>}
@@ -221,7 +226,7 @@ function Agents({ c }: { c: Connection }) {
         <ul className="-my-1">
           {c.agents.map((a) => (
             <li key={a.id} className="flex h-9 items-center gap-2 text-sm">
-              <AgentAvatar src={a.avatar} name={a.name} className="size-5 text-[9px]" /><AgentLink id={a.id} name={a.name} />
+              <AgentLink id={a.id} name={a.name} avatar={a.avatar} />
               <Button variant="ghost" size="icon-sm" className="ml-auto" aria-label={`Take from ${a.name}`} disabled={take.isPending} onClick={() => take.mutate(a.id)}><X /></Button>
             </li>
           ))}
@@ -231,16 +236,40 @@ function Agents({ c }: { c: Connection }) {
   )
 }
 
+/** The tab opens inside the click, so a pop-up blocker allows it; the link is put in once it is known. */
 function SignInRow({ c }: { c: Connection }) {
-  const start = useWrite(() => api.post<{ link: string }>(path(c, "/sign-in")), (r) => window.open(r.link, "_blank", "noopener"))
+  const start = useWrite(() => api.post<{ link: string }>(path(c, "/sign-in")))
   const out = useWrite(() => api.del(path(c, "/sign-in")), () => toast("Signed out"))
+  const signIn = () => {
+    const tab = window.open("", "_blank")
+    start.mutate(undefined, {
+      onSuccess: ({ link }) => { if (tab) { tab.opener = null; tab.location.href = link } else window.location.assign(link) },
+      onError: () => tab?.close(),
+    })
+  }
+  return c.signed_in ? (
+    <span className="flex items-center gap-2">Signed in<Button variant="ghost" size="xs" disabled={out.isPending} onClick={() => out.mutate()}>Sign out</Button></span>
+  ) : (
+    <span className="flex items-center gap-2"><span className="text-muted-foreground">Not signed in</span><Button size="sm" disabled={start.isPending} onClick={signIn}>Sign in</Button></span>
+  )
+}
+
+/** Requests about this connection, decided without leaving the drawer. */
+function PanelRequests({ c }: { c: Connection }) {
+  const mine = (useRequests().data ?? []).filter((r) => r.connection?.id === c.id)
+  if (!mine.length) return null
   return (
-    <Block title="Your sign-in">
-      <div className="flex items-center gap-2 text-sm">
-        {c.signed_in ? "Signed in" : <span className="text-muted-foreground">Not signed in</span>}
-        {c.signed_in
-          ? <Button variant="outline" size="sm" className="ml-auto" disabled={out.isPending} onClick={() => out.mutate()}>Sign out</Button>
-          : <Button size="sm" className="ml-auto" disabled={start.isPending} onClick={() => start.mutate()}>Sign in</Button>}
+    <Block title="Requests">
+      <div className="space-y-3">
+        {mine.map((r) => (
+          <div key={r.id} className="flex flex-wrap items-center gap-x-3 gap-y-2">
+            <div className="min-w-0 flex-1 basis-40 space-y-1">
+              <Pill>{REQUEST_KIND[r.kind]}</Pill>
+              {r.detail.split("\n").map((line) => <div key={line} className="text-xs break-words text-muted-foreground">{line}</div>)}
+            </div>
+            <div className="ml-auto"><RequestActions r={r} /></div>
+          </div>
+        ))}
       </div>
     </Block>
   )
@@ -255,13 +284,18 @@ function Calls({ c }: { c: Connection }) {
         {(rows) => !rows.length ? <None>None yet</None> : (
           <ul className="-mx-2 divide-y">
             {rows.slice(0, 8).map((x) => (
-              <li key={x.id} className="grid grid-cols-[1fr_auto] items-center gap-x-3 px-2 py-2 text-sm sm:grid-cols-[1fr_5rem_auto]">
-                <span className="min-w-0">
+              <li key={x.id} className="flex items-start gap-x-3 px-2 py-2 text-sm">
+                <span className="min-w-0 flex-1">
                   <span className="block truncate font-mono text-[12.5px] font-medium">{x.tool}</span>
                   <span className="block truncate text-xs text-muted-foreground">{x.person.name}</span>
                 </span>
-                <span className="text-xs text-muted-foreground max-sm:hidden"><Ago iso={x.at} /></span>
-                <Pill className={cn(x.outcome === "refused" && "border-transparent bg-destructive/10 text-destructive")}><span title={x.reason ?? undefined}>{x.outcome === "ran" ? "Ran" : "Refused"}</span></Pill>
+                <span className="flex shrink-0 flex-col items-end gap-1">
+                  <span className="flex items-center gap-2">
+                    <span className="w-16 text-right text-xs text-muted-foreground max-sm:hidden"><Ago iso={x.at} /></span>
+                    <span className="flex w-16 justify-end"><Pill className={cn(x.outcome === "refused" && "border-transparent bg-destructive/10 text-destructive")}>{x.outcome === "ran" ? "Ran" : "Refused"}</Pill></span>
+                  </span>
+                  {x.outcome === "refused" && x.reason && <span className="max-w-44 text-right text-xs text-muted-foreground">{x.reason}</span>}
+                </span>
               </li>
             ))}
           </ul>
