@@ -487,9 +487,12 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                         raise AdmissionDenied(reason="backend_unsupported")
                     agent_policy.update(original_policy)
                     from daimon.core.turn.mutation_gate import unattended_execution
+                    from daimon.core.turn.template_mcp import host_builtins_allowed
 
                     if not selfhosted_searches(
-                        asked=bool(body.get("web_search")), unattended=unattended_execution.get()
+                        asked=bool(body.get("web_search")),
+                        unattended=unattended_execution.get(),
+                        builtins=host_builtins_allowed(),
                     ):
                         body.pop("web_search", None)
                     if unattended_execution.get() and body.pop("workers", None) is not None:

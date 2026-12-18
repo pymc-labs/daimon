@@ -143,27 +143,35 @@ def _cells(label: str) -> list[str]:
 def test_the_provider_guide_says_a_self_hosted_model_lists_its_effort_and_search() -> None:
     assert _cells("Reasoning effort")[4] == "Low, medium, high, if the model lists it"
     assert _cells("Web search")[4] == (
-        "If the model lists it, its search price is known and someone is waiting on the reply"
+        "If the model lists it with a search price; unattended, only in routines with sandbox tools"
     )
 
 
+@pytest.mark.parametrize("builtins", [False, True])
 @pytest.mark.parametrize("unattended", [False, True])
-@pytest.mark.parametrize("asked", [False, True])
+@pytest.mark.parametrize("listed", [False, True])
+@pytest.mark.parametrize("wanted", [False, True])
 def test_the_sources_note_follows_what_a_self_hosted_reply_sends(
-    asked: bool, unattended: bool
+    wanted: bool, listed: bool, unattended: bool, builtins: bool
 ) -> None:
+    """An unattended reply searches only where its entry point keeps built-ins on (a routine
+    an admin opted in); an agent that wants search and gets none is told why."""
     from types import SimpleNamespace
 
     from daimon.core.turn.run import _web_search_sources  # pyright: ignore[reportPrivateUsage]
     from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime
-    from daimon.core.turn.web_search_sources import selfhosted_searches, sources_block
+    from daimon.core.turn.web_search_sources import (
+        search_off_block,
+        selfhosted_searches,
+        sources_block,
+    )
 
     runtime = object.__new__(SelfHostedHostRuntime)
-    object.__setattr__(runtime, "web_search", asked)
-    # The agent's own tools say search is on; they alone no longer decide.
+    # The reply asks for search when the agent wants it and its model lists it with a price.
+    object.__setattr__(runtime, "web_search", wanted and listed)
 
     def dump(mode: str) -> dict[str, str]:
-        return {"type": "agent_toolset_20260401"}
+        return {"type": "agent_toolset_20260401"} if wanted else {"type": "custom"}
 
     tools = [SimpleNamespace(model_dump=dump)]
     prepared = SimpleNamespace(
@@ -171,7 +179,16 @@ def test_the_sources_note_follows_what_a_self_hosted_reply_sends(
         _native_spec=None,
         admission=SimpleNamespace(agent=SimpleNamespace(tools=tools), toolset=None),
     )
-    sends = selfhosted_searches(asked=asked, unattended=unattended)
-    assert sends is (asked and not unattended)
-    note = _web_search_sources(prepared, unattended=unattended)  # pyright: ignore[reportArgumentType]
-    assert note == (sources_block() if sends else "")
+    sends = selfhosted_searches(asked=wanted and listed, unattended=unattended, builtins=builtins)
+    assert sends is (wanted and listed and (builtins or not unattended))
+    note = _web_search_sources(prepared, unattended=unattended, builtins=builtins)  # pyright: ignore[reportArgumentType]
+    expected: str = (
+        ""
+        if not wanted
+        else search_off_block("model")
+        if not listed
+        else sources_block()
+        if sends
+        else search_off_block("unattended")
+    )
+    assert note == expected

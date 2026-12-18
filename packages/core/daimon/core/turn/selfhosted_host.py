@@ -130,7 +130,7 @@ class SelfHostedHostRuntime(TurnRuntime):
     #: What the turn's admitted model takes, read from its admission snapshot.
     abilities: Abilities | None = None
     #: Whether the reply asks for web search: its agent and place want it and the model lists it
-    #: with a known search price. An unattended reply sends none.
+    #: with a known search price. Unattended, only where built-ins run (`selfhosted_searches`).
     web_search: bool = False
     #: The agent's saved keys file for this reply, set per turn (`_prepare_selfhosted`).
     keys_file: str | None = field(default=None, repr=False)

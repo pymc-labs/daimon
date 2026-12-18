@@ -205,7 +205,9 @@ from daimon.core.turn.unattended_capabilities import (
 from daimon.core.turn.web_search_sources import (
     claude_searches,
     native_searches,
+    search_off_block,
     selfhosted_searches,
+    sources_block,
     sources_prefix,
 )
 from daimon.core.turn_origin import ExecutionFlags, current_origin_id, execution_origin
@@ -663,24 +665,41 @@ async def _replay_previous_session(
     return render_previous_session(turns, from_agent_name=from_agent_name)
 
 
-def _web_search_sources(prepared: PreparedTurn, *, unattended: bool) -> str:
-    """The sources rule when this turn's provider tools include web search."""
+def _unattended_entry(
+    origin: TurnContext,
+    *,
+    watch_row: TaskContinuationRow | None,
+    job_row: TaskContinuationRow | None,
+) -> UnattendedEntryPoint:
+    """The entry point an unattended provider turn runs under, whose policy sets its built-ins."""
+    if job_row is not None:
+        return "wake"
+    return "watch" if watch_row is not None else unattended_entry_point(origin)
+
+
+def _web_search_sources(prepared: PreparedTurn, *, unattended: bool, builtins: bool) -> str:
+    """The sources rule when this turn's provider tools include web search.
+
+    `builtins`: an unattended turn's entry point keeps built-ins on (`_unattended_entry`).
+    """
     from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime
 
     native = prepared._native_spec  # pyright: ignore[reportPrivateUsage]
+    wanted = claude_searches(
+        [tool.model_dump(mode="json") for tool in prepared.admission.agent.tools],
+        prepared.admission.toolset,
+    )
     if isinstance(prepared.runtime, SelfHostedHostRuntime):
-        # What the reply's request carries, not what the agent's tools alone say.
-        on = selfhosted_searches(asked=prepared.runtime.web_search, unattended=unattended)
-    else:
-        on = (
-            native_searches(native)
-            if native is not None
-            else claude_searches(
-                [tool.model_dump(mode="json") for tool in prepared.admission.agent.tools],
-                prepared.admission.toolset,
-            )
-        )
-    return sources_prefix(on=on)
+        # What the reply's request carries, not what the agent's tools alone say; an agent
+        # that wants search and gets none is told why.
+        if not wanted:
+            return ""
+        if not prepared.runtime.web_search:
+            return search_off_block("model")
+        if not selfhosted_searches(asked=True, unattended=unattended, builtins=builtins):
+            return search_off_block("unattended")
+        return sources_block()
+    return sources_prefix(on=native_searches(native) if native is not None else wanted)
 
 
 def _install_audience_gate(
@@ -1886,7 +1905,13 @@ async def run_prepared_turn_impl(
     )
     if (observation := current_outcome.get()) is not None:
         observation.tool_server_names = prepared.admission.shown("tool_server_names", platform)
-    sources = _web_search_sources(prepared, unattended=unattended)
+    entry = _unattended_entry(origin, watch_row=watch_row, job_row=job_row)
+    entry_policy = capability_policy(
+        entry, routine_sandbox_tools=prepared.admission.routine_sandbox_tools
+    )
+    sources = _web_search_sources(
+        prepared, unattended=unattended, builtins=entry_policy.allow_builtins
+    )
     memory_state = await _repo_memory_state(
         deps,
         prepared,
@@ -2266,17 +2291,7 @@ async def run_prepared_turn_impl(
                             gate = _fenced_wake_gate
                         stack.enter_context(unattended_sends(gate))
                     else:
-                        native_entry: UnattendedEntryPoint = (
-                            "wake"
-                            if job_row is not None
-                            else "watch"
-                            if watch_row is not None
-                            else unattended_entry_point(origin)
-                        )
-                        native_policy = capability_policy(
-                            native_entry,
-                            routine_sandbox_tools=prepared.admission.routine_sandbox_tools,
-                        )
+                        native_entry, native_policy = entry, entry_policy
                         host_builtins[0] = native_policy.allow_builtins
                         owner_gate = native_owner_gate(deps, admission, tenant_id)
                         # Selfhosted pauses every server tool at the host boundary when

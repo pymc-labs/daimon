@@ -863,9 +863,13 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         ),
     )
     # The tenant's setup and catalog, as `daimon selfhosted init` and a refresh store them.
-    # The model lists web search, and the agent wants it: an attended reply sends it.
-    # So with workers: the agent runs copies of itself.
-    searching = scenario in ("proxy_default", "builtin_auto_unattended")
+    # The model lists web search, and the agent wants it: an attended reply sends it, as does
+    # a routine an admin opted into sandbox tools. So with workers: the agent runs copies.
+    searching = scenario in (
+        "proxy_default",
+        "builtin_auto_unattended",
+        "routine_sandbox_unattended",
+    )
     if searching:
         wire.capabilities += ["web_search", "workers"]
         monkeypatch.setattr("daimon.core.helpers.copies_as_workers", lambda _admission: True)
@@ -1057,9 +1061,9 @@ async def test_production_shell_admits_before_http_records_and_revokes(
                 await store_catalog({"input": "20", "output": "100"})
             turn_headers.append(call.headers["X-Daimon-MCP-Authorization"])
             if searching:
-                assert body.get("web_search", False) is (scenario == "proxy_default"), (
-                    "an unattended reply sends no gateway search"
-                )
+                assert body.get("web_search", False) is (
+                    scenario in ("proxy_default", "routine_sandbox_unattended")
+                ), "an unattended reply searches only under its routine's opt-in"
                 attended = scenario == "proxy_default"
                 assert body.get("workers") == ({"max_parallel": 3} if attended else None), (
                     "an unattended reply runs no workers"
