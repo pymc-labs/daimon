@@ -45,7 +45,11 @@ async def test_a_submitted_search_redraws_the_menu_with_the_matches() -> None:
     modal = ModelSearchModal("", picker._searched)  # pyright: ignore[reportPrivateUsage]
     modal.query._value = " gpt "  # pyright: ignore[reportPrivateUsage]
     interaction = MagicMock()
-    interaction.response.edit_message = AsyncMock()
+    order: list[str] = []
+    interaction.response.defer = AsyncMock(side_effect=lambda: order.append("defer"))
+    interaction.edit_original_response = AsyncMock()
+    cog.picker.side_effect = lambda *args: order.append("picker") or shown
     await modal.on_submit(interaction)
+    assert order == ["defer", "picker"], "answered before the database is read"
     assert cog.picker.await_args.args[1:] == ("place", "gpt", "Pick.")
-    assert interaction.response.edit_message.await_args.kwargs["view"] is shown
+    assert interaction.edit_original_response.await_args.kwargs["view"] is shown

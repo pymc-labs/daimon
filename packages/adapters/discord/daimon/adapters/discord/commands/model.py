@@ -300,12 +300,13 @@ class _ModelPicker(discord.ui.View):
 
     async def _searched(self, interaction: BotInteraction, query: str) -> None:
         """Show the first matches of `query` in the model menu."""
+        # Deferred first: the picker reads the database, past Discord's 3-second limit.
+        await interaction.response.defer()
         view = await self._cog.picker(interaction, self._place, query, self._text)
         if view is None:
-            await interaction.response.defer()
             return
         note = f'No model matches "{query}".' if view.none_matched else ""
-        await interaction.response.edit_message(
+        await interaction.edit_original_response(
             content=f"{self._text}\n{note}".strip(),
             view=view,
             allowed_mentions=discord.AllowedMentions.none(),
