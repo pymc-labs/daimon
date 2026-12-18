@@ -15,6 +15,7 @@ from daimon_harness.pool_runtime import (
     Instance,
     Limits,
     PoolRuntimeError,
+    own_container,
 )
 
 KEY = "sh-" + "ab12" * 10
@@ -158,7 +159,11 @@ async def test_list_returns_only_this_projects_labelled_containers() -> None:
         return httpx.Response(
             200,
             json=[
-                {"State": "running", "Labels": {"daimon.pool.key": KEY, "daimon.pool.nonce": "a1"}},
+                {
+                    "State": "running",
+                    "ImageID": "sha256:image",
+                    "Labels": {"daimon.pool.key": KEY, "daimon.pool.nonce": "a1"},
+                },
                 {
                     "State": "exited",
                     "Labels": {"daimon.pool.key": OTHER, "daimon.pool.nonce": "b2"},
@@ -168,7 +173,7 @@ async def test_list_returns_only_this_projects_labelled_containers() -> None:
         )
 
     found = await runtime(handler).list()
-    assert found == [Instance(KEY, "a1", True), Instance(OTHER, "b2", False)]
+    assert found == [Instance(KEY, "a1", True, "sha256:image"), Instance(OTHER, "b2", False)]
     assert json.loads(seen[0]["filters"]) == {"label": ["daimon.pool=stack"]}
     assert seen[0]["all"] == "1"
 
@@ -240,11 +245,21 @@ async def test_fake_runtime_lifecycle_runs_the_launcher_and_keeps_volumes() -> N
     await fake.start(KEY, "n0nce", {"X": "1"}, LIMITS)
     with pytest.raises(PoolRuntimeError):
         await fake.start(KEY, "n0nce", {"X": "1"}, LIMITS)
-    assert await fake.list() == [Instance(KEY, "n0nce", True)]
+    assert await fake.list() == [Instance(KEY, "n0nce", True, "sha256:fake")]
     await fake.crash(KEY)
-    assert await fake.list() == [Instance(KEY, "n0nce", False)]
+    assert await fake.list() == [Instance(KEY, "n0nce", False, "sha256:fake")]
     await fake.remove(KEY)
     await fake.remove(KEY)
     assert (await fake.list(), await fake.volumes(), log) == ([], [KEY], ["up 1", "down", "down"])
     await fake.drop_volume(KEY)
     assert await fake.volumes() == []
+
+
+def test_the_managers_own_container_is_found_by_its_hostname_file() -> None:
+    container = "ab" * 32
+    mountinfo = (
+        "612 590 0:52 / / rw,relatime - overlay overlay rw\n"
+        f"620 612 8:1 /var/lib/docker/containers/{container}/hostname /etc/hostname rw - ext4\n"
+    )
+    assert own_container(mountinfo, "custom-name") == container
+    assert own_container("612 590 0:52 / / rw - overlay overlay rw\n", "box") == "box"

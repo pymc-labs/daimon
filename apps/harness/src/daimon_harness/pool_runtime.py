@@ -74,6 +74,7 @@ class Instance:
     key: str
     nonce: str
     running: bool
+    image: str = ""  # the image id it runs
 
 
 @dataclass(frozen=True)
@@ -113,6 +114,13 @@ class Runtime(Protocol):
         ...
 
 
+def own_container(mountinfo: str, hostname: str) -> str:
+    """The manager's own container id, from the hostname file Docker mounts into it; its
+    hostname when that is not found (a `hostname:` setting changes only the hostname)."""
+    found = re.search(r"/containers/([0-9a-f]{64})/hostname ", mountinfo)
+    return found.group(1) if found else hostname
+
+
 def check_key(key: str) -> str:
     if not _KEY.fullmatch(key):
         raise PoolRuntimeError("a conversation key is 'sh-' and 40 hex characters")
@@ -132,6 +140,7 @@ class _Labelled(BaseModel):
 
 class _Listed(_Labelled):
     state: str = Field(alias="State")
+    image_id: str = Field(default="", alias="ImageID")
 
 
 class _Volume(_Labelled):
@@ -208,7 +217,7 @@ def _api_version(text: str) -> tuple[int, ...]:
 
 
 class DockerRuntime:
-    """Engine API 1.45 or newer. `hostname` names the manager's own container (its hostname)."""
+    """Engine API 1.45 or newer. `hostname` names the manager's own container (`own_container`)."""
 
     def __init__(self, client: httpx.AsyncClient, *, hostname: str) -> None:
         self.client = client
@@ -346,10 +355,9 @@ class DockerRuntime:
         for item in TypeAdapter(list[_Listed]).validate_python(reply.json()):
             labels = item.labels or {}
             if KEY_LABEL in labels:
+                nonce = labels.get(NONCE_LABEL, "")
                 found.append(
-                    Instance(
-                        labels[KEY_LABEL], labels.get(NONCE_LABEL, ""), item.state == "running"
-                    )
+                    Instance(labels[KEY_LABEL], nonce, item.state == "running", item.image_id)
                 )
         return found
 
@@ -405,6 +413,7 @@ class _Fake:
     limits: Limits
     running: bool
     stop: Callable[[], Awaitable[None]]
+    image: str
 
 
 @dataclass
@@ -429,11 +438,11 @@ class FakeRuntime:
         if key in self.containers:
             raise PoolRuntimeError(f"a container for {key} already exists")
         stop = await self.launcher(key, env)
-        self.containers[key] = _Fake(nonce, dict(env), limits, True, stop)
+        self.containers[key] = _Fake(nonce, dict(env), limits, True, stop, self.info.image)
         self.volume_keys.add(key)
 
     async def list(self) -> Instances:
-        return [Instance(key, c.nonce, c.running) for key, c in self.containers.items()]
+        return [Instance(key, c.nonce, c.running, c.image) for key, c in self.containers.items()]
 
     async def remove(self, key: str) -> None:
         if (gone := self.containers.pop(check_key(key), None)) is not None:

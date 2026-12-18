@@ -219,7 +219,9 @@ The pool adds these limits:
   write a file over 256 MiB.
 - **Restarts.** Stopping the manager removes every container and ends running
   replies with the reason `restart`. Conversations resume on the next message.
-  Approvals that wait survive a restart.
+  Approvals that wait survive a restart. After a crash, the manager keeps the
+  containers still running on its own image. A second manager in the same
+  Compose project refuses to start.
 - **Backups.** Conversation volumes, `harness_data` and `harness_checkpoints`
   are Docker volumes outside the Postgres backup. Checkpoints restore a
   conversation only when its volume is gone.

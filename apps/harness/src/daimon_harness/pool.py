@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import fcntl
 import hmac
 import json
 import logging
@@ -82,6 +83,7 @@ from .pool_runtime import (
     Runtime,
     check_key,
     docker_client_from_env,
+    own_container,
 )
 from .providers import Provider, ProviderRegistry, UnknownModelError, load_registry
 from .relay import (
@@ -597,9 +599,11 @@ class Pool:
                     await self.drop(conversation)
 
     async def adopt(self) -> None:
-        """After a manager restart: keep running containers, remove the rest."""
+        """After a manager restart: keep running containers of the manager's own image, remove
+        the rest, so an upgrade replaces every container."""
+        image = (await self.runtime.self_info()).image
         for instance in await self.runtime.list():
-            if instance.running and instance.nonce:
+            if instance.running and instance.nonce and instance.image == image:
                 self.connect(self.conversation(instance.key), instance.nonce)
                 continue
             try:
@@ -911,6 +915,8 @@ def create_pool_apps(
     host.add_api_route(
         "/v0/complete/{request_id}", complete_state, methods=["GET"], dependencies=secured
     )
+    # Each starts the container, reads too: events, outputs and cancels need the journal in
+    # its volume, and Daimon reads a stopped reply's late usage from those events.
     for path, method in (
         ("/v0/turns", "POST"),
         ("/v0/turns/{turn_id}/actions", "POST"),
@@ -947,6 +953,17 @@ def socket_groups(docker_socket: Path | None) -> list[int]:
     return [gid]
 
 
+def claim_run_root(run_root: Path) -> None:
+    """Hold `run_root`'s lock for the manager's life: a second manager on the same volume, so
+    in the same Compose project, would remove this one's containers and volumes."""
+    descriptor = os.open(run_root / "manager.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(descriptor)
+        raise RuntimeError("another pool manager runs in this Compose project") from None
+
+
 def become_service(config: PoolConfig, home: Path, docker_socket: Path | None) -> bytes:
     """Root's part of start-up, then the drop. Makes the manager's directories (service UID,
     0700), loads the pool secret, and switches to the service UID with the Docker socket's group
@@ -960,6 +977,7 @@ def become_service(config: PoolConfig, home: Path, docker_socket: Path | None) -
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chown(directory, SERVICE_UID, SERVICE_UID)
         directory.chmod(0o700)
+    claim_run_root(config.run_root)
     os.setgroups(groups)
     os.setresgid(SERVICE_UID, SERVICE_UID, SERVICE_UID)
     os.setresuid(SERVICE_UID, SERVICE_UID, SERVICE_UID)
@@ -1053,7 +1071,9 @@ def main() -> None:
     version = environ.get("HARNESS_VERSION", "development")
     listen = listen_options(environ.get("HARNESS_LISTEN") or DEFAULT_LISTEN)
     docker = urlsplit(environ.get("DOCKER_HOST", "unix:///var/run/docker.sock"))
-    runtime = DockerRuntime(docker_client_from_env(environ), hostname=socket.gethostname())
+    mountinfo = Path("/proc/self/mountinfo").read_text()
+    own = own_container(mountinfo, socket.gethostname())
+    runtime = DockerRuntime(docker_client_from_env(environ), hostname=own)
     secret = become_service(config, HOME, Path(docker.path) if docker.scheme == "unix" else None)
     protect_process()
     catalog = Catalog(

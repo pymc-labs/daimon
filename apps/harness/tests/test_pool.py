@@ -34,6 +34,7 @@ from daimon_harness.pool import (
     Pool,
     PoolConfig,
     _every,
+    claim_run_root,
     container_env,
     create_pool_apps,
     passed_environment,
@@ -985,6 +986,23 @@ async def test_a_restarted_manager_adopts_running_containers(setup: Setup) -> No
     assert setup.containers.started == [key(1), key(2)], "adopted, not restarted"
     setup.pool.conversations.clear()
     await successor.stop()
+
+
+async def test_an_upgraded_manager_replaces_containers_of_another_image(setup: Setup) -> None:
+    await setup.client.get(events(1))
+    setup.runtime.info = replace(setup.runtime.info, image="sha256:upgraded")
+    successor = make_pool(setup.root, setup.runtime, setup.clock, setup.upstream)
+    await successor.adopt()
+    assert setup.runtime.containers == {}, "the old image is not adopted"
+    setup.pool.conversations.clear()
+    await successor.catalog.close()
+    await successor.upstream.aclose()
+
+
+def test_a_second_manager_on_the_same_run_volume_is_refused(root: Path) -> None:
+    claim_run_root(root / "run")
+    with pytest.raises(RuntimeError, match="another pool manager"):
+        claim_run_root(root / "run")
 
 
 async def test_a_failed_removal_blocks_neither_the_next_start_nor_a_restart(
