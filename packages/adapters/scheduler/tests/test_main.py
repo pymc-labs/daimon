@@ -14,7 +14,7 @@ import os
 import types
 import unittest.mock
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, MutableMapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -5134,7 +5134,14 @@ async def test_a_routine_aimed_at_a_channel_the_bot_cannot_reach_waits_quietly(
 @pytest.mark.usefixtures("db_clean")
 @pytest.mark.parametrize("once", [True, False], ids=["once", "continuous"])
 @pytest.mark.parametrize(
-    "failure", ["available", "first-busy", "candidate-refused", "discovery-refused"]
+    "failure",
+    [
+        "available",
+        "first-busy",
+        "candidate-refused",
+        "discovery-refused",
+        "discovery-refused-twice",
+    ],
 )
 async def test_pending_expires_without_waiter(
     db_committing_engine: AsyncEngine,
@@ -5150,7 +5157,11 @@ async def test_pending_expires_without_waiter(
 
     settings = _make_test_settings(monkeypatch)
     monkeypatch.setattr(scheduler, "load_settings", lambda: settings)
-    monkeypatch.setattr(scheduler, "configure_logging", lambda _level: None)
+
+    def configure_logging(_level: str) -> None:
+        pass
+
+    monkeypatch.setattr(scheduler, "configure_logging", configure_logging)
     monkeypatch.setenv("DAIMON_SCHEDULER__ADVISORY_LOCK_KEY", str(uuid.uuid4().int >> 65))
     monkeypatch.setenv("DAIMON_SCHEDULER__HEALTH_PORT", "0")
     now = datetime(2026, 1, 15, 0, 1, tzinfo=UTC)
@@ -5159,19 +5170,19 @@ async def test_pending_expires_without_waiter(
     sm = async_sessionmaker(engine, expire_on_commit=False)
 
     reject_checkout = None
-    refused = False
+    refusals = 0
+    discovery_skips = {"discovery-refused": 1, "discovery-refused-twice": 2}.get(failure, 0)
+    expected_refusals = 1 if failure == "candidate-refused" else discovery_skips
 
-    def checkout(_connection, _record, _proxy):
-        nonlocal refused
-        if asyncio.current_task() is reject_checkout and not refused:
-            refused = True
-            if failure == "discovery-refused":
-                raise OSError("sample database connection refused")
+    def checkout(_connection: object, _record: object, _proxy: object) -> None:
+        nonlocal refusals
+        if asyncio.current_task() is reject_checkout and refusals < expected_refusals:
+            refusals += 1
             raise ConnectionRefusedError("sample database connection refused")
 
     async def clock(session: AsyncSession) -> datetime:
         nonlocal reject_checkout
-        if failure == "discovery-refused":
+        if discovery_skips:
             reject_checkout = asyncio.current_task()
         if failure == "candidate-refused":
             # Discovery already owns a connection when the next checkout is refused.
@@ -5287,9 +5298,11 @@ async def test_pending_expires_without_waiter(
     monkeypatch.setenv("DAIMON_SCHEDULER__TICK_INTERVAL_S", "0.01")
     monkeypatch.setattr(scheduler, "_TICK_LOG_INTERVAL_S", 0.0)
     housekeeping_passes = 0
-    expected_passes = 2 if failure == "candidate-refused" else 1
+    expected_passes = 2 if failure in {"candidate-refused", "discovery-refused-twice"} else 1
 
-    def stop_after_housekeeping(_logger, _method, event):
+    def stop_after_housekeeping(
+        _logger: object, _method: str, event: MutableMapping[str, object]
+    ) -> MutableMapping[str, object]:
         nonlocal housekeeping_passes
         if not once and event.get("event") == "scheduler.housekeeping_completed":
             housekeeping_passes += 1
@@ -5312,7 +5325,7 @@ async def test_pending_expires_without_waiter(
     finally:
         event.remove(engine.sync_engine, "checkout", checkout)
     assert housekeeping_passes == (0 if once else expected_passes)
-    assert refused is failure.endswith("-refused")
+    assert refusals == expected_refusals
     assert transport_calls == []
     async with sm() as session:
         rows = (
@@ -5324,22 +5337,31 @@ async def test_pending_expires_without_waiter(
         """)
             )
         ).all()
-    assert rows == [
-        ("abandoned", "unconfirmed", now, now, {"reason": "abandoned"}),
-        ("expired", "expired", now, None, None),
-        ("first-busy", "pending", None, None, None)
-        if failure == "first-busy" or (once and failure == "candidate-refused")
-        else ("first-busy", "expired", now, None, None),
-        ("live", "claimed", None, None, None),
-        ("peer", "retired", now, None, None),
-    ]
+    if once and failure == "discovery-refused-twice":
+        assert rows == [
+            ("abandoned", "claimed", None, None, None),
+            ("expired", "pending", None, None, None),
+            ("first-busy", "pending", None, None, None),
+            ("live", "claimed", None, None, None),
+            ("peer", "approved", None, None, None),
+        ]
+    else:
+        assert rows == [
+            ("abandoned", "unconfirmed", now, now, {"reason": "abandoned"}),
+            ("expired", "expired", now, None, None),
+            ("first-busy", "pending", None, None, None)
+            if failure == "first-busy" or (once and failure == "candidate-refused")
+            else ("first-busy", "expired", now, None, None),
+            ("live", "claimed", None, None, None),
+            ("peer", "retired", now, None, None),
+        ]
     assert rc == (1 if once and failure != "available" else 0)
     reports = [
         entry.get("skipped")
         for entry in logs
         if entry.get("event") == "scheduler.write_proof_sweep_incomplete"
     ]
-    assert reports == ([] if failure == "available" else [1])
+    assert reports == ([] if failure == "available" else [discovery_skips or 1])
     skipped_tenants = [
         entry.get("tenant_id")
         for entry in logs
@@ -5348,6 +5370,7 @@ async def test_pending_expires_without_waiter(
     assert skipped_tenants == (
         [str(first.tenant_id)] if failure in {"first-busy", "candidate-refused"} else []
     )
-    assert sum(entry.get("event") == "write_proofs.sweep_discovery_skipped" for entry in logs) == (
-        1 if failure == "discovery-refused" else 0
+    assert (
+        sum(entry.get("event") == "write_proofs.sweep_discovery_skipped" for entry in logs)
+        == discovery_skips
     )

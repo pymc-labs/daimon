@@ -313,18 +313,25 @@ async def test_scheduler_step_does_not_hide_other_errors(error: Exception) -> No
         await broken()
 
 
-async def test_proof_sweep_propagates_programming_errors(
-    db_session_factory: async_sessionmaker[AsyncSession],
+@pytest.mark.parametrize(
+    "error",
+    [
+        ProgrammingError("SELECT", None, Exception("sample database bug")),
+        PermissionError("sample database bug"),
+        FileNotFoundError("sample database bug"),
+        OSError("sample database bug"),
+    ],
+    ids=["sql-programming", "permission", "missing-file", "unclassified-os-error"],
+)
+async def test_proof_sweep_propagates_discovery_errors(
+    db_session_factory: async_sessionmaker[AsyncSession], error: Exception
 ) -> None:
     with (
-        patch.object(
-            scheduler_main,
-            "database_clock",
-            AsyncMock(side_effect=ProgrammingError("SELECT", None, Exception("bug"))),
-        ),
-        pytest.raises(ProgrammingError, match="bug"),
+        patch.object(scheduler_main, "database_clock", AsyncMock(side_effect=error)),
+        pytest.raises(type(error), match="sample database bug") as raised,
     ):
         await _sweep_write_proofs(db_session_factory)
+    assert raised.value is error
 
 
 @pytest.mark.parametrize("step", ["tokens", "mapped", "mcp", "close"])

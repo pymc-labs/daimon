@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import re
+import socket
 from typing import Final
 
 _SQLSTATE: Final = re.compile(r"^[0-9A-Z]{5}$")
@@ -48,5 +50,13 @@ def database_failure_passes(error: BaseException, *, during_database_io: bool = 
     return (
         isinstance(error, (OperationalError, PoolTimeoutError))
         or (isinstance(error, DBAPIError) and error.connection_invalidated)
-        or (during_database_io and isinstance(error, OSError))
+        or (
+            during_database_io
+            and isinstance(error, OSError)
+            and (
+                isinstance(error, (ConnectionError, TimeoutError))
+                or error.errno in {errno.ENETDOWN, errno.ENETUNREACH, errno.EHOSTUNREACH}
+                or (isinstance(error, socket.gaierror) and error.errno == socket.EAI_AGAIN)
+            )
+        )
     )

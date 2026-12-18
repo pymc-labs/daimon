@@ -21,7 +21,7 @@ from daimon.core.stores.tenants import get_tenant
 from daimon.testing.factories import make_platform_principal
 from sqlalchemy import event as sql_event
 from sqlalchemy import select, text, update
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from .write_proof_support import LIVE, Case, at, compare, only, press, settlement
@@ -700,6 +700,30 @@ async def test_claim_commit_ack_lost(case: Case) -> None:
     assert after.status == "unconfirmed" and after.receipt is not None
     assert after.receipt.reason == "abandoned"
     assert after.finished_at == after.unconfirmed_at == at(33)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ProgrammingError("SELECT", None, Exception("sample database bug")),
+        PermissionError("sample database bug"),
+        FileNotFoundError("sample database bug"),
+        OSError("sample database bug"),
+    ],
+    ids=["sql-programming", "permission", "missing-file", "unclassified-os-error"],
+)
+async def test_sweep_propagates_candidate_errors(case: Case, error: Exception) -> None:
+    pending = await case.issue_row()
+
+    async def clock(session: AsyncSession) -> datetime:
+        if session.in_transaction():
+            raise error
+        return at(20)
+
+    with pytest.raises(type(error), match="sample database bug") as raised:
+        await proofs.sweep(case.factory, clock=clock)
+    assert raised.value is error
+    assert await case.rows() == {pending.id: pending}
 
 
 async def test_sweep_waits_for_tenant_before_locking_a_claim(case: Case) -> None:
