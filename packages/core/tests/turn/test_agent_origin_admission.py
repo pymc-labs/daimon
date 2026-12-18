@@ -285,3 +285,40 @@ async def test_an_agent_on_a_provider_the_allowlist_removed_names_that_provider(
         await host.admit("new-thread")
     assert (refused.value.cause, refused.value.provider) == ("provider_not_allowed", "openai")
     assert host.wire.requests == [] and host.created == []
+
+
+@pytest.mark.parametrize("initial_backend", [None], indirect=True)
+@pytest.mark.parametrize("reuse", [True, False])
+async def test_the_pin_continues_only_what_its_turn_continues(selector_host, reuse):
+    """The pin reads the conversation its turn's preparation will (a Slack DM starts anew)."""
+    host = selector_host
+    service, agent, actor = preference_for(host)
+    await service.set_backend(agent, "openai", 0, actor)
+    pinned = []
+
+    async def proof(request):
+        pinned.append(request.reuse_existing)
+        raise RuntimeError("stop at the pin")
+
+    existing = next(iter(host.deps.turn_runtimes.values()))
+    deps = replace(
+        host.deps,
+        agent_backends=True,
+        turn_runtimes={
+            "openai.persistent_workspace": replace(existing, read_agent_counterpart=proof)
+        },
+    )
+    with pytest.raises(AdmissionDenied):
+        await admit_impl(
+            deps,
+            origin="chat",
+            tenant_id=TENANT,
+            requester_org=RequesterOrg.HOST,
+            platform="slack",
+            external_user_id="caller",
+            channel_id="channel",
+            thread_id="new",
+            now=datetime.now(UTC),
+            reuse_existing=reuse,
+        )
+    assert pinned == [reuse]

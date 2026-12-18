@@ -693,14 +693,20 @@ async def counterpart_pin(
     thread_id: str,
     now: datetime,
     source: BackendAgent | None = None,
+    reuse_existing: bool = True,
 ) -> AgentRevision | None:
     """The native counterpart `admission`'s prepared target verifies to now: the pin its
     turn's preparation must read back (`read_counterpart`). A caller that changes the
     target after admission (a workflow step's tools, model, skills, hold or built-ins)
-    pins again with this, so the turn runs what was verified; any earlier pin is read anew."""
+    pins again with this, so the turn runs what was verified; any earlier pin is read anew.
+    `thread_id` and `reuse_existing` are the turn's own, so both read what it continues."""
     from daimon.core.session_compat import DEFAULT_MA_CAPABILITIES
     from daimon.core.turn.ceiling import turn_deadline
-    from daimon.core.turn.prepare import ProviderPreparationRequest, admitted_session_scope
+    from daimon.core.turn.prepare import (
+        ProviderPreparationRequest,
+        admitted_session_scope,
+        with_recorded,
+    )
     from daimon.core.turn.runtime_manifest import read_preparation_counterpart
     from daimon.core.turn.runtimes import scope_channel_runtimes
 
@@ -714,7 +720,7 @@ async def counterpart_pin(
         external_user_id=external_user_id,
         thread_id=thread_id,
         session_account_id=admission.account_id,
-        reuse_existing=True,
+        reuse_existing=reuse_existing,
         capabilities=DEFAULT_MA_CAPABILITIES,
         transfer=None,
         deadline=turn_deadline(now=now),
@@ -722,6 +728,7 @@ async def counterpart_pin(
         source=source,
     )
     request, _ = scope_channel_runtimes(request)
+    request = await with_recorded(request)
     return (await read_preparation_counterpart(request)).counterpart
 
 
@@ -857,10 +864,12 @@ async def admit(
     helper: HelperCall | None = None,
     public_thread: bool = False,
     on_facts_wait: Callable[[], Awaitable[None]] | None = None,
+    reuse_existing: bool = True,
 ) -> Admission:
     """Admit a turn, or raise the typed reason it is refused.
 
     `on_facts_wait` is awaited once, only when admission starts to wait for room facts.
+    `reuse_existing` is the turn's preparation's (`bind_session`), which its pin reads alike.
 
     `requester_org` is the platform's word on which organisation the requester
     belongs to; every caller states it. `requester_home_id` names the home
@@ -914,6 +923,7 @@ async def admit(
                 helper=helper,
                 public_thread=public_thread,
                 on_facts_wait=on_facts_wait,
+                reuse_existing=reuse_existing,
             )
     except BaseException as exc:
         observation.finish(error=exc)
@@ -975,7 +985,12 @@ async def admit(
 
 
 async def admit_helper(
-    deps: TurnDeps, request: AdmitRequest, helper: HelperCall, *, now: datetime
+    deps: TurnDeps,
+    request: AdmitRequest,
+    helper: HelperCall,
+    *,
+    now: datetime,
+    reuse_existing: bool = True,
 ) -> Admission:
     """Admit a helper's turn for the person whose turn asked it, as if they asked it.
 
@@ -1008,6 +1023,7 @@ async def admit_helper(
         principal_platform=request.principal_platform,
         public_thread=request.public_thread,
         helper=replace(helper, relay_scoped=request.relay_scoped, person=request.person),
+        reuse_existing=reuse_existing,
     )
 
 
@@ -1056,6 +1072,7 @@ async def admit_impl(
     helper: HelperCall | None = None,
     public_thread: bool = False,
     on_facts_wait: Callable[[], Awaitable[None]] | None = None,
+    reuse_existing: bool = True,
 ) -> Admission:
     """Run the full pre-turn gate sequence; raise instead of returning bool.
 
@@ -1098,6 +1115,7 @@ async def admit_impl(
         helper=helper,
         public_thread=public_thread,
         on_facts_wait=on_facts_wait,
+        reuse_existing=reuse_existing,
     )
     followed: list[Slot] = []
     try:
@@ -1142,6 +1160,7 @@ async def _admit_gates(
     helper: HelperCall | None = None,
     public_thread: bool = False,
     on_facts_wait: Callable[[], Awaitable[None]] | None = None,
+    reuse_existing: bool = True,
     followed: list[Slot] | None = None,
     follow_switch: bool = True,
 ) -> Admission:
@@ -1949,6 +1968,7 @@ async def _admit_gates(
                 thread_id=slot_thread_id or channel_id,
                 now=now,
                 source=source_agent,
+                reuse_existing=reuse_existing,
             )
         except AdmissionDenied as error:
             if error.reason == "backend_unsupported":
