@@ -3,7 +3,8 @@
 Platform skills, agent skills and channel skills are switches of a place, as they are for a Claude
 agent. A self-hosted reply leaves out each group whose switch is Off. Anthropic's built-in Word,
 PowerPoint, Excel and PDF skills reach it as Daimon's open copies, from the local seeded files,
-with no key and no notice. No database.
+with no key and no notice. No database: `test_selfhosted_e2e.py` proves a switch changes the
+skills of a real reply.
 """
 
 from __future__ import annotations
@@ -17,7 +18,6 @@ from daimon.core.features.registry import FEATURES
 from daimon.core.features.session_identity import DEFAULT_IDENTITY, SessionIdentity
 from daimon.core.skills.ingest import bundle_from_files
 from daimon.core.stores.domain import ChannelSkillRow
-from daimon.core.turn import selfhosted_deployment
 from daimon.core.turn.selfhosted_tools import (
     TurnTools,
     build_turn_tools,
@@ -68,10 +68,6 @@ def reply_skills(identity: SessionIdentity) -> TurnTools:
 def test_the_platform_skills_switch_can_be_set_on_a_self_hosted_agent() -> None:
     spec = FEATURES["platform_skills"]
     assert spec.tiers_on(LOOP.provider) == spec.tiers
-
-
-def test_the_self_hosted_plan_applies_the_switches() -> None:
-    assert "switched_skills(" in Path(selfhosted_deployment.__file__).read_text()
 
 
 def test_office_skills_are_the_open_copies_with_no_notice() -> None:

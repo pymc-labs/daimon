@@ -76,7 +76,8 @@ from mux.testing.fake_model_server.runner import serve_app
 from pydantic import JsonValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-FAKE_PI = Path(__file__).resolve().parents[2] / "apps" / "harness" / "tests" / "fake_pi.py"
+ROOT = Path(__file__).resolve().parents[2]
+FAKE_PI = ROOT / "apps" / "harness" / "tests" / "fake_pi.py"
 MODEL = "openrouter/m"
 """The model Daimon admits: model `m` of the harness's gateway preset, at the fake gateway."""
 INPUT_USD, OUTPUT_USD = Decimal(2), Decimal(10)
@@ -202,9 +203,10 @@ class E2E:
         confirm: ConfirmationHook | None = None,
         cancel: asyncio.Event | None = None,
         files: Sequence[WorkspaceFile] = (),
+        thread: str = THREAD,
     ) -> Reply:
-        """The person's message through admission, the session and the turn; its reply.
-        `confirm` decides approvals; `files` go into the workspace."""
+        """The person's message in `thread` through admission, the session and the turn; its
+        reply. `confirm` decides approvals; `files` go into the workspace."""
         admitted = await admit(
             self.deps,
             origin="chat",
@@ -213,7 +215,7 @@ class E2E:
             platform=PLATFORM,
             external_user_id=PERSON,
             channel_id=CHANNEL,
-            thread_id=THREAD,
+            thread_id=thread,
             now=datetime.now(UTC),
         )
         prepared = await bind_session_impl(
@@ -222,7 +224,7 @@ class E2E:
             tenant_id=self.tenant_id,
             platform=PLATFORM,
             external_user_id=PERSON,
-            thread_id=THREAD,
+            thread_id=thread,
             session_account_id=self.account_id,
             reuse_existing=True,
         )
@@ -233,7 +235,7 @@ class E2E:
             prepared,
             tenant_id=self.tenant_id,
             platform=PLATFORM,
-            thread_id=THREAD,
+            thread_id=thread,
             external_user_id=PERSON,
             user_message=text,
             lifecycle=lifecycle,
@@ -383,6 +385,7 @@ async def selfhosted_e2e(
         public_url=str(mcp.public_url),
         mcp=mcp,
         markup=MARKUP,
+        defaults_root=ROOT / "defaults",
         state_store=PostgresStateStore(sm),
         turn_runtimes={},
         turn_runtime_factory=build_channel_runtime,
