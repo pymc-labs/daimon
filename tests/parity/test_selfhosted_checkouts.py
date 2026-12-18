@@ -21,13 +21,13 @@ import httpx
 import pytest
 import structlog
 from daimon.core import github_app_session
-from daimon.core._models import Account, AgentGitHubGrant, Tenant, TenantGitHubRepo
 from daimon.core.config import GithubAppSettings
 from daimon.core.github_app_session import prepare_app_access
 from daimon.core.github_requester_access import PermissionCache
 from daimon.core.github_turn_router import close_turn_router, open_turn_checkout
-from daimon.core.stores import github_app_installations
+from daimon.core.stores import github_access, github_app_installations
 from daimon.testing.crypto import make_fernet
+from daimon.testing.factories import make_account, make_tenant, make_tenant_github_repo
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -58,24 +58,16 @@ async def _seed(
     agent_id: uuid.UUID,
     repos: tuple[tuple[int, int, str, bool], ...],
 ) -> uuid.UUID:
-    account_id = uuid.uuid4()
     async with sessions.begin() as session:
-        session.add(Tenant(id=tenant_id, platform="discord", external_id=str(tenant_id)))
-        await session.flush()
-        session.add(Account(id=account_id, tenant_id=tenant_id))
+        tenant = await make_tenant(session, id=tenant_id, workspace_id=str(tenant_id))
+        account = await make_account(session, tenant=tenant)
         for installation_id, repo_id, name, _ in repos:
-            session.add(
-                TenantGitHubRepo(
-                    tenant_id=tenant_id,
-                    repo_id=repo_id,
-                    owner_id=installation_id,
-                    installation_id=installation_id,
-                    repo_full_name=name,
-                    max_access="write",
-                    authorized_by_github_user_id=2,
-                    status="active",
-                    version=1,
-                )
+            await make_tenant_github_repo(
+                session,
+                tenant_id=tenant_id,
+                repo_id=repo_id,
+                full_name=name,
+                installation_id=installation_id,
             )
             await github_app_installations.upsert_github_app(
                 session,
@@ -86,21 +78,18 @@ async def _seed(
                 repository_selection="selected",
                 suspended_at=None,
             )
-        await session.flush()
         for _, repo_id, _, working in repos:
-            session.add(
-                AgentGitHubGrant(
-                    tenant_id=tenant_id,
-                    agent_id=agent_id,
-                    repo_id=repo_id,
-                    baseline_access="write",
-                    ceiling_access="write",
-                    mount_path=None,
-                    is_working_repo=working,
-                    granted_by_account_id=None,
-                )
+            await github_access.stage_grant(
+                session,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                repo_id=repo_id,
+                baseline_access="write",
+                ceiling_access="write",
+                granted_by_account_id=None,
+                is_working_repo=working,
             )
-    return account_id
+    return account.id
 
 
 async def test_a_reply_checks_out_the_working_repo_as_a_claude_session_mounts_it(

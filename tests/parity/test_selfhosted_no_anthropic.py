@@ -399,11 +399,14 @@ async def _selfhosted_tenant(
     from datetime import UTC, datetime
 
     from daimon.core import selfhosted_models
-    from daimon.core._models import SelfHostedEnvironmentRecord
     from daimon.core.access_policy import TenantAccessPolicy
+    from daimon.core.defaults.owned import owned_scope
     from daimon.core.stores import selfhosted_catalog, tenant_ledger
     from daimon.core.stores.access_policy import set_access_policy
     from daimon.core.stores.domain import SelfHostedSetupRow
+    from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
+    from mux.contracts.extensions import ExtensionConfig
+    from mux.contracts.resources import EnvironmentSpec
     from mux.drivers.selfhosted.wire import ModelEntry
 
     tenant = await make_tenant(session)
@@ -411,24 +414,22 @@ async def _selfhosted_tenant(
         await tenant_ledger.insert_entry(
             session, tenant_id=tenant.id, delta_usd=Decimal(10), reason="trial", idempotency_key="t"
         )
-    environment_id = f"sh_env_{tenant.id.hex[:8]}"
+    await session.commit()
     native = {"harness_url": "https://harness.example/", "auth_ref": TOKEN_VAR}
-    session.add(
-        SelfHostedEnvironmentRecord(
-            id=environment_id,
-            tenant_id=tenant.id,
+    environment = await SelfHostedEnvironments(
+        async_sessionmaker(bind=session.bind, expire_on_commit=False)
+    ).create(
+        owned_scope(tenant.id, None),
+        EnvironmentSpec(
             name="default",
-            spec={
-                "name": "default",
-                "execution": "self_hosted",
-                "native_config": {
-                    "namespace": "selfhosted.environment",
-                    "version": 1,
-                    "value": native,
-                },
-            },
-        )
+            execution="self_hosted",
+            native_config=ExtensionConfig(
+                namespace="selfhosted.environment", version=1, value=native
+            ),
+        ),
+        key="test-environment",
     )
+    environment_id = environment.ref.id
     await set_access_policy(
         session,
         tenant_id=tenant.id,
@@ -468,16 +469,11 @@ async def _selfhosted_tenant(
 
 
 async def _billed(sm: async_sessionmaker[AsyncSession], tenant_id: Any) -> list[Any]:
-    from daimon.core._models import UsageEvent
-    from sqlalchemy import select
+    from daimon.core.stores import usage_events
 
     async with sm() as session:
-        rows = await session.execute(
-            select(UsageEvent.model, UsageEvent.settled_usd).where(
-                UsageEvent.tenant_id == tenant_id
-            )
-        )
-    return list(rows.tuples())
+        rows = await usage_events.list_for_tenant(session, tenant_id=tenant_id)
+    return [(row.model, row.settled_usd) for row in rows]
 
 
 MODES = ["served", "no_complete", "down"]
