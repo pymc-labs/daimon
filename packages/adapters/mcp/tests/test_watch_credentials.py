@@ -15,7 +15,7 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -305,6 +305,7 @@ async def test_the_form_is_posted_only_for_a_server_listed_with_owner_keys(
         == "sentinel"
     )
     sent = posted.await_args.kwargs
+    assert sent["watch_server"] == "fixture-bridge"
     assert sent["kind"] == "watch_credential" and sent["mcp_server_url"] == BRIDGE
     assert sent["changes_agent"] is False and sent["requested_work"] is None
     monkeypatch.setenv(
@@ -334,13 +335,13 @@ async def test_a_historical_attachment_under_a_door_name_posts_no_watch_key(
         database=DatabaseSettings(url="postgresql+asyncpg://x/y"),
         mcp_identity=McpIdentitySettings(servers=[door]),
     )
-    posted = AsyncMock(return_value="sentinel")
-    monkeypatch.setattr("daimon.adapters.mcp.tools.credential_requests._mint_and_post", posted)
+    mint = Mock(side_effect=AssertionError("a reserved watch name must not mint a form"))
+    monkeypatch.setattr("daimon.adapters.mcp.tools.credential_requests.mint_request_token", mint)
     with pytest.raises(ToolError, match="isn’t ready yet"):
         await _request_watch_credential_impl(
             fx.runtime, fx.auth, server="fixture-bridge", origin_context_id=fx.origin
         )
-    assert posted.await_count == 0
+    mint.assert_not_called()
 
 
 async def _make_helper_turn(fx: SimpleNamespace) -> None:

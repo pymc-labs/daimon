@@ -52,6 +52,7 @@ from daimon.core.defaults.metadata import (
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.posted_controls import REPLACED_HEADLINE
 from daimon.core.scope import DeploymentDefault
+from daimon.core.stores import agent_owners
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.agent_files import put_agent_file
 from daimon.core.stores.credential_requests import peek_credential_request
@@ -2435,11 +2436,7 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
     await db_session.commit()
     # Account-stamped: an agent with no account counts as a system agent.
     auth = _auth_identity(tenant_id=tenant.id, is_admin=is_admin)
-    owner = (
-        auth.account_id
-        if tool in ("mcp_token", "mcp_oauth") and origin_channel == _CLIENTB_CHANNEL
-        else uuid.uuid4()
-    )
+    owner = uuid.uuid4()
     client = _ma_client_with_agents(
         [
             _ma_agent(
@@ -2486,23 +2483,6 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
         "channel_id": "222",
     }
 
-    if tool in ("mcp_token", "mcp_oauth") and not is_admin and origin_channel == _CLIENTB_CHANNEL:
-        door = DoorServer(
-            name="orchard-ledger",
-            url="https://orchard.example/mcp",
-            issuer="daimon",
-            audience="orchard-ledger",
-            workspaces=["discord:1"],
-            door={"tools": []},
-        )
-        runtime = dataclasses.replace(
-            runtime,
-            settings=Settings(
-                database=DatabaseSettings(url="postgresql+asyncpg://x/y"),
-                mcp_identity=McpIdentitySettings(servers=[door]),
-            ),
-        )
-
     async def request(server_name: str = "linear") -> object:
         if tool == "agent_key":
             return await _request_agent_key_impl(
@@ -2524,17 +2504,54 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
         assert await _row_count(db_session) == 1
     else:
         responses = []
-        names = (
-            ("linear", "orchard-ledger")
-            if tool in ("mcp_token", "mcp_oauth") and origin_channel == _CLIENTB_CHANNEL
-            else ("linear",)
-        )
+        names = ("linear",)
         for name in names:
             with pytest.raises(
                 ToolError, match="rule runs it only in certain channels|admin"
             ) as error:
                 await request(name)
             responses.append(str(error.value))
+        if tool in ("mcp_token", "mcp_oauth") and origin_channel == _CLIENTB_CHANNEL:
+            assert responses[0] == (
+                "Only an admin can add or change connections on 'acme-project'. Nothing changed "
+                "and no card was posted. Tell the person in one line that an admin can say: "
+                "connect linear to acme-project. Do not retry under another name."
+            )
+            async with committing_sessionmaker.begin() as session:
+                await agent_owners.set_owner(
+                    session,
+                    tenant_id=tenant.id,
+                    agent_id=derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="ag_acme"),
+                    owner_account_id=auth.account_id,
+                    source="admin_assigned",
+                )
+            with pytest.raises(ToolError) as owned_error:
+                await request()
+            assert str(owned_error.value) == (
+                "'acme-project': This agent's rule runs it only in certain channels, so its "
+                "keys, connections and configuration can only be changed from a conversation "
+                "inside them, or by an admin. Nothing was changed. No card was posted. Tell "
+                "the caller to ask in one of that agent's channels, or ask an admin. Do not retry."
+            )
+            door = DoorServer(
+                name="orchard-ledger",
+                url="https://orchard.example/mcp",
+                issuer="daimon",
+                audience="orchard-ledger",
+                workspaces=["discord:1"],
+                door={"tools": []},
+            )
+            runtime = dataclasses.replace(
+                runtime,
+                settings=Settings(
+                    database=DatabaseSettings(url="postgresql+asyncpg://x/y"),
+                    mcp_identity=McpIdentitySettings(servers=[door]),
+                ),
+            )
+            for name in ("linear", "orchard-ledger"):
+                with pytest.raises(ToolError) as door_error:
+                    await request(name)
+                assert str(door_error.value) == str(owned_error.value)
         assert len(set(responses)) == 1, "unauthorized names must be indistinguishable"
         assert await _row_count(db_session) == 0, "a refused request posts no card"
 

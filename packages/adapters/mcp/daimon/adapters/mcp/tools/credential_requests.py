@@ -435,6 +435,7 @@ async def _mint_and_post(
     *,
     kind: CredentialRequestKind,
     target: str,
+    watch_server: str | None,
     mcp_server_url: str | None,
     agent_id: uuid.UUID,
     ma_agent: BetaManagedAgentsAgent,
@@ -448,6 +449,18 @@ async def _mint_and_post(
     branch: str | None = None,
     changes_agent: bool = True,
 ) -> RequestCredentialResult:
+    if kind in ("mcp", "mcp_oauth"):
+        if mcp_server_url is None:
+            raise ValueError("a connection form needs its server URL")
+        await _require_mcp_replacement_allowed(
+            runtime,
+            auth,
+            ma_agent=ma_agent,
+            agent_id=agent_id,
+            server_name=target,
+            url=mcp_server_url,
+            shares_token=kind == "mcp",
+        )
     if is_eval_tenant(auth.tenant_id):
         # An eval caller is answered by the fake world before it gets here; a real card or
         # credential row must never come of one.
@@ -468,20 +481,16 @@ async def _mint_and_post(
             origin=origin,
             action=None,
         )
-    if kind in ("mcp", "mcp_oauth"):
-        if mcp_server_url is None:
-            raise ValueError("a connection form needs its server URL")
-        await _require_mcp_replacement_allowed(
-            runtime,
-            auth,
-            ma_agent=ma_agent,
-            agent_id=agent_id,
-            server_name=target,
-            url=mcp_server_url,
-            shares_token=kind == "mcp",
-        )
-        if target in runtime.settings.mcp_identity.door_names:
-            raise ToolError(DOOR_CONNECTION_REFUSAL)
+    if kind == "watch_credential":
+        if watch_server is None:
+            raise ValueError("a watch form needs its requested server")
+        name = watch_server
+    elif kind in ("mcp", "mcp_oauth"):
+        name = target
+    else:
+        name = None
+    if name is not None and name in runtime.settings.mcp_identity.door_names:
+        raise ToolError(DOOR_CONNECTION_REFUSAL)
     # A tool-supplied channel cannot redirect a private-input request.
     channel_id = (
         origin.parent_channel_id if auth.platform == "slack" and not on_web else origin.thread_id
@@ -707,6 +716,7 @@ async def _request_agent_key_impl(
         auth,
         kind=kind,
         target=target,
+        watch_server=None,
         mcp_server_url=None,
         agent_id=agent_id,
         ma_agent=ma_agent,
@@ -773,6 +783,7 @@ async def _request_mcp_token_impl(
         auth,
         kind="mcp",
         target=server_name,
+        watch_server=None,
         mcp_server_url=url,
         agent_id=agent_id,
         ma_agent=ma_agent,
@@ -818,6 +829,7 @@ async def _request_mcp_oauth_impl(
         auth,
         kind="mcp_oauth",
         target=server_name,
+        watch_server=None,
         mcp_server_url=url,
         agent_id=agent_id,
         ma_agent=ma_agent,
@@ -885,8 +897,6 @@ async def _request_watch_credential_impl(
             "No watch here reads that server with your own key, so no form was posted. "
             "Ask an admin or an owner."
         )
-    if server in runtime.settings.mcp_identity.door_names:
-        raise ToolError(DOOR_CONNECTION_REFUSAL)
     # The listed URL exactly, so the key is stored under the URL every poll uses.
     server_url = entry.server
     host = urlsplit(server_url).hostname or server_url
@@ -895,6 +905,7 @@ async def _request_watch_credential_impl(
         auth,
         kind="watch_credential",
         target=host,
+        watch_server=server,
         mcp_server_url=server_url,
         agent_id=derive_agent_uuid(tenant_id=auth.tenant_id, ma_agent_id=str(ma_agent.id)),
         ma_agent=ma_agent,
