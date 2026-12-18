@@ -62,7 +62,6 @@ class RuleRecord(Protocol):
     def scope(self) -> str: ...
 
 
-# fmt: off
 def current_rows[R, P: Hashable](
     rows: Iterable[R], *, key: Callable[[R], tuple[P, str]]
 ) -> list[R]:
@@ -71,10 +70,8 @@ def current_rows[R, P: Hashable](
     return [
         row
         for (place, name), row in keyed
-        if (new := _NEW_KEY.get(name)) is None
-        or (place, new) not in held
+        if (new := _NEW_KEY.get(name)) is None or (place, new) not in held
     ]
-# fmt: on
 
 
 def current_agent_rows[Record: RuleRecord | AgentToolRuleRecord](
@@ -376,7 +373,7 @@ async def deny_rules_for_trusted_tool(
     `uq_agent_tool_rules_global` (leading `tenant_id`). Channel rules are left
     out: the server does not know the channel. Tombstones (`rule IS NULL`),
     `allow` and `ask` rows are read only to tell whether a renamed tool's old
-    key still stands for it (`_current`), then left out. A deny holds in every
+    key still stands for it (`current_agent_rows`), then left out. A deny holds in every
     scope, so scope is not read.
     """
     rows = (

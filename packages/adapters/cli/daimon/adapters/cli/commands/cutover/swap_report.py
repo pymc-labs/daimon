@@ -40,10 +40,7 @@ class IncompleteSwapRead(RuntimeError):
     """The workspace inventory cannot be used to calculate a swap."""
 
 
-ALLOWANCE_LEFT = (
-    "Allowance left on the old server. Eligible reads run without approval. "
-    "The new server does not yet support standing permission for changes."
-)
+ALLOWANCE_LEFT = "Allowance left on the old server. This report carries restrictions only."
 
 type RowIdentity = tuple[uuid.UUID, str, str | None, str, int]
 type Placement = tuple[str, uuid.UUID | None, str | None, str]

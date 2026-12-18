@@ -23,7 +23,7 @@ from daimon.adapters.cli.commands.cutover.swap_report import (
 )
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.authz import Subject
-from daimon.core.config import DoorServer, DoorSettings, SignedIdentityServer
+from daimon.core.config import DoorServer, DoorSettings, SignedIdentityServer, load_settings
 from daimon.core.mcp_personal_servers import visible_mcp_servers
 from daimon.core.permissions import SEALED_REFUSAL
 from daimon.core.space_access import NoRoom, Place, Room, Spaces, Standing, server_rules
@@ -32,7 +32,12 @@ from daimon.core.stores import agent_tool_rules as store
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import TenantRow
 from daimon.core.stores.spaces import rule_rows, workspace_space_id
-from daimon.core.tool_safety import ResolvedAgentToolRule, ToolSafetyPolicy, heal_reserved_server
+from daimon.core.tool_safety import (
+    ResolvedAgentToolRule,
+    ToolSafetyPolicy,
+    heal_reserved_server,
+    operator_denied_key,
+)
 from daimon.testing.db import statements
 from daimon.testing.factories import make_tenant
 from daimon.testing.ma_models import tenant_metadata
@@ -51,10 +56,7 @@ DESTINATION = "https://deployment.example/mcp-identity/destination"
 RECEIVER = "https://receiver.example/mcp"
 OTHER = "https://other.example/mcp"
 ADMIN = Subject(is_admin=True)
-ALLOWANCE_REASON = (
-    "Allowance left on the old server. Eligible reads run without approval. "
-    "The new server does not yet support standing permission for changes."
-)
+ALLOWANCE_REASON = "Allowance left on the old server. This report carries restrictions only."
 NAMES = parse_table(
     {
         "servers": {"source": "Use the destination server."},
@@ -408,12 +410,13 @@ async def _report(
     world: str = "",
     agents: AsyncIterable[BetaManagedAgentsAgent] | None = None,
     destination: DoorServer | None = None,
+    source_url: str = SOURCE,
 ) -> SwapReport:
     return await read_swap_report(
         session,
         tenant_id=tenant.id,
         agents=_agents(tenant, world) if agents is None else agents,
-        source_url=SOURCE,
+        source_url=source_url,
         destination=_receiver(tenant) if destination is None else destination,
         public_url=PUBLIC,
         names=NAMES,
@@ -475,8 +478,13 @@ async def test_named_swap_worlds(
 ) -> None:
     world = WORLDS[name]
     if name == "operator_denied_allow":
+        monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://offline/unused")
         monkeypatch.setenv("DAIMON_TOOL_SAFETY__DENIED", '["source/send_note"]')
-        monkeypatch.setenv("DAIMON_TOOL_SAFETY__ENABLED", "true")
+        policy = load_settings(_env_file=None).tool_safety
+        assert (
+            operator_denied_key(policy, server_name="source", tool_name="send_note")
+            == "source/send_note"
+        )
     tenant = await make_tenant(db_session)
     claim_at = len(world.rows) if world.claim_at is None else world.claim_at
     for row in world.rows[:claim_at]:
@@ -745,6 +753,8 @@ async def test_report_requires_a_receiver_for_the_workspace(
         ("archived", "invalid workspace identity"),
         ("missing-id", "invalid workspace identity"),
         ("duplicate-id", "same agent twice"),
+        ("duplicate-binding", "invalid tool server binding"),
+        ("blank-binding", "invalid tool server binding"),
     ],
 )
 async def test_report_refuses_an_invalid_agent_inventory(
@@ -754,7 +764,17 @@ async def test_report_refuses_an_invalid_agent_inventory(
     await db_session.commit()
 
     async def invalid_agents() -> AsyncIterator[BetaManagedAgentsAgent]:
-        agent = ma_agent(id="agent-one", metadata=tenant_metadata(tenant.id, "agent-one"))
+        bindings = {
+            "duplicate-binding": [("source", SOURCE), ("source", OTHER)],
+            "blank-binding": [("source", "")],
+        }
+        agent = ma_agent(
+            id="agent-one",
+            metadata=tenant_metadata(tenant.id, "agent-one"),
+            mcp_servers=[
+                {"type": "url", "name": name, "url": url} for name, url in bindings.get(defect, [])
+            ],
+        )
         if defect == "duplicate-id":
             yield agent
         updates = {
@@ -767,6 +787,12 @@ async def test_report_refuses_an_invalid_agent_inventory(
 
     with pytest.raises(IncompleteSwapRead, match=reason):
         await _report(db_session, tenant, agents=invalid_agents())
+
+
+async def test_report_requires_distinct_server_addresses(db_session: AsyncSession) -> None:
+    tenant = await make_tenant(db_session)
+    with pytest.raises(ValueError, match=r"^Choose two distinct tool server addresses\.$"):
+        await _report(db_session, tenant, source_url=DESTINATION + "/")
 
 
 async def test_failed_final_agent_read_refuses_without_sql(db_session: AsyncSession) -> None:
