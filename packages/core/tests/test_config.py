@@ -1663,14 +1663,16 @@ def test_identity_reassignment_cannot_change_live_door_membership() -> None:
     assert settings.mcp_identity.door_names == frozenset({"orchard-ledger"})
 
 
-def test_deleting_empty_identity_cannot_introduce_a_door() -> None:
+def test_deleting_empty_identity_preserves_ordinary_assignment_but_cannot_introduce_a_door() -> (
+    None
+):
     settings = Settings(
         _env_file=None,
         database=DatabaseSettings(url="postgresql+asyncpg://u:p@h:5432/d"),
         mcp_identity=McpIdentitySettings(),
     )
-    with pytest.raises(ValueError, match="fresh settings"):
-        del settings.mcp_identity
+    del settings.mcp_identity
     with pytest.raises(ValueError, match="fresh settings"):
         settings.mcp_identity = McpIdentitySettings(servers=[_declared_door()])
+    settings.mcp_identity = McpIdentitySettings()
     assert settings.mcp_identity.door_names == frozenset()

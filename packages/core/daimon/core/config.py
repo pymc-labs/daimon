@@ -4000,16 +4000,21 @@ class RetentionSettings(BaseModel):
 
 class Settings(BaseSettings):
     def __setattr__(self, name: str, value: object) -> None:
-        if name == "mcp_identity" and "mcp_identity" in self.__dict__:
-            previous = self.mcp_identity
-            if previous.door_names != (
+        if name == "mcp_identity" and self.__dict__:
+            previous = self.__dict__.get("mcp_identity")
+            previous_names = (
+                previous.door_names
+                if isinstance(previous, McpIdentitySettings)
+                else frozenset[str]()
+            )
+            if previous_names != (
                 value.door_names if isinstance(value, McpIdentitySettings) else frozenset()
             ):
                 raise ValueError("door membership requires fresh settings")
         super().__setattr__(name, value)
 
     def __delattr__(self, name: str) -> None:
-        if name == "mcp_identity":
+        if name == "mcp_identity" and self.mcp_identity.door_names:
             raise ValueError("door membership requires fresh settings")
         super().__delattr__(name)
 
