@@ -333,6 +333,31 @@ async def test_a_rate_the_model_does_not_list_never_leaves_a_request_unbilled(
     assert priced_cents([usage], price, "selfhosted") == cost * 100, "the reply limit"
 
 
+async def test_the_reply_limit_counts_each_requests_infrastructure():
+    """A reply's limit counts what it is billed before markup, infrastructure included."""
+    from daimon.core.turn.host_spend_cap import SpendGuard
+
+    async def notify() -> None: ...
+
+    # Each request bills 0.0027 USD of tokens and 0.01 of infrastructure: 3 reach 3.81 cents.
+    usage = [observation(id=f"request-{n}") for n in range(3)]
+
+    async def read():
+        return usage
+
+    price = TARIFF.price(NOW.date())
+    counted = SpendGuard(
+        limit_cents=3,
+        price=price,
+        notify=notify,
+        provider="selfhosted",
+        infrastructure_usd=Decimal("0.01"),
+    )
+    assert await counted.exceeded(read), "3.81 cents passes a 3 cent limit"
+    tokens_only = SpendGuard(limit_cents=3, price=price, notify=notify, provider="selfhosted")
+    assert not await tokens_only.exceeded(read), "0.81 cents of tokens alone does not"
+
+
 async def test_a_free_model_settles_infrastructure_only_whatever_it_reports(sessions):
     await admit(sessions, tariff=FREE, key="free")
     usage = observation(

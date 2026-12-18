@@ -796,6 +796,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             price=tariff.price(),
             notify=spend_cap_notifier(request),
             provider="selfhosted",
+            infrastructure_usd=setup.infrastructure_usd,
         ),
         session_plan=plan,
         agents=agents,

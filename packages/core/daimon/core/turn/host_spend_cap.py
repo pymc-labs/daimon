@@ -8,7 +8,8 @@ passes the limit.
 Usage is priced at the tariff without cache writes: the meter reports none, so such a
 turn counts as writing nothing to the cache (`pricing.unreported_cache_writes`, an
 estimate that never exceeds what the counts prove). Container time is not counted; the
-cap bounds tokens.
+cap bounds tokens and, where a profile bills it per request (self-hosted), each
+request's infrastructure cost, as `selfhosted_usage.billable_price` bills them.
 
 Past a tariff's priced input limit with no sourced long-context rate, the usage is
 counted at the base rate: a lower bound, so the cap still fires.
@@ -72,7 +73,12 @@ def _latest(observations: Iterable[UsageObservation]) -> dict[str, UsageObservat
     return latest
 
 
-def _cents(each: UsageObservation, price: ProviderPrice, provider: Provider) -> Decimal | None:
+def _cents(
+    each: UsageObservation,
+    price: ProviderPrice,
+    provider: Provider,
+    infrastructure_usd: Decimal = Decimal(0),
+) -> Decimal | None:
     """One observation's cost in US cents, as `priced_cents` counts it; None if unpriceable."""
     from daimon.core.selfhosted_usage import billable_price
 
@@ -88,11 +94,11 @@ def _cents(each: UsageObservation, price: ProviderPrice, provider: Provider) -> 
     billable = billable_price(counted, price)
     if billable is None:
         return None
-    cost = provider_cost_of(counted, billable, infrastructure_usd=Decimal(0))
+    cost = provider_cost_of(counted, billable, infrastructure_usd=infrastructure_usd)
     tiered = price.max_priced_input_tokens is not None
     if cost is None and tiered and price.long_context_multipliers is None:
         floor = replace(billable, max_priced_input_tokens=None)
-        cost = provider_cost_of(counted, floor, infrastructure_usd=Decimal(0))
+        cost = provider_cost_of(counted, floor, infrastructure_usd=infrastructure_usd)
         if cost is not None:
             log.warning("turn.spend_priced_at_base_rate", model=price.model)
     return None if cost is None else cost * 100
@@ -102,7 +108,8 @@ class SpendGuard:
     """Says when a turn's priced usage passes `limit_cents`, asking the meter at most every
     `interval_s`. A meter that cannot be read keeps the last known total and warns; it
     never ends a turn on its own. A request that cannot be priced keeps its last known
-    cost (none at first) and warns, while the others count on."""
+    cost (none at first) and warns, while the others count on. `infrastructure_usd` is
+    counted once per request, as it is billed."""
 
     def __init__(
         self,
@@ -111,6 +118,7 @@ class SpendGuard:
         price: ProviderPrice,
         notify: Callable[[], Awaitable[None]],
         provider: Provider = PERSISTENT_WORKSPACE.provider,
+        infrastructure_usd: Decimal = Decimal(0),
         clock: Callable[[], float] = time.monotonic,
         interval_s: float = POLL_INTERVAL_S,
     ) -> None:
@@ -118,6 +126,7 @@ class SpendGuard:
             raise ValueError("a spend limit must be positive")
         self._limit, self._price, self.notify = Decimal(limit_cents), price, notify
         self._provider: Provider = provider
+        self._infrastructure = infrastructure_usd
         self._clock, self._interval = clock, interval_s
         self._next = float("-inf")
         self._spent, self._misses = Decimal(0), 0
@@ -131,7 +140,7 @@ class SpendGuard:
         unpriced = 0
         for key, each in _latest(await read()).items():
             try:
-                cents = _cents(each, self._price, self._provider)
+                cents = _cents(each, self._price, self._provider, self._infrastructure)
             except (ValueError, ArithmeticError):
                 cents = None  # e.g. a cache write the tariff does not price
             if cents is None:
