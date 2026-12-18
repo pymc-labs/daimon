@@ -14,8 +14,8 @@ Docker Engine 26 or newer and a key for a model gateway such as OpenRouter. Run
 step 3 only after the [quickstart](quickstart.md) stack is up and its bot has
 joined a server, which creates the tenant.
 
-1. Add two lines to `.env`. Generate the token yourself; Daimon sends it to
-   the harness and the harness checks it.
+1. Add two lines to `.env`. Generate the token yourself; the harness checks
+   it.
 
    ```bash
    OPENROUTER_API_KEY=<your gateway key>
@@ -28,8 +28,7 @@ joined a server, which creates the tenant.
    docker compose --profile harness up -d
    ```
 
-3. Connect a tenant. This reads the running harness's model list, so it comes
-   after step 2. Name a model as `<provider>/<model>`, such as
+3. Connect a tenant. This reads the running harness's model list. Name a model as `<provider>/<model>`, such as
    `openrouter/<vendor>/<model>`:
 
    ```bash
@@ -175,8 +174,8 @@ These variables of the `harness` service tune it; set one in
   [`DAIMON_PROVIDER_DAILY_CEILING_USD__SELFHOSTED`](configuration.md#daimon_provider_daily_ceiling_usd__selfhosted).
 - **Billing.** A request bills the gateway's reported cost plus
   infrastructure; a free model bills only infrastructure. A report above ten
-  times the model's price waits in `daimon usage pending`. Unreported
-  requests bill an estimate until reported; own keys add provider charges.
+  times the model's price bills that bound. Unreported requests bill an
+  estimate, replaced by a gateway record within a day; own keys add provider charges.
   [Billing](billing.md#what-is-metered) has the rest.
 - **Commands.** A command stops after 300 seconds, or its turn's limit, and at
   the turn's deadline. Its processes, background ones included, are killed when

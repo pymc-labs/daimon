@@ -225,7 +225,7 @@ async def decide_publish(
 
 
 def _mark(cost: run_views.RunSummary | run_views.StepRun) -> str:
-    """A cost billed at an estimate until the gateway's report is read says so."""
+    """A cost billed at an estimate says so (replaced if the gateway's record is read later)."""
     return " (estimate)" if cost.cost_estimated else ""
 
 

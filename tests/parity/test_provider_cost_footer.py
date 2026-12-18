@@ -1,11 +1,12 @@
 """Executable record: a GPT or Gemini turn shows the same debit in every chat footer.
 
 Discord, Slack and Teams read one core rule (`LATE_TURN_COSTS.turn_debit`), the pricing
-the usage outbox settles with, markup included. An unpriced model, a partial reading or
+the usage outbox settles with, markup included; a web reply shows the same debit
+(`web_chat.priced`). An unpriced model, a partial reading or
 usage not reported yet shows no cost. A GPT turn's usage reported after the turn ended
 is edited into the footer it posted, until a later turn starts in its thread (that turn
-may edit the message). A debit priced from an estimate says so until the exact report
-replaces it. Deliberate gaps are recorded in `DELIBERATE_GAPS`.
+may edit the message). A debit priced from an estimate says so; an exact report read
+later replaces it, and none may come. Deliberate gaps are recorded in `DELIBERATE_GAPS`.
 """
 
 from __future__ import annotations

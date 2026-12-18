@@ -150,7 +150,7 @@ def _run_line(run: run_views.RunSummary) -> Json:
         "version": run.version,
         "started_at": run.started_at,
         "cost_usd": run.cost_usd,
-        # Billed at an estimate until the gateway's report is read.
+        # Billed at an estimate, replaced if the gateway's record is read later.
         **({"cost_estimated": True} if run.cost_estimated else {}),
     }
 
