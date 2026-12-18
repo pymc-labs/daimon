@@ -13,25 +13,28 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from daimon.core._models import SelfHostedEnvironmentRecord
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.channel_backend import channel_ref
 from daimon.core.config import Settings
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.provider_keys import DEFAULT_KEY_ENV
 from daimon.core.selfhosted_models import catalog_row
 from daimon.core.stores import mux_state, selfhosted_catalog
 from daimon.core.stores.access_policy import set_access_policy
 from daimon.core.stores.domain import SelfHostedSetupRow
+from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
 from daimon.core.thread_models import step_revision
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.workflows.preflight import provider_refusals
 from daimon.core.workflows.spec import parse_spec
 from daimon.testing.factories import make_tenant
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
+from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import Provider
+from mux.contracts.resources import EnvironmentSpec
 from mux.drivers.selfhosted.wire import ModelEntry
 from mux.profiles import backend_profile, selectable_models
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 TOKEN_VAR = "DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY"
 PRICE = {"input": "0.1", "output": "0.3", "source": "reported", "as_of": "2026-12-01T00:00:00Z"}
@@ -42,15 +45,21 @@ async def _offered_models(session: AsyncSession, tenant_id: uuid.UUID, provider:
     """Two models `provider` offers the team; self-hosted's come from its harness catalog."""
     if provider != "selfhosted":
         return selectable_models(provider)[:2]
-    environment = f"sh_env_{uuid.uuid4().hex[:8]}"
     native = {"harness_url": "https://harness.example/", "auth_ref": TOKEN_VAR}
-    session.add(
-        SelfHostedEnvironmentRecord(
-            id=environment, tenant_id=tenant_id, name="default",
-            spec={"name": "default", "execution": "self_hosted", "native_config": {
-                "namespace": "selfhosted.environment", "version": 1, "value": native}},
-        )
-    )  # fmt: skip
+    created = await SelfHostedEnvironments(
+        async_sessionmaker(bind=session.bind, expire_on_commit=False)
+    ).create(
+        owned_scope(tenant_id, None),
+        EnvironmentSpec(
+            name="default",
+            execution="self_hosted",
+            native_config=ExtensionConfig(
+                namespace="selfhosted.environment", version=1, value=native
+            ),
+        ),
+        key="test-environment",
+    )
+    environment = created.ref.id
     setup = SelfHostedSetupRow(
         tenant_id=tenant_id, environment_id=environment, agent_id="sh_agent_a",
         harness_origin="https://harness.example", auth_ref=TOKEN_VAR, default_model=GATEWAY[0],
