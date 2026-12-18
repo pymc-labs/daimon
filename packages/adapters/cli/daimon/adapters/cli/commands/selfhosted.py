@@ -150,10 +150,15 @@ async def initialize(
 async def _only_tenant(session: AsyncSession) -> UUID:
     ids = sorted(await session.scalars(background_tenant_ids()), key=str)
     if len(ids) != 1:
-        found = (
-            "no tenant exists" if not ids else "several tenants exist: " + ", ".join(map(str, ids))
+        if not ids:
+            raise typer.BadParameter(
+                "No team exists yet. Add the bot to a workspace first, then run this again.",
+                param_hint="--tenant-id",
+            )
+        raise typer.BadParameter(
+            "Pass --tenant-id; several tenants exist: " + ", ".join(map(str, ids)) + ".",
+            param_hint="--tenant-id",
         )
-        raise typer.BadParameter(f"Pass --tenant-id; {found}.", param_hint="--tenant-id")
     return ids[0]
 
 

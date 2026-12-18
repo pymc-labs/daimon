@@ -194,6 +194,14 @@ def test_init_refuses_two_or_more_tenants_and_lists_them(cli_db, harness):
     assert _stored(cli_db, tenants[0]) == (None, []) and harness.calls == []
 
 
+def test_init_with_no_team_says_to_add_the_bot_first(cli_db, harness):
+    result = CliRunner().invoke(app, _args("--default-model", FLASH))
+    assert result.exit_code == 2
+    said = " ".join(_plain(result.output).replace("│", " ").split())
+    assert "Add the bot to a workspace first" in said
+    assert harness.calls == []
+
+
 def test_init_refuses_a_default_model_the_harness_does_not_offer(cli_db, harness):
     (tenant,) = _seed_tenants(cli_db, 1)
     result = CliRunner().invoke(app, _args("--default-model", "openrouter/none/missing"))
