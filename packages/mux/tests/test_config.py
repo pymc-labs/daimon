@@ -40,7 +40,7 @@ def test_shared_threads_are_opt_in() -> None:
 
 
 def test_openai_explicit_profile_needs_a_model() -> None:
-    with pytest.raises(InvalidConfig, match="explicit model"):
+    with pytest.raises(InvalidConfig, match="model_required"):
         resolve_default(BackendConfig(backend="openai", profile="openai.persistent_workspace"))
     resolved = resolve_default(
         BackendConfig(backend="openai", profile="openai.persistent_workspace", model="gpt-6")
