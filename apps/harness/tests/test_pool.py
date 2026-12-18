@@ -31,6 +31,7 @@ from daimon_harness.pi_adapter import PiModelAdapter
 from daimon_harness.pool import (
     Pool,
     PoolConfig,
+    _every,
     container_env,
     create_pool_apps,
     passed_environment,
@@ -745,6 +746,41 @@ async def test_a_busy_container_is_kept_and_a_crashed_one_removed(setup: Setup) 
     await setup.runtime.crash(KEY)
     await setup.pool.reap()
     assert KEY not in setup.runtime.containers and setup.pool.running() == []
+
+
+@pytest.mark.parametrize("body", [b"[]", b"not json", b"{}", b'"busy"'])
+async def test_a_readiness_answer_that_is_not_the_harnesss_means_broken(
+    setup: Setup, body: bytes
+) -> None:
+    await setup.client.get(events())
+    conversation = setup.pool.conversations[KEY]
+    assert conversation.client is not None
+    await conversation.client.aclose()
+    conversation.client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, content=body)),
+        base_url="http://conversation",
+    )
+    assert await setup.pool.state(conversation) == "broken"
+    await setup.pool.reap()
+    assert KEY not in setup.runtime.containers
+
+
+async def test_a_background_pass_that_fails_is_retried_at_the_next(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    passes: list[int] = []
+
+    async def job() -> None:
+        passes.append(len(passes))
+        if len(passes) == 1:
+            raise AttributeError("an unexpected failure")
+
+    task = asyncio.create_task(_every(0, "reap", job))
+    async with asyncio.timeout(5):
+        while len(passes) < 2:
+            await asyncio.sleep(0.01)
+    task.cancel()
+    assert "pool.reap_failed error=AttributeError" in caplog.text
 
 
 async def test_the_cap_evicts_the_least_recently_used_idle_container(

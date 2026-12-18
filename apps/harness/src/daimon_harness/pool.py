@@ -402,7 +402,11 @@ class Pool:
             return "broken"
         if reply.status_code != 200:
             return "broken"  # a container that needs replacing answers 503
-        return "busy" if reply.json().get("busy") is not False else "idle"
+        try:
+            busy = reply.json()["busy"]
+        except (ValueError, TypeError, KeyError, IndexError):
+            return "broken"  # not the harness's answer
+        return "idle" if busy is False else "busy"
 
     async def evict(self) -> None:
         """Remove the least recently used container that is idle, else refuse with `pool_full`.
@@ -486,7 +490,7 @@ class Pool:
         known = _keys(self.config.run_root / "conv") | _keys(self.config.checkpoint_root)
         for key in known - self.active_keys():
             present = [path for path in self.directories(key) if path.exists()]
-            if max(path.stat().st_mtime for path in present) < cutoff:
+            if present and max(path.stat().st_mtime for path in present) < cutoff:
                 await self.runtime.drop_volume(key)
                 for path in present:
                     shutil.rmtree(path)
@@ -779,7 +783,7 @@ async def _every(seconds: float, name: str, job: Callable[[], Awaitable[None]]) 
         await asyncio.sleep(seconds)
         try:
             await job()
-        except (PoolRuntimeError, httpx.HTTPError, OSError) as exc:
+        except Exception as exc:
             # Boundary: a failed pass is retried at the next one, and the manager keeps serving.
             logger.warning("pool.%s_failed error=%s", name, type(exc).__name__)
 
