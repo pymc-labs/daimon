@@ -183,3 +183,42 @@ async def test_personal_report_scans_memory_kept_by_self_hosted_turns(
     out = console.export_text()
     assert '"looks_personal": 1' in out and '"looks_personal": 0' in out, "both stores scanned"
     assert "77" not in out, "examples are redacted"
+
+
+async def test_list_and_show_read_a_self_hosted_agents_own_memory(
+    db_session, db_session_factory, monkeypatch
+) -> None:
+    """An agent on the self-hosted backend is read from the memory its turns keep."""
+    from unittest.mock import AsyncMock
+
+    from daimon.adapters.cli.commands import memory as memory_module
+    from daimon.core.memory_store import selfhosted_store
+    from daimon.core.stores.selfhosted_memory import SHARED_SCOPE
+
+    rt = await _setup(db_session, db_session_factory)
+    tenant_id = derive_tenant_uuid(platform="discord", workspace_id="999")
+    agent = await _find_daimon(rt, tenant_id)
+    store = await selfhosted_store(
+        db_session_factory,
+        tenant_id=tenant_id,
+        agent_id=derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=str(agent.id)),
+        scope=SHARED_SCOPE,
+        create=True,
+    )
+    assert store is not None and await store.create("/s.md", "beta"), "seeded"
+    monkeypatch.setattr(memory_module, "runs_selfhosted", AsyncMock(return_value=True))
+    where = {"platform": "discord", "workspace": "999", "agent": "daimon"}
+    listed = Console(record=True)
+    await memory_list_impl(rt=rt, console=listed, as_json=False, **where)
+    shown = Console(record=True)
+    await memory_show_impl(rt=rt, console=shown, path="/s.md", **where)
+    assert "/s.md" in listed.export_text() and "/a.md" not in listed.export_text()
+    assert "beta" in shown.export_text()
+
+
+async def _find_daimon(rt, tenant_id):
+    from daimon.core.defaults.ma_index import find_agent_by_daimon_tag
+
+    return await find_agent_by_daimon_tag(
+        rt.anthropic, tenant_id=tenant_id, name="daimon", records=rt.sessionmaker
+    )
