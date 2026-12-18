@@ -1465,13 +1465,15 @@ async def run_prepared_turn(
     )
     # A person waits on a chat reply: what they send meanwhile may be steered into it.
     reply = (
-        steering.bind(external_user_id)
+        steering.bind(external_user_id, prepared.ma_session_id)
         if origin in _CHAT_RENDERED_ORIGINS
         and attended is not False
         and watch_row is None
         and job_row is None
         else None
     )
+    # Only this turn may open its reply; a turn it starts sees none.
+    steering_token = steering.current.set(reply)
     try:
         # Videos ride as native blocks only where the profile watches them; elsewhere the
         # link already in the message is all the agent gets (`daimon.core.media.video`).
@@ -1571,6 +1573,7 @@ async def run_prepared_turn(
             # Even when a second cancel or the finalizer itself raises: a caller
             # that carries on in this task must not inherit this turn's fields.
             structlog.contextvars.reset_contextvars(**bound)
+            steering.current.reset(steering_token)
     observation.session_id = result.ma_session_id
     observation.finish(state=result.state, recovered=result.recovered)
     if kept_question is not None:

@@ -915,6 +915,7 @@ class SelfHostedTurnIO(HostedTurnIO):
         self._explicit_ask = explicit_ask
         self._action_ids: dict[str, str] = {}
         self._after = 0
+        self._stop_asked = False
 
     async def _history(self) -> list[Event]:
         # A single model turn can exceed thousands of journal records. Advance
@@ -951,7 +952,20 @@ class SelfHostedTurnIO(HostedTurnIO):
     async def send(self, events: Sequence[BetaManagedAgentsEventParams]) -> None:
         await super().send(events)
         if (reply := steering.current.get()) is not None:
-            reply.open(self._steer)
+            reply.open(self._session.id, self._steer, self._end)
+
+    async def interrupt(self, *, timeout_s: float) -> StopObservation:
+        self._stop_asked = True
+        return await super().interrupt(timeout_s=timeout_s)
+
+    async def _end(self) -> None:
+        """End this reply's turn, which nobody reads any more, unless it ended or its own
+        stop asked already; a steered message it still holds then reads as undelivered."""
+        if self._root is None or self._terminal is not None or self._stop_asked:
+            return
+        await self._backend.events.cancel(
+            self._scope, self._session, turn_id=self._root, key="steer-end-" + self._root
+        )
 
     async def _steer(self, text: str, key: str) -> str:
         """Steer a person's message into this reply's own turn, through its own admission."""
@@ -964,8 +978,6 @@ class SelfHostedTurnIO(HostedTurnIO):
         return receipt.status
 
     def _learn_actions(self, payload: RequiresActionPayload) -> None:
-        if (reply := steering.current.get()) is not None:
-            reply.park()
         for action in payload.actions:
             if action.call_id:
                 self._action_ids[action.call_id] = action.id

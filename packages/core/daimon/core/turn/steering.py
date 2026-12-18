@@ -3,9 +3,11 @@
 A chat path that holds such a message offers it here, right after queueing it and with no
 await between, so a reply that already ended refuses it. The reply takes it only when it
 runs for the same person in the same conversation and its backend accepts it (only a
-self-hosted reply opens for this). Once the reply ends, `settle` asks the backend again
-whether each offer was taken; one that was not starts the next reply, as before. A
-message is therefore answered once: by the running reply, or by the next.
+self-hosted reply opens for this). It is taken only once the backend delivered it. When
+the reply ends, `settle` asks again for each offer still waiting; if one still waits, it
+ends the backend's turn first, which nobody reads any more, then asks until the answer
+is final. One not taken starts the next reply, as before. A message is therefore answered
+once: by the running reply, or by the next.
 """
 
 from __future__ import annotations
@@ -24,7 +26,12 @@ log = structlog.get_logger(__name__)
 type Steer = Callable[[str, str], Awaitable[str]]
 """Post (text, key) into the running reply; the receipt's status, the same for a retry."""
 
+type End = Callable[[], Awaitable[None]]
+"""End the reply's turn at the backend, unless it ended or its own stop asked already."""
+
 SETTLE_S = 10.0
+_ASKS = 20
+_ASK_GAP_S = 0.25
 _REFUSED = frozenset({"turn_not_running", "expected_turn_mismatch", "empty_input"})
 _TAKEN_BOUND = 10_000
 _taken: dict[str, None] = {}
@@ -37,25 +44,21 @@ class Reply:
 
     def __init__(self) -> None:
         self.person: str | None = None
-        self.parked = False
+        self.session: str | None = None
         self._steer: Steer | None = None
+        self._end: End | None = None
         self._closed = False
         self._offers: dict[str, tuple[str, asyncio.Task[str | None]]] = {}
 
-    def open(self, steer: Steer) -> None:
-        """The backend can take steered messages for this reply from now on."""
-        if self._steer is None and not self._closed:
-            self._steer = steer
-
-    def park(self) -> None:
-        """The reply asked for an approval: it takes nothing further, and keeps what it holds
-        for when it continues."""
-        self.parked = True
+    def open(self, session: str, steer: Steer, end: End) -> None:
+        """The backend can take steered messages from now on; only the session of the turn
+        that bound this reply opens it, never a helper's turn running inside it."""
+        if self._steer is None and not self._closed and session == self.session:
+            self._steer, self._end = steer, end
 
     def offer(self, person: str, text: str, key: str) -> asyncio.Task[str | None] | None:
         if (
             self._closed
-            or self.parked
             or self._steer is None
             or person != self.person
             or not text.strip()
@@ -68,18 +71,27 @@ class Reply:
         return task
 
     async def settle(self) -> None:
-        """Close, then record each offer the reply took; ask again for any still open."""
+        """Close, then record each offer the backend delivered; one still waiting ends the
+        turn, so its answer becomes final."""
         self._closed = True
         offers = list(self._offers.items())
         firsts = await asyncio.gather(
             *(task for _, task in self._offers.values()), return_exceptions=True
         )
+        ended = False
         for (key, (text, _)), first in zip(offers, firsts, strict=True):
             state = first if isinstance(first, str) or first is None else "unknown"
-            if state in ("queued", "unknown") and self._steer is not None:
+            for _ in range(_ASKS):
+                if state not in ("queued", "unknown") or self._steer is None:
+                    break
+                if not ended and self._end is not None:
+                    ended = True
+                    with contextlib.suppress(Exception):
+                        await self._end()
+                else:
+                    await asyncio.sleep(_ASK_GAP_S)
                 state = await _status(self._steer, text, key)
-            # A parked reply holds a queued message for when it continues.
-            if state == "processed" or (state == "queued" and self.parked):
+            if state == "processed":
                 _taken[key] = None
                 while len(_taken) > _TAKEN_BOUND:
                     del _taken[next(iter(_taken))]
@@ -105,12 +117,13 @@ def begin() -> Reply:
     return reply
 
 
-def bind(person: str) -> Reply | None:
-    """The person a reply runs for; the reply, when this turn is the first to bind it."""
+def bind(person: str, session: str) -> Reply | None:
+    """The person a reply runs for, and its session; the reply, when this turn is the first
+    to bind it."""
     reply = current.get()
     if reply is None or reply.person is not None:
         return None
-    reply.person = person
+    reply.person, reply.session = person, session
     return reply
 
 
@@ -121,11 +134,11 @@ async def offer(reply: Reply | None, person: str, text: str, key: str) -> bool:
 
 
 async def settle(reply: Reply | None) -> None:
-    """Settle a turn's reply, bounded; a reply whose answer is unknown took nothing."""
+    """Settle a turn's reply, bounded; an offer whose answer is unknown was not taken."""
     if reply is None:
         return
     with contextlib.suppress(Exception):
-        await asyncio.wait_for(asyncio.shield(reply.settle()), SETTLE_S)
+        await asyncio.wait_for(reply.settle(), SETTLE_S)
 
 
 def took(key: str) -> bool:
