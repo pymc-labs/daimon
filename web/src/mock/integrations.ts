@@ -239,21 +239,27 @@ const refusal = (id: string) => {
 
 function addShare(into: Share[], b: ShareBody): Share | Response {
   const who = b.audience === "person" ? PEOPLE.find((p) => p.id === b.person_id) : b.audience === "space" ? SPACES.find((s) => s.id === b.space_id) : null
-  if (b.audience !== "everyone" && !who) return invalid("Pick who to share with.")
+  if (b.audience !== "everyone" && !who) return invalid("Choose who to share with.")
   const ref = who ? { id: who.id, name: who.name } : undefined
-  if (into.some((s) => s.audience === b.audience && (s.person ?? s.space)?.id === ref?.id)) return invalid("Already shared with that.")
+  const held = into.find((s) => s.audience === b.audience && (s.person ?? s.space)?.id === ref?.id)
+  if (held) return held
   const s = share(b.audience, ref, writer() ? "approved" : "pending")
   into.push(s)
   return s
 }
 
 const BASE = "/api/integrations/connections"
+/** Core's own words for a refusal (`connections.model`, `connections.agents`). */
+const GONE = "This connection is gone. Ask an admin."
+const NOT_YOURS = "Only the person who added this connection, or an admin, can do this. Ask an admin."
+const ADMIN_ONLY = "Only an admin can do this. Ask an admin."
+const gone = () => HttpResponse.json({ detail: GONE }, { status: 404 })
 const off = () => connectionsMode() === "off" || !entitled()
 
 export const connectionsHandlers: HttpHandler[] = [
   http.get(BASE, async () => {
     await wait()
-    if (off()) return forbidden("Ask an admin.")
+    if (off()) return forbidden()
     if (connectionsMode() === "error") return HttpResponse.json({ detail: "Connections can't be reached right now." }, { status: 500 })
     const list = connectionsMode() === "empty" ? [] : recs.filter(visible)
     const body: Connections = { connections: list.map(row), pending: writer() ? reqs.length : 0, signed_servers: writer() ? SIGNED : [], door: true, hub_address: "https://daimon.example.com/discord/mcp" }
@@ -261,15 +267,15 @@ export const connectionsHandlers: HttpHandler[] = [
   }),
   http.post(BASE, async ({ request }) => {
     await wait(350)
-    if (off()) return forbidden("Ask an admin.")
+    if (off()) return forbidden()
     const b = (await request.json()) as NewConnection
-    if ((b.sign_in === "signed" || b.sign_in === "door") && !writer()) return forbidden("Ask an admin.")
-    if (!b.name.trim()) return invalid("Give it a name.")
+    if ((b.sign_in === "signed" || b.sign_in === "door") && !writer()) return forbidden("Only an admin can add this kind of connection. Ask an admin.")
+    if (!b.name.trim()) return invalid("Give the connection a name.")
     const signed = b.sign_in === "signed" || b.sign_in === "door"
-    if (signed && !b.signed_server) return invalid("Pick a signed server.")
+    if (signed && !b.signed_server) return invalid("This server is not set up for connections. Ask whoever runs Daimon.")
     const url = signed ? `https://${b.signed_server}.example.com/mcp` : (b.url ?? "")
-    if (!signed && !/^https:\/\/[^\s/]+/.test(url)) return invalid("Use an https address.")
-    if (!signed && recs.some((r) => r.url === url)) return invalid("That address is already a connection.")
+    if (!signed && !/^https:\/\/[^\s/]+/.test(url)) return invalid("Use the public https address of the server, such as https://example.com/mcp.")
+    if (!signed && recs.some((r) => r.url === url)) return invalid("This server is already added. Ask an admin to share the existing connection.")
     const m = me()!
     const r: Rec = {
       id: `cn_${Date.now()}`, name: b.name.trim(), url, sign_in: b.sign_in, signed_server: b.signed_server ?? null, changes: "reads", requested_changes: null, skills: "review", paused: false,
@@ -280,7 +286,7 @@ export const connectionsHandlers: HttpHandler[] = [
   }),
   http.get(`${BASE}/requests`, async () => {
     await wait()
-    if (!writer()) return forbidden("Ask an admin.")
+    if (!writer()) return forbidden()
     const body: ConnectionRequest[] = reqs.map((q) => {
       const r = find(q.connection)
       return { id: q.id, kind: q.kind, connection: r ? { id: r.id, name: r.name, host: r.signed_server ?? new URL(r.url).hostname } : null, agent: q.agent ?? null, requested_by: q.by, created_at: q.created_at, detail: q.detail, first_share: !!r && q.kind === "share" && !approved(r) }
@@ -289,9 +295,9 @@ export const connectionsHandlers: HttpHandler[] = [
   }),
   http.post(`${BASE}/requests/:id/decision`, async ({ params, request }) => {
     await wait(250)
-    if (!writer()) return forbidden("Ask an admin.")
+    if (!writer()) return forbidden()
     const i = reqs.findIndex((q) => q.id === params.id)
-    if (i < 0) return notFound()
+    if (i < 0) return invalid("This request is gone. Nothing changed.")
     const q = reqs[i]!, r = find(q.connection)
     const d = (await request.json()) as Decision
     reqs.splice(i, 1)
@@ -316,7 +322,7 @@ export const connectionsHandlers: HttpHandler[] = [
   }),
   http.get(`${BASE}/calls`, async ({ request }) => {
     await wait()
-    if (!writer()) return forbidden("Ask an admin.")
+    if (!writer()) return forbidden()
     const q = new URL(request.url).searchParams
     const rows = recs.filter((r) => !q.get("connection") || r.id === q.get("connection")).flatMap((r) => r.calls.map((c, i) => ({ ...c, id: `${r.id}_${i}`, connection: r.name })))
     const body: ConnectionCall[] = rows.filter((c) => !q.get("person") || c.person.id === q.get("person")).sort((a, b) => b.at.localeCompare(a.at)).slice(0, 50)
@@ -324,7 +330,7 @@ export const connectionsHandlers: HttpHandler[] = [
   }),
   http.get(`${BASE}/audience`, async ({ request }) => {
     await wait(120)
-    if (off()) return forbidden("Ask an admin.")
+    if (off()) return forbidden()
     const needle = (new URL(request.url).searchParams.get("q") ?? "").toLowerCase()
     const body: AudienceOptions = {
       people: PEOPLE.filter((p) => p.role !== "visitor" && p.name.toLowerCase().includes(needle)).map((p) => ({ id: p.id, name: p.name })),
@@ -335,17 +341,17 @@ export const connectionsHandlers: HttpHandler[] = [
   http.get(`${BASE}/:id`, async ({ params }) => {
     await wait()
     const r = find(params.id)
-    if (off()) return forbidden("Ask an admin.")
-    return r && visible(r) ? HttpResponse.json(detail(r)) : notFound()
+    if (off()) return forbidden()
+    return r && visible(r) ? HttpResponse.json(detail(r)) : gone()
   }),
   http.patch(`${BASE}/:id`, async ({ params, request }) => {
     await wait(250)
     const r = find(params.id)
-    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
-    if (!detail(r).can.edit) return forbidden("Ask an admin.")
+    if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
+    if (!detail(r).can.edit) return forbidden(NOT_YOURS)
     const b = (await request.json()) as { changes?: Changes; skills?: SkillsMode }
     if (b.skills) {
-      if (!writer()) return forbidden("Ask an admin.")
+      if (!writer()) return forbidden(ADMIN_ONLY)
       r.skills = b.skills
     }
     if (b.changes) {
@@ -364,8 +370,8 @@ export const connectionsHandlers: HttpHandler[] = [
   http.delete(`${BASE}/:id`, async ({ params }) => {
     await wait(250)
     const r = find(params.id)
-    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
-    if (!detail(r).can.edit) return forbidden("Ask an admin.")
+    if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
+    if (!detail(r).can.edit) return forbidden(NOT_YOURS)
     recs.splice(recs.indexOf(r), 1)
     for (let i = reqs.length - 1; i >= 0; i--) if (reqs[i]!.connection === r.id) reqs.splice(i, 1)
     return new HttpResponse(null, { status: 204 })
@@ -373,34 +379,36 @@ export const connectionsHandlers: HttpHandler[] = [
   http.put(`${BASE}/:id/key`, async ({ params, request }) => {
     await wait(300)
     const r = find(params.id)
-    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
-    if (!detail(r).can.edit) return forbidden("Ask an admin.")
+    if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
+    if (!detail(r).can.edit) return forbidden(NOT_YOURS)
     const b = (await request.json()) as { key: string }
-    if (!b.key.trim()) return invalid("Paste the key.")
+    if (!b.key.trim()) return invalid("Enter the key, then save again.")
     r.key = true
     return new HttpResponse(null, { status: 204 })
   }),
   http.post(`${BASE}/:id/pause`, async ({ params }) => {
     await wait(200)
     const r = find(params.id)
-    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
-    if (!detail(r).can.edit) return forbidden("Ask an admin.")
+    if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
+    if (!detail(r).can.edit) return forbidden(NOT_YOURS)
     r.paused = true
     return HttpResponse.json(detail(r))
   }),
   http.post(`${BASE}/:id/resume`, async ({ params }) => {
     await wait(200)
     const r = find(params.id)
-    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
-    if (!detail(r).can.resume) return forbidden("Ask an admin.")
+    if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
+    if (!detail(r).can.resume) return forbidden(NOT_YOURS)
     r.paused = false
     return HttpResponse.json(detail(r))
   }),
   http.post(`${BASE}/:id/shares`, async ({ params, request }) => {
     await wait(250)
     const r = find(params.id)
-    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
-    const s = addShare(r.shares, (await request.json()) as ShareBody)
+    if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
+    const b = (await request.json()) as ShareBody
+    if (b.audience === "person" && b.person_id === r.added_by.id) return invalid(`The person who added ${r.name} already reaches it.`)
+    const s = addShare(r.shares, b)
     if (s instanceof Response) return s
     if (s.state === "approved") { if (r.shares.filter((x) => x.state === "approved").length === 1) firstShare(r) }
     else openRequest(r, "share", AUDIENCE_NAME(s), person(me()!.id), s.id)
@@ -409,9 +417,9 @@ export const connectionsHandlers: HttpHandler[] = [
   http.delete(`${BASE}/:id/shares/:share`, async ({ params }) => {
     await wait(200)
     const r = find(params.id)
-    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
+    if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
     const i = r.shares.findIndex((s) => s.id === params.share)
-    if (i < 0) return notFound()
+    if (i < 0) return HttpResponse.json({ detail: "This share is gone. Nothing changed." }, { status: 404 })
     r.shares.splice(i, 1)
     for (let j = reqs.length - 1; j >= 0; j--) if (reqs[j]!.share === params.share) reqs.splice(j, 1)
     return new HttpResponse(null, { status: 204 })
@@ -419,24 +427,24 @@ export const connectionsHandlers: HttpHandler[] = [
   http.post(`${BASE}/:id/sign-in`, async ({ params }) => {
     await wait(300)
     const r = find(params.id)
-    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
+    if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
     r.signed_in.add(me()!.id)
     return HttpResponse.json({ link: `https://auth.example.com/sign-in/${r.id}` })
   }),
   http.delete(`${BASE}/:id/sign-in`, async ({ params }) => {
     await wait(200)
     const r = find(params.id)
-    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
+    if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
     r.signed_in.delete(me()!.id)
     return new HttpResponse(null, { status: 204 })
   }),
   http.put(`${BASE}/:id/tools/:name`, async ({ params, request }) => {
     await wait(200)
     const r = find(params.id)
-    if (off() || !r) return off() ? forbidden("Ask an admin.") : notFound()
-    if (!writer()) return forbidden("Ask an admin.")
+    if (off() || !r) return off() ? forbidden() : gone()
+    if (!writer()) return forbidden()
     const t = r.tools.find((x) => x.name === params.name)
-    if (!t) return notFound()
+    if (!t) return invalid("This connection does not list that tool. Check its tools again.")
     const b = (await request.json()) as { kind?: "read" | "change"; state: "approved" | "off" }
     Object.assign(t, { state: b.state, kind: b.kind ?? t.kind ?? t.suggested })
     if (!r.tools.some((x) => x.state === "waiting")) dropRequests(r, "tools")
@@ -445,10 +453,10 @@ export const connectionsHandlers: HttpHandler[] = [
   http.put(`${BASE}/:id/skills/:uri`, async ({ params }) => {
     await wait(200)
     const r = find(params.id)
-    if (off() || !r) return off() ? forbidden("Ask an admin.") : notFound()
-    if (!writer()) return forbidden("Ask an admin.")
+    if (off() || !r) return off() ? forbidden() : gone()
+    if (!writer()) return forbidden()
     const k = r.skill_list.find((x) => x.uri === decodeURIComponent(String(params.uri)))
-    if (!k) return notFound()
+    if (!k) return invalid("This connection does not list that skill.")
     k.state = "approved"
     if (!r.skill_list.some((x) => x.state === "waiting")) dropRequests(r, "skills")
     return HttpResponse.json(k)
@@ -456,18 +464,18 @@ export const connectionsHandlers: HttpHandler[] = [
   http.post(`${BASE}/:id/agents`, async ({ params, request }) => {
     await wait(250)
     const r = find(params.id)
-    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
+    if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
     const b = (await request.json()) as { agent_id: string }
     const a = AGENTS.find((x) => x.id === b.agent_id)
     if (!a) return notFound()
-    if ((agentShares[a.id] ?? []).some((s) => s.state === "approved") && !writer()) return forbidden("Ask an admin.")
+    if ((agentShares[a.id] ?? []).some((s) => s.state === "approved") && !writer()) return forbidden(NOT_YOURS)
     if (!r.agents.includes(a.id)) r.agents.push(a.id)
     return HttpResponse.json({ id: a.id, name: a.name, avatar: a.avatar ?? null }, { status: 201 })
   }),
   http.delete(`${BASE}/:id/agents/:agent`, async ({ params }) => {
     await wait(200)
     const r = find(params.id)
-    if (off() || !r || !visible(r)) return off() ? forbidden("Ask an admin.") : notFound()
+    if (off() || !r || !visible(r)) return off() ? forbidden() : gone()
     r.agents = r.agents.filter((a) => a !== params.agent)
     return new HttpResponse(null, { status: 204 })
   }),
@@ -475,17 +483,19 @@ export const connectionsHandlers: HttpHandler[] = [
   http.get("/api/agents/:id/shares", async ({ params }) => {
     await wait()
     const id = String(params.id)
-    if (off()) return forbidden("Ask an admin.")
+    if (off()) return forbidden()
     const body: AgentShares = { shares: agentShares[id] ?? [], refusal: refusal(id) }
     return HttpResponse.json(body)
   }),
   http.post("/api/agents/:id/shares", async ({ params, request }) => {
     await wait(250)
     const id = String(params.id)
-    if (off()) return forbidden("Ask an admin.")
+    if (off()) return forbidden()
     const no = refusal(id)
     if (no) return invalid(no)
-    const s = addShare((agentShares[id] ??= []), (await request.json()) as ShareBody)
+    const b = (await request.json()) as ShareBody
+    if (writer() && b.person_id === me()!.id) return invalid("You already see every agent from your coding tool.")
+    const s = addShare((agentShares[id] ??= []), b)
     if (s instanceof Response) return s
     if (s.state === "pending") reqs.unshift({ id: `rq_${++seq}`, kind: "share", connection: null, agent: { id, name: AGENTS.find((a) => a.id === id)!.name }, by: person(me()!.id), created_at: new Date().toISOString(), detail: AUDIENCE_NAME(s), share: s.id })
     return HttpResponse.json(s, { status: 201 })
@@ -493,7 +503,7 @@ export const connectionsHandlers: HttpHandler[] = [
   http.delete("/api/agents/:id/shares/:share", async ({ params }) => {
     await wait(200)
     const id = String(params.id)
-    if (off()) return forbidden("Ask an admin.")
+    if (off()) return forbidden()
     agentShares[id] = (agentShares[id] ?? []).filter((s) => s.id !== params.share)
     return new HttpResponse(null, { status: 204 })
   }),
