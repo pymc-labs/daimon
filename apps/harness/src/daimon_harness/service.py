@@ -163,8 +163,7 @@ def loop_adapter(
         binary = environ.get("HARNESS_CODEX_BINARY", "codex")
         if shutil.which(binary) is None:
             raise RuntimeError(
-                f"HARNESS_LOOP=codex needs the Codex binary ({binary!r}), which this image lacks; "
-                "the arm64 image ships none, so use the agents_sdk or pi loop there"
+                f"HARNESS_LOOP=codex needs the Codex binary ({binary!r}), which this image lacks"
             )
         return CodexModelAdapter()
     if loop == "pi":

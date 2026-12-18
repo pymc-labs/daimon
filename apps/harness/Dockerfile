@@ -1,7 +1,6 @@
 ARG TARGETARCH
 
-# Pinned linux/amd64 upstream release; upstream's arm64 build is not shipped, so that image has no
-# Codex and the harness refuses HARNESS_LOOP=codex at start-up. No npm or Rust toolchain at runtime.
+# Pinned upstream release per architecture. No npm or Rust toolchain at runtime.
 FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS codex-amd64
 ADD --checksum=sha256:86f268d81b898f3e144c5ecff2ad2fda2c5802e042d6195b72538fe0fa125057 \
     https://github.com/openai/codex/releases/download/rust-v0.162.1/codex-x86_64-unknown-linux-musl.tar.gz /tmp/codex.tar.gz
@@ -9,7 +8,10 @@ RUN mkdir /opt/codex && tar -xOf /tmp/codex.tar.gz codex-x86_64-unknown-linux-mu
     && chmod 755 /opt/codex/codex
 
 FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS codex-arm64
-RUN mkdir /opt/codex
+ADD --checksum=sha256:bf3ca2719f1143b1440fbd85c149379e696c782c50ad7991f8bfcec60b2600c1 \
+    https://github.com/openai/codex/releases/download/rust-v0.162.1/codex-aarch64-unknown-linux-musl.tar.gz /tmp/codex.tar.gz
+RUN mkdir /opt/codex && tar -xOf /tmp/codex.tar.gz codex-aarch64-unknown-linux-musl > /opt/codex/codex \
+    && chmod 755 /opt/codex/codex
 
 FROM codex-${TARGETARCH} AS codex
 
