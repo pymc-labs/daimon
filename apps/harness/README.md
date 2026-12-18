@@ -588,6 +588,8 @@ leaves a marker with a fresh nonce in the prompt; for a chat-completions model
 that lists video, the relay attaches the clip to the user message holding that
 marker, at most four clips and 14,000,000 bytes a turn. The bytes never reach
 the journal.
+Only a model of a chat-completions provider lists video, named or discovered,
+so any other model gets the "can't read videos" line and the saved file.
 
 The Codex provider uses the Responses wire API through an authenticated
 loopback relay. The relay sends requests to
