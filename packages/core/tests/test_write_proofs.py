@@ -1,0 +1,1040 @@
+"""Approval transactions through independent PostgreSQL connections."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid4
+
+import pytest
+from daimon.core._models import Tenant, WriteProof
+from daimon.core.door_approval import Decision, decide, run_id
+from daimon.core.stores import host_call_cards
+from daimon.core.stores import write_proofs as proofs
+from daimon.core.stores.access_policy import lock_access_policy
+from daimon.core.stores.domain import ProofEvidence, WriteProofRow
+from daimon.core.stores.mux_state import Clock, fixed_clock
+from daimon.testing.factories import make_platform_principal
+from sqlalchemy import event as sql_event
+from sqlalchemy import select, text, update
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
+
+from .factories.write_proofs import proof_evidence
+
+NOW = datetime(2026, 1, 15, tzinfo=UTC)
+ARGS = {"person": {"name": "Ada", "n": 1}}
+LIVE = proofs.Live(NOW + timedelta(minutes=3))
+
+
+def at(seconds: int) -> datetime:
+    return NOW + timedelta(seconds=seconds)
+
+
+async def compare(
+    _session: AsyncSession,
+    _tenant: UUID,
+    _incoming: proofs.Subject,
+    records: Mapping[UUID, proofs.Subject],
+) -> proofs.LockedAuthority:
+    return proofs.LockedAuthority(LIVE, dict.fromkeys(records, LIVE))
+
+
+def only(
+    execution: proofs.Authority, records: Mapping[UUID, proofs.Authority]
+) -> proofs.CompareAuthority:
+    async def compare_records(
+        _session: AsyncSession,
+        _tenant: UUID,
+        _subject: proofs.Subject,
+        incoming: Mapping[UUID, proofs.Subject],
+    ) -> proofs.LockedAuthority:
+        return proofs.LockedAuthority(
+            execution, {proof: records[proof] for proof in incoming if proof in records}
+        )
+
+    return compare_records
+
+
+@dataclass(frozen=True)
+class Case:
+    factory: async_sessionmaker[AsyncSession]
+    tenant: UUID
+    run: UUID
+    subject: proofs.Subject
+
+    def issue(
+        self, name: str = "first", *, seconds: int = 20, policy: Decision = Decision.ASK
+    ) -> proofs.Issue:
+        return proofs.Issue(
+            self.subject, name, policy, timedelta(seconds=seconds), ARGS, compare=compare
+        )
+
+    def claim(self, arguments: object = ARGS) -> proofs.Claim:
+        return proofs.Claim(self.subject, arguments, compare=compare)
+
+    def another_run(self) -> Case:
+        evidence = self.subject.evidence
+        source = evidence.source.model_copy(update={"message_id": "next-message"})
+        execution = evidence.execution.model_copy(update={"origin_id": str(uuid4())})
+        subject = replace(
+            self.subject,
+            evidence=evidence.model_copy(update={"source": source, "execution": execution}),
+        )
+        return replace(
+            self,
+            subject=subject,
+            run=run_id(
+                self.tenant,
+                source.guild_id,
+                source.parent_channel_id,
+                source.thread_id,
+                source.message_id,
+            ),
+        )
+
+    async def apply(
+        self,
+        session: AsyncSession,
+        incoming: proofs.Event,
+        *,
+        seconds: int = 0,
+        clock: Clock | None = None,
+    ) -> proofs.Result:
+        return await proofs.apply(
+            session,
+            tenant=self.tenant,
+            run=self.run,
+            event=incoming,
+            clock=clock if clock is not None else fixed_clock(at(seconds)),
+        )
+
+    async def commit(
+        self, incoming: proofs.Event, *, seconds: int = 0, clock: Clock | None = None
+    ) -> proofs.Result:
+        while True:
+            try:
+                async with self.factory.begin() as session:
+                    return await self.apply(session, incoming, seconds=seconds, clock=clock)
+            except proofs.Rediscover:
+                continue
+
+    async def issue_row(
+        self, name: str = "first", *, seconds: int = 20, created: int = 0
+    ) -> WriteProofRow:
+        result = await self.commit(self.issue(name, seconds=seconds), seconds=created)
+        assert result.outcome is proofs.Outcome.ISSUED
+        assert result.row is not None
+        return result.row
+
+    async def post(self, row: WriteProofRow, *, seconds: int = 1) -> None:
+        result = await self.commit(
+            proofs.Post(row.id, 0, f"card-{row.id}", True, compare=compare), seconds=seconds
+        )
+        assert result.outcome is proofs.Outcome.POSTED
+
+    async def answered(
+        self,
+        name: str = "first",
+        *,
+        answer: proofs.Answer = proofs.Answer.APPROVE,
+        timeout: int = 20,
+        created: int = 0,
+    ) -> WriteProofRow:
+        row = await self.issue_row(name, seconds=timeout, created=created)
+        await self.post(row, seconds=created + 1)
+        result = await self.commit(press(row, answer), seconds=created + 2)
+        assert result.outcome is proofs.Outcome.ANSWERED
+        assert result.row is not None
+        return result.row
+
+    async def claimed(self, *, seconds: int = 3) -> WriteProofRow:
+        result = await self.commit(self.claim(), seconds=seconds)
+        assert result.outcome is proofs.Outcome.CLAIMED
+        assert result.row is not None
+        return result.row
+
+    async def rows(self) -> dict[UUID, WriteProofRow]:
+        async with self.factory() as session:
+            return {
+                row.id: WriteProofRow.model_validate(row)
+                for row in await session.scalars(
+                    select(WriteProof).where(WriteProof.run_id == self.run)
+                )
+            }
+
+
+@pytest.fixture
+async def case(db_committing_engine: AsyncEngine) -> Case:
+    factory = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with factory.begin() as session:
+        principal = await make_platform_principal(
+            session, platform="discord", external_id="requester"
+        )
+    evidence = ProofEvidence.model_validate(proof_evidence(principal.id))
+    subject = proofs.Subject(
+        principal.account_id, principal.external_id, uuid4(), "sample", "change", evidence
+    )
+    return Case(
+        factory,
+        principal.tenant_id,
+        run_id(principal.tenant_id, "workspace", "room", "thread", "message"),
+        subject,
+    )
+
+
+def press(row: WriteProofRow, answer: proofs.Answer = proofs.Answer.APPROVE) -> proofs.Press:
+    return proofs.Press(
+        row.id, "requester", "workspace", "thread", f"card-{row.id}", True, answer, compare=compare
+    )
+
+
+def settlement(
+    row: WriteProofRow, resolution: proofs.Success | proofs.WriteResolution
+) -> proofs.Settlement:
+    assert row.claimed_at is not None
+    return proofs.Settlement(
+        row.id, row.claimed_at, row.evidence.execution.attempt_digest, resolution
+    )
+
+
+@contextmanager
+def observe_sql(engine: AsyncEngine, predicate: Callable[[str], bool]) -> Iterator[asyncio.Event]:
+    reached = asyncio.Event()
+
+    def before_cursor(_conn, _cursor, statement, _parameters, _context, _executemany) -> None:
+        if predicate(statement):
+            reached.set()
+
+    sql_event.listen(engine.sync_engine, "before_cursor_execute", before_cursor)
+    try:
+        yield reached
+    finally:
+        sql_event.remove(engine.sync_engine, "before_cursor_execute", before_cursor)
+
+
+def tenant_lock(statement: str) -> bool:
+    return statement.startswith("SELECT tenants.id ") and "FOR NO KEY UPDATE" in statement
+
+
+async def race(
+    case: Case,
+    engine: AsyncEngine,
+    first: proofs.Event,
+    second: proofs.Event,
+    *,
+    rollback: bool,
+    first_at: int,
+    second_at: int,
+) -> tuple[proofs.Result, proofs.Result]:
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks, case.factory() as session:
+        await session.begin()
+        before = await case.apply(session, first, seconds=first_at)
+        with observe_sql(engine, tenant_lock) as waiting:
+            competing = tasks.create_task(case.commit(second, seconds=second_at))
+            await waiting.wait()
+            if rollback:
+                await session.rollback()
+            else:
+                await session.commit()
+    return before, competing.result()
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_duplicate_issue_rediscovery_preserves_original(
+    case: Case,
+    db_committing_engine: AsyncEngine,
+    rollback: bool,
+) -> None:
+    first, second = await race(
+        case,
+        db_committing_engine,
+        case.issue(),
+        case.issue(seconds=60),
+        rollback=rollback,
+        first_at=0,
+        second_at=1,
+    )
+    assert first.outcome is proofs.Outcome.ISSUED
+    assert second.outcome is (proofs.Outcome.ISSUED if rollback else proofs.Outcome.REPLAYED)
+    assert first.row is not None and second.row is not None
+    assert first.row.id == second.row.id
+    assert await case.rows() == {second.row.id: second.row}
+    assert second.row.expires_at == (at(61) if rollback else at(20))
+
+
+@pytest.mark.parametrize("first_answer", [proofs.Answer.APPROVE, proofs.Answer.DENY])
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_competing_answers_preserve_first_commit(
+    case: Case,
+    db_committing_engine: AsyncEngine,
+    first_answer: proofs.Answer,
+    rollback: bool,
+) -> None:
+    row = await case.issue_row()
+    await case.post(row)
+    other = proofs.Answer.DENY if first_answer == proofs.Answer.APPROVE else proofs.Answer.APPROVE
+    first, second = await race(
+        case,
+        db_committing_engine,
+        press(row, first_answer),
+        press(row, other),
+        rollback=rollback,
+        first_at=2,
+        second_at=3,
+    )
+    assert first.outcome is proofs.Outcome.ANSWERED
+    assert second.outcome is (proofs.Outcome.ANSWERED if rollback else proofs.Outcome.UNCHANGED)
+    assert second.row is not None
+    answer = other if rollback else first_answer
+    assert second.row.status == ("approved" if answer == proofs.Answer.APPROVE else "denied")
+    assert second.row.answered_at == (at(3) if rollback else at(2))
+    assert await case.rows() == {row.id: second.row}
+
+
+@pytest.mark.parametrize("first_kind", ["stop", "claim"])
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_stop_claim_both_commit_orders(
+    case: Case,
+    db_committing_engine: AsyncEngine,
+    first_kind: str,
+    rollback: bool,
+) -> None:
+    row = await case.answered()
+    stop = proofs.Stop(case.subject.evidence.execution)
+    claim = case.claim()
+    first, second = (stop, claim) if first_kind == "stop" else (claim, stop)
+    await race(
+        case, db_committing_engine, first, second, rollback=rollback, first_at=3, second_at=4
+    )
+    state = (await case.rows())[row.id]
+    claim_committed = (first_kind == "claim") != rollback
+    assert state.status == ("claimed" if claim_committed else "retired")
+    if claim_committed:
+        reply = await case.commit(settlement(state, proofs.Success("created 42")), seconds=5)
+        assert reply.row is not None and reply.row.status == "done"
+    else:
+        assert state.claimed_at is None
+
+
+@pytest.mark.parametrize("rollback", [True, False])
+async def test_permit_requires_consumed_commit(
+    case: Case, db_committing_engine: AsyncEngine, rollback: bool
+) -> None:
+    row = await case.answered()
+    first, second = await race(
+        case,
+        db_committing_engine,
+        case.claim(),
+        case.claim(),
+        rollback=rollback,
+        first_at=3,
+        second_at=4,
+    )
+    assert first.row is not None and first.row.claimed_at == at(3)
+    if rollback:
+        assert second.row is not None and second.row.claimed_at == at(4)
+        assert (await case.rows())[row.id] == second.row
+    else:
+        assert second == proofs.Result(proofs.Outcome.WAIT)
+        assert (await case.rows())[row.id] == first.row
+    assert (await case.commit(case.claim(), seconds=5)).outcome is proofs.Outcome.WAIT
+
+
+@pytest.mark.parametrize("kind", ["answer", "claim"])
+async def test_claim_clock_after_lock(
+    case: Case, db_committing_engine: AsyncEngine, kind: str
+) -> None:
+    row = await case.issue_row()
+    await case.post(row)
+    if kind == "claim":
+        assert (await case.commit(press(row), seconds=3)).outcome is proofs.Outcome.ANSWERED
+    operation = press(row) if kind == "answer" else case.claim()
+    sample = at(19)
+
+    async def clock(_session: AsyncSession) -> datetime:
+        return sample
+
+    async with asyncio.timeout(4), asyncio.TaskGroup() as tasks, case.factory.begin() as holder:
+        await lock_access_policy(holder, tenant_id=case.tenant)
+        with observe_sql(db_committing_engine, tenant_lock) as waiting:
+            result = tasks.create_task(case.commit(operation, clock=clock))
+            await waiting.wait()
+            sample = at(20)
+    assert (await case.rows())[row.id].status == "expired"
+    assert result.result().row is None or result.result().row.claimed_at is None
+
+
+@pytest.mark.parametrize("first_kind", ["expire", "press"])
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_expiry_and_press_commit_or_rollback(
+    case: Case,
+    db_committing_engine: AsyncEngine,
+    first_kind: str,
+    rollback: bool,
+) -> None:
+    row = await case.issue_row()
+    await case.post(row)
+    expire, answer = proofs.Expire(row.id), press(row, proofs.Answer.DENY)
+    expire_first = first_kind == "expire"
+    await race(
+        case,
+        db_committing_engine,
+        expire if expire_first else answer,
+        answer if expire_first else expire,
+        rollback=rollback,
+        first_at=20 if expire_first else 19,
+        second_at=19 if expire_first else 20,
+    )
+    status = "expired" if expire_first != rollback else "denied"
+    assert (await case.rows())[row.id].status == status
+
+
+@pytest.mark.parametrize(
+    "resolution", [proofs.Success("created 42"), proofs.WriteResolution.REFUSED]
+)
+async def test_exact_replay_precedes_repeat_block(
+    case: Case,
+    resolution: proofs.Success | proofs.WriteResolution,
+) -> None:
+    row = await case.answered()
+    assert (await case.commit(case.issue(), seconds=2)).outcome is proofs.Outcome.REPLAYED
+    claimed = await case.claimed()
+    loss = await case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=4)
+    lost_execution = replace(case.issue(), compare=only(proofs.Unavailable.INVALIDATED, {}))
+
+    assert loss.row is not None
+    assert (await case.commit(lost_execution, seconds=5)) == proofs.Result(
+        proofs.Outcome.REPLAYED, loss.row
+    )
+    assert (await case.commit(case.issue("new"), seconds=5)).outcome is proofs.Outcome.REFUSED
+
+    final = await case.commit(settlement(claimed, resolution), seconds=6)
+    assert (await case.commit(lost_execution, seconds=7)) == proofs.Result(
+        proofs.Outcome.REPLAYED, final.row
+    )
+    assert final.row is not None and final.row.unconfirmed_at == at(4)
+    assert set(await case.rows()) == {row.id}
+
+
+async def test_replay_retires_invalid_unused_record_without_returning_a_new_issue(
+    case: Case,
+) -> None:
+    row = await case.answered()
+    missing = replace(case.issue(), compare=only(proofs.Unavailable.UNKNOWN, {}))
+    stale = replace(
+        case.issue(),
+        compare=only(proofs.Unavailable.INVALIDATED, {row.id: proofs.Unavailable.INVALIDATED}),
+    )
+    assert await case.commit(missing, seconds=4) == proofs.Result(proofs.Outcome.REPLAYED, row)
+    result = await case.commit(stale, seconds=5)
+    assert result.outcome is proofs.Outcome.REPLAYED
+    assert result.row is not None and result.row.status == "retired"
+    assert result.row.expires_at == at(20)
+
+
+@pytest.mark.parametrize("live_twin", [True, False])
+async def test_expired_twin_does_not_hide_live_claim(case: Case, live_twin: bool) -> None:
+    older = await case.answered("older", timeout=5)
+    later = await case.answered("later", timeout=20 if live_twin else 4, created=1)
+    result = await case.commit(case.claim(), seconds=5)
+    rows = await case.rows()
+    assert rows[older.id].status == "expired"
+    if live_twin:
+        assert result.outcome is proofs.Outcome.CLAIMED
+        assert result.row == rows[later.id]
+        assert rows[later.id].status == "claimed"
+    else:
+        assert result.outcome is proofs.Outcome.UNCHANGED
+        assert rows[later.id].status == "expired"
+
+
+@pytest.mark.parametrize("execution_valid", [True, False])
+async def test_invalid_twin_does_not_hide_live_claim(case: Case, execution_valid: bool) -> None:
+    older = await case.answered("older")
+    later = await case.answered("later", created=1)
+    execution = LIVE if execution_valid else proofs.Unavailable.INVALIDATED
+    claim = replace(
+        case.claim(),
+        compare=only(execution, {older.id: proofs.Unavailable.INVALIDATED, later.id: LIVE}),
+    )
+    result = await case.commit(claim, seconds=4)
+    rows = await case.rows()
+    assert rows[older.id].status == "retired"
+    assert rows[later.id].status == ("claimed" if execution_valid else "approved")
+    assert result.outcome is (proofs.Outcome.CLAIMED if execution_valid else proofs.Outcome.REFUSED)
+
+
+async def test_changed_arguments_leave_grant_unused(case: Case) -> None:
+    row = await case.answered()
+    result = await case.commit(case.claim({"person": {"name": "Ada", "n": 2}}), seconds=4)
+    assert result == proofs.Result(proofs.Outcome.UNCHANGED)
+    assert await case.rows() == {row.id: row}
+    result = await case.commit(case.claim(b'{"person":{"n":1.00,"name":"Ada"}}'), seconds=5)
+    assert result.row is not None and result.row.arguments == '{"person":{"name":"Ada","n":1}}'
+
+
+async def test_other_admin_cannot_press(case: Case) -> None:
+    row = await case.issue_row()
+    await case.post(row)
+    for false_control in (
+        replace(press(row), requester="admin"),
+        replace(press(row), thread="other"),
+        replace(press(row), message="copy"),
+        replace(press(row), enabled_control=False),
+    ):
+        assert await case.commit(false_control) == proofs.Result(proofs.Outcome.REFUSED)
+    allowed = await case.commit(press(row), seconds=2)
+    assert allowed.outcome is proofs.Outcome.ANSWERED
+
+
+async def test_local_timeout_cannot_deny_committed_press(case: Case) -> None:
+    row = await case.issue_row()
+    await case.post(row)
+    answer = await case.commit(press(row), seconds=19)
+    assert answer.row is not None
+    assert (
+        await case.commit(proofs.Expire(row.id), seconds=19)
+    ).outcome is proofs.Outcome.UNCHANGED
+    assert (await case.rows())[row.id] == answer.row
+
+
+@pytest.mark.parametrize("first_kind", ["ack", "press"])
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_press_between_enable_and_ack(
+    case: Case,
+    db_committing_engine: AsyncEngine,
+    first_kind: str,
+    rollback: bool,
+) -> None:
+    row = await case.issue_row()
+    await case.post(row)
+    ack = proofs.EnableAck(row.id, compare=compare)
+    press_first = first_kind == "press"
+    first, second = await race(
+        case,
+        db_committing_engine,
+        press(row) if press_first else ack,
+        ack if press_first else press(row),
+        rollback=rollback,
+        first_at=2,
+        second_at=3,
+    )
+    assert first.outcome is (proofs.Outcome.ANSWERED if press_first else proofs.Outcome.ENABLED)
+    assert second.outcome is (
+        (proofs.Outcome.ENABLED if rollback else proofs.Outcome.DISABLE)
+        if press_first
+        else proofs.Outcome.ANSWERED
+    )
+    after = (await case.rows())[row.id]
+    assert after.status == ("pending" if press_first and rollback else "approved")
+    assert after.card.message_ids == (f"card-{row.id}",)
+
+
+@pytest.mark.parametrize("ends", ["stop", "expiry"])
+@pytest.mark.parametrize("first_kind", ["post", "end"])
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_partial_post_and_late_message_id(
+    case: Case,
+    db_committing_engine: AsyncEngine,
+    ends: str,
+    first_kind: str,
+    rollback: bool,
+) -> None:
+    row = await case.issue_row()
+    assert (
+        await case.commit(proofs.Post(row.id, 0, "part-one", False, compare=compare))
+    ).outcome is proofs.Outcome.FRAGMENT_RECORDED
+    final = proofs.Post(row.id, 1, f"card-{row.id}", True, compare=compare)
+    end = proofs.Stop(case.subject.evidence.execution) if ends == "stop" else proofs.Expire(row.id)
+    post_first = first_kind == "post"
+    first, second = await race(
+        case,
+        db_committing_engine,
+        final if post_first else end,
+        end if post_first else final,
+        rollback=rollback,
+        first_at=2 if post_first else 21,
+        second_at=21 if post_first else 2,
+    )
+    after = (await case.rows())[row.id]
+    assert after.card.message_ids == (
+        ("part-one",) if post_first and rollback else ("part-one", f"card-{row.id}")
+    )
+    assert after.card.posted is (post_first != rollback)
+    status = (
+        "pending" if not post_first and rollback else ("retired" if ends == "stop" else "expired")
+    )
+    assert after.status == status
+    if not post_first and not rollback:
+        assert second.outcome is proofs.Outcome.LATE_FRAGMENT
+    if post_first:
+        assert first.outcome is proofs.Outcome.POSTED
+
+
+async def test_completed_locator_cannot_be_replaced(case: Case) -> None:
+    answered = await case.answered()
+    repeated = proofs.Post(answered.id, 0, f"card-{answered.id}", True, compare=compare)
+    assert await case.commit(repeated, seconds=4) == proofs.Result(
+        proofs.Outcome.UNCHANGED, answered
+    )
+    conflicting = replace(repeated, position=1, message_id="replacement")
+    assert await case.commit(conflicting, seconds=5) == proofs.Result(
+        proofs.Outcome.DISABLE, answered
+    )
+    assert await case.rows() == {answered.id: answered}
+
+
+@pytest.mark.parametrize("failure_first", [False, True])
+@pytest.mark.parametrize("rollback", [False, True])
+async def test_enable_failure_and_stop_race(
+    case: Case,
+    db_committing_engine: AsyncEngine,
+    failure_first: bool,
+    rollback: bool,
+) -> None:
+    row = await case.issue_row()
+    await case.post(row)
+    failure, answer = proofs.EnableFailed(row.id), press(row)
+    await race(
+        case,
+        db_committing_engine,
+        failure if failure_first else answer,
+        answer if failure_first else failure,
+        rollback=rollback,
+        first_at=2,
+        second_at=3,
+    )
+    after = (await case.rows())[row.id]
+    assert after.status == ("retired" if failure_first != rollback else "approved")
+    assert after.card.posted
+    await case.commit(proofs.Stop(case.subject.evidence.execution), seconds=4)
+    assert (
+        await case.commit(proofs.EnableAck(row.id, compare=compare), seconds=5)
+    ).outcome is proofs.Outcome.DISABLE
+    assert (await case.commit(case.claim(), seconds=6)).outcome is proofs.Outcome.UNCHANGED
+
+
+@pytest.mark.parametrize("failure", ["definitive", "unknown", "invalidated"])
+async def test_approved_unknown_confirmation_expires(case: Case, failure: str) -> None:
+    row = await case.answered()
+    if failure == "definitive":
+        result = await case.commit(proofs.ConfirmFailed(row.id), seconds=4)
+        assert result.outcome is proofs.Outcome.RETIRED
+    else:
+        check = compare if failure == "unknown" else only(proofs.Unavailable.INVALIDATED, {})
+        result = await case.commit(proofs.ConfirmUnknown(row.id, compare=check), seconds=4)
+        assert result.outcome is (
+            proofs.Outcome.UNCHANGED if failure == "unknown" else proofs.Outcome.RETIRED
+        )
+    await case.commit(proofs.Expire(row.id), seconds=20)
+    state = (await case.rows())[row.id]
+    assert state.status == ("expired" if failure == "unknown" else "retired")
+    assert state.claimed_at is None
+
+
+@pytest.mark.parametrize("deny_first", [True, False])
+async def test_mixed_twins_keep_individual_states(case: Case, deny_first: bool) -> None:
+    older = await case.issue_row("older")
+    later = await case.issue_row("later")
+    await case.post(older)
+    await case.post(later)
+    approve, deny = press(older), press(later, proofs.Answer.DENY)
+    for answer in (deny, approve) if deny_first else (approve, deny):
+        assert (await case.commit(answer, seconds=3)).outcome is proofs.Outcome.ANSWERED
+    claimed = await case.claimed(seconds=4)
+    assert claimed.id == older.id
+    await case.commit(settlement(claimed, proofs.Success("created 42")), seconds=5)
+    assert (await case.rows())[later.id].receipt is None
+    assert (await case.rows())[later.id].status == "denied"
+
+
+async def test_denial_blocks_fresh_identical_card(case: Case) -> None:
+    unused = await case.issue_row("sibling")
+    await case.answered(answer=proofs.Answer.DENY)
+    assert (await case.commit(case.issue("fresh"), seconds=3)).outcome is proofs.Outcome.REFUSED
+    assert (await case.rows())[unused.id].status == "pending"
+    other = case.another_run()
+    assert (await other.commit(other.issue("fresh"), seconds=3)).outcome is proofs.Outcome.ISSUED
+
+
+async def test_denial_survives_rule_change(case: Case) -> None:
+    await case.answered(answer=proofs.Answer.DENY)
+    assert (
+        await case.commit(case.issue("standing", policy=Decision.AUTOMATIC_UNAVAILABLE), seconds=3)
+    ).outcome is proofs.Outcome.REFUSED
+    assert (await case.commit(case.issue("fresh"), seconds=3)).outcome is proofs.Outcome.REFUSED
+
+
+async def test_independent_twins_dispatch_twice(case: Case) -> None:
+    older = await case.issue_row("older")
+    later = await case.answered("later", created=1)
+    await case.post(older)
+    await case.commit(press(older), seconds=4)
+    for row in (older, later):
+        claimed = await case.claimed(seconds=5)
+        assert claimed.id == row.id
+        assert (await case.commit(case.claim(), seconds=5)).outcome is proofs.Outcome.WAIT
+        result = await case.commit(
+            settlement(claimed, proofs.Success(f"created {row.id}")), seconds=6
+        )
+        assert result.row is not None and result.row.receipt is not None
+        assert result.row.receipt.text == f"created {row.id}"
+    assert (await case.commit(case.claim(), seconds=7)).outcome is proofs.Outcome.UNCHANGED
+
+
+async def test_uncertainty_precedes_new_card(case: Case) -> None:
+    first = await case.answered()
+    claimed = await case.claimed()
+    await case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=4)
+    assert await case.commit(case.issue("retry"), seconds=5) == proofs.Result(
+        proofs.Outcome.REFUSED
+    )
+    assert set(await case.rows()) == {first.id}
+
+
+async def test_lost_reply_blocks_approved_twin(case: Case) -> None:
+    first = await case.answered()
+    claimed = await case.claimed()
+    twin = await case.answered("twin", created=4)
+    assert claimed.id == first.id
+    assert (await case.commit(case.claim(), seconds=7)).outcome is proofs.Outcome.WAIT
+    await case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=8)
+    assert (await case.commit(case.claim(), seconds=9)).outcome is proofs.Outcome.REFUSED
+    assert (await case.rows())[twin.id].status == "retired"
+
+
+@pytest.mark.parametrize(
+    "resolution",
+    [proofs.Success("created 42"), proofs.WriteResolution.REFUSED],
+    ids=["success", "refusal"],
+)
+async def test_backwards_clock_and_late_finish(
+    case: Case, resolution: proofs.Success | proofs.WriteResolution
+) -> None:
+    row = await case.issue_row(created=5)
+    await case.post(row, seconds=1)
+    answer = await case.commit(press(row), seconds=2)
+    assert answer.row is not None and answer.row.answered_at == at(5)
+    claimed = await case.claimed(seconds=3)
+    assert claimed.claimed_at == at(5)
+    loss = await case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=4)
+    assert loss.row is not None
+    assert loss.row.finished_at == loss.row.unconfirmed_at == at(5)
+    assert loss.row.receipt is not None and loss.row.receipt.reason == "answer_lost"
+    final = await case.commit(settlement(claimed, resolution), seconds=1)
+    assert final.row is not None
+    assert final.row.finished_at == final.row.unconfirmed_at == at(5)
+
+
+async def test_late_success_keeps_block(case: Case) -> None:
+    await case.answered()
+    claimed = await case.claimed()
+    await case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=4)
+    late = await case.commit(settlement(claimed, proofs.Success("created 42")), seconds=8)
+    assert late.row is not None and late.row.status == "done"
+    assert late.row.unconfirmed_at == at(4) and late.row.finished_at == at(8)
+    assert (await case.commit(case.issue("retry"), seconds=9)).outcome is proofs.Outcome.REFUSED
+
+
+async def test_late_refusal_keeps_block(case: Case) -> None:
+    await case.answered()
+    claimed = await case.claimed()
+    await case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=4)
+    late = await case.commit(settlement(claimed, proofs.WriteResolution.REFUSED), seconds=8)
+    assert late.row is not None and late.row.status == "failed"
+    assert late.row.unconfirmed_at == at(4) and late.row.finished_at == at(8)
+    assert (await case.commit(case.issue("retry"), seconds=9)).outcome is proofs.Outcome.REFUSED
+
+
+async def test_distinct_change_after_loss(case: Case) -> None:
+    await case.answered()
+    claimed = await case.claimed()
+    await case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=4)
+    different = {"person": {"name": "Bea", "n": 1}}
+    issued = await case.commit(replace(case.issue("distinct"), arguments=different), seconds=5)
+    assert issued.row is not None
+    await case.post(issued.row, seconds=6)
+    await case.commit(press(issued.row), seconds=7)
+    next_claim = await case.commit(case.claim(different), seconds=8)
+    assert next_claim.row is not None and next_claim.row.id == issued.row.id
+    assert (await case.rows())[claimed.id].status == "unconfirmed"
+
+
+@pytest.mark.parametrize("policy", [Decision.AUTOMATIC_UNAVAILABLE, Decision.REFUSE])
+async def test_automatic_repeat_unavailable(case: Case, policy: Decision) -> None:
+    assert await case.commit(case.issue("first", policy=policy)) == proofs.Result(
+        proofs.Outcome.REFUSED
+    )
+    assert await case.commit(case.issue("other", policy=policy)) == proofs.Result(
+        proofs.Outcome.REFUSED
+    )
+    assert await case.rows() == {}
+
+
+def test_abandoned_approved_read_fails() -> None:
+    # Explicit read approvals cannot be issued in this schema. Read-loss settlement
+    # will need its own persisted proof kind when the approval path is available.
+    assert (
+        decide(
+            reserved=True,
+            verified=True,
+            declared="read",
+            denied=False,
+            read_only=False,
+            explicit_ask=True,
+            operator_write=False,
+            attended_write=True,
+            automatic=False,
+        )
+        is Decision.REFUSE
+    )
+
+
+async def test_signed_ask_cap_per_origin(case: Case, db_committing_engine: AsyncEngine) -> None:
+    for tool in ("first", "second", "third", "fourth"):
+        subject = replace(case.subject, tool=tool)
+        issued = await case.commit(replace(case.issue(tool), subject=subject))
+        assert issued.outcome is proofs.Outcome.ISSUED
+        if tool == "second":
+            assert issued.row is not None
+            await case.post(issued.row)
+            await case.commit(press(issued.row, proofs.Answer.DENY), seconds=2)
+    fifth = replace(case.issue("fifth"), subject=replace(case.subject, tool="fifth"))
+    sixth = replace(case.issue("sixth"), subject=replace(case.subject, tool="sixth"))
+    first, second = await race(
+        case,
+        db_committing_engine,
+        fifth,
+        sixth,
+        rollback=False,
+        first_at=3,
+        second_at=3,
+    )
+    assert first.outcome is proofs.Outcome.ISSUED and second.outcome is proofs.Outcome.REFUSED
+    assert await case.commit(fifth, seconds=4) == proofs.Result(proofs.Outcome.REPLAYED, first.row)
+    assert len(await case.rows()) == 5
+    async with case.factory.begin() as session:
+        ordinary = await host_call_cards.create_card(
+            session,
+            tenant_id=case.tenant,
+            origin_id=UUID(case.subject.evidence.execution.origin_id),
+            requester_account_id=case.subject.account_id,
+            requester_platform_user_id=case.subject.platform_user_id,
+            platform="discord",
+            channel_id="room",
+            thread_id="thread",
+            executing_agent_id=case.subject.agent_id,
+            executing_ma_agent_id="agent",
+            agent_name="Agent",
+            tool_name="ordinary",
+            args_digest="digest",
+            reference={},
+            expires_at=at(20),
+        )
+        assert ordinary is not None and ordinary.fresh
+    other = case.another_run()
+    assert (await other.commit(other.issue(), seconds=4)).outcome is proofs.Outcome.ISSUED
+
+
+async def test_claim_commit_ack_lost(case: Case) -> None:
+    row = await case.answered()
+    async with case.factory() as session:
+        await session.begin()
+        await case.apply(session, case.claim(), seconds=3)
+        # Losing the commit acknowledgement leaves the persisted claim as the only evidence.
+        await session.commit()
+    assert (await case.commit(case.claim(), seconds=4)).outcome is proofs.Outcome.WAIT
+    await proofs.sweep(case.factory, clock=fixed_clock(at(33)))
+    after = (await case.rows())[row.id]
+    assert after.status == "unconfirmed" and after.receipt is not None
+    assert after.receipt.reason == "abandoned"
+    assert after.finished_at == after.unconfirmed_at == at(33)
+
+
+async def test_sweep_waits_for_tenant_before_locking_a_claim(case: Case) -> None:
+    await case.answered()
+    claimed = await case.claimed()
+    samples = 0
+
+    async def clock(_session: AsyncSession) -> datetime:
+        nonlocal samples
+        samples += 1
+        if samples == 2:
+            async with case.factory.begin() as other:
+                statement = (
+                    select(Tenant.id).where(Tenant.id == case.tenant).with_for_update(nowait=True)
+                )
+                with pytest.raises(DBAPIError) as busy:
+                    async with other.begin_nested():
+                        await other.execute(statement)
+                assert busy.value.orig.sqlstate == "55P03"
+        return at(33)
+
+    await proofs.sweep(case.factory, clock=clock)
+    assert (await case.rows())[claimed.id].status == "unconfirmed"
+
+
+@pytest.mark.parametrize("sweep_first", [True, False])
+@pytest.mark.parametrize("rollback", [True, False])
+async def test_sweep_and_settlement_commit_or_rollback(
+    case: Case,
+    db_committing_engine: AsyncEngine,
+    sweep_first: bool,
+    rollback: bool,
+) -> None:
+    await case.answered()
+    original = await case.claimed()
+    twin = await case.answered("twin", timeout=60, created=4)
+    # Before A_deadline an otherwise unresolved claim and its sibling stay live.
+    await proofs.sweep(case.factory, clock=fixed_clock(at(32)))
+    assert (await case.rows())[original.id].status == "claimed"
+    assert (await case.rows())[twin.id].status == "approved"
+
+    abandoned = settlement(original, proofs.WriteResolution.ABANDONED)
+    success = settlement(original, proofs.Success("created 42"))
+    await race(
+        case,
+        db_committing_engine,
+        abandoned if sweep_first else success,
+        success if sweep_first else abandoned,
+        rollback=rollback,
+        first_at=33,
+        second_at=34,
+    )
+    states = await case.rows()
+    abandonment_won = sweep_first != rollback
+    assert states[twin.id].status == ("retired" if abandonment_won else "approved")
+    assert states[original.id].unconfirmed_at == (
+        (at(33) if sweep_first else at(34)) if abandonment_won else None
+    )
+    assert states[original.id].status == ("unconfirmed" if not sweep_first and rollback else "done")
+
+
+async def test_retention_ages_latest_finish_and_requires_closed_run(case: Case) -> None:
+    await case.answered()
+    claimed = await case.claimed()
+    await case.commit(settlement(claimed, proofs.WriteResolution.LOST), seconds=4)
+    await case.commit(settlement(claimed, proofs.Success("created 42")), seconds=25)
+    month = 30 * 24 * 60 * 60
+    await proofs.sweep(case.factory, clock=fixed_clock(at(month + 26)))
+    assert set(await case.rows()) == {claimed.id}
+    assert (
+        await case.commit(proofs.PruneClosedRun(case.run), seconds=month + 24)
+    ).outcome is proofs.Outcome.UNCHANGED
+    assert (
+        await case.commit(proofs.PruneClosedRun(case.run), seconds=month + 25)
+    ).outcome is proofs.Outcome.PRUNED
+    assert await case.rows() == {}
+
+
+async def test_invalid_or_unknown_proof_check_cannot_consume(case: Case) -> None:
+    row = await case.answered()
+    arrival = replace(case.claim(), compare=only(LIVE, {}))
+    assert (await case.commit(arrival, seconds=4)).outcome is proofs.Outcome.UNCHANGED
+    assert await case.rows() == {row.id: row}
+
+
+async def test_blocked_claim_retires_different_attempt_and_pending_rows(case: Case) -> None:
+    await case.answered()
+    claimed = await case.claimed()
+    pending = await case.issue_row("pending")
+    sibling = await case.answered("sibling")
+    # Seed a valid historic block to exercise the cleanup of peers already present
+    # when an arrival sees it. The uncertainty writer normally retires them itself.
+    async with case.factory.begin() as session:
+        evidence = sibling.evidence.model_dump(mode="json")
+        evidence["execution"]["attempt_digest"] = "B" * 42 + "A"
+        await session.execute(
+            update(WriteProof).where(WriteProof.id == sibling.id).values(evidence=evidence)
+        )
+        await session.execute(
+            update(WriteProof)
+            .where(WriteProof.id == claimed.id)
+            .values(
+                status="unconfirmed",
+                finished_at=at(10),
+                unconfirmed_at=at(10),
+                receipt={"reason": "abandoned"},
+            )
+        )
+    assert (await case.commit(case.claim(), seconds=11)).outcome is proofs.Outcome.REFUSED
+    rows = await case.rows()
+    assert rows[pending.id].status == rows[sibling.id].status == "retired"
+
+
+async def test_ask_capacity_uses_run_index_on_representative_history(
+    case: Case, record_property
+) -> None:
+    await case.issue_row()
+    async with case.factory.begin() as session:
+        await session.execute(
+            text("""
+            INSERT INTO write_proofs
+                (id, tenant_id, account_id, platform_user_id, agent_id, run_id, decision_id,
+                 server, tool, arguments, evidence, card, status, created_at, expires_at)
+            SELECT gen_random_uuid(), tenant_id, account_id, platform_user_id, agent_id,
+                   gen_random_uuid(), decision_id, server, tool, arguments, evidence, card,
+                   status, created_at, expires_at
+            FROM write_proofs CROSS JOIN generate_series(1, 12000)
+            WHERE run_id = :run
+        """),
+            {"run": case.run},
+        )
+        await session.execute(text("ANALYZE write_proofs"))
+        plan = list(
+            await session.scalars(
+                text("""
+            EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+            SELECT count(*) FROM write_proofs
+            WHERE tenant_id = :tenant AND run_id = :run
+              AND evidence #>> '{execution,origin_id}' = :origin
+              AND status IN ('pending', 'denied')
+        """),
+                {
+                    "tenant": case.tenant,
+                    "run": case.run,
+                    "origin": case.subject.evidence.execution.origin_id,
+                },
+            )
+        )
+    record_property("ask_capacity_plan", "\n".join(plan))
+    assert any("Index Cond:" in line and "tenant_id" in line and "run_id" in line for line in plan)
+
+
+async def test_post_failure_and_unknown_authority_cannot_enable(case: Case) -> None:
+    row = await case.issue_row()
+    unknown = only(proofs.Unavailable.UNKNOWN, {})
+    result = await case.commit(proofs.Post(row.id, 0, "part-one", True, compare=unknown))
+    assert result.outcome is proofs.Outcome.DISABLE
+    failed = await case.commit(proofs.PostFailed(row.id), seconds=1)
+    assert failed.outcome is proofs.Outcome.RETIRED
+    assert failed.row is not None
+    assert failed.row.card.message_ids == ("part-one",)
+    assert not failed.row.card.posted
+
+
+async def test_prior_human_write_cannot_be_repeated_automatically(case: Case) -> None:
+    await case.answered()
+    claimed = await case.claimed()
+    await case.commit(settlement(claimed, proofs.Success("created 42")), seconds=4)
+    assert (
+        await case.commit(case.issue("standing", policy=Decision.AUTOMATIC_UNAVAILABLE), seconds=5)
+    ).outcome is proofs.Outcome.REFUSED
+    assert set(await case.rows()) == {claimed.id}
+
+
+async def test_explicit_read_waits_for_supported_path(case: Case) -> None:
+    read = replace(case.issue(policy=Decision.READ), arguments=None)
+    assert await case.commit(read) == proofs.Result(proofs.Outcome.REFUSED)
+    assert await case.rows() == {}
+
+
+async def test_exact_native_decision_refuses_different_immutable_inputs(case: Case) -> None:
+    original = await case.issue_row()
+    changed = replace(case.issue(), arguments={"person": {"name": "Bea", "n": 1}})
+    assert await case.commit(changed, seconds=4) == proofs.Result(proofs.Outcome.REFUSED)
+    assert await case.rows() == {original.id: original}
