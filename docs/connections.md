@@ -28,15 +28,14 @@ Choose how people sign in to the server:
 | Shared key | Everyone uses one key, saved with the connection. | Anyone |
 | Each person signs in | Each person signs in with their own account on the server. | Anyone |
 | Signed by Daimon | Daimon signs each call with the person who makes it. | An admin |
-| Signed by Daimon, with Spaces | The server also answers by the person's Spaces. | An admin |
 
-A server that anyone may add needs a public `https` address. Daimon asks for a shared key in a private form, never in the conversation. It shows the saved key to nobody.
+A server that anyone may add needs a public `https` address. Daimon asks for a shared key in a private form, never in the conversation, and opens that form as soon as a shared-key connection is added. It shows the saved key to nobody.
 
 Daimon shows a connection's full address only to the person who added it and to admins. Everyone else sees the server's host name.
 
 An admin picks a signed server from those an operator opened to people's coding tools. An operator opens one with `direct_calls` in [`DAIMON_MCP_IDENTITY__SERVERS`](configuration.md#daimon_mcp_identity__servers). Set `workspaces` on the entry too: without it, an admin of any workspace can add the server. [Let a server verify who is calling](mcp-servers.md#let-a-server-verify-who-is-calling) explains signed servers.
 
-A call from a coding tool signs the person as `sub`, their workspace as `ws`, an all-zero `agent` and no place. Daimon refuses each use of a connection signed with Spaces until that sign-in is set up.
+A call from a coding tool signs the person as `sub`, their workspace as `ws`, an all-zero `agent` and no place.
 
 Until a connection is shared, only the person who added it can use it. That is how they try it out.
 
@@ -44,7 +43,7 @@ Until a connection is shared, only the person who added it can use it. That is h
 
 The person who added a connection, or an admin, shares it with named people, a Space or everyone. An admin approves each share, and an admin's own share applies at once.
 
-A member's share waits as a request. Daimon sends up to three admins a card by private message, to approve or decline. Daimon tells the member the decision by private message.
+A member's share waits as a request. Daimon sends up to three admins a card by private message, to approve or decline. Daimon tells the member the decision by private message. A person a share names gets a private message that says where to use it.
 
 <!-- knowledge: web -->
 In the web app, admins also decide requests on the Connections tab.
@@ -66,7 +65,7 @@ A looser setting needs an admin, and a member's request for one waits like a sha
 
 ## Review tools and skills
 
-Daimon hides each tool a server lists until an admin reviews it as a read or a change. An admin can also turn a tool off. A tool that changes after review waits again, and a tool turned off stays off. The first approved share approves the tools then waiting, each as the kind its server suggests.
+Daimon hides each tool a server lists until an admin reviews it as a read or a change. An admin can also turn a tool off. A tool that changes after review waits again, and a tool turned off stays off. The first approved share approves the tools its card names, each as the kind its server suggests. A later share approves none.
 
 Skills follow the connection's skills setting. With Wait for review, each skill waits for an admin, and a skill that changes waits again. With Flow freely, people get skills as the server lists them. An admin picks the setting when approving a connection's first share, and can change it after. Knowledge is not reviewed.
 
@@ -84,6 +83,8 @@ Daimon updates the agent after each review and each change of settings. When an 
 
 Daimon notices a changed tool the next time a person lists the connection's tools. Until then, an agent keeps that tool.
 
+To remove a connection from an agent, take the connection from it. Disconnecting a server does not remove one the agent holds as a connection.
+
 An agent on the [self-hosted harness](self-hosted-harness.md) cannot be given a connection. An agent that holds a connection cannot be [moved to OpenAI or Gemini](providers.md#convert-an-agent-in-either-direction). Take the connection from the agent first.
 
 ## Share an agent
@@ -92,7 +93,17 @@ A person who may change an agent shares it with named people, a Space or everyon
 
 ## Use connections from a coding tool
 
-A coding tool signed in to [the hub](plugin.md) on Discord calls `what_can_i_use` to see the connections it reaches, workspace by workspace. Each tool of a connection is listed as `<connection>__<tool>`. Above 40 tools, the list shrinks to `find_tools` and `use_tool`. `list_skills`, `read_skill` and `read_knowledge` read a connection's skills and knowledge. Every use passes the same checks as in chat.
+Add Daimon to a coding tool once, with the address of the hub's Discord login, `<origin>/discord/mcp`, then sign in with Discord. For example, in Claude Code:
+
+```bash
+claude mcp add --transport http daimon "https://mcp.example.com/discord/mcp"
+```
+
+<!-- knowledge: web -->
+In the web app, the Connections tab shows the address with a copy button.
+<!-- /knowledge -->
+
+The coding tool then calls `what_can_i_use` to see the connections it reaches, workspace by workspace. `find_tools` and `use_tool` are always listed, and each tool is also listed as `<connection>__<tool>` at 40 tools or fewer. A tool the coding tool does not show yet runs with `use_tool`. `list_skills`, `read_skill` and `read_knowledge` read a connection's skills and knowledge. Every use passes the same checks as in chat. [The hub](plugin.md) page covers the login.
 
 ## Sign in to a connection
 
@@ -114,4 +125,4 @@ Daimon deletes these records after
 
 ## When a person leaves
 
-Daimon deletes the shares made to them and their open requests. The connections they added stay with the workspace.
+Daimon deletes the shares made to them and their open requests, as it does when they erase their data. The connections they added stay with the workspace.
