@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import sqlite3
 from collections.abc import AsyncIterator
+from contextlib import closing, suppress
 from pathlib import Path
+from typing import Any
 
 import pytest
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
@@ -173,3 +177,35 @@ async def test_a_model_outside_the_allowlist_is_refused_before_any_request(e2e: 
     assert refused.value.cause == "model_unavailable"
     assert e2e.gateway.requests == [] and e2e.pi.records("command") == []
     assert await e2e.ledger() == []
+
+
+def journaled(e2e: E2E, kind: str) -> list[dict[str, Any]]:
+    """The events of `kind` the harness has journaled in its sessions."""
+    bodies: list[str] = []
+    for path in e2e.home.rglob("sessions/*/journal.sqlite3"):
+        with (
+            closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as db,
+            suppress(
+                sqlite3.OperationalError  # its tables are not made yet
+            ),
+        ):
+            bodies += [body for (body,) in db.execute("SELECT body FROM events")]
+    return [event for body in bodies if (event := json.loads(body))["type"] == kind]
+
+
+async def test_a_harness_restart_mid_reply_resumes_from_the_journal_billing_once(e2e: E2E) -> None:
+    e2e.pi.script([PROMPT, ASK, {"expect": "steer"}])
+    e2e.gateway.script([say("Working", usage=Usage(input_tokens=1000, output_tokens=200))])
+
+    running = asyncio.create_task(e2e.reply("Work"))
+    async with asyncio.timeout(60):
+        while not journaled(e2e, "usage"):
+            await asyncio.sleep(0.2)
+    await e2e.start_harness()
+    reply = await running
+
+    assert reply.outcome.state.error is None
+    assert len(e2e.gateway.requests) == 1
+    assert [c["type"] for c in e2e.pi.records("command")].count("prompt") == 1
+    [debit] = await e2e.ledger()
+    assert -debit.delta_usd == cost(1000, 200) * MARKUP
