@@ -38,7 +38,7 @@ export function Requests() {
             <TableRow key={r.id} {...(r.connection ? rowProps(() => open(r.connection!.id)) : {})}>
               <TableCell>
                 <span className="flex flex-col items-start gap-1 sm:flex-row sm:items-center sm:gap-2"><span className="max-w-full truncate font-medium">{(r.connection ?? r.agent)?.name}</span><Pill>{KIND[r.kind]}</Pill></span>
-                {r.detail.split("\n").map((line) => <span key={line} className="block max-w-36 truncate text-xs text-muted-foreground sm:max-w-sm">{line}</span>)}
+                {r.detail.split("\n").map((line) => <span key={line} className="block max-w-36 text-xs break-words whitespace-normal text-muted-foreground sm:max-w-xl">{line}</span>)}
               </TableCell>
               <TableCell className="text-muted-foreground max-sm:hidden">{r.requested_by?.name ?? "Daimon"}</TableCell>
               <TableCell className="text-muted-foreground max-md:hidden"><Ago iso={r.created_at} /></TableCell>
