@@ -253,3 +253,30 @@ def test_contains_matches_a_fragment_inside_a_request_body() -> None:
     assert contains(body, {"provider": {"order": ["a", "b"]}})
     assert not contains(body, {"provider": {"order": ["a"]}})
     assert not contains(body, {"extra": {}})
+
+
+async def test_run_turn_waits_on_the_session_the_request_names() -> None:
+    from mux.testing.harness_conformance.client import HarnessClient
+    from mux.testing.harness_conformance.target import CaseContext
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(202)
+        if request.url.path != "/v0/sessions/other/events":
+            return httpx.Response(200, json={"events": [], "complete": False})
+        ended = {
+            **EVENT,
+            "session_id": "other",
+            "type": "turn_ended",
+            "data": {"outcome": "completed"},
+        }
+        return httpx.Response(200, json={"events": [{**ended, "turn_id": turn}], "complete": True})
+
+    target = target_with(handle, session_id="own")
+    context = CaseContext(
+        target, HarnessClient("http://h", "t", transport=target.http_transport), "x"
+    )
+    request = context.turn_request(session_id="other")
+    turn = request.turn_id
+    run = await context.run_turn(request)
+    assert run.types == ["turn_ended"]

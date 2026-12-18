@@ -219,7 +219,7 @@ class CaseContext:
     async def run_turn(self, request: TurnRequest | None = None) -> TurnRun:
         request = request or self.turn_request()
         await self.start(request)
-        events = await self.client.wait_ended(self.session_id, request.turn_id)
+        events = await self.client.wait_ended(request.session_id, request.turn_id)
         return TurnRun(request, self.conversation, events)
 
     async def wait_for_model_requests(self, count: int) -> None:
