@@ -3,5 +3,6 @@
   skills Claude would, such as workflow authoring, and Teams' Word, PowerPoint
   and Excel skills. It also carries the skills of artifacts, notebooks,
   Microsoft 365 and workflows. On, Dynamic and Off work as on Claude. A
-  conversation already running keeps its skills until a new one starts. Pinned
-  agents and a channel's own deployment go without them, as before.
+  conversation already running goes without them until /new. Pinned agents, a
+  channel's own deployment and a template without Daimon's tools go without
+  them, as before.
