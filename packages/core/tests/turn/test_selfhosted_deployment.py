@@ -139,3 +139,36 @@ def test_host_policy_asks_publishing_and_rule_tools():
     )
     asked = {"call_tool", "memory_write", *PUBLISH_TOOLS}
     assert {name: host["daimon-mcp/" + name] for name in asked} == dict.fromkeys(asked, "ask")
+
+
+@pytest.mark.parametrize("server", ["reports", "daimon-mcp"])
+def test_with_tool_safety_off_no_rule_or_override_asks_so_the_harness_asks_what_claude_does(
+    server: str,
+):
+    """Rules and approval overrides apply only with tool safety on, on every backend: an
+    `ask` rule decides nothing with it off, so the harness policy cannot drop one. What
+    still asks, confirmed and publish tools, pauses in the harness too."""
+    from daimon.core.tool_safety import (
+        CONFIRMED_DAIMON_TOOLS,
+        PUBLISH_TOOLS,
+        ResolvedAgentToolRule,
+        ToolCall,
+        ToolSafetyPolicy,
+        decide_tool_call,
+    )
+    from daimon.core.turn.selfhosted_deployment import host_tool_policy
+
+    off = ToolSafetyPolicy(enabled=False, agent_rules=True)
+    call = ToolCall(tool_use_id="t", server_name=server, tool_name="memory_write")
+    verdict = decide_tool_call(
+        off,
+        call,
+        attended=True,
+        trusted_servers=frozenset({"daimon-mcp"}),
+        agent_rule=ResolvedAgentToolRule(rule="ask"),
+    )
+    assert (verdict.outcome, verdict.reason) == ("allow", "disabled")
+    host = host_tool_policy(off, ("reports",), asks_before_publishing=True, rule_tools=frozenset())
+    assert {key for key, value in host.items() if value == "ask"} == {
+        "daimon-mcp/" + name for name in ("call_tool", *CONFIRMED_DAIMON_TOOLS, *PUBLISH_TOOLS)
+    }
