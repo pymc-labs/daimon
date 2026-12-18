@@ -74,6 +74,10 @@ text files up to 200,000 bytes load, so a skill with scripts, fonts or images wo
 On. Built-in skills stay attached, and elsewhere Dynamic works as On. Moving artifacts
 between On and Dynamic reaches running conversations; the skill features wait for a new one.
 
+A conversation attaches at most 50 skills. Dynamic ones take no slot, so a channel can
+add up to 200. A conversation that can't load skills attaches the first 50 and tells the
+agent which it left out. An agent's own skills stay at 50.
+
 See [Defaults](defaults.md#skills), [GitHub](github.md) and
 [MCP servers](mcp-servers.md#add-a-skill-a-server-serves).
 
