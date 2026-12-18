@@ -95,11 +95,12 @@ async def test_each_style_answers_with_one_usage_and_the_effort_in_its_own_diale
     (recorded,) = fake.requests
     sent = recorded.body
     assert sent["model"] == "m"
-    assert sent["stream"] is False
+    assert sent["stream"] is True
     assert json.dumps(sent).count("Title this.") == 1
     match style:
         case "chat_completions":
             assert sent["reasoning_effort"] == "low"
+            assert sent["stream_options"] == {"include_usage": True}
             assert sent["max_tokens"] == 2000
             assert sent["messages"][0] == {"role": "system", "content": "Be brief."}
         case "responses":
@@ -168,7 +169,7 @@ async def test_the_row_exists_before_model_io_and_concurrent_repeats_read_runnin
     await completions.close()
 
 
-async def test_a_row_left_running_by_a_restart_reads_lost_and_never_calls_again(
+async def test_a_row_left_running_by_a_restart_is_billed_and_never_calls_again(
     tmp_path: Path,
 ) -> None:
     started = asyncio.Event()
@@ -186,11 +187,15 @@ async def test_a_row_left_running_by_a_restart_reads_lost_and_never_calls_again(
     # The process dies here: nothing runs in `finally`, as with a killed process.
     restarted = store(tmp_path, httpx.MockTransport(upstream))
     restarted.recover()
+    await asyncio.gather(*relay_module.lookups.values())
 
     for _ in range(2):  # a retry and the reconciling read agree
-        assert (await restarted.complete(request())).state == "lost"
-    lost = restarted.lookup("r1")
-    assert lost is not None and (lost.state, lost.usage, lost.text) == ("lost", None, "")
+        settled = await restarted.complete(request())
+        # No record to look up: what it sent is billed as an estimate, with no answer.
+        assert (settled.state, settled.text) == ("completed", "")
+        assert settled.usage is not None and settled.usage.estimated
+        assert settled.usage.input_tokens > 0 and settled.usage.output_tokens == 0
+    assert restarted.lookup("r1") == settled
     assert calls == [1]
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
@@ -238,24 +243,32 @@ async def test_a_failed_call_is_lost_for_good_and_leaks_neither_key_nor_account(
     await completions.close()
 
 
-async def test_an_answer_without_usage_is_lost(tmp_path: Path) -> None:
+async def test_an_answer_without_usage_is_billed_by_its_estimate(tmp_path: Path) -> None:
     def upstream(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={k: v for k, v in chat_body("t").items() if k != "usage"})
 
     completions = store(tmp_path, httpx.MockTransport(upstream))
-    assert (await completions.complete(request())).state == "lost"
+    answer = await completions.complete(request())
+    assert (answer.state, answer.text) == ("completed", "t")
+    assert answer.usage is not None and answer.usage.estimated
     await completions.close()
 
 
-async def test_an_answer_without_usage_starts_no_later_cost_lookup(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("failed", [False, True])
+async def test_a_cut_answer_is_billed_by_the_gateway_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed: bool
 ) -> None:
     def upstream(_request: httpx.Request) -> httpx.Response:
         cut = b'data: {"id":"gen-1","choices":[{"delta":{"content":"par"}}]}\n\n'
-        return httpx.Response(200, content=cut, headers={"content-type": "text/event-stream"})
+        if failed:
+            cut += b'data: {"error":{"message":"overloaded"}}\n\n'
+        headers = {"content-type": "text/event-stream", "x-generation-id": "gen-1"}
+        return httpx.Response(200, content=cut, headers=headers)
 
-    refuse = httpx.MockTransport(lambda _request: httpx.Response(404))
-    monkeypatch.setattr(relay_module, "upstream_transport", lambda: refuse)
+    record = {"data": {"id": "gen-1", "tokens_prompt": 9, "native_tokens_prompt": 9}}
+    record["data"] |= {"native_tokens_completion": 4, "total_cost": 0.0021}
+    found = httpx.MockTransport(lambda _request: httpx.Response(200, json=record))
+    monkeypatch.setattr(relay_module, "upstream_transport", lambda: found)
     monkeypatch.setattr(relay_module, "LOOKUP_DELAYS_S", (0,))
     registry = ProviderRegistry({"fake": replace(provider(), usage_lookup="generation")}, None)
     completions = Completions(
@@ -266,25 +279,32 @@ async def test_an_answer_without_usage_starts_no_later_cost_lookup(
         ALL,
         lambda: 1000.0,
     )
-    assert (await completions.complete(request())).state == "lost"
-    assert not relay_module.lookups
+    answer = await completions.complete(request())
+    # A stream that failed is billed without its half answer.
+    assert (answer.state, answer.text) == ("completed", "" if failed else "par")
+    assert answer.usage is not None and not answer.usage.estimated
+    assert (answer.usage.output_tokens, answer.usage.cost_usd) == (4, "0.0021")
     await completions.close()
 
 
-async def test_a_cancelled_call_does_not_stay_running(tmp_path: Path) -> None:
-    started = asyncio.Event()
+async def test_a_cut_post_leaves_the_call_to_finish_and_be_read_by_id(tmp_path: Path) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
 
     async def upstream(_request: httpx.Request) -> httpx.Response:
         started.set()
-        await asyncio.Event().wait()
-        raise AssertionError
+        await release.wait()
+        return httpx.Response(200, json=chat_body("done"))
 
     completions = store(tmp_path, httpx.MockTransport(upstream))
     task = asyncio.create_task(completions.complete(request()))
     await started.wait()
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
-    assert rows(tmp_path) == [("r1", "lost")]
+    assert rows(tmp_path) == [("r1", "running")]
+    release.set()
+    await asyncio.gather(*completions.running)
+    answer = completions.lookup("r1")
+    assert answer is not None and (answer.state, answer.text) == ("completed", "done")
     await completions.close()
 
 

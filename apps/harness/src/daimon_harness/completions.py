@@ -1,21 +1,25 @@
 """`POST /v0/complete`: one metered model request outside any turn.
 
 The row is written before the model is called, so a restart can tell a request
-that may have been billed from one that never ran: a row still `running` after a
-restart reads `lost`. The same id and body returns the stored answer, a different
-body is refused, and the answer carries the request's single usage record. The
-store needs a directory and a provider registry, not a supervisor.
+that may have been billed from one that never ran. The call is streamed, so the
+gateway names its generation before the body, and it runs on when the POST that
+started it is cut; the caller reads it by id. A call that ended without usage, or
+failed after it was sent, is answered `completed` with no text and its usage: the
+gateway's record of it, else an estimate (`relay.report`). A row a restart left
+`running` is settled the same way. The same id and body returns the stored answer,
+a different body is refused. The store needs a directory and a provider registry,
+not a supervisor.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import replace
 from pathlib import Path
 from typing import Literal, cast
 
@@ -31,7 +35,19 @@ from pydantic import JsonValue
 from .errors import HarnessError
 from .journal import connect
 from .providers import Provider, ProviderRegistry, UnknownModelError
-from .relay import Emit, fields, forward, parse, text
+from .relay import (
+    Emit,
+    EventStream,
+    Usage,
+    fields,
+    forward,
+    input_estimate,
+    lookups,
+    parse,
+    report,
+    text,
+    usage_record,
+)
 
 logger = logging.getLogger("daimon_harness.completions")
 
@@ -41,6 +57,8 @@ ANTHROPIC_VERSION = "2023-06-01"
 THINKING_BUDGET = {"low": 1024, "medium": 4096, "high": 16384}
 MIN_THINKING_BUDGET = 1024
 FAILED = {"kind": "model_failed", "message": "Model request failed", "retryable": False}
+# With a late lookup (under 90 s) this ends well inside the caller's 300 s follow-up.
+CALL_TIMEOUT_S = 120.0
 
 
 class CompleteRefused(Exception):
@@ -93,16 +111,42 @@ def read_answer(style: str, body: Mapping[str, object]) -> tuple[str, bool]:
             return answer, body.get("stop_reason") == "refusal"
 
 
+def read_stream(style: str, stream: bytes) -> tuple[str, bool]:
+    """The answer text and whether the model refused, from one streamed answer."""
+    found = EventStream().feed(stream + b"\n\n")
+    events = [event for _, data in found if data and (event := parse(data)) is not None]
+    match style:
+        case "chat_completions":
+            parts: list[str] = []
+            refused = False
+            for event in events:
+                for item in cast(list[object], event.get("choices") or []):
+                    choice = fields(item)
+                    delta = fields(choice.get("delta"))
+                    parts.append(text(delta.get("content")) or "")
+                    filtered = choice.get("finish_reason") == "content_filter"
+                    refused = refused or bool(delta.get("refusal")) or filtered
+            return "".join(parts), refused
+        case "responses":
+            done = [fields(event.get("response")) for event in events if "response" in event]
+            return read_answer(style, done[-1] if done else {})
+        case _:
+            deltas = [fields(event.get("delta")) for event in events]
+            answer = "".join(text(delta.get("text")) or "" for delta in deltas)
+            return answer, any(delta.get("stop_reason") == "refusal" for delta in deltas)
+
+
 def request_body(provider: Provider, upstream: str, request: CompleteRequest) -> dict[str, object]:
-    """The provider's non-streaming request for `request`, with effort in its API style."""
+    """The provider's streaming request for `request`, with effort in its API style."""
     effort = None if request.effort == "none" else request.effort
-    body: dict[str, object] = {"model": upstream, "stream": False}
+    body: dict[str, object] = {"model": upstream, "stream": True}
     match provider.api:
         case "chat_completions":
             messages = [{"role": "user", "content": request.prompt}]
             if request.system:
                 messages.insert(0, {"role": "system", "content": request.system})
             body |= {"messages": messages, "max_tokens": request.max_tokens}
+            body["stream_options"] = {"include_usage": True}
             if effort:
                 body["reasoning_effort"] = effort
         case "responses":
@@ -144,19 +188,59 @@ class Completions:
         self.auth = auth
         self.capabilities = capabilities
         self.clock = clock
+        self.running: set[asyncio.Task[CompleteResponse]] = set()
         root.mkdir(parents=True, exist_ok=True)
         self.db = connect(root / "completions.sqlite3")
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS completions (request_id TEXT PRIMARY KEY, "
             "body_sha256 TEXT NOT NULL, state TEXT NOT NULL, response_json TEXT, "
-            "started_at REAL NOT NULL)"
+            "started_at REAL NOT NULL, meter_json TEXT)"
         )
+        if "meter_json" not in {
+            row[1] for row in self.db.execute("PRAGMA table_info(completions)")
+        }:
+            self.db.execute("ALTER TABLE completions ADD COLUMN meter_json TEXT")
         self.db.commit()
 
     def recover(self) -> None:
-        """At process start: rows still running were cut off, so they read `lost`."""
-        self.db.execute("UPDATE completions SET state='lost' WHERE state='running'")
+        """At process start, with the event loop running: a row still running was cut off.
+        It is settled by its usage (`settle`); one from before meters were kept reads `lost`."""
+        for request_id, meter_json in self.db.execute(
+            "SELECT request_id, meter_json FROM completions "
+            "WHERE state='running' AND meter_json IS NOT NULL"
+        ).fetchall():
+            self.settle(request_id, json.loads(meter_json))
+        self.db.execute(
+            "UPDATE completions SET state='lost' WHERE state='running' AND meter_json IS NULL"
+        )
         self.prune()
+
+    def settle(self, request_id: str, meter: Mapping[str, JsonValue]) -> None:
+        """Answer a cut-off row with no text and its usage: the gateway's record of its
+        generation, else the estimate of what it sent."""
+        model, sent, generation = meter.get("model"), meter.get("sent"), meter.get("generation_id")
+        estimate = Usage(
+            sent if type(sent) is int else 0,
+            0,
+            0,
+            0,
+            generation_id=generation if isinstance(generation, str) else None,
+            estimated=True,
+        )
+
+        async def emit(kind: str, data: dict[str, JsonValue]) -> None:
+            if kind == "usage":
+                self.finish(request_id, answered(request_id, str(model), data))
+
+        try:
+            provider = self.registry.resolve(str(model)).provider
+        except UnknownModelError:  # no longer served: the estimate stands
+            self.finish(
+                request_id,
+                answered(request_id, str(model), usage_record(request_id, str(model), estimate)),
+            )
+            return
+        report(provider, self.auth.get(provider.id, {}), emit, request_id, str(model), estimate)
 
     def prune(self) -> None:
         self.db.execute(
@@ -165,6 +249,9 @@ class Completions:
         self.db.commit()
 
     async def close(self) -> None:
+        for task in self.running:  # left `running`: the next start settles it
+            task.cancel()
+        await asyncio.gather(*self.running, return_exceptions=True)
         await self.client.aclose()
         self.db.close()
 
@@ -209,58 +296,92 @@ class Completions:
         body = json.dumps(request_body(resolved.provider, resolved.upstream_id, request)).encode()
         # Written before any model I/O, and not awaited between the check above and here.
         self.prune()
+        meter = {"model": request.model, "sent": input_estimate(body)}
         self.db.execute(
-            "INSERT INTO completions VALUES (?, ?, 'running', NULL, ?)",
-            (request.request_id, digest, self.clock()),
+            "INSERT INTO completions VALUES (?, ?, 'running', NULL, ?, ?)",
+            (request.request_id, digest, self.clock(), json.dumps(meter)),
         )
         self.db.commit()
-        response = CompleteResponse(request_id=request.request_id, state="lost")
-        try:
-            response = await self.call(request, resolved.provider, body)
-        except HarnessError:
-            raise CompleteRefused(502, FAILED) from None
-        except Exception as exc:
-            logger.warning(
-                "complete.failed request_id=%s kind=%s", request.request_id, type(exc).__name__
-            )
-            raise CompleteRefused(502, FAILED) from None
-        finally:  # a cancelled or failed call is lost: never run again under this id
-            self.finish(request.request_id, response)
+        # A cut POST leaves the call running: its answer is read by id, never run again.
+        task = asyncio.create_task(self.run(request, resolved.provider, body))
+        self.running.add(task)
+        task.add_done_callback(self.running.discard)
+        response = await asyncio.shield(task)
+        if response.state == "lost":
+            raise CompleteRefused(502, FAILED)
         return response
 
-    async def call(
+    async def run(
         self, request: CompleteRequest, provider: Provider, body: bytes
     ) -> CompleteResponse:
+        """The row's one model call, to its stored answer."""
         records: list[dict[str, JsonValue]] = []
+        unknown: list[dict[str, JsonValue]] = []
 
         async def emit(kind: str, data: dict[str, JsonValue]) -> None:
             if kind == "usage":
                 records.append(data)
+            elif data.get("kind") == "usage_unavailable":
+                unknown.append(data)
 
-        emitter: Emit = emit
+        answer, refused, failed = "", False, False
+        try:
+            async with asyncio.timeout(CALL_TIMEOUT_S):
+                answer, refused = await self.call(request, provider, body, emit)
+        except Exception as exc:
+            failed = True
+            logger.warning(
+                "complete.failed request_id=%s kind=%s", request.request_id, type(exc).__name__
+            )
+        if unknown and (lookup := lookups.get(request.request_id)) is not None:
+            await lookup
+        if len(records) != 1 or (failed and not unknown):  # never sent, refused or unreported
+            response = CompleteResponse(request_id=request.request_id, state="lost")
+        elif failed:  # sent and paid for: billed with no answer
+            response = answered(request.request_id, request.model, records[0])
+        else:
+            response = answered(request.request_id, request.model, records[0], answer, refused)
+        self.finish(request.request_id, response)
+        return response
+
+    async def call(
+        self, request: CompleteRequest, provider: Provider, body: bytes, emit: Emit
+    ) -> tuple[str, bool]:
         headers = {"anthropic-version": ANTHROPIC_VERSION} if provider.api == "messages" else None
         async with forward(
             self.client,
-            replace(provider, usage_lookup=None),  # only the usage reported while it runs counts
+            provider,
             self.auth.get(provider.id, {}),
             request.model,
             body,
-            emitter,
+            emit,
             headers=headers,
-        ) as reply:
-            answer = b"".join([chunk async for chunk in reply.chunks()])
-            if reply.refused:
-                raise HarnessError("model_failed", "Model request failed")
-        if len(records) != 1:  # the provider reported no usage
-            return CompleteResponse(request_id=request.request_id, state="lost")
-        text_out, refused = read_answer(provider.api, parse(answer) or {})
-        usage = UsageData.model_validate(
-            {**records[0], "request_id": request.request_id, "model": request.model}
-        )
-        return CompleteResponse(
             request_id=request.request_id,
-            state="completed",
-            text=text_out,
-            refused=refused,
-            usage=usage,
-        )
+        ) as reply:
+            if reply.generation_id is not None:  # a restart can still find its record
+                self.db.execute(
+                    "UPDATE completions SET meter_json=json_set(meter_json, '$.generation_id', ?) "
+                    "WHERE request_id=?",
+                    (reply.generation_id, request.request_id),
+                )
+                self.db.commit()
+            answer = b"".join([chunk async for chunk in reply.chunks()])
+            if reply.refused or reply.errored:
+                raise HarnessError("model_failed", "Model request failed")
+            streamed = "text/event-stream" in reply.content_type
+        if streamed:
+            return read_stream(provider.api, answer)
+        return read_answer(provider.api, parse(answer) or {})
+
+
+def answered(
+    request_id: str,
+    model: str,
+    record: Mapping[str, JsonValue],
+    answer: str = "",
+    refused: bool = False,
+) -> CompleteResponse:
+    usage = UsageData.model_validate({**record, "request_id": request_id, "model": model})
+    return CompleteResponse(
+        request_id=request_id, state="completed", text=answer, refused=refused, usage=usage
+    )
