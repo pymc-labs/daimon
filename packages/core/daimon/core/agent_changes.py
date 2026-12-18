@@ -510,8 +510,6 @@ def _state_hash(
                 sorted((place.id, bool(place.default)) for place in places),
                 sorted(rules),
                 _provider_state(model),
-                # Once the helper list: kept empty, so a draft begun before stays current.
-                [],
             ]
         ).encode()
     ).hexdigest()
