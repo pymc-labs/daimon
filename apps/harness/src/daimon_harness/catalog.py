@@ -20,6 +20,7 @@ from .providers import (
     Provider,
     ProviderRegistry,
     auth_headers,
+    carried_input,
     make_price,
     provider_search_price,
 )
@@ -36,12 +37,12 @@ CHAT_ROUTE: Mapping[ApiStyle, str] = {
     "responses": "/responses",
     "messages": "/messages",
 }
-# Inputs the harness cannot carry on a provider of this style stay out of `input`: audio is not
-# probed on a chat provider, and only a chat request carries video (`relay.with_videos`).
+# Audio parts are not probed on a chat provider, so they stay out of `input`; video follows
+# `carried_input`, as on every entry.
 UNPROBED_INPUT: Mapping[ApiStyle, frozenset[str]] = {
     "chat_completions": frozenset({"audio"}),
-    "responses": frozenset({"video"}),
-    "messages": frozenset({"video"}),
+    "responses": frozenset(),
+    "messages": frozenset(),
 }
 # A provider's `supported_parameters` that mean a capability of ours.
 SUPPORT_PARAMETERS: Mapping[str, frozenset[str]] = {
@@ -210,9 +211,11 @@ def discovered_entry(provider: Provider, item: Item, now: datetime) -> ModelEntr
     if provider.web_search_tool is not None and "web_search" not in supports:
         supports.append("web_search")
     unprobed = UNPROBED_INPUT[provider.api]
-    inputs = [m for m in modalities or () if m not in unprobed] or [
-        m for m in defaults.input or () if m not in unprobed
-    ]
+    inputs = carried_input(
+        provider,
+        [m for m in modalities or () if m not in unprobed]
+        or [m for m in defaults.input or () if m not in unprobed],
+    )
     pricing = as_item(item.get("pricing"))
     price = (
         make_price("free", None, now, None)

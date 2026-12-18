@@ -46,6 +46,7 @@ from .providers import (
     ProviderRegistry,
     Resolved,
     UnknownModelError,
+    carried_input,
     upstream_model,
 )
 from .relay import ModelRelay, settle, upstream_transport
@@ -490,7 +491,7 @@ class PiModelAdapter:
             id=resolved.qualified_id,
             provider=provider.id,
             name=resolved.upstream_id,
-            input=provider.defaults.input or ["text"],
+            input=carried_input(provider, provider.defaults.input or ["text"]) or ["text"],
         )
         return next(found, unknown)
 

@@ -207,6 +207,12 @@ def provider_search_price(provider: Provider) -> str | None:
     return provider.web_search_price if provider.web_search_tool is not None else None
 
 
+def carried_input(provider: Provider, inputs: list[str]) -> list[str]:
+    """What of `inputs` a model of this provider gets: video only on a chat provider, the one
+    style the relay attaches a clip to (`relay.with_videos`). Every model entry lists this."""
+    return [m for m in inputs if m != "video" or provider.api == "chat_completions"]
+
+
 def listed_entry(provider: Provider, model: ListedModel, now: datetime) -> ModelEntry:
     price = make_price(
         provider.price, model.price or provider.defaults.price, now, provider_search_price(provider)
@@ -215,6 +221,8 @@ def listed_entry(provider: Provider, model: ListedModel, now: datetime) -> Model
     if provider.web_search_tool is not None and "web_search" not in supports:
         supports.append("web_search")
     fields = model.model_dump(exclude={"id", "name", "price", "supports"}, exclude_none=True)
+    if model.input is not None:
+        fields["input"] = carried_input(provider, model.input) or ["text"]
     return ModelEntry(
         id=f"{provider.id}/{model.id}",
         provider=provider.id,

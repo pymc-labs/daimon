@@ -17,7 +17,14 @@ from daimon_harness.catalog import (
     parse_models,
     quiet_efforts,
 )
-from daimon_harness.providers import ModelFields, Provider, ProviderRegistry, load_registry
+from daimon_harness.providers import (
+    ListedModel,
+    ModelFields,
+    Provider,
+    ProviderRegistry,
+    listed_entry,
+    load_registry,
+)
 from mux.drivers.selfhosted.wire import ModelEntry
 from pydantic import JsonValue
 
@@ -121,6 +128,8 @@ def test_only_a_chat_provider_lists_video_which_the_relay_carries(
     ]
     entries = parse_models(provider, {"data": rows}, NOW)
     assert [entry.input for entry in entries] == [listed, listed], "from the list, else defaults"
+    named = listed_entry(provider, ListedModel(id="named", input=["text", "video"]), NOW)
+    assert ("video" in named.input) == (api == "chat_completions"), "a named model alike"
 
 
 def test_size_tier_becomes_long_context_with_the_largest_ratio_per_side() -> None:
