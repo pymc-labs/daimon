@@ -220,16 +220,14 @@ async def live_conversation(
 ) -> LiveConversation | None:
     """The live conversation a watch for `agent_id` binds to, or None."""
     channel = ChannelRef(tenant_id=str(tenant_id), platform=platform, channel_id=channel_id)
-    # Any agent may answer on the self-hosted harness (`answering_binding`).
+    # Any agent may answer on the self-hosted harness (`answering_binding`). A slot kept for
+    # another agent (a hand-over never releases it) leaves this one's own session in charge.
     binding, answered = await answering_binding(
         session, ThreadRef(channel=channel, thread_id=thread_id), str(account_id), agent_id
     )
-    if binding is not None:
+    if binding is not None and answered:
         return LiveConversation(
-            binding.native_refs["session"],
-            agent_id if answered else None,
-            channel_id,
-            selfhosted=True,
+            binding.native_refs["session"], agent_id, channel_id, selfhosted=True
         )
     if agent_id.startswith("sh_agent_"):
         return None

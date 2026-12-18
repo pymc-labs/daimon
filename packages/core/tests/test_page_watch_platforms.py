@@ -248,3 +248,41 @@ async def test_a_self_hosted_conversation_takes_a_watch_on_its_own_session(
     await bind("selfhosted", "sh_session_live", 2)
     watch = await register()
     assert (watch.session_id, watch.agent_id) == ("sh_session_live", agent)
+
+
+async def test_a_claude_agent_handed_a_self_hosted_thread_watches_on_its_own_session(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hand-over keeps the first agent's self-hosted slot: the Claude agent now answering
+    binds its own Managed Agents session, not nothing."""
+    from daimon.core.stores import mux_state
+    from mux.contracts.ids import ChannelRef, ThreadRef
+    from mux.contracts.resources import ProviderBinding
+
+    request = await _web_owner(db_session, monkeypatch)
+    channel = ChannelRef(
+        tenant_id=str(request.tenant_id), platform="web", channel_id=request.parent_channel_id
+    )
+    await mux_state.put_binding(
+        db_session,
+        ProviderBinding(
+            id="binding",
+            thread=ThreadRef(channel=channel, thread_id=request.thread_id),
+            provider="selfhosted",
+            profile="selfhosted.loop",
+            native_refs={"session": "sh_session", "agent": "sh_agent_" + uuid.uuid4().hex},
+            generation=1,
+            config_revision=0,
+            legacy_account_id=str(request.requester_account_id),
+        ),
+        expected_generation=0,
+    )
+    watch = await watches.register_page_watch(
+        db_session,
+        request,
+        instructions="Tally the votes.",
+        page_id=uuid.uuid4(),
+        expires_at=datetime.now(UTC) + timedelta(days=1),
+        now=datetime.now(UTC),
+    )
+    assert (watch.session_id, watch.agent_id) == ("session-web", "agent-web")
