@@ -218,6 +218,18 @@ class Replacement:
     continuity: ContinuityOutcome
 
 
+@dataclass(frozen=True, slots=True)
+class WorkspaceCarry:
+    """Whether the old working files are in the successor, and what did not come across."""
+
+    in_place: bool
+    not_carried: tuple[str, ...] = ()
+
+
+# The host moves the old session's working files, read in `Scope`, into the successor
+# that `era` names, before it is created.
+CarryWorkspace = Callable[[OldSession, Scope, str], Awaitable[WorkspaceCarry]]
+
 # The host creates the successor session (`resources` mounted) under `lease`, with
 # `era` suffixing its idempotency keys, and returns the binding to publish.
 CreateSuccessor = Callable[[str, tuple[ResourceBinding, ...], Lease], Awaitable[ProviderBinding]]
@@ -491,14 +503,20 @@ def carry_framing(
     files: Sequence[str],
     model_id: str,
     agent_name: str,
+    workspace: WorkspaceCarry | None = None,
 ) -> Carried:
-    """Frame what came across. A text-only conversation carried whole loses nothing."""
+    """Frame what came across. A text-only conversation carried whole loses nothing, nor
+    one whose working files are in place."""
     if conversation is None:
         framing = render_lost_workspace_framing(model_id=model_id, previous_session=None)
         return Carried(framing, "replaced_after_loss", "history")
     turns = conversation.turns
     previous = render_previous_session(turns, from_agent_name=agent_name) if turns else None
-    kind: TransferKind = "transcript" if conversation.had_files or files else "full"
+    in_place = workspace is not None and workspace.in_place
+    # Working files said to be left behind were there, whatever the transcript shows.
+    lost = workspace is not None and not in_place and bool(workspace.not_carried)
+    held = conversation.had_files or bool(files) or lost
+    kind: TransferKind = "transcript" if held and not in_place else "full"
     framing = render_handoff_framing(
         model_id=model_id,
         transfer_kind=kind,
@@ -507,8 +525,9 @@ def carry_framing(
         to_agent_name=agent_name,
         requested_work=None,
         previous_session=previous,
-        not_carried=(),
+        not_carried=workspace.not_carried if workspace is not None else (),
         carried_files=files,
+        files_in_place=in_place,
     )
     return Carried(framing, "replaced", kind)
 
@@ -528,11 +547,14 @@ async def replace_binding(
     files_dir: str = CARRIED_FILES_DIR,
     clock: Callable[[], datetime] | None = None,
     abandon: Callable[[ProviderBinding], Awaitable[object]] | None = None,
+    carry_workspace: CarryWorkspace | None = None,
 ) -> Replacement:
     """Replace `old` with a new session on the same binding, carrying its conversation.
 
     `clock` dates the lease renewal after the slow create. When the binding is lost
     meanwhile, `abandon` ends the session just created and the turn is told busy.
+    `carry_workspace` puts the old working files in the successor; when it cannot, the
+    old session's output files are carried instead.
     """
     expected = old.binding
     async with hold_slot(store, slot, now) as lease:
@@ -552,9 +574,16 @@ async def replace_binding(
         )
         with reading.holding(lease):
             conversation = await read_turns(reading_scope, old)
+            workspace = (
+                await carry_workspace(old, reading_scope, era)
+                if carry_workspace is not None and conversation is not None
+                else None
+            )
             mounts, files = (
                 await carry_files(reading_scope, old, target_artifacts, key, files_dir=files_dir)
-                if target_artifacts is not None and conversation is not None
+                if target_artifacts is not None
+                and conversation is not None
+                and not (workspace is not None and workspace.in_place)
                 else ((), ())
             )
         created = await create(era, mounts, lease)
@@ -580,6 +609,7 @@ async def replace_binding(
         files=files,
         model_id=model_id,
         agent_name=agent_name,
+        workspace=workspace,
     )
     log.info(
         "binding.replaced",
@@ -591,6 +621,7 @@ async def replace_binding(
         state=carried.state,
         transfer_kind=carried.transfer_kind,
         files_carried=len(files),
+        workspace_in_place=workspace is not None and workspace.in_place,
         old_session_terminated=terminated,
     )
     return Replacement(

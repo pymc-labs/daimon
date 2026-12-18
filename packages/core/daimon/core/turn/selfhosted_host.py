@@ -16,6 +16,7 @@ import structlog
 from daimon.core.env_file import MAX_ENV_FILE_BYTES
 from daimon.core.github_app_session import GitHubTokenMintUnavailable
 from daimon.core.github_turn_router import close_turn_router, open_turn_checkout
+from daimon.core.handoff_context import TOO_LARGE_TO_CARRY
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.media.files import UPLOADS_DIR
 from daimon.core.mux_backend import (
@@ -54,6 +55,7 @@ from daimon.core.turn.replace_binding import (
     HeldFiles,
     OldSession,
     Replacement,
+    WorkspaceCarry,
     binding_decision,
     end_session,
     recorded_facts,
@@ -70,7 +72,14 @@ from mux.contracts.config import ConfigRevision
 from mux.contracts.digest import digest_body
 from mux.contracts.ids import ResourceRef, Scope, ThreadRef
 from mux.contracts.ports import Agents, Environments
-from mux.contracts.resources import Agent, ProviderBinding, ResourceBinding, Session, SessionSpec
+from mux.contracts.resources import (
+    Agent,
+    ExportRequirements,
+    ProviderBinding,
+    ResourceBinding,
+    Session,
+    SessionSpec,
+)
 from mux.contracts.usage import UsageObservation
 from mux.drivers.selfhosted import (
     Abilities,
@@ -81,8 +90,15 @@ from mux.drivers.selfhosted import (
     Transport,
     TurnOptions,
 )
-from mux.drivers.selfhosted.wire import Workers
-from mux.errors import BindingConflict, ContinuityLost, ScopeViolation, UnsupportedCapability
+from mux.drivers.selfhosted.wire import WORKSPACE_TOO_LARGE, Workers
+from mux.errors import (
+    BindingConflict,
+    ContinuityLost,
+    MuxError,
+    ProviderError,
+    ScopeViolation,
+    UnsupportedCapability,
+)
 from mux.state.lease import Lease, LeaseBusy, Slot, StaleFence
 from mux.state.operations import request_digest
 from mux.state.store import StateStore
@@ -144,6 +160,28 @@ def runtime_for(
     if not runtime.infrastructure_usd.is_finite() or runtime.infrastructure_usd < 0:
         raise ValueError("self-hosted infrastructure cost must be explicit and nonnegative")
     return runtime
+
+
+def _left_out(losses: tuple[str, ...]) -> tuple[str, ...]:
+    """The files a carried workspace left behind, as one not-carried phrase."""
+    paths = [loss.removeprefix("left_out:") for loss in losses if loss.startswith("left_out:")]
+    named = [f"`{path}`" for path in paths if "`" not in path]
+    more = (
+        len(paths)
+        - len(named)
+        + sum(
+            int(loss.removeprefix("left_out_more:"))
+            for loss in losses
+            if loss.startswith("left_out_more:")
+        )
+    )
+    if not named and not more:
+        return ()
+    listed = ", ".join(named)
+    if more:
+        listed = f"{listed} and {more} more" if named else f"{more} files"
+    reason = "links, special files and files past the size limits do not move"
+    return (f"these files from before, because {reason}: {listed}",)
 
 
 def driver(
@@ -630,6 +668,36 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             successors.append(native)
             return published
 
+        async def carry_workspace(session: OldSession, reading: Scope, era: str) -> WorkspaceCarry:
+            # The successor is the session `created(era)` names: restore creates it first.
+            if session.backend is None or session.ref is None:
+                return WorkspaceCarry(in_place=False)
+            sessions = session.backend.sessions
+            try:
+                export = await sessions.export(
+                    reading,
+                    session.ref,
+                    requested=ExportRequirements(include=frozenset({"workspace"})),
+                    key=create_key + era + ":export",
+                )
+                await sessions.restore(
+                    scope,
+                    export,
+                    spec,
+                    accept_losses=frozenset(export.losses),
+                    key=create_key + era,
+                )
+            except MuxError as error:
+                log.warning("binding.workspace_not_carried", binding_id=old.id, error=str(error))
+                too_large = (
+                    isinstance(error, ProviderError)
+                    and error.native_error_code == WORKSPACE_TOO_LARGE
+                )
+                return WorkspaceCarry(
+                    in_place=False, not_carried=(TOO_LARGE_TO_CARRY,) if too_large else ()
+                )
+            return WorkspaceCarry(in_place=True, not_carried=_left_out(export.losses))
+
         return await replace_binding(
             store=store,
             slot=slot,
@@ -655,6 +723,7 @@ async def _prepare_selfhosted(request: ProviderPreparationRequest) -> PreparedTu
             target_artifacts=HeldFiles(),
             files_dir=UPLOADS_DIR,
             clock=request.now,
+            carry_workspace=carry_workspace if readable else None,
             abandon=lambda lost: end_session(
                 scope,
                 driver(runtime, revision, scope, lost, store=store),

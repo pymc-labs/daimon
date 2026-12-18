@@ -300,20 +300,9 @@ class SelfHostedSessions:
         self._c.binding(scope, ref)
         raise self._c.unsupported("session_delete")
 
-    async def _workspace(
-        self, ref: ResourceRef, method: str = "GET", body: wire.WorkspaceRestore | None = None
-    ) -> JsonValue:
-        """The session's working files, read or written, on a harness that lists them."""
-        events = self._events()
-        if "workspace" not in await events.capabilities(ref):
-            raise self._c.unsupported("workspace_export_import")
-        return await self._c.transport.request(
-            method,
-            f"/v0/sessions/{quote(ref.id, safe='')}/workspace",
-            body=body.model_dump(mode="json") if body is not None else None,
-            session_id=ref.id,
-            after_seq=await events.cursor(ref),
-        )
+    @staticmethod
+    def _workspace_path(ref: ResourceRef) -> str:
+        return f"/v0/sessions/{quote(ref.id, safe='')}/workspace"
 
     def _events(self) -> SelfHostedEvents:
         if self.events is None:
@@ -321,8 +310,18 @@ class SelfHostedSessions:
         return self.events
 
     async def _archive(self, ref: ResourceRef) -> wire.WorkspaceArchive:
+        """The session's working files, on a harness that lists them."""
+        events = self._events()
+        if "workspace" not in await events.capabilities(ref):
+            raise self._c.unsupported("workspace_export_import")
+        raw = await self._c.transport.request(
+            "GET",
+            self._workspace_path(ref),
+            session_id=ref.id,
+            after_seq=await events.cursor(ref),
+        )
         try:
-            archive = wire.WorkspaceArchive.model_validate(await self._workspace(ref))
+            archive = wire.WorkspaceArchive.model_validate(raw)
             data = base64.b64decode(archive.content_b64, validate=True)
         except (ValidationError, ValueError):
             raise ProviderError(
@@ -376,7 +375,13 @@ class SelfHostedSessions:
         session = await self.create(scope, target, key=key)
         restore = wire.WorkspaceRestore(content_b64=archive.content_b64, sha256=archive.sha256)
         try:
-            await self._workspace(session.ref, "POST", restore)
+            await self._c.transport.request(
+                "POST",
+                self._workspace_path(session.ref),
+                body=restore.model_dump(mode="json"),
+                session_id=session.ref.id,
+                after_seq=0,  # a new session has no events yet
+            )
         except ProviderError as exc:
             # The session is named by `key`, so a retry finds it already holding the files.
             if exc.native_error_code != "session_used":
