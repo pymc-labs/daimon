@@ -62,6 +62,7 @@ from daimon.adapters.mcp.tools.agent_chat import (
 from daimon.adapters.mcp.tools.sessions import SessionEventOut
 from daimon.core import agent_chat_turns as chats
 from daimon.core import bundle_handle
+from daimon.core._models import UsageEvent
 from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.agent_chat_turns import OPERATOR, OPERATOR_PLATFORM, conversation_of
 from daimon.core.authz import Subject
@@ -4420,8 +4421,31 @@ async def test_a_chat_handle_serves_every_tool_on_the_agents_provider(
     turn = (started["turn_started_at"], started["turn_event_id"])
     cost = await _get_turn_cost_impl(runtime, auth, handle, *turn)
     assert cost == {"cost_usd": "3.000000", "event_count": 2}, "its cost and two model requests"
-    with pytest.raises(ToolError, match="keeps the cost of its latest turn only"):
-        await _get_turn_cost_impl(runtime, auth, handle, turn[0], "turn_other")
+    async with db_session_factory.begin() as db:
+        db.add_all(
+            UsageEvent(
+                tenant_id=auth.tenant_id,
+                managed_session_id="session-1",
+                event_id=request,
+                settled_usd=Decimal(usd),
+                estimated=request == "r2",
+            )
+            for request, usd in (("r1", "1.25"), ("r2", "0.5"))
+        )
+    since = "2026-12-18T12:00:00+00:00"
+    assert await _get_turn_cost_impl(runtime, auth, handle, since, "turn_other") == {
+        "cost_usd": "1.750000",
+        "event_count": 2,
+        "estimated": True,
+    }, "an earlier start sums every request first reported since, as Claude's does"
+    later = await _get_turn_cost_impl(runtime, auth, handle, "2026-12-18T12:04:00Z", "x")
+    assert later["event_count"] == 1, "a request first reported before the start is not its"
+    journal["session-1"].append(
+        _journal_event(7, "usage.observed", {"observation_id": "r3", "revision": 1})
+    )
+    with pytest.raises(ToolError, match="has no recorded cost"):
+        await _get_turn_cost_impl(runtime, auth, handle, since, "turn_other")
+    journal["session-1"].pop()
     with pytest.raises(ToolError, match="did not finish a reply within 0 seconds"):
         await _ask_impl(runtime, auth, "more", handle=handle, timeout_seconds=0)
     await engine.wait()
@@ -4555,7 +4579,7 @@ async def test_a_hub_read_opens_another_members_provider_thread_as_a_claude_sess
     sealed: bool,
     seen: bool,
 ) -> None:
-    runtime, auth, _ = await _chat_world(db_session_factory, monkeypatch)
+    runtime, auth, journal = await _chat_world(db_session_factory, monkeypatch)
     if sealed:
         async with db_session_factory.begin() as db:
             await set_access_policy(
@@ -4580,8 +4604,20 @@ async def test_a_hub_read_opens_another_members_provider_thread_as_a_claude_sess
         if seen:
             info = await _get_session_impl(runtime, auth, "thread_s9")
             assert (info.id, info.status) == ("thread_s9", "running"), "as its journal stands"
-            with pytest.raises(ToolError, match="costs are not kept here"):
-                await _get_turn_cost_impl(runtime, auth, "thread_s9", "", "")
+            journal["s9"] = [
+                _journal_event(1, "usage.observed", {"observation_id": "r1", "revision": 1})
+            ]
+            async with db_session_factory.begin() as db:
+                db.add(
+                    UsageEvent(
+                        tenant_id=auth.tenant_id,
+                        managed_session_id="s9",
+                        event_id="r1",
+                        settled_usd=Decimal("0.25"),
+                    )
+                )
+            cost = await _get_turn_cost_impl(runtime, auth, "thread_s9", at.isoformat(), "")
+            assert cost == {"cost_usd": "0.250000", "event_count": 1}, "as a Claude session's"
         else:
             with pytest.raises(ToolError):
                 await _get_session_impl(runtime, auth, "thread_s9")

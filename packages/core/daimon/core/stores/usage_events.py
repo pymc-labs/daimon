@@ -315,6 +315,27 @@ async def recorded_among(
     return frozenset(result.scalars().all())
 
 
+async def cost_of_events(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    managed_session_id: str,
+    event_ids: Sequence[str],
+) -> tuple[float, bool]:
+    """The recorded cost before markup of a session's `event_ids`, and whether it holds an
+    estimate."""
+    marked: set[str | None] = set()
+    costs = await _costs_by(
+        session,
+        None,
+        UsageEvent.tenant_id == tenant_id,
+        UsageEvent.managed_session_id == managed_session_id,
+        UsageEvent.event_id.in_(event_ids),
+        estimated=marked,
+    )
+    return sum(costs.values(), 0.0), bool(marked)
+
+
 async def _select_rows(
     session: AsyncSession,
     *,

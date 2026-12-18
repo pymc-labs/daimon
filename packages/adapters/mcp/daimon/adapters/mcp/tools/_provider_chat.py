@@ -12,6 +12,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Literal
 
 from daimon.adapters.mcp.auth.resolver import AuthIdentity, token_channel_id
@@ -39,7 +40,7 @@ from daimon.core.billing import BillingConfig
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_SEALED
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.session_seal import origin_stamp, seal_ids_from_value
-from daimon.core.stores import agent_backends, mux_state
+from daimon.core.stores import agent_backends, mux_state, usage_events
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.agent_chat_conversations import AgentChatConversationRow
 from daimon.core.stores.mux_state import AgentThread
@@ -53,12 +54,13 @@ READ_ONLY = (
     "This conversation runs in chat: it can be read here, not continued. "
     "Answer it in chat. Nothing was sent."
 )
-EARLIER_TURN = (
-    "This conversation keeps the cost of its latest turn only. "
-    "Pass the turn_event_id its last start_turn or continue_turn returned."
-)
 STILL_RUNNING = "This turn is still running: its cost is known once it ends. Ask again then."
-NO_THREAD_COST = "A chat thread's turn costs are not kept here. Nothing was read."
+UNRECORDED = (
+    "A model request since this turn started has no recorded cost: it is not measured yet, "
+    "or no one is charged for it, so only a conversation's latest turn shows it. "
+    "Nothing was summed."
+)
+BAD_START = "turn_started_at is not a time. Pass the one start_turn or continue_turn returned."
 # Enough for any one conversation a caller pages through; older events are not listed.
 _MAX_EVENTS = 5000
 
@@ -318,12 +320,13 @@ def newest_turn(events: list[SessionEventOut]) -> tuple[tuple[str, str], ...]:
 
 
 async def turn_cost(
-    runtime: McpRuntime, row: AgentChatConversationRow, turn_event_id: str
+    runtime: McpRuntime, row: AgentChatConversationRow, turn_started_at: str, turn_event_id: str
 ) -> dict[str, object]:
-    """`get_turn_cost` for the conversation's latest, ended turn, as Claude's: its cost before
-    markup (None when unpriced) and its model requests, one usage report each in the journal."""
+    """`get_turn_cost` as Claude's: the cost before markup (None when unpriced) and model
+    requests, one usage report each in the journal. The latest ended turn answers with the
+    conversation's cost, an estimate marked; any other start with `cost_since`."""
     if turn_event_id != row.turn_id:
-        raise ToolError(EARLIER_TURN)
+        return await cost_since(runtime, row.tenant_id, row.session_id, turn_started_at)
     if row.status == "running":
         raise ToolError(STILL_RUNNING)
     reports = {
@@ -332,7 +335,40 @@ async def turn_cost(
         if event.type == "usage.observed"
     }
     cost = str(row.cost_usd) if row.cost_usd is not None else None
-    return {"cost_usd": cost, "event_count": len(reports)}
+    answer: dict[str, object] = {"cost_usd": cost, "event_count": len(reports)}
+    return {**answer, "estimated": True} if row.cost_estimated else answer
+
+
+async def cost_since(
+    runtime: McpRuntime, tenant_id: uuid.UUID, session_id: str | None, turn_started_at: str
+) -> dict[str, object]:
+    """As Claude sums a session's model requests since `turn_started_at`: those the journal
+    first reported then or later, at their usage rows' cost; refused (`UNRECORDED`) while
+    one has no row."""
+    since = _when(turn_started_at)
+    if since is None:
+        raise ToolError(BAD_START)
+    first: dict[str, datetime] = {}
+    for event in await journal(runtime, session_id):
+        extra = event.model_extra or {}
+        at, request = _when(extra.get("created_at")), extra.get("observation_id")
+        if event.type == "usage.observed" and isinstance(request, str) and at is not None:
+            first.setdefault(request, at)
+    requests = sorted(request for request, at in first.items() if at >= since)
+    cost, estimated = 0.0, False
+    if requests and session_id is not None:
+        async with runtime.session_factory() as db:
+            recorded = await usage_events.recorded_among(
+                db, managed_session_id=session_id, event_ids=requests
+            )
+            if len(recorded) < len(requests):
+                raise ToolError(UNRECORDED)
+            cost, estimated = await usage_events.cost_of_events(
+                db, tenant_id=tenant_id, managed_session_id=session_id, event_ids=requests
+            )
+    total = Decimal(str(cost)).quantize(Decimal("0.000001"))
+    answer: dict[str, object] = {"cost_usd": str(total), "event_count": len(requests)}
+    return {**answer, "estimated": True} if estimated else answer
 
 
 def seal_of(row: AgentChatConversationRow) -> frozenset[str]:

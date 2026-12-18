@@ -1422,10 +1422,12 @@ async def _get_turn_cost_impl(
     """
     if conversation_of(handle) is not None:
         row = await _provider_chat.conversation(runtime, auth, handle)
-        return await _provider_chat.turn_cost(runtime, row, turn_event_id)
+        return await _provider_chat.turn_cost(runtime, row, turn_started_at, turn_event_id)
     if handle.startswith(_provider_chat.THREAD_PREFIX):
-        await _provider_chat.thread(runtime, auth, handle)
-        raise ToolError(_provider_chat.NO_THREAD_COST)
+        thread = await _provider_chat.thread(runtime, auth, handle)
+        return await _provider_chat.cost_since(
+            runtime, auth.tenant_id, thread.session_id, turn_started_at
+        )
     session = await _verify_agent_owns_session(runtime, auth, handle)
     model_id = session.agent.model.id
     pricing = MODEL_PRICING.get(model_id)
@@ -2725,9 +2727,10 @@ def register_agent_chat_tools(
         ``start_turn`` or ``continue_turn``. Call this once per terminal —
         the host polls status every two seconds and should read cost once,
         not on every poll. Returns ``{"cost_usd": "<decimal string>" | None,
-        "event_count": <int>}``. ``cost_usd`` is ``None`` when the session's
-        model has no pricing row (never zero — zero would falsely claim the
-        turn was free). This figure is NOT expected to equal the tenant
+        "event_count": <int>}``, with ``"estimated": true`` when part of it
+        is an estimate of a request not measured yet. ``cost_usd`` is
+        ``None`` when the session's model has no pricing row (never zero —
+        zero would falsely claim the turn was free). This figure is NOT expected to equal the tenant
         ledger's debit for the same turn: the ledger applies
         ``settings.billing.markup`` on top of it.
         """
