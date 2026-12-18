@@ -245,3 +245,7 @@ def test_prices_from_the_table():
     assert usage_cost({**usage, "cost_usd": "0.07"}, price) == Decimal("0.07"), "reported wins"
     assert usage_cost(usage, None) == 0
     assert usage_cost({**usage, "input_tokens": 300_000}, price) > usage_cost(usage, price) * 2
+    free_reads = price.model_copy(update={"cache_read": "0", "long_context": None})
+    assert usage_cost(usage, free_reads) == Decimal("1.22"), (
+        "a listed 0 is free, not the input rate"
+    )

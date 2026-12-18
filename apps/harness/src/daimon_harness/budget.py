@@ -37,13 +37,9 @@ def usage_cost(usage: Mapping[str, JsonValue], price: ModelPrice | None) -> Deci
         count(usage, "cached_input_tokens"),
         count(usage, "cache_write_tokens"),
     )
-    plain, cache_read, cache_write = (
-        rate(price.input),
-        rate(price.cache_read),
-        rate(price.cache_write),
-    )
-    cache_read = cache_read or plain
-    cache_write = cache_write or plain
+    # An unlisted cache rate is the input rate; a listed "0" is free, as Daimon bills it.
+    plain = rate(price.input)
+    cache_read, cache_write = rate(price.cache_read, plain), rate(price.cache_write, plain)
     out = rate(price.output)
     if (tier := price.long_context) is not None and total > tier.above_input_tokens:
         # The request crossed the size tier: the whole request is billed at its rates.
