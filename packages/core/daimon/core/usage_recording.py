@@ -434,8 +434,9 @@ async def _record_tool_model_usage(
     """One usage_events row plus one debit ledger row for a model call made outside a turn;
     returns its cost.
 
-    `selfhosted` bills at its frozen price by a turn's rule and keeps that cost on the row,
-    so caps and summaries count it; a cost that price cannot bound is logged, never billed.
+    `selfhosted` bills at its frozen price by a turn's rule (`bounded_report` included) and
+    keeps that cost on the row, so caps and summaries count it; a cost that price cannot
+    bound is logged, never billed.
 
     Takes plain ints: callers resolve token counts from their own SDK response
     first. `managed_session_id`/`event_id` default to fresh synthetic ids
@@ -475,16 +476,19 @@ async def _record_tool_model_usage(
     )
     tokens = usage_tokens(observation)
     assert tokens is not None
-    settled: Decimal | None = None
+    settled, bound = None, None
     if selfhosted is not None:
-        from daimon.core.selfhosted_usage import selfhosted_cost
+        from daimon.core.selfhosted_usage import bounded_report, capped_report, selfhosted_cost
 
+        billed, bound = bounded_report(observation, selfhosted.price)
         settled = selfhosted_cost(
-            observation, selfhosted.price, infrastructure_usd=selfhosted.infrastructure_usd
+            billed, selfhosted.price, infrastructure_usd=selfhosted.infrastructure_usd
         )
         if settled is None:
             log.warning("selfhosted.side_call_unpriced", tenant_id=str(tenant_id), model=model_id)
             return None
+        if bound is not None:
+            capped_report(observation, bound, tenant_id=str(tenant_id))
     async with sessionmaker() as s, s.begin():
         await usage_events.record(
             s,
@@ -497,6 +501,7 @@ async def _record_tool_model_usage(
             channel_id=channel_id,
             agent_id=agent_id,
             settled_usd=settled,
+            capped=bound is not None,
         )
         cost = cost_of(observation, pricing) if settled is None else float(settled)
         debit = (

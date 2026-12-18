@@ -3,7 +3,8 @@
 `usage_events.settled_usd` is a self-hosted request's cost before markup, priced from the
 tariff admitted with its turn, which lives only in its receipt. Spend caps and summaries
 count it as is; NULL rows are priced from the tables as before. `usage_events.estimated`
-marks a row billed at an estimate until its exact report arrives. Columns with no backfill;
+marks a row billed at an estimate until its exact report arrives, and `usage_events.capped`
+one billed at its bound because its gateway reported more. Columns with no backfill;
 the previous release ignores them. Downgrading drops them, so spend reads count self-hosted
 requests as zero again.
 
@@ -27,9 +28,14 @@ def upgrade() -> None:
         "usage_events",
         sa.Column("estimated", sa.Boolean(), nullable=False, server_default=sa.false()),
     )
+    op.add_column(
+        "usage_events",
+        sa.Column("capped", sa.Boolean(), nullable=False, server_default=sa.false()),
+    )
 
 
 def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
+    op.drop_column("usage_events", "capped")
     op.drop_column("usage_events", "estimated")
     op.drop_column("usage_events", "settled_usd")

@@ -781,12 +781,14 @@ async def test_a_selfhosted_side_call_is_billed_once_at_its_frozen_price(
         ("gen-3", "1"),
     ):
         await bill(request_id, reported)
-    settled = await db_session.execute(select(UsageEvent.event_id, UsageEvent.settled_usd))
-    assert dict(settled.tuples().all()) == {
-        "gen-1": Decimal("0.0005"),
-        "gen-2": Decimal("0.0051"),
-        "gen-3": Decimal("0.0121"),
-    }, "reported bills, past the listed 0.0012 too; past ten times it, the bound"
+    settled = await db_session.execute(
+        select(UsageEvent.event_id, UsageEvent.settled_usd, UsageEvent.capped)
+    )
+    assert {row[0]: row[1:] for row in settled.tuples().all()} == {
+        "gen-1": (Decimal("0.0005"), False),
+        "gen-2": (Decimal("0.0051"), False),
+        "gen-3": (Decimal("0.0121"), True),
+    }, "reported bills, past the listed 0.0012 too; past ten times it, the bound, marked"
     ledger = await tenant_ledger.list_for_tenant(db_session, tenant_id=tenant.id)
     assert sorted(e.delta_usd for e in ledger) == [
         Decimal("-0.0242"),

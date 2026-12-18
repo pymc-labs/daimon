@@ -85,13 +85,14 @@ async def record(
     workflow_run_id: uuid.UUID | None = None,
     workflow_step_id: uuid.UUID | None = None,
     settled_usd: Decimal | None = None,
+    capped: bool = False,
 ) -> bool:
     """Insert one usage row idempotently on (managed_session_id, event_id); True if new.
 
     `agent_id` is the agent whose turn or tool call spent it; None when unknown.
     `workflow_run_id`/`workflow_step_id` tag a workflow lane's model call.
     `paid_web_searches` is the row's billed searches, none of them free. `settled_usd` as in
-    `project_revision`."""
+    `project_revision`; `capped` as in `mark_capped`."""
     if observation is not None:
         if model_usage is not None:
             raise ValueError("supply either an observation or legacy usage")
@@ -117,6 +118,7 @@ async def record(
             workflow_run_id=workflow_run_id,
             workflow_step_id=workflow_step_id,
             settled_usd=settled_usd,
+            capped=capped,
         )
         .on_conflict_do_nothing(
             index_elements=["managed_session_id", "event_id"],
@@ -126,6 +128,18 @@ async def record(
     inserted = await session.scalar(stmt)
     await session.flush()
     return inserted is not None
+
+
+async def mark_capped(
+    session: AsyncSession, *, tenant_id: uuid.UUID, event_id: str, capped: bool
+) -> None:
+    """Mark a request's row billed at its bound, not the cost its gateway reported
+    (`UsageEvent.capped`), or clear the mark when a later revision is within it."""
+    await session.execute(
+        update(UsageEvent)
+        .where(UsageEvent.tenant_id == tenant_id, UsageEvent.event_id == event_id)
+        .values(capped=capped)
+    )
 
 
 async def project_revision(
@@ -671,7 +685,7 @@ async def copy_channel_events(
     counts = (
         "model", "input_tokens", "output_tokens", "cache_read_input_tokens",
         "cache_creation_input_tokens", "observation_revision", "web_searches",
-        "free_web_searches", "paid_web_searches", "settled_usd", "estimated",
+        "free_web_searches", "paid_web_searches", "settled_usd", "estimated", "capped",
     )  # fmt: skip
     source = select(
         literal(to_tenant_id).label("tenant_id"),

@@ -1127,6 +1127,8 @@ class UsageEvent(Base):
     settled_usd: Mapped[Decimal | None] = mapped_column(Numeric())
     # Billed at an estimate of work the provider never reported (`UsageObservation.estimated`).
     estimated: Mapped[bool] = mapped_column(server_default=text("false"))
+    # Billed at its bound: the gateway reported more than ten times its listed price.
+    capped: Mapped[bool] = mapped_column(server_default=text("false"))
     # The workflow run and step that spent it; SET NULL so retention keeps the money.
     workflow_run_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("workflow_runs.id", ondelete="SET NULL", name="fk_usage_events_workflow_runs")

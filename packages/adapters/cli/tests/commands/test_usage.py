@@ -46,6 +46,7 @@ def test_usage_command_is_read_only_and_scoped(
         unpriced_calls=1,
         billing_posture="exempt",
         estimated_calls=1,
+        capped_calls=0,
     )
     group = ChannelUsageRow(
         platform="slack",
@@ -62,6 +63,7 @@ def test_usage_command_is_read_only_and_scoped(
         known_cost_usd=Decimal(0),
         unpriced_calls=1,
         estimated_calls=1,
+        capped_calls=0,
     )
     query = AsyncMock(return_value=[group] if summary else [row])
     session = object()

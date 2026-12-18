@@ -13,6 +13,7 @@ import structlog
 from daimon.core.accounting_outbox import record_observation_usage
 from daimon.core.pricing import ProviderPrice, WebSearchPrice, provider_cost_of
 from daimon.core.stores import selfhosted_usage as contexts
+from daimon.core.stores import usage_events
 from daimon.core.stores.domain import PriceSource
 from mux.contracts.ids import ModelRef, ResourceRef
 from mux.contracts.usage import UsageObservation
@@ -152,7 +153,7 @@ def billable_price(usage: UsageObservation, price: ProviderPrice) -> ProviderPri
     the price lists no rate for, with no reported cost.
 
     A `free` price bills only infrastructure, and a `reported` cost bills as reported
-    (`provider_cost_of`, held when past `reported_bound`). A cache write the price lists
+    (`provider_cost_of`, at most `reported_bound`: `bounded_report`). A cache write the price lists
     no rate for bills as input, and one the record does not count as none: the record
     counts that input as uncached. A search the price lists no rate for counts only
     within a reported cost, or at `UNLISTED_SEARCH_USD` in an estimate."""
@@ -175,7 +176,7 @@ def billable_price(usage: UsageObservation, price: ProviderPrice) -> ProviderPri
 
 
 def reported_bound(usage: UsageObservation, price: ProviderPrice) -> Decimal | None:
-    """The most a reported cost bills before it is held for the operator; None if the
+    """The most a reported cost bills (`bounded_report`); None if the
     record's counts cannot bound it. `REPORTED_BOUND_TIMES` the listed cost, each count
     the record may lack at its dearest: all uncached input written to the cache, at the
     dearer of the input and cache-write rates, and one search more than counted when the
@@ -206,40 +207,41 @@ def reported_bound(usage: UsageObservation, price: ProviderPrice) -> Decimal | N
     return None if cost is None else cost * REPORTED_BOUND_TIMES
 
 
-def _unbillable(usage: UsageObservation, price: ProviderPrice) -> str | None:
-    """Why a measured request at its admitted price waits for the operator, if it does."""
-    if billable_price(usage, price) is None:
-        return "web_search_unpriced"
+def bounded_report(
+    usage: UsageObservation, price: ProviderPrice
+) -> tuple[UsageObservation, Decimal | None]:
+    """`usage` as it bills at `price`, and the bound when it billed that: a reported cost
+    past `reported_bound` bills the bound, settled and marked for the operator
+    (`capped_report`), on a reply's request and a side call alike."""
     reported = usage.reported_cost_usd
-    if price.source == "reported" and reported is not None:
-        bound = reported_bound(usage, price)  # None: counts missing, never billed
-        if bound is not None and reported > bound:
-            return "reported_cost_above_bound"
-    return None
+    if price.source != "reported" or reported is None:
+        return usage, None
+    bound = reported_bound(usage, price)  # None: counts missing, billed as reported
+    if bound is None or reported <= bound:
+        return usage, None
+    return usage.model_copy(update={"reported_cost_usd": bound}), bound
+
+
+def capped_report(reported: UsageObservation, bound: Decimal, **context: str) -> None:
+    """The operator's one warning for a request billed at its bound."""
+    log.warning(
+        "selfhosted.reported_cost_above_bound",
+        request_id=reported.id,
+        reported_usd=str(reported.reported_cost_usd),
+        bound_usd=str(bound),
+        **context,
+    )
 
 
 def selfhosted_cost(
     usage: UsageObservation, price: ProviderPrice, *, infrastructure_usd: Decimal
 ) -> Decimal | None:
-    """One side call's bill at a frozen price; None while the price cannot bound it. A side
-    call has no later settlement: a reported cost past `reported_bound` bills the bound and
-    logs the rest for the operator."""
+    """One side call's bill at a frozen price, after `bounded_report`; None while the price
+    cannot bound it."""
     billable = billable_price(usage, price)
     if billable is None:
         return None
-    cost = provider_cost_of(usage, billable, infrastructure_usd=infrastructure_usd)
-    reported, bound = usage.reported_cost_usd, reported_bound(usage, price)
-    if cost is None or price.source != "reported" or reported is None:
-        return cost
-    if bound is not None and reported <= bound:
-        return cost
-    log.warning(
-        "selfhosted.reported_cost_above_bound",
-        model=price.model,
-        reported_usd=str(reported),
-        bound_usd=str(bound),
-    )
-    return None if bound is None else bound + infrastructure_usd
+    return provider_cost_of(usage, billable, infrastructure_usd=infrastructure_usd)
 
 
 def _admitted_model(identity: _SelfhostedBillingIdentity) -> ModelRef:
@@ -401,6 +403,7 @@ async def record_selfhosted_usage(
     billing_observation = observation
     price: ProviderPrice | None = None
     reason: str | None = None
+    bound: Decimal | None = None
     exempt = False
     async with sessionmaker() as db, db.begin():
         await contexts.check_session(
@@ -514,8 +517,9 @@ async def record_selfhosted_usage(
         elif reason is None and infrastructure_usd is None:
             reason = "infrastructure_unknown"
         elif reason is None and price is not None:
-            reason = _unbillable(billing_observation, price)
+            billing_observation, bound = bounded_report(billing_observation, price)
             price = billable_price(billing_observation, price)
+            reason = "web_search_unpriced" if price is None else None
         if reason is None and price is not None and infrastructure_usd is not None:
             try:
                 billed = provider_cost_of(
@@ -525,15 +529,8 @@ async def record_selfhosted_usage(
                 billed, reason = None, "pricing_invalid"
             if billed is None:
                 reason = reason or "usage_counts_missing"
-        if reason == "reported_cost_above_bound":
-            log.warning(
-                "selfhosted.reported_cost_above_bound",
-                tenant_id=str(tenant_id),
-                observation_id=observation.id,
-                reported_usd=str(observation.reported_cost_usd),
-            )
         if reason is not None:
-            price = None
+            price, bound = None, None
         # An exempt turn's usage is neither recorded nor charged, as a Claude one's is not.
         settled = not exempt and await record_observation_usage(
             db,
@@ -549,6 +546,12 @@ async def record_selfhosted_usage(
             channel_id=channel_id,
             agent_id=agent_id,
         )
+        if settled:
+            await usage_events.mark_capped(
+                db, tenant_id=tenant_id, event_id=observation.id, capped=bound is not None
+            )
+            if bound is not None:
+                capped_report(observation, bound, tenant_id=str(tenant_id))
         # Even an invalid snapshot must not prevent the native receipt write.
         # Database failures still propagate and roll back the entire transaction.
         await contexts.note_pending_reason(

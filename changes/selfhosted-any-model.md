@@ -2,7 +2,8 @@
   selfhosted init` reads the harness's model list and prices, and a turn's price
   is frozen when it is admitted. A request bills the cost the gateway reports,
   plus the setup's infrastructure cost; a report above ten times that price
-  waits in `daimon usage pending`. A free model bills only the infrastructure
+  bills that bound, logs a warning and counts under `capped_calls` in
+  `daimon usage turns`. A free model bills only the infrastructure
   cost. With no cost reported, the frozen price bills: cache writes with no
   listed rate at the input rate, and a search with no listed rate stays pending.
   A request the gateway never reports bills the harness's estimate at the

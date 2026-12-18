@@ -290,19 +290,30 @@ async def test_a_reported_cost_bills_as_reported_once(sessions, tariff, reported
     assert await spent(sessions) == pytest.approx(float(Decimal(debit) / Decimal("-1.5")))
 
 
-async def test_a_reported_cost_past_its_bound_is_held_for_the_operator(sessions):
+async def test_a_reported_cost_past_its_bound_bills_the_bound_marked_for_the_operator(
+    sessions,
+):
     """Ten times the listed 0.0037 bounds it, every count the record may lack at its
-    dearest. A side call has nowhere to wait: it bills the bound."""
-    from daimon.core.selfhosted_usage import reported_bound, selfhosted_cost
+    dearest: the bound bills, settled, with one warning and a marked row."""
+    from daimon.core._models import UsageEvent
+    from daimon.core.selfhosted_usage import reported_bound
+    from sqlalchemy import select
+    from structlog.testing import capture_logs
 
     await admit(sessions, tariff=REPORTED, key="absurd")
-    price = REPORTED.price(NOW.date())
-    assert reported_bound(observation(), price) == Decimal("0.037")
+    assert reported_bound(observation(), REPORTED.price(NOW.date())) == Decimal("0.037")
     usage = observation(reported_cost_usd=Decimal("0.04"))
-    assert not await record(sessions, usage, admission_key="absurd")
-    assert await balance(sessions) == 0, "never billed at a guess"
-    assert [gap.reason for gap in await pending(sessions)] == ["reported_cost_above_bound"]
-    assert selfhosted_cost(usage, price, infrastructure_usd=Decimal(0)) == Decimal("0.037")
+    with capture_logs() as logs:
+        assert await record(sessions, usage, admission_key="absurd")
+        assert not await record(sessions, usage, admission_key="absurd")
+    assert await balance(sessions) == Decimal("-0.055500"), "the bound, with markup"
+    assert await pending(sessions) == [], "nothing stays held"
+    warned = [e for e in logs if e["event"] == "selfhosted.reported_cost_above_bound"]
+    assert [(e["request_id"], e["reported_usd"], e["bound_usd"]) for e in warned] == [
+        (usage.id, "0.04", "0.0370")
+    ]
+    async with sessions() as db:
+        assert (await db.scalars(select(UsageEvent.capped))).all() == [True]
 
 
 @pytest.mark.parametrize(
