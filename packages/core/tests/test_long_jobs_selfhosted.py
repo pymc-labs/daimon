@@ -18,9 +18,14 @@ from daimon.core.config import DatabaseSettings, Settings
 from daimon.core.long_job_models import LongJob, LongJobManifest
 from daimon.core.long_jobs import WorkerBudgetReached, WorkerEnded, WorkerVanished
 from daimon.core.turn.errors import AdmissionDenied
+from mux.contracts.ids import ResourceRef
+from mux.drivers.selfhosted.events import harness_turn_id
 from mux.errors import UnsupportedCapability
 
 NOW = datetime(2026, 12, 18, 12, tzinfo=UTC)
+SESSION = ResourceRef(
+    id="sh_session_job", kind="session", provider="selfhosted", account_scope_id="harness"
+)
 SETTINGS = Settings(database=DatabaseSettings(url="postgresql+asyncpg://unused/db"), _env_file=None)
 
 
@@ -106,7 +111,7 @@ async def test_a_harness_without_the_command_limit_fails_the_job_before_sending(
     worker = SimpleNamespace(
         driver=SimpleNamespace(events=events),
         scope="scope",
-        session="session",
+        session=SESSION,
         binding=SimpleNamespace(id="b"),
         tariff="tariff",
     )
@@ -133,7 +138,7 @@ async def test_each_request_is_billed_once_to_the_jobs_owner(
     worker = SimpleNamespace(
         driver=SimpleNamespace(events=events),
         scope="scope",
-        session="session",
+        session=SESSION,
         binding=SimpleNamespace(id="binding"),
         tariff="tariff",
         infrastructure_usd=Decimal("0"),
@@ -144,7 +149,14 @@ async def test_each_request_is_billed_once_to_the_jobs_owner(
     with pytest.raises(WorkerEnded) as ended:
         await _port(worker).drive(job, resume=False, send_guard=_nothing)
     assert ended.value.state == "timed_out"
-    assert admit.await_args.kwargs["tenant_id"] == job.tenant_id
+    admitted = admit.await_args.kwargs
+    assert admitted["tenant_id"] == job.tenant_id
+    # A late read of the job's requests finds its turn's admission, which names the job.
+    turn = harness_turn_id(SESSION, f"long_job:{job.id}")
+    assert admitted["admission_key"] == "selfhosted:turn:" + turn
+    assert admitted["charged_to"] == mod.ChargedTo(
+        platform_user_id="user", channel_id="channel", agent_id="sh_agent_1"
+    )
     record.assert_awaited_once()
     billed = record.await_args.kwargs
     assert (billed["tenant_id"], billed["platform_user_id"]) == (job.tenant_id, "user")
@@ -174,7 +186,7 @@ class _Driver:
         self.kwargs = kwargs
         self.sessions = SimpleNamespace(
             create=AsyncMock(
-                return_value=SimpleNamespace(ref="ref", binding=SimpleNamespace(id="b"))
+                return_value=SimpleNamespace(ref=SESSION, binding=SimpleNamespace(id="b"))
             )
         )
         self.events = SimpleNamespace(
@@ -243,7 +255,8 @@ async def test_a_running_job_is_still_settled_once_its_model_is_no_longer_offere
         await port.create_or_find(job)
     await port.archive(job)  # nothing runs: the stop holds
     await port.settle(job)  # its requests bill on the admission stored at launch
-    assert record.await_args.kwargs["admission_key"] == f"long_job:{job.id}"
+    turn = harness_turn_id(SESSION, f"long_job:{job.id}")
+    assert record.await_args.kwargs["admission_key"] == "selfhosted:turn:" + turn
 
 
 async def test_jobs_go_to_their_own_agents_worker() -> None:

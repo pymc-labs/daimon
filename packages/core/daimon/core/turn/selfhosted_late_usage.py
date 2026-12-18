@@ -166,7 +166,11 @@ async def reread(
     False when its thread moved to another session, or once its reply could have ended:
     the waiting request still unmeasured, or the unread tail read to its end (unmarked)."""
     from daimon.core.selfhosted_models import harness_transport
-    from daimon.core.selfhosted_usage import record_selfhosted_usage, replay_usage
+    from daimon.core.selfhosted_usage import (
+        record_selfhosted_usage,
+        replay_usage,
+        turn_admission_key,
+    )
     from daimon.core.stores import selfhosted_catalog
     from mux.drivers.selfhosted import wire
     from mux.drivers.selfhosted.events import segment
@@ -215,7 +219,7 @@ async def reread(
             tenant_id=tenant_id,
             platform_user_id=waiting.platform_user_id,
             infrastructure_usd=setup.infrastructure_usd,
-            admission_key=None if value.turn_id is None else "selfhosted:turn:" + value.turn_id,
+            admission_key=None if value.turn_id is None else turn_admission_key(value.turn_id),
             markup=markup,
             channel_id=waiting.channel_id,
             agent_id=setup.agent_id,

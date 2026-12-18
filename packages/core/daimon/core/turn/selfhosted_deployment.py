@@ -164,6 +164,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         SelfhostedTariff,
         admit_selfhosted_usage,
         record_selfhosted_usage,
+        turn_admission_key,
     )
     from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
     from mux.drivers.selfhosted import HarnessConfig
@@ -435,7 +436,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             tenant_id=request.tenant_id,
             binding_id=active.binding.id,
             session_ref=ref,
-            admission_key="selfhosted:turn:" + turn_id,
+            admission_key=turn_admission_key(turn_id),
             tariff=tariff,
             charged_to=charged_to,
         )
@@ -509,7 +510,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                     tenant_id=request.tenant_id,
                     binding_id=active.binding.id,
                     session_ref=ref,
-                    admission_key="selfhosted:turn:" + str(body["turn_id"]),
+                    admission_key=turn_admission_key(str(body["turn_id"])),
                     tariff=tariff,
                     charged_to=charged_to,
                 )
@@ -688,7 +689,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             observation=observation,
             tenant_id=request.tenant_id,
             platform_user_id=request.external_user_id,
-            admission_key="selfhosted:turn:" + observation.turn_id
+            admission_key=turn_admission_key(observation.turn_id)
             if observation.turn_id is not None
             else None,
             markup=request.deps.markup,

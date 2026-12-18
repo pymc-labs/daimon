@@ -271,6 +271,11 @@ class _SelfhostedBillingIdentity(BaseModel):
         return cast(object, value)
 
 
+def turn_admission_key(turn_id: str) -> str:
+    """The admission key of a harness turn, which a request of it read later finds."""
+    return "selfhosted:turn:" + turn_id
+
+
 class ChargedTo(BaseModel):
     """Whom a turn's requests are billed to, saved with its admission: usage of the turn
     read later, by another person's turn or the scheduler, stays theirs."""

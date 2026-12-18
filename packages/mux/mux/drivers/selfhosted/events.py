@@ -62,6 +62,11 @@ ToolsResolver = Callable[[Scope, AgentSpec], Awaitable[TurnTools]]
 HighWater = Callable[[ResourceRef], Awaitable[int]]
 
 
+def harness_turn_id(session: ResourceRef, key: str) -> str:
+    """The harness turn a send under `key` starts: a retry names the same one."""
+    return "sh_turn_" + str(uuid5(NAMESPACE_URL, session.model_dump_json() + key))
+
+
 def segment(value: str) -> str:
     from urllib.parse import quote
 
@@ -545,7 +550,7 @@ class SelfHostedEvents:
         if agent.spec.extensions:
             raise self._c.unsupported("agent_options_or_extensions")
         turn = self._turn
-        turn_id = "sh_turn_" + str(uuid5(NAMESPACE_URL, session.model_dump_json() + key))
+        turn_id = harness_turn_id(session, key)
         effort = self._effort(agent.spec.model.options, turn.effort)
         # The host sends the admitted model; the record's own is only its default.
         model = self._model or agent.spec.model.id

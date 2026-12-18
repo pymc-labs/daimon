@@ -32,9 +32,11 @@ from daimon.core.long_jobs_ma import WORKER_SYSTEM
 from daimon.core.mux_backend import resource_scope
 from daimon.core.selfhosted_models import CatalogRefreshFailed, harness_transport, load_turn_setup
 from daimon.core.selfhosted_usage import (
+    ChargedTo,
     SelfhostedTariff,
     admit_selfhosted_usage,
     record_selfhosted_usage,
+    turn_admission_key,
 )
 from daimon.core.session_ports_compat import session_scope
 from daimon.core.stores import long_jobs as jobs_store
@@ -46,7 +48,7 @@ from mux.contracts.actions import UserMessage
 from mux.contracts.events import Event, TextPart, TurnEndedPayload
 from mux.contracts.ids import PageRequest, ResourceRef, Revision, Scope
 from mux.contracts.resources import Agent, ProviderBinding, SessionSpec, ToolSpec
-from mux.drivers.selfhosted import SelfHostedDriver, TurnOptions
+from mux.drivers.selfhosted import SelfHostedDriver, TurnOptions, harness_turn_id
 from mux.errors import ContinuityLost, ProviderError, ScopeViolation, UnsupportedCapability
 from mux.state.store import binding_slot
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -180,6 +182,11 @@ def _ended(payload: TurnEndedPayload) -> None:
     raise WorkerEnded(state, f"The worker's turn stopped ({payload.native_reason}).")
 
 
+def _admission_key(job: LongJob, session: ResourceRef) -> str:
+    """The job's turn's admission, the one a late read of its requests finds."""
+    return turn_admission_key(harness_turn_id(session, _key(job)))
+
+
 def _key(job: LongJob) -> str:
     return f"long_job:{job.id}"
 
@@ -305,7 +312,7 @@ class SelfHostedLongJobPort:
                 tenant_id=job.tenant_id,
                 platform_user_id=job.owner_external_user_id,
                 infrastructure_usd=worker.infrastructure_usd,
-                admission_key=_key(job),
+                admission_key=_admission_key(job, worker.session),
                 markup=self.settings.billing.markup,
                 channel_id=job.parent_channel_id,
                 agent_id=job.agent_id,
@@ -340,8 +347,13 @@ class SelfHostedLongJobPort:
                 tenant_id=job.tenant_id,
                 binding_id=worker.binding.id,
                 session_ref=worker.session,
-                admission_key=_key(job),
+                admission_key=_admission_key(job, worker.session),
                 tariff=worker.tariff,
+                charged_to=ChargedTo(
+                    platform_user_id=job.owner_external_user_id,
+                    channel_id=job.parent_channel_id,
+                    agent_id=job.agent_id,
+                ),
             )
             message = UserMessage(content=(TextPart(text=worker_prompt(job)),))
             async with send_guard():
