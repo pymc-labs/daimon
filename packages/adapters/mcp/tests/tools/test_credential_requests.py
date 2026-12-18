@@ -2434,7 +2434,12 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
     )
     await db_session.commit()
     # Account-stamped: an agent with no account counts as a system agent.
-    owner = uuid.uuid4()
+    auth = _auth_identity(tenant_id=tenant.id, is_admin=is_admin)
+    owner = (
+        auth.account_id
+        if tool in ("mcp_token", "mcp_oauth") and origin_channel == _CLIENTB_CHANNEL
+        else uuid.uuid4()
+    )
     client = _ma_client_with_agents(
         [
             _ma_agent(
@@ -2446,7 +2451,6 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
         ]
     )
     runtime = _runtime(committing_sessionmaker, client=client)
-    auth = _auth_identity(tenant_id=tenant.id, is_admin=is_admin)
     if is_admin:
         # A chat turn's admin, executing as the channel's own (unpinned) agent:
         # that turn's admission recorded the live role.
@@ -2482,18 +2486,35 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
         "channel_id": "222",
     }
 
-    async def request() -> object:
+    if tool in ("mcp_token", "mcp_oauth") and not is_admin and origin_channel == _CLIENTB_CHANNEL:
+        door = DoorServer(
+            name="orchard-ledger",
+            url="https://orchard.example/mcp",
+            issuer="daimon",
+            audience="orchard-ledger",
+            workspaces=["discord:1"],
+            door={"tools": []},
+        )
+        runtime = dataclasses.replace(
+            runtime,
+            settings=Settings(
+                database=DatabaseSettings(url="postgresql+asyncpg://x/y"),
+                mcp_identity=McpIdentitySettings(servers=[door]),
+            ),
+        )
+
+    async def request(server_name: str = "linear") -> object:
         if tool == "agent_key":
             return await _request_agent_key_impl(
                 runtime, auth, key="NOTES_TOKEN", purpose="notes", **common
             )
         if tool == "mcp_token":
             return await _request_mcp_token_impl(
-                runtime, auth, server_name="linear", url="https://mcp.linear.app/sse", **common
+                runtime, auth, server_name=server_name, url="https://mcp.linear.app/sse", **common
             )
         if tool == "mcp_oauth":
             return await _request_mcp_oauth_impl(
-                runtime, auth, server_name="linear", url="https://mcp.linear.app/sse", **common
+                runtime, auth, server_name=server_name, url="https://mcp.linear.app/sse", **common
             )
 
     if not is_admin and tool in ("mcp_token", "mcp_oauth"):
@@ -2502,8 +2523,19 @@ async def test_requests_for_a_pinned_agent_need_its_channel_or_an_admin(
         await request()
         assert await _row_count(db_session) == 1
     else:
-        with pytest.raises(ToolError, match="rule runs it only in certain channels|admin"):
-            await request()
+        responses = []
+        names = (
+            ("linear", "orchard-ledger")
+            if tool in ("mcp_token", "mcp_oauth") and origin_channel == _CLIENTB_CHANNEL
+            else ("linear",)
+        )
+        for name in names:
+            with pytest.raises(
+                ToolError, match="rule runs it only in certain channels|admin"
+            ) as error:
+                await request(name)
+            responses.append(str(error.value))
+        assert len(set(responses)) == 1, "unauthorized names must be indistinguishable"
         assert await _row_count(db_session) == 0, "a refused request posts no card"
 
 

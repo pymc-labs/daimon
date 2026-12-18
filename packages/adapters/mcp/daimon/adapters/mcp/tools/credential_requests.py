@@ -468,6 +468,20 @@ async def _mint_and_post(
             origin=origin,
             action=None,
         )
+    if kind in ("mcp", "mcp_oauth"):
+        if mcp_server_url is None:
+            raise ValueError("a connection form needs its server URL")
+        await _require_mcp_replacement_allowed(
+            runtime,
+            auth,
+            ma_agent=ma_agent,
+            agent_id=agent_id,
+            server_name=target,
+            url=mcp_server_url,
+            shares_token=kind == "mcp",
+        )
+        if target in runtime.settings.mcp_identity.door_names:
+            raise ToolError(DOOR_CONNECTION_REFUSAL)
     # A tool-supplied channel cannot redirect a private-input request.
     channel_id = (
         origin.parent_channel_id if auth.platform == "slack" and not on_web else origin.thread_id
@@ -754,17 +768,6 @@ async def _request_mcp_token_impl(
     agent_id, ma_agent = await _resolve_agent_uuid(
         runtime, auth, agent_name, expected_ma_agent_id, origin
     )
-    await _require_mcp_replacement_allowed(
-        runtime,
-        auth,
-        ma_agent=ma_agent,
-        agent_id=agent_id,
-        server_name=server_name,
-        url=url,
-        shares_token=True,
-    )
-    if server_name in runtime.settings.mcp_identity.door_names:
-        raise ToolError(DOOR_CONNECTION_REFUSAL)
     return await _mint_and_post(
         runtime,
         auth,
@@ -810,17 +813,6 @@ async def _request_mcp_oauth_impl(
     agent_id, ma_agent = await _resolve_agent_uuid(
         runtime, auth, agent_name, expected_ma_agent_id, origin
     )
-    await _require_mcp_replacement_allowed(
-        runtime,
-        auth,
-        ma_agent=ma_agent,
-        agent_id=agent_id,
-        server_name=server_name,
-        url=url,
-        shares_token=False,
-    )
-    if server_name in runtime.settings.mcp_identity.door_names:
-        raise ToolError(DOOR_CONNECTION_REFUSAL)
     return await _mint_and_post(
         runtime,
         auth,
@@ -893,6 +885,8 @@ async def _request_watch_credential_impl(
             "No watch here reads that server with your own key, so no form was posted. "
             "Ask an admin or an owner."
         )
+    if server in runtime.settings.mcp_identity.door_names:
+        raise ToolError(DOOR_CONNECTION_REFUSAL)
     # The listed URL exactly, so the key is stored under the URL every poll uses.
     server_url = entry.server
     host = urlsplit(server_url).hostname or server_url

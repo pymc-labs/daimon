@@ -33,6 +33,7 @@ from daimon.adapters.mcp.watch_polling import (
     poll_credential,
     run_poll,
 )
+from daimon.core.config import DatabaseSettings, DoorServer, McpIdentitySettings, Settings
 from daimon.core.continuity.watch_notices import notice_text
 from daimon.core.credential_requests import mint_request_token
 from daimon.core.credential_submit import apply_watch_credential_submit
@@ -80,6 +81,7 @@ async def owner_server(
     fernet = MultiFernet([Fernet(Fernet.generate_key())])
     runtime.fernet = fernet
     runtime.settings.tool_safety = ToolSafetyPolicy()
+    runtime.settings.mcp_identity = McpIdentitySettings()
     async with runtime.session_factory.begin() as db:
         other = await get_or_create_platform_principal(
             db, tenant_id=native.tenant_id, platform="discord", external_id="456"
@@ -314,6 +316,31 @@ async def test_the_form_is_posted_only_for_a_server_listed_with_owner_keys(
             fx.runtime, fx.auth, server="fixture-bridge", origin_context_id=fx.origin
         )
     assert posted.await_count == 1
+
+
+async def test_a_historical_attachment_under_a_door_name_posts_no_watch_key(
+    owner_server, monkeypatch
+):
+    fx = owner_server
+    door = DoorServer(
+        name="fixture-bridge",
+        url=BRIDGE,
+        issuer="daimon",
+        audience="fixture-bridge",
+        workspaces=["discord:1"],
+        door={"tools": []},
+    )
+    fx.runtime.settings = Settings(
+        database=DatabaseSettings(url="postgresql+asyncpg://x/y"),
+        mcp_identity=McpIdentitySettings(servers=[door]),
+    )
+    posted = AsyncMock(return_value="sentinel")
+    monkeypatch.setattr("daimon.adapters.mcp.tools.credential_requests._mint_and_post", posted)
+    with pytest.raises(ToolError, match="isn’t ready yet"):
+        await _request_watch_credential_impl(
+            fx.runtime, fx.auth, server="fixture-bridge", origin_context_id=fx.origin
+        )
+    assert posted.await_count == 0
 
 
 async def _make_helper_turn(fx: SimpleNamespace) -> None:
