@@ -315,8 +315,10 @@ async def test_a_reported_cost_past_its_bound_is_held_for_the_operator(sessions)
         (REPORTED, {"input_cache_write_tokens": 50, "reported_cost_usd": None}, "-0.005550"),
         # 50 of 800 uncached input tokens written: (750 * 2 + 50 * 2 + 200 * .5 + 1000) / 1M.
         (TARIFF, {"input_cache_write_tokens": 50}, "-0.004050"),
+        # A record with no cache-write count: its input counts as uncached.
+        (TARIFF.model_copy(update={"cache_write": Decimal(3)}), {}, "-0.004050"),
     ],
-    ids=["reported_write", "reported_search", "unreported_write", "table_write"],
+    ids=["reported_write", "reported_search", "unreported_write", "table_write", "uncounted"],
 )
 async def test_a_rate_the_model_does_not_list_never_leaves_a_request_unbilled(
     sessions, tariff, changes, debit
