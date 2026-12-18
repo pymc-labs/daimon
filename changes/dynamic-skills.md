@@ -10,5 +10,5 @@
   and where nothing can load them (routines, workflow steps, shared threads,
   agent chat, self-hosted agents, pinned Gemini or OpenAI agents, agents whose
   Daimon tools are picked or ruled out) Dynamic attaches the skills as On. With
-  no feature at Dynamic, two things change: a conversation past 50 skills tells
-  its agent which it left out, and channel skills Off holds on every backend.
+  no feature at Dynamic, conversations run as before, apart from the left-out
+  notice and the channel skills Off fix in this release.

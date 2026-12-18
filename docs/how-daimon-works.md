@@ -85,8 +85,9 @@ or OpenAI agent, or one on a channel's own deployment. An agent whose Daimon too
 picked one by one, or ruled out, runs it as On too.
 
 A conversation attaches at most 50 skills. Dynamic ones take no slot, so a channel with a
-Claude agent can add up to 200. A conversation that can't load skills attaches the first 50
-and tells the agent which it left out. An agent's own skills stay at 50.
+Claude agent can add up to 200. A conversation that can't load skills attaches the first 50,
+and a Claude, Gemini or OpenAI agent is told which it left out. An agent's own skills stay
+at 50.
 
 See [Defaults](defaults.md#skills), [GitHub](github.md) and
 [MCP servers](mcp-servers.md#add-a-skill-a-server-serves).
