@@ -46,7 +46,8 @@ from fastapi import HTTPException
 from mux.drivers.selfhosted.wire import ModelEntry
 from mux.testing.fake_model_server import say
 from mux.testing.fake_model_server.runner import serve
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.requests import ClientDisconnect, Request
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .conftest import FakeModelAdapter, turn
 from .test_pi_turns import REQUEST, SETTLED, Fake, of, session
@@ -683,6 +684,29 @@ async def test_concurrent_requests_start_one_container(setup: Setup) -> None:
     replies = await asyncio.gather(*(setup.client.get(events()) for _ in range(3)))
     assert [r.status_code for r in replies] == [200, 200, 200]
     assert setup.containers.started == [KEY]
+
+
+async def test_a_request_cut_during_its_upload_gives_its_slot_back(setup: Setup) -> None:
+    """A slot held for good keeps the container from removal and eviction until a restart."""
+    conversation = await setup.pool.acquire(KEY)
+    assert conversation is not None
+    messages = iter(
+        [{"type": "http.request", "body": b"{", "more_body": True}, {"type": "http.disconnect"}]
+    )
+
+    async def receive() -> Message:
+        return next(messages)
+
+    scope: Scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v0/turns",
+        "query_string": b"session_id=session-1",
+        "headers": [],
+    }
+    with pytest.raises(ClientDisconnect):
+        await setup.pool.forward(conversation, Request(scope, receive))
+    assert conversation.in_flight == 0
 
 
 async def test_a_container_that_never_gets_ready_is_removed(setup: Setup) -> None:

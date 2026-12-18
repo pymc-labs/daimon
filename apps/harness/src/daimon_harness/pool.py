@@ -45,8 +45,8 @@ from mux.drivers.selfhosted.wire import (
     ModelsResponse,
 )
 from pydantic import JsonValue
-from starlette.background import BackgroundTask
 from starlette.requests import Request
+from starlette.types import Receive, Scope, Send
 
 from .__main__ import DEFAULT_LISTEN, listen_options
 from .auth import Authenticator
@@ -249,6 +249,28 @@ class Conversation:
     client: httpx.AsyncClient | None = None
     last_seen: float = 0.0
     in_flight: int = 0
+
+
+class _Relayed(StreamingResponse):
+    """A streamed answer whose `done` runs however it ends: finished, cut by the client, or
+    never started."""
+
+    def __init__(
+        self,
+        content: AsyncIterator[bytes],
+        done: Callable[[], Awaitable[None]],
+        *,
+        status_code: int,
+        headers: Mapping[str, str],
+    ) -> None:
+        super().__init__(content, status_code=status_code, headers=headers)
+        self.done = done
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.done()
 
 
 class Pool:
@@ -486,8 +508,10 @@ class Pool:
         )
         try:
             reply = await conversation.client.send(upstream, stream=True)
-        except httpx.TransportError as exc:
+        except BaseException as exc:  # a cut upload too, or its slot is never given back
             self.release(conversation)
+            if not isinstance(exc, httpx.TransportError):
+                raise
             logger.warning(
                 "pool.forward_failed key=%s error=%s", conversation.key, type(exc).__name__
             )
@@ -498,21 +522,14 @@ class Pool:
             nonlocal released
             if not released:
                 released = True
-                await reply.aclose()
                 self.release(conversation)
+                await reply.aclose()
 
-        async def body() -> AsyncIterator[bytes]:
-            try:
-                async for chunk in reply.aiter_raw():
-                    yield chunk
-            finally:
-                await close()
-
-        return StreamingResponse(
-            body(),
+        return _Relayed(
+            reply.aiter_raw(),
+            close,
             status_code=reply.status_code,
             headers={n: v for n in RESPONSE_HEADERS if (v := reply.headers.get(n)) is not None},
-            background=BackgroundTask(close),
         )
 
     def provider_for(self, request: Request, key: str, provider: str) -> Provider:
@@ -618,19 +635,13 @@ class Pool:
                 audit(reply.status)
 
         async def answer() -> AsyncIterator[bytes]:
-            try:
+            with contextlib.suppress(httpx.HTTPError):
+                # Cut short: the container's own meter finds no usage and says so.
                 async for chunk in reply.chunks():
                     yield chunk
-            except httpx.HTTPError:
-                pass  # cut short: the container's own meter finds no usage and says so
-            finally:
-                await close()
 
-        return StreamingResponse(
-            answer(),
-            status_code=reply.status,
-            headers={"content-type": reply.content_type},
-            background=BackgroundTask(close),
+        return _Relayed(
+            answer(), close, status_code=reply.status, headers={"content-type": reply.content_type}
         )
 
 
