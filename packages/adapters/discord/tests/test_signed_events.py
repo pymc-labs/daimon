@@ -1,11 +1,16 @@
 """Receipt observation at the gateway boundary and closed dispatch classification."""
 
+import ast
 import asyncio
 import json
 import weakref
 import zlib
+from collections import deque
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cache
+from pathlib import Path
 from uuid import UUID
 
 import aiohttp
@@ -435,6 +440,1373 @@ def test_dispatch_inventory_matches_installed_discord():
     assert len(sdk) == 74
     assert set(signed_events._DISPATCH_RULES) == sdk
     assert set(_DISPATCH_CASES) == sdk
+
+
+@dataclass(frozen=True)
+class _SdkField:
+    owner: str
+    line: int
+    shape: tuple
+    optional: bool
+
+    @property
+    def location(self):
+        module, _ = self.owner.split(".")
+        return f"discord/types/{module}.py:{self.line}"
+
+
+class _SdkTypes:
+    def __init__(self, directory):
+        self.symbols = {}
+        self.resolve = cache(self.resolve)
+        self.fields = cache(self.fields)
+        for file in sorted(directory.glob("*.py")):
+            module = file.stem
+            for node in self._statements(ast.parse(file.read_text(), filename=str(file)).body):
+                if isinstance(node, ast.ClassDef):
+                    self.symbols[module, node.name] = node
+                elif isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            self.symbols[module, target.id] = node.value
+                elif isinstance(node, ast.ImportFrom) and node.level == 1:
+                    for name in node.names:
+                        self.symbols[module, name.asname or name.name] = (node.module, name.name)
+
+    @staticmethod
+    def _statements(body):
+        for node in body:
+            if isinstance(node, ast.If) and isinstance(node.test, ast.Name):
+                if node.test.id == "TYPE_CHECKING":
+                    yield from node.body
+            else:
+                yield node
+
+    def shape(self, module, node):
+        if isinstance(node, ast.Constant):
+            if node.value is None:
+                return ("null",)
+            if isinstance(node.value, str):
+                return self.shape(module, ast.parse(node.value, mode="eval").body)
+        if isinstance(node, ast.Name):
+            if node.id in {"str", "int", "bool", "float"}:
+                return (node.id,)
+            if node.id in {"TypedDict", "Generic"}:
+                return (node.id,)
+            return self.resolve(module, node.id)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return self.union(self.shape(module, node.left), self.shape(module, node.right))
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            form = node.value.id
+            args = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+            if form == "Literal":
+                values = tuple(ast.literal_eval(arg) for arg in args)
+                return ("null",) if values == (None,) else ("literal", *values)
+            parts = [self.shape(module, arg) for arg in args]
+            if form == "Optional":
+                return self.union(parts[0], ("null",))
+            if form == "Union":
+                return self.union(*parts)
+            if form in {"List", "list"}:
+                return ("array", *parts)
+            if form in {"Dict", "dict"}:
+                return ("map", *parts)
+        raise AssertionError(f"Unresolved SDK annotation in {module}: {ast.unparse(node)}")
+
+    @staticmethod
+    def union(*parts):
+        unique = tuple(dict.fromkeys(part for shape in parts for part in _SdkTypes.variants(shape)))
+        return unique[0] if len(unique) == 1 else ("union", *unique)
+
+    @staticmethod
+    def variants(shape):
+        return shape[1:] if shape[0] == "union" else (shape,)
+
+    def resolve(self, module, name):
+        declaration = self.symbols.get((module, name))
+        assert declaration is not None, f"Unresolved SDK type {module}.{name}"
+        if isinstance(declaration, tuple):
+            return self.resolve(*declaration)
+        if isinstance(declaration, ast.ClassDef):
+            return ("object", f"{module}.{name}")
+        return self.shape(module, declaration)
+
+    def fields(self, owner):
+        module, name = owner.split(".")
+        declaration = self.symbols[module, name]
+        assert isinstance(declaration, ast.ClassDef), f"Missing TypedDict {owner}"
+        fields = {}
+        for base in declaration.bases:
+            shape = self.shape(module, base)
+            if shape != ("TypedDict",):
+                assert shape[0] == "object", f"Unsupported base of {owner}: {shape}"
+                for key, field in self.fields(shape[1]).items():
+                    previous = fields.get(key)
+                    assert previous is None or previous == field, (
+                        f"Conflicting bases: {owner}.{key}"
+                    )
+                    fields[key] = field
+        total = next(
+            (ast.literal_eval(kw.value) for kw in declaration.keywords if kw.arg == "total"),
+            True,
+        )
+        for node in declaration.body:
+            if not isinstance(node, ast.AnnAssign):
+                continue
+            key = node.target.id
+            annotation = node.annotation
+            optional = not total
+            if (
+                isinstance(annotation, ast.Subscript)
+                and isinstance(annotation.value, ast.Name)
+                and annotation.value.id in {"Required", "NotRequired"}
+            ):
+                optional = annotation.value.id == "NotRequired"
+                annotation = annotation.slice
+            shape = self.shape(module, annotation)
+            previous = fields.get(key)
+            if previous is not None and previous.owner == owner:
+                assert (previous.shape, previous.optional) == (shape, optional) or (
+                    owner == "channel.ThreadChannel"
+                    and key in {"owner_id", "rate_limit_per_user", "last_message_id"}
+                    and previous.shape == shape
+                    and not previous.optional
+                    and optional
+                ), f"Conflicting SDK declaration: {owner}.{key}:{node.lineno}"
+            fields[key] = _SdkField(owner, node.lineno, shape, optional)
+        return fields
+
+
+_SDK_ROOT_OVERRIDES = {
+    "APPLICATION_COMMAND_PERMISSIONS_UPDATE": ("command", "GuildApplicationCommandPermissions"),
+    "AUTO_MODERATION_RULE_CREATE": ("automod", "AutoModerationRule"),
+    "AUTO_MODERATION_RULE_UPDATE": ("automod", "AutoModerationRule"),
+    "AUTO_MODERATION_RULE_DELETE": ("automod", "AutoModerationRule"),
+    "MESSAGE_POLL_VOTE_ADD": ("gateway", "PollVoteActionEvent"),
+    "MESSAGE_POLL_VOTE_REMOVE": ("gateway", "PollVoteActionEvent"),
+}
+
+_SDK_EXPECTED_EDGES = {
+    ("guild", "emojis"): ("emoji", "array", ""),
+    ("guild", "stickers"): ("sticker", "array", ""),
+    ("guild", "soundboard_sounds"): ("sound", "array", ""),
+    ("guild", "stage_instances"): ("stage", "array", ""),
+    ("guild", "guild_scheduled_events"): ("scheduled", "array", ""),
+    ("guild", "welcome_screen"): ("welcome_screen", "object", ""),
+    ("welcome_screen", "welcome_channels"): ("welcome_channel", "array", ""),
+    ("component_option", "emoji"): ("component_emoji", "object", ""),
+    ("component", "default_values"): ("default_selection", "array", ""),
+    ("activity", "emoji"): ("activity_emoji", "nullable", ""),
+    ("voice_effect", "emoji"): ("component_emoji", "nullable", ""),
+    ("invite", "target_application"): ("application", "object", ""),
+    ("message", "purchase_notification"): ("purchase_notification", "object", ""),
+    ("purchase_notification", "guild_product_purchase"): ("guild_product_purchase", "nullable", ""),
+    ("onboarding_option", "emoji"): ("component_emoji", "object", ""),
+    ("interaction", "authorizing_integration_owners"): ("installation_owners", "object", ""),
+    ("interaction_metadata", "authorizing_integration_owners"): (
+        "installation_owners",
+        "object",
+        "",
+    ),
+    ("triggering_metadata", "authorizing_integration_owners"): (
+        "installation_owners",
+        "object",
+        "",
+    ),
+    ("poll_media", "emoji"): ("component_emoji", "nullable", ""),
+    ("application", "owner"): ("user", "object", ""),
+    ("embed", "footer"): ("embed_footer", "object", ""),
+    ("resolved", "members"): ("member", "map", "summary"),
+    ("resolved", "channels"): ("channel", "map", "summary"),
+    ("interaction", "member"): ("member", "object", "summary"),
+    ("interaction", "message"): ("message", "object", "originating"),
+    ("message", "referenced_message"): ("message", "nullable", "reference"),
+    ("message", "message_snapshots"): ("snapshot", "array", ""),
+    ("onboarding_prompt", "options"): ("onboarding_option", "array", "nested"),
+}
+
+# Each admitted member has its own declaration and binding.
+_SDK_EXTENSIONS = {
+    "message.Message": {
+        "resolved": ("interactions", "ResolvedData"),
+    },
+    "guild.Guild": {
+        "welcome_screen": ("welcome_screen", "WelcomeScreen"),
+    },
+    "interactions.ApplicationCommandInteraction": {
+        "member": ("member", "Member"),
+        "user": ("user", "User"),
+    },
+    "interactions.MessageComponentInteraction": {
+        "member": ("member", "Member"),
+        "user": ("user", "User"),
+        "message": ("message", "Message"),
+    },
+    "interactions.ModalSubmitInteraction": {
+        "member": ("member", "Member"),
+        "user": ("user", "User"),
+        "message": ("message", "Message"),
+    },
+}
+
+_DESCRIPTIVE_CONTAINERS = (
+    (
+        "guild._BaseGuildPreview",
+        "guild",
+        "incidents_data",
+        "guild.IncidentData",
+        "Incident timestamps",
+    ),
+    (
+        "activity.PartialPresenceUpdate",
+        "presence",
+        "client_status",
+        "activity.ClientStatus",
+        "Client availability",
+    ),
+    (
+        "activity.Activity",
+        "activity",
+        "timestamps",
+        "activity.ActivityTimestamps",
+        "Activity times",
+    ),
+    (
+        "activity.Activity",
+        "activity",
+        "assets",
+        "activity.ActivityAssets",
+        "Activity display assets",
+    ),
+    (
+        "activity.Activity",
+        "activity",
+        "secrets",
+        "activity.ActivitySecrets",
+        "Activity invitation data",
+    ),
+    (
+        "user.PartialUser",
+        "user",
+        "avatar_decoration_data",
+        "user._UserSKU",
+        "Avatar decoration",
+    ),
+    ("user.PartialUser", "user", "collectibles", "user.UserCollectibles", "Profile decorations"),
+    (
+        "user.UserCollectibles",
+        "user.collectibles",
+        "nameplate",
+        "user.NameplateCollectible",
+        "Nameplate decoration",
+    ),
+    (
+        "member.Member",
+        "member",
+        "avatar_decoration_data",
+        "user._UserSKU",
+        "Avatar decoration",
+    ),
+    (
+        "member._OptionalMemberWithUser",
+        "member",
+        "avatar_decoration_data",
+        "user._UserSKU",
+        "Avatar decoration",
+    ),
+    (
+        "gateway.GuildMemberUpdateEvent",
+        "member",
+        "avatar_decoration_data",
+        "user._UserSKU",
+        "Avatar decoration",
+    ),
+    ("role.Role", "role", "colors", "role.RoleColours", "Role display colors"),
+    ("role.Role", "role", "tags", "role.RoleTags", "Role management references"),
+    ("role.Role", "assignment_role", "colors", "role.RoleColours", "Role display colors"),
+    ("role.Role", "assignment_role", "tags", "role.RoleTags", "Role management references"),
+    (
+        "message.Reaction",
+        "message_reaction",
+        "count_details",
+        "message.ReactionCountDetails",
+        "Reaction counts",
+    ),
+    (
+        "message.Message",
+        "message",
+        "role_subscription_data",
+        "message.RoleSubscriptionData",
+        "Role subscription display",
+    ),
+    ("message.Message", "message", "call", "message.CallMessage", "Call display"),
+    (
+        "scheduled_event.ExternalScheduledEvent",
+        "scheduled",
+        "entity_metadata",
+        "scheduled_event.EntityMetadata",
+        "Event location",
+    ),
+    (
+        "automod._AutoModerationRuleKeyword",
+        "automod_rule",
+        "trigger_metadata",
+        "automod._AutoModerationTriggerMetadataKeyword",
+        "Trigger filters and limits",
+    ),
+    (
+        "automod._AutoModerationRuleKeywordPreset",
+        "automod_rule",
+        "trigger_metadata",
+        "automod._AutoModerationTriggerMetadataKeywordPreset",
+        "Trigger presets and limits",
+    ),
+)
+
+_NO_ACCESS_FIELDS = (
+    ("message.Message", "message", "content", "str", False, "Message text"),
+    ("message.Message", "message", "timestamp", "str", False, "Message creation time"),
+    ("message.Message", "message", "edited_timestamp", "str?", False, "Message edit time"),
+    (
+        "message.ReactionCountDetails",
+        "message_reaction.count_details",
+        "burst",
+        "int",
+        False,
+        "Burst reaction count",
+    ),
+    (
+        "message.ReactionCountDetails",
+        "message_reaction.count_details",
+        "normal",
+        "int",
+        False,
+        "Ordinary reaction count",
+    ),
+    (
+        "message.RoleSubscriptionData",
+        "message.role_subscription_data",
+        "role_subscription_listing_id",
+        "str|int",
+        False,
+        "Subscription listing reference",
+    ),
+    (
+        "message.RoleSubscriptionData",
+        "message.role_subscription_data",
+        "tier_name",
+        "str",
+        False,
+        "Subscription display name",
+    ),
+    (
+        "message.RoleSubscriptionData",
+        "message.role_subscription_data",
+        "total_months_subscribed",
+        "int",
+        False,
+        "Subscription duration",
+    ),
+    (
+        "message.RoleSubscriptionData",
+        "message.role_subscription_data",
+        "is_renewal",
+        "bool",
+        False,
+        "Subscription purchase detail",
+    ),
+    (
+        "message.CallMessage",
+        "message.call",
+        "participants",
+        "(str|int)[]",
+        False,
+        "Call participant references",
+    ),
+    ("message.CallMessage", "message.call", "ended_timestamp", "str?", True, "Call end time"),
+    (
+        "guild.IncidentData",
+        "guild.incidents_data",
+        "invites_disabled_until",
+        "str?",
+        True,
+        "Invite incident timestamp",
+    ),
+    (
+        "guild.IncidentData",
+        "guild.incidents_data",
+        "dms_disabled_until",
+        "str?",
+        True,
+        "Direct-message incident timestamp",
+    ),
+    (
+        "scheduled_event.EntityMetadata",
+        "scheduled.entity_metadata",
+        "location",
+        "str",
+        False,
+        "Event location",
+    ),
+    (
+        "activity.ActivityTimestamps",
+        "activity.timestamps",
+        "start",
+        "int",
+        True,
+        "Activity start time",
+    ),
+    ("activity.ActivityTimestamps", "activity.timestamps", "end", "int", True, "Activity end time"),
+    (
+        "activity.ActivityAssets",
+        "activity.assets",
+        "large_image",
+        "str",
+        True,
+        "Activity image identifier",
+    ),
+    (
+        "activity.ActivityAssets",
+        "activity.assets",
+        "small_image",
+        "str",
+        True,
+        "Activity image identifier",
+    ),
+    (
+        "activity.ActivityAssets",
+        "activity.assets",
+        "large_text",
+        "str",
+        True,
+        "Activity image caption",
+    ),
+    (
+        "activity.ActivityAssets",
+        "activity.assets",
+        "small_text",
+        "str",
+        True,
+        "Activity image caption",
+    ),
+    ("activity.ActivityAssets", "activity.assets", "large_url", "str", True, "Activity image URL"),
+    ("activity.ActivityAssets", "activity.assets", "small_url", "str", True, "Activity image URL"),
+    ("user.Collectible", "user.collectibles.nameplate", "label", "str", False, "Nameplate label"),
+    (
+        "user.Collectible",
+        "user.collectibles.nameplate",
+        "expires_at",
+        "str?",
+        False,
+        "Nameplate expiry",
+    ),
+    (
+        "user.NameplateCollectible",
+        "user.collectibles.nameplate",
+        "palette",
+        "str",
+        False,
+        "Nameplate colors",
+    ),
+    *(
+        (
+            "activity.ActivitySecrets",
+            "activity.secrets",
+            key,
+            "str",
+            True,
+            "Activity invitation data",
+        )
+        for key in ("join", "spectate", "match")
+    ),
+    *(
+        (
+            "activity.ClientStatus",
+            "presence.client_status",
+            key,
+            "literal('idle','dnd','online','offline')",
+            True,
+            "Client availability",
+        )
+        for key in ("desktop", "mobile", "web")
+    ),
+    *(
+        ("components.OptionBase", context, key, shape, optional, reason)
+        for context in ("component_option", "group_option")
+        for key, shape, optional, reason in (
+            ("label", "str", False, "Displayed option label"),
+            ("value", "str", False, "Displayed option value"),
+            ("description", "str", True, "Displayed option description"),
+            ("default", "bool", True, "Displayed default choice"),
+        )
+    ),
+    *(
+        ("user._UserSKU", context, key, shape, False, reason)
+        for context in (
+            "user.avatar_decoration_data",
+            "member.avatar_decoration_data",
+            "user.collectibles.nameplate",
+        )
+        for key, shape, reason in (
+            ("asset", "str", "Profile decoration asset"),
+            ("sku_id", "str|int", "Profile decoration SKU"),
+        )
+    ),
+    *(
+        ("role.RoleColours", context, key, shape, False, "Role display color")
+        for context in ("role.colors", "assignment_role.colors")
+        for key, shape in (
+            ("primary_color", "int"),
+            ("secondary_color", "int?"),
+            ("tertiary_color", "int?"),
+        )
+    ),
+    *(
+        ("role.RoleTags", context, key, shape, True, reason)
+        for context in ("role.tags", "assignment_role.tags")
+        for key, shape, reason in (
+            ("integration_id", "str|int", "Role management integration reference"),
+            ("subscription_listing_id", "str|int", "Role management subscription reference"),
+            ("premium_subscriber", "null", "Premium role marker"),
+            ("available_for_purchase", "null", "Purchasable role marker"),
+            ("guild_connections", "null", "Role connection marker"),
+        )
+    ),
+)
+
+_REVIEWED_ACCESS_ADJACENT = {
+    ("guild.Guild", "guild", "owner"),
+    ("role.RoleTags", "role.tags", "bot_id"),
+    ("role.RoleTags", "assignment_role.tags", "bot_id"),
+    ("member.Member", "member", "pending"),
+    ("member._OptionalMemberWithUser", "member", "pending"),
+    ("gateway.GuildMemberUpdateEvent", "member", "pending"),
+}
+
+
+# The same declaration is reused in multiple bindings with different permission meanings.
+_UNSUPPORTED_FIELDS = (
+    (
+        "member.Member",
+        "guild.member",
+        "permissions",
+        "str",
+        True,
+        "member-permissions-guild",
+        "Member rows do not carry a permission summary",
+    ),
+    (
+        "member._OptionalMemberWithUser",
+        "add.member",
+        "permissions",
+        "str",
+        True,
+        "member-permissions-add",
+        "An admission does not carry a permission summary",
+    ),
+    (
+        "member._OptionalMemberWithUser",
+        "chunk.member",
+        "permissions",
+        "str",
+        True,
+        "member-permissions-chunk",
+        "Chunk members do not carry a permission summary",
+    ),
+    (
+        "member.Member",
+        "message.member",
+        "permissions",
+        "str",
+        True,
+        "member-permissions-message",
+        "Message authors do not carry a permission summary",
+    ),
+    (
+        "member._OptionalMemberWithUser",
+        "user.member",
+        "permissions",
+        "str",
+        True,
+        "member-permissions-mention",
+        "Mentions do not carry a permission summary",
+    ),
+    (
+        "member.Member",
+        "legacy_interaction.member",
+        "permissions",
+        "str",
+        True,
+        "member-permissions-legacy",
+        "Legacy interaction members are not permission summaries",
+    ),
+    (
+        "member._OptionalMemberWithUser",
+        "reaction.member",
+        "permissions",
+        "str",
+        True,
+        "member-permissions-reaction",
+        "Reaction members do not carry a permission summary",
+    ),
+    (
+        "member._OptionalMemberWithUser",
+        "typing.member",
+        "permissions",
+        "str",
+        True,
+        "member-permissions-typing",
+        "Typing members do not carry a permission summary",
+    ),
+    (
+        "member._OptionalMemberWithUser",
+        "voice.member",
+        "permissions",
+        "str",
+        True,
+        "member-permissions-voice",
+        "Voice members do not carry a permission summary",
+    ),
+    (
+        "member._OptionalMemberWithUser",
+        "guild.voice.member",
+        "permissions",
+        "str",
+        True,
+        "member-permissions-guild-voice",
+        "Guild voice members do not carry a permission summary",
+    ),
+    (
+        "gateway.GuildMemberUpdateEvent",
+        "member",
+        "permissions",
+        "str",
+        True,
+        "member-permissions-update",
+        "Member updates do not carry a permission summary",
+    ),
+    (
+        "threads.ThreadMember",
+        "thread_member.member",
+        "permissions",
+        "str",
+        True,
+        "member-permissions-thread",
+        "Thread members do not carry a permission summary",
+    ),
+)
+
+_WIRE_DIFFERENCES = (
+    (
+        "user.PartialUser",
+        "user",
+        "primary_guild",
+        ("object", "user.PrimaryGuild"),
+        "nullable",
+        "Profiles may explicitly omit a primary guild with null",
+        ("primary-null", "primary-string"),
+    ),
+    (
+        "interactions._BaseInteraction",
+        "interaction",
+        "authorizing_integration_owners",
+        ("map", ("literal", "0", "1"), ("union", ("str",), ("int",))),
+        "object",
+        "Installation ID values require canonical strings",
+        ("installation-owner", "installation-bad"),
+    ),
+    (
+        "interactions._MessageInteractionMetadata",
+        "interaction_metadata",
+        "authorizing_integration_owners",
+        ("map", ("literal", "0", "1"), ("union", ("str",), ("int",))),
+        "object",
+        "Metadata uses the same installation map",
+        ("metadata-installation-owner-direct", "metadata-installation-owner-bad-direct"),
+    ),
+    (
+        "interactions._MessageInteractionMetadata",
+        "triggering_metadata",
+        "authorizing_integration_owners",
+        ("map", ("literal", "0", "1"), ("union", ("str",), ("int",))),
+        "object",
+        "Triggering metadata uses the same installation map",
+        ("metadata-installation-owner-triggering", "metadata-installation-owner-bad-triggering"),
+    ),
+    (
+        "channel.VoiceChannelEffect",
+        "voice_effect",
+        "sound_id",
+        ("union", ("int",), ("str",)),
+        "nonnegative integer or canonical string",
+        "Default sounds may use integers",
+        ("voice-effect-default-sound", "voice-effect-sound-invalid-0"),
+    ),
+    (
+        "components.SelectDefaultValues",
+        "default_selection",
+        "id",
+        ("int",),
+        "canonical string",
+        "Selection IDs use canonical strings",
+        ("component-default", "default-selection-positive-integer"),
+    ),
+    (
+        "user.PrimaryGuild",
+        "primary_guild",
+        "identity_guild_id",
+        ("union", ("int",), ("null",)),
+        "nullable canonical string",
+        "Primary guild IDs use canonical strings",
+        ("primary-string", "primary-int"),
+    ),
+    (
+        "channel.StageInstance",
+        "stage",
+        "guild_scheduled_event_id",
+        ("union", ("int",), ("null",)),
+        "nullable canonical string",
+        "Scheduled event references use canonical strings",
+        ("stage-event-reference", "stage-event-integer"),
+    ),
+)
+
+
+def _sdk_shape_label(shape):
+    match shape:
+        case ("union", first, ("null",)):
+            return f"{_sdk_shape_label(first)}?"
+        case ("union", *variants):
+            return "|".join(_sdk_shape_label(variant) for variant in variants)
+        case ("array", child) | ("map", _, child):
+            label = _sdk_shape_label(child)
+            if child[0] == "union":
+                label = f"({label})"
+            return label + ("[]" if shape[0] == "array" else "{}")
+        case ("object", owner):
+            return owner
+        case ("literal", *values):
+            return "literal(" + ",".join(repr(value) for value in values) + ")"
+        case (primitive,):
+            return primitive
+    raise AssertionError(f"Unresolved SDK shape {shape}")
+
+
+def _sdk_member_binding(dispatch, node):
+    parent = node.parent
+    if parent is None:
+        return "add.member" if dispatch == "GUILD_MEMBER_ADD" else "member"
+    if parent.kind == "voice" and parent.parent is not None and parent.parent.kind == "guild":
+        return "guild.voice.member"
+    return f"{parent.kind}.member"
+
+
+def _sdk_owned_field(dispatch, node, key):
+    kind = node.kind
+    if key == "guild_id" or key in signed_events._FIELDS.get(kind, {}):
+        return True
+    if node.parent is None and key in signed_events._DISPATCH_RULES[dispatch].required:
+        return True
+    if key == "permissions" and kind in {"member", "channel"} and node.context == "summary":
+        return True
+    if key == "owner_id" and kind == "channel":
+        return node.data.get("type") in {3, 10, 11, 12}
+    return kind == "snapshot" and key == "message"
+
+
+def _sdk_exemption_issues(occurrences):
+    groups = (
+        _NO_ACCESS_FIELDS,
+        _DESCRIPTIVE_CONTAINERS,
+        _REVIEWED_ACCESS_ADJACENT,
+        _UNSUPPORTED_FIELDS,
+    )
+    identities = [row[:3] for group in groups for row in group]
+    issues = []
+    if len(identities) != len(set(identities)):
+        issues.append("Duplicate or overlapping SDK exemption identities")
+    ordinary = {row[:3] for group in groups[:2] for row in group}
+    leaves = {row[:3]: row[3:5] for row in _NO_ACCESS_FIELDS}
+    consumed = set()
+    for dispatch, path, field, node, key in occurrences:
+        identity = (field.owner, node.kind, key)
+        if identity not in ordinary:
+            continue
+        consumed.add(identity)
+        if identity in leaves and leaves[identity] != (
+            _sdk_shape_label(field.shape),
+            field.optional,
+        ):
+            issues.append(
+                f"{path} ({field.owner}, {field.location}): stale exemption shape or presence"
+            )
+        if (
+            key in signed_events._RECOGNIZED_KEYS
+            or key in _RECOGNITION_KEYS
+            or key in {"owner", "bot_id", "pending"}
+            or _sdk_owned_field(dispatch, node, key)
+            or key in signed_events._CHILDREN.get(node.kind, {})
+            or key in signed_events._NAMED_OBJECTS
+            or signed_events._child(node, key) is not None
+        ):
+            issues.append(
+                f"{path} ({field.owner}, {field.location}): exemption shadows an owned, recognized or reserved key"
+            )
+    for identity in ordinary - consumed:
+        issues.append(f"Stale SDK exemption {identity}")
+    assert all(row[-1] and "*" not in row[:3] for group in groups[:2] for row in group)
+    return sorted(set(issues))
+
+
+def _installed_sdk():
+    return _SdkTypes(Path(discord.__file__).parent / "types")
+
+
+def _sdk_object_variants(shape, trail=()):
+    for variant in _SdkTypes.variants(shape):
+        match variant:
+            case ("object", owner):
+                yield owner, trail
+            case ("array", items):
+                yield from _sdk_object_variants(items, (*trail, "[]"))
+            case ("map", _, values):
+                yield from _sdk_object_variants(values, (*trail, "{}"))
+
+
+def _sdk_roots(sdk, dispatches):
+    gateway_names = {
+        name.removesuffix("Event").replace("_", "").upper(): name
+        for module, name in sdk.symbols
+        if module == "gateway" and not name.startswith("_")
+    }
+    for dispatch in sorted(dispatches):
+        if dispatch in _SDK_ROOT_OVERRIDES:
+            module, name = _SDK_ROOT_OVERRIDES[dispatch]
+        else:
+            module, name = "gateway", gateway_names[dispatch.replace("_", "")]
+        shape = sdk.resolve(module, name)
+        if dispatch in {"CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE"}:
+            shape = sdk.resolve("channel", "Channel")
+        elif dispatch == "THREAD_CREATE":
+            shape = sdk.union(shape, sdk.resolve("threads", "ForumThread"))
+        elif dispatch == "VOICE_STATE_UPDATE":
+            shape = sdk.union(shape, sdk.resolve("voice", "VoiceState"))
+        yield dispatch, shape
+
+
+def _sdk_discriminators(fields):
+    field = fields.get("type")
+    if field is None:
+        return (None,)
+    values = tuple(
+        value
+        for variant in _SdkTypes.variants(field.shape)
+        if variant[0] == "literal"
+        for value in variant[1:]
+    )
+    return values or (None,)
+
+
+def _sdk_component_types(sdk, shape, parent, key):
+    if parent == "message.Message" and key == "components":
+        concrete = sdk.resolve("components", "Component")
+        for name in (
+            "StringSelectComponent",
+            "UserSelectComponent",
+            "RoleSelectComponent",
+            "MentionableSelectComponent",
+            "ChannelSelectComponent",
+        ):
+            concrete = sdk.union(concrete, sdk.resolve("components", name))
+        assert shape == ("array", ("object", "components.ComponentBase"))
+        return ("array", concrete)
+    return shape
+
+
+def _sdk_payload_walk(sdk, dispatches):
+    pending = deque()
+    visits = []
+    occurrences = []
+    issues = set()
+    seen = set()
+    audit_fields = _sdk_audit_fields(sdk)
+    unsupported = {row[:3]: row[3:5] for row in _UNSUPPORTED_FIELDS}
+    wire = {row[:3]: row[3:5] for row in _WIRE_DIFFERENCES}
+    for dispatch, shape in _sdk_roots(sdk, dispatches):
+        rule = signed_events._DISPATCH_RULES[dispatch]
+        for owner, trail in _sdk_object_variants(shape):
+            assert not trail, f"Expected object at {dispatch}"
+            pending.append((dispatch, dispatch, owner, rule.kind, rule.context, None))
+    descriptive = {
+        (owner, kind, key): child for owner, kind, key, child, _ in _DESCRIPTIVE_CONTAINERS
+    }
+    ordinary = {row[:3]: row[3:5] for row in _NO_ACCESS_FIELDS}
+    while pending:
+        dispatch, path, owner, kind, context, parent = pending.popleft()
+        fields = {} if owner == "message.SnapshotEnvelope" else dict(sdk.fields(owner))
+        for key, (module, name) in _SDK_EXTENSIONS.get(owner, {}).items():
+            fields[key] = _SdkField(owner, 0, sdk.resolve(module, name), True)
+        if owner == "message.Message":
+            fields["message_snapshots"] = _SdkField(
+                owner, 0, ("array", ("object", "message.SnapshotEnvelope")), True
+            )
+        elif owner == "message.SnapshotEnvelope":
+            fields["message"] = _SdkField(
+                owner, 0, sdk.resolve("message", "MessageSnapshot"), False
+            )
+        elif owner == "activity.Activity":
+            fields["id"] = _SdkField(owner, 0, ("str",), True)
+        if kind == "session":
+            context = "session"
+        for value in _sdk_discriminators(fields):
+            visits.append((dispatch, path, owner, value))
+            audit_target = (
+                parent.parent.data.get("action_type")
+                if parent is not None and parent.kind == "audit_change"
+                else None
+            )
+            binding = (dispatch, owner, kind, context, value, audit_target)
+            if binding in seen:
+                continue
+            seen.add(binding)
+            node = signed_events._Node(
+                {} if value is None else {"type": value},
+                kind,
+                context,
+                parent,
+                "",
+                None,
+                0,
+            )
+            for key, field in fields.items():
+                shape = _sdk_component_types(sdk, field.shape, owner, key)
+                identity = (field.owner, kind, key)
+                children = tuple(_sdk_object_variants(shape))
+                location = f"{path}.{key}"
+                occurrences.append((dispatch, location, field, node, key))
+                edge = signed_events._child(node, key)
+                expected = _SDK_EXPECTED_EDGES.get((kind, key))
+                if kind == "component" and key == "options":
+                    if value == 3:
+                        expected = ("component_option", "array", "")
+                    elif value in {21, 22}:
+                        expected = ("group_option", "array", "")
+                    elif owner == "components.SelectMenu":
+                        if edge is not None:
+                            issues.add(
+                                f"{location} ({field.owner}, {field.location}): expected no edge for {value}, got {edge}"
+                            )
+                        continue
+                actual = (edge.kind, edge.shape, edge.context) if edge is not None else None
+                if expected is not None and actual != expected:
+                    suffix = (
+                        "[]" if expected[1] == "array" else "{}" if expected[1] == "map" else ""
+                    )
+                    issues.add(
+                        f"{location}{suffix} ({field.owner}, {field.location}): expected {expected}, got {actual}"
+                    )
+                if kind == "audit" and key == "changes":
+                    for action, (target, properties) in _SDK_AUDIT_KEYS_BY_ACTION.items():
+                        for property_name in properties:
+                            change_node = _sdk_audit_value_node(action, property_name)
+                            for side, value_field in audit_fields[property_name].items():
+                                route = _SDK_AUDIT_EDGES.get((target, property_name))
+                                for child_owner, trail in _sdk_object_variants(value_field.shape):
+                                    audit_path = (
+                                        f"{location}[][{action}:{property_name}].{side}"
+                                        + "".join(trail)
+                                    )
+                                    if route is None:
+                                        if property_name not in {"colors", "trigger_metadata"}:
+                                            issues.add(
+                                                f"{audit_path} ({value_field.owner}, {value_field.location}): unclassified relationship to {child_owner}"
+                                            )
+                                            continue
+                                        value_kind, value_context = f"audit.{property_name}", ""
+                                    else:
+                                        value_kind, _, value_context = route
+                                    pending.append(
+                                        (
+                                            dispatch,
+                                            audit_path,
+                                            child_owner,
+                                            value_kind,
+                                            value_context,
+                                            change_node,
+                                        )
+                                    )
+                    continue
+                if children:
+                    for child_owner, trail in children:
+                        child_path = location + "".join(trail)
+                        if context == "session" or kind == "snapshot" and key == "message":
+                            child_kind, child_context = "session", "session"
+                        elif expected is not None or actual is not None:
+                            child_kind, route_shape, child_context = expected or actual
+                            sdk_shape = (
+                                "array"
+                                if trail == ("[]",)
+                                else "map"
+                                if trail == ("{}",)
+                                else "object"
+                            )
+                            nullable = ("null",) in sdk.variants(shape)
+                            if sdk_shape == "object" and nullable:
+                                sdk_shape = "nullable"
+                            if route_shape != sdk_shape and wire.get(identity) != (
+                                field.shape,
+                                route_shape,
+                            ):
+                                issues.add(
+                                    f"{child_path} ({field.owner}, {field.location}): SDK {sdk_shape}, routed as {route_shape}"
+                                )
+                        elif descriptive.get(identity) == child_owner:
+                            child_kind, child_context = f"{kind}.{key}", ""
+                        else:
+                            issues.add(
+                                f"{child_path} ({field.owner}, {field.location}): unclassified relationship to {child_owner}"
+                            )
+                            continue
+                        pending.append(
+                            (dispatch, child_path, child_owner, child_kind, child_context, node)
+                        )
+                        if child_kind == "application" and child_owner in {
+                            "appinfo.PartialAppInfo",
+                            "message.MessageApplication",
+                            "integration.IntegrationApplication",
+                        }:
+                            pending.append(
+                                (
+                                    dispatch,
+                                    child_path,
+                                    "appinfo.AppInfo",
+                                    child_kind,
+                                    child_context,
+                                    node,
+                                )
+                            )
+                    continue
+                if identity in wire:
+                    sdk_shape, _ = wire[identity]
+                    if field.shape != sdk_shape:
+                        issues.add(
+                            f"{location} ({field.owner}, {field.location}): expected SDK shape {sdk_shape}, got {field.shape}"
+                        )
+                if identity in wire and edge is not None and edge.kind == "installation_owners":
+                    continue
+                if context == "session" or _sdk_owned_field(dispatch, node, key):
+                    continue
+                if identity in _REVIEWED_ACCESS_ADJACENT:
+                    continue
+                if ordinary.get(identity) == (_sdk_shape_label(shape), field.optional):
+                    continue
+                if key == "permissions" and kind == "member":
+                    member_binding = (field.owner, _sdk_member_binding(dispatch, node), key)
+                    if unsupported.get(member_binding) == (shape[0], field.optional):
+                        continue
+                issues.add(
+                    f"{location} ({field.owner}, {field.location}): unclassified {shape}, optional={field.optional}"
+                )
+    return visits, occurrences, sorted(issues)
+
+
+# The SDK declares a flat union of changes. The target determines each key's meaning.
+_SDK_AUDIT_KEYS_BY_ACTION = {
+    action: (kind, {key: meaning for meaning, keys in groups for key in keys.split()})
+    for actions, kind, groups in (
+        (
+            (1,),
+            "guild",
+            (
+                ("A", "id guild_id owner_id"),
+                (
+                    "C",
+                    "name description preferred_locale vanity_url_code icon_hash splash_hash discovery_splash_hash banner_hash region afk_timeout default_message_notifications verification_level explicit_content_filter mfa_level widget_enabled afk_channel_id widget_channel_id system_channel_id rules_channel_id public_updates_channel_id",
+                ),
+            ),
+        ),
+        (
+            (10, 11, 12),
+            "channel",
+            (
+                ("A", "type name flags permission_overwrites"),
+                (
+                    "C",
+                    "topic rtc_region position bitrate user_limit rate_limit_per_user video_quality_mode default_auto_archive_duration default_thread_rate_limit_per_user nsfw available_tags default_reaction_emoji",
+                ),
+            ),
+        ),
+        ((13, 14, 15), "overwrite", (("A", "id type allow deny"),)),
+        (
+            (20, 22, 24, 28),
+            "member",
+            (("C", "nick avatar_hash banner_hash flags mute deaf communication_disabled_until"),),
+        ),
+        ((21,), "prune", (("U", "prune_delete_days"),)),
+        ((25,), "member", (("A", "$add $remove"),)),
+        (
+            (30, 31, 32),
+            "role",
+            (
+                ("A", "permissions flags"),
+                ("C", "name icon_hash unicode_emoji color position hoist mentionable colors tags"),
+            ),
+        ),
+        (
+            (110, 111, 112),
+            "thread",
+            (
+                ("A", "type owner_id flags archived"),
+                ("C", "name auto_archive_duration rate_limit_per_user locked applied_tags"),
+            ),
+        ),
+        ((121,), "command_target", (("E", "<target_id>"),)),
+        ((23, 26, 27), "participation", (("V", "channel_id user_id"),)),
+        (
+            (40, 41, 42),
+            "invite",
+            (("V", "channel_id code max_uses max_age flags temporary inviter_id"),),
+        ),
+        (
+            (50, 51, 52),
+            "webhook",
+            (
+                ("V", "id channel_id type name application_id"),
+                ("D", "avatar_hash"),
+            ),
+        ),
+        ((60, 61, 62), "emoji", (("V", "id name available"),)),
+        ((72, 73, 74, 75), "message_resource", (("V", "channel_id user_id"),)),
+        (
+            (80, 81, 82),
+            "integration",
+            (
+                ("V", "id type name application_id enabled"),
+                ("D", "expire_behavior enabled_emoticons"),
+            ),
+        ),
+        ((83, 84, 85), "stage", (("V", "id channel_id topic"), ("D", "privacy_level"))),
+        (
+            (90, 91, 92),
+            "sticker",
+            (
+                ("V", "id name type description"),
+                ("D", "tags asset available"),
+            ),
+        ),
+        (
+            (100, 101, 102),
+            "scheduled",
+            (
+                ("V", "id name description channel_id entity_type"),
+                ("D", "privacy_level status"),
+            ),
+        ),
+        (
+            (130, 131, 132),
+            "sound",
+            (
+                ("V", "sound_id name user_id emoji_name available"),
+                ("D", "volume"),
+            ),
+        ),
+        (
+            (140, 141, 142),
+            "automod_rule",
+            (
+                ("V", "id name enabled"),
+                ("D", "trigger_metadata"),
+            ),
+        ),
+        ((143, 144, 145, 146), "automod_execution", (("V", "user_id channel_id"),)),
+        ((150, 151), "monetization", (("V", "id"),)),
+        (
+            (163, 164, 165),
+            "onboarding_prompt",
+            (
+                ("V", "id type title single_select required in_onboarding"),
+                ("E", "options"),
+            ),
+        ),
+        ((166, 167), "onboarding", (("V", "default_channel_ids enabled"), ("E", "prompts"))),
+        ((190, 191), "home", (("V", "id"),)),
+    )
+    for action in actions
+}
+_SDK_AUDIT_KEYS_BY_ACTION[24][1].update({"$add": "A", "$remove": "A"})
+for _action in (10, 12, 20, 22, 28, 30, 32, 110, 112):
+    _SDK_AUDIT_KEYS_BY_ACTION[_action][1].update({"id": "A", "guild_id": "A"})
+for _action, (_kind, _properties) in _SDK_AUDIT_KEYS_BY_ACTION.items():
+    if any(meaning in {"V", "D"} for meaning in _properties.values()):
+        _properties.setdefault("guild_id", "A")
+
+_SDK_AUDIT_EDGES = {
+    ("channel", "permission_overwrites"): ("overwrite", "array", "audit"),
+    ("channel", "available_tags"): ("forum_tag", "array", ""),
+    ("channel", "default_reaction_emoji"): ("reaction_reference", "nullable", ""),
+    ("member", "$add"): ("assignment_role", "array", ""),
+    ("member", "$remove"): ("assignment_role", "array", ""),
+    ("onboarding_prompt", "options"): ("onboarding_option", "array", "stored"),
+    ("onboarding", "prompts"): ("onboarding_prompt", "array", ""),
+    ("command_target", "<target_id>"): ("command_target", "object", ""),
+}
+
+
+@cache
+def _sdk_audit_fields(sdk):
+    fields = {}
+    for owner, trail in _sdk_object_variants(sdk.resolve("audit_log", "AuditLogChange")):
+        assert not trail, owner
+        variant = sdk.fields(owner)
+        assert set(variant) == {"key", "old_value", "new_value"}, owner
+        key_shape = variant["key"].shape
+        if key_shape == ("str",):
+            keys = ("<target_id>",)
+        else:
+            assert key_shape[0] == "literal", owner
+            keys = key_shape[1:]
+        for key in keys:
+            assert key not in fields, f"Contradictory audit property {key}"
+            fields[key] = {side: variant[side] for side in ("old_value", "new_value")}
+    return fields
+
+
+def _sdk_audit_value_node(action, key):
+    audit = signed_events._Node({"action_type": action}, "audit", "", None, "", None, 0)
+    return signed_events._Node(
+        {"key": "4" if key == "<target_id>" else key},
+        "audit_change",
+        "",
+        audit,
+        "changes",
+        None,
+        0,
+    )
+
+
+def test_sdk_audit_change_keys_have_target_meanings():
+    sdk = _installed_sdk()
+    actions = sdk.resolve("audit_log", "AuditLogEvent")
+    fields = _sdk_audit_fields(sdk)
+    assert actions[0] == "literal"
+    assert set(actions[1:]) == set(_SDK_AUDIT_KEYS_BY_ACTION) == set(_AUDIT_CASES)
+    assert set(fields) == {
+        key for _, properties in _SDK_AUDIT_KEYS_BY_ACTION.values() for key in properties
+    }
+    assert "<target_id>" in fields
+    assert all(set(sides) == {"old_value", "new_value"} for sides in fields.values())
+
+    for action, (kind, properties) in _SDK_AUDIT_KEYS_BY_ACTION.items():
+        rule = signed_events._AUDIT_RULES[action]
+        assert rule.kind == kind, (action, kind, rule)
+        for key, meaning in properties.items():
+            for side, field in fields[key].items():
+                edge = signed_events._child(_sdk_audit_value_node(action, key), side)
+                actual = (edge.kind, edge.shape, edge.context) if edge is not None else None
+                expected = _SDK_AUDIT_EDGES.get((kind, key))
+                assert actual == expected, (action, key, side, field.location, expected, actual)
+                if meaning == "C":
+                    assert key in signed_events._AUDIT_COSMETIC[kind], (action, key, side)
+                elif meaning == "V":
+                    assert key in signed_events._AUDIT_RESOURCE_FIELDS[kind], (action, key, side)
+
+    for action, key, value, expected in (
+        (11, "permissions", "8", U),
+        (31, "permission_overwrites", [W], U),
+        (141, "$add", [{"id": "5"}], U),
+        (81, "allow", "8", U),
+        (167, "options", [], N),
+        (164, "prompts", [], N),
+        (21, "prune_delete_days", 1, U),
+    ):
+        for side in ("old_value", "new_value"):
+            assert signed_events._child(_sdk_audit_value_node(action, key), side) is None
+            payload, _ = _AUDIT_CASES[action]
+            _assert_effect(AUDIT, {**payload, "changes": [{"key": key, side: value}]}, expected)
+
+
+def test_sdk_message_components_cover_concrete_types():
+    expected = {
+        (1, "components.ActionRow"),
+        (2, "components.ButtonComponent"),
+        (3, "components.StringSelectComponent"),
+        (4, "components.TextInput"),
+        (5, "components.UserSelectComponent"),
+        (6, "components.RoleSelectComponent"),
+        (7, "components.MentionableSelectComponent"),
+        (8, "components.ChannelSelectComponent"),
+        (9, "components.SectionComponent"),
+        (10, "components.TextComponent"),
+        (11, "components.ThumbnailComponent"),
+        (12, "components.MediaGalleryComponent"),
+        (13, "components.FileComponent"),
+        (14, "components.SeparatorComponent"),
+        (17, "components.ContainerComponent"),
+        (18, "components.LabelComponent"),
+        (19, "components.FileUploadComponent"),
+        (21, "components.RadioGroupComponent"),
+        (22, "components.CheckboxGroupComponent"),
+        (23, "components.CheckboxComponent"),
+    }
+    sdk = _installed_sdk()
+    dispatches = {"MESSAGE_CREATE", "MESSAGE_UPDATE"}
+    visits, occurrences, _ = _sdk_payload_walk(sdk, dispatches)
+    numbers = sdk.resolve("components", "ComponentType")
+    assert numbers[0] == "literal"
+    assert set(numbers[1:]) == {number for number, _ in expected}
+    missing = {}
+    for dispatch in sorted(dispatches):
+        concrete = {
+            (number, owner)
+            for _, path, owner, number in visits
+            if path == f"{dispatch}.components[]" and owner != "components.SelectMenu"
+        }
+        if concrete != expected:
+            missing[dispatch] = {"missing": expected - concrete, "extra": concrete - expected}
+        menus = {
+            number
+            for _, path, owner, number in visits
+            if path == f"{dispatch}.components[]" and owner == "components.SelectMenu"
+        }
+        if menus != {3, 5, 6, 7, 8}:
+            missing[f"{dispatch} SelectMenu"] = menus
+    assert not missing, missing
+    for dispatch in dispatches:
+        paths = {(path, owner) for root, path, owner, _ in visits if root == dispatch}
+        assert (f"{dispatch}.components[].options[].emoji", "emoji.PartialEmoji") in paths
+        assert (f"{dispatch}.components[].options[]", "components.OptionBase") in paths
+        for key, numbers, expected_edge in (
+            ("options", {21, 22}, signed_events._Edge("group_option", "array")),
+            ("default_values", {5, 6, 7, 8}, signed_events._Edge("default_selection", "array")),
+        ):
+            parents = [
+                node
+                for root, path, _, node, field in occurrences
+                if root == dispatch
+                and path == f"{dispatch}.components[].{key}"
+                and field == key
+                and node.data.get("type") in numbers
+            ]
+            assert {node.data["type"] for node in parents} == numbers
+            assert all(signed_events._child(node, key) == expected_edge for node in parents)
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [((("a",), 1), (("a",), 2)), ((("a", "a"), 1),)],
+    ids=("across-groups", "within-group"),
+)
+def test_registry_rejects_duplicate_registration(groups):
+    with pytest.raises(ValueError, match="duplicate rule: a"):
+        signed_events._registry(*groups)
+
+
+def test_sdk_dispatch_payload_paths_have_explicit_meanings():
+    client = discord.Client(intents=discord.Intents.default())
+    dispatches = set(client._connection.parsers)
+    assert dispatches == set(signed_events._DISPATCH_RULES) == set(_DISPATCH_CASES)
+    _, _, issues = _sdk_payload_walk(_installed_sdk(), dispatches)
+    assert not issues, "\n".join(issues)
 
 
 def _frame(name, payload):
@@ -955,6 +2327,12 @@ def test_recognized_key_inventory():
     assert signed_events._RECOGNIZED_KEYS == _RECOGNITION_KEYS
 
 
+def test_sdk_exemptions_do_not_shadow_owned_fields():
+    _, occurrences, _ = _sdk_payload_walk(_installed_sdk(), set(_DISPATCH_CASES))
+    issues = _sdk_exemption_issues(occurrences)
+    assert not issues, "\n".join(issues)
+
+
 @pytest.mark.parametrize(
     ("future", "expected"),
     [pytest.param(value, expected, id=case) for case, value, expected in _RECOGNITION_CASES]
@@ -1321,6 +2699,96 @@ def _at(payload, path, value):
         node = node[part]
     node[path[-1]] = value
     return copy
+
+
+def _sdk_permission_witnesses():
+    return (
+        ("member-permissions-guild", GUILD, {**Q, "members": [B0]}, ("members", 0), N),
+        ("member-permissions-add", "GUILD_MEMBER_ADD", B0, (), Y),
+        ("member-permissions-chunk", "GUILD_MEMBERS_CHUNK", CHUNK, ("members", 0), N),
+        ("member-permissions-message", MESSAGE, {**D, "author": U2, "member": B0}, ("member",), N),
+        (
+            "member-permissions-mention",
+            MESSAGE,
+            {**D, "mentions": [{**U2, "member": {"roles": ["4"]}}]},
+            ("mentions", 0, "member"),
+            N,
+        ),
+        (
+            "member-permissions-legacy",
+            MESSAGE,
+            {**D, "interaction": {"id": "30", "type": 2, "name": "x", "user": U2, "member": B0}},
+            ("interaction", "member"),
+            N,
+        ),
+        (
+            "member-permissions-reaction",
+            REACTION,
+            {**V, "message_id": "20", "emoji": {"id": None, "name": "x"}, "member": B0},
+            ("member",),
+            N,
+        ),
+        ("member-permissions-typing", "TYPING_START", {**V, "member": B0}, ("member",), N),
+        ("member-permissions-voice", VOICE, {**V, "member": B0}, ("member",), N),
+        (
+            "member-permissions-guild-voice",
+            GUILD,
+            {**Q, "voice_states": [{**V, "member": B0}]},
+            ("voice_states", 0, "member"),
+            N,
+        ),
+        ("member-permissions-update", MEMBER, B0, (), N),
+        (
+            "member-permissions-thread",
+            "THREAD_MEMBERS_UPDATE",
+            {
+                "id": "10",
+                "member_count": 1,
+                "added_members": [{"id": "10", "user_id": "2", "member": B0}],
+            },
+            ("added_members", 0, "member"),
+            N,
+        ),
+    )
+
+
+@pytest.mark.parametrize("entry", _UNSUPPORTED_FIELDS, ids=[row[5] for row in _UNSUPPORTED_FIELDS])
+def test_sdk_unsupported_fields_return_unknown(entry):
+    _, _, key, _, _, witness, _ = entry
+    rows = _sdk_permission_witnesses()
+    fixtures = {row[0]: row[1:] for row in rows}
+    assert len(rows) == len(fixtures)
+    assert set(fixtures) == {row[5] for row in _UNSUPPORTED_FIELDS}
+    name, payload, path, control = fixtures[witness]
+    _assert_effect(name, payload, control)
+    _assert_effect(name, _at(payload, (*path, key), "8"), U)
+
+
+@pytest.mark.parametrize(
+    ("case", "name", "payload", "expected"),
+    [
+        ("guild-owner-true", GUILD, {**Q, "owner": True}, N),
+        ("guild-owner-false", GUILD, {**Q, "owner": False}, N),
+        ("guild-owner-changed", GUILD, {**Q, "owner": True, "owner_id": "3"}, Y),
+        ("role-tags-matching", "GUILD_ROLE_UPDATE", {"role": {**R4, "tags": {"bot_id": "3"}}}, N),
+        ("role-tags-changed", "GUILD_ROLE_UPDATE", {"role": {**X, "tags": {"bot_id": "3"}}}, Y),
+        ("member-pending-true", MEMBER, {**B0, "pending": True}, N),
+        ("member-pending-false", MEMBER, {**B0, "pending": False}, N),
+        ("member-roles-pending-true", MEMBER, {**B, "pending": True}, Y),
+        ("member-roles-pending-false", MEMBER, {**B, "pending": False}, Y),
+    ],
+)
+def test_sdk_access_adjacent_fields_have_reviewed_meanings(case, name, payload, expected):
+    _, occurrences, _ = _sdk_payload_walk(_installed_sdk(), set(_DISPATCH_CASES))
+    reached = {
+        (field.owner, node.kind, key)
+        for _, _, field, node, key in occurrences
+        if key in {"owner", "bot_id", "pending"}
+        and node.context != "session"
+        and (field.owner, node.kind, key) != ("appinfo.AppInfo", "application", "owner")
+    }
+    assert reached == set(_REVIEWED_ACCESS_ADJACENT), case
+    _assert_effect(name, payload, expected)
 
 
 def _app(application):
