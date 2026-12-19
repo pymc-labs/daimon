@@ -1358,6 +1358,7 @@ async def test_deliver_turn_charts_uses_newest_completed_turn_window() -> None:
         turn_started_at=turn_started_at,
         message="Final answer",
         store=None,
+        kept=None,
     )
 
 
