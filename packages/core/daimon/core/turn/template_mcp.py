@@ -55,6 +55,12 @@ def host_builtins_allowed() -> bool:
     return flags is not None and flags.host_builtins
 
 
+def current_workflow_step() -> WorkflowExecution | None:
+    """The agent step this turn runs, so its credential names the run and lane grant."""
+    step = current_intake_execution.get()
+    return step if isinstance(step, WorkflowExecution) else None
+
+
 def unattended_turn() -> bool:
     """An unattended turn: its own minted credential says whether built-ins may run."""
     from daimon.core.turn.mutation_gate import unattended_execution
@@ -168,8 +174,7 @@ class TemplateMCPCredential:
             except (OSError, ValueError):
                 await self.finalize()
                 raise ScopeViolation("mcp-credential", "invalid scoped MCP credential") from None
-        step = current_intake_execution.get()
-        step = step if isinstance(step, WorkflowExecution) else None
+        step = current_workflow_step()
         # A held credential lists only the held allowlist (`daimon.core.mcp_hold`).
         expected = self.catalogue if admission.hold is None else held_catalogue(self.catalogue)
         # A step's credential also lists its step tools by name (`search_transform`).

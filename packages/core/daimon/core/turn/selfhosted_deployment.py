@@ -411,7 +411,11 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         """This reply's MCP credential: its limits, valid to its deadline at most."""
         from daimon.core.turn.runtime_manifest import caller_scope
         from daimon.core.turn.selfhosted_tools import mint_turn_mcp_authorization
-        from daimon.core.turn.template_mcp import host_builtins_allowed, origin_read_only
+        from daimon.core.turn.template_mcp import (
+            current_workflow_step,
+            host_builtins_allowed,
+            origin_read_only,
+        )
 
         signing_secret = request.deps.mcp.jwt_secret
         if signing_secret is None:
@@ -431,6 +435,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             requester_account_id=request.admission.account_id if shared is not None else None,
             answering_agent_id=request.admission.agent.id if agent_origin else None,
             host_builtins=host_builtins_allowed(),
+            workflow_execution=current_workflow_step(),
         )
 
     async def abilities(session: ResourceRef, turn_id: str) -> ModelAbilities:

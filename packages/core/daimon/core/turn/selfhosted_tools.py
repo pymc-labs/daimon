@@ -48,6 +48,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 if TYPE_CHECKING:
     from daimon.core.features.session_identity import SessionIdentity
+    from daimon.core.lead_intake_execution import WorkflowExecution
     from daimon.core.turn_hold import TurnHold
 
 DAIMON_MCP_SERVER = "daimon-mcp"
@@ -367,6 +368,7 @@ async def mint_turn_mcp_authorization(
     requester_account_id: uuid.UUID | None = None,
     answering_agent_id: str | None = None,
     host_builtins: bool = False,
+    workflow_execution: WorkflowExecution | None = None,
 ) -> MintedMcpAuthorization:
     """Register a live agent's token; the host revokes jti in its turn-finally path.
 
@@ -379,7 +381,8 @@ async def mint_turn_mcp_authorization(
     `answering_agent_id` names the Daimon agent an agent-origin turn answers as: the
     origin records that agent, so the credential must too, or every origin-bound tool
     refuses and the agent's own connectors and tool rules never apply.
-    `host_builtins` is signed as on a provider turn's credential: unattended built-ins."""
+    `host_builtins` and `workflow_execution` are signed as on a provider turn's
+    credential: unattended built-ins, and the agent step whose rules the server applies."""
     from daimon.core.ma_identity import derive_agent_uuid
     from daimon.core.mcp_auth import CHAT_TOKEN_TTL, bind_execution_session, mint_chat_mcp_token
     from daimon.core.stores.accounts import get_account_with_tenant
@@ -434,6 +437,7 @@ async def mint_turn_mcp_authorization(
             hold=hold,
             seal_ids=seal_ids,
             host_builtins=host_builtins,
+            workflow_execution=workflow_execution,
         )
     token = await bind_execution_session(
         sessions,

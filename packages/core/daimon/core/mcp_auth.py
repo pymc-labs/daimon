@@ -368,6 +368,7 @@ async def mint_chat_mcp_token(
     seal_ids: Collection[str] = (),
     eval_item_id: uuid.UUID | None = None,
     host_builtins: bool = False,
+    workflow_execution: WorkflowExecution | None = None,
 ) -> tuple[str, uuid.UUID, dt.datetime]:
     """Register one expiring ordinary-chat credential with the existing token owner.
 
@@ -377,7 +378,8 @@ async def mint_chat_mcp_token(
     a shared vault does not revoke credentials of an already-running turn.
     Self-hosted callers sign the Anthropic prohibition into the credential so it
     remains enforceable even if the underlying agent record is later removed.
-    They also sign ``host_builtins``, as `mint_agent_mcp_token` does for a provider turn.
+    They also sign ``host_builtins`` and an agent step's ``workflow_execution``, as
+    `mint_agent_mcp_token` does for a provider turn.
 
     A ``hold`` binds the credential to one channel twice: the row records its
     ``platform`` and ``channel_id`` (the verifier reads them live), and the JWT
@@ -409,7 +411,9 @@ async def mint_chat_mcp_token(
         channel_id=None if hold is None else hold.channel_id,
         eval_item_id=eval_item_id or current_eval_item.get(),
     )
-    execution = (routine_execution or current_intake_execution.get()) if chat_session_id else None
+    execution = workflow_execution or (
+        (routine_execution or current_intake_execution.get()) if chat_session_id else None
+    )
     run = isinstance(execution, WorkflowExecution)
     token = mint_jwt(
         routine_id=execution[0] if execution and not run else None,
