@@ -282,7 +282,16 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             {name: "deny" for name, enabled in toolset.builtins.items() if not enabled}
         )
         if not toolset.daimon_tools:
-            host_policy["daimon-mcp/*"] = "deny"
+            from daimon.core.host_memory import HOST_MEMORY_TOOLS
+
+            # An agent marked isolated has no Daimon tools, as Claude hides its server; its
+            # own memory stays, as Claude mounts the store (`SessionToolset`).
+            own = {f"daimon-mcp/{name}" for name in HOST_MEMORY_TOOLS}
+            for key in {*host_policy, "daimon-mcp/*"} - own:
+                if key.startswith("daimon-mcp/"):
+                    host_policy[key] = "deny"
+            for key in own:
+                host_policy.setdefault(key, "auto")
         host_policy.update({f"daimon-mcp/{name}": "deny" for name in toolset.hidden_daimon_tools})
         from daimon.core.channel_skills import feature_skill_refs, platform_skill_refs
         from daimon.core.stores.channel_skills import list_channel_skills
@@ -374,7 +383,8 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             mcp_credential_bindings=settings.selfhosted.mcp_credential_bindings,
             single_tenant=settings.selfhosted.single_tenant,
             mcp_allowed_http_hosts=settings.selfhosted.mcp_allowed_http_hosts,
-            daimon_tools=toolset.daimon_tools,
+            # An isolated agent keeps the server for its memory; an isolated chat has none.
+            daimon_tools=toolset.daimon_tools or not isolated,
             relayed=relayed,
             # The driver compiles permissions from the original pinned spec;
             # this builder only resolves credential-free connection fields.

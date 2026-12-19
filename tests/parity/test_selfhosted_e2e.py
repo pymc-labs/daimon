@@ -41,6 +41,7 @@ from daimon.core.defaults.metadata import (
 )
 from daimon.core.defaults.owned import owned_scope
 from daimon.core.handoff_context import TOO_LARGE_TO_CARRY
+from daimon.core.host_memory import HOST_MEMORY_TOOLS
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.media.files import WorkspaceFile, kept
 from daimon.core.scope import TenantScopeRef
@@ -560,11 +561,12 @@ async def test_a_record_that_appears_after_the_quick_lookups_settles_the_estimat
 
 
 @pytest.mark.parametrize("bundle", [False, True])
-async def test_an_operators_agent_chat_with_an_isolated_agent_has_no_daimon_tools(
+async def test_an_operators_agent_chat_with_an_isolated_agent_keeps_only_its_memory(
     e2e: E2E, bundle: bool
 ) -> None:
     """`daimon sessions create` then `daimon run`, twice, as the CLI drives them: an agent
-    marked isolated has no Daimon tools with or without a bundle, as on Claude."""
+    marked isolated has no Daimon tools but its own memory, as Claude mounts its store; a
+    bundle's conversation has neither."""
     agents, scope = SelfHostedAgents(e2e.sessionmaker), owned_scope(e2e.tenant_id, None)
     agent = await agents.resolve(scope, "e2e")
     marked = AgentPatch(metadata={MA_METADATA_KEY_ISOLATED: "true"})
@@ -605,7 +607,8 @@ async def test_an_operators_agent_chat_with_an_isolated_agent_has_no_daimon_tool
     assert len(starts) == 2
     for start in starts:
         tools = {tool["name"] for tool in json.loads(start["bridge"])["tools"]}
-        assert not any(name.startswith("daimon") for name in tools), tools
+        own = set() if bundle else {f"daimon-mcp__{name}" for name in HOST_MEMORY_TOOLS}
+        assert {name for name in tools if name.startswith("daimon")} == own, tools
     assert row.isolated is bundle, "only a bundle makes the conversation isolated"
     assert await e2e.ledger() == [], "an operator's run bills nobody"
 
