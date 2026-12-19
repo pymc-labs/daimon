@@ -27,7 +27,12 @@ from daimon.core.mcp_identity import identity_relay_urls
 from daimon.core.mcp_server_url import same_receiver_endpoint
 from daimon.core.mcp_vault import lock_agent_vault
 from daimon.core.mux_compat import list_credentials, retrieve_agent
-from daimon.core.place_decision import Operation, Placed, decide_operation, rule_for
+from daimon.core.place_decision import (
+    Operation,
+    Placed,
+    decide_operation,
+    is_receiver_tool_restricted,
+)
 from daimon.core.session_snapshot import MaTool
 from daimon.core.stores import agent_mcp_credentials, connector_tokens, mcp_oauth_flows
 from daimon.core.stores.accounts import get_account_with_tenant
@@ -365,10 +370,7 @@ def _read_permitted(decision: Placed, policy: ToolSafetyPolicy, server: str, too
         or policy.effects.get(key, policy.effects.get(server)) == "write"
     ):
         return False
-    return all(
-        restriction is None or restriction.rule not in ("ask", "deny")
-        for restriction in (rule_for(decision, key), rule_for(decision, f"{server}/*"))
-    )
+    return not is_receiver_tool_restricted(decision.restrictions, server=server, tool=tool)
 
 
 def _saved_agent_matches(

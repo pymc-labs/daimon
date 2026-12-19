@@ -29,7 +29,7 @@ from daimon.core.place_decision import (
     Operation,
     Restriction,
     calculate_place_in,
-    restriction_for,
+    is_receiver_tool_restricted,
     room_maps,
 )
 from daimon.core.signed_contents import signed_contents
@@ -478,8 +478,7 @@ async def signed_evidence_in(
             return EvidenceRefused("policy_denied")
 
     restrictions = await calculation.restrictions_in(session, operation)
-    restriction = restriction_for(restrictions, f"{operation.server}/{tool}")
-    if restriction is not None and restriction.rule in ("ask", "deny"):
+    if is_receiver_tool_restricted(restrictions, server=operation.server, tool=tool):
         return EvidenceRefused("policy_denied")
     if pending:
         return EvidenceRefused("synchronizing")

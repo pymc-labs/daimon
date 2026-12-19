@@ -274,6 +274,18 @@ def restriction_for(restrictions: tuple[Restriction, ...], tool_key: str) -> Res
     return next((r for r in restrictions if r.tool_key == key), None)
 
 
+def is_receiver_tool_restricted(
+    restrictions: tuple[Restriction, ...], *, server: str, tool: str
+) -> bool:
+    return any(
+        restriction is not None and restriction.rule in ("ask", "deny")
+        for restriction in (
+            restriction_for(restrictions, f"{server}/{tool}"),
+            restriction_for(restrictions, f"{server}/*"),
+        )
+    )
+
+
 # ---- Making one -----------------------------------------------------------------------------
 
 
