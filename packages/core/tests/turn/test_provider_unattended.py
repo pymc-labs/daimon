@@ -21,7 +21,8 @@ from mux.profiles import PROFILES
 
 if TYPE_CHECKING:
     from daimon.core.turn.admission import Admission
-    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+    from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 PROVIDER_PROFILES = (
     "openai.persistent_workspace",
@@ -143,6 +144,17 @@ async def test_unattended_provider_origin_is_unattended_and_removed_after(
             origin.lease_holder,
             origin.door_release_revision,
         ) == (None, None, None), "an unattended provider execution has no gateway evidence"
+        async with db_session_factory() as evidence_db:
+            assert (
+                await evidence_db.scalar(
+                    text(
+                        "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                        "FROM turn_origins WHERE id = :id"
+                    ),
+                    {"id": origin.id},
+                )
+                is True
+            )
         assert origin.responder_ma_agent_id == "agent"
         assert origin.parent_channel_id == "parent"
     async with db_session_factory() as session:

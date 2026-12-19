@@ -2096,6 +2096,10 @@ async def run_prepared_turn_impl(
                             and lease.slot.thread.channel.channel_id == (mapping.channel_id or "")
                             and not attempt_cancel.is_set()
                             and not cancel.is_set()
+                            and admission.grant is not None
+                            and external_user_id
+                            and external_user_id.strip()
+                            and admission.grant.subject.platform_user_id == external_user_id
                             and is_direct_mention_admission(admission, thread_id=thread_id)
                             else None
                         )
@@ -2110,6 +2114,9 @@ async def run_prepared_turn_impl(
                             human_invocation=human,
                             lease=lease if grant is not None else None,
                             direct_mention_message_id=expected_message_id,
+                            direct_mention_user_id=(
+                                external_user_id if expected_message_id is not None else None
+                            ),
                             mention_check=mention_check,
                         )
                         if stamped_binding is not None and (

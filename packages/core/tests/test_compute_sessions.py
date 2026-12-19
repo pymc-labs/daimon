@@ -184,6 +184,65 @@ async def test_owner_tenant_origin_and_machine_token_isolation(db_engine, db_cle
     assert fake.deleted_regions == ["us-central1"]
 
 
+async def test_compute_origin_equality_ignores_deferred_signed_evidence(db_engine, db_clean):
+    from daimon.core._models import TurnOrigin
+    from daimon.core.stores.turn_origins import revoke_origin_read_stamp
+    from sqlalchemy import update
+
+    sessions = async_sessionmaker(db_engine, expire_on_commit=False)
+    owner, _, _ = await caller(sessions)
+    fake = FakeComputeProvider()
+    service = ComputeSessions(sessions, settings(), fake, clock=lambda: NOW)
+    session = await launch(service, owner)
+    async with sessions.begin() as db:
+        await db.execute(
+            update(TurnOrigin)
+            .where(TurnOrigin.id == owner.origin.id)
+            .values(
+                direct_mention_user_id="101",
+                door_release_evidence={"v": 1},
+            )
+        )
+    assert await launch(service, owner) == session
+
+    async def refreshed():
+        async with sessions() as db:
+            row = await get_active_origin(
+                db,
+                tenant_id=owner.tenant_id,
+                account_id=owner.account_id,
+                origin_id=owner.origin.id,
+                platform="discord",
+                now=NOW,
+            )
+        assert row is not None
+        return replace(owner, origin=row)
+
+    async with sessions.begin() as db:
+        await db.execute(
+            update(TurnOrigin)
+            .where(TurnOrigin.id == owner.origin.id)
+            .values(
+                platform_message_id="501",
+                direct_mention_message_id="501",
+                lease_holder="worker",
+                lease_fence=1,
+            )
+        )
+    before_stop = await refreshed()
+    assert await launch(service, before_stop) == session
+    async with sessions.begin() as db:
+        await revoke_origin_read_stamp(
+            db,
+            origin_id=owner.origin.id,
+            expected_binding=(owner.chat_session_id, "worker", 1),
+        )
+    with pytest.raises(StoreError):
+        await launch(service, before_stop)
+    assert await launch(service, await refreshed()) == session
+    assert len(fake.resources) == 1
+
+
 async def test_the_owner_lists_and_stops_a_machine_from_another_conversation(db_engine, db_clean):
     """Only the conversation a machine started in uses it; its owner lists and stops it anywhere."""
     sm = async_sessionmaker(db_engine, expire_on_commit=False)
