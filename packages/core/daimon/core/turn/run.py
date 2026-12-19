@@ -2278,7 +2278,8 @@ async def run_prepared_turn_impl(
                 ):
                     # MCP reads `origin.attended` for every gated call, and a sealed or
                     # read-only turn's credential binds to its origin: give such a provider
-                    # turn its caller registered none for (a wizard's submit) one of its own.
+                    # turn its caller registered none for (a wizard's submit) one of its own:
+                    # OpenAI and Gemini replies too, whose credential binds the same way.
                     origin_id = (
                         await stack.enter_async_context(
                             provider_origin(

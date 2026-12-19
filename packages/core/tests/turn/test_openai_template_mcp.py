@@ -340,6 +340,30 @@ async def test_consent_keeps_daimon_tools_and_drops_only_what_the_template_lacks
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+@pytest.mark.parametrize("template", ["gpt-6-luna"], indirect=True)
+async def test_a_read_only_reply_its_caller_gave_no_origin_runs_under_an_attended_one(
+    template, source_mcp, monkeypatch
+):
+    """The origin a read-only provider turn gets of its own (a wizard's submit registers none)
+    is not self-hosted's alone: an OpenAI reply runs under it too, its credential still revoked."""
+    from daimon.core.turn import run
+
+    request, _, wire, _ = template
+    request = replace(request, admission=replace(request.admission, memory_read_only=True))
+    made = []
+    real = run.provider_origin
+
+    def recorded(*args, **kwargs):
+        made.append(kwargs["attended"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(run, "provider_origin", recorded)
+    await _turn(request, 0)
+    assert made == [True], "the origin is attended, as the reply is"
+    assert await _revoked(request, bearer(wire.vault_credential["auth"]))
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 @pytest.mark.parametrize("template", ["gpt-6-luna", "gpt-6-astra"], indirect=True)
 async def test_each_turn_puts_its_own_credential_in_the_session_vault_and_revokes_it(
     template, source_mcp
