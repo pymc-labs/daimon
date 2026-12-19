@@ -1611,7 +1611,8 @@ async def _admit_gates(
             policy.enabled_backends if selection_enabled else None,
         ) from err
 
-    # A channel's self-hosted pin runs a harness record; an agent's own choice runs its source.
+    # A channel's self-hosted pin runs a Daimon record, or a Claude agent's source as an
+    # agent's own choice does.
     selfhosted = (
         backend_revision is not None
         and backend_revision.backend == LOOP.provider
@@ -1619,18 +1620,16 @@ async def _admit_gates(
     )
     keyed = anthropic_configured(deps.anthropic)
     responder = config.responder_ma_agent_id
-    # A Daimon record: self-hosted, a `dm_` responder, a name a record holds, or any
-    # agent on a keyless install. Everything else is a Managed Agents agent, which needs the key.
+    # A Daimon record: a `dm_` responder, a name a record holds, or any agent on a keyless
+    # install. Everything else is a Managed Agents agent, which needs the key.
     record_scope = Scope(
         tenant_id=str(tenant_id),
         account_id=str(account_id),
         principal_id=external_user_id,
         authorization_id="turn-admission",
     )
-    daimon_record = (
-        selfhosted
-        or (responder is not None and responder.startswith(DAIMON_ID_PREFIXES))
-        or (not keyed and responder is None)
+    daimon_record = (responder is not None and responder.startswith(DAIMON_ID_PREFIXES)) or (
+        not keyed and (responder is None or selfhosted)
     )
     if not daimon_record and responder is None:
         from daimon.core.turn.selfhosted_records import names_a_record

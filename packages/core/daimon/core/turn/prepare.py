@@ -1227,7 +1227,9 @@ async def bind_session_impl(
 
         async def _prepare_provider() -> PreparedTurn:
             selected = request
-            if admission.backend_revision_origin == "agent":
+            from daimon.core.turn.runtime_manifest import serves_source
+
+            if serves_source(admission):
                 from daimon.core.turn.runtime_manifest import read_preparation_counterpart
 
                 selected = await read_preparation_counterpart(request)

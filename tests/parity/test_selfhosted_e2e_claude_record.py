@@ -13,6 +13,7 @@ import httpx
 import pytest
 from daimon.core import channel_backend
 from daimon.core.authz import Place, Subject
+from daimon.core.channel_backend import channel_ref, set_channel_backend
 from daimon.core.config import load_settings
 from daimon.core.mcp_oauth import discovery
 from daimon.core.scope import ChannelScopeRef, ScopeContext
@@ -20,12 +21,23 @@ from daimon.core.stores import scoped_config_write
 from daimon.core.turn.admission import capture_backend_source
 from daimon.testing.builders import skill_listed
 from daimon.testing.ma_models import ma_agent, ma_environment
+from mux.contracts.config import BackendConfig
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 from mux.testing.fake_model_server import say
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from . import selfhosted_e2e as kit
-from .selfhosted_e2e import ASK, CHANNEL, E2E, MODEL, PERSON, PROMPT, replying, selfhosted_e2e
+from .selfhosted_e2e import (
+    ASK,
+    CHANNEL,
+    E2E,
+    MODEL,
+    PERSON,
+    PLATFORM,
+    PROMPT,
+    replying,
+    selfhosted_e2e,
+)
 
 RECORDS = MARouter()
 SEEN: list[str] = []
@@ -161,4 +173,16 @@ async def test_a_claude_agent_set_to_a_self_hosted_model_replies_with_its_tools(
     e2e: E2E,
 ) -> None:
     await _switch_agent(e2e)
+    await _replies_with_its_tools(e2e)
+
+
+async def test_a_claude_agent_in_a_channel_pinned_to_a_self_hosted_model_replies_with_its_tools(
+    e2e: E2E,
+) -> None:
+    async with e2e.sessionmaker() as db, db.begin():
+        await set_channel_backend(
+            db,
+            channel_ref(e2e.tenant_id, PLATFORM, CHANNEL),
+            BackendConfig(backend="selfhosted", profile="selfhosted.loop", model=MODEL),
+        )
     await _replies_with_its_tools(e2e)

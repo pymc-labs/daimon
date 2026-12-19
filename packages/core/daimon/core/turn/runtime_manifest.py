@@ -330,6 +330,20 @@ def fixed_plan_origin_allowed(origin: str | None) -> bool:
     return origin == "channel"
 
 
+def serves_source(admission: Admission) -> bool:
+    """Whether the turn runs its agent's source: the agent's own backend choice, or a
+    channel's self-hosted pin answered by a Claude agent, which has no harness record."""
+    from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
+
+    revision = admission.backend_revision
+    return admission.backend_revision_origin == "agent" or (
+        admission.backend_revision_origin == "channel"
+        and revision is not None
+        and revision.backend == LOOP.provider
+        and not admission.agent.id.startswith(DAIMON_ID_PREFIXES)
+    )
+
+
 def preparation_account(request: ProviderPreparationRequest) -> str:
     """The account a preparation runs as: a shared thread's owner, else the asker."""
     shared = request.admission.shared_owner
@@ -601,7 +615,7 @@ async def _capture_source_capabilities(
         or origin is None
         and not capability_preview
         or not capability_preview
-        and (revision is None or request.admission.backend_revision_origin != "agent")
+        and (revision is None or not serves_source(request.admission))
     ):
         return source
     try:
@@ -1985,7 +1999,7 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
 
     revision = request.admission.backend_revision
     if (
-        request.admission.backend_revision_origin != "agent"
+        not serves_source(request.admission)
         or not request.deps.agent_backends
         or not request.deps.channel_backends
         or revision is None
@@ -2083,8 +2097,11 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
         raise UnsupportedCapability(("source_definition",), revision.profile)
     target = None
     native = revision.profile == backend_profile(spec.model.provider)
-    # A Daimon record born on this profile runs there with no switch.
-    born_native = setting is None and owned and native
+    # A Daimon record born on this profile runs there with no switch, and a channel's
+    # self-hosted pin runs a Claude agent there as the channel's admin set it.
+    born_native = setting is None and (
+        owned and native or request.admission.backend_revision_origin == "channel"
+    )
     if runs_itself:
         from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 

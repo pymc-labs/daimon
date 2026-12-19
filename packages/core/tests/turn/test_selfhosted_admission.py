@@ -41,6 +41,8 @@ async def test_admits_without_anthropic_key_or_calls(
 ):
     monkeypatch.delenv("DAIMON_ANTHROPIC__API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    # A keyed install looks a name no record holds up at Anthropic; this one has no key.
+    monkeypatch.setattr("daimon.core.turn.admission.anthropic_configured", lambda _client: False)
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     await make_tenant_config(

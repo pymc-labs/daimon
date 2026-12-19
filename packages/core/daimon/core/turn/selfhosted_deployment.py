@@ -148,8 +148,10 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     except BackendUnsupported as error:
         raise AdmissionDenied(reason="backend_unsupported") from error
     setup = turn.setup
-    # An agent's own choice serves its spec on the setup's harness record.
-    agent_origin = request.admission.backend_revision_origin == "agent"
+    from daimon.core.turn.runtime_manifest import serves_source
+
+    # A turn that runs its agent's source serves that spec on the setup's harness record.
+    agent_origin = serves_source(request.admission)
     served = request.target_spec if agent_origin else None
     if agent_origin and served is None:
         raise AdmissionDenied(reason="backend_unsupported")
