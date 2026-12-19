@@ -243,6 +243,21 @@ async def archive_stores_for_agent(
     return len(result.all())
 
 
+async def archive_store(
+    session: AsyncSession, *, tenant_id: uuid.UUID, store_id: uuid.UUID
+) -> None:
+    """Stamp the store archived: never used again, still erased with its person."""
+    await session.execute(
+        update(SelfHostedMemoryStore)
+        .where(
+            SelfHostedMemoryStore.tenant_id == tenant_id,
+            SelfHostedMemoryStore.id == store_id,
+            SelfHostedMemoryStore.archived_at.is_(None),
+        )
+        .values(archived_at=func.now())
+    )
+
+
 async def list_live_stores_for_agent(
     session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID
 ) -> list[tuple[str, uuid.UUID | None, uuid.UUID]]:

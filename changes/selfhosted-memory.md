@@ -6,5 +6,6 @@
   database and never calls Anthropic for it; Claude, OpenAI and Gemini agents
   keep theirs on Anthropic, even when a self-hosted model replies. Converting
   an agent to or from self-hosted copies its memory and the receipt says what
-  came along. A memory holds at most 1,000 files and 10 MB, and a person's
+  came along; a re-run after a failed convert finishes it, and a file the agent
+  changed meanwhile keeps both versions. A memory holds at most 1,000 files and 10 MB, and a person's
   personal memory is listed, forgotten and erased with the rest of their data.

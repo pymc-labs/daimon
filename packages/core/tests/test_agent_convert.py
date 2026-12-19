@@ -11,7 +11,7 @@ from typing import Any, cast
 import anthropic
 import httpx
 import pytest
-from daimon.core import agent_convert, agent_lifecycle, memory_carry
+from daimon.core import agent_convert, agent_lifecycle, memory_carry, memory_store
 from daimon.core._models import NeutralSkillVersion
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_convert import convert_agent_to_anthropic, convert_agent_to_daimon
@@ -38,7 +38,7 @@ from daimon.core.selfhosted_models import catalog_row
 from daimon.core.skills import selfhosted
 from daimon.core.skills.add import SkillAddResult
 from daimon.core.stores import agent_memory_stores as bindings
-from daimon.core.stores import selfhosted_catalog
+from daimon.core.stores import selfhosted_catalog, selfhosted_memory
 from daimon.core.stores.access_policy import load_access_policy, set_access_policy
 from daimon.core.stores.neutral_catalog import PostgresNeutralCatalog, library_owner
 from daimon.core.stores.selfhosted_memory import SHARED_SCOPE, channel_scope, personal_scope
@@ -946,3 +946,135 @@ async def test_a_carry_that_fails_part_way_loses_nothing_and_a_rerun_finishes_it
         assert not await bindings.list_channel_memory_stores_for_agent(
             session, tenant_id=tenant.id, agent_id=new
         ), "no store is left bound"
+
+
+async def _contents(store: Any) -> dict[str, str | None]:
+    return {record.path: await store.read(record) for record in await store.records()}
+
+
+async def test_a_rerun_after_the_new_record_wrote_memory_finishes_and_keeps_both_versions(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """To self-hosted: a run fails part-way, the new record then writes to a store not yet
+    copied and edits one already copied. The rerun finishes; every version is kept once."""
+    tenant = await make_tenant(db_session)
+    person = (await make_account(db_session, tenant=tenant)).id
+    await db_session.commit()
+    client, state, seeded = await _memory_on_anthropic(
+        db_session, _skill_router(tenant.id), tenant.id, person, agent="sh_agent_1"
+    )
+    failed: list[str] = []
+
+    async def fail_once(*args: Any, **kwargs: Any) -> None:
+        if not failed:
+            failed.append(args[1])
+            raise RuntimeError("cut")
+        await archive_memory_store(*args, **kwargs)
+
+    async def carry() -> memory_carry.CarriedMemory | None:
+        return await memory_carry.carry_memory(
+            client,
+            db_session_factory,
+            tenant_id=tenant.id,
+            old_ma_agent_id="agent_ma1",
+            ma_agent_id="sh_agent_1",
+            agent_name="analyst",
+        )
+
+    monkeypatch.setattr(memory_carry, "archive_memory_store", fail_once)
+    with pytest.raises(RuntimeError, match="cut"):
+        await carry()
+    assert failed == [seeded[channel_scope("discord", "c1")]], "the channel store's retire"
+    new = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="sh_agent_1")
+
+    async def daimon(scope: str) -> Any:
+        return await selfhosted_store(
+            db_session_factory, tenant_id=tenant.id, agent_id=new, scope=scope, create=True
+        )
+
+    assert await (await daimon(SHARED_SCOPE)).create("/m.md", "new"), "not copied yet"
+    room = await daimon(channel_scope("discord", "c1"))
+    [copied] = await room.records()
+    assert await room.update(copied, "room edited"), "an edit of the copy"
+
+    carried = await carry()
+
+    assert carried is not None
+    assert await _contents(await daimon(SHARED_SCOPE)) == {
+        "/m.md": "new",
+        "/m (before the move).md": "team",
+    }
+    assert await _contents(room) == {
+        "/m.md": "room edited",
+        "/m (before the move).md": "room�",
+    }
+    assert await _contents(await daimon(personal_scope(person))) == {"/m.md": "mine"}
+    assert "Both versions of /m.md kept" in memory_carry.memory_receipt(carried), carried
+    assert all(state.stores[seeded[s]]["archived_at"] for s in _SEEDED), "the rerun retires"
+    assert seeded[personal_scope(person)] not in state.stores
+
+
+async def test_a_rerun_back_to_claude_after_the_new_agent_wrote_memory_finishes(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """To Claude: a copy fails part-way, the new Claude agent writes a path not yet copied,
+    and the rerun finishes with both versions, each once, and Daimon's stores retired."""
+    tenant = await make_tenant(db_session)
+    await db_session.commit()
+    client = build_fake_anthropic(make_fake_memory_store_handler(state := FakeMemoryStoreState()))
+    claude = derive_agent_uuid(tenant_id=tenant.id, ma_agent_id="agent_ma2")
+    for scope, memories in (
+        (SHARED_SCOPE, {"/a.md": "one", "/b.md": "two"}),
+        (channel_scope("discord", "c1"), {"/c.md": "three"}),
+    ):
+        store = await selfhosted_store(
+            db_session_factory, tenant_id=tenant.id, agent_id=claude, scope=scope, create=True
+        )
+        assert store is not None
+        for path, content in memories.items():
+            await store.create(path, content)
+    creates: list[str] = []
+    real_create = memory_store.create_memory
+
+    async def fail_second(*args: Any, **kwargs: Any) -> Any:
+        creates.append(args[2])
+        if len(creates) == 2:
+            raise RuntimeError("cut")
+        return await real_create(*args, **kwargs)
+
+    async def carry() -> memory_carry.CarriedMemory | None:
+        return await memory_carry.carry_memory(
+            client,
+            db_session_factory,
+            tenant_id=tenant.id,
+            old_ma_agent_id="sh_agent_1",
+            ma_agent_id="agent_ma2",
+            agent_name="analyst",
+        )
+
+    monkeypatch.setattr(memory_store, "create_memory", fail_second)
+    with pytest.raises(RuntimeError, match="cut"):
+        await carry()
+    async with db_session_factory() as session:
+        shared = await bindings.get_memory_store_id(session, tenant_id=tenant.id, agent_id=claude)
+    assert shared is not None, "the new agent's store exists"
+    await client.beta.memory_stores.memories.create(shared, path="/b.md", content="theirs")
+
+    await carry()
+
+    def held(store_id: str) -> dict[str, str]:
+        return {m["path"]: m["content"] for m in state.memories[store_id]}
+
+    assert held(shared) == {"/a.md": "one", "/b.md": "theirs", "/b (before the move).md": "two"}
+    async with db_session_factory() as session:
+        [(_, _, room)] = await bindings.list_channel_memory_stores_for_agent(
+            session, tenant_id=tenant.id, agent_id=claude
+        )
+        assert not await selfhosted_memory.list_live_stores_for_agent(
+            session, tenant_id=tenant.id, agent_id=claude
+        ), "Daimon's stores are retired"
+    assert held(room) == {"/c.md": "three"}

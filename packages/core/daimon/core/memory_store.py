@@ -154,8 +154,12 @@ class SelfHostedMemoryStore:
         tenant_id: uuid.UUID,
         store_id: uuid.UUID,
         account_id: uuid.UUID | None = None,
+        *,
+        capped: bool = True,
     ) -> None:
+        """`capped` False only for a convert's copy (`memory_carry`), which keeps it all."""
         self._session_factory = session_factory
+        self._capped = capped
         self._tenant_id = tenant_id
         self._store_id = store_id
         self._account_id = account_id
@@ -164,6 +168,8 @@ class SelfHostedMemoryStore:
     async def _room(self, session: AsyncSession, content: str, replacing: str | None) -> None:
         if self._account_id is not None:
             await mux_erasure.fence_writers(session, str(self._account_id))
+        if not self._capped:
+            return
         await selfhosted_memory.check_room(
             session,
             tenant_id=self._tenant_id,

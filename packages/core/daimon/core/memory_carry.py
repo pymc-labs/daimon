@@ -4,11 +4,12 @@ One memory per agent (`memory_store.keeps_daimon_memory`). A convert first moves
 agent's rows to its new record (`stores.agent_rekey`), so its old stores are keyed by the
 new agent. Between Claude, OpenAI and Gemini that is all: the Anthropic stores stay. Only a
 move to or from self-hosted changes where the memory is kept, so `carry_memory` copies each
-store, shared, personal and channel, into the same kind of store on the new side, reads the
-copy back, and only then retires the old one: an Anthropic shared or channel store is
-archived, a personal one deleted, and Daimon's stores are stamped archived (a person's is
-still erased with them). A failure part-way retires nothing not yet copied, and a rerun
-finishes it: a path already copied is kept.
+store, shared, personal and channel, into the same kind of store on the new side, reads
+what it wrote back, and only then retires the old one: an Anthropic shared or channel store
+is archived, a personal one deleted, and a Daimon store stamped archived (a person's is still
+erased with them). A failure part-way retires nothing not yet copied, and a rerun finishes
+it. The new record may write between runs: a path the new store already holds with the same
+content is kept as is; with other content both are kept, the old one beside it.
 """
 
 from __future__ import annotations
@@ -16,7 +17,9 @@ from __future__ import annotations
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from itertools import count
+from pathlib import PurePosixPath
 
 import anthropic as anthropic_errors
 from anthropic import AsyncAnthropic
@@ -32,6 +35,7 @@ from daimon.core.memory_resource import (
 )
 from daimon.core.memory_store import (
     AnthropicMemoryStore,
+    MemoryRecord,
     MemoryStore,
     SelfHostedMemoryStore,
     keeps_daimon_memory,
@@ -60,6 +64,8 @@ class CarriedMemory:
     people: int = 0
     channel: int = 0
     channels: int = 0
+    beside: list[tuple[str, str]] = field(default_factory=list[tuple[str, str]])
+    """`(path, where the old version was put)` for each path both sides held differently."""
 
     def add(self, scope: str, files: int) -> None:
         if scope == SHARED_SCOPE:
@@ -85,7 +91,14 @@ def memory_receipt(carried: CarriedMemory) -> str:
     if carried.channel:
         channels = "1 channel" if carried.channels == 1 else f"{carried.channels} channels"
         parts.append(f"memory of {channels} ({_files(carried.channel)})")
-    return f"Memory copied: {', '.join(parts)}." if parts else "No memory to copy."
+    line = f"Memory copied: {', '.join(parts)}." if parts else "No memory to copy."
+    return " ".join(
+        [line]
+        + [
+            f"Both versions of {path} kept: the one from before the move is {old}."
+            for path, old in carried.beside
+        ]
+    )
 
 
 def _not_copied(scope: str) -> UserFacingError:
@@ -93,6 +106,72 @@ def _not_copied(scope: str) -> UserFacingError:
         f"The {scope} memory wasn't fully copied, so nothing of it was removed. "
         "Run the convert again to finish."
     )
+
+
+def _beside(path: str, n: int) -> str:
+    """Where the old version of `path` goes when the new store holds other content there."""
+    at = PurePosixPath(path)
+    mark = " (before the move)" if n == 1 else f" (before the move {n})"
+    return str(at.with_name(f"{at.stem}{mark}{at.suffix}"))
+
+
+async def _place(
+    target: MemoryStore,
+    held: dict[str, MemoryRecord],
+    wrote: dict[str, str],
+    path: str,
+    content: str,
+) -> str:
+    """Write `content` at `path`, or beside it when the new record keeps other content
+    there; the path that holds it. `held` is `target` as listed, `wrote` this run's copies."""
+    for n in count():
+        at = path if n == 0 else _beside(path, n)
+        if at in wrote:
+            if at not in held:
+                continue  # copied in this pass for another path
+            if wrote[at] == content or await target.update(held[at], content):
+                wrote[at] = content
+                return at
+            del wrote[at]  # the new record changed this run's copy: its version stays
+        elif at not in held:
+            await target.create(at, content)
+            wrote[at] = content
+            return at
+        if await target.read(held[at]) == content:
+            return at
+    raise AssertionError("unreachable")
+
+
+async def _copy_store(
+    source: MemoryStore, target: MemoryStore, scope: str, carried: CarriedMemory, nul: str = ""
+) -> None:
+    """Copy `source` into `target` until a fresh listing of `source` shows nothing new, then
+    read back what this run wrote. `nul`, when set, replaces NUL, which Daimon can't store."""
+    seen: dict[str, str] = {}
+    files: set[str] = set()
+    wrote: dict[str, str] = {}
+    try:
+        listed = await source.records()
+    except anthropic_errors.NotFoundError:
+        listed = []  # already gone: nothing to copy
+    while changed := [r for r in listed if seen.get(r.path) != r.content_sha256]:
+        held = {record.path: record for record in await target.records()}
+        for record in changed:
+            seen[record.path] = record.content_sha256
+            content = await source.read(record)
+            if content is None:
+                continue
+            files.add(record.path)
+            at = await _place(
+                target, held, wrote, record.path, content.replace("\x00", nul) if nul else content
+            )
+            if at != record.path and (record.path, at) not in carried.beside:
+                carried.beside.append((record.path, at))
+    kept = {record.path: record for record in await target.records()}
+    for path, content in wrote.items():
+        if path not in kept or await target.read(kept[path]) != content:
+            raise _not_copied(scope)
+    carried.add(scope, len(files))
 
 
 async def carry_memory(
@@ -149,33 +228,20 @@ async def _to_daimon(
     backend_scope = resource_scope(tenant_id=str(tenant_id))
     carried = CarriedMemory()
     for scope, account_id, store_id, clear in sources:
-        source = AnthropicMemoryStore(anthropic, store_id, backend_scope)
-        try:
-            records = await source.records()
-        except anthropic_errors.NotFoundError:
-            records = []
-        contents = [(r.path, c) for r in records if (c := await source.read(r)) is not None]
         try:
             async with sessionmaker() as session, session.begin():
                 target = await selfhosted_memory.ensure_store(
                     session, scope=scope, account_id=account_id, **keys
                 )
-                for path, content in contents:
-                    # Postgres text holds no NUL; the rest of the memory is kept.
-                    await selfhosted_memory.create_memory(
-                        session,
-                        tenant_id=tenant_id,
-                        store_id=target,
-                        path=path,
-                        content=content.replace("\x00", "�"),
-                    )
+            await _copy_store(
+                AnthropicMemoryStore(anthropic, store_id, backend_scope),
+                SelfHostedMemoryStore(sessionmaker, tenant_id, target, account_id, capped=False),
+                scope,
+                carried,
+                nul="\ufffd",
+            )
         except ScopeViolation:
             continue  # the person was erased; their erasure deletes this store
-        copy = SelfHostedMemoryStore(sessionmaker, tenant_id, target)
-        kept = {r.path: await copy.read(r) for r in await copy.records()}
-        if any(kept.get(path) != content.replace("\x00", "\ufffd") for path, content in contents):
-            raise _not_copied(scope)
-        carried.add(scope, len(contents))
         with suppress(anthropic_errors.NotFoundError):
             if account_id is not None:
                 await delete_memory_store(anthropic, store_id, scope=backend_scope)
@@ -209,8 +275,6 @@ async def _to_anthropic(
                     await mux_erasure.fence_writers(session, str(account_id))
             except ScopeViolation:
                 continue  # the person was erased; their erasure deletes this store
-        source: MemoryStore = SelfHostedMemoryStore(sessionmaker, tenant_id, store_id)
-        records = await source.records()
         mount = await _anthropic_mount(
             anthropic,
             sessionmaker,
@@ -220,20 +284,14 @@ async def _to_anthropic(
             scope=scope,
             account_id=account_id,
         )
-        target = AnthropicMemoryStore(anthropic, mount["memory_store_id"], backend_scope)
-        present = {record.path for record in await target.records()}
-        contents = [(r.path, c) for r in records if (c := await source.read(r)) is not None]
-        for path, content in contents:
-            if path not in present:
-                await target.create(path, content)
-        kept = {r.path: await target.read(r) for r in await target.records()}
-        if any(kept.get(path) != content for path, content in contents):
-            raise _not_copied(scope)
-        carried.add(scope, len(contents))
-    async with sessionmaker() as session, session.begin():
-        await selfhosted_memory.archive_stores_for_agent(
-            session, tenant_id=tenant_id, agent_id=agent_id
+        await _copy_store(
+            SelfHostedMemoryStore(sessionmaker, tenant_id, store_id),
+            AnthropicMemoryStore(anthropic, mount["memory_store_id"], backend_scope),
+            scope,
+            carried,
         )
+        async with sessionmaker() as session, session.begin():
+            await selfhosted_memory.archive_store(session, tenant_id=tenant_id, store_id=store_id)
     return carried
 
 
