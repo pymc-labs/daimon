@@ -222,7 +222,8 @@ def _settings(database_url: str) -> Settings:
 
 
 def _public_url_warning(settings: Settings) -> str | None:
-    """A public URL a harness in Docker cannot reach: plain http, or the host's own loopback."""
+    """A public URL no harness can use (plain http off loopback) or one a harness in Docker
+    cannot reach (the host's own loopback)."""
     url = settings.mcp.public_url
     if url is None:
         return None
@@ -231,12 +232,17 @@ def _public_url_warning(settings: Settings) -> str | None:
         loopback = ipaddress.ip_address(host.strip("[]")).is_loopback
     except ValueError:
         loopback = host == "localhost"
-    if url.scheme == "https" and not loopback:
-        return None
-    return (
-        f"DAIMON_MCP__PUBLIC_URL is {url}, which a harness in Docker cannot reach. Use an https "
-        "address the harness can reach; a harness outside Docker on this host can use it."
-    )
+    if loopback:
+        return (
+            f"DAIMON_MCP__PUBLIC_URL is {url}, a loopback address: only a harness outside "
+            "Docker on this host can reach it. Use an https address a harness in Docker can reach."
+        )
+    if url.scheme != "https":
+        return (
+            f"DAIMON_MCP__PUBLIC_URL is {url}: plain http is usable only on a loopback host, so "
+            "every self-hosted turn fails. Use an https address the harness can reach."
+        )
+    return None
 
 
 def _keyless(settings: Settings) -> bool:

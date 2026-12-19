@@ -172,13 +172,13 @@ def test_init_stores_setup_and_catalog_and_prints_the_summary(cli_db, harness):
 @pytest.mark.parametrize(
     ("public_url", "warned"),
     [
-        ("http://localhost:8000/mcp", True),
-        ("https://127.0.0.1/mcp", True),
-        ("http://daimon.example/mcp", True),
-        ("https://daimon.example/mcp", False),
+        ("http://localhost:8000/mcp", "outside Docker"),
+        ("https://127.0.0.1/mcp", "outside Docker"),
+        ("http://daimon.example/mcp", "usable only on a loopback host"),
+        ("https://daimon.example/mcp", None),
     ],
 )
-def test_init_warns_when_a_harness_in_docker_cannot_reach_the_public_url(
+def test_init_warns_when_the_harness_cannot_use_the_public_url(
     cli_db, harness, monkeypatch, public_url, warned
 ):
     _seed_tenants(cli_db, 1)
@@ -186,9 +186,9 @@ def test_init_warns_when_a_harness_in_docker_cannot_reach_the_public_url(
     result = CliRunner().invoke(app, _args("--default-model", FLASH))
     assert result.exit_code == 0, result.output
     lines = [line for line in result.stdout.splitlines() if line.startswith("warning:")]
-    assert len(lines) == int(warned), result.output
+    assert len(lines) == int(warned is not None), result.output
     if warned:
-        assert public_url in lines[0] and "https" in lines[0]
+        assert public_url in lines[0] and "https" in lines[0] and warned in lines[0]
 
 
 def test_init_defaults_to_the_only_tenant_and_the_only_model(cli_db, harness):
