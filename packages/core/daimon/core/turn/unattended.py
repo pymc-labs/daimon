@@ -117,8 +117,9 @@ async def provider_origin(
 
     The MCP server judges each gated call by its origin (`origin.attended`), so a
     turn nobody watches reaches the unattended verdict at once, and a sealed or
-    read-only turn's credential binds to it. Managed Agents turns keep no origin:
-    their session gate already decides.
+    read-only turn's credential binds to it. A turn with no origin channel (a wizard's
+    submit) is placed at its thread, as a private chat is, never at the channel it is
+    charged to. Managed Agents turns keep no origin: their session gate already decides.
     """
     from daimon.core.stores.domain import Role
     from daimon.core.turn_origin import turn_origin
@@ -128,7 +129,7 @@ async def provider_origin(
         tenant_id=tenant_id,
         account_id=admission.account_id,
         platform=platform,
-        parent_channel_id=admission.origin_channel_id or admission.budget_channel_id or thread_id,
+        parent_channel_id=admission.origin_channel_id or thread_id,
         thread_id=thread_id,
         responder_ma_agent_id=admission.agent.id,
         responder_name=admission.config.agent_name or admission.agent.name,
