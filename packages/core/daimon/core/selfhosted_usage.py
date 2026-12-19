@@ -226,8 +226,11 @@ def bounded_report(
 
 def unmeasured_estimate(usage: UsageObservation) -> UsageObservation | None:
     """A request not measured yet, as the harness closes one nobody saw end: the input its
-    start recorded sending, no output, estimated; None when it recorded none."""
+    start recorded sending, else its closure's own count (a closure recorded without its
+    start), no output, estimated; None when it recorded none."""
     sent = usage.native_meter.get("estimated_input_tokens")
+    if type(sent) is not int and (closed := contexts.closed_estimate(usage)) is not None:
+        sent = closed["input_tokens"]
     if usage.completeness != "unknown" or type(sent) is not int:
         return None
     return usage.model_copy(

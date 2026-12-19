@@ -1821,6 +1821,22 @@ async def test_a_request_the_harness_closed_is_billed_the_harnesss_estimate(
         assert await marked(sessions) == [True]
 
 
+async def test_a_closure_recorded_without_its_start_is_billed_its_own_estimate(
+    sessions, monkeypatch
+):
+    """A closure the replay met first (its start was skipped) holds no sent count of its own;
+    the scheduler bills the closure's counts when the wait ends."""
+    from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+
+    await admit(sessions, key="selfhosted:turn:turn-a")
+    closure = _closed_then_reported()[1]
+    assert await _replay(sessions, [closure], after=1, person="person-a") == 2
+    _harness(monkeypatch, [closure])
+    await SelfhostedRereads().run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(hours=25))
+    assert await balance(sessions) == Decimal("-0.002100")
+    assert await marked(sessions) == [True]
+
+
 async def test_an_estimate_is_read_past_the_harnesss_last_lookup_then_no_more(
     sessions, monkeypatch
 ):
