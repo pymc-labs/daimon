@@ -23,6 +23,7 @@ from daimon.core.stores.neutral_catalog import (
     LIBRARY_AGENT_NAME,
     CatalogConflict,
     PostgresNeutralCatalog,
+    version_created_at,
 )
 from daimon.testing.factories import make_account, make_tenant
 from mux.contracts.ids import (
@@ -37,7 +38,7 @@ from mux.contracts.ids import (
 from mux.contracts.resources import Agent, AgentSpec
 from mux.errors import ScopeViolation
 from mux.state.lease import Slot
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 NOW = datetime(2026, 10, 10, tzinfo=UTC)
@@ -368,6 +369,39 @@ async def test_two_editors_version_one_library_skill_that_outlives_its_writers(
             display_title="t",
             bundle=first,
         )
+
+
+async def test_a_version_time_is_the_teams_and_unknown_before_it_was_recorded(
+    setup: Setup,
+) -> None:
+    """Anyone in the team reads when a version was stored, whoever stored it; a version
+    stored before versions recorded a time has none."""
+    sessions, scope, _other, _ = setup
+    catalog = PostgresNeutralCatalog(
+        sessions, provider="selfhosted", account_scope_id=scope.tenant_id
+    )
+    for version in ("1", "2"):
+        await catalog.put_skill(
+            scope,
+            skill_id="skill_own",
+            version=version,
+            agent_name="dev",
+            display_title="t",
+            bundle=bundle_from_markdown(MARKDOWN + version),
+        )
+    tenant = uuid.UUID(scope.tenant_id)
+    async with sessions() as session, session.begin():
+        await session.execute(
+            update(NeutralSkillVersion)
+            .where(NeutralSkillVersion.version == "1")
+            .values(created_at=None)
+        )
+        times = [
+            await version_created_at(session, tenant_id=tenant, skill_id="skill_own", version=v)
+            for v in ("1", "2")
+        ]
+
+    assert times[0] is None and times[1] is not None, times
 
 
 @pytest.mark.parametrize("provider", ("openai", "gemini"))

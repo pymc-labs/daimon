@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import uuid
 from collections import defaultdict
-from datetime import datetime
+from datetime import UTC, datetime
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import SkillListResponse
@@ -35,8 +35,13 @@ def reads_catalog(client: AsyncAnthropic | None, skill_id: str) -> bool:
     return is_selfhosted_skill(skill_id) or catalog_only(client)
 
 
+_UNKNOWN = datetime.min.replace(tzinfo=UTC)
+
+
 def _row(versions: list[TenantSkill]) -> SkillListResponse:
     newest = max(versions, key=lambda v: version_number(v.version))
+    # "" when no version recorded its time (stored before 0279).
+    times = sorted(v.created_at.isoformat() for v in versions if v.created_at is not None)
     return SkillListResponse.model_validate(
         {
             "id": newest.skill_id,
@@ -44,8 +49,8 @@ def _row(versions: list[TenantSkill]) -> SkillListResponse:
             "source": "custom",
             "display_title": newest.display_title,
             "latest_version": newest.version,
-            "created_at": min(v.created_at for v in versions).isoformat(),
-            "updated_at": max(v.created_at for v in versions).isoformat(),
+            "created_at": times[0] if times else "",
+            "updated_at": times[-1] if times else "",
         }
     )
 
@@ -94,4 +99,8 @@ async def find_library_row(
     """The newest custom skill titled `display_title`, else None."""
     rows, _truncated = await library_rows(client, sessions, tenant_id=tenant_id)
     found = [r for r in rows if r.source == "custom" and r.display_title == display_title]
-    return max(found, key=lambda r: datetime.fromisoformat(r.created_at), default=None)
+    return max(
+        found,
+        key=lambda r: datetime.fromisoformat(r.created_at) if r.created_at else _UNKNOWN,
+        default=None,
+    )

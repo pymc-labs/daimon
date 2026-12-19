@@ -1,8 +1,9 @@
 """skill_version_created_at: a catalog skill version records when it was stored.
 
 `neutral_skill_versions.created_at` lets the library list a Daimon-kept skill with the time
-it was made and changed, as the skills of a Claude agent show. The column defaults to the
-time a row is stored. The previous release ignores it. Downgrading drops it.
+it was made and changed, as the skills of a Claude agent show. The catalog stamps each
+row it stores from now on; a row stored before reads as unknown (null), not as the
+upgrade's time. The previous release ignores it. Downgrading drops it.
 
 downgrade: destructive
 schema: expand
@@ -19,15 +20,7 @@ depends_on: str | None = None
 
 def upgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
-    op.add_column(
-        "neutral_skill_versions",
-        sa.Column(
-            "created_at",
-            sa.DateTime(timezone=True),
-            nullable=False,
-            server_default=sa.func.now(),
-        ),
-    )
+    op.add_column("neutral_skill_versions", sa.Column("created_at", sa.DateTime(timezone=True)))
 
 
 def downgrade() -> None:

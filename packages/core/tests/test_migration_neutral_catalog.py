@@ -65,7 +65,17 @@ async def test_catalog_migration_upgrade_downgrade_upgrade_preserves_legacy(
             assert sync.scalar(text("SHOW lock_timeout")) == "5s"
             assert TABLES.issubset(inspect(sync).get_table_names(schema=here))
             keyless.upgrade()
+            values = {"tenant": tenant.id, "account": account.id}
+            older = (
+                "INSERT INTO neutral_skill_versions VALUES "
+                "(:tenant, :account, 'openai', 'ws', 'skill', 'v1', 'principal', "
+                "'dev', 'planning', '{}'::jsonb, decode('00', 'hex'))"
+            )
+            sync.execute(text(older), values)
             stamped.upgrade()
+            # A version stored before 0279 has no known time, not the upgrade's.
+            assert sync.scalar(text("SELECT created_at FROM neutral_skill_versions")) is None
+            sync.execute(text("DELETE FROM neutral_skill_versions"))
             # Compare real migration DDL with all mapped columns, keys, checks and FKs.
             for name in TABLES:
                 actual = inspect(sync).get_columns(name, schema=here)
@@ -83,7 +93,6 @@ async def test_catalog_migration_upgrade_downgrade_upgrade_preserves_legacy(
             context = MigrationContext.configure(sync)
             differences = compare_metadata(context, Base.metadata)
             assert not [diff for diff in differences if any(name in str(diff) for name in TABLES)]
-            values = {"tenant": tenant.id, "account": account.id}
             sync.execute(
                 text(
                     "INSERT INTO neutral_agent_revisions VALUES "
@@ -91,14 +100,7 @@ async def test_catalog_migration_upgrade_downgrade_upgrade_preserves_legacy(
                 ),
                 values,
             )
-            sync.execute(
-                text(
-                    "INSERT INTO neutral_skill_versions VALUES "
-                    "(:tenant, :account, 'openai', 'ws', 'skill', 'v1', 'principal', "
-                    "'dev', 'planning', '{}'::jsonb, decode('00', 'hex'))"
-                ),
-                values,
-            )
+            sync.execute(text(older), values)
             # 0204 down keeps an account's rows and restores its keys; up drops them.
             keyless.downgrade()
             for name in TABLES:

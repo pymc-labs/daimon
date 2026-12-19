@@ -31,7 +31,7 @@ from mux.contracts.resources import Agent
 from mux.errors import ScopeViolation
 from mux.profiles import neutral_catalog_profile_for
 from mux.state.lease import Slot
-from sqlalchemy import ColumnElement, CursorResult, delete, select, text
+from sqlalchemy import ColumnElement, CursorResult, delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 # The `agent_name` of a library row. Not an agent name: `put_skill` refuses it.
@@ -75,7 +75,7 @@ class TenantSkill:
     agent_name: str
     display_title: str
     size: int  # decoded bytes, as the bundle's preview counts them
-    created_at: datetime
+    created_at: datetime | None  # None: stored before versions recorded a time
 
 
 type CatalogTable = type[NeutralAgentRevision] | type[NeutralSkillVersion]
@@ -540,6 +540,21 @@ async def list_tenant_skills(
     )
     unique = {(r[0], r[1]): TenantSkill(*r) for r in rows}
     return tuple(unique.values())
+
+
+async def version_created_at(
+    session: AsyncSession, *, tenant_id: uuid.UUID, skill_id: str, version: str
+) -> datetime | None:
+    """When the team's catalog stored one skill version, whoever stored it; None if unknown."""
+    return await session.scalar(
+        select(func.min(NeutralSkillVersion.created_at)).where(
+            NeutralSkillVersion.tenant_id == tenant_id,
+            NeutralSkillVersion.provider == "selfhosted",
+            NeutralSkillVersion.account_scope_id == str(tenant_id),
+            NeutralSkillVersion.skill_id == skill_id,
+            NeutralSkillVersion.version == version,
+        )
+    )
 
 
 async def delete_skill_rows(session: AsyncSession, *, tenant_id: uuid.UUID, skill_id: str) -> int:

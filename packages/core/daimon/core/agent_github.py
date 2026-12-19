@@ -38,7 +38,6 @@ from daimon.core.skill_library import SyncedSkill, github_url_of
 from daimon.core.skill_listing import library_rows, reads_catalog
 from daimon.core.skill_sync.orchestrator import SyncReport, sync_agent_skills
 from daimon.core.skill_sync.resync_lock import hold_resync_locks
-from daimon.core.skills.selfhosted import catalog_of, stored_versions
 from daimon.core.specs import SkillRepo
 from daimon.core.stores.accounts import get_account_with_tenant
 from daimon.core.stores.domain import GitHubPushResyncRow, Role, UserSkillRow
@@ -61,6 +60,7 @@ from daimon.core.stores.github_connect import (
 )
 from daimon.core.stores.github_push_resync import get_latest_for_repo_refs
 from daimon.core.stores.integration_reads import get_installation_states
+from daimon.core.stores.neutral_catalog import version_created_at
 from daimon.core.stores.security_audit import append_event
 from daimon.core.stores.user_skills import list_user_skills_for_agent_name
 from daimon.core.stores.web_people import get_people_for_accounts
@@ -529,12 +529,14 @@ async def _version_times(
             async with gate:
                 try:
                     if reads_catalog(deps.client, skill_id):
-                        held = await stored_versions(
-                            catalog_of(deps.session_factory, actor.tenant_id),
-                            actor.scope(),
-                            skill_id,
-                        )
-                        at = next((v.created_at for v in held if v.version == version), None)
+                        # A repo skill may be stored as another person (`sync_writer`).
+                        async with deps.session_factory() as session:
+                            at = await version_created_at(
+                                session,
+                                tenant_id=actor.tenant_id,
+                                skill_id=skill_id,
+                                version=version,
+                            )
                     else:
                         async for row in list_skill_versions(
                             deps.client, skill_id, limit=_VERSION_PAGE, scope=actor.scope()

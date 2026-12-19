@@ -64,24 +64,29 @@ from fastmcp.exceptions import ToolError
 from pydantic import BaseModel
 
 
+def _time(at: str) -> datetime.datetime | None:
+    """A listed time; a catalog skill stored before versions recorded one has none."""
+    return datetime.datetime.fromisoformat(at) if at else None
+
+
 class SkillInfo(BaseModel):
     name: str
     id: str
-    created_at: datetime.datetime
+    created_at: datetime.datetime | None
 
     @classmethod
     def from_ma(cls, skill: SkillListResponse, *, display_name: str) -> SkillInfo:
         return cls(
             name=display_name,
             id=skill.id,
-            created_at=datetime.datetime.fromisoformat(skill.created_at),
+            created_at=_time(skill.created_at),
         )
 
 
 class SkillDetail(BaseModel):
     name: str
     id: str
-    created_at: datetime.datetime
+    created_at: datetime.datetime | None
     version_count: int
 
 
@@ -416,7 +421,7 @@ async def _get_impl(
     return SkillDetail(
         name=name,
         id=skill.id,
-        created_at=datetime.datetime.fromisoformat(skill.created_at),
+        created_at=_time(skill.created_at),
         version_count=version_count,
     )
 
