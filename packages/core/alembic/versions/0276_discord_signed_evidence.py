@@ -29,7 +29,7 @@ def upgrade() -> None:
         sa.Column("holder_owner_key", sa.BigInteger()),
         sa.Column("bot_user_id", sa.Text()),
         sa.Column("contents_sha256", sa.LargeBinary()),
-        sa.Column("categories", JSONB()),
+        sa.Column("categories", JSONB(none_as_null=True)),
         sa.Column("scan_started_at", sa.DateTime(timezone=True)),
         sa.Column("confirmed_at", sa.DateTime(timezone=True)),
         sa.CheckConstraint(

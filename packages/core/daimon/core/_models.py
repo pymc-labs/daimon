@@ -6589,7 +6589,7 @@ class DiscordSignedEvidence(Base):
     holder_owner_key: Mapped[int | None] = mapped_column(BigInteger)
     bot_user_id: Mapped[str | None]
     contents_sha256: Mapped[bytes | None]
-    categories: Mapped[dict[str, str] | None] = mapped_column(JSONB())
+    categories: Mapped[dict[str, str] | None] = mapped_column(JSONB(none_as_null=True))
     scan_started_at: Mapped[datetime | None]
     confirmed_at: Mapped[datetime | None]
 

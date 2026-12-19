@@ -3,9 +3,10 @@ from uuid import uuid4
 import pytest
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from daimon.core._models import DiscordSignedEvidence
 from daimon.testing.factories import make_tenant
 from daimon.testing.migrations import load_migration
-from sqlalchemy import Connection, inspect, text
+from sqlalchemy import Connection, insert, inspect, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -57,14 +58,12 @@ async def test_migration_creates_and_drops_the_owned_sequence_and_both_row_shape
         )
         assert (
             connection.scalar(
-                text("""
-                INSERT INTO discord_signed_evidence (tenant_id)
-                VALUES (:tenant) RETURNING certification
-            """),
-                {"tenant": withdrawal.id},
+                insert(DiscordSignedEvidence)
+                .values(tenant_id=withdrawal.id, categories=None)
+                .returning(DiscordSignedEvidence.certification)
             )
             == 2
-        ), "the table can store a withdrawal on the same sequence"
+        ), "a withdrawal through the model stores SQL NULL and uses the same identity"
         assert connection.scalar(text(f"SELECT {_SEQUENCE}")) is not None, (
             "the identity sequence belongs to certification"
         )
