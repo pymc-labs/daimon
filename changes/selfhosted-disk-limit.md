@@ -6,4 +6,5 @@
   process of its conversation does; a command that only reads runs on.
   Files that cannot be counted count as over the limit, and the agent is told
   why. A clone that passes the limit is stopped with a setup error, and files
-  sent over it are refused.
+  sent over it are refused. Shared memory (`/dev/shm`) in a pool conversation's
+  container is capped at 64 MiB.

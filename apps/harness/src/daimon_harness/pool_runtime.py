@@ -41,6 +41,9 @@ STOP_GRACE_S: Final = 10
 LOG_TAIL: Final = 40
 #: A subset of Docker's default capabilities, what the supervisor needs and no more.
 CAPABILITIES: Final = ("CHOWN", "DAC_OVERRIDE", "FOWNER", "KILL", "SETUID", "SETGID")
+#: `/dev/shm`, the one tmpfs tools can write, whose bytes no disk limit sees: Docker's usual
+#: size, set here so an Engine's `default-shm-size` cannot raise it toward the memory limit.
+SHM_BYTES: Final = 64 << 20
 
 _KEY = re.compile(r"sh-[0-9a-f]{40}")
 _NONCE = re.compile(r"[A-Za-z0-9]{1,64}")
@@ -309,6 +312,7 @@ class DockerRuntime:
             "MemorySwap": memory,
             "NanoCpus": int(limits.cpus * 1e9),
             "PidsLimit": limits.pids,
+            "ShmSize": SHM_BYTES,
             "RestartPolicy": {"Name": "no"},
             "LogConfig": dict(info.log_config),
             "Mounts": [

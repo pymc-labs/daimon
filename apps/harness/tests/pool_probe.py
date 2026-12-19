@@ -483,6 +483,8 @@ async def confinement(key: str) -> None:
         )
     host = json.loads(await run("docker", "inspect", "-f", "{{json .HostConfig}}", name))
     need(host["NetworkMode"] == "none", f"NetworkMode is {host['NetworkMode']}")
+    shm = (await run("docker", "exec", name, "df", "-B1", "--output=size", "/dev/shm")).split()
+    need(shm[-1] == str(64 << 20), f"/dev/shm holds {shm[-1]} bytes, not 64 MiB")
     need(host["Privileged"] is False, "the container is privileged")
     need(host["CapDrop"] == ["ALL"], f"CapDrop is {host['CapDrop']}")
     need(sorted(host["CapAdd"] or []) == sorted(CAPABILITIES), f"CapAdd is {host['CapAdd']}")

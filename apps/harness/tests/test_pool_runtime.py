@@ -75,6 +75,7 @@ async def test_start_sends_the_golden_create_request() -> None:
             "MemorySwap": 2048 << 20,
             "NanoCpus": 1_000_000_000,
             "PidsLimit": 512,
+            "ShmSize": 64 << 20,
             "RestartPolicy": {"Name": "no"},
             "LogConfig": {"Type": "json-file", "Config": {"max-size": "10m"}},
             "Mounts": [
