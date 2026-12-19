@@ -434,7 +434,7 @@ async def record_selfhosted_usage(
     price: ProviderPrice | None = None
     reason: str | None = None
     bound: Decimal | None = None
-    exempt, long_job = False, None
+    exempt, long_job, counted = False, None, False
     async with sessionmaker() as db, db.begin():
         await contexts.check_session(
             db, tenant_id=tenant_id, binding_id=binding_id, native=observation.session
@@ -502,6 +502,7 @@ async def record_selfhosted_usage(
                             earliest_observed_at=admitted.admitted_at - _CLOCK_SKEW,
                         )
                         stored_model = _admitted_model(admitted)
+            counted = original.get(contexts.COUNTED) is True
             if original.get("invalid_context") is not None:
                 raise ValueError("receipt pricing context is corrupt")
             snapshot = original.get("admission")
@@ -616,8 +617,8 @@ async def record_selfhosted_usage(
             await contexts.clear_unmeasured_exempt(
                 db, tenant_id=tenant_id, request_id=observation.id
             )
-        if observation.turn_id is not None:
-            await conversations.note_request_cost(
+        if observation.turn_id is not None and not counted:
+            counted = await conversations.note_request_cost(
                 db,
                 tenant_id=tenant_id,
                 session_id=observation.session.id,
@@ -641,6 +642,7 @@ async def record_selfhosted_usage(
             revision=observation.revision,
             reason=reason,
             native_model=observation.model,
+            counted=counted,
         )
         newest = await get_newest_usage_revision(db, binding_id, observation.id)
     if exempt or newest == observation.revision:  # a stale revision never replaces a newer debit

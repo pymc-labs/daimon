@@ -34,6 +34,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 
+#: A receipt's mark that its request's measured cost is in its conversation's.
+COUNTED = "counted_in_conversation"
+
+
 def context_key(kind: str, binding_id: str, identity: str) -> str:
     digest = hashlib.sha256(json.dumps([binding_id, identity]).encode()).hexdigest()
     return f"selfhosted-billing:{kind}:{digest}"
@@ -245,8 +249,10 @@ async def note_pending_reason(
     revision: int,
     reason: str | None,
     native_model: ModelRef | None,
+    counted: bool = False,
 ) -> None:
-    """Save revision status and source aliases without replacing the admitted tariff."""
+    """Save revision status and source aliases without replacing the admitted tariff, and
+    once `counted`, that the request's measured cost is in its conversation's."""
     query = select(MuxOperation.record).where(
         MuxOperation.tenant_id == tenant_id,
         MuxOperation.account_id == context_account(binding_id),
@@ -285,6 +291,7 @@ async def note_pending_reason(
         **record.result,
         "pending_reasons": reasons,
         "native_models": models,
+        **({COUNTED: True} if counted else {}),
     }
     record = record.model_copy(update={"result": result})
     await session.execute(

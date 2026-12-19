@@ -42,8 +42,8 @@ class RequestCost(BaseModel):
 
 class TurnCost(BaseModel):
     """One turn's raw cost, before markup: `usd` settled (None once something in it has no
-    price), and its self-hosted requests, by `harness` turn: those `measured` (in `usd`) and
-    those `pending` a measure, at their estimate."""
+    price), measured self-hosted requests included, and its `harness` turns' requests
+    `pending` a measure, at their estimate."""
 
     model_config = ConfigDict(frozen=True)
 
@@ -51,7 +51,6 @@ class TurnCost(BaseModel):
     started_at: datetime
     usd: Decimal | None = Decimal(0)
     harness: tuple[str, ...] = ()
-    measured: tuple[str, ...] = ()
     pending: dict[str, RequestCost] = Field(default_factory=dict[str, RequestCost])
 
 
@@ -417,11 +416,12 @@ async def note_request_cost(
     cost: RequestCost,
     measured: bool,
     running: bool,
-) -> None:
+) -> bool:
     """A self-hosted request's cost in the conversation whose session ran it, read by any
     process. A request of harness turn `turn_id` joins the conversation turn that ran it
     (the running one, when `running`): pending at its estimate until `measured`, then in
-    its turn's settled cost, once. An older revision changes nothing."""
+    its turn's settled cost. An older revision changes nothing. True once a measured cost
+    is counted: the caller keeps that with the request, which is never noted again."""
     row = await session.scalar(
         select(AgentChatConversation)
         .where(
@@ -432,24 +432,22 @@ async def note_request_cost(
         .with_for_update()
     )
     if row is None:
-        return
+        return False
     turns = _turns(row)
     index = next((i for i, turn in enumerate(turns) if turn_id in turn.harness), None)
     if index is None and running and row.status == "running" and turns:
         index = len(turns) - 1
         turns[index] = turns[index].model_copy(update={"harness": (*turns[index].harness, turn_id)})
     if index is None:
-        return
+        return False
     turn = turns[index]
     prior = turn.pending.get(request_id)
-    if request_id in turn.measured or (prior is not None and prior.revision > cost.revision):
-        return
+    if prior is not None and prior.revision > cost.revision:
+        return False
     pending = {key: value for key, value in turn.pending.items() if key != request_id}
     if measured:
         usd = None if turn.usd is None or cost.usd is None else turn.usd + cost.usd
-        turn = turn.model_copy(
-            update={"usd": usd, "measured": (*turn.measured, request_id), "pending": pending}
-        )
+        turn = turn.model_copy(update={"usd": usd, "pending": pending})
     else:
         turn = turn.model_copy(update={"pending": {**pending, request_id: cost}})
     turns[index] = turn
@@ -457,6 +455,7 @@ async def note_request_cost(
     if index == len(turns) - 1 and row.status != "running":
         row.cost_usd = cost_since([turn], turn.started_at).usd
     await session.flush()
+    return measured
 
 
 async def heartbeat(

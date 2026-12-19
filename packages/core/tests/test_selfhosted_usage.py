@@ -1441,6 +1441,10 @@ async def test_a_conversations_cost_follows_its_requests_whichever_process_reads
         rows = await usage_events.list_for_tenant(db, tenant_id=TENANT)
     assert row is not None and (row.cost_usd, row.cost_estimated) == (Decimal("0.002700"), False)
     assert waiting == [], "a measured request is read no more"
+    await _replay(sessions, events, after=0, person="person-a", turn_id="turn-a")
+    async with sessions() as db:
+        again = await conversations.get(db, **key)
+    assert again is not None and again.cost_usd == row.cost_usd, "a second read counts nothing"
     assert (len(rows), await balance(sessions)) == ((0, 0) if exempt else (1, Decimal("-0.004050")))
 
 

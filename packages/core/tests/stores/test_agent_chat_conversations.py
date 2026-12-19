@@ -129,7 +129,8 @@ async def test_a_conversations_turn_costs_answer_from_any_start(db_session: Asyn
         assert row is not None
         return row
 
-    await note("r0", "0.002", revision=3, measured=True, running=True)
+    row = await note("r0", "0.002", revision=3, measured=True, running=True)
+    assert "r0" not in row.turn_costs[-1].model_dump_json(), "a measured request is only its cost"
     row = await note("r1", "0.001", revision=1, measured=False, running=True)
     so_far = cost_since(row.turn_costs, NOW)
     assert (so_far.usd, so_far.estimated) == (Decimal("0.003"), True), "a running turn so far"
@@ -147,8 +148,10 @@ async def test_a_conversations_turn_costs_answer_from_any_start(db_session: Asyn
     row = await note("r1", "0.0015", revision=3, measured=True, running=False)
     assert cost_since(row.turn_costs, NOW).usd == Decimal("0.5035"), "a late measure moves it"
     assert row.cost_usd == cost_since(row.turn_costs, second).usd == Decimal("0.5")
-    row = await note("r1", "0.001", revision=2, measured=False, running=False)
-    assert cost_since(row.turn_costs, NOW).usd == Decimal("0.5035"), "an older revision is stale"
+    # A measured request is never noted again: its receipt keeps that it was counted.
+    await note("r2", "0.001", revision=3, measured=False, running=False)
+    row = await note("r2", "0.005", revision=2, measured=False, running=False)
+    assert cost_since(row.turn_costs, NOW).usd == Decimal("0.5045"), "an older revision is stale"
     unknown = RequestCost(usd=None, estimated=False, revision=1)
     waiting = TurnCost(turn_id="t", started_at=NOW, pending={"r": unknown})
     assert cost_since([waiting], NOW).unknown, "nothing tells a request with no estimate"
