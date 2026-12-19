@@ -1980,7 +1980,13 @@ async def create_session(
                         if installation is not None:
                             delivery = classify_mutation_failure(error)
                             if delivery.delivery == "unknown":
-                                _log.warning("session.door_creation_uncertain")
+                                _log.warning(
+                                    "session.door_creation_uncertain",
+                                    causes=[
+                                        {"class": cause.get("class", cause["type"])}
+                                        for cause in backend_refusal_causes(error)
+                                    ],
+                                )
                             if delivery.delivery != "rejected" or delivery.reason not in {
                                 "http_400",
                                 "http_422",

@@ -6603,6 +6603,10 @@ async def test_receiver_create_unknown_delivery_never_reposts(
     committing_sessionmaker, monkeypatch, status
 ):
     import anthropic
+    from daimon.core import sessions
+
+    provider_message = "offline fault"
+    provider_request_id = "request-example-private"
 
     def reject(request):
         if request.method != "POST" or request.url.path != "/v1/sessions":
@@ -6610,21 +6614,39 @@ async def test_receiver_create_unknown_delivery_never_reposts(
         if status == 307:
             return httpx.Response(307, headers={"Location": "https://service.example/follow"})
         return httpx.Response(
-            status, json={"error": {"type": "api_error", "message": "offline fault"}}
+            status,
+            headers={"request-id": provider_request_id},
+            json={"error": {"type": "api_error", "message": provider_message}},
         )
 
     deps, create, transport, vaults, _ = await _receiver_creation_world(
         committing_sessionmaker, monkeypatch, request_observer=reject
     )
+    if status == 503:
+        create_record = sessions.create_session_record
+
+        async def create_with_read_cause(*args, **kwargs):
+            try:
+                return await create_record(*args, **kwargs)
+            except anthropic.InternalServerError as error:
+                raise error from httpx.ReadError("response read interrupted", request=error.request)
+
+        monkeypatch.setattr(sessions, "create_session_record", create_with_read_cause)
     try:
-        with capture_logs() as logs, pytest.raises(anthropic.APIError):
+        with capture_logs() as logs, pytest.raises(anthropic.APIError) as raised:
             await create()
         assert transport.creates == 1 and vaults.archived == ["vlt_1"]
         assert not transport.paths("GET", "/follow") and not transport.paths("POST", "/follow")
         assert not transport.paths("POST", "/sessions/")
-        assert sum(entry["event"] == "session.door_creation_uncertain" for entry in logs) == (
-            0 if status in {409, 429} else 1
-        )
+        warnings = [entry for entry in logs if entry["event"] == "session.door_creation_uncertain"]
+        assert len(warnings) == (0 if status in {409, 429} else 1)
+        if status == 503:
+            assert warnings[0]["causes"] == [
+                {"class": "anthropic.InternalServerError"},
+                {"class": "httpx.ReadError"},
+            ], "the warning carries both exception classes"
+            for detail in (provider_message, str(raised.value.request.url), provider_request_id):
+                assert detail not in repr(warnings[0]), "provider details stay out of the warning"
     finally:
         await deps.anthropic.close()
 
