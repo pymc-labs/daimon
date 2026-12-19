@@ -142,7 +142,7 @@ async def chattable_agents(
     """The agents this person may chat with on the web, the workspace's default first;
     with `only`, just that agent if they may."""
     deps, tenant_id = turns_of(runtime).deps, caller.person.tenant_id
-    listed = await runtime.agents.agents(deps.anthropic, tenant_id)
+    listed = await runtime.agents.agents(deps.anthropic, tenant_id, records=runtime.sessionmaker)
     if only is not None:
         listed = [a for a in listed if a.id == only]
     async with runtime.sessionmaker() as db:

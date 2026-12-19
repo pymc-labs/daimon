@@ -231,7 +231,7 @@ def agents_router(runtime: WebRuntime) -> APIRouter:
     async def list_agents(caller: Viewer) -> list[AgentSummary]:  # pyright: ignore[reportUnusedFunction]
         d = deps()
         tenant_id = caller.person.tenant_id
-        agents = await runtime.agents.agents(d.view.client, tenant_id)
+        agents = await runtime.agents.agents(d.view.client, tenant_id, records=runtime.sessionmaker)
         facts = await agent_view.load_agent_facts(
             d.view,
             tenant_id=tenant_id,
