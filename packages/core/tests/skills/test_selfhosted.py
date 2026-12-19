@@ -13,6 +13,7 @@ from daimon.core._models import Tenant
 from daimon.core.agent_editing import AgentEditError
 from daimon.core.agent_skill_files import concrete_version, download_files
 from daimon.core.channel_skills import ChannelSkillChoice, choose_channel_skill
+from daimon.core.defaults.skills import resolve_custom_skill_titles
 from daimon.core.mux_backend import resource_scope
 from daimon.core.skills import selfhosted
 from daimon.core.skills.add import add_agent_skill
@@ -405,3 +406,22 @@ async def test_pinning_an_anthropic_library_skill_copies_it_once(
             tmp_path, (pin,), scope=scope, catalog=catalog, agent=record
         )
         assert loaded == {("skill_lib", "7"): bundle("library")}, "its turn loads the copy"
+
+
+async def test_a_record_agents_skills_are_named_from_the_catalog(
+    db_session_factory: Factory,
+) -> None:
+    tenant, account, _scope, agent = await world(db_session_factory)
+    added = await add(db_session_factory, tenant, agent, account, bundle())
+    held = ma_agent(skills=[{"type": "custom", "skill_id": added.skill_id, "version": "1"}])
+    router = MARouter()
+
+    titles, truncated = await resolve_custom_skill_titles(
+        build_fake_anthropic(router.dispatch),
+        agents=[held],
+        tenant_id=tenant,
+        sessions=db_session_factory,
+    )
+
+    assert titles == {added.skill_id: "helper/notes"}
+    assert truncated is False

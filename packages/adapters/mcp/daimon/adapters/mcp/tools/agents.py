@@ -18,7 +18,6 @@ import anthropic
 import anyio
 import httpx
 import structlog
-from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSkillParams
 from anthropic.types.beta.agent_create_params import Tool
 from anthropic.types.beta.beta_managed_agents_url_mcp_server_params import (
@@ -257,7 +256,7 @@ async def _with_providers(
 
 
 async def _build_agent_info(
-    client: AsyncAnthropic,
+    runtime: McpRuntime,
     agent: BetaManagedAgentsAgent,
     *,
     tenant_id: uuid.UUID,
@@ -265,7 +264,7 @@ async def _build_agent_info(
 ) -> AgentInfo:
     """Map an MA agent to ``AgentInfo`` with custom skill names resolved."""
     skill_titles, _truncated = await resolve_custom_skill_titles(
-        client, agents=[agent], tenant_id=tenant_id
+        runtime.client, agents=[agent], tenant_id=tenant_id, sessions=runtime.session_factory
     )
     return AgentInfo.from_ma(agent, sync_warnings=sync_warnings, skill_titles=skill_titles)
 
@@ -452,7 +451,7 @@ async def _list_agents_impl(
         if (owned_in(owned, auth, row.id) or (not mine and caller.sees_agent(row)))
     ]
     skill_titles, _truncated = await resolve_custom_skill_titles(
-        runtime.client, agents=rows, tenant_id=auth.tenant_id
+        runtime.client, agents=rows, tenant_id=auth.tenant_id, sessions=runtime.session_factory
     )
     owners = await owner_labels(runtime, auth, [a.id for a in rows])
     infos = [
@@ -488,7 +487,7 @@ async def _get_agent_impl(
         location_channel_id=origin_channel_id(origin),
         location_thread_id=origin.thread_id if origin is not None else None,
     )
-    info = await _build_agent_info(runtime.client, agent, tenant_id=auth.tenant_id)
+    info = await _build_agent_info(runtime, agent, tenant_id=auth.tenant_id)
     # The prompt is readable only by callers who could replace it: admins and the
     # agent's owner, on an agent chat tools may edit at all. A defaults-managed or system
     # agent's prompt stays withheld even from admins — the edit path is a fork,
@@ -567,7 +566,7 @@ async def _set_agent_builtin_tool_impl(
     if (was or False) == enabled:
         state = "on" if enabled else "off"
         reason = "" if was is not None else f" ({name} has no built-in tools)"
-        info = await _build_agent_info(runtime.client, agent, tenant_id=auth.tenant_id)
+        info = await _build_agent_info(runtime, agent, tenant_id=auth.tenant_id)
         return info.model_copy(
             update={"applies": f"{tool} is already {state} for {name}{reason}. Nothing changed."}
         )
@@ -582,7 +581,7 @@ async def _set_agent_builtin_tool_impl(
         )
     except agent_editing.AgentEditError as exc:
         raise ToolError(str(exc)) from exc
-    info = await _build_agent_info(runtime.client, updated, tenant_id=auth.tenant_id)
+    info = await _build_agent_info(runtime, updated, tenant_id=auth.tenant_id)
     if _setup_hidden(updated, auth):
         info = info.for_member()
     (info,) = await _with_providers(runtime, auth, [info])
@@ -917,7 +916,7 @@ async def _create_agent_impl(
             )
         warnings = sync_report_failures(report) or None
     info = await _build_agent_info(
-        runtime.client, ma_agent, tenant_id=auth.tenant_id, sync_warnings=warnings
+        runtime, ma_agent, tenant_id=auth.tenant_id, sync_warnings=warnings
     )
     if backend is not None:
         info = info.model_copy(update={"applies": started})
@@ -1217,7 +1216,7 @@ async def _update_agent_impl(
         )
     except agent_editing.AgentEditError as exc:
         raise ToolError(str(exc)) from exc
-    result = await _build_agent_info(runtime.client, updated, tenant_id=auth.tenant_id)
+    result = await _build_agent_info(runtime, updated, tenant_id=auth.tenant_id)
     if _setup_hidden(updated, auth):
         # The owner's edit answers with capabilities only: never the inherited setup.
         result = result.for_member()
@@ -1330,7 +1329,7 @@ async def _attach_mcp_server_impl(
     # between this check and the update is exactly what the version-retry covers).
     for s in existing:
         if s.name == server_name and s.url == url:
-            return await _build_agent_info(runtime.client, agent, tenant_id=auth.tenant_id)
+            return await _build_agent_info(runtime, agent, tenant_id=auth.tenant_id)
     # The spec recompute lives in core.mcp_attach so the Discord
     # credential modal performs the identical write — it must attach the server
     # it just stored a vault credential for, and cannot import this module.
@@ -1362,7 +1361,7 @@ async def _attach_mcp_server_impl(
     except anthropic.ConflictError as exc:
         # Residual conflict after the one retry — surface as a clean ToolError.
         raise ToolError("the agent was modified concurrently — please retry the operation") from exc
-    info = await _build_agent_info(runtime.client, updated, tenant_id=auth.tenant_id)
+    info = await _build_agent_info(runtime, updated, tenant_id=auth.tenant_id)
     return info.for_member() if _setup_hidden(updated, auth) else info
 
 
@@ -1527,7 +1526,7 @@ async def _fork_agent_impl(
         started = await start_copy_on_source_backend(
             runtime, auth, carry=carry, copy_name=new_name, copy_ma_agent_id=copy.agent.id
         )
-    info = await _build_agent_info(runtime.client, copy.agent, tenant_id=auth.tenant_id)
+    info = await _build_agent_info(runtime, copy.agent, tenant_id=auth.tenant_id)
     if started is not None:
         info = info.model_copy(update={"applies": started})
     if _setup_hidden(copy.agent, auth):

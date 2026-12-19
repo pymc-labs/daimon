@@ -904,7 +904,7 @@ async def load_agent_facts(
     ``spend_since=None`` skips use and spend, for callers that need only the config.
     """
     titles, _truncated = await resolve_custom_skill_titles(
-        deps.client, agents=agents, tenant_id=tenant_id
+        deps.client, agents=agents, tenant_id=tenant_id, sessions=deps.session_factory
     )
     facts: list[AgentFacts] = []
     async with deps.session_factory() as session:

@@ -325,6 +325,21 @@ async def library_skill_names(
     return frozenset(name for name in names if name is not None)
 
 
+async def catalog_skill_titles(
+    sessions: async_sessionmaker[AsyncSession], tenant_id: uuid.UUID, skill_ids: Iterable[str]
+) -> dict[str, str]:
+    """Skill id -> display name for catalog skills, named as a Claude agent's skills are."""
+    wanted = set(skill_ids)
+    async with sessions() as session:
+        rows = await list_tenant_skills(session, tenant_id=tenant_id, provider=LOOP.provider)
+    titles: dict[str, str] = {}
+    for row in rows:
+        body = strip_tenant_prefix(tenant_id=tenant_id, display_title=row.display_title)
+        if row.skill_id in wanted and body is not None:
+            titles[row.skill_id] = body
+    return titles
+
+
 async def pin_library_skills(
     anthropic: AsyncAnthropic,
     sessions: async_sessionmaker[AsyncSession],
