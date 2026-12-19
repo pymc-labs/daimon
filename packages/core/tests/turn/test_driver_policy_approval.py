@@ -10,22 +10,30 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import cast
 
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.core.confirmation import ApprovedConfirmation, ConfirmationAnswer, ConfirmationPrompt
+from daimon.core.door_registration import eligible_door_registrations
+from daimon.core.door_selection import DoorChoice, door_pair, door_pair_present
+from daimon.core.place_decision import Restriction
+from daimon.core.session_snapshot import DoorMount
 from daimon.core.tool_safety import (
     DAIMON_SERVER_NAME,
     OPEN_TOOL_SAFETY,
     ResolvedAgentToolRule,
     ToolCall,
     ToolSafetyPolicy,
+    ToolVerdict,
 )
 from daimon.core.turn import driver
 from daimon.core.turn.approvals import (
     chat_tool_confirmation,
+    door_pause,
+    door_posture,
     interactive_decider,
     unattended_decider,
 )
@@ -39,13 +47,17 @@ from daimon.core.turn.posture import (
 from daimon.core.turn.termination import TerminationReason
 from daimon.core.turn_origin import ExecutionFlags, current_execution_flags, execution_origin
 from daimon.testing.turn_fakes import FakeAnthropic, RecordingLifecycle, YieldEvent, run_turn_on_leg
+from daimon_door import digest
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ..test_door_comparison import _slot
+from ..test_door_selection import _settings
 from .conftest import (
     CancelMode,
     TurnCancelProbe,
     future_deadline,
     make_agent_message,
+    make_custom_tool_use,
     make_end_turn,
     make_mcp_tool_result,
     make_mcp_tool_use,
@@ -334,20 +346,414 @@ async def test_with_safety_off_asking_before_publishing_runs_no_other_held_call(
     assert "call the tool again" in str(unseen.deny_message)
 
 
-def _replay_script(fa: FakeAnthropic) -> None:
+_ORDINARY_WRITE = ("tu_write", "linear", "delete_issue")
+
+
+def _replay_script(fa: FakeAnthropic, *tool_uses: tuple[str, str, str]) -> None:
     """The pause is lost to a clean close and only found in the replay."""
-    pre = make_mcp_tool_use(
-        event_id="tu_write", name="delete_issue", mcp_server_name="linear", input={"id": "ENG-1"}
-    )
+    if not tool_uses:
+        tool_uses = (_ORDINARY_WRITE,)
+    pre = [
+        make_mcp_tool_use(
+            event_id=tool_use_id, name=name, mcp_server_name=server, input={"id": "ENG-1"}
+        )
+        for tool_use_id, server, name in tool_uses
+    ]
     pause = make_status_idle(
-        event_id="sevt_pause", stop_reason=make_requires_action(event_ids=["tu_write"])
+        event_id="sevt_pause",
+        stop_reason=make_requires_action(event_ids=[event.id for event in pre]),
     )
     fa.beta.sessions.events.stream_scripts = [
-        [YieldEvent(pre)],  # exhausts -> clean close; the pause never arrives live
+        [YieldEvent(event) for event in pre],
         [YieldEvent(make_status_idle(event_id="sevt_end", stop_reason=make_end_turn()))],
     ]
-    fa.beta.sessions.events.replay_events = [pre, pause]
+    fa.beta.sessions.events.replay_events = [*pre, pause]
     fa.beta.sessions.retrieve_statuses = ["idle"]
+
+
+_ACCESS = "You can't use this tool here."
+_MENTION = "Please mention me once more in this thread so I can check the data."
+_UNSEEN = (
+    "Refused: daimon could not see this call's server, tool or input, so nobody could "
+    "approve it. It did not run. If it is still needed, call the tool again."
+)
+
+
+@pytest.fixture
+def installed_reads():
+    settings = _settings(
+        reports={
+            "door": {
+                "tools": [
+                    ["summary", "read"],
+                    ["detail", "read"],
+                    ["rewrite", "write"],
+                    ["publish", "needs_a_person"],
+                ]
+            }
+        }
+    )
+    (registration,) = eligible_door_registrations(settings)
+    choice = DoorChoice(registration, ("summary",))
+    server, toolset = door_pair(choice)
+    assert door_pair_present(choice, servers=(server,), tools=(toolset,), tool_name="summary")
+    return settings, _slot(registration), choice
+
+
+def _mount(slot):
+    return DoorMount(relay_vault_id="vault-1", slots=(slot,))
+
+
+def _event(tool_use_id, message=None):
+    if message is None:
+        return {"type": "user.tool_confirmation", "result": "allow", "tool_use_id": tool_use_id}
+    return {
+        "type": "user.tool_confirmation",
+        "result": "deny",
+        "tool_use_id": tool_use_id,
+        "deny_message": message,
+    }
+
+
+@pytest.mark.parametrize("replayed", [False, True], ids=["live", "replayed"])
+@pytest.mark.parametrize("enabled", [False, True], ids=["safety-off", "safety-on"])
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("eligible", None),
+        ("missing-mention", _MENTION),
+        ("empty-mention", _MENTION),
+        ("blank-mention", _MENTION),
+        ("missing-proof", _ACCESS),
+        ("removed-read", _ACCESS),
+        ("changed-digest", _ACCESS),
+        ("url-alias", _ACCESS),
+        ("wrong-scope", _ACCESS),
+        ("unknown", _ACCESS),
+        ("rewrite", _ACCESS),
+        ("publish", _ACCESS),
+        ("operator-denial", _ACCESS),
+        ("write-override", _ACCESS),
+        ("exact-ask", _ACCESS),
+        ("exact-deny", _ACCESS),
+        ("wildcard-ask", _ACCESS),
+        ("wildcard-deny", _ACCESS),
+    ],
+)
+async def test_generated_read_is_confirmed_without_ordinary_approval(
+    installed_reads, replayed, enabled, case, message
+):
+    settings, slot, choice = installed_reads
+    fake = FakeAnthropic()
+    tool = case if case in ("unknown", "rewrite", "publish") else "summary"
+    (_replay_script if replayed else _script)(fake, ("tu_read", "reports", tool))
+    ordinary_calls = []
+    observed = []
+    generated = []
+    mention = {"missing-mention": None, "empty-mention": "", "blank-mention": "  "}.get(case, "300")
+    if case == "missing-proof":
+        choice = None
+    elif case == "removed-read":
+        choice = replace(choice, reads=("detail",))
+        server, toolset = door_pair(choice)
+        assert door_pair_present(choice, servers=(server,), tools=(toolset,), tool_name="detail")
+        assert not door_pair_present(
+            choice, servers=(server,), tools=(toolset,), tool_name="summary"
+        )
+    elif case == "changed-digest":
+        slot = slot.model_copy(update={"digest": digest("changed")})
+    elif case == "url-alias":
+        slot = slot.model_copy(update={"local_url": slot.local_url + "/"})
+    elif case == "wrong-scope":
+        slot = slot.model_copy(update={"channel_scoped": True})
+
+    policy = ToolSafetyPolicy(
+        enabled=enabled,
+        denied=("reports/summary",) if case == "operator-denial" else (),
+        effects={"reports/summary": "write"} if case == "write-override" else {},
+    )
+    restrictions_by_case = {
+        "exact-ask": (Restriction("reports/summary", "ask", "chat"),),
+        "exact-deny": (Restriction("reports/summary", "deny", "chat"),),
+        "wildcard-ask": (Restriction("reports/*", "ask", "chat_and_routines"),),
+        "wildcard-deny": (Restriction("reports/*", "deny", "chat_and_routines"),),
+    }
+
+    async def ordinary(call):
+        ordinary_calls.append(call)
+        return ToolConfirmationResult(allow=True)
+
+    async def decide(call, matched):
+        generated.append((call.server_name, call.tool_name, call.tool_use_id))
+        assert matched == slot
+        return door_pause(
+            call,
+            slot=matched,
+            settings=settings,
+            choice=choice,
+            policy=policy,
+            restrictions=restrictions_by_case.get(case, ()),
+            direct_mention_message_id=mention,
+        )
+
+    posture = door_posture(
+        PolicyApproval(decide=ordinary, observe=observed.append), mount=_mount(slot), decide=decide
+    )
+    final = await run_turn_on_leg(fake, tool_confirmation=posture)
+    assert final.error is None
+    assert _confirmations(fake) == [_event("tu_read", message)]
+    assert generated == [("reports", tool, "tu_read")]
+    assert ordinary_calls == []
+    assert len(observed) == 1
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("reads", [(), ("summary", "summary"), ("detail", "summary")])
+def test_pause_rejects_an_invalid_installed_subset(installed_reads, enabled, reads):
+    settings, slot, choice = installed_reads
+    assert door_pause(
+        ToolCall(tool_use_id="tu_read", server_name="reports", tool_name="summary"),
+        slot=slot,
+        settings=settings,
+        choice=replace(choice, reads=reads),
+        policy=ToolSafetyPolicy(enabled=enabled),
+        restrictions=(),
+        direct_mention_message_id="300",
+    ) == ToolConfirmationResult(allow=False, deny_message=_ACCESS)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_pure_pause_will_not_approve_an_unseen_tool(installed_reads, enabled):
+    initial, _, original = installed_reads
+    door = initial.mcp_identity.doors[0].model_dump(mode="json")
+    door["name"] = "unknown"
+    door["audience"] = "unknown"
+    door["door"] = {"tools": [["unknown", "read"]]}
+    settings = _settings(reports=door)
+    (registration,) = eligible_door_registrations(settings)
+    assert registration != original.registration
+    choice = DoorChoice(registration, ("unknown",))
+    server, toolset = door_pair(choice)
+    assert door_pair_present(choice, servers=(server,), tools=(toolset,), tool_name="unknown")
+    assert door_pause(
+        ToolCall(tool_use_id="tu_read", server_name="unknown", tool_name="unknown"),
+        slot=_slot(registration),
+        settings=settings,
+        choice=choice,
+        policy=ToolSafetyPolicy(enabled=enabled),
+        restrictions=(),
+        direct_mention_message_id="300",
+    ) == ToolConfirmationResult(allow=False, deny_message=_UNSEEN)
+
+
+def _customize_pause(fake, *, replayed, custom):
+    if replayed:
+        pre, pause = fake.beta.sessions.events.replay_events
+        replacement = [make_custom_tool_use(event_id=pre.id, name=pre.name)] if custom else []
+        fake.beta.sessions.events.replay_events = [*replacement, pause]
+        fake.beta.sessions.events.stream_scripts[0] = [YieldEvent(event) for event in replacement]
+    else:
+        pre, *remaining = fake.beta.sessions.events.stream_scripts[0]
+        fake.beta.sessions.events.stream_scripts[0] = (
+            [YieldEvent(make_custom_tool_use(event_id=pre.event.id, name=pre.event.name))]
+            if custom
+            else []
+        ) + remaining
+
+
+@pytest.mark.parametrize("replayed", [False, True], ids=["live", "replayed"])
+@pytest.mark.parametrize(
+    ("kind", "server", "message"),
+    [
+        ("ordinary", "other", "Ask the requester."),
+        ("custom", None, "Ask the requester."),
+        ("unseen", None, _UNSEEN),
+    ],
+)
+async def test_generated_posture_preserves_ordinary_and_unseen_calls(
+    installed_reads, replayed, kind, server, message
+):
+    _, slot, _ = installed_reads
+    fake = FakeAnthropic()
+    (_replay_script if replayed else _script)(fake, ("tu_read", "other", "summary"))
+    if kind != "ordinary":
+        _customize_pause(fake, replayed=replayed, custom=kind == "custom")
+    ordinary_calls = []
+
+    async def ordinary(call):
+        ordinary_calls.append((call.server_name, call.tool_name))
+        return ToolConfirmationResult(allow=False, deny_message="Ask the requester.")
+
+    async def generated(call, slot):
+        pytest.fail("an ordinary or unseen call reached the generated decider")
+
+    final = await run_turn_on_leg(
+        fake,
+        tool_confirmation=door_posture(
+            PolicyApproval(decide=ordinary), mount=_mount(slot), decide=generated
+        ),
+    )
+    assert final.error is None
+    assert _confirmations(fake) == [_event("tu_read", message)]
+    assert ordinary_calls == ([] if kind == "unseen" else [(server, "summary")])
+
+
+@pytest.mark.parametrize("replayed", [False, True], ids=["live", "replayed"])
+async def test_generated_read_and_ordinary_card_keep_pause_order(installed_reads, replayed):
+    settings, slot, choice = installed_reads
+    fake = FakeAnthropic()
+    (_replay_script if replayed else _script)(
+        fake, ("tu_read", "reports", "summary"), _ORDINARY_WRITE
+    )
+    cards = []
+    observed = []
+    ordinary_finished = asyncio.Event()
+
+    async def card(prompt):
+        cards.append(prompt)
+        return "approved"
+
+    ordinary = interactive_decider(_ON, requester_platform_user_id="1", confirm=card)
+
+    async def decide_ordinary(call):
+        answer = await ordinary(call)
+        ordinary_finished.set()
+        return answer
+
+    async def generated(call, matched):
+        await ordinary_finished.wait()
+        return door_pause(
+            call,
+            slot=matched,
+            settings=settings,
+            choice=choice,
+            policy=_ON,
+            restrictions=(),
+            direct_mention_message_id="300",
+        )
+
+    posture = door_posture(
+        PolicyApproval(decide=decide_ordinary, observe=observed.append),
+        mount=_mount(slot),
+        decide=generated,
+    )
+    async with asyncio.timeout(2):
+        final = await run_turn_on_leg(fake, tool_confirmation=posture)
+    assert final.error is None
+    assert _confirmations(fake) == [_event("tu_read"), _event("tu_write")]
+    assert len(cards) == len(observed) == 1
+
+
+async def test_replayed_generated_id_is_decided_only_once(installed_reads):
+    settings, slot, choice = installed_reads
+    fake = FakeAnthropic()
+    _replay_script(fake, ("tu_read", "reports", "summary"))
+    fake.beta.sessions.events.stream_scripts[1].insert(
+        0,
+        YieldEvent(
+            make_status_idle(
+                event_id="pause_again", stop_reason=make_requires_action(event_ids=["tu_read"])
+            )
+        ),
+    )
+    decided = []
+
+    async def generated(call, matched):
+        decided.append(call.tool_use_id)
+        return door_pause(
+            call,
+            slot=matched,
+            settings=settings,
+            choice=choice,
+            policy=_ON,
+            restrictions=(),
+            direct_mention_message_id="300",
+        )
+
+    async def ordinary(call):
+        pytest.fail("an ordinary decider received the generated call")
+
+    posture = door_posture(PolicyApproval(decide=ordinary), mount=_mount(slot), decide=generated)
+    final = await run_turn_on_leg(fake, tool_confirmation=posture)
+    assert final.error is None
+    assert decided == ["tu_read"]
+    assert _confirmations(fake) == [_event("tu_read")]
+
+
+@pytest.mark.parametrize("replayed", [False, True], ids=["live", "replayed"])
+async def test_generated_decider_failure_propagates_without_fallback(installed_reads, replayed):
+    _, slot, _ = installed_reads
+    fake = FakeAnthropic()
+    (_replay_script if replayed else _script)(fake, ("tu_read", "reports", "summary"))
+
+    async def generated(call, matched):
+        raise RuntimeError("evidence collection failed")
+
+    async def ordinary(call):
+        pytest.fail("ordinary approval must not answer a failed generated decision")
+
+    posture = door_posture(PolicyApproval(decide=ordinary), mount=_mount(slot), decide=generated)
+    with pytest.raises(RuntimeError, match="^evidence collection failed$"):
+        await run_turn_on_leg(fake, tool_confirmation=posture)
+    assert not any(event["result"] == "allow" for event in _confirmations(fake))
+
+
+@pytest.mark.parametrize("replayed", [False, True], ids=["live", "replayed"])
+async def test_stop_during_generated_decision_retires_ordinary_approval(installed_reads, replayed):
+    _, slot, _ = installed_reads
+    fake = FakeAnthropic()
+    (_replay_script if replayed else _script)(
+        fake, ("tu_read", "reports", "summary"), _ORDINARY_WRITE
+    )
+    ack = [YieldEvent(make_status_idle(event_id="stop_ack", stop_reason=make_end_turn()))]
+    fake.beta.sessions.events.stream_scripts[1:] = [ack]
+    cancel = asyncio.Event()
+    entered = asyncio.Event()
+    approved = asyncio.Event()
+    stopped = asyncio.Event()
+    retired = []
+    observed = []
+
+    async def retire():
+        retired.append("tu_write")
+
+    async def ordinary(call):
+        assert call.tool_use_id == "tu_write"
+        approved.set()
+        return ToolConfirmationResult(
+            allow=True,
+            retire_unsent=retire,
+            verdict=ToolVerdict(outcome="allow", effect="write", reason="write_needs_confirmation"),
+        )
+
+    async def generated(call, matched):
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+
+    posture = door_posture(
+        PolicyApproval(decide=ordinary, observe=observed.append),
+        mount=_mount(slot),
+        decide=generated,
+    )
+    with _stamped_execution():
+        async with asyncio.timeout(3):
+            running = asyncio.create_task(
+                run_turn_on_leg(
+                    fake, cancel=cancel, tool_confirmation=posture, interrupt_timeout_s=0.05
+                )
+            )
+            await entered.wait()
+            await approved.wait()
+            cancel.set()
+            final = await running
+    assert final.termination is TerminationReason.INTERRUPTED
+    assert stopped.is_set()
+    assert _confirmations(fake) == []
+    assert retired == ["tu_write"]
+    assert len(observed) == 1
 
 
 async def test_replayed_pause_is_decided_through_the_card() -> None:
