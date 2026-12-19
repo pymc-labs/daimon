@@ -12,6 +12,7 @@ from daimon.core.agent_editing import AgentActor, AgentEditDeps, AgentEditError
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.authz import Subject, Surface
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, tenant_scoped_display_title
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.mux_backend import resource_scope
 from daimon.core.skills.attachments import delete_skill_unless_attached
 from daimon.core.skills.ingest import SkillBundle, bundle_from_files
@@ -126,6 +127,33 @@ async def test_a_catalog_skill_is_deleted_unless_a_self_hosted_agent_pins_it(
     assert gone.deleted and [a.name for a in gone.attachments.agents] == ["helper"]
     assert await w.stored() == []
     assert (await w.records.retrieve(w.scope, agent.ref)).spec.skills == ()
+
+
+async def test_a_detach_writes_an_agent_no_one_owns_as_the_operator(
+    db_session_factory: Factory,
+) -> None:
+    """A record `selfhosted init` or a convert made has no owner; the detach still reaches it."""
+    w = await world(db_session_factory)
+    owned = await w.agent(SkillRef(id=SKILL, version="1"))
+    operator = owned_scope(w.tenant, None)
+    seeded = await w.records.create(
+        operator,
+        AgentSpec(
+            name="seeded",
+            model=ModelRef(provider="selfhosted", id="gpt-6-luna"),
+            skills=(SkillRef(id=SKILL, version="1"),),
+        ),
+        key="seed",
+    )
+
+    async with db_session_factory() as session, session.begin():
+        gone = await delete_skill_unless_attached(
+            KEYLESS, session, skill_id=SKILL, detach=True, scope=w.scope, records=db_session_factory
+        )
+
+    assert gone.deleted and sorted(a.name for a in gone.attachments.agents) == ["helper", "seeded"]
+    for agent in (owned, seeded):
+        assert (await w.records.retrieve(operator, agent.ref)).spec.skills == (), agent.spec.name
 
 
 async def test_a_catalog_skill_nobody_pins_is_deleted_with_an_agents_own(

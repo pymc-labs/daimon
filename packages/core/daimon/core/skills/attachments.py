@@ -29,9 +29,9 @@ from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent, BetaManagedAgentsSkillParams
 from daimon.core.defaults.ma_index import list_agents_by_tenant, list_agents_referencing_skill
 from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_TENANT
+from daimon.core.defaults.owned import owned_scope
 from daimon.core.errors import UserFacingError
 from daimon.core.ma import delete_skill_and_versions, update_agent_with_version_retry
-from daimon.core.mux_backend import resource_scope
 from daimon.core.mux_compat import update_agent
 from daimon.core.skill_listing import reads_catalog
 from daimon.core.skills.selfhosted import is_selfhosted_agent
@@ -232,22 +232,27 @@ async def _detach_agents(
 
     Each agent is re-read before its update (`update_agent_with_version_retry`),
     and keeps its other skills at the versions it pins. A self-hosted agent's record
-    is written as the account that owns it.
+    is written as the account that owns it, or as the operator when no one does. Every
+    agent is checked before the first is changed.
     """
     # Skills are workspace-wide, so a detach crosses tenants by design: the
     # agents come from an org-wide reference read, not the caller's tenant.
     backend_scope = Scope.legacy_host_authorized(
         call_site="daimon.core.skills.attachments:_detach_agents"
     )
+    writes: list[tuple[AgentAttachment, Scope, async_sessionmaker[AsyncSession] | None]] = []
     for attachment in attachments.agents:
         held = records if is_selfhosted_agent(attachment.agent_id) else None
         scope = backend_scope
         if held is not None:
-            if attachment.tenant is None or attachment.owner is None:
+            if attachment.tenant is None:
                 raise UserFacingError(
-                    f"{attachment.name} has no owner, so the skill can't be removed from it here."
+                    f"{attachment.name} has no team, so the skill can't be removed from it here."
                 )
-            scope = resource_scope(tenant_id=attachment.tenant, account_id=attachment.owner)
+            owner = uuid.UUID(attachment.owner) if attachment.owner else None
+            scope = owned_scope(uuid.UUID(attachment.tenant), owner)
+        writes.append((attachment, scope, held))
+    for attachment, scope, held in writes:
 
         async def _apply(
             fresh: BetaManagedAgentsAgent,
