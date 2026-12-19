@@ -12,8 +12,8 @@ schema: expand
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0279_skill_version_created_at"
-down_revision: str | None = "0278_agent_chat_conversations"
+revision: str = "0282_skill_version_created_at"
+down_revision: str | None = "0281_agent_chat_conversations"
 branch_labels: str | None = None
 depends_on: str | None = None
 

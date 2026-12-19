@@ -17,8 +17,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0274_selfhosted_memory"
-down_revision: str | None = "0273_drop_helper_handoffs"
+revision: str = "0277_selfhosted_memory"
+down_revision: str | None = "0276_discord_signed_evidence"
 branch_labels: str | None = None
 depends_on: str | None = None
 
