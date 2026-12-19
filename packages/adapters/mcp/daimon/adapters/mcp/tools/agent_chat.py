@@ -937,6 +937,7 @@ async def _start_turn_impl(
             runtime,
             auth,
             ma_agent.metadata.get(MA_METADATA_KEY_NAME) or ma_agent.name,
+            str(ma_agent.id),
             message,
             recheck=recheck,
             personal_memory=personal_memory,
@@ -2172,13 +2173,14 @@ async def _start_chat(
     runtime: McpRuntime,
     auth: AuthIdentity,
     agent_name: str,
+    agent_id: str,
     message: str,
     *,
     recheck: Callable[[], Awaitable[None]] | None,
     personal_memory: bool,
     bundle_id: uuid.UUID | None,
 ) -> dict[str, str]:
-    """Open a conversation on the agent's provider, kept under the key's channel seal and
+    """Open a conversation on the key's own agent (not whatever record shares its name), kept under the key's channel seal and
     carrying the report bundle Daimon keeps for it, if any."""
     if recheck is not None:
         await recheck()
@@ -2187,6 +2189,7 @@ async def _start_chat(
         row = await _provider_chat.engine(runtime).start(
             chat_caller,
             agent_name=agent_name,
+            agent_id=agent_id,
             message=message,
             personal_memory=personal_memory,
             seal=await _bound_seal(runtime, auth),
@@ -2263,6 +2266,7 @@ async def _continue_chat(
             message=message,
             role=auth.role,
             role_ids=auth.verified_role_ids,
+            sender=_provider_chat.caller(auth),
         )
     except ConversationRefused as refused:
         raise ToolError(_REFUSED[refused.reason]) from None

@@ -4621,3 +4621,27 @@ async def test_a_hub_read_opens_another_members_provider_thread_as_a_claude_sess
     assert ("thread_s9" in listed) == seen, f"listed {listed}"
     with hub_session_access(subject, "continue"), pytest.raises(ToolError, match="not continued"):
         await hub._verify_account_owns_session(runtime, auth, "thread_s9")  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_a_chat_starts_as_the_keys_agent_and_a_continue_runs_as_its_sender(
+    db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime, auth, _ = await _chat_world(db_session_factory, monkeypatch)
+    admitted: list[dict[str, Any]] = []
+    fake_admit = chats.admit
+
+    async def spy(deps: Any, **kwargs: Any) -> Admission:
+        admitted.append(kwargs)
+        return await fake_admit(deps, **kwargs)
+
+    monkeypatch.setattr(chats, "admit", spy)
+    engine = runtime.agent_chats
+    assert engine is not None, "the world installs an engine"
+    handle = (await _start_turn_impl(runtime, auth, "hi"))["handle"]
+    await engine.wait()
+    assert admitted[-1]["own_agent_id"] == _MA_AGENT_ID, "the key's agent, not a record by name"
+    other = replace(auth, platform="discord", platform_user_id="bo")
+    await _continue_turn_impl(runtime, other, handle, "again")
+    await engine.wait()
+    assert (admitted[-1]["platform"], admitted[-1]["external_user_id"]) == ("discord", "bo")
+
