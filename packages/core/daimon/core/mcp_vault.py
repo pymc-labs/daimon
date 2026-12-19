@@ -963,6 +963,39 @@ def relay_binding_from_metadata(
     )
 
 
+async def _select_relay_read_slot(
+    client: AsyncAnthropic,
+    *,
+    vault_ids: Iterable[str],
+    account_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    relay_url: str,
+    scope: Scope,
+    receiver_vault_id: str | None,
+    receiver_urls: Sequence[str],
+) -> BetaManagedAgentsCredential | None:
+    mounted_ids = dict.fromkeys(vault_ids)
+    if receiver_vault_id is not None:
+        _require_door_scope(scope, account_id)
+        if receiver_vault_id not in mounted_ids:
+            return None
+        credentials = [
+            cred async for cred in list_credentials(client, receiver_vault_id, scope=scope)
+        ]
+        slots, _ = _ordinary_relay_slots(
+            credentials, agent_id=agent_id, receiver_urls=receiver_urls
+        )
+        return next((cred for url, cred in slots.items() if same_mcp_url(url, relay_url)), None)
+    if receiver_urls:
+        raise ValueError("receiver URLs require a receiver vault ID")
+    for vault_id in mounted_ids:
+        async for cred in list_credentials(client, vault_id, scope=scope):
+            held = _relay_slot_url(cred, agent_id)
+            if held is not None and same_mcp_url(held, relay_url):
+                return cred
+    return None
+
+
 async def mint_relay_read_token(
     client: AsyncAnthropic,
     *,
@@ -974,6 +1007,8 @@ async def mint_relay_read_token(
     now: dt.datetime,
     session_factory: async_sessionmaker[AsyncSession],
     scope: Scope,
+    receiver_vault_id: str | None = None,
+    receiver_urls: Sequence[str] = (),
 ) -> tuple[str, uuid.UUID] | None:
     """A short-lived twin of the relay credential a session mounts for ``relay_url``, and
     the twin's id. Use `relay_read_token`, which revokes the twin when the read ends.
@@ -985,15 +1020,16 @@ async def mint_relay_read_token(
     chat credential's: what the session's credential cannot reach, the twin cannot either.
     The twin is returned to the caller only: never stored in a vault, never logged.
     """
-    mounted: BetaManagedAgentsCredential | None = None
-    for vault_id in dict.fromkeys(vault_ids):
-        async for cred in list_credentials(client, vault_id, scope=scope):
-            held = _relay_slot_url(cred, agent_id)
-            if held is not None and same_mcp_url(held, relay_url):
-                mounted = cred
-                break
-        if mounted is not None:
-            break
+    mounted = await _select_relay_read_slot(
+        client,
+        vault_ids=vault_ids,
+        account_id=account_id,
+        agent_id=agent_id,
+        relay_url=relay_url,
+        scope=scope,
+        receiver_vault_id=receiver_vault_id,
+        receiver_urls=receiver_urls,
+    )
     if mounted is None:
         return None
     metadata = mounted.metadata or {}
@@ -1049,6 +1085,8 @@ async def relay_read_token(
     clock: Callable[[], dt.datetime],
     session_factory: async_sessionmaker[AsyncSession],
     scope: Scope,
+    receiver_vault_id: str | None = None,
+    receiver_urls: Sequence[str] = (),
 ) -> AsyncIterator[str | None]:
     """The credential for one read of a signed server's tool list through the relay
     (`mcp_tool_annotations`), revoked when the block ends, however it ends.
@@ -1070,6 +1108,8 @@ async def relay_read_token(
         now=clock(),
         session_factory=session_factory,
         scope=scope,
+        receiver_vault_id=receiver_vault_id,
+        receiver_urls=receiver_urls,
     )
     if minted is None:
         yield None
