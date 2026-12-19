@@ -5155,6 +5155,14 @@ def _audit_rows_for_tag(action, target, key, tag, reviewed):
                 yield report({"key": key, allowed: True}, U)
         if action == 112 and key == "type":
             yield report({"key": key, allowed: 12}, U)
+        if key == "type":
+            valid_types, invalid_types = _AUDIT_TYPE_VALUES[target]
+            for kind in valid_types:
+                verdict = U if action == 112 and kind != 11 else base
+                yield report({"key": key, allowed: kind}, verdict)
+                yield report({"key": key, wrong: kind}, U)
+            for kind in invalid_types:
+                yield report({"key": key, allowed: kind}, U)
         return
 
     if target == "overwrite":
@@ -5218,6 +5226,14 @@ def _audit_rows_for_tag(action, target, key, tag, reviewed):
             yield report(_change(key, 11, 99), U)
         if (action, key) == (111, "owner_id"):
             yield {**payload, "target_id": "14", "changes": [_change(key, "2", "3")]}, U
+            yield report(_change(key, 2, "3"), U)
+            yield report(_change(key, "2", 3), U)
+            for other, expected in (
+                (_change("archived", False, True), Y),
+                (_change("parent_id", "6", "7"), U),
+                (_change("type", 11, 12), U),
+            ):
+                yield {**payload, "changes": [_change(key, "2", "3"), other]}, expected
         return
 
     if tag == "M":
@@ -5368,6 +5384,23 @@ def _assert_sdk_audit_wire_shapes(fields):
                 }.get(rule)
                 if shape is not None:
                     assert field.shape == shape, (identity, field.location, field.shape)
+                    if rule == "nullable text":
+                        values = (("x", N), (None, N), (True, U))
+                    elif rule == "nullable timestamp":
+                        values = ((Z, N), (None, N), (1, U), ("bad", U))
+                    elif rule == "role mapping":
+                        values = (({"bot_id": "3"}, N), ("x", U))
+                    elif rule == "sticker text":
+                        values = (("x", N),)
+                    else:
+                        values = ((True, N),)
+                    payload, base = _AUDIT_CASES[action]
+                    for value, verdict in values:
+                        _assert_effect(
+                            AUDIT,
+                            {**payload, "changes": [{"key": key, side: value}]},
+                            base if verdict == N else verdict,
+                        )
                 if rule == "target type":
                     assert field.shape == (
                         "union",
