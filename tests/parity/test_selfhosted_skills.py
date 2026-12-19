@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import inspect
 import uuid
 from pathlib import Path
 
@@ -43,6 +44,7 @@ from daimon.core.skill_library_files import (
 from daimon.core.skill_sync.orchestrator import sync_agent_skills
 from daimon.core.skills.add import add_agent_skill
 from daimon.core.skills.ingest import SkillBundle, bundle_from_files
+from daimon.core.skills.pipeline import run_skill_sync
 from daimon.core.skills.selfhosted import add_selfhosted_skill, catalog_of
 from daimon.core.specs import SkillRepo
 from daimon.core.stores.domain import ChannelSkillRow
@@ -319,6 +321,8 @@ async def test_library_and_github_skills_load_and_are_listed_with_no_anthropic_k
 
 def test_every_library_import_names_the_catalog_sessions() -> None:
     """With no Anthropic key an import stores into the catalog, which needs the sessions."""
+    sessions = inspect.signature(run_skill_sync).parameters["sessions"]
+    assert sessions.default is inspect.Parameter.empty, "a caller cannot leave the sessions out"
     for path in PACKAGES.glob("*/**/*.py"):
         relative = path.relative_to(PACKAGES)
         if "tests" in relative.parts or relative.parts[0] == "alembic":

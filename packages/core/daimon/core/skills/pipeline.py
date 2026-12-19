@@ -31,7 +31,7 @@ async def run_skill_sync(
     token: str | None = None,
     max_tarball_bytes: int = 50 * 1024 * 1024,
     max_tarball_decompressed_bytes: int = 200 * 1024 * 1024,
-    sessions: async_sessionmaker[AsyncSession] | None = None,
+    sessions: async_sessionmaker[AsyncSession],
 ) -> list[ResourceOutcome]:
     """Fetch a GitHub repo, discover SKILL.md files, and sync them to MA.
 
@@ -60,7 +60,8 @@ async def run_skill_sync(
             max_tarball_decompressed_bytes: Decompressed size cap passed through to
                 ``fetch_repo``. Defaults to the safe 200 MiB constant.
             sessions: Database sessions; with no Anthropic key the skills go to the
-                team's catalog library through them (see ``sync_skills``).
+                team's catalog library through them (see ``sync_skills``). Always
+                passed, since an install can lose its key.
 
         Raises:
             DaimonError: If ``path`` escapes the repo root or does not exist.
