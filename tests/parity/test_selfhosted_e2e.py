@@ -25,7 +25,7 @@ from daimon.adapters.cli.run import chat as cli_chat
 from daimon.core import context_provider
 from daimon.core.agent_chat_turns import AgentChats, conversation_of, personless_caller
 from daimon.core.authz import Subject
-from daimon.core.channel_backend import channel_ref, current_backend
+from daimon.core.channel_backend import channel_ref, current_backend, set_channel_backend
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.context_provider import (
     ContextProviders,
@@ -43,8 +43,9 @@ from daimon.core.defaults.owned import owned_scope
 from daimon.core.handoff_context import TOO_LARGE_TO_CARRY
 from daimon.core.host_memory import HOST_MEMORY_TOOLS
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.mcp_oauth import discovery
 from daimon.core.media.files import WorkspaceFile, kept
-from daimon.core.scope import TenantScopeRef
+from daimon.core.scope import ChannelScopeRef, TenantScopeRef
 from daimon.core.selfhosted_models import refresh_catalog
 from daimon.core.specs import SkillRef as SeededSkill
 from daimon.core.stores import agent_chat_conversations as conversations
@@ -63,8 +64,9 @@ from daimon.core.turn.steering import Attached
 from daimon.core.turn.termination import TerminationReason, termination_reason
 from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_harness import relay, workspace_archive
-from mux.contracts.ids import SkillRef
-from mux.contracts.resources import AgentPatch, ToolSpec
+from mux.contracts.config import BackendConfig
+from mux.contracts.ids import ModelRef, SkillRef
+from mux.contracts.resources import AgentPatch, AgentSpec, MCPConnection, ToolSpec
 from mux.testing.fake_model_server import Usage, say
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
@@ -73,6 +75,7 @@ from .selfhosted_e2e import (
     CHANNEL,
     E2E,
     MARKUP,
+    MODEL,
     PERSON,
     PLATFORM,
     PROMPT,
@@ -667,3 +670,61 @@ async def test_an_agent_with_only_its_own_revision_replies_in_a_channel(e2e: E2E
 
     assert reply.outcome.state.error is None, reply.outcome.state.error
     assert "Hi" in reply.text
+
+
+def _loopback(url: str, **_: object) -> str:
+    return url
+
+
+@pytest.mark.parametrize(
+    ("model", "kind"),
+    [
+        (ModelRef(provider="selfhosted", id=MODEL), "sh_agent_"),
+        (ModelRef(provider="openai", id="gpt-5"), "dm_agent_"),
+    ],
+)
+async def test_another_daimon_agent_in_a_channel_pinned_to_a_self_hosted_model_replies_as_itself(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch, model: ModelRef, kind: str
+) -> None:
+    """Another of the team's own agents answering a pinned channel runs its own instructions,
+    skills, memory and tools on the pinned model, on the setup's harness."""
+    # Daimon's MCP server listens on loopback here; a deployment's is public HTTPS.
+    monkeypatch.setattr(discovery, "assert_public_https_url", _loopback)
+    scope = owned_scope(e2e.tenant_id, None)
+    scribe = await SelfHostedAgents(e2e.sessionmaker).create(
+        scope,
+        AgentSpec(
+            name="scribe",
+            model=model,
+            system="You are Scribe, who signs every answer.",
+            # As the defaults seed a record: Daimon's server listed, no tools of its own.
+            mcp_servers=(MCPConnection(name="daimon-mcp", url=str(e2e.deps.public_url)),),
+            skills=(SkillRef(id="marimo_notebooks"),),
+        ),
+        key="scribe",
+    )
+    assert scribe.ref.id.startswith(kind)
+    async with e2e.sessionmaker.begin() as db:
+        await scoped_config_write.set_fields(
+            db,
+            scope=ChannelScopeRef(tenant_id=e2e.tenant_id, channel_id=CHANNEL),
+            tenant_id=e2e.tenant_id,
+            agent_name="scribe",
+        )
+        await set_channel_backend(
+            db,
+            channel_ref(e2e.tenant_id, PLATFORM, CHANNEL),
+            BackendConfig(backend="selfhosted", profile="selfhosted.loop", model=MODEL),
+        )
+    e2e.pi.script(replying("Hi"))
+    e2e.gateway.script([say("Hi")])
+
+    reply = await e2e.reply("Hello")
+
+    assert reply.outcome.state.error is None, reply.outcome.state.error
+    assert "Hi" in reply.text
+    start = e2e.pi.records("start")[-1]
+    assert "You are Scribe, who signs every answer." in start["system"]
+    assert skills_seen(e2e)[-1] >= {"marimo_notebooks"}
+    offered = {tool["name"] for tool in json.loads(start["bridge"])["tools"]}
+    assert {"bash", "daimon-mcp__memory_view"} <= offered, offered

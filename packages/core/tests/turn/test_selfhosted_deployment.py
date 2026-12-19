@@ -33,6 +33,7 @@ def facts(**turn):
             shared_owner=None,
             agent=SimpleNamespace(id="sh_agent_test"),
             environment=SimpleNamespace(id="sh_env_test"),
+            selfhosted_harness_id="sh_agent_test",
         ),
         scope=SCOPE,
         platform="slack",
@@ -72,14 +73,31 @@ def test_a_turn_without_its_own_offered_model_refuses_before_io(case):
         build_selfhosted_runtime(request)
 
 
-@pytest.mark.parametrize("agent", ["sh_agent_other", "dm_agent_other"])
-def test_a_channel_pin_refuses_another_record_agent_in_words(agent):
-    """Only the harness's own agent runs on a channel's pin; another record is refused."""
+@pytest.mark.parametrize("agent", ["sh_agent_other", "dm_agent_other", "agent_claude"])
+def test_a_channel_pin_serves_every_other_agents_own_spec(reached, agent):
+    """Any agent but the harness's runs its own source on a channel's pin, in any environment."""
     request = facts()
     request.admission.agent = SimpleNamespace(id=agent)
-    with pytest.raises(AdmissionDenied) as denied:
+    request.admission.environment = SimpleNamespace(id="sh_env_other")
+    request.target_spec = object()
+    with pytest.raises(reached):
         build_selfhosted_runtime(request)
-    assert (denied.value.cause, denied.value.provider) == ("selfhosted_pin_agent", "selfhosted")
+
+
+def test_a_channel_pin_on_another_agent_needs_its_spec():
+    request = facts()
+    request.admission.agent = SimpleNamespace(id="sh_agent_other")
+    with pytest.raises(AdmissionDenied, match="backend_unsupported"):
+        build_selfhosted_runtime(request)
+
+
+def test_a_channel_turn_runs_only_the_setups_harness_agent():
+    """The setup changed under the turn: its harness agent is another one now."""
+    request = facts()
+    request.admission.selfhosted_harness_id = "sh_agent_old"
+    request.admission.agent = SimpleNamespace(id="sh_agent_old")
+    with pytest.raises(ScopeViolation):
+        build_selfhosted_runtime(request)
 
 
 def test_a_channel_turn_runs_only_the_setups_environment():

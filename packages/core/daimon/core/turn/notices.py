@@ -308,10 +308,6 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
         "{agent} is one of Daimon's own agents, which Claude can't run.",
         "Ask {who} to switch {agent_mid} to another provider, or to clear any Claude pin here.",
     ),
-    "selfhosted_pin_agent": _Copy(
-        "{agent} can't answer on this channel's self-hosted model.",
-        'Ask {who} to say "clear this channel\'s pin", so {agent_mid} answers on its own provider.',
-    ),
     # The provider no longer holds this thread's conversation or files (idle too long).
     "session_lost": _Copy(
         "This conversation can't be continued.",

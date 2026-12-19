@@ -8,5 +8,5 @@
   model pick counts before its first reply. One Anthropic refuses ends once and
   tells the person. An agent whose environment `daimon selfhosted init` made
   replies too.
-  Another of Daimon's own agents in a channel pinned to a self-hosted model is
-  refused, with a note to clear the pin, instead of failing.
+  Another of Daimon's own agents in a channel pinned to a self-hosted model
+  answers there too, with its own instructions, skills, memory and tools.

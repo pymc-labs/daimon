@@ -126,13 +126,6 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
                 _NO_ANSWER,
                 "Switch it to another provider." if admin else ask,
             )
-        case "selfhosted_pin_agent":
-            return _refusal(
-                f"{who} can't answer on this chat's self-hosted model.",
-                _NO_ANSWER,
-                "Switch back to Claude." if admin else ask,
-                way_back,
-            )
         case "session_lost" | "model_unavailable":
             return _shared(err)
         case None:

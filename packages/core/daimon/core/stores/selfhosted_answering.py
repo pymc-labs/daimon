@@ -3,7 +3,7 @@
 A self-hosted reply runs on the setup's harness record, so a conversation's binding
 names that record's agent. The agent answering is the one the binding's configuration
 revision was made for (an agent's own backend or a conversation's model choice, as
-admission reads it), else the setup's own agent, the only one a channel's pin runs.
+admission reads it), else the setup's own agent: a channel pin's revision names no other.
 """
 
 from __future__ import annotations

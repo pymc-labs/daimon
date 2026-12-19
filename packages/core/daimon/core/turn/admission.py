@@ -563,6 +563,9 @@ class Admission:
         default=None, compare=False, repr=False
     )
     backend_footer_profile: str | None = field(default=None, compare=False, repr=False)
+    # The team's self-hosted harness agent, read with a channel's self-hosted pin: every
+    # other agent behind the pin runs its own source there (`serves_source`).
+    selfhosted_harness_id: str | None = field(default=None, compare=False, repr=False)
     # M03: this conversation moved to the agent's switched model provider on this
     # message ("moved"), or is shared and stays on its own ("stays", with the
     # agent's selection for new conversations).
@@ -1642,6 +1645,7 @@ async def _admit_gates(
             cause="anthropic_unconfigured",
             provider=MANAGED_AGENTS.provider,
         )
+    selfhosted_harness_id: str | None = None
     if daimon_record:
         from daimon.core.turn.selfhosted_records import resolve_records
 
@@ -1679,6 +1683,12 @@ async def _admit_gates(
                     provider=MANAGED_AGENTS.provider,
                 ) from miss
         agent_id, env_id = agent.id, environment.id
+        if selfhosted:
+            from daimon.core.stores import selfhosted_catalog
+
+            async with deps.sessionmaker() as setup_session:
+                setup = await selfhosted_catalog.get_setup(setup_session, tenant_id=tenant_id)
+            selfhosted_harness_id = None if setup is None else setup.agent_id
         if (observation := current_outcome.get()) is not None:
             observation.agent_id = agent.id
     else:
@@ -2357,6 +2367,7 @@ async def _admit_gates(
         backend_agent_revision=backend_agent_revision,
         backend_thread_id=backend_thread_id,
         backend_footer_profile=backend_footer_profile,
+        selfhosted_harness_id=selfhosted_harness_id,
         backend_follow=backend_follow,
         backend_ever_shared=backend_ever_shared,
         backend=backend,

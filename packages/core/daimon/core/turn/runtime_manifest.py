@@ -333,15 +333,13 @@ def fixed_plan_origin_allowed(origin: str | None) -> bool:
 
 def serves_source(admission: Admission) -> bool:
     """Whether the turn runs its agent's source: the agent's own backend choice, or a
-    channel's self-hosted pin answered by a Claude agent, which has no harness record."""
-    from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
-
+    channel's self-hosted pin answered by any agent but the team's harness agent."""
     revision = admission.backend_revision
     return admission.backend_revision_origin == "agent" or (
         admission.backend_revision_origin == "channel"
         and revision is not None
         and revision.backend == LOOP.provider
-        and not admission.agent.id.startswith(DAIMON_ID_PREFIXES)
+        and admission.agent.id != admission.selfhosted_harness_id
     )
 
 
@@ -2079,11 +2077,12 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
                         raise AgentBackendRefused("revision_busy")
     timeout = remaining_s(request.deadline, now=request.now(), refuse_expired=True)
     owned = request.admission.agent.id.startswith("dm_agent_")
-    # A self-hosted record on its own loop runs its admitted version as it is, as a
-    # channel's pin runs it: nothing is translated, so there is nothing to prove.
+    # A Daimon record on the self-hosted loop with no setting of its own (born there, or
+    # behind a channel's pin) runs its admitted version on the loop's model, its skills
+    # loading from its own pins: nothing is translated, so there is nothing to prove.
     runs_itself = (
         setting is None
-        and request.admission.agent.id.startswith("sh_agent_")
+        and request.admission.agent.id.startswith(("sh_agent_", "dm_agent_"))
         and revision.backend == LOOP.provider
     )
     source = await asyncio.wait_for(

@@ -281,9 +281,14 @@ async def composed(request, db_committing_engine, db_clean, monkeypatch, pinned_
         )
         request = ProviderPreparationRequest(
             deps,
-            # The channel's self-hosted pin answers with the record `test`, as admission
-            # names it: by the record's own id.
-            replace(admission(), backend_revision=REVISION, agent=ma_agent(id="sh_agent_test")),
+            # The channel's self-hosted pin answers with the setup's record `test`, as
+            # admission names it: by the record's own id.
+            replace(
+                admission(),
+                backend_revision=REVISION,
+                agent=ma_agent(id="sh_agent_test"),
+                selfhosted_harness_id="sh_agent_test",
+            ),
             SCOPE,
             TENANT,
             "slack",

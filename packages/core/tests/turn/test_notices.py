@@ -351,13 +351,6 @@ def test_dm_refusal_keeps_the_pinned_agent_separate_from_the_bot_name() -> None:
             "Ask an admin to switch churn-explorer to another provider, or to clear any Claude"
             " pin here.",
         ),
-        (
-            "selfhosted_pin_agent",
-            "selfhosted",
-            "churn-explorer can't answer on this channel's self-hosted model.",
-            'Ask an admin to say "clear this channel\'s pin", so churn-explorer answers on its own'
-            " provider.",
-        ),
     ],
 )
 def test_a_provider_refusal_names_its_real_cause_and_the_chat_fix(cause, provider, title, fix):
