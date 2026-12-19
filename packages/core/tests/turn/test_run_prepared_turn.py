@@ -4394,6 +4394,17 @@ async def binding_clock(
         ),
         pytest.param("superseded-client-hold", True, True, False, id="superseded-client-hold"),
         pytest.param("stop", True, True, False, id="stop"),
+        *[
+            pytest.param(kind, True, True, False, id=kind)
+            for kind in (
+                "stop-during-quiet-status",
+                "stop-during-commit",
+                "stop-clear-failed",
+                "stop-clear-overlap",
+                "superseded-stop-original",
+                "superseded-stop-replacement",
+            )
+        ],
         pytest.param("ordinary-stop", True, True, False, id="ordinary-stop"),
     ],
 )
@@ -4418,6 +4429,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
     from daimon.core.stores.mux_state import PostgresStateStore
     from daimon.core.stores.thread_sessions import create_thread_session, mark_dead, record_snapshot
     from daimon.core.stores.turn_origins import create_origin, get_active_origin
+    from daimon.core.turn import driver
     from daimon.core.turn import persistence as persistence_module
     from daimon.core.turn_hold import TurnHold
     from daimon.core.turn_origin import current_execution_origin_id, turn_origin
@@ -4425,8 +4437,21 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
     from mux.state.lease import Lease, Slot, StaleFence
     from mux.testing.drivers.anthropic.ma_models import ma_session
     from sqlalchemy import Update, update
+    from sqlalchemy.ext.asyncio import AsyncSessionTransaction
 
     committing_sessionmaker = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    create_task = asyncio.create_task
+    stop_tasks: list[asyncio.Task[Any]] = []
+
+    def track_task(coro, *, name=None, **options):
+        task = create_task(coro, name=name, **options)
+        if name is not None and (
+            name.startswith("turn.read_binding_stop") or name == "turn.cancel_mirror"
+        ):
+            stop_tasks.append(task)
+        return task
+
+    monkeypatch.setattr(asyncio, "create_task", track_task)
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     grant = "initial-grant"
@@ -4514,10 +4539,21 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         asyncio.Event(),
         asyncio.Event(),
     )
-    stopping = kind.startswith("stop") or kind == "ordinary-stop"
+    replacement_stop = kind.startswith("superseded-stop")
+    stopping = kind.startswith("stop") or kind == "ordinary-stop" or replacement_stop
+    quiet_stop = kind == "stop-during-quiet-status"
+    commit_stop = kind == "stop-during-commit"
+    overlap = kind == "stop-clear-overlap"
+    release_status = asyncio.Event()
     superseded = kind.startswith("superseded")
     shared_owner = kind == "superseded-shared-owner"
-    revocations = interrupts = 0
+    interrupts = 0
+    replacement_cancel: asyncio.Event | None = None
+
+    def recover_with_control(control: asyncio.Event) -> RecordingLifecycle:
+        nonlocal replacement_cancel
+        replacement_cancel = control
+        return _recovery_lifecycle(control)
 
     async def publish_replacement() -> None:
         async with committing_sessionmaker.begin() as db:
@@ -4916,9 +4952,14 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             if kind == "stream-404-adopted":
                 await publish_replacement()
         if stopping and path.endswith("/events/stream") and not consume_started.is_set():
+            if quiet_stop:
+                return sse_response([])
             return httpx.Response(
                 200, headers={"content-type": "text/event-stream"}, stream=OpenStream()
             )
+        if quiet_stop and attempts and request.method == "GET" and path.endswith(f"/{session_id}"):
+            consume_started.set()
+            await release_status.wait()
         if request.method == "POST" and path.endswith("/events"):
             [first, *_] = json.loads(request.content)["events"]
             if first["type"] == "user.interrupt":
@@ -4968,15 +5009,28 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
     clear_hangs = kind.endswith("-hangs")
     clear_started = asyncio.Event()
     clear_cancelled = asyncio.Event()
-    if clear_hangs:
+    expire_early = asyncio.Event()
+    early_database_task: asyncio.Task[Any] | None = None
+    if clear_hangs or overlap:
         wait = asyncio.wait
 
         async def expire_cleanup(tasks, **kwargs):
-            if any(task.get_name() == "turn.read_binding_clear" for task in tasks):
-                assert kwargs["timeout"] == run_module.CLEANUP_BUDGET_S / 3
-                await clear_started.wait()
-                return set(), tasks
-            return await wait(tasks, **kwargs)
+            nonlocal early_database_task
+            current = asyncio.current_task()
+            early = (
+                overlap and current is not None and current.get_name() == "turn.read_binding_stop"
+            )
+            if not (early or clear_hangs) or not any(
+                task.get_name() == "turn.read_binding_clear" for task in tasks
+            ):
+                return await wait(tasks, **kwargs)
+            assert kwargs["timeout"] == run_module.CLEANUP_BUDGET_S / 3
+            if early:
+                (early_database_task,) = tasks
+            await clear_started.wait()
+            if early:
+                await expire_early.wait()
+            return set(), tasks
 
         monkeypatch.setattr(asyncio, "wait", expire_cleanup)
     cancelled_before_send = kind == "pre-cancelled" or cancelled_during_binding
@@ -5005,9 +5059,40 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
     original_bind = run_module.bind_origin_session
     binding_session: AsyncSession | None = None
     binding_clears: list[tuple[str, str, int]] = []
+    commit_entered, commit_allowed = asyncio.Event(), asyncio.Event()
+    if commit_stop:
+        exit_transaction = AsyncSessionTransaction.__aexit__
+        pump = driver._pump
+
+        async def hold_binding_commit(transaction, *exc_info):
+            if transaction.session is binding_session:
+                commit_entered.set()
+                await commit_allowed.wait()
+            return await exit_transaction(transaction, *exc_info)
+
+        async def check_pump(**kwargs):
+            assert [task.get_name() for task in stop_tasks] == ["turn.read_binding_stop"]
+            return await pump(**kwargs)
+
+        monkeypatch.setattr(AsyncSessionTransaction, "__aexit__", hold_binding_commit)
+        monkeypatch.setattr(driver, "_pump", check_pump)
+
+    cleanup_log = structlog.testing.CapturingLogger()
+    if stopping:
+        monkeypatch.setattr(run_module, "log", cleanup_log)
+
+    async def hold_clear(*, delay_unwind: bool) -> None:
+        clear_started.set()
+        try:
+            await finish.wait()
+        except asyncio.CancelledError:
+            clear_cancelled.set()
+            if delay_unwind:
+                await finish.wait()
+            raise
 
     async def bind(db: AsyncSession, **kwargs: Any) -> tuple[str, str, int] | None:
-        nonlocal binding_session, revocations, executing
+        nonlocal binding_session, executing
         clearing = kwargs["chat_session_id"] is None
         if not clearing:
             executing = asyncio.current_task()
@@ -5015,25 +5100,24 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             cleaning.set()
             await finish.wait()
         if clearing and (expected := kwargs.get("expected_binding")) is not None:
-            if stopping:
-                revocations += 1
             if cancelled_during_binding:
                 assert db is binding_session, "Stop clears in the binding transaction"
-                binding_clears.append(expected)
+            binding_clears.append(expected)
+            if kind == "stop-clear-failed" and len(binding_clears) == 1:
+                raise TimeoutError("database deadline")
+            if overlap and asyncio.current_task() is early_database_task:
+                await hold_clear(delay_unwind=True)
         stamped = await original_bind(db, **kwargs)
         if clearing:
             if kind in ("final-clear-failed", "cancel-during-binding-timeout"):
                 raise TimeoutError("database deadline")
             if clear_hangs:
-                try:
-                    clear_started.set()
-                    await finish.wait()
-                except asyncio.CancelledError:
-                    clear_cancelled.set()
-                    raise
+                await hold_clear(delay_unwind=False)
         if cancelled_during_binding and not clearing:
             binding_session = db
             cancel.set()
+        if commit_stop and stamped is not None:
+            binding_session = db
         return stamped
 
     monkeypatch.setattr(run_module, "bind_origin_session", bind)
@@ -5116,7 +5200,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             lifecycle=lifecycle,
             cancel=cancel,
             reseed_user_message=_reseed,
-            recovery_lifecycle=_recovery_lifecycle,
+            recovery_lifecycle=recover_with_control,
             attended=caller_attended,
             # Continuation reasons decide the grant; their rendering context stays chat.
             direct_mention_message_id=(
@@ -5237,32 +5321,93 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                 await asyncio.gather(task, return_exceptions=True)
         elif stopping:
             task = asyncio.create_task(invocation)
-            interrupt = asyncio.create_task(interrupt_started.wait())
+            ordinary_stop = kind == "ordinary-stop"
             try:
                 async with asyncio.timeout(3):
-                    await consume_started.wait()
-                    cancel.set()
-                    await asyncio.wait({task, interrupt}, return_when=asyncio.FIRST_COMPLETED)
-                    assert interrupt_started.is_set(), "the executing turn sends Stop"
-                    bound = await read_origin()
-                    assert bound is not None and not task.done(), (
-                        "the provider interrupt is blocked"
-                    )
-                    assert (bound.chat_session_id, bound.lease_fence) == (
-                        grant,
-                        None if kind == "ordinary-stop" else 1,
-                    ), "Stop holds the execution binding until the provider returns"
-                    assert revocations == 0
-                    release_interrupt.set()
+                    if commit_stop:
+                        await commit_entered.wait()
+                        cancel.set()
+                        assert not stop_tasks, "binding has yet to commit"
+                        commit_allowed.set()
+                    else:
+                        await consume_started.wait()
+                        if kind == "superseded-stop-replacement":
+                            assert replacement_cancel is not None
+                            replacement_cancel.set()
+                        else:
+                            cancel.set()
+                        if quiet_stop:
+                            # The Stop watcher becomes runnable before this callback.
+                            scheduled = asyncio.get_running_loop().create_future()
+                            asyncio.get_running_loop().call_soon(scheduled.set_result, None)
+                            await scheduled
+                            assert not interrupt_started.is_set(), "the status read is still held"
+                        else:
+                            await interrupt_started.wait()
+                        if not ordinary_stop and not overlap:
+                            for pending in tuple(run_module._PENDING_FINALIZERS):
+                                if (
+                                    isinstance(pending, asyncio.Task)
+                                    and pending.get_name() == "turn.read_binding_stop"
+                                ):
+                                    await asyncio.shield(pending)
+                        bound = await read_origin()
+                        assert bound is not None and not task.done()
+                        if ordinary_stop:
+                            assert (bound.chat_session_id, bound.lease_fence) == (grant, None)
+                            assert not binding_clears
+                        elif kind == "stop-clear-failed" or overlap:
+                            assert (bound.chat_session_id, bound.lease_fence) == (grant, 1)
+                        else:
+                            assert (
+                                bound.chat_session_id,
+                                bound.lease_holder,
+                                bound.lease_fence,
+                            ) == (None, None, None), (
+                                "Stop clears the binding before the provider returns"
+                            )
+                        if quiet_stop:
+                            release_status.set()
+                            await interrupt_started.wait()
+                        if overlap:
+                            await clear_started.wait()
+                            expire_early.set()
+                            await clear_cancelled.wait()
+                        assert len(binding_clears) == (0 if ordinary_stop else 1)
+                        release_interrupt.set()
                     outcome = await task
                     assert outcome.termination is TerminationReason.INTERRUPTED
-                    assert interrupts == 1, "Stop attempts one provider interrupt"
+                    assert interrupts == (0 if commit_stop else 1)
+                    if overlap:
+                        assert early_database_task is not None and not early_database_task.done()
+                        cleared = await read_origin()
+                        assert cleared is not None and cleared.lease_fence is None
             finally:
+                commit_allowed.set()
+                release_status.set()
                 release_interrupt.set()
+                expire_early.set()
+                finish.set()
                 if not task.done():
                     task.cancel()
-                interrupt.cancel()
-                await asyncio.gather(task, interrupt, return_exceptions=True)
+                await asyncio.gather(task, return_exceptions=True)
+            names = [task.get_name() for task in stop_tasks]
+            if commit_stop:
+                assert not sent_batches, "Stop during setup sends no input"
+                assert names == ["turn.read_binding_stop"]
+            elif not ordinary_stop:
+                expected = ["turn.read_binding_stop_watch", "turn.read_binding_stop"]
+                assert names == (
+                    ["turn.cancel_mirror", *expected] if replacement_stop else expected
+                )
+            if replacement_stop:
+                assert replacement_lease is not None
+                expected_binding = (
+                    "recovery-grant",
+                    replacement_lease.holder,
+                    replacement_lease.fence,
+                )
+                assert binding_clears == [expected_binding, expected_binding]
         else:
             with structlog.testing.capture_logs() as logs:
                 async with asyncio.timeout(5 if clear_hangs else None):
@@ -5297,6 +5442,31 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         ) == ((grant, released.lease_holder, 1, 7) if failed_clear else (None, None, None, 7))
         if failed_clear:
             assert released.lease_holder is not None
+        if stopping:
+            assert len(binding_clears) == (0 if kind == "ordinary-stop" else 2)
+            async with committing_sessionmaker() as db:
+                leases = await db.scalars(select(ThreadLease.active).filter_by(tenant_id=tenant.id))
+                assert list(leases) == [None], "the acquired lease is released"
+    await asyncio.gather(*tuple(run_module._PENDING_FINALIZERS), return_exceptions=True)
+    if stopping:
+        logged = {call.args[0] for call in cleanup_log.calls}
+        if overlap:
+            assert {"turn.read_binding_cleanup_timed_out", "turn.finalize_cancelled"} <= logged
+        else:
+            assert "turn.finalize_cancelled" not in logged
+        if kind == "stop-clear-failed":
+            assert any(
+                call.args == ("turn.finalize_failed",) and call.kwargs["error"] == "TimeoutError"
+                for call in cleanup_log.calls
+            )
+    assert all(task.done() for task in stop_tasks), "the watcher and replacement mirror retire"
+    if (
+        kind in ("ordinary-stop", "failed-evidence-check", "nested-no-evidence")
+        or cancelled_during_binding
+    ):
+        assert not stop_tasks, "execution without a committed stamp starts no Stop work"
+    if cancel_during_cleanup:
+        assert all(task.get_name() != "turn.read_binding_stop" for task in stop_tasks)
     if controlled_binding or evidence_failure or no_grant:
         async with committing_sessionmaker() as db:
             mapping = await get_thread_session_by_id(db, id=row.id)
@@ -5359,14 +5529,16 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             mapping = await get_thread_session_by_id(db, id=row.id)
         assert mapping is not None and mapping.status == "live", "Stop keeps the mapping live"
     elif (
-        not (cancelled_before_send or cancel_during_cleanup or expires_while_binding)
+        not (cancelled_before_send or cancel_during_cleanup or expires_while_binding or commit_stop)
         and kind != "renewal-failed"
     ):
         assert observed == [initial]
     else:
         assert observed == []
     assert seen == (
-        [] if cancelled_before_send or recovery_case or expires_while_binding else [origin.id]
+        []
+        if cancelled_before_send or recovery_case or expires_while_binding or commit_stop
+        else [origin.id]
     )
 
 

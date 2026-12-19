@@ -125,6 +125,7 @@ from daimon.core.turn.termination import (
     stop_termination_reason,
     termination_reason,
 )
+from daimon.core.turn_origin import ExecutionFlags, current_execution_flags
 from daimon.core.usage_billing import ObservationBilled
 from daimon.core.usage_recording import web_search_call
 from mux.contracts.events import Event
@@ -141,6 +142,12 @@ log = structlog.get_logger(__name__)
 # user's message is handed to the provider, so the caller knows whether a failed
 # turn ever sent it (and may put back what it would have carried).
 SEND_ATTEMPTED: ContextVar[list[bool] | None] = ContextVar("turn_send_attempted", default=None)
+
+# Nested executions can inherit this value while sharing the same restrictions.
+# Only the execution with this exact flags object owns the binding.
+READ_BINDING_OWNER: ContextVar[ExecutionFlags | None] = ContextVar(
+    "turn_read_binding_owner", default=None
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -322,13 +329,17 @@ async def _refuse_blocked(
     message: str,
     interrupt_unattended: bool = False,
 ) -> None:
-    """Leave unattended calls paused on abort; attended cleanup sends denials.
+    """Leave calls paused on abort for unattended or read-bound executions.
 
     Attendance is independent of gate capability. The normal Stop handler
     interrupts, or cleanup interrupts here on outside cancellation or failure.
     A denial resumes execution too, even on runtimes without session reads.
+    A stamped execution keeps this posture after its binding is cleared.
+    Other attended executions send cleanup denials.
     """
-    if unattended_execution.get():
+    if unattended_execution.get() or (
+        (owner := READ_BINDING_OWNER.get()) is not None and owner is current_execution_flags.get()
+    ):
         # A denial resumes execution too. Once cancellation or a gate failure
         # ends the decision boundary, leave calls paused and only interrupt.
         if interrupt_unattended:
@@ -356,18 +367,17 @@ async def _decide_or_refuse_on_cancel(
 
     The one place blocked calls are decided, for the live stream and the
     replay/eventless path alike. A cancel — before the decision, or landing
-    in the same tick as it — leaves unattended calls paused (or refuses attended
-    calls) and raises `_InterruptInConsume` for the normal interrupt path:
-    a stop request never
-    lets an `allow` out.
+    in the same tick as it — leaves unattended or read-bound calls paused
+    and refuses other calls. It raises `_InterruptInConsume` for the normal
+    interrupt path without sending an `allow`.
 
     This function owns the decide task and its cancel waiter. Whatever ends
     the wait — a decision, a cancel, or this coroutine itself being cancelled
     by the turn ceiling or a caller — cleanup cancels and joins both, so
     a card hook never outlives the turn; the hooks retire their cards on that
-    cancellation. An outside cancellation also cleans up pending ids: unattended
-    calls stay paused and the session is interrupted; attended calls are refused.
-    Cleanup is shielded before cancellation propagates.
+    cancellation. On outside cancellation, cleanup interrupts unattended or
+    read-bound executions and leaves their calls paused. It refuses pending calls
+    for other executions. Cleanup is shielded before cancellation propagates.
     """
     answered: dict[str, ToolConfirmationResult] = {}
     decide_task = asyncio.create_task(
@@ -2249,9 +2259,9 @@ async def _consume_with_reconnect(
                             # decider's own answer for PolicyApproval (built
                             # in approvals, decision 6 -- driver.py only
                             # sends). A decider may wait on a person, so the
-                            # wait races the cancel signal; a cancel refuses
-                            # every pending call before the interrupt, so the
-                            # session is not left paused on them.
+                            # wait races the cancel signal. Stop leaves calls
+                            # paused for unattended or read-bound executions
+                            # and refuses pending calls for other executions.
                             decisions = await _decide_or_refuse_on_cancel(
                                 tool_confirmation,
                                 state_cell[0],
