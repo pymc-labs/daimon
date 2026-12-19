@@ -1343,3 +1343,118 @@ async def test_mention_check_at_creation_and_binding(
             None,
             7,
         )
+
+
+async def _read_execution_origin(db, fixture, lock="none"):
+    return await turn_origins.read_execution_origin(
+        db,
+        tenant_id=fixture.target.tenant_id,
+        account_id=fixture.target.account_id,
+        grant=fixture.grant,
+        lock=lock,
+    )
+
+
+@pytest.mark.parametrize("lock", ["none", "share", "update"])
+async def test_execution_origin_counts_duplicates_before_eligibility(origin_binding, lock) -> None:
+    fixture = origin_binding
+    async with fixture.clock.sessions.begin() as db:
+        await db.execute(
+            update(TurnOrigin)
+            .where(TurnOrigin.id == fixture.target.id)
+            .values(
+                chat_session_id=fixture.grant,
+                direct_mention_message_id=None,
+                attended=False,
+            )
+        )
+        assert await _read_execution_origin(db, fixture, lock) == "invalid"
+        await db.execute(
+            update(TurnOrigin)
+            .where(TurnOrigin.id == fixture.target.id)
+            .values(
+                expires_at=fixture.clock.now(),
+            )
+        )
+        found = await _read_execution_origin(db, fixture, lock)
+        assert isinstance(found, TurnOriginRow) and found.id == fixture.predecessor.id
+        await db.execute(
+            update(TurnOrigin)
+            .where(TurnOrigin.id == fixture.predecessor.id)
+            .values(
+                chat_session_id=None,
+            )
+        )
+        assert await _read_execution_origin(db, fixture, lock) == "expired"
+        await db.execute(update(TurnOrigin).values(chat_session_id=None))
+        assert await _read_execution_origin(db, fixture, lock) == "missing"
+        with pytest.raises(ValueError):
+            await _read_execution_origin(db, fixture, "unknown")
+
+
+@pytest.mark.parametrize("order", ["reader-first", "writer-commit", "writer-rollback"])
+async def test_execution_grant_serializes_displacement(origin_binding, order) -> None:
+    from daimon.core.session_fence_retry import FenceUnavailable
+
+    fixture = origin_binding
+    sessions = fixture.clock.sessions
+    async with asyncio.TaskGroup() as group, sessions() as reader, sessions.begin() as writer:
+        if order == "reader-first":
+            await turn_origins.lock_origin_grant(reader, grant=fixture.grant)
+            blocker = await reader.scalar(select(func.pg_backend_pid()))
+            waiter = await writer.scalar(select(func.pg_backend_pid()))
+            bind = group.create_task(fixture.bind(writer))
+            try:
+                await wait_for_origin_lock(sessions, blocker=blocker, waiter=waiter)
+                found = await _read_execution_origin(reader, fixture, "share")
+                assert isinstance(found, TurnOriginRow) and found.id == fixture.predecessor.id
+            finally:
+                await reader.rollback()
+            assert await bind == fixture.stamp
+        else:
+            assert await fixture.bind(writer) == fixture.stamp
+            with pytest.raises(FenceUnavailable):
+                await turn_origins.lock_origin_grant(reader, grant=fixture.grant)
+            await reader.rollback()
+            if order == "writer-rollback":
+                await writer.rollback()
+
+    async with sessions.begin() as db:
+        await turn_origins.lock_origin_grant(db, grant=fixture.grant)
+        found = await _read_execution_origin(db, fixture, "update")
+        expected = fixture.predecessor.id if order == "writer-rollback" else fixture.target.id
+        assert isinstance(found, TurnOriginRow) and found.id == expected
+
+
+@pytest.mark.parametrize("withdraw_mention", [True, False])
+async def test_execution_origin_refreshes_after_cached_read(
+    origin_binding, withdraw_mention
+) -> None:
+    fixture = origin_binding
+    async with fixture.clock.sessions() as reader:
+        cached = await reader.get(TurnOrigin, fixture.predecessor.id)
+        assert cached is not None and cached.direct_mention_message_id == "message-2"
+        async with fixture.clock.sessions.begin() as writer:
+            await writer.execute(
+                update(TurnOrigin)
+                .where(TurnOrigin.id == cached.id)
+                .values(
+                    **(
+                        {"direct_mention_message_id": None}
+                        if withdraw_mention
+                        else {
+                            "chat_session_id": None,
+                            "lease_holder": None,
+                            "lease_fence": None,
+                        }
+                    )
+                )
+            )
+        found = await _read_execution_origin(reader, fixture, "share")
+        if withdraw_mention:
+            assert isinstance(found, TurnOriginRow)
+            assert (
+                found.direct_mention_message_id is None and found.platform_message_id == "message-2"
+            )
+        else:
+            assert found == "missing"

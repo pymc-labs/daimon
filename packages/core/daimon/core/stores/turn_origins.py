@@ -5,12 +5,15 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable
 from datetime import datetime
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from daimon.core._models import TurnOrigin
+from daimon.core.session_fence_retry import try_fence
+from daimon.core.stores import read_persisted_columns
 from daimon.core.stores.domain import Role, TurnOriginRow
 from daimon.core.stores.mux_state import require_lease
 from mux.state.lease import Lease
+from pydantic import ValidationError
 from sqlalchemy import CursorResult, and_, case, delete, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -155,6 +158,60 @@ async def get_session_origin(
         )
     )
     return TurnOriginRow.model_validate(rows[0]) if len(rows) == 1 else None
+
+
+async def lock_origin_grant(session: AsyncSession, *, grant: str) -> None:
+    await try_fence(
+        session,
+        f"turn-origin-session:{grant}",
+        shared=True,
+        schema_scoped=False,
+        timeout_s=20.0,
+    )
+
+
+async def read_execution_origin(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    grant: str,
+    lock: Literal["none", "share", "update"],
+) -> TurnOriginRow | Literal["missing", "expired", "invalid"]:
+    if lock not in ("none", "share", "update"):
+        raise ValueError("invalid origin lock mode")
+    scope = (
+        TurnOrigin.tenant_id == tenant_id,
+        TurnOrigin.account_id == account_id,
+        TurnOrigin.platform == "discord",
+        TurnOrigin.chat_session_id == grant,
+    )
+    columns = TurnOrigin.__table__.c
+    live = (
+        select(*(columns[name] for name in TurnOriginRow.model_fields))
+        .where(*scope, TurnOrigin.expires_at > func.clock_timestamp())
+        .order_by(TurnOrigin.id.asc())
+        .limit(2)
+    )
+    statement = live if lock == "none" else live.with_for_update(read=lock == "share")
+    rows = (await read_persisted_columns(session, statement, reject_new=True)).mappings().all()
+    if len(rows) == 1 and lock != "none":
+        locked_id = rows[0]["id"]
+        rows = (await read_persisted_columns(session, live, reject_new=True)).mappings().all()
+        if len(rows) == 1 and rows[0]["id"] != locked_id:
+            return "invalid"
+    if len(rows) > 1:
+        return "invalid"
+    if not rows:
+        expired = select(TurnOrigin.id).where(
+            *scope, TurnOrigin.expires_at <= func.clock_timestamp()
+        )
+        found = await read_persisted_columns(session, select(expired.exists()), reject_new=True)
+        return "expired" if found.scalar_one() else "missing"
+    try:
+        return TurnOriginRow.model_validate(rows[0])
+    except ValidationError:
+        return "invalid"
 
 
 async def thread_requester_accounts(

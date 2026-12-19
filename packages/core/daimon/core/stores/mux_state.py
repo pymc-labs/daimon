@@ -33,7 +33,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 
 from daimon.core._models import (
     AccountingBindingContext,
@@ -49,7 +49,13 @@ from daimon.core._models import (
     UsageEvent,
     UsageObservation,
 )
-from daimon.core.stores import agent_backends, mux_erasure, read_persisted_columns, thread_models
+from daimon.core.stores import (
+    agent_backends,
+    check_persisted_read,
+    mux_erasure,
+    read_persisted_columns,
+    thread_models,
+)
 from daimon.core.stores.domain import AgentBackendRevision
 from mux.contracts.config import ConfigRevision
 from mux.contracts.events import Event
@@ -73,9 +79,10 @@ from mux.state.store import (
     is_released,
 )
 from mux.state.usage_ledger import AppliedUsage, OutboxRow
-from pydantic import BaseModel, Field, JsonValue, TypeAdapter
+from pydantic import BaseModel, Field, JsonValue, TypeAdapter, ValidationError
 from sqlalchemy import ColumnElement, and_, func, literal, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
@@ -336,6 +343,34 @@ async def get_binding(
     return None if is_released(binding) and not include_released else binding
 
 
+async def read_execution_binding(
+    session: AsyncSession, slot: Slot, *, lock: bool
+) -> BindingContract | Literal["missing", "invalid"]:
+    statement = select(ProviderBindingSlot.binding_id, ProviderBindingSlot.generation).where(
+        *_where_slot(ProviderBindingSlot, slot)
+    )
+    if lock:
+        statement = statement.with_for_update(read=True)
+    try:
+        row = (await read_persisted_columns(session, statement, reject_new=True)).one_or_none()
+        if row is None:
+            return "missing"
+        binding_id, generation = row
+        if not binding_id.strip() or generation <= 0:
+            return "invalid"
+        check_persisted_read(session, select(ProviderBinding.binding), reject_new=True)
+        try:
+            binding = await _binding(session, binding_id, generation, read_persisted=True)
+        except AssertionError:
+            # _binding requires the generation referenced by the slot to exist.
+            return "invalid"
+    except (MultipleResultsFound, ValidationError):
+        return "invalid"
+    if (binding.id, binding.generation, binding_slot(binding)) != (binding_id, generation, slot):
+        return "invalid"
+    return "missing" if is_released(binding) else binding
+
+
 async def put_binding(
     session: AsyncSession, binding: BindingContract, *, expected_generation: int
 ) -> BindingContract:
@@ -404,16 +439,48 @@ async def put_binding(
 # Leases
 
 
-async def _lease_state(session: AsyncSession, slot: Slot, *, lock: str) -> LeaseState | None:
+async def _lease_state(
+    session: AsyncSession, slot: Slot, *, lock: Literal["none", "share", "update"]
+) -> LeaseState | None:
+    if lock not in ("none", "share", "update"):
+        raise ValueError("invalid lease lock mode")
     query = select(ThreadLease.last_fence, ThreadLease.active).where(
         *_where_slot(ThreadLease, slot)
     )
-    query = query.with_for_update(read=lock == "share")
+    if lock != "none":
+        query = query.with_for_update(read=lock == "share")
     row = (await session.execute(query)).one_or_none()
     if row is None:
         return None
     active = Lease.model_validate(row.active) if row.active is not None else None
     return LeaseState(slot=slot, last_fence=row.last_fence, active=active)
+
+
+async def current_lease(
+    session: AsyncSession, slot: Slot, *, lock: bool
+) -> tuple[Lease, datetime] | Literal["missing", "expired", "invalid"]:
+    check_persisted_read(session, select(ThreadLease.id), reject_new=True)
+    try:
+        with session.no_autoflush:
+            state = await _lease_state(session, slot, lock="share" if lock else "none")
+    except (MultipleResultsFound, ValidationError):
+        return "invalid"
+    if state is None or state.active is None:
+        return "missing"
+    active = state.active
+    if not (
+        state.slot == active.slot == slot
+        and state.last_fence == active.fence
+        and active.fence > 0
+        and active.holder.strip()
+        and active.turn_id.strip()
+        and active.acquired_at.utcoffset() is not None
+        and active.expires_at.utcoffset() is not None
+    ):
+        return "invalid"
+    with session.no_autoflush:
+        now = await database_clock(session)
+    return "expired" if active.expires_at <= now else (active, now)
 
 
 async def _locked_lease_state(session: AsyncSession, slot: Slot) -> LeaseState | None:
@@ -570,6 +637,23 @@ async def get_operation(session: AsyncSession, scope: Scope, key: str) -> Operat
     if record is not None:
         operations.check_owner(record, scope)
     return record
+
+
+async def read_execution_cancel(
+    session: AsyncSession, scope: Scope, key: str
+) -> OperationRecord | Literal["missing", "invalid"]:
+    statement = select(MuxOperation.principal_id).where(*_op_where(scope, key))
+    try:
+        row = (await read_persisted_columns(session, statement, reject_new=True)).one_or_none()
+        if row is None:
+            return "missing"
+        if row.principal_id != scope.principal_id:
+            return "invalid"
+        with session.no_autoflush:
+            record = await get_operation(session, scope, key)
+    except (MultipleResultsFound, ScopeViolation, ValidationError):
+        return "invalid"
+    return "invalid" if record is None else record
 
 
 async def _owned(session: AsyncSession, scope: Scope, key: str) -> OperationRecord:
