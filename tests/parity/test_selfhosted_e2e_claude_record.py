@@ -60,7 +60,7 @@ from .selfhosted_e2e import (
     replying,
     selfhosted_e2e,
 )
-from .test_selfhosted_e2e_paths import GUILD, ROOM, SelfHostedDiscord
+from .test_selfhosted_e2e_paths import GUILD, MEMBER, ROOM, SelfHostedDiscord
 
 RECORDS = MARouter()
 SEEN: list[str] = []
@@ -144,7 +144,13 @@ async def discord_e2e(
     monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncIterator[E2E]:
     async with _claude_kit(
-        db_committing_engine, tmp_path, monkeypatch, ROOM, platform="discord", workspace_id=GUILD
+        db_committing_engine,
+        tmp_path,
+        monkeypatch,
+        ROOM,
+        platform="discord",
+        workspace_id=GUILD,
+        person=MEMBER,
     ) as running:
         yield running
 
@@ -236,14 +242,14 @@ async def _answered_with_its_tools(e2e: E2E, text: str, *, builtins: bool = True
 
 
 async def _timer_due(e2e: E2E, parent: str, scope: str) -> TaskContinuationRow:
-    """A timer `Writer` set for the person in `parent`, due now."""
+    """A timer `Writer` set for the Discord member in `parent`, due now."""
     request = ContinuationRequest(
         tenant_id=e2e.tenant_id,
         platform="discord",
         parent_channel_id=parent,
         thread_id=scope,
         requester_account_id=e2e.account_id,
-        requester_external_user_id=PERSON,
+        requester_external_user_id=MEMBER,
         target_ma_agent_id=WRITER_ID,
         target_name=WRITER,
         requested_work="check the timers and skills",
@@ -307,7 +313,7 @@ async def test_a_claude_agents_timer_in_a_channel_pinned_to_a_self_hosted_model_
     _script_its_tools(discord_e2e)
     await _timer_due(discord_e2e, ROOM, f"{CHANNEL_SCOPE_PREFIX}{uuid.uuid4()}")
     member = MagicMock(spec=discord.Member)
-    member.id, member.roles = PERSON, []
+    member.id, member.roles = MEMBER, []
     member.guild = MagicMock(owner_id=1)
     member.guild_permissions = discord.Permissions.none()
     monkeypatch.setattr(
@@ -342,7 +348,7 @@ async def test_a_claude_agents_dm_timer_on_a_self_hosted_model_replies_with_its_
     row = await _timer_due(discord_e2e, "dm", f"dm:{uuid.uuid4()}")
 
     # The owner is a member of the server.
-    deps = replace(discord_e2e.deps, membership_resolver=FixtureMembershipResolver(PERSON))
+    deps = replace(discord_e2e.deps, membership_resolver=FixtureMembershipResolver(MEMBER))
     reply = await run_dm_timer(deps, row, prompt="check the timers and skills")
 
     assert reply.producing_agent_id == WRITER_ID, reply
