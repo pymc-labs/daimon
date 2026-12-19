@@ -496,17 +496,19 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                         surface="chat",
                     )
 
-                async def assert_channel_schedules() -> None:
+                async def channel_schedules() -> tuple[ScheduleList, str]:
                     listed = await _schedules_impl(runtime, auth, action="list")
                     assert isinstance(listed, ScheduleList)
                     assert [(item.kind, item.id) for item in listed.items] == [
                         ("reminder", str(timer_id))
                     ], "only the reminder is visible with channel routines turned off"
                     assert any("turned off" in note for note in listed.notes)
-                    with pytest.raises(ToolError, match="turned off"):
+                    with pytest.raises(ToolError, match="turned off") as refusal:
                         await _schedules_impl(runtime, auth, action="list", kind="routine")
 
-                await assert_channel_schedules()
+                    return listed, str(refusal.value)
+
+                schedules_before_stop = await channel_schedules()
                 clicking_stop = True
                 monkeypatch.setattr(asyncio, "create_task", track_task)
                 monkeypatch.setattr(d, "settle", drain_click)
@@ -517,7 +519,7 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                     (revoke,) = revoke_tasks
                     await revoke
                     assert posted_events == ["user.message"]
-                    await assert_channel_schedules()
+                    assert await channel_schedules() == schedules_before_stop
                     async with sessions() as db:
                         revoked = await get_live_origin(
                             db,
