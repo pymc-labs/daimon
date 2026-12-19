@@ -6,7 +6,8 @@ turn is prepared read-only from its watch origin (`_prepare_selfhosted`): the ha
 runs no built-in and pauses every server tool for the host's watch posture, the same
 rule Anthropic's session enforces. A report prepared any other way is refused. MCP, the
 CLI and the scheduler make and list watches but run no report. OpenAI and Gemini
-reports stay refused, and the provider guide says so.
+reports stay refused, and the provider guide says so. `test_selfhosted_e2e_paths` runs a
+DM report through the real harness and shows pi is given no built-in.
 """
 
 from __future__ import annotations

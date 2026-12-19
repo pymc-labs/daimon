@@ -9,6 +9,8 @@ owner gate. Its shell is not always on (`shell_always_on`): a request nobody wai
 no built-in but `read` for skills unless the opt-in allows them (`TurnOptions.builtins`,
 `test_a_turn_without_built_ins_runs_none_but_read_for_skills`), and every server tool
 pauses for the host (`ConfiguredTransport`). A job wake takes the `wake` policy.
+`test_selfhosted_e2e_paths` fires a routine and a due timer through the real scheduler and
+harness, and shows the routine's pi is given no built-in without the opt-in.
 """
 
 from __future__ import annotations

@@ -371,6 +371,9 @@ async def test_a_routine_fires_unattended_and_gets_a_self_hosted_reply(
     assert fired.delivery_status == "pending", fired
     assert "The daily digest" in (fired.delivery_payload or ""), fired
     await billed_once(e2e, 100, 20)
+    # Nobody opted the routine into its sandbox, so pi is given no built-in to write with.
+    [start] = e2e.pi.records("start")
+    assert "write" not in {tool["name"] for tool in json.loads(start["bridge"])["tools"]}
 
 
 async def test_a_reply_at_its_time_limit_shows_what_a_claude_reply_shows(e2e: E2E) -> None:
