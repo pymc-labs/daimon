@@ -1574,7 +1574,7 @@ async def test_terminal_render_followed_by_raise_still_retires_card_intent(
             return_value="hello",
         ),
         patch(
-            "daimon.adapters.slack.app.download_as_image_blocks",
+            "daimon.adapters.slack.attachments.download_as_image_blocks",
             new_callable=AsyncMock,
             return_value=([], []),
         ),
@@ -4561,7 +4561,7 @@ async def test_interstitial_failure_clears_the_marker_and_the_cancel_registry(
             "daimon.core.turn.prepare.create_session", new_callable=AsyncMock
         ) as mock_create_session,
         patch(
-            "daimon.adapters.slack.app.download_as_image_blocks", new_callable=AsyncMock
+            "daimon.adapters.slack.attachments.download_as_image_blocks", new_callable=AsyncMock
         ) as mock_download_images,
         patch("daimon.core.turn.run.run_turn", new_callable=AsyncMock) as mock_run_turn,
     ):
