@@ -5,15 +5,18 @@ import json
 import uuid
 from contextlib import ExitStack
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import httpx
 import pytest
-from daimon.core import github_app_session, mcp_vault, sessions
+from daimon.core import github_app_session, mcp_vault, memory_resource, sessions
 from daimon.core._models import FeatureValue
 from daimon.core.call_place import CallPlace
+from daimon.core.config import GithubAppSettings
 from daimon.core.errors import DaimonError
 from daimon.core.features.snapshot import FeaturePlace, place_guardrail
 from daimon.core.github_app_session import AppSessionAccess, AppToken
+from daimon.core.github_requester_access import PermissionCache
 from daimon.core.mcp_identity import RelayBinding
 from daimon.core.mux_backend import resource_scope
 from daimon.core.place_decision import Operation, decide_operation
@@ -26,6 +29,7 @@ from daimon.core.session_exit import (
     ordinary_factory,
     protect,
 )
+from daimon.core.session_fence_retry import FenceUnavailable, retry_fences
 from daimon.core.session_preparation import SessionOps, _run_replacement, prepare_session_for_turn
 from daimon.core.session_snapshot import SessionSnapshot
 from daimon.core.stores.mcp_tokens import revoke_mcp_token
@@ -33,14 +37,17 @@ from daimon.core.stores.thread_sessions import get_live_thread_session
 from daimon.core.tool_safety import OPEN_TOOL_SAFETY
 from daimon.core.turn.admission import Admission
 from daimon.testing.builders import plain_turn_deps
+from daimon.testing.crypto import make_fernet
 from daimon.testing.factories import make_account, make_tenant, make_thread_session
 from daimon.testing.ma_models import ma_agent, ma_environment
 from daimon.testing.shared_helpers import vault_obj
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session
+from pydantic import SecretStr
 from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction, async_sessionmaker
 
+from ..github_app_setup import seed_app_permission_groups
 from .evidence import (
     assert_permanent,
     baseline,
@@ -977,3 +984,144 @@ async def test_guard_remains_closed_inside_recovery(bounded_engine, record_prope
     for phase in ("router", "receiver_revocation", "app_revocation"):
         await probe(phase)
     record_property("detail", " | ".join(observations))
+
+
+@pytest.mark.parametrize("mask", [False, True])
+@pytest.mark.parametrize(
+    ("owner", "bounded_engine"),
+    [
+        pytest.param("placement_switch", 1, id="placement_switch"),
+        pytest.param("placement_snapshot", 1, id="placement_snapshot"),
+        pytest.param("guardrail", 1, id="guardrail"),
+        pytest.param("open_router", 1, id="open_router"),
+        pytest.param("close_router", 1, id="close_router"),
+        pytest.param("skill_name", 1, id="skill_name"),
+        pytest.param("revoke_app", 1, id="revoke_app"),
+        pytest.param("revoke_app_later", 1, id="revoke_app_later"),
+        pytest.param("registration", 1, id="registration"),
+        pytest.param("app_vault", 1, id="app_vault"),
+        pytest.param("relay_vault", 1, id="relay_vault"),
+        pytest.param("memory", 1, id="memory"),
+        pytest.param("partial_mint", 1, id="partial_mint"),
+        pytest.param("replacement", 2, id="replacement"),
+        pytest.param("fence_retry", 1, id="fence_retry"),
+    ],
+    indirect=["bounded_engine"],
+)
+async def test_real_exit_failure_stops_every_cleanup_owner(
+    bounded_engine,
+    owner,
+    mask,
+    monkeypatch,
+    record_property,
+):
+    engine = bounded_engine
+    options = dict(public_exit=True, mask=mask)
+    if owner == "registration":
+        await exercise_registration(engine, monkeypatch, record_property, **options)
+        return
+    if owner in {"app_vault", "relay_vault"}:
+        await exercise_vault(engine, owner, monkeypatch, record_property, **options)
+        return
+    if owner == "replacement":
+        await exercise_primary(engine, monkeypatch, record_property, **options)
+        return
+    if owner not in {"memory", "partial_mint", "fence_retry"}:
+        await exercise_helper(engine, owner, monkeypatch, record_property, **options)
+        return
+
+    source = async_sessionmaker(engine)
+    boundary = ExitStack()
+    factory = boundary.enter_context(creation_sessions(source))
+    fault = ExitFault(owner)
+    events = []
+    faulted = []
+    if owner == "memory":
+        async with source.begin() as setup:
+            tenant_id = (await make_tenant(setup)).id
+        agent_id = uuid.uuid4()
+
+        async def create(*args, **kwargs):
+            events.append("create memory")
+            return SimpleNamespace(id="memstore_test")
+
+        async def delete(*args, **kwargs):
+            events.append("delete memory")
+
+        monkeypatch.setattr(memory_resource, "create_memory_store", create)
+        monkeypatch.setattr(memory_resource, "delete_memory_store", delete)
+
+        async def operation():
+            await memory_resource.ensure_memory_store_and_mount(
+                None,
+                factory,
+                tenant_id=tenant_id,
+                agent_id=agent_id,
+                agent_name="example",
+            )
+
+        expected_events = ["create memory"]
+    elif owner == "partial_mint":
+        tenant_id, agent_id = await seed_app_permission_groups(source)
+        monkeypatch.setattr(github_app_session, "build_app_jwt", lambda *_a, **_kw: "fixture")
+        fernet = make_fernet()
+
+        def respond(request):
+            events.append(request.method)
+            if events == ["POST"]:
+                return httpx.Response(201, json={"token": "token-1"})
+            if events == ["POST", "POST"]:
+                return httpx.Response(503)
+            return httpx.Response(204)
+
+        async def operation():
+            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+                await github_app_session.prepare_app_access(
+                    factory,
+                    client,
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    account_id=None,
+                    provisional_session_id="test-session",
+                    config=GithubAppSettings(app_id="123", private_key=SecretStr("fixture")),
+                    fernet=fernet,
+                    cache=PermissionCache(),
+                )
+
+        expected_events = ["POST", "POST"]
+    else:
+        primary = FenceUnavailable(asyncio.get_running_loop().time() + 1)
+
+        async def fail_fence():
+            async with factory.begin() as db:
+                await db.scalar(text("SELECT 1"))
+                events.append("fence acquisition")
+                raise primary
+
+        async def operation():
+            await retry_fences(masked_operation(boundary, fail_fence, mask))
+
+        expected_events = ["fence acquisition"]
+
+    patch_public_transaction(
+        monkeypatch,
+        fault,
+        lambda: events == expected_events,
+        faulted,
+        enabled=True,
+    )
+    operation_to_observe = (
+        operation if owner == "fence_retry" else masked_operation(boundary, operation, mask)
+    )
+    result = await observe(engine, factory, operation_to_observe)
+    result.record(record_property, f"owner={owner}; events={events}; fault hits={len(faulted)}")
+    if baseline():
+        assert len(faulted) == 1
+        return
+    assert result.status == "STOPPED" and events == expected_events and len(faulted) == 1
+    if owner == "fence_retry":
+        assert result.error is primary and isinstance(primary.__cause__, ReleaseFailed)
+    elif owner == "partial_mint":
+        assert isinstance(result.error, github_app_session.GitHubTokenMintUnavailable)
+    else:
+        assert result.error is fault

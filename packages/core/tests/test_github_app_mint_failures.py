@@ -8,7 +8,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from types import SimpleNamespace
-from typing import Any, Literal, cast
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -70,6 +70,8 @@ from pydantic import SecretStr
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from .github_app_setup import seed_app_permission_groups
+
 _upsert_github_app = partial(
     github_app_installations.upsert_github_app,
     account_type="Organization",
@@ -84,45 +86,6 @@ def _fake_jwt(*_args: Any, **_kwargs: Any) -> str:
 
 async def _done_call(*_args: Any, **_kwargs: Any) -> None:
     return None
-
-
-async def _two_groups(
-    factory: async_sessionmaker[AsyncSession],
-) -> tuple[uuid.UUID, uuid.UUID]:
-    tenant_id, agent_id = uuid.uuid4(), uuid.uuid4()
-    async with factory.begin() as session:
-        session.add(Tenant(id=tenant_id, platform="discord", external_id=str(tenant_id)))
-        await session.flush()
-        for repo_id, name in ((101, "example/read"), (102, "example/write")):
-            session.add(
-                TenantGitHubRepo(
-                    tenant_id=tenant_id,
-                    repo_id=repo_id,
-                    owner_id=1,
-                    installation_id=771,
-                    repo_full_name=name,
-                    max_access="write",
-                    authorized_by_github_user_id=2,
-                    status="active",
-                    version=1,
-                )
-            )
-        await session.flush()
-        await _upsert_github_app(
-            session, installation_id=771, account_id=1, account_login="example"
-        )
-        for repo_id, access in ((101, "read"), (102, "write")):
-            await github_access.stage_grant(
-                session,
-                tenant_id=tenant_id,
-                agent_id=agent_id,
-                repo_id=repo_id,
-                baseline_access=cast(Literal["read", "write"], access),
-                ceiling_access=cast(Literal["read", "write"], access),
-                granted_by_account_id=None,
-                is_working_repo=repo_id == 102,
-            )
-    return tenant_id, agent_id
 
 
 async def _seed_multi_installation_grants(
@@ -1352,7 +1315,7 @@ async def test_contraction_of_501_repo_installation_enters_legacy_mode_once(
 async def test_vault_budget_refuses_before_token_mint(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    tenant_id, agent_id = await _two_groups(db_session_factory)
+    tenant_id, agent_id = await seed_app_permission_groups(db_session_factory)
     calls: list[str] = []
 
     async def existing_credentials(*args: Any, **kwargs: Any):
@@ -1441,7 +1404,7 @@ async def test_coverage_mint_failure_keeps_other_group_and_dedupes_reconciliatio
     monkeypatch: pytest.MonkeyPatch,
     status: int,
 ) -> None:
-    tenant_id, agent_id = await _two_groups(db_session_factory)
+    tenant_id, agent_id = await seed_app_permission_groups(db_session_factory)
     monkeypatch.setattr("daimon.core.github_app_session.build_app_jwt", _fake_jwt)
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1488,7 +1451,7 @@ async def test_coverage_mint_failure_keeps_other_group_and_dedupes_reconciliatio
 async def test_single_installation_failed_read_group_keeps_legacy_refresh_deadline(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    tenant_id, agent_id = await _two_groups(db_session_factory)
+    tenant_id, agent_id = await seed_app_permission_groups(db_session_factory)
     monkeypatch.setattr(github_app_session, "build_app_jwt", _fake_jwt)
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1631,7 +1594,7 @@ async def test_transient_mint_failure_closes_rows_and_revokes_issued_token(
     monkeypatch: pytest.MonkeyPatch,
     failure: int | str,
 ) -> None:
-    tenant_id, agent_id = await _two_groups(db_session_factory)
+    tenant_id, agent_id = await seed_app_permission_groups(db_session_factory)
     monkeypatch.setattr("daimon.core.github_app_session.build_app_jwt", _fake_jwt)
     revoked: list[str] = []
 
@@ -1678,7 +1641,7 @@ async def test_transient_mint_failure_closes_rows_and_revokes_issued_token(
 async def test_rotation_keeps_successful_group_when_other_group_returns_404(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    tenant_id, agent_id = await _two_groups(db_session_factory)
+    tenant_id, agent_id = await seed_app_permission_groups(db_session_factory)
     read_url = "https://github.com/example/read"
     write_url = "https://github.com/example/write"
     async with db_session_factory.begin() as session:

@@ -6988,3 +6988,30 @@ async def test_receiver_skill_retry_has_fresh_evidence(committing_sessionmaker, 
                     assert token is not None and (token.revoked_at is not None) == revoked
     finally:
         await deps.anthropic.close()
+
+
+async def test_receiver_sdk_reconstructs_boolean_agent_version(
+    committing_sessionmaker, monkeypatch
+):
+    from daimon.core import sessions
+
+    observed = []
+    verify = sessions.verify_session_mount
+
+    def remember_version(session, **kwargs):
+        observed.append((type(session.agent.version), session.agent.version))
+        return verify(session, **kwargs)
+
+    def wire_version(response):
+        response["agent"]["version"] = True
+
+    monkeypatch.setattr(sessions, "verify_session_mount", remember_version)
+    deps, create, transport, _, _ = await _receiver_creation_world(
+        committing_sessionmaker, monkeypatch, response_edit=wire_version
+    )
+    try:
+        fresh = await create()
+        assert observed == [(int, 1)]
+        assert fresh.snapshot.door_mount is not None and transport.creates == 1
+    finally:
+        await deps.anthropic.close()

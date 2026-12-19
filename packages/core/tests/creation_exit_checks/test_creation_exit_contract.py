@@ -3,13 +3,8 @@
 import asyncio
 import uuid
 from contextlib import ExitStack
-from types import SimpleNamespace
 
-import httpx
 import pytest
-from daimon.core import github_app_session, memory_resource
-from daimon.core.config import GithubAppSettings
-from daimon.core.github_requester_access import PermissionCache
 from daimon.core.session_exit import (
     ReleaseFailed,
     creation_sessions,
@@ -17,25 +12,12 @@ from daimon.core.session_exit import (
     on_engine,
     ordinary_factory,
 )
-from daimon.core.session_fence_retry import FenceUnavailable, retry_fences
-from daimon.testing.crypto import make_fernet
 from daimon.testing.db import sibling_nullpool_engine
-from daimon.testing.factories import make_tenant
-from pydantic import SecretStr
 from sqlalchemy import event, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction, async_sessionmaker
 
-from ..test_github_app_mint_failures import _two_groups
 from .evidence import baseline, join, observe, wait
-from .test_recovery import (
-    exercise_helper,
-    exercise_primary,
-    exercise_registration,
-    exercise_vault,
-    masked_operation,
-    patch_public_transaction,
-)
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -335,147 +317,6 @@ async def test_cancellation_during_recovery_then_database_exit_failure(
     assert trace == (
         ["SQL", "close returned"] if fail_exit else ["SQL", "close returned", "next cleanup"]
     )
-
-
-@pytest.mark.parametrize("mask", [False, True])
-@pytest.mark.parametrize(
-    ("owner", "bounded_engine"),
-    [
-        pytest.param("placement_switch", 1, id="placement_switch"),
-        pytest.param("placement_snapshot", 1, id="placement_snapshot"),
-        pytest.param("guardrail", 1, id="guardrail"),
-        pytest.param("open_router", 1, id="open_router"),
-        pytest.param("close_router", 1, id="close_router"),
-        pytest.param("skill_name", 1, id="skill_name"),
-        pytest.param("revoke_app", 1, id="revoke_app"),
-        pytest.param("revoke_app_later", 1, id="revoke_app_later"),
-        pytest.param("registration", 1, id="registration"),
-        pytest.param("app_vault", 1, id="app_vault"),
-        pytest.param("relay_vault", 1, id="relay_vault"),
-        pytest.param("memory", 1, id="memory"),
-        pytest.param("partial_mint", 1, id="partial_mint"),
-        pytest.param("replacement", 2, id="replacement"),
-        pytest.param("fence_retry", 1, id="fence_retry"),
-    ],
-    indirect=["bounded_engine"],
-)
-async def test_real_exit_failure_stops_every_cleanup_owner(
-    bounded_engine,
-    owner,
-    mask,
-    monkeypatch,
-    record_property,
-):
-    engine = bounded_engine
-    options = dict(public_exit=True, mask=mask)
-    if owner == "registration":
-        await exercise_registration(engine, monkeypatch, record_property, **options)
-        return
-    if owner in {"app_vault", "relay_vault"}:
-        await exercise_vault(engine, owner, monkeypatch, record_property, **options)
-        return
-    if owner == "replacement":
-        await exercise_primary(engine, monkeypatch, record_property, **options)
-        return
-    if owner not in {"memory", "partial_mint", "fence_retry"}:
-        await exercise_helper(engine, owner, monkeypatch, record_property, **options)
-        return
-
-    source = async_sessionmaker(engine)
-    boundary = ExitStack()
-    factory = boundary.enter_context(creation_sessions(source))
-    fault = ExitFault(owner)
-    events = []
-    faulted = []
-    if owner == "memory":
-        async with source.begin() as setup:
-            tenant_id = (await make_tenant(setup)).id
-        agent_id = uuid.uuid4()
-
-        async def create(*args, **kwargs):
-            events.append("create memory")
-            return SimpleNamespace(id="memstore_test")
-
-        async def delete(*args, **kwargs):
-            events.append("delete memory")
-
-        monkeypatch.setattr(memory_resource, "create_memory_store", create)
-        monkeypatch.setattr(memory_resource, "delete_memory_store", delete)
-
-        async def operation():
-            await memory_resource.ensure_memory_store_and_mount(
-                None,
-                factory,
-                tenant_id=tenant_id,
-                agent_id=agent_id,
-                agent_name="example",
-            )
-
-        expected_events = ["create memory"]
-    elif owner == "partial_mint":
-        tenant_id, agent_id = await _two_groups(source)
-        monkeypatch.setattr(github_app_session, "build_app_jwt", lambda *_a, **_kw: "fixture")
-        fernet = make_fernet()
-
-        def respond(request):
-            events.append(request.method)
-            if events == ["POST"]:
-                return httpx.Response(201, json={"token": "token-1"})
-            if events == ["POST", "POST"]:
-                return httpx.Response(503)
-            return httpx.Response(204)
-
-        async def operation():
-            async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-                await github_app_session.prepare_app_access(
-                    factory,
-                    client,
-                    tenant_id=tenant_id,
-                    agent_id=agent_id,
-                    account_id=None,
-                    provisional_session_id="test-session",
-                    config=GithubAppSettings(app_id="123", private_key=SecretStr("fixture")),
-                    fernet=fernet,
-                    cache=PermissionCache(),
-                )
-
-        expected_events = ["POST", "POST"]
-    else:
-        primary = FenceUnavailable(asyncio.get_running_loop().time() + 1)
-
-        async def fail_fence():
-            async with factory.begin() as db:
-                await db.scalar(text("SELECT 1"))
-                events.append("fence acquisition")
-                raise primary
-
-        async def operation():
-            await retry_fences(masked_operation(boundary, fail_fence, mask))
-
-        expected_events = ["fence acquisition"]
-
-    patch_public_transaction(
-        monkeypatch,
-        fault,
-        lambda: events == expected_events,
-        faulted,
-        enabled=True,
-    )
-    operation_to_observe = (
-        operation if owner == "fence_retry" else masked_operation(boundary, operation, mask)
-    )
-    result = await observe(engine, factory, operation_to_observe)
-    result.record(record_property, f"owner={owner}; events={events}; fault hits={len(faulted)}")
-    if baseline():
-        assert len(faulted) == 1
-        return
-    assert result.status == "STOPPED" and events == expected_events and len(faulted) == 1
-    if owner == "fence_retry":
-        assert result.error is primary and isinstance(primary.__cause__, ReleaseFailed)
-    elif owner == "partial_mint":
-        assert isinstance(result.error, github_app_session.GitHubTokenMintUnavailable)
-    else:
-        assert result.error is fault
 
 
 @pytest.mark.parametrize("bounded_engine", [1, 2], indirect=True)

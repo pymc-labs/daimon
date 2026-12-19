@@ -51,15 +51,9 @@ def exit_evidence(request, monkeypatch, record_property):
             "on_engine": rebind,
             "finish_door_recovery": recover,
         }
-        modules = [request.module]
-        if request.module.__name__.endswith(".test_creation_exit_contract"):
-            from . import test_recovery
-
-            modules.append(test_recovery)
-        for module in modules:
-            for name, substitute in replacements.items():
-                if hasattr(module, name):
-                    monkeypatch.setattr(module, name, substitute)
+        for name, substitute in replacements.items():
+            if hasattr(request.module, name):
+                monkeypatch.setattr(request.module, name, substitute)
     try:
         yield
     finally:
