@@ -74,6 +74,7 @@ def test_identity_source_inventory() -> None:
             (factory, "IdentitySigner"): 1,
         },
         f"{_CORE}/mcp_vault.py": {("prepare_door_slot_update", "mint_door_mcp_token"): 1},
+        f"{_CORE}/door_creation.py": {("install_session_doors", "mint_door_mcp_token"): 1},
     }
 
 
