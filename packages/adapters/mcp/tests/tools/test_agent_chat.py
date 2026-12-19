@@ -4452,10 +4452,11 @@ async def _chat_world(
     files: list[bytes] | None = None,
     *,
     isolated: bool = False,
+    gate: asyncio.Event | None = None,
 ) -> tuple[McpRuntime, AuthIdentity, dict[str, list[Event]]]:
     """A self-hosted agent, marked `isolated` or not, its member's identity and the
     journal its turns read; each turn leaves `outputs` in its session and adds the files
-    it carries to `files`."""
+    it carries to `files`, and waits while a given `gate` is clear."""
     async with db_session_factory.begin() as db:
         account = await make_account(db)
         agent_uuid = derive_agent_uuid(tenant_id=account.tenant_id, ma_agent_id=_MA_AGENT_ID)
@@ -4498,6 +4499,8 @@ async def _chat_world(
 
     async def drive(deps: Any, request: Any) -> TurnState:
         await request.on_session("session-1")
+        if gate is not None:
+            await gate.wait()
         if files is not None:
             files.extend([await f.read() for f in request.files])
         await request.on_outputs(outputs)
@@ -4533,7 +4536,9 @@ async def _chat_world(
 async def test_a_chat_handle_serves_every_tool_on_the_agents_provider(
     db_session_factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    runtime, auth, journal = await _chat_world(db_session_factory, monkeypatch)
+    gate = asyncio.Event()
+    gate.set()
+    runtime, auth, journal = await _chat_world(db_session_factory, monkeypatch, gate=gate)
     engine = runtime.agent_chats
     assert engine is not None, "the world installs an engine"
     started = await _start_turn_impl(runtime, auth, "hi")
@@ -4568,8 +4573,10 @@ async def test_a_chat_handle_serves_every_tool_on_the_agents_provider(
     assert cost == {"cost_usd": "3.000000", "event_count": 2}, "its cost and two model requests"
     same = await _get_turn_cost_impl(runtime, auth, handle, turn[0], "turn_other")
     assert same == cost, "the latest turn and its start read one record"
+    gate.clear()  # the second turn is still running while the ask gives up
     with pytest.raises(ToolError, match="did not finish a reply within 0 seconds"):
         await _ask_impl(runtime, auth, "more", handle=handle, timeout_seconds=0)
+    gate.set()
     await engine.wait()
     both = await _get_turn_cost_impl(runtime, auth, handle, *turn)
     assert both["cost_usd"] == "6.000000", "an earlier turn sums the turns since, as on Claude"
