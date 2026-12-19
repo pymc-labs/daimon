@@ -12,6 +12,7 @@ import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import cast
 
 from daimon.core._models import (
     AccountingOutbox,
@@ -35,6 +36,11 @@ from sqlalchemy.orm import aliased
 
 #: A receipt's mark that its request's measured cost is in its conversation's.
 COUNTED = "counted_in_conversation"
+
+#: A receipt's mark that the harness closed its request as `usage_unavailable` with an
+#: estimate (its token counts): the harness reports the usage later, that estimate or the
+#: gateway's record.
+CLOSED = "closed_with_estimate"
 
 
 def context_key(kind: str, binding_id: str, identity: str) -> str:
@@ -302,6 +308,67 @@ async def note_pending_reason(
         )
         .values(record=record.model_dump(mode="json"))
     )
+
+
+def _counts(value: object) -> dict[str, int] | None:
+    if not isinstance(value, dict):
+        return None
+    counts = cast(dict[str, object], value)
+    found = {name: counts.get(name) for name in ("input_tokens", "output_tokens")}
+    if not all(type(count) is int and count >= 0 for count in found.values()):
+        return None
+    return cast(dict[str, int], found)
+
+
+def closed_estimate(usage: ObservedUsage) -> dict[str, int] | None:
+    """The estimate a `usage_unavailable` closure carries; None for any other revision."""
+    if usage.native_meter.get("kind") != "usage_unavailable":
+        return None
+    return _counts(usage.native_meter.get("estimate"))
+
+
+async def note_closed(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    binding_id: str,
+    key: str,
+    estimate: dict[str, int],
+) -> None:
+    """Mark a receipt `CLOSED` with its estimate; a damaged receipt is left as it is."""
+    await create_context(
+        session, tenant_id=tenant_id, binding_id=binding_id, key=key, value={"admission": None}
+    )
+    where = (
+        MuxOperation.tenant_id == tenant_id,
+        MuxOperation.account_id == context_account(binding_id),
+        MuxOperation.key == key,
+    )
+    try:
+        record = OperationRecord.model_validate(
+            await session.scalar(select(MuxOperation.record).where(*where))
+        )
+    except ValueError:
+        return
+    result: dict[str, JsonValue] = {**record.result, CLOSED: dict(estimate)}
+    await session.execute(
+        update(MuxOperation)
+        .where(*where)
+        .values(record=record.model_copy(update={"result": result}).model_dump(mode="json"))
+    )
+
+
+async def closed(
+    session: AsyncSession, *, tenant_id: uuid.UUID, binding_id: str, request_id: str
+) -> dict[str, int] | None:
+    """The estimate the harness closed a request with (`CLOSED`), or None."""
+    found = await read_context(
+        session,
+        tenant_id=tenant_id,
+        binding_id=binding_id,
+        key=context_key("receipt", binding_id, request_id),
+    )
+    return None if found is None else _counts(found.get(CLOSED))
 
 
 async def replay_cursor(session: AsyncSession, *, tenant_id: uuid.UUID, binding_id: str) -> int:

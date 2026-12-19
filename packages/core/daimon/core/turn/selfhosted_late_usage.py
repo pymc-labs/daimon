@@ -11,12 +11,13 @@ session's events past the binding's replay cursor (from the start for a long job
 keeps none) and records them as a turn does, billed to whom each turn's admission names.
 A read that succeeds once the reply could have ended (the setup's deadline plus
 `TAKE_AFTER`) is the binding's last: a failed request is never reported, and an unread
-tail is then read to its end. Each read runs in
-the background. A failed read backs off and retries; it gives up a day after the request was
-seen. Both log once, and a request still unknown then bills the estimate it shows
-(`bill_estimate`). A request billed by an estimate that names its generation is read on
-a little past that day (`SETTLE_GRACE`): the harness reports the gateway's record when it
-appears, which replaces it.
+tail is then read to its end; a request the harness closed with an estimate is read on, as
+the harness reports it later. Each read runs in the background. A failed read backs off and
+retries; it gives up a day after the request was seen. Both log once, and a request still
+unknown then bills its estimate (`bill_estimate`): the harness's, else the one it shows. A
+request billed by an estimate that names its generation is read on a little past that day
+(`SETTLE_GRACE`): the harness reports the gateway's record when it appears, which replaces
+it.
 A turn reading the same session meanwhile records each revision once, and the replay
 cursor only moves forward.
 """
@@ -174,9 +175,10 @@ class SelfhostedRereads:
 async def bill_estimate(
     sessionmaker: async_sessionmaker[AsyncSession], waiting: AwaitedUsage, *, markup: Decimal
 ) -> None:
-    """Bill a paid request the scheduler stops waiting on, still unknown, at the estimate
-    its cost shows (`unmeasured_estimate`), marked: as the harness's own estimate revision,
-    so it is billed once and a later report still replaces it."""
+    """Bill a paid request the scheduler stops waiting on, still unknown, at the estimate the
+    harness closed it with (`contexts.CLOSED`), else the one its cost shows
+    (`unmeasured_estimate`), marked: as the harness's own estimate revision, so it is billed
+    once and a later report still replaces it."""
     from daimon.core.selfhosted_usage import (
         record_selfhosted_usage,
         turn_admission_key,
@@ -192,12 +194,20 @@ async def bill_estimate(
     try:
         async with sessionmaker() as db:
             setup = await selfhosted_catalog.get_setup(db, tenant_id=waiting.tenant_id)
+            closed = await contexts.closed(
+                db,
+                tenant_id=waiting.tenant_id,
+                binding_id=waiting.binding_id,
+                request_id=estimate.id,
+            )
         if setup is None:
             return
         await record_selfhosted_usage(
             sessionmaker=sessionmaker,
             binding_id=waiting.binding_id,
-            observation=estimate.model_copy(update={"revision": ESTIMATE_REVISION}),
+            observation=estimate.model_copy(
+                update={"revision": ESTIMATE_REVISION, **(closed or {})}
+            ),
             tenant_id=waiting.tenant_id,
             platform_user_id=waiting.platform_user_id,
             infrastructure_usd=setup.infrastructure_usd,
@@ -228,8 +238,9 @@ async def reread(
     """Read the session's events past the binding's replay cursor and record their usage;
     False when its thread moved to another session, or once its reply could have ended:
     the waiting request still unmeasured (billed its estimate), or the unread tail read to its
-    end (unmarked). A request billed by an estimate awaiting its record is read on: only a
-    revision that is no estimate measures it."""
+    end (unmarked); either way a waiting request is billed its estimate. A request the
+    harness closed with an estimate, or billed by an estimate awaiting its record, is read
+    on: the harness reports it later."""
     from daimon.core.selfhosted_models import harness_transport
     from daimon.core.selfhosted_usage import (
         record_selfhosted_usage,
@@ -312,6 +323,11 @@ async def reread(
     ):
         return True
     if waiting.request_id is not None:
+        async with sessionmaker() as db:
+            if await contexts.closed(
+                db, tenant_id=tenant_id, binding_id=binding_id, request_id=waiting.request_id
+            ):
+                return True
         log.warning("selfhosted_late_usage.last_read", binding_id=binding_id, seen_at=str(seen))
     return await done()
 

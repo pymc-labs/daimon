@@ -1761,6 +1761,66 @@ async def test_a_request_never_reported_is_billed_its_estimate_once(sessions, mo
     assert await balance(sessions) == Decimal("-0.001500"), "a second estimate adds nothing"
 
 
+def _closed_then_reported():
+    """A request the harness closed with its estimate, then reported: that estimate (the
+    output it saw, the generation it named), then the gateway's record."""
+    named = {"request_id": "r1", "model": "underlying-model"}
+    estimate = {"input_tokens": 500, "output_tokens": 40}
+    closure = {
+        "kind": "usage_unavailable",
+        "request_id": "r1",
+        "message": "cut",
+        "retryable": False,
+        "estimate": estimate,
+        "generation_id": "gen-1",
+    }
+    usage = {**named, **estimate, "cached_input_tokens": 0, "reasoning_tokens": 0}
+    return [
+        _harness_event(1, "model_request_started", {**named, "estimated_input_tokens": 500}),
+        _harness_event(2, "error", closure),
+        _harness_event(3, "turn_ended", {"outcome": "interrupted"}),
+        _harness_event(4, "usage", {**usage, "estimated": True, "generation_id": "gen-1"}),
+        _harness_event(5, "usage", {**HARNESS_EVENTS[2]["data"], "generation_id": "gen-1"}),
+    ]
+
+
+@pytest.mark.parametrize("read", ["together", "apart"])
+@pytest.mark.parametrize("reports", [True, False], ids=["reports", "never_reports"])
+async def test_a_request_the_harness_closed_is_billed_the_harnesss_estimate(
+    sessions, monkeypatch, read, reports
+):
+    """Past the reply's deadline the scheduler bills no estimate of its own for a request
+    the harness closed with one: it reads on, the harness's estimate (output seen) is billed,
+    and the gateway's record still replaces it. A harness that never reports is billed its
+    estimate when the wait ends."""
+    from daimon.core.turn.selfhosted_late_usage import SelfhostedRereads
+
+    await admit(sessions, key="selfhosted:turn:turn-a")
+    events = _closed_then_reported()
+    for batch in [events[:3]] if read == "together" else [events[:1], events[1:3]]:
+        await _replay(sessions, batch, after=batch[0]["seq"] - 1, person="person-a")
+    served = events[:3]
+    reads, rereads = _harness(monkeypatch, served), SelfhostedRereads()
+    steps = [(10, None), (12, 3), (14, 4)] if reports else [(10, None), (60 * 25, None)]
+    for minutes, more in steps:
+        if more is not None:
+            served.append(events[more])
+        await rereads.run(sessions, markup=Decimal("1.5"), now=NOW + timedelta(minutes=minutes))
+        await rereads.wait()
+        if minutes == 10:
+            assert await balance(sessions) == 0, "the harness reports it"
+        if minutes == 12:
+            assert await balance(sessions) == Decimal("-0.002100"), "the harness's estimate"
+    assert await pending(sessions) == []
+    if reports:
+        assert reads == [3, 3, 4]
+        assert await balance(sessions) == Decimal("-0.004050"), "the record replaces it"
+        assert await marked(sessions) == [False]
+    else:
+        assert await balance(sessions) == Decimal("-0.002100")
+        assert await marked(sessions) == [True]
+
+
 async def test_an_estimate_is_read_past_the_harnesss_last_lookup_then_no_more(
     sessions, monkeypatch
 ):

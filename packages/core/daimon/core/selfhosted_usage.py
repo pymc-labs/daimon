@@ -441,12 +441,17 @@ async def record_selfhosted_usage(
         )
         if observation.completeness == "unknown" or observation.estimated:
             # A request's start and its cut are one unknown revision, often read apart
-            # (a stop lands after the read that saw the start): the later adds nothing. Nor
-            # does a second estimate, the harness's after the scheduler's (`bill_estimate`).
+            # (a stop lands after the read that saw the start): the later adds nothing but
+            # the mark of a cut the harness reports later. Nor does a second estimate, the
+            # harness's after the scheduler's (`bill_estimate`).
             await db.execute(
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                 {"key": f"mux.usage\x1f{binding_id}\x1f{observation.id}"},
             )
+            if (closed := contexts.closed_estimate(observation)) is not None:
+                await contexts.note_closed(
+                    db, tenant_id=tenant_id, binding_id=binding_id, key=receipt_key, estimate=closed
+                )
             newest = await get_newest_usage_revision(db, binding_id, observation.id)
             if newest is not None and (
                 observation.completeness == "unknown" or newest >= observation.revision
@@ -695,6 +700,10 @@ async def replay_usage(
             prior = receipts.get(value.id)
             if prior is None or prior.revision < value.revision:
                 receipts[value.id] = value
+            elif prior.completeness == "unknown" and contexts.closed_estimate(value):
+                # A start and its cut, one unknown revision: the cut's mark is kept.
+                meter = {**prior.native_meter, **value.native_meter}
+                receipts[value.id] = prior.model_copy(update={"native_meter": meter})
     for value in receipts.values():
         if turn_id is not None and value.turn_id == turn_id:
             await record(value)
