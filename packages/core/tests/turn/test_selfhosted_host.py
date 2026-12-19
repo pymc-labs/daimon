@@ -31,16 +31,19 @@ from mux.drivers.selfhosted.transport import DirectTransport
 from mux.errors import ScopeViolation
 from mux.state.lease import Slot
 from mux.state.memory import MemoryStateStore
-from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic
+from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 
 from .conformance_support import ACCOUNT, TENANT, admission
 from .test_provider_dispatch import SCOPE
 
 
 def _records_only_anthropic() -> AsyncAnthropic:
-    """An install with a key whose Managed Agents serve an empty agent list and nothing else."""
+    """An install with a key whose Managed Agents serve empty agent and skill lists, nothing else.
+
+    A self-hosted reply on a keyed install reads the skill library a Claude reply reads."""
     records = MARouter()
     records.add_agent_list()
+    records.add("GET", r"/v1/skills", lambda _r, _m: list_response([]))
     return build_fake_anthropic(records.dispatch)
 
 
