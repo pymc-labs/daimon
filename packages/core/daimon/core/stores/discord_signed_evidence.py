@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Final
+from typing import Final, cast
 from uuid import UUID
 
 from daimon.core._models import DiscordSignedEvidence, WorkspaceMember, WorkspaceMemberSync
@@ -265,3 +267,163 @@ async def mirror_matches(session: AsyncSession, tenant_id: UUID, members: Sequen
         for user_id, roles in rows
         if user_id is not None
     } == humans
+
+
+@dataclass(frozen=True, slots=True)
+class StoredProof:
+    tenant_id: UUID
+    certification: int
+    generation: int
+    holder_owner_key: int
+    bot_user_id: str
+    contents_sha256: bytes
+    categories: tuple[tuple[str, str], ...]
+    scan_started_at: datetime
+    confirmed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ProofSnapshot:
+    checked_at: datetime
+    proof: StoredProof | None
+
+
+@dataclass(frozen=True, slots=True)
+class ProofConfirmation:
+    checked_at: datetime
+    fresh_until: datetime
+    sampled_at: float
+
+
+class ProofReadRefusal(Enum):
+    INVALID = "invalid"
+    OWNER = "owner"
+    REPLACED = "replaced"
+    EXPIRED = "expired"
+
+
+async def read_proof_in(
+    session: AsyncSession, *, tenant_id: UUID
+) -> ProofSnapshot | ProofReadRefusal:
+    row = (
+        await session.execute(
+            text(f"""
+            {_CLOCK}
+            SELECT db_time.checked_at,
+                   current_setting('transaction_isolation') AS isolation,
+                   current_setting('transaction_read_only') AS read_only,
+                   p.tenant_id, p.certification, p.generation, p.holder_owner_key,
+                   p.bot_user_id, p.contents_sha256, p.categories, p.scan_started_at,
+                   p.confirmed_at
+            FROM db_time
+            LEFT JOIN discord_signed_evidence AS p ON p.tenant_id = :tenant
+            """),
+            {"tenant": tenant_id},
+        )
+    ).one()
+    if row.isolation != "repeatable read" or row.read_only != "on":
+        return ProofReadRefusal.INVALID
+    if row.tenant_id is None:
+        return ProofSnapshot(row.checked_at, None)
+    if row.certification <= 0:
+        return ProofReadRefusal.INVALID
+    if row.confirmed_at is None:
+        return ProofSnapshot(row.checked_at, None)
+    # The table enforces the positive row's scalar shape, but JSONB admits non-string values.
+    categories: object = row.categories
+    if not isinstance(categories, dict):
+        return ProofReadRefusal.INVALID
+    pairs: list[tuple[str, str]] = []
+    items = cast("Mapping[object, object]", categories)
+    for channel, category in items.items():
+        if (
+            not isinstance(channel, str)
+            or not isinstance(category, str)
+            or re.fullmatch(r"[1-9][0-9]*", channel) is None
+            or re.fullmatch(r"[1-9][0-9]*", category) is None
+        ):
+            return ProofReadRefusal.INVALID
+        pairs.append((channel, category))
+    return ProofSnapshot(
+        row.checked_at,
+        StoredProof(
+            row.tenant_id,
+            row.certification,
+            row.generation,
+            row.holder_owner_key,
+            row.bot_user_id,
+            row.contents_sha256,
+            tuple(sorted(pairs)),
+            row.scan_started_at,
+            row.confirmed_at,
+        ),
+    )
+
+
+def _monotonic() -> float:
+    return asyncio.get_running_loop().time()
+
+
+async def confirm_proof_in(
+    session: AsyncSession, *, proof: StoredProof
+) -> ProofConfirmation | ProofReadRefusal:
+    if not await _observe_owner(session, proof.holder_owner_key):
+        return ProofReadRefusal.OWNER
+    statement = text(
+        """
+        {clock}
+        SELECT db_time.checked_at,
+               current_state.fresh_until,
+               EXISTS (
+                   SELECT 1
+                   FROM discord_signed_evidence AS p
+                   WHERE p.tenant_id = :tenant
+                     AND p.certification = :certification
+                     AND p.generation = :generation
+                     AND p.holder_owner_key = :owner
+                     AND p.bot_user_id = :bot
+                     AND p.contents_sha256 = :digest
+                     AND p.categories = :categories
+                     AND p.scan_started_at = :scan_started_at
+                     AND p.confirmed_at = :confirmed_at
+               ) AS same_proof,
+               {lease_current} AS same_acquisition,
+               {generation_current} AS current_generation,
+               ({positive_deadlines}) AS current_time_ok
+        FROM db_time
+        LEFT JOIN discord_audience_state AS current_state ON current_state.tenant_id = :tenant
+    """.format_map(
+            {
+                "clock": _CLOCK,
+                "lease_current": _LEASE_CURRENT,
+                "generation_current": _GENERATION_CURRENT,
+                "positive_deadlines": _POSITIVE_DEADLINES,
+            }
+        )
+    ).bindparams(bindparam("categories", type_=JSONB()))
+    params = {
+        "tenant": proof.tenant_id,
+        "certification": proof.certification,
+        "generation": proof.generation,
+        "owner": proof.holder_owner_key,
+        "bot": proof.bot_user_id,
+        "digest": proof.contents_sha256,
+        "categories": dict(proof.categories),
+        "scan_started_at": proof.scan_started_at,
+        "confirmed_at": proof.confirmed_at,
+        "scan_s": SIGNED_SCAN_S,
+        "proof_s": SIGNED_PROOF_S,
+    }
+    sampled_at = _monotonic()
+    row = (await session.execute(statement, params)).one()
+    if not row.same_acquisition:
+        return ProofReadRefusal.OWNER
+    if not row.same_proof:
+        return ProofReadRefusal.REPLACED
+    if not row.current_generation:
+        return ProofReadRefusal.EXPIRED
+    if row.checked_at < proof.confirmed_at:
+        return ProofReadRefusal.INVALID
+    if not row.current_time_ok:
+        return ProofReadRefusal.EXPIRED
+    return ProofConfirmation(row.checked_at, row.fresh_until, sampled_at)
