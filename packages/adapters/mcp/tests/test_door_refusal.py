@@ -540,3 +540,124 @@ async def test_registered_receiver_credential_is_refused_at_existing_http_and_fi
     with pytest.raises(Refused) as refused:
         await receiver.token(authorization["authorization"], "tools/call")
     assert (refused.value.stage, refused.value.code) == ("door", "bad_token")
+
+
+@pytest.mark.parametrize("role", ["user", "admin"])
+async def test_personal_read_key_has_no_management_or_agent_authority(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+) -> None:
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
+    from daimon.adapters.mcp.connector_relay import CONNECTOR_ROUTE
+    from daimon.core import bundle_handle
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.mcp_auth import mint_personal_read_key, verify_door_mcp_token
+    from daimon.core.slack_file_token import verify_file_token
+    from daimon.core.stores.accounts import set_role
+    from daimon.core.stores.domain import PersonalKeyOwner, Role
+    from daimon.core.stores.workspace_members import replace_members
+    from daimon.testing.factories import (
+        make_account,
+        make_platform_principal,
+        make_tenant,
+        make_web_person,
+    )
+
+    settings = _settings(mixed=True)
+    secret = "synthetic-personal-credential-signing-material"
+    settings.mcp.jwt_secret = SecretStr(secret)
+    now = datetime.now(UTC)
+    async with sessionmaker.begin() as db:
+        tenant = await make_tenant(db, workspace_id="1")
+        account = await make_account(db, tenant=tenant)
+        await set_role(db, account.id, Role(role))
+        person = await make_web_person(db, tenant=tenant, account=account)
+        principal = await make_platform_principal(
+            db,
+            tenant=tenant,
+            account=account,
+            platform="discord",
+            external_id="1001",
+        )
+        await replace_members(
+            db,
+            tenant_id=tenant.id,
+            members={"1001": role == "admin"},
+            workspace_name="Example",
+            now=now,
+        )
+        owner = PersonalKeyOwner(
+            tenant_id=tenant.id,
+            account_id=account.id,
+            person_id=person.id,
+            principal_id=principal.id,
+            platform="discord",
+            workspace_id="1",
+            platform_user_id="1001",
+        )
+        issued = await mint_personal_read_key(db, settings=settings, owner=owner)
+
+    def unexpected_http(_request):
+        pytest.fail("the personal key reached a provider or receiver")
+
+    auth = DaimonJWTVerifier(secret=secret.encode(), sessionmaker=sessionmaker)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(unexpected_http)) as upstream:
+        monkeypatch.setattr(identity_relay, "build_relay_clients", lambda _: {"billing": upstream})
+        async with AsyncAnthropic(api_key="synthetic", http_client=upstream) as provider:
+            app = create_mcp_app(
+                settings=settings,
+                sessionmaker=sessionmaker,
+                auth=auth,
+                anthropic=provider,
+            )
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="https://app.example",
+                headers={
+                    "authorization": f"Bearer {issued.token}",
+                    "accept": "application/json, text/event-stream",
+                },
+            ) as client:
+                for method, path, status in (
+                    ("POST", "/mcp", 401),
+                    ("POST", "/mcp-identity/billing", 401),
+                    ("POST", "/mcp-identity/unknown", 404),
+                    ("PUT", "/bundles", 401),
+                    ("POST", f"/eval-mcp/{uuid4()}/example", 401),
+                    ("POST", "/mcp" + CONNECTOR_ROUTE.format(server_key="example"), 401),
+                ):
+                    response = await client.request(
+                        method, path, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+                    )
+                    assert response.status_code == status, (method, path)
+                reserved = await client.post("/mcp-identity/orchard-ledger")
+                assert (reserved.status_code, reserved.content) == (503, b"")
+
+    (registration,) = eligible_door_registrations(settings)
+    async with sessionmaker() as db:
+        assert (
+            await verify_door_mcp_token(
+                db,
+                settings=settings,
+                registration=registration,
+                token=issued.token,
+                secret=secret.encode(),
+                now=now,
+            )
+            is None
+        )
+    assert verify_file_token(issued.token, secret=secret, now=int(now.timestamp())) is None
+    assert (
+        bundle_handle.verify(
+            secret,
+            issued.token,
+            tenant_id=tenant.id,
+            agent_id=uuid4(),
+            now=now,
+        )
+        is None
+    )

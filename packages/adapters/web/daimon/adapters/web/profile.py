@@ -9,17 +9,27 @@ another person.
 from __future__ import annotations
 
 import uuid
-from typing import Annotated, Literal
+from collections.abc import Callable, Coroutine
+from datetime import UTC
+from typing import Annotated, Any, Literal
 
+import asyncpg  # pyright: ignore[reportMissingTypeStubs]
+import jwt as pyjwt
 from anthropic import AsyncAnthropic
 from daimon.adapters.web.audit import audit
-from daimon.adapters.web.caller import WebCaller, current_caller
+from daimon.adapters.web.caller import WebCaller, current_caller, ttl_of
 from daimon.adapters.web.cookies import clear_cookie, session_cookie_name
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.core import coding_keys, profile
 from daimon.core.authz import Subject
 from daimon.core.defaults.metadata import MA_METADATA_KEY_NAME
+from daimon.core.errors import StoreError
 from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.personal_keys import (
+    PersonalKeyRefused,
+    issue_personal_key,
+    protect_personal_key_management,
+)
 from daimon.core.privacy import (
     PurgePreview,
     account_other_providers,
@@ -29,9 +39,11 @@ from daimon.core.privacy import (
 )
 from daimon.core.purge import purge_account
 from daimon.core.stores import identity as identity_store
-from daimon.core.stores import platform_names
-from fastapi import APIRouter, Depends, HTTPException, Response
-from pydantic import BaseModel
+from daimon.core.stores import mcp_tokens, platform_names
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, Field
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 Caller = Annotated[WebCaller, Depends(current_caller)]
@@ -80,6 +92,16 @@ class KeyOut(BaseModel):
     expires_at: str | None
     bound: bool
     client: str | None
+
+
+class PersonalKeyOut(BaseModel):
+    id: str
+    created_at: str
+    expires_at: str
+
+
+class IssuedPersonalKeyOut(PersonalKeyOut):
+    token: str = Field(repr=False)
 
 
 class ProfileOut(BaseModel):
@@ -137,6 +159,165 @@ def _uuid(raw: str) -> uuid.UUID:
         raise HTTPException(status_code=404, detail=GONE) from None
 
 
+async def _record_profile(
+    db: AsyncSession,
+    caller: WebCaller,
+    action: str,
+    *,
+    runtime: WebRuntime,
+) -> None:
+    await audit(
+        db,
+        tenant_id=caller.person.tenant_id,
+        actor_account_id=caller.person.account_id,
+        action=action,
+        target=_TARGET,
+        at=runtime.now(),
+    )
+
+
+class PersonalKeyRoute(APIRoute):
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handle = super().get_route_handler()
+
+        async def route(request: Request) -> Response:
+            try:
+                return await handle(request)
+            except PersonalKeyRefused as refusal:
+                if refusal.reason == "link":
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            "Daimon can’t match this key to your workspace account. "
+                            "Sign in with your workspace account."
+                        ),
+                    ) from refusal
+                status, detail = {
+                    "session": (401, "Sign in to continue."),
+                    "suspended": (403, "This account is suspended."),
+                    "membership": (403, "You don’t have access to company data in this team."),
+                    "unavailable": (
+                        503,
+                        "The company-data connection isn’t ready. Try again later.",
+                    ),
+                }[refusal.reason]
+                raise HTTPException(status_code=status, detail=detail) from refusal
+            except (
+                SQLAlchemyError,
+                StoreError,
+                OSError,
+                TimeoutError,
+                asyncpg.PostgresError,
+                asyncpg.InterfaceError,
+                pyjwt.exceptions.PyJWTError,
+            ):
+                raise HTTPException(
+                    status_code=503,
+                    detail="Daimon can’t check your access right now. Try again later.",
+                ) from None
+
+        return route
+
+
+async def _no_personal_key_options(request: Request) -> None:
+    if request.scope["query_string"]:
+        raise HTTPException(status_code=400, detail="This request doesn’t take any options.")
+    async for chunk in request.stream():
+        if chunk:
+            raise HTTPException(status_code=400, detail="This request doesn’t take any options.")
+
+
+def personal_keys_router(runtime: WebRuntime) -> APIRouter:
+    router = APIRouter(prefix="/api/profile/personal-keys", route_class=PersonalKeyRoute)
+
+    @router.get("")
+    async def list_personal_keys(request: Request, caller: Caller) -> list[PersonalKeyOut]:  # pyright: ignore[reportUnusedFunction]
+        await _no_personal_key_options(request)
+        async with runtime.sessionmaker.begin() as db:
+            await db.connection(
+                execution_options={
+                    "isolation_level": "READ COMMITTED",
+                    "postgresql_readonly": False,
+                }
+            )
+            await protect_personal_key_management(
+                db,
+                web_session=caller.session,
+                person=caller.person,
+                session_ttl=ttl_of(runtime),
+            )
+            rows = await mcp_tokens.list_account_personal_keys(
+                db,
+                tenant_id=caller.person.tenant_id,
+                account_id=caller.person.account_id,
+            )
+        keys: list[PersonalKeyOut] = []
+        for row in rows:
+            assert row.expires_at is not None
+            keys.append(
+                PersonalKeyOut(
+                    id=str(row.jti),
+                    created_at=row.created_at.astimezone(UTC).isoformat(),
+                    expires_at=row.expires_at.astimezone(UTC).isoformat(),
+                )
+            )
+        return keys
+
+    @router.post("", status_code=201)
+    async def create_personal_key(request: Request, caller: Caller) -> IssuedPersonalKeyOut:  # pyright: ignore[reportUnusedFunction]
+        await _no_personal_key_options(request)
+        async with runtime.sessionmaker.begin() as db:
+            await db.connection(
+                execution_options={
+                    "isolation_level": "READ COMMITTED",
+                    "postgresql_readonly": False,
+                }
+            )
+            issued = await issue_personal_key(
+                db,
+                settings=runtime.settings,
+                web_session=caller.session,
+                person=caller.person,
+                session_ttl=ttl_of(runtime),
+            )
+            await _record_profile(db, caller, "Created a company-data key", runtime=runtime)
+        return IssuedPersonalKeyOut(
+            id=str(issued.facts.jti),
+            created_at=issued.facts.created_at.isoformat(),
+            expires_at=issued.facts.expires_at.isoformat(),
+            token=issued.token,
+        )
+
+    @router.delete("/{key_id}")
+    async def revoke_personal_key(key_id: str, request: Request, caller: Caller) -> dict[str, bool]:  # pyright: ignore[reportUnusedFunction]
+        await _no_personal_key_options(request)
+        async with runtime.sessionmaker.begin() as db:
+            await db.connection(
+                execution_options={
+                    "isolation_level": "READ COMMITTED",
+                    "postgresql_readonly": False,
+                }
+            )
+            await protect_personal_key_management(
+                db,
+                web_session=caller.session,
+                person=caller.person,
+                session_ttl=ttl_of(runtime),
+            )
+            done = await mcp_tokens.revoke_account_personal_key(
+                db,
+                jti=_uuid(key_id),
+                tenant_id=caller.person.tenant_id,
+                account_id=caller.person.account_id,
+            )
+            if not done:
+                raise HTTPException(status_code=404, detail=GONE)
+            await _record_profile(db, caller, "Revoked a company-data key", runtime=runtime)
+        return {"ok": True}
+
+    return router
+
+
 def profile_router(runtime: WebRuntime) -> APIRouter:
     router = APIRouter(prefix="/api/profile")
 
@@ -163,16 +344,6 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
 
     def ref(names: dict[uuid.UUID, str], agent_id: uuid.UUID) -> AgentRef:
         return AgentRef(id=str(agent_id), name=names.get(agent_id, REMOVED_AGENT))
-
-    async def record(db: AsyncSession, caller: WebCaller, action: str) -> None:
-        await audit(
-            db,
-            tenant_id=caller.person.tenant_id,
-            actor_account_id=caller.person.account_id,
-            action=action,
-            target=_TARGET,
-            at=runtime.now(),
-        )
 
     @router.get("")
     async def read(caller: Caller) -> ProfileOut:  # pyright: ignore[reportUnusedFunction]
@@ -259,7 +430,7 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
                 )
             except profile.ProfileRefused as err:
                 raise HTTPException(status_code=404, detail=str(err)) from err
-            await record(db, caller, "Forgot personal memory")
+            await _record_profile(db, caller, "Forgot personal memory", runtime=runtime)
         return ForgetOut(removed=removed)
 
     @router.post("/connections/disconnect")
@@ -294,7 +465,7 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
         if not gone:
             raise HTTPException(status_code=404, detail=GONE)
         async with runtime.sessionmaker() as db, db.begin():
-            await record(db, caller, "Disconnected an account")
+            await _record_profile(db, caller, "Disconnected an account", runtime=runtime)
         return {"ok": True}
 
     @router.delete("/sign-ins/{identity_id}")
@@ -312,7 +483,7 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
                 raise HTTPException(status_code=409, detail=str(err)) from err
             if not done:
                 raise HTTPException(status_code=404, detail=GONE)
-            await record(db, caller, "Removed a sign-in")
+            await _record_profile(db, caller, "Removed a sign-in", runtime=runtime)
         return {"ok": True}
 
     @router.delete("/keys/{key_id}")
@@ -327,7 +498,7 @@ def profile_router(runtime: WebRuntime) -> APIRouter:
             )
             if not done:
                 raise HTTPException(status_code=404, detail=GONE)
-            await record(db, caller, "Revoked a coding key")
+            await _record_profile(db, caller, "Revoked a coding key", runtime=runtime)
         return {"ok": True}
 
     @router.get("/delete")
