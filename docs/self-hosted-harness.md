@@ -112,7 +112,7 @@ run outside Compose, since host checks cannot stop DNS rebinding.
 
 | Setting | Meaning |
 | --- | --- |
-| `DAIMON_MCP__PUBLIC_URL`, `DAIMON_MCP__JWT_SECRET` | Required. Each turn passes the harness a token for Daimon's tools, bound to the asker and revoked when the turn ends. Daimon sends it only over HTTPS, so the address must be HTTPS and reachable from the Docker host; the manager's proxy reaches it like any public address. If it resolves to a private address, list it in `HARNESS_POOL_EGRESS_ALLOW`. |
+| `DAIMON_MCP__PUBLIC_URL`, `DAIMON_MCP__JWT_SECRET` | Required. Each turn passes the harness a token for Daimon's tools, bound to the asker and revoked when the turn ends. Use an HTTPS address reachable from the Docker host; the manager's proxy reaches it like any public address. Plain http to a loopback address works only for a harness outside Docker on the same host, and `daimon selfhosted init` warns about it. If it resolves to a private address, list it in `HARNESS_POOL_EGRESS_ALLOW`. |
 | `DAIMON_SELFHOSTED__HARNESS_TOKEN_PRIMARY` | The bearer token the harness checks; Compose passes it as `HARNESS_TOKEN`. |
 | [`DAIMON_SELFHOSTED__MCP_CREDENTIAL_BINDINGS`](configuration.md#daimon_selfhosted__mcp_credential_bindings) | A JSON list of `{name, origin, tenants}` for third-party MCP credentials, which the harness holds as environment references named `HARNESS_MCP_CRED_*`. Set the harness's `HARNESS_MCP_CRED_BINDINGS` from the same source. |
 | [`DAIMON_SELFHOSTED__SINGLE_TENANT`](configuration.md#daimon_selfhosted__single_tenant) | `true` allows wildcard credential bindings; leave it off on a shared install. |

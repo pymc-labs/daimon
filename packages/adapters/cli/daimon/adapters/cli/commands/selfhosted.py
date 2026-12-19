@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import ipaddress
 import os
 import shlex
 from collections.abc import Awaitable, Callable
@@ -220,6 +221,24 @@ def _settings(database_url: str) -> Settings:
         ) from None
 
 
+def _public_url_warning(settings: Settings) -> str | None:
+    """A public URL a harness in Docker cannot reach: plain http, or the host's own loopback."""
+    url = settings.mcp.public_url
+    if url is None:
+        return None
+    host = (url.host or "").lower()
+    try:
+        loopback = ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        loopback = host == "localhost"
+    if url.scheme == "https" and not loopback:
+        return None
+    return (
+        f"DAIMON_MCP__PUBLIC_URL is {url}, which a harness in Docker cannot reach. Use an https "
+        "address the harness can reach; a harness outside Docker on this host can use it."
+    )
+
+
 def _keyless(settings: Settings) -> bool:
     """No Anthropic key and no other provider key: nothing else can answer a message."""
     return not anthropic_key_configured(settings.anthropic.resolved_api_key()) and not any(
@@ -237,6 +256,7 @@ class _Outcome:
     moved: list[str] = field(default_factory=list[str])
     seeded: bool = False
     failed: bool = False
+    warning: str | None = None
     todo: list[str] = field(default_factory=list[str])
 
 
@@ -483,7 +503,14 @@ def selfhosted_init_command(
                     session, tenant_id=tenant, environment_id=environment_id
                 )
                 policy = await load_backend_policy(session, tenant_id=tenant)
-            outcome = _Outcome(tenant, environment_id, agent_id, len(rows), chosen)
+            outcome = _Outcome(
+                tenant,
+                environment_id,
+                agent_id,
+                len(rows),
+                chosen,
+                warning=_public_url_warning(settings),
+            )
             if policy.explicit and LOOP.provider not in policy.enabled_backends:
                 outcome.todo.append(
                     "An admin must add selfhosted to this team's provider list "
@@ -540,6 +567,8 @@ def selfhosted_init_command(
         typer.echo(f"moved to self-hosted: {', '.join(outcome.moved)}")
     if outcome.seeded:
         typer.echo("default agents: seeded")
+    if outcome.warning:
+        typer.echo(f"warning: {outcome.warning}")
     for line in outcome.todo:
         typer.echo(f"to do: {line}")
     if outcome.failed:
