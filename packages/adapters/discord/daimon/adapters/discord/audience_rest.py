@@ -690,9 +690,9 @@ def validate_rest_payloads(
                 if overwrite.type == 0 and overwrite.id not in snapshot.role_permissions:
                     raise ReadFailed("overwrite_role_unresolved")
                 targets.add(target)
-            if "parent_id" not in row:
+            if room.type != 4 and "parent_id" not in row:
                 raise ReadFailed("category_missing")
-            parent_id = row["parent_id"]
+            parent_id = row.get("parent_id")
             if "thread_metadata" in row or "category_id" in row or "category" in row:
                 raise ReadFailed("category_invalid")
             if parent_id is not None:

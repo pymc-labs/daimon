@@ -411,8 +411,30 @@ def test_signed_validation_refuses_unsafe_ordinary_success(change, reason) -> No
             lambda p: p["channels"][0]["permission_overwrites"][0].update(type=0, id="9"),
             "overwrite_role_unresolved",
         ),
-        (_break("channels.0.parent_id"), "category_missing"),
+        pytest.param(_break("channels.0.parent_id"), "category_missing", id="room-parent-omitted"),
         (lambda p: p["channels"][0].update(parent_id="1"), "category_invalid"),
+        pytest.param(
+            lambda p: p["channels"].extend(
+                [
+                    {
+                        "id": "8",
+                        "name": "item-a",
+                        "type": 4,
+                        "parent_id": None,
+                        "permission_overwrites": [],
+                    },
+                    {
+                        "id": "9",
+                        "name": "item-b",
+                        "type": 4,
+                        "parent_id": "8",
+                        "permission_overwrites": [],
+                    },
+                ]
+            ),
+            "category_invalid",
+            id="nested-category",
+        ),
         (lambda p: p["threads"]["threads"][0].update(parent_id="9"), "thread_parent_unresolved"),
         (_break("threads.threads.0.thread_metadata.archived"), "thread_metadata"),
         (
@@ -420,14 +442,15 @@ def test_signed_validation_refuses_unsafe_ordinary_success(change, reason) -> No
             "thread_archived",
         ),
         (lambda p: p["channels"][0].update(permissions="0"), "permission_shape"),
-        (None, None),
+        pytest.param(None, None, id="category-parent-null"),
+        pytest.param(_break("channels.2.parent_id"), None, id="category-parent-omitted"),
     ],
 )
 def test_signed_validation_binds_bot_categories_and_complete_pages(change, reason):
     payloads = _signed_payloads()
     guild_id = str(fake.GUILD)
     payloads.update(now=NOW, bot_user_id=str(fake.BOT))
-    if change is not None:
+    if reason is not None:
         change(payloads)
         for key in ("guild", "channels", "threads"):
             payloads.setdefault(key, None)
@@ -437,6 +460,8 @@ def test_signed_validation_binds_bot_categories_and_complete_pages(change, reaso
     payloads["channels"].append(
         {"id": "8", "name": "item-a", "type": 4, "parent_id": None, "permission_overwrites": []}
     )
+    if change is not None:
+        change(payloads)
     original_page = payloads["member_pages"][0]
     payloads["member_pages"] = [
         original_page + [fake.rest_member(100 + n, fake.CORE) for n in range(992)],
