@@ -31,7 +31,7 @@ from typing import Literal, cast, get_args
 import structlog
 from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from daimon.core.authz import Surface
-from daimon.core.errors import TurnError
+from daimon.core.errors import TurnError, UserFacingError
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.ma_resolver import MAResolverMissError
 from daimon.core.media.files import WorkspaceFile, kept
@@ -387,11 +387,14 @@ def _exempt(value: str | None) -> ExemptReason | None:
 
 def _described(error: BaseException) -> str:
     """What the conversation shows of a failure: plain words for a lost file or a stale
-    approval, a turn's own renderable message, else a fixed line (the detail is logged)."""
+    approval, a turn's own renderable message or authored guidance, else a fixed line (the
+    detail is logged)."""
     if (lost := lost_files_copy(error) or stale_approval_copy(error)) is not None:
         return " ".join(lost)
     if isinstance(error, TurnError) and error.message:
         return error.message
+    if isinstance(error, UserFacingError) and str(error):
+        return str(error)
     return FAILED
 
 

@@ -761,10 +761,12 @@ async def test_a_message_queued_in_another_process_is_admitted_for_its_sender(
 
 def test_a_failure_shows_a_fixed_line_and_a_turns_own_message() -> None:
     """A raw exception (a query, a URL) never reaches the conversation; a turn's own message
-    does."""
-    from daimon.core.errors import TurnError
+    and authored guidance do."""
+    from daimon.core.errors import SessionRetired, TurnError
 
     raw = RuntimeError("connection to postgres://user:secret@db/daimon failed")
     assert chats._described(raw) == chats.FAILED  # pyright: ignore[reportPrivateUsage]
     refused = TurnError(kind="refused", message="the model refused the request (policy)")
     assert chats._described(refused) == refused.message  # pyright: ignore[reportPrivateUsage]
+    retired = SessionRetired("This conversation ended. Start a new one to go on.")
+    assert chats._described(retired) == str(retired)  # pyright: ignore[reportPrivateUsage]
