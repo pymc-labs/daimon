@@ -761,9 +761,11 @@ async def read_events(
 
 
 async def running_turn_start(session: AsyncSession, session_id: str) -> int:
-    """The sequence the session's running root turn follows: the last event of an earlier
-    turn (a late reconciled end of one aside), so `read_events(after=...)` reads that turn
-    alone. -1 reads all, as when no turn is running."""
+    """The sequence just before the session's running root turn's first event, so
+    `read_events(after=...)` reads that turn and what follows it. Late events of earlier
+    turns (a reconciled end, a late usage record) sit inside that range and are skipped
+    by their type. A running turn with no event yet reads nothing; -1 reads all, as when
+    no turn is running."""
     active = await session.scalar(
         select(JournalSession.projection["active_root_turn"].astext).where(
             JournalSession.session_id == session_id
@@ -771,16 +773,17 @@ async def running_turn_start(session: AsyncSession, session_id: str) -> int:
     )
     if active is None:
         return -1
-    turn = Journal.event["turn_id"].astext
-    before = await session.scalar(
-        select(func.max(Journal.sequence)).where(
-            Journal.session_id == session_id,
-            turn.is_not(None),
-            turn != active,
-            Journal.event["type"].astext != "session.turn_ended",
+    first = await session.scalar(
+        select(func.min(Journal.sequence)).where(
+            Journal.session_id == session_id, Journal.event["turn_id"].astext == active
         )
     )
-    return -1 if before is None else before
+    if first is not None:
+        return first - 1
+    last = await session.scalar(
+        select(func.max(Journal.sequence)).where(Journal.session_id == session_id)
+    )
+    return -1 if last is None else last
 
 
 async def projection(
