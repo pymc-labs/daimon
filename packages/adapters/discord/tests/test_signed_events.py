@@ -1689,13 +1689,16 @@ def test_sdk_audit_change_keys_have_target_meanings():
     actions = sdk.resolve("audit_log", "AuditLogEvent")
     fields = _sdk_audit_fields(sdk)
     assert actions[0] == "literal"
+    assert len(actions[1:]) == 67
     assert set(actions[1:]) == set(_SDK_AUDIT_KEYS_BY_ACTION) == set(_AUDIT_CASES)
     assert set(fields) == {
         key for _, properties in _SDK_AUDIT_KEYS_BY_ACTION.values() for key in properties
     }
+    assert len(set(fields) - {"<target_id>"}) == 86
     assert "<target_id>" in fields
     assert all(set(sides) == {"old_value", "new_value"} for sides in fields.values())
 
+    routing_errors = []
     for action, (kind, properties) in _SDK_AUDIT_KEYS_BY_ACTION.items():
         rule = signed_events._AUDIT_RULES[action]
         assert rule.kind == kind, (action, kind, rule)
@@ -1704,7 +1707,8 @@ def test_sdk_audit_change_keys_have_target_meanings():
                 edge = signed_events._child(_sdk_audit_value_node(action, key), side)
                 actual = (edge.kind, edge.shape, edge.context) if edge is not None else None
                 expected = _SDK_AUDIT_EDGES.get((kind, key))
-                assert actual == expected, (action, key, side, field.location, expected, actual)
+                if actual != expected:
+                    routing_errors.append((action, key, side, field.location, expected, actual))
                 if meaning == "C":
                     assert key in signed_events._AUDIT_COSMETIC[kind], (action, key, side)
                 elif meaning == "V":
@@ -1720,9 +1724,38 @@ def test_sdk_audit_change_keys_have_target_meanings():
         (21, "prune_delete_days", 1, U),
     ):
         for side in ("old_value", "new_value"):
-            assert signed_events._child(_sdk_audit_value_node(action, key), side) is None
+            edge = signed_events._child(_sdk_audit_value_node(action, key), side)
+            if edge is not None:
+                routing_errors.append((action, key, side, "unregistered property", None, edge))
             payload, _ = _AUDIT_CASES[action]
             _assert_effect(AUDIT, {**payload, "changes": [{"key": key, side: value}]}, expected)
+    assert not routing_errors, "\n".join(map(str, routing_errors))
+
+    for action, key, sdk_shape, valid, invalid in (
+        (1, "region", ("bool",), ("x", None), (True,)),
+        (11, "rtc_region", ("bool",), ("x", None), (True,)),
+        (24, "nick", ("bool",), ("x", None), (True,)),
+        (24, "communication_disabled_until", ("int",), (Z, None), (1, "bad")),
+        (31, "tags", ("str",), ({"bot_id": "3"},), ("x",)),
+        (91, "tags", ("str",), ("x",), ()),
+        (81, "enabled_emoticons", ("bool",), (True,), ()),
+    ):
+        payload, _ = _AUDIT_CASES[action]
+        for side, field in fields[key].items():
+            assert field.shape == sdk_shape, (action, key, side, field.location)
+            for values, expected in ((valid, N), (invalid, U)):
+                for value in values:
+                    _assert_effect(
+                        AUDIT, {**payload, "changes": [{"key": key, side: value}]}, expected
+                    )
+    payload, _ = _AUDIT_CASES[81]
+    for side in ("old_value", "new_value"):
+        for value, expected in ((True, N), (1, U)):
+            _assert_effect(
+                AUDIT,
+                {**payload, "changes": [{"key": "enable_emoticons", side: value}]},
+                expected,
+            )
 
 
 def test_sdk_message_components_cover_concrete_types():
@@ -1805,7 +1838,8 @@ def test_sdk_dispatch_payload_paths_have_explicit_meanings():
     client = discord.Client(intents=discord.Intents.default())
     dispatches = set(client._connection.parsers)
     assert dispatches == set(signed_events._DISPATCH_RULES) == set(_DISPATCH_CASES)
-    _, _, issues = _sdk_payload_walk(_installed_sdk(), dispatches)
+    _, occurrences, issues = _sdk_payload_walk(_installed_sdk(), dispatches)
+    issues.extend(_sdk_exemption_issues(occurrences))
     assert not issues, "\n".join(issues)
 
 
@@ -3718,6 +3752,7 @@ def _new_exemption_cases():
         "1",
     )
     yield "application-owner-matching", "INTEGRATION_CREATE", _app({"owner": BOT}), N, "1"
+    yield "application-owner-partial", "INTEGRATION_CREATE", _app({"owner": {"id": "3"}}), N, "1"
     yield "application-owner-contradiction", "INTEGRATION_CREATE", _app({"owner": U3}), U, "1"
     yield from reports(
         "application-owner", "INTEGRATION_CREATE", _app({"owner": BOT}), ("application", "owner")

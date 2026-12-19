@@ -1213,7 +1213,7 @@ def _resolve(
             reference = scope.source.data.get("message_reference")
             source_guild = guild
             if isinstance(reference, dict) and "guild_id" in reference:
-                source_guild = _id(_object(reference)["guild_id"])
+                source_guild = _id(cast("_Object", reference)["guild_id"])
             try:
                 ref = _reference(scope.source.data["message_reference"])
             except (KeyError, ValueError):
