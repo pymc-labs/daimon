@@ -85,15 +85,22 @@ class Reply:
         """The backend can take steered messages from now on; only the session of the turn
         that bound this reply opens it, never a helper's turn running inside it."""
         if self._steer is None and not self._closed and session == self.session:
-            turn = contextvars.copy_context()  # an offer comes from another task's context
+            # Offers and settling come from other tasks' contexts; both calls run in the turn's.
+            turn = contextvars.copy_context()
+
+            async def run_in_turn[T](work: Callable[[], Awaitable[T]]) -> T:
+                async def call() -> T:
+                    return await work()
+
+                return await asyncio.create_task(call(), context=turn.copy())
 
             async def in_turn(text: str, key: str, media: Sequence[MediaBlockParam]) -> str:
-                async def post() -> str:
-                    return await steer(text, key, media)
+                return await run_in_turn(lambda: steer(text, key, media))
 
-                return await asyncio.create_task(post(), context=turn.copy())
+            async def end_in_turn() -> None:
+                await run_in_turn(end)
 
-            self._steer, self._end = in_turn, end
+            self._steer, self._end = in_turn, end_in_turn
 
     def offer(
         self, person: str, text: str, key: str, load: Load | None = None
@@ -156,8 +163,10 @@ class Reply:
                 break
             if not self._ended and self._end is not None:
                 self._ended = True
-                with contextlib.suppress(Exception):
+                try:
                     await self._end()
+                except Exception:
+                    log.warning("steering.end_failed", exc_info=True)
             else:
                 await asyncio.sleep(_ASK_GAP_S)
             state = await _status(self._steer, key, *post)

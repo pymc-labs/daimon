@@ -343,3 +343,33 @@ async def test_settling_cuts_a_slow_offer_without_cancelling_its_caller(monkeypa
     assert await offered is False, "the caller hears 'not taken', never a cancellation"
     assert not await steering.took("m1") and harness.posts == []
 
+
+async def test_ending_a_turn_runs_in_its_context_like_the_steer_and_a_failure_is_logged():
+    from contextvars import ContextVar
+
+    from structlog.testing import capture_logs
+
+    marker: ContextVar[str | None] = ContextVar("marker", default=None)
+    seen: list[str | None] = []
+
+    async def steer(text: str, key: str, media: Any) -> str:
+        seen.append(marker.get())
+        return "queued"
+
+    async def end() -> None:
+        seen.append(marker.get())
+        raise ConnectionError
+
+    async def in_turn() -> steering.Reply:
+        marker.set("turn")
+        reply = steering.begin()
+        steering.bind("ann", "s", profile="selfhosted.loop")
+        reply.open("s", steer, end)
+        return reply
+
+    reply = await asyncio.create_task(in_turn())
+    with capture_logs() as logs:
+        assert await steering.offer(reply, "ann", "also", "m1")
+        await steering.settle(reply)
+    assert seen[:2] == ["turn", "turn"], "the steer and the end both run in the turn's context"
+    assert [entry["event"] for entry in logs].count("steering.end_failed") == 1
