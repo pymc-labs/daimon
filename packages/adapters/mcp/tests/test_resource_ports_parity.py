@@ -356,7 +356,12 @@ class SessionFactory:
         """No feature revision: an unknown tenant resolves every feature to its default."""
 
     async def scalars(self, *args: object) -> Any:
-        return SimpleNamespace(all=list)
+        return _Rows()
+
+
+class _Rows(list[Any]):
+    def all(self) -> list[Any]:
+        return []
 
 
 @asynccontextmanager
