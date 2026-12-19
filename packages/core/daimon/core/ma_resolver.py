@@ -352,12 +352,18 @@ async def _is_live_environment(client: AsyncAnthropic, env_id: str, tenant_id: u
     return obj.archived_at is None and obj.metadata.get(MA_METADATA_KEY_TENANT) == str(tenant_id)
 
 
-async def _list_tag_ids(client: AsyncAnthropic, tenant_id: uuid.UUID, kind: Kind) -> dict[str, str]:
+async def _list_tag_ids(
+    client: AsyncAnthropic,
+    tenant_id: uuid.UUID,
+    kind: Kind,
+    records: async_sessionmaker[AsyncSession] | None = None,
+) -> dict[str, str]:
     agents: list[BetaManagedAgentsAgent] | None = None
     if kind == "agent":
         resources = agents = await list_agents_by_tenant(client, tenant_id=tenant_id)
     else:
-        resources = await list_environments_by_tenant(client, tenant_id=tenant_id)
+        # `records` adds the Daimon-owned ones, such as the one `selfhosted init` makes.
+        resources = await list_environments_by_tenant(client, tenant_id=tenant_id, records=records)
     canonical: dict[str, tuple[str, object, str | None]] = {}
     duplicates: dict[str, list[str | None]] = {}
     for resource in resources:
@@ -410,14 +416,18 @@ def _route_builtin(
 
 
 async def _lookup_tags(
-    client: AsyncAnthropic, tenant_id: uuid.UUID, kind: Kind, cache: ResolverCache
+    client: AsyncAnthropic,
+    tenant_id: uuid.UUID,
+    kind: Kind,
+    cache: ResolverCache,
+    records: async_sessionmaker[AsyncSession] | None = None,
 ) -> dict[str, str]:
     scope = (tenant_id, kind)
     task = cache.inflight.get(scope)
     if task is None:
 
         async def load() -> dict[str, str]:
-            found = await _list_tag_ids(client, tenant_id, kind)
+            found = await _list_tag_ids(client, tenant_id, kind, records)
             for name, resource_id in found.items():
                 cache[(tenant_id, kind, name)] = resource_id
             return found
@@ -473,6 +483,7 @@ async def resolve_environment(
     apply_callable: Callable[[], Awaitable[object]],
     cache: ResolverCache,
     cached_id: str | None = None,
+    records: async_sessionmaker[AsyncSession] | None = None,
 ) -> str:
     return await _resolve(
         kind="environment",
@@ -483,6 +494,7 @@ async def resolve_environment(
         apply_callable=apply_callable,
         cache=cache,
         liveness=_is_live_environment,
+        records=records,
     )
 
 
@@ -496,6 +508,7 @@ async def _resolve(
     apply_callable: Callable[[], Awaitable[object]],
     cache: ResolverCache,
     liveness: Callable[[AsyncAnthropic, str, uuid.UUID], Awaitable[bool]],
+    records: async_sessionmaker[AsyncSession] | None = None,
 ) -> str:
     key: _CacheKey = (tenant_id, kind, daimon_tag)
 
@@ -512,7 +525,7 @@ async def _resolve(
         return hit
 
     # 3. tag lookup
-    found = (await _lookup_tags(client, tenant_id, kind, cache)).get(daimon_tag)
+    found = (await _lookup_tags(client, tenant_id, kind, cache, records)).get(daimon_tag)
     if found is not None:
         cache[key] = found
         return found
@@ -526,7 +539,7 @@ async def _resolve(
     )
     await apply_callable()
 
-    retried = (await _lookup_tags(client, tenant_id, kind, cache)).get(daimon_tag)
+    retried = (await _lookup_tags(client, tenant_id, kind, cache, records)).get(daimon_tag)
     if retried is not None:
         cache[key] = retried
         return retried

@@ -1720,6 +1720,7 @@ async def _admit_gates(
                 cached_id=None,
                 apply_callable=_apply,
                 cache=deps.resolver_cache,
+                records=deps.sessionmaker,
             )
 
             # A bound thread resolves its responder by concrete id, never by name: a

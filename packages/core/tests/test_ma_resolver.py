@@ -1053,6 +1053,33 @@ async def test_resolve_environment_400_invalid_falls_through_to_tag_lookup(
     assert out == "env_fresh", "400 on cached env id should re-resolve via tag"
 
 
+async def test_resolve_environment_finds_the_record_selfhosted_init_made_on_a_keyed_install(
+    db_session, db_session_factory, resolver_cache: ResolverCache
+) -> None:
+    from daimon.core.stores.selfhosted_resources import SelfHostedEnvironments
+    from daimon.testing.factories import make_account, make_tenant
+
+    from .stores.test_selfhosted_resources import environment_spec, scope
+
+    tenant = await make_tenant(db_session)
+    account = await make_account(db_session, tenant=tenant)
+    await db_session.commit()
+    made = await SelfHostedEnvironments(db_session_factory).create(
+        scope(str(tenant.id), str(account.id)), environment_spec("daimon"), key="init"
+    )
+    router = MARouter()
+    router.add("GET", r"/v1/environments$", lambda _r, _m: list_response([]))
+
+    out = await _resolve_environment(
+        build_fake_anthropic(router.dispatch),
+        tenant_id=tenant.id,
+        cache=resolver_cache,
+        records=db_session_factory,
+    )
+
+    assert out == made.ref.id
+
+
 async def test_resolve_environment_archived_falls_through_to_tag_lookup(
     tenant_id: uuid.UUID,
     resolver_cache: ResolverCache,
