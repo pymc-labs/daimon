@@ -195,7 +195,7 @@ class PersonalKeyRoute(APIRoute):
                 status, detail = {
                     "session": (401, "Sign in to continue."),
                     "suspended": (403, "This account is suspended."),
-                    "membership": (403, "You don’t have access to company data in this team."),
+                    "membership": (403, "You don’t have access to company data in this workspace."),
                     "unavailable": (
                         503,
                         "The company-data connection isn’t ready. Try again later.",

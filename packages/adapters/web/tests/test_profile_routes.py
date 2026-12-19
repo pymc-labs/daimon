@@ -366,14 +366,14 @@ async def test_personal_read_key_is_issued_only_to_the_verified_account(personal
         ("query", 400, "This request doesn’t take any options."),
         ("empty-object", 400, "This request doesn’t take any options."),
         ("duration", 400, "This request doesn’t take any options."),
-        ("visitor", 403, "You don’t have access to company data in this team."),
+        ("visitor", 403, "You don’t have access to company data in this workspace."),
         ("suspended", 403, "This account is suspended."),
         (
             "no-principal",
             403,
             "Daimon can’t match this key to your workspace account. Sign in with your workspace account.",
         ),
-        ("no-sync", 403, "You don’t have access to company data in this team."),
+        ("no-sync", 403, "You don’t have access to company data in this workspace."),
         ("no-member", 403, "You're no longer in this workspace."),
         ("no-secret", 503, "The company-data connection isn’t ready. Try again later."),
         ("short-secret", 503, "The company-data connection isn’t ready. Try again later."),
@@ -696,7 +696,7 @@ async def test_personal_key_rechecks_the_browser_after_the_dependency(
     if change.startswith("suspended"):
         expected = (403, {"detail": "This account is suspended."})
     elif change == "archived":
-        expected = (403, {"detail": "You don’t have access to company data in this team."})
+        expected = (403, {"detail": "You don’t have access to company data in this workspace."})
     else:
         expected = (401, {"detail": "Sign in to continue."})
     assert (response.status_code, response.json()) == expected
@@ -921,7 +921,7 @@ async def test_personal_key_owner_rechecks_attachment_and_membership(
     refused = await client.post(_PERSONAL_KEYS)
     details = {
         "link": "Daimon can’t match this key to your workspace account. Sign in with your workspace account.",
-        "membership": "You don’t have access to company data in this team.",
+        "membership": "You don’t have access to company data in this workspace.",
     }
     assert (refused.status_code, refused.json()) == (403, {"detail": details[expected]})
     async with factory() as db:
@@ -1179,7 +1179,7 @@ async def test_personal_issuance_requires_a_supported_team(personal_web):
     reply = await client.post(_PERSONAL_KEYS)
     assert (reply.status_code, reply.json()) == (
         403,
-        {"detail": "You don’t have access to company data in this team."},
+        {"detail": "You don’t have access to company data in this workspace."},
     )
     async with factory() as db:
         assert await db.scalar(text("SELECT count(*) FROM mcp_tokens")) == 0
@@ -1189,7 +1189,7 @@ async def test_personal_issuance_requires_a_supported_team(personal_web):
 @pytest.mark.parametrize(
     ("case", "status", "detail"),
     [
-        ("foreign", 403, "You don’t have access to company data in this team."),
+        ("foreign", 403, "You don’t have access to company data in this workspace."),
         (
             "second-present",
             403,
@@ -1210,10 +1210,10 @@ async def test_personal_issuance_requires_a_supported_team(personal_web):
             403,
             "Daimon can’t match this key to your workspace account. Sign in with your workspace account.",
         ),
-        ("archived-recent", 403, "You don’t have access to company data in this team."),
+        ("archived-recent", 403, "You don’t have access to company data in this workspace."),
         ("archived-due", 401, "Sign in to continue."),
-        ("unready", 403, "You don’t have access to company data in this team."),
-        ("retired", 403, "You don’t have access to company data in this team."),
+        ("unready", 403, "You don’t have access to company data in this workspace."),
+        ("retired", 403, "You don’t have access to company data in this workspace."),
     ],
 )
 async def test_personal_key_requires_unique_current_team_standing(
