@@ -85,6 +85,8 @@ from daimon.core.channel_visibility import (
     discord_channel_permissions,
 )
 from daimon.core.permissions import home_of, limited_ids, readable_from
+from daimon_door import JsonValue
+from daimon_door._json import json_value
 from pydantic import ValidationError
 
 #: The one open Space of a workspace that names none.
@@ -187,6 +189,11 @@ class SpaceSpec:
     carried_settings: Mapping[str, object] = field(default_factory=dict[str, object], hash=False)
     """The `CARRIED_KEYS` the Space holds, as stored, empty or not: Daimon reads none of them
     and they open nothing. Kept so that saving the Spaces again writes them back unchanged."""
+    server_settings: Mapping[str, Mapping[str, JsonValue]] = field(
+        default_factory=dict[str, Mapping[str, JsonValue]],
+        hash=False,
+        repr=False,
+    )
 
     @property
     def pinned(self) -> bool:
@@ -203,11 +210,18 @@ class SpaceSpec:
 
     def to_json(self) -> dict[str, Any]:
         """The stored form: the YAML's own keys, so reading it back is the same check."""
+        blocks = {
+            name: _server_block(
+                self.server_settings.get(name, {}),
+                where=f"space {self.name!r} mcp_servers[{name!r}]",
+            )
+            for name in self.mcp_servers
+        }
         return {
             "rooms": list(self.rooms),
             "member_roles": list(self.member_roles),
             "guest_roles": list(self.guest_roles),
-            "mcp_servers": list(self.mcp_servers),
+            "mcp_servers": blocks if any(blocks.values()) else list(self.mcp_servers),
             "repos_read": list(self.repos_read),
             "repos_write": list(self.repos_write),
             "agent": self.agent,
@@ -282,8 +296,74 @@ def _discord_ids(value: object, *, where: str, strict: bool) -> tuple[str, ...]:
     return tuple(dict.fromkeys(ids))
 
 
-def _names(value: object, *, where: str) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(_text(entry, where=where) for entry in _entries(value, where=where)))
+def _server_block(raw: object, *, where: str) -> dict[str, JsonValue]:
+    invalid = f"{where} must be a JSON object of finite values"
+    try:
+        block = json_value(raw)
+    except ValueError:
+        # The copier can hit the interpreter's integer limit before making a copy.
+        block = None
+    else:
+        if not isinstance(block, dict):
+            raise ValueError(invalid) from None
+    if not isinstance(raw, Mapping):
+        raise ValueError(invalid) from None
+
+    pending: list[object] = [raw if block is None else block]
+    seen: set[int] = set()
+    while pending:
+        item = pending.pop()
+        if isinstance(item, Mapping | list):
+            # The original input can contain cycles when the copier refused it.
+            container = cast("Mapping[object, object] | list[object]", item)
+            identity = id(container)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            if isinstance(container, Mapping):
+                pending.extend(container)
+                pending.extend(container.values())
+            else:
+                pending.extend(container)
+        elif isinstance(item, bool):
+            continue
+        elif isinstance(item, int):
+            try:
+                too_large = len(str(abs(item))) > 131072
+            except ValueError:
+                too_large = True
+            if too_large:
+                raise ValueError(f"{where} contains an integer too large to store") from None
+        elif block is not None:
+            if isinstance(item, float):
+                raise ValueError(f"{where} must use integers for numbers") from None
+            if isinstance(item, str) and "\x00" in item:
+                raise ValueError(f"{where} must not contain U+0000") from None
+
+    if block is None:
+        raise ValueError(invalid) from None
+    return block
+
+
+def _server_settings(value: object, *, where: str) -> dict[str, dict[str, JsonValue]]:
+    if value is None:
+        return {}
+    if isinstance(value, list | tuple):
+        entries = _entries(cast("list[object] | tuple[object, ...]", value), where=where)
+        names = dict.fromkeys(_text(entry, where=where) for entry in entries)
+        return {name: {} for name in names}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{where} must be a list or a mapping")
+
+    blocks: dict[str, dict[str, JsonValue]] = {}
+    for key, raw_block in cast("Mapping[object, object]", value).items():
+        if not isinstance(key, str):
+            raise ValueError(f"{where} must use text server names")
+        name = _text(key, where=where)
+        if name in blocks:
+            raise ValueError(f"{where} names {name!r} twice")
+        blocks[name] = _server_block(raw_block, where=f"{where}[{name!r}]")
+    return blocks
 
 
 def _repo_id_map(repo_ids: Mapping[str, object] | None) -> dict[str, str]:
@@ -398,12 +478,13 @@ def _space(
     if not members and not guests:
         raise ValueError(f"{at} names no member_roles or guest_roles: nobody could use it")
     agent = raw.get("agent")
+    blocks = _server_settings(raw.get("mcp_servers"), where=f"{at} mcp_servers")
     return SpaceSpec(
         name=name,
         rooms=_discord_ids(raw.get("rooms"), where=f"{at} rooms", strict=strict_ids),
         member_roles=members,
         guest_roles=guests,
-        mcp_servers=_names(raw.get("mcp_servers"), where=f"{at} mcp_servers"),
+        mcp_servers=tuple(blocks),
         repos_read=_repos(
             raw.get("repos_read"),
             where=f"{at} repos_read",
@@ -418,6 +499,7 @@ def _space(
         ),
         agent=None if agent is None else _text(agent, where=f"{at} agent"),
         carried_settings={key: raw[key] for key in CARRIED_KEYS if key in raw},
+        server_settings=blocks,
     )
 
 

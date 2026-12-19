@@ -24,7 +24,7 @@ from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import structlog
 from daimon.core._models import AccessPolicyRevision, Tenant, TenantAccessPolicyRecord
@@ -51,6 +51,9 @@ from sqlalchemy import CursorResult, delete, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
+
+if TYPE_CHECKING:
+    from daimon.core.spaces import SpaceSpec
 
 log = structlog.get_logger(__name__)
 
@@ -305,14 +308,19 @@ async def spaces_on(session: AsyncSession, tenant_id: uuid.UUID) -> bool:
     return await switch_on(session, tenant_id, "spaces")
 
 
-def _check_spaces(policy: TenantAccessPolicy) -> None:
-    """Raise `ValueError` when the policy's Spaces do not pass `daimon.core.spaces.spaces_of`.
+def _check_spaces(policy: TenantAccessPolicy) -> dict[str, SpaceSpec]:
+    """Compile the Spaces, raising `ValueError` when they fail validation.
     Imported here: `daimon.core.spaces` imports this store through the permissions."""
     if not policy.spaces and not policy.excluded_room_ids:
-        return
+        return {}
     from daimon.core.spaces import spaces_of
 
-    spaces_of(policy.model_dump(mode="json", include={"spaces", "excluded_room_ids"}))
+    return spaces_of(
+        {
+            "spaces": policy.spaces,
+            "excluded_room_ids": policy.excluded_room_ids,
+        }
+    )
 
 
 _SHADOW_LOGGED: dict[uuid.UUID, float] = {}
@@ -572,9 +580,13 @@ async def set_access_policy(
         raise ValueError(
             "Discord roles require a Discord tenant and cannot include @everyone (guild id)"
         )
-    _check_spaces(policy)
-    await _role_lists_changed(session, tenant_id, policy)
+    spaces = _check_spaces(policy)
     payload = policy.model_dump(mode="json")
+    # Compilation preserves order but can normalize Space names. Keep the payload's keys.
+    for stored_space, spec in zip(payload.get("spaces", {}).values(), spaces.values(), strict=True):
+        if "mcp_servers" in stored_space:
+            stored_space["mcp_servers"] = spec.to_json()["mcp_servers"]
+    await _role_lists_changed(session, tenant_id, policy)
     # A list that differs from the deployment default is a choice even when the
     # caller rebuilt the policy from a defaulted one (a model_dump round trip).
     explicit = payload.pop("backends_explicit") or tuple(policy.enabled_backends) != (
