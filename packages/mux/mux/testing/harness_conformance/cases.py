@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
@@ -415,13 +416,31 @@ async def split_arguments(ctx: CaseContext) -> None:
 
 
 async def skills_delivery(ctx: CaseContext) -> None:
-    marker = f"SKILL-MARKER-{uuid4().hex}"
-    skill = InlineSkill(name="conformance-skill", files={"SKILL.md": f"# Conformance\n{marker}\n"})
-    ctx.script(say("skilled"))
+    """The prompt lists a skill by name, path and description, never its body; the model reads
+    the body from that path."""
+    name, description, body = "conformance-skill", f"SKILL-ABOUT-{uuid4().hex}", uuid4().hex
+    text = f"---\nname: {name}\ndescription: {description}\n---\n# Conformance\nSKILL-BODY-{body}\n"
+    skill = InlineSkill(name=name, files={"SKILL.md": text})
+    ctx.script(say("listed"))
     run = await ctx.run_turn(ctx.turn_request(skills=[skill]))
     check(run.outcome == "completed", f"outcome {run.outcome}")
     [seen] = ctx.model_requests()
-    check(marker in seen.text(), "the skill content never reached the model")
+    prompt = seen.text()
+    listed = re.search(rf"{name}[^/\"]*?(/[^\s\"\\]*/SKILL\.md)", prompt)
+    if listed is None:
+        raise AssertionError("the prompt does not list the skill by name and path")
+    check(description in prompt, "the prompt does not carry the skill's description")
+    check(body not in prompt, "the skill's body was put in the prompt")
+    read = call_tool(ctx.tool("read"), {"path": listed[1]}, call_id="skill")
+    ctx.script(read, say("read"))
+    run = await ctx.run_turn(ctx.turn_request(skills=[skill]))
+    check(run.outcome == "completed", f"outcome {run.outcome}")
+    result = ctx.tool_result(run.events, "skill").data
+    check(
+        result.get("is_error") is not True and body in text_of(result["output"]),
+        f"the file at the listed path does not hold the skill's body: {result}",
+    )
+    check(body in ctx.model_requests()[-1].text(), "the skill's body never reached the model")
 
 
 async def mcp_delivery(ctx: CaseContext) -> None:
