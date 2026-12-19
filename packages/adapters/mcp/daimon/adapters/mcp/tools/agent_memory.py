@@ -25,7 +25,7 @@ from daimon.core.host_memory import (
 )
 from daimon.core.ma_identity import derive_agent_uuid
 from daimon.core.memory_store import ANTHROPIC_MEMORY_UNAVAILABLE, keeps_daimon_memory
-from daimon.core.provider_routine import routine_of_scope, workflow_of_scope
+from daimon.core.provider_routine import routine_of_scope
 from daimon.core.routines import mounts_personal_memory
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.routines import get_routine
@@ -42,7 +42,7 @@ async def open_host_memory(
     personal: bool,
 ) -> HostMemory:
     """The turn's memory store, refused where a Claude session would mount none."""
-    if auth.routine_id is not None or auth.execution_id is not None or auth.is_external_agent:
+    if auth.routine_id is not None or auth.is_external_agent:
         raise ToolError("Memory tools need a conversation.")
     selfhosted = auth.anthropic_disabled
     if not selfhosted and not auth.no_confirmation_surface:
@@ -60,8 +60,27 @@ async def open_host_memory(
             )
         if chat is None or chat.account_id != auth.account_id:
             raise ToolError("Memory is not available for this agent.")
+    step = None
+    if auth.execution_id is not None or auth.workflow_run_id is not None:
+        # A workflow step reads memory as a Claude step mounts it (`agent_step.tools_of`): with
+        # its granted built-ins or `memory: personal`, read-only.
+        if auth.workflow_run_id is not None:
+            async with runtime.session_factory() as session:
+                step = await bound_step(
+                    session,
+                    tenant_id=auth.tenant_id,
+                    run_id=auth.workflow_run_id,
+                    execution_id=auth.execution_id,
+                )
+        if step is None:
+            raise ToolError("Memory tools need a conversation.")
     # An agent chat reads memory as its Claude session mounts it: read-only, built-ins off.
-    if not origin.attended and not auth.host_builtins and chat is None:
+    if (
+        not origin.attended
+        and not auth.host_builtins
+        and chat is None
+        and not (step is not None and step.personal)
+    ):
         # Memory is a built-in on Claude too: off unattended unless policy allows it.
         raise ToolError("Memory is off when nobody is in the conversation.")
     feature_place = FeaturePlace.of(
@@ -83,6 +102,7 @@ async def open_host_memory(
         origin.memory_read_only is not False
         or (is_dm and features.on("dm_memory_read_only"))
         or chat is not None
+        or step is not None
     )
     if is_dm and origin.platform == "discord":
         # The audience mode adds to the switch above: `on` makes a DM turn read-only.
@@ -105,15 +125,9 @@ async def open_host_memory(
         async with runtime.session_factory() as session:
             routine = await get_routine(session, routine_id, tenant_id=auth.tenant_id)
         routine_posts = routine is None or not mounts_personal_memory(routine)
-    elif personal and (run_id := workflow_of_scope(origin.thread_id)) is not None:
+    elif personal and step is not None:
         # A provider step's, as `HeadlessLaneTurn` mounts it: `memory: personal`, unposted.
-        async with runtime.session_factory() as session:
-            bound = await bound_step(
-                session, tenant_id=auth.tenant_id, run_id=run_id, execution_id=auth.execution_id
-            )
-        routine_posts = bound is None or not (
-            bound.personal and mounts_personal_memory(bound.subject)
-        )
+        routine_posts = not (step.personal and mounts_personal_memory(step.subject))
     place = HostMemoryPlace(
         tenant_id=auth.tenant_id,
         agent_id=derive_agent_uuid(

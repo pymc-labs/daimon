@@ -154,20 +154,12 @@ async def claim_first(sm: async_sessionmaker[AsyncSession], run_id: uuid.UUID) -
     return claimed
 
 
-async def test_a_selfhosted_workflow_step_is_refused_a_tool_its_step_forbids(
-    e2e: E2E, fetched: list[str]
-) -> None:
-    """The step lists no tools, so Daimon's server refuses it a page, as a provider step's."""
+async def in_step(e2e: E2E, *calls: tuple[str, dict[str, Any]], **step: Any) -> None:
+    """A workflow step listing no tools, with `step`'s fields, makes Daimon's `calls`."""
     sm = e2e.sessionmaker
-    step: dict[str, Any] = {
-        "kind": "agent",
-        "agent": "e2e",
-        "instructions": "Read",
-        "tools": [],
-        "next": "f",
-    }
+    node = {"kind": "agent", "agent": "e2e", "instructions": "Read", "tools": [], "next": "f"}
     spec: dict[str, Any] = {"schema": "daimon.workflow/v1", "name": "T", "start": "r"}
-    spec["nodes"] = {"r": step, "f": {"kind": "finish"}}
+    spec["nodes"] = {"r": node | step, "f": {"kind": "finish"}}
     async with sm.begin() as db:
         flow = await _publish(db, e2e.tenant_id, e2e.account_id, spec, None)
     start = runs.Start(flow, run_as_account_id=e2e.account_id, triggered_by={"kind": "person"})
@@ -181,11 +173,35 @@ async def test_a_selfhosted_workflow_step_is_refused_a_tool_its_step_forbids(
 
     async with (
         workflow_execution(sm, e2e.tenant_id, run.id, lane=lane, lifetime_s=300),
-        origin(e2e, attended=True) as row,
+        origin(e2e, attended=False) as row,
     ):
-        calling(e2e, row, ("web_fetch", {"url": "https://example.com/a"}))
-        await e2e.reply("Read the page")
+        calling(e2e, row, *calls)
+        await e2e.reply("Read")
+
+
+async def test_a_selfhosted_workflow_step_is_refused_a_tool_its_step_forbids(
+    e2e: E2E, fetched: list[str]
+) -> None:
+    """The step lists no tools, so Daimon's server refuses it a page, as a provider step's."""
+    await in_step(e2e, ("web_fetch", {"url": "https://example.com/a"}))
 
     [(failed, text)] = results(e2e)
     assert failed and "may only use its listed tools" in text, text
     assert fetched == []
+
+
+@pytest.mark.parametrize("memory", ["personal", None])
+async def test_a_selfhosted_workflow_step_reads_memory_as_a_claude_step_does(
+    e2e: E2E, memory: str | None
+) -> None:
+    """A Claude step reads its memory, never writes it, with read built-ins or `memory:
+    personal` (`agent_step.tools_of`); this step has no built-ins."""
+    write = ("memory_create", {"path": "/n.md", "content": "noted"})
+    await in_step(e2e, ("memory_view", {"path": "/"}), write, memory=memory)
+
+    [(viewed, view), (wrote, _)] = results(e2e)
+    assert wrote
+    if memory:
+        assert not viewed and "No memories" in view, view
+    else:
+        assert viewed and "may only use its listed tools" in view, view

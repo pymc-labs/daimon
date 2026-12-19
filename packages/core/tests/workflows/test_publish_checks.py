@@ -116,11 +116,6 @@ CASES: dict[str, dict[str, Any]] = {
     },
     "code_unavailable": {"nodes": CODE, "no_anthropic": True},
     "model_unavailable": {"nodes": {**FLOW, "a": {**STEP, "model": "claude-nope-9"}}},
-    "memory_unavailable": {
-        "nodes": {**FLOW, "a": {**STEP, "memory": "personal"}},
-        "backend": GEMINI,
-        "keys": True,
-    },
     "backend_unsupported": {"backend": OPENAI, "keys": True},
     "provider_not_configured": {"backend": GEMINI},
     "destination_unavailable": {
@@ -471,16 +466,22 @@ async def test_who_a_check_judges_binds_only_runs_that_run_as_the_publisher(
     assert "private_channel" in errors, errors
 
 
-@pytest.mark.parametrize(
-    "reason", ["provider_not_configured", "code_unavailable", "memory_unavailable"]
-)
-async def test_the_scheduler_keys_and_what_a_step_goes_without_are_warnings(
+@pytest.mark.parametrize("reason", ["provider_not_configured", "code_unavailable"])
+async def test_the_scheduler_keys_are_warnings(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
-    """X09: keys are the scheduler's, not this process's: the run refuses, publish warns.
-    CI3: personal memory off Anthropic, a step goes without, as a routine fire there does."""
+    """X09: keys are the scheduler's, not this process's: the run refuses, publish warns."""
     errors, warnings = await _codes(db_session, monkeypatch, CASES[reason])
     assert reason in warnings and reason not in errors, (errors, warnings)
+
+
+async def test_a_step_on_another_provider_reads_personal_memory_as_on_anthropic(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its memory tools read it as a Claude step's mount does (`open_host_memory`)."""
+    case = {"nodes": {**FLOW, "a": {**STEP, "memory": "personal"}}, "backend": GEMINI}
+    errors, warnings = await _codes(db_session, monkeypatch, case | {"keys": True})
+    assert not [c for c in errors + warnings if "memory" in c], (errors, warnings)
 
 
 async def test_a_dated_model_snapshot_is_a_model_anthropic_runs(
