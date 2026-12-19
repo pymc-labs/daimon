@@ -1,0 +1,1482 @@
+"""Full OAuth requests use the same address for authorization, grants and bearer checks."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+import httpx
+import pytest
+from authlib.integrations.httpx_client import AsyncOAuth2Client
+from daimon.adapters.mcp.hub.discord_provider import DaimonDiscordProvider
+from daimon.adapters.mcp.hub.slack_provider import SlackHubProvider
+from daimon.adapters.mcp.hub.storage import asyncpg_dsn, build_hub_kv_base, hub_kv_for
+from daimon.core.config import HubSettings
+from daimon.testing.crypto import make_fernet
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
+from pydantic import HttpUrl, SecretStr
+from starlette.applications import Starlette
+from starlette.responses import Response
+from starlette.routing import Mount
+
+from .test_app import _settings
+from .test_personal import ACCOUNT, CLAIMS, D19, D20, DA, DO, ROOT, S19, S20, SO, TENANT
+
+REDIRECT = "http://localhost:8123/callback"
+PROOF = "client-proof-" * 5
+CHALLENGE = base64.urlsafe_b64encode(hashlib.sha256(PROOF.encode()).digest()).decode().rstrip("=")
+SIGNING = base64.urlsafe_b64encode(b"0" * 32)
+INVALID_TARGET = {
+    "error": "invalid_target",
+    "error_description": "Resource does not match this server",
+}
+INVALID_GRANT = {"error": "invalid_grant", "error_description": "Sign in to Daimon again."}
+SLACK_GRANT = {
+    "ok": True,
+    "team": {"id": "T19", "name": "Workspace 19"},
+    "authed_user": {"id": "U71", "access_token": "user-one", "scope": "channels:read"},
+}
+
+
+class PlatformHTTP:
+    def __init__(self):
+        self.slack_grant = SLACK_GRANT
+        self.slack_proof = {"ok": True, "user_id": "U71", "team_id": "T19", "team": "Workspace 19"}
+        self.discord_user = "71"
+        self.guilds = [
+            {"id": "19", "name": "Workspace 19"},
+            {"id": "20", "name": "Workspace 20"},
+            {"id": "99", "name": "Workspace 99"},
+        ]
+        self.discord_verified = True
+        self.refresh_calls = 0
+        self.requests = []
+        self.before_refresh = None
+
+    async def dispatch(self, request):
+        path = request.url.path
+        self.requests.append((path, request.headers.get("authorization")))
+        if path == "/api/oauth2/token":
+            form = parse_qs(request.content.decode())
+            if form["grant_type"] == ["refresh_token"]:
+                assert form["refresh_token"] == ["refresh-one"]
+                self.refresh_calls += 1
+                if self.before_refresh:
+                    await self.before_refresh()
+                access, refresh = "user-two", "refresh-two"
+            else:
+                assert form["grant_type"] == ["authorization_code"]
+                assert form["code"] == ["upstream-code"]
+                access, refresh = "user-one", "refresh-one"
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": access,
+                    "refresh_token": refresh,
+                    "expires_in": 3600,
+                    "refresh_expires_in": 86400,
+                    "scope": "identify guilds",
+                    "token_type": "Bearer",
+                },
+            )
+        if path == "/api/oauth.v2.access":
+            assert parse_qs(request.content.decode())["code"] == ["upstream-code"]
+            return httpx.Response(200, json=self.slack_grant)
+        assert request.headers["authorization"] in {"Bearer user-one", "Bearer user-two"}
+        if path.endswith("/users/@me"):
+            return httpx.Response(200, json={"id": self.discord_user, "username": "user-1"})
+        if path.endswith("/users/@me/guilds"):
+            assert request.url.params["limit"] == "200"
+            page = self.guilds[:200] if "after" not in request.url.params else self.guilds[200:]
+            return httpx.Response(200, json=page)
+        if path == "/api/oauth2/@me":
+            return httpx.Response(
+                200
+                if self.discord_verified or request.headers["authorization"] == "Bearer user-two"
+                else 401,
+                json={
+                    "application": {"id": "application-1"},
+                    "user": {"id": self.discord_user},
+                    "scopes": ["identify", "guilds"],
+                },
+            )
+        if path == "/api/auth.test":
+            return (
+                self.slack_proof
+                if isinstance(self.slack_proof, httpx.Response)
+                else httpx.Response(200, json=self.slack_proof)
+            )
+        pytest.fail(f"unexpected upstream endpoint {path}")
+
+
+@pytest.fixture
+async def platform_http(monkeypatch):
+    platform = PlatformHTTP()
+    transport = httpx.MockTransport(platform.dispatch)
+    original = AsyncOAuth2Client.__init__
+
+    def inject_transport(self, *args, **kwargs):
+        original(self, *args, **kwargs, transport=transport)
+
+    monkeypatch.setattr(AsyncOAuth2Client, "__init__", inject_transport)
+    async with httpx.AsyncClient(transport=transport) as http:
+        yield platform, http
+
+
+@pytest.fixture
+async def oauth_storage(db_engine, db_session, db_schema):
+    dsn = asyncpg_dsn(db_engine.url.render_as_string(hide_password=False))
+    store, base = build_hub_kv_base(
+        database_url=f"{dsn}?options=-csearch_path%3D{db_schema}", fernet=make_fernet()
+    )
+    async with store:
+        yield base
+
+
+def ordinary_provider(platform, sessions, storage, http, root=ROOT):
+    cls = DaimonDiscordProvider if platform == "discord" else SlackHubProvider
+    return cls(
+        client_id="application-1",
+        client_secret="application-secret",
+        base_url=f"{root}/{platform}",
+        session_factory=sessions,
+        client_storage=hub_kv_for(storage, platform=platform),
+        jwt_signing_key=SIGNING,
+        allowed_client_redirect_uris=["http://localhost:*"],
+        http_client=http,
+    )
+
+
+@asynccontextmanager
+async def browser(app: Starlette) -> AsyncIterator[httpx.AsyncClient]:
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, root_path="/base"),
+        base_url="https://login.example.test",
+    ) as client:
+        yield client
+
+
+async def register(client, platform):
+    response = await client.post(
+        f"/base/{platform}/register",
+        json={
+            "redirect_uris": [REDIRECT],
+            "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+        },
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["client_id"]
+
+
+def authorization(client_id, resource=None):
+    form = {
+        "client_id": client_id,
+        "redirect_uri": REDIRECT,
+        "response_type": "code",
+        "state": "client-state-19",
+        "code_challenge": CHALLENGE,
+        "code_challenge_method": "S256",
+    }
+    if resource is not None:
+        form["resource"] = resource
+    return form
+
+
+async def start_consent(client, platform, client_id, resource, *, action="approve"):
+    start = await client.get(
+        f"/base/{platform}/authorize", params=authorization(client_id, resource)
+    )
+    assert start.status_code == 302, start.text
+    consent = await client.get(start.headers["location"])
+    if consent.status_code == 302:
+        return parse_qs(urlsplit(consent.headers["location"]).query)
+    assert consent.status_code == 200, consent.text
+    assert f"__Host-MCP_CONSENT_STATE_{platform.upper()}" in client.cookies
+    csrf = re.search(r'name="csrf_token" value="([^"]+)"', consent.text)
+    assert csrf is not None, "the consent page must provide its form token"
+    txn = parse_qs(urlsplit(start.headers["location"]).query)["txn_id"][0]
+    approved = await client.post(
+        f"/base/{platform}/consent",
+        data={
+            "txn_id": txn,
+            "csrf_token": csrf[1],
+            "action": action,
+        },
+    )
+    assert approved.status_code == 302, approved.text
+    if action == "approve":
+        assert f"__Host-MCP_CONSENT_BINDING_{platform.upper()}" in client.cookies
+    return parse_qs(urlsplit(approved.headers["location"]).query)
+
+
+async def finish_callback(client, platform, query):
+    assert query["redirect_uri"] == [f"{ROOT}/{platform}/auth/callback"]
+    callback = await client.get(
+        query["redirect_uri"][0],
+        params={
+            "state": query["state"][0],
+            "code": "upstream-code",
+        },
+    )
+    assert callback.status_code == 302, callback.text
+    assert callback.headers["location"].startswith(REDIRECT + "?")
+    redirect = parse_qs(urlsplit(callback.headers["location"]).query)
+    assert redirect["state"] == ["client-state-19"]
+    return redirect["code"][0]
+
+
+async def issue_code(client, platform, client_id, resource=None):
+    consent = await start_consent(client, platform, client_id, resource)
+    if platform == "discord":
+        assert consent["scope"] == ["identify guilds"]
+    else:
+        from daimon.core.slack_oauth import SLACK_USER_SCOPES
+
+        assert consent["user_scope"] == [",".join(SLACK_USER_SCOPES)]
+        assert "scope" not in consent
+    if resource in {D19, DA, D20, S19, S20}:
+        assert "resource" not in consent
+    return await finish_callback(client, platform, consent)
+
+
+async def grant(
+    client, platform, client_id, *, code=None, refresh=None, resources=(), query=(), proof=PROOF
+):
+    form = [("client_id", client_id)]
+    if code is not None:
+        form.extend(
+            [
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("redirect_uri", REDIRECT),
+                ("code_verifier", proof),
+            ]
+        )
+    else:
+        form.extend([("grant_type", "refresh_token"), ("refresh_token", refresh)])
+    form.extend(("resource", resource) for resource in resources)
+    return await client.post(
+        f"/base/{platform}/token",
+        params=query,
+        content=urlencode(form),
+        headers={"content-type": "application/x-www-form-urlencoded"},
+    )
+
+
+@pytest.fixture
+async def personal_app(committing_sessionmaker, oauth_storage, platform_http):
+    from daimon.adapters.mcp.hub.app import build_personal_oauth
+    from daimon.adapters.mcp.hub.personal import personal_resource
+
+    upstream, http = platform_http
+    settings = _settings(
+        HubSettings(
+            discord_client_id="application-1",
+            discord_client_secret=SecretStr("application-secret"),
+            slack_client_id="application-1",
+            slack_client_secret=SecretStr("application-secret"),
+            public_url=HttpUrl(ROOT),
+            jwt_signing_key=SecretStr(SIGNING.decode()),
+        ),
+        public_url="https://agent.example.test/base/mcp",
+    )
+
+    def build(*, config=settings, excluded=()):
+        root = (
+            str(config.hub.public_url).rstrip("/")
+            if config.hub.public_url
+            else config.mcp.app_root_url
+        )
+        oauth, ordinary, resources, routes, mounts = {}, {}, {}, [], []
+        for platform, addresses in {
+            "discord": [("19", "records", D19), ("19", "archive", DA), ("20", "records", D20)],
+            "slack": [("T19", "records", S19), ("T20", "records", S20)],
+        }.items():
+            provider = ordinary_provider(
+                platform, committing_sessionmaker, oauth_storage, http, root
+            )
+            ordinary[platform] = provider
+            selected = {
+                url: personal_resource(root, platform, workspace, server)
+                for workspace, server, url in addresses
+                if url not in excluded
+            }
+            resources.update(selected)
+            ordinary_routes = provider.get_routes(mcp_path="/mcp")
+            binding = build_personal_oauth(
+                settings=config,
+                sessionmaker=committing_sessionmaker,
+                hub_kv=oauth_storage,
+                signing_key=SIGNING,
+                app_root_url=root,
+                platform=platform,
+                ordinary=provider,
+                http_client=http,
+                resources=tuple(selected.values()),
+            )
+            oauth[platform] = binding
+            replacements = {r.path: r for r in binding.oauth_routes()}
+            mounts.append(
+                Mount(f"/{platform}", routes=[replacements.get(r.path, r) for r in ordinary_routes])
+            )
+            routes.extend(provider.get_well_known_routes(mcp_path="/mcp"))
+            routes.extend(binding.discovery_routes())
+        return Starlette(routes=[*routes, *mounts]), oauth, ordinary, resources
+
+    async with committing_sessionmaker.begin() as session:
+        import uuid
+
+        for platform, workspace, tenant_id, account_id, user in (
+            ("discord", "19", TENANT, ACCOUNT, "71"),
+            (
+                "discord",
+                "20",
+                uuid.UUID("10000001-0000-4000-8000-000000000020"),
+                uuid.UUID("20000001-0000-4000-8000-000000000071"),
+                "71",
+            ),
+            (
+                "slack",
+                "T19",
+                uuid.UUID("10000002-0000-4000-8000-000000000019"),
+                uuid.UUID("20000002-0000-4000-8000-000000000071"),
+                "U71",
+            ),
+            (
+                "slack",
+                "T20",
+                uuid.UUID("10000003-0000-4000-8000-000000000020"),
+                uuid.UUID("20000003-0000-4000-8000-000000000071"),
+                "U71",
+            ),
+        ):
+            tenant = await make_tenant(
+                session, id=tenant_id, platform=platform, workspace_id=workspace
+            )
+            account = await make_account(session, id=account_id, tenant=tenant)
+            await make_platform_principal(
+                session, tenant=tenant, platform=platform, account=account, external_id=user
+            )
+    return build, upstream, settings
+
+
+async def login(client, platform, client_id, resource=None):
+    code = await issue_code(client, platform, client_id, resource)
+    response = await grant(
+        client, platform, client_id, code=code, resources=() if resource is None else (resource,)
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def change_identity(sessions, condition):
+    from sqlalchemy import text
+
+    statements = {
+        "archived": ["UPDATE tenants SET archived_at = now() WHERE id = :tenant"],
+        "retired": ["UPDATE tenants SET retired_at = now() WHERE id = :tenant"],
+        "pending": ["UPDATE tenants SET provision_status = 'pending' WHERE id = :tenant"],
+        "missing-principal": ["DELETE FROM platform_principals WHERE account_id = :account"],
+        "missing-account": [
+            "DELETE FROM platform_principals WHERE account_id = :account",
+            "DELETE FROM accounts WHERE id = :account",
+        ],
+        "unrelated-principal": [
+            "DELETE FROM platform_principals WHERE account_id = '20000001-0000-4000-8000-000000000071'"
+        ],
+        "foreign": [
+            "UPDATE platform_principals SET foreign_home_id = 'other-home' WHERE account_id = :account"
+        ],
+        "other-tenant": [
+            "UPDATE platform_principals SET account_id = '20000001-0000-4000-8000-000000000071' WHERE account_id = :account"
+        ],
+        "ambiguous": [
+            "INSERT INTO platform_principals (tenant_id, platform, external_id, account_id) VALUES (:tenant, 'discord', '72', :account)"
+        ],
+        "relinked": [
+            "INSERT INTO accounts (id, tenant_id) VALUES ('20000004-0000-4000-8000-000000000071', :tenant)",
+            "UPDATE platform_principals SET account_id = '20000004-0000-4000-8000-000000000071' WHERE account_id = :account",
+        ],
+    }
+    async with sessions.begin() as session:
+        if condition in {"member", "nonmember"}:
+            from datetime import UTC, datetime
+
+            from daimon.core.stores.workspace_members import replace_members
+
+            await replace_members(
+                session,
+                tenant_id=TENANT,
+                workspace_name="Workspace 19",
+                members={"71": False} if condition == "member" else {},
+                now=datetime.now(UTC),
+            )
+        else:
+            for statement in statements[condition]:
+                await session.execute(text(statement), {"tenant": TENANT, "account": ACCOUNT})
+
+
+async def identity_counts(sessions):
+    from sqlalchemy import text
+
+    async with sessions() as session:
+        return (
+            await session.execute(
+                text(
+                    "SELECT (SELECT count(*) FROM accounts), (SELECT count(*) FROM platform_principals)"
+                )
+            )
+        ).one()
+
+
+@pytest.mark.parametrize(
+    ("platform", "url", "case"),
+    [
+        ("discord", D19, "full"),
+        ("discord", D19, "later-page"),
+        ("discord", D19, "blank"),
+        ("discord", D19, "unrelated-principal"),
+        ("slack", S19, "full"),
+        ("slack", S19, "blank"),
+    ],
+)
+async def test_personal_resource_selects_one_workspace_from_the_login(
+    personal_app, committing_sessionmaker, platform, url, case
+):
+    from daimon.adapters.mcp.hub.personal import PersonalLogin
+
+    build, upstream, _ = personal_app
+    app, oauth, ordinary, resources = build()
+    if case == "unrelated-principal":
+        await change_identity(committing_sessionmaker, case)
+    if case == "later-page":
+        upstream.guilds = [
+            {"id": str(i), "name": "Workspace"} for i in range(1000, 1200)
+        ] + upstream.guilds
+    if platform == "slack":
+        upstream.slack_grant = {
+            **SLACK_GRANT,
+            "authed_user": {
+                **SLACK_GRANT["authed_user"],
+                "refresh_token": "refresh-one",
+                "expires_in": 43200,
+            },
+        }
+    if case == "blank":
+        if platform == "discord":
+            upstream.guilds[0]["name"] = ""
+        else:
+            upstream.slack_grant["team"] = {"id": "T19", "name": ""}
+    counts = await identity_counts(committing_sessionmaker)
+    async with browser(app) as client:
+        client_id = await register(client, platform)
+        tokens = await login(client, platform, client_id, url)
+    login_identity = await oauth[platform].authenticate(resources[url], tokens["access_token"])
+    assert isinstance(login_identity, PersonalLogin)
+    assert login_identity.resource == resources[url]
+    expected = (
+        CLAIMS["tenants"][0]
+        if platform == "discord"
+        else {
+            "tenant_id": "10000002-0000-4000-8000-000000000019",
+            "account_id": "20000002-0000-4000-8000-000000000071",
+            "workspace_id": "T19",
+            "workspace_name": "Workspace 19",
+        }
+    )
+    if case == "blank":
+        expected = {**expected, "workspace_name": "19" if platform == "discord" else "T19"}
+    assert str(login_identity.tenant.account_id) == expected["account_id"]
+    assert str(login_identity.tenant.tenant_id) == expected["tenant_id"]
+    assert login_identity.tenant.workspace_id == expected["workspace_id"]
+    assert login_identity.tenant.workspace_name == expected["workspace_name"]
+    assert login_identity.platform_user_id == ("71" if platform == "discord" else "U71")
+    proxy = oauth[platform]._providers[url].proxy
+    from authlib.jose.errors import JoseError
+
+    for use in ("access", "refresh"):
+        token = tokens[f"{use}_token"]
+        payload = proxy.jwt_issuer.verify_token(token, expected_token_use=use)
+        assert payload["iss"] == f"{ROOT}/{platform}"
+        assert payload["aud"] == url
+        assert payload["upstream_claims"] == {
+            "platform": platform,
+            "platform_user_id": "71" if platform == "discord" else "U71",
+            "tenants": [expected],
+        }
+        for other in [
+            *ordinary.values(),
+            *(
+                entry.proxy
+                for binding in oauth.values()
+                for entry in binding._providers.values()
+                if entry.proxy is not proxy
+            ),
+        ]:
+            with pytest.raises(JoseError):
+                other.jwt_issuer.verify_token(token, expected_token_use=use)
+    assert await identity_counts(committing_sessionmaker) == counts
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing-guild",
+        "nonmember",
+        "duplicate-guild",
+        "slack-team",
+        "missing-principal",
+        "missing-account",
+        "other-tenant",
+        "ambiguous",
+        "foreign",
+        "archived",
+        "retired",
+        "pending",
+        "wrong-verifier",
+        "wrong-client",
+    ],
+)
+async def test_personal_resource_refuses_another_platform_or_ambiguous_workspace(
+    personal_app, committing_sessionmaker, case
+):
+    build, upstream, _ = personal_app
+    if case == "missing-guild":
+        await change_identity(committing_sessionmaker, "member")
+        upstream.guilds.pop(0)
+    elif case == "duplicate-guild":
+        upstream.guilds.append(upstream.guilds[0])
+    elif case == "slack-team":
+        upstream.slack_grant = {**SLACK_GRANT, "team": {"id": "T20", "name": "Workspace 20"}}
+    elif case not in {"wrong-verifier", "wrong-client"}:
+        await change_identity(committing_sessionmaker, case)
+    app, _, _, _ = build()
+    platform, url = ("slack", S19) if case == "slack-team" else ("discord", D19)
+    counts = await identity_counts(committing_sessionmaker)
+    async with browser(app) as client:
+        client_id = await register(client, platform)
+        code = await issue_code(client, platform, client_id, url)
+        response = await grant(
+            client,
+            platform,
+            await register(client, platform) if case == "wrong-client" else client_id,
+            code=code,
+            resources=(url,),
+            proof="incorrect-proof" if case == "wrong-verifier" else PROOF,
+        )
+    assert response.is_client_error
+    assert response.json()["error"] == "invalid_grant"
+    if case not in {"wrong-verifier", "wrong-client"}:
+        assert response.json() == INVALID_GRANT
+    assert await identity_counts(committing_sessionmaker) == counts
+
+
+async def test_personal_bearers_use_the_matched_address(personal_app, monkeypatch):
+    from daimon.adapters.mcp.hub.personal import personal_resource
+
+    build, upstream, _ = personal_app
+    app, oauth, _, resources = build()
+    async with browser(app) as client:
+        client_id = await register(client, "discord")
+        tokens = await login(client, "discord", client_id, D19)
+    before = len(upstream.requests)
+    for platform, target, key in [
+        ("discord", DA, "access_token"),
+        ("discord", D20, "access_token"),
+        ("slack", S19, "access_token"),
+        ("discord", D19, "refresh_token"),
+    ]:
+        resource = resources[target]
+        response = await oauth[platform].authenticate(resource, tokens[key])
+        assert isinstance(response, Response), (
+            "a credential for another audience opened this address"
+        )
+        assert response.status_code == 401
+        assert response.body == b"Sign in to Daimon again, or reconnect with your personal key."
+        assert (
+            response.headers["www-authenticate"]
+            == f'Bearer resource_metadata="{resource.metadata_url}"'
+        )
+    unknown = personal_resource(ROOT, "discord", "19", "unknown")
+    attempted = []
+
+    async def record_token_load(token):
+        attempted.append(token)
+        return None
+
+    for binding in oauth.values():
+        monkeypatch.setattr(binding._ordinary, "load_access_token", record_token_load)
+        for entry in binding._providers.values():
+            monkeypatch.setattr(entry.proxy, "load_access_token", record_token_load)
+    response = await oauth["discord"].authenticate(unknown, tokens["access_token"])
+    assert attempted == [], "an unknown address must never reach token verification"
+    assert response.status_code == 404 and response.body == b""
+    assert "www-authenticate" not in response.headers
+    with pytest.raises(KeyError, match="unknown personal resource"):
+        oauth["discord"].challenge(unknown)
+    assert len(upstream.requests) == before
+
+
+async def test_personal_discovery_uses_the_configured_public_root(personal_app):
+    build, _, settings = personal_app
+    for config, root in (
+        (settings, ROOT),
+        (
+            settings.model_copy(
+                update={"hub": settings.hub.model_copy(update={"public_url": None})}
+            ),
+            "https://agent.example.test/base",
+        ),
+    ):
+        app, oauth, _, resources = build(config=config)
+        async with browser(app) as client:
+            for resource in resources.values():
+                path = urlsplit(resource.metadata_url).path
+                response = await client.get(
+                    path,
+                    headers={
+                        "Host": "other.example.test",
+                        "X-Forwarded-Host": "forwarded.example.test",
+                    },
+                )
+                assert response.status_code == 200
+                assert response.json()["resource"] == resource.url
+                assert response.json()["authorization_servers"] == [f"{root}/{resource.platform}"]
+                assert (
+                    oauth[resource.platform].challenge(resource)
+                    == f'Bearer resource_metadata="{resource.metadata_url}"'
+                )
+            assert (
+                await client.get(
+                    "/.well-known/oauth-protected-resource/base/discord/mcp-identity/19/unknown"
+                )
+            ).status_code == 404
+            for platform in ("discord", "slack"):
+                response = await client.get(
+                    f"/.well-known/oauth-authorization-server/base/{platform}"
+                )
+                assert response.json()["issuer"] == f"{root}/{platform}"
+                response = await client.get(
+                    f"/.well-known/oauth-protected-resource/base/{platform}/mcp"
+                )
+                assert response.json()["resource"] == f"{root}/{platform}/mcp"
+
+
+async def test_personal_authorization_code_cannot_change_resource(
+    personal_app, committing_sessionmaker, oauth_storage, platform_http
+):
+    build, _, _ = personal_app
+    app, _, _, _ = build()
+    second_app, _, _, _ = build()
+    _, http = platform_http
+    old_discord = ordinary_provider("discord", committing_sessionmaker, oauth_storage, http)
+    ordinary_only = Starlette(
+        routes=[Mount("/discord", routes=old_discord.get_routes(mcp_path="/mcp"))]
+    )
+    async with browser(app) as first, browser(second_app) as second, browser(ordinary_only) as old:
+        discord_id = await register(first, "discord")
+        slack_id = await register(first, "slack")
+        query = await start_consent(first, "discord", discord_id, D19)
+        second.cookies.update(first.cookies)
+        code = await finish_callback(second, "discord", query)
+        for platform, client_id, targets in [
+            ("discord", discord_id, (DA,)),
+            ("discord", discord_id, (D20,)),
+            ("discord", discord_id, (DO,)),
+            ("discord", discord_id, ()),
+            ("slack", slack_id, (S19,)),
+        ]:
+            response = await grant(first, platform, client_id, code=code, resources=targets)
+            assert response.is_client_error and response.json()["error"] == "invalid_grant"
+        response = await grant(first, "discord", discord_id, code=code, resources=(S19,))
+        assert response.status_code == 400 and response.json() == INVALID_TARGET
+        response = await grant(old, "discord", discord_id, code=code)
+        assert response.is_client_error and response.json()["error"] == "invalid_grant"
+        valid = await grant(first, "discord", discord_id, code=code, resources=(D19,))
+        assert valid.status_code == 200, valid.text
+        spent = await grant(second, "discord", discord_id, code=code, resources=(D19,))
+        assert spent.is_client_error and spent.json()["error"] == "invalid_grant"
+
+
+_BAD_TARGETS = [
+    ("https://evil.test/api",),
+    ("https://login.example.test/discord/mcp-identity/19/records",),
+    (S19,),
+    (D19 + "/",),
+    (D19 + "?kb_name=X",),
+    (D19 + "#x",),
+    (D19[:-7] + "Records",),
+    (D19 + "/extra",),
+    (D19.replace("/19/", "/19%2F20/"),),
+    (D19.replace("/19/", "/19/../"),),
+    (D19.replace("://", "://user@"),),
+    (D19[:-7] + "unknown",),
+    ("",),
+    (D19, D19),
+    (D19, DO),
+    (D19, DA),
+    (DO, DO),
+    (" " + DO,),
+    ("https://[bad",),
+]
+
+
+@pytest.mark.parametrize("targets", _BAD_TARGETS)
+async def test_personal_resource_requires_exact_address(personal_app, targets):
+    build, upstream, _ = personal_app
+    app, _, _, _ = build()
+    async with browser(app) as client:
+        client_id = await register(client, "discord")
+        form = [*authorization(client_id).items(), *(("resource", value) for value in targets)]
+        before = len(upstream.requests)
+        for response in (
+            await client.get("/base/discord/authorize", params=form),
+            await client.post(
+                "/base/discord/authorize",
+                content=urlencode(form),
+                headers={"content-type": "application/x-www-form-urlencoded"},
+            ),
+        ):
+            assert response.status_code == 400 and response.json() == INVALID_TARGET
+            assert "location" not in response.headers
+        assert len(upstream.requests) == before
+        for valid in (DO, D19):
+            code = await issue_code(client, "discord", client_id, valid)
+            before = len(upstream.requests)
+            response = await grant(client, "discord", client_id, code=code, resources=targets)
+            assert response.status_code == 400 and response.json() == INVALID_TARGET
+            assert "location" not in response.headers and len(upstream.requests) == before
+            redeemed = await grant(client, "discord", client_id, code=code, resources=(valid,))
+            assert redeemed.status_code == 200, redeemed.text
+            refresh = redeemed.json()["refresh_token"]
+            before = len(upstream.requests)
+            response = await grant(client, "discord", client_id, refresh=refresh, resources=targets)
+            assert response.status_code == 400 and response.json() == INVALID_TARGET
+            assert "location" not in response.headers and len(upstream.requests) == before
+            renewed = await grant(client, "discord", client_id, refresh=refresh, resources=(valid,))
+            assert renewed.status_code == 200, renewed.text
+
+
+async def test_personal_slack_identity_is_checked_on_every_use(personal_app):
+    from daimon.adapters.mcp.hub.personal import PersonalLogin
+
+    build, upstream, _ = personal_app
+    app, oauth, _, resources = build()
+    async with browser(app) as client:
+        client_id = await register(client, "slack")
+        tokens = await login(client, "slack", client_id, S19)
+    assert tokens["expires_in"] == 2592000
+    assert tokens.get("refresh_token") is None
+    binding, resource = oauth["slack"], resources[S19]
+    before = len(upstream.requests)
+    login_identity = await binding.authenticate(resource, tokens["access_token"])
+    assert isinstance(login_identity, PersonalLogin)
+    assert (
+        login_identity.platform_user_id,
+        login_identity.tenant.workspace_id,
+        login_identity.tenant.workspace_name,
+    ) == ("U71", "T19", "Workspace 19")
+    assert upstream.requests[before:] == [("/api/auth.test", "Bearer user-one")]
+    for proof in (
+        {"ok": True, "user_id": "U71", "team_id": "T20"},
+        {"ok": True, "user_id": "U72", "team_id": "T19"},
+        {"ok": False},
+    ):
+        upstream.slack_proof = proof
+        response = await binding.authenticate(resource, tokens["access_token"])
+        assert response.status_code == 401
+        assert (
+            response.headers["www-authenticate"]
+            == 'Bearer resource_metadata="https://login.example.test/.well-known/oauth-protected-resource/base/slack/mcp-identity/T19/records"'
+        )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "nonmember",
+        "relinked",
+        "foreign",
+        "archived",
+        "retired",
+        "missing-principal",
+        "missing-account",
+        "failure",
+    ],
+)
+async def test_personal_authentication_rechecks_the_stored_identity(
+    personal_app, committing_sessionmaker, monkeypatch, case
+):
+    from daimon.adapters.mcp.hub import personal
+
+    build, upstream, _ = personal_app
+    app, oauth, _, resources = build()
+    async with browser(app) as client:
+        client_id = await register(client, "discord")
+        tokens = await login(client, "discord", client_id, D19)
+    if case == "failure":
+        from sqlalchemy.exc import OperationalError
+
+        async def fail(*args, **kwargs):
+            raise OperationalError("private query", {}, RuntimeError("private exception"))
+
+        monkeypatch.setattr(personal, "get_tenant", fail)
+    else:
+        await change_identity(committing_sessionmaker, case)
+    counts = await identity_counts(committing_sessionmaker)
+    before = len(upstream.requests)
+    response = await oauth["discord"].authenticate(resources[D19], tokens["access_token"])
+    if case == "failure":
+        assert response.status_code == 503
+        assert (
+            response.body.decode() == "Daimon can’t check your access right now. Try again later."
+        )
+    else:
+        assert response.status_code == 403
+        assert response.body.decode() == "You don’t have access to company data in this workspace."
+    assert upstream.requests[before:] == [("/api/oauth2/@me", "Bearer user-one")]
+    assert await identity_counts(committing_sessionmaker) == counts
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "rotates",
+        "missing-guild",
+        "nonmember",
+        "archived",
+        "retired",
+        "relinked",
+        "unconfigured",
+        "changed-user",
+        "membership-during",
+        "account-during",
+    ],
+)
+async def test_refresh_preserves_the_authorized_resource_without_widening_it(
+    personal_app, committing_sessionmaker, case
+):
+    import asyncio
+
+    build, upstream, _ = personal_app
+    app, oauth, _, _ = build()
+    async with browser(app) as client:
+        client_id = await register(client, "discord")
+        tokens = await login(client, "discord", client_id, D19)
+        refresh = tokens["refresh_token"]
+        if case == "rotates":
+            upstream.guilds[0]["name"] = "Renamed"
+            upstream.guilds.append({"id": "98", "name": "Workspace 98"})
+            slack_id = await register(client, "slack")
+            for platform, target_id, values, error in [
+                ("discord", client_id, (DA,), "invalid_grant"),
+                ("discord", client_id, (D20,), "invalid_grant"),
+                ("discord", client_id, (DO,), "invalid_grant"),
+                ("discord", client_id, (), "invalid_grant"),
+                ("discord", client_id, (S19,), "invalid_target"),
+                ("slack", slack_id, (S19,), "invalid_grant"),
+                ("discord", client_id, (D19[:-7] + "unknown",), "invalid_target"),
+                ("discord", client_id, ("",), "invalid_target"),
+                ("discord", client_id, (D19, D19), "invalid_target"),
+            ]:
+                response = await grant(
+                    client, platform, target_id, refresh=refresh, resources=values
+                )
+                assert response.is_client_error and response.json()["error"] == error
+                assert upstream.refresh_calls == 0
+        elif case == "missing-guild":
+            await change_identity(committing_sessionmaker, "member")
+            upstream.guilds.pop(0)
+        elif case == "changed-user":
+            upstream.discord_user = "72"
+        elif case == "unconfigured":
+            without_resource, _, _, _ = build(excluded=(D19,))
+            async with browser(without_resource) as other:
+                response = await grant(
+                    other, "discord", client_id, refresh=refresh, resources=(D19,)
+                )
+            assert response.status_code == 400 and response.json() == INVALID_TARGET
+            assert upstream.refresh_calls == 0
+            return
+        elif not case.endswith("-during"):
+            await change_identity(committing_sessionmaker, case)
+        request = grant(client, "discord", client_id, refresh=refresh, resources=(D19,))
+        if case.endswith("-during"):
+            reached, release = asyncio.Event(), asyncio.Event()
+
+            async def pause():
+                reached.set()
+                await release.wait()
+
+            upstream.before_refresh = pause
+            async with asyncio.TaskGroup() as group:
+                pending = group.create_task(request)
+                arrived = group.create_task(reached.wait())
+                await asyncio.wait((pending, arrived), return_when=asyncio.FIRST_COMPLETED)
+                assert reached.is_set(), "the original account must reach upstream refresh"
+                await change_identity(
+                    committing_sessionmaker, "relinked" if case == "account-during" else "nonmember"
+                )
+                release.set()
+            response = pending.result()
+        else:
+            response = await request
+        if case != "rotates":
+            assert response.is_client_error and response.json() == INVALID_GRANT
+            assert upstream.refresh_calls == (
+                0 if case in {"relinked", "nonmember", "archived", "retired"} else 1
+            )
+            return
+        assert response.status_code == 200 and upstream.refresh_calls == 1, response.text
+        issuer = oauth["discord"]._providers[D19].proxy.jwt_issuer
+        for use in ("access", "refresh"):
+            key = f"{use}_token"
+            assert response.json()[key] != tokens[key]
+            payload = issuer.verify_token(response.json()[key], expected_token_use=use)
+            assert payload["iss"] == ROOT + "/discord" and payload["aud"] == D19
+            assert payload["upstream_claims"] == {
+                **CLAIMS,
+                "tenants": [{**CLAIMS["tenants"][0], "workspace_name": "Renamed"}],
+            }
+        rejected = await grant(client, "discord", client_id, refresh=refresh, resources=(D19,))
+        assert rejected.is_client_error and rejected.json()["error"] == "invalid_grant"
+
+
+@pytest.mark.parametrize(
+    ("proof", "name"),
+    [
+        ({"ok": True, "user_id": "U71", "team_id": "T19", "team": "Renamed"}, "Renamed"),
+        ({"ok": True, "user_id": "U71", "team_id": "T19"}, "T19"),
+        ({"ok": True, "user_id": "U71", "team_id": "T19", "team": ""}, "T19"),
+        ({"ok": True, "user_id": "U71", "team_id": "T20"}, None),
+        ({"ok": True, "user_id": "U72", "team_id": "T19"}, None),
+        ({"ok": False}, None),
+        ({"ok": True, "user_id": "U71"}, None),
+        ({"ok": True, "team_id": "T19"}, None),
+        (httpx.Response(502), None),
+        (httpx.Response(200, content=b"invalid JSON"), None),
+        *[
+            ({**{"ok": True, "user_id": "U71", "team_id": "T19"}, key: value}, None)
+            for key in ("team_id", "user_id")
+            for value in (None, "", " ", False, 19, [], {})
+        ],
+    ],
+)
+async def test_personal_slack_refresh_requires_fresh_team_and_user(
+    personal_app, committing_sessionmaker, proof, name
+):
+    from daimon.adapters.mcp.hub.personal import refresh_personal
+    from mcp.server.auth.provider import TokenError
+    from mcp.shared.auth import OAuthToken
+
+    build, upstream, _ = personal_app
+    upstream.slack_grant = {
+        **SLACK_GRANT,
+        "authed_user": {
+            **SLACK_GRANT["authed_user"],
+            "refresh_token": "refresh-one",
+            "expires_in": 43200,
+        },
+    }
+    app, oauth, _, resources = build()
+    async with browser(app) as client:
+        client_id = await register(client, "slack")
+        tokens = await login(client, "slack", client_id, S19)
+    proxy = oauth["slack"]._providers[S19].proxy
+    client = await proxy.get_client(client_id)
+    refresh = await proxy.load_refresh_token(client, tokens["refresh_token"])
+    original = proxy.jwt_issuer.verify_token(refresh.token, expected_token_use="refresh")
+    bound = proxy.personal_binding
+    assert bound.resource == resources[S19]
+    upstream.slack_proof = proof
+    merged = {
+        "access_token": "user-two",
+        "team": {"id": "T19", "name": "Workspace 19"},
+        "authed_user": {"id": "U71"},
+    }
+    counts = await identity_counts(committing_sessionmaker)
+    before = len(upstream.requests)
+    extracted = []
+
+    async def exchange(client, refresh, scopes):
+        extracted.append(await proxy._extract_upstream_claims(merged))
+        return OAuthToken(access_token="example", token_type="Bearer")
+
+    if name is None:
+        with pytest.raises(TokenError) as error:
+            await refresh_personal(proxy, bound, client, refresh, [], exchange)
+        assert (
+            error.value.error == "invalid_grant"
+            and error.value.error_description == "Sign in to Daimon again."
+        )
+        assert extracted == []
+    else:
+        await refresh_personal(proxy, bound, client, refresh, [], exchange)
+        expected = {
+            **original["upstream_claims"],
+            "tenants": [
+                {
+                    "tenant_id": "10000002-0000-4000-8000-000000000019",
+                    "account_id": "20000002-0000-4000-8000-000000000071",
+                    "workspace_id": "T19",
+                    "workspace_name": name,
+                }
+            ],
+        }
+        assert extracted == [expected]
+        assert upstream.requests[before:] == [("/api/auth.test", "Bearer user-two")]
+        before = len(upstream.requests)
+        merged = {"access_token": "user-two"}
+        await refresh_personal(proxy, bound, client, refresh, [], exchange)
+        assert extracted == [expected, expected]
+    assert upstream.requests[before:] == [("/api/auth.test", "Bearer user-two")]
+    assert await identity_counts(committing_sessionmaker) == counts
+
+
+@pytest.mark.parametrize(("platform", "url"), [("discord", DO), ("slack", SO)])
+async def test_existing_hub_resource_and_callback_still_work(
+    personal_app,
+    committing_sessionmaker,
+    platform,
+    url,
+):
+    from daimon.adapters.mcp.auth.verifier import DaimonJWTVerifier
+    from daimon.adapters.mcp.hub.app import build_hub_app
+
+    from .test_app import _HUB_TOOLS, _runtime, _tools_list
+
+    build, upstream, settings = personal_app
+    app, oauth, ordinary, resources = build()
+    provider = ordinary[platform]
+    async with browser(app) as client:
+        client_id = await register(client, platform)
+        for value in (None, url, url + "?kb_name=X", url + "/", url + "#ordinary"):
+            tokens = await login(client, platform, client_id, value)
+            payload = provider.jwt_issuer.verify_token(tokens["access_token"])
+            assert payload["aud"] == url
+            if platform == "discord":
+                assert [
+                    tenant["workspace_id"] for tenant in payload["upstream_claims"]["tenants"]
+                ] == ["19", "20"]
+                assert payload["upstream_claims"]["tenants"][0]["workspace_name"] == "Workspace 19"
+                response = await grant(
+                    client,
+                    platform,
+                    client_id,
+                    refresh=tokens["refresh_token"],
+                    resources=() if value is None else (value,),
+                )
+                assert response.status_code == 200, response.text
+                assert (
+                    provider.jwt_issuer.verify_token(response.json()["access_token"])["aud"] == DO
+                )
+            else:
+                assert payload["upstream_claims"] == {
+                    "platform": "slack",
+                    "platform_user_id": "U71",
+                    "tenants": [
+                        {
+                            "tenant_id": "10000002-0000-4000-8000-000000000019",
+                            "account_id": "20000002-0000-4000-8000-000000000071",
+                            "workspace_id": "T19",
+                            "workspace_name": "Workspace 19",
+                        }
+                    ],
+                }
+        target = D19 if platform == "discord" else S19
+        response = await oauth[platform].authenticate(resources[target], tokens["access_token"])
+        assert isinstance(response, Response), "an ordinary token opened a personal address"
+        assert response.status_code == 401
+        personal = await login(client, platform, client_id, target)
+        assert await provider.load_access_token(personal["access_token"]) is None
+        per_agent = DaimonJWTVerifier(secret=SIGNING, sessionmaker=committing_sessionmaker)
+        assert await per_agent.verify_token(personal["access_token"]) is None
+        if platform == "discord":
+            upstream.guilds = [{"id": "99", "name": "Workspace 99"}]
+            empty = await login(client, platform, client_id)
+            assert (
+                provider.jwt_issuer.verify_token(empty["access_token"])["upstream_claims"][
+                    "tenants"
+                ]
+                == []
+            )
+    from daimon.core.config import ArtifactPagesSettings
+
+    settings = settings.model_copy(
+        update={"artifact_pages": ArtifactPagesSettings(workspaces=(TENANT,))}
+    )
+    runtime = _runtime(committing_sessionmaker, settings)
+    ordinary_app = build_hub_app(
+        platform=platform, runtime=runtime, auth=provider, billing_config=None
+    )
+    tools = await _tools_list(
+        ordinary_app.http_app(path="/mcp", stateless_http=True, json_response=True),
+        "/mcp",
+        tokens["access_token"],
+    )
+    assert tools == (
+        _HUB_TOOLS
+        if platform == "discord"
+        else {name for name in _HUB_TOOLS if not name.startswith("artifact_")}
+    )
+
+
+async def test_personal_consent_callbacks_keep_their_issuing_transaction(personal_app):
+    build, _, _ = personal_app
+    app, oauth, _, _ = build()
+    async with browser(app) as first, browser(app) as second, browser(app) as no_cookie:
+        client_id = await register(first, "discord")
+        left = await start_consent(first, "discord", client_id, D19)
+        right = await start_consent(second, "discord", client_id, DA)
+        for client, target, query in ((second, DA, right), (first, D19, left)):
+            code = await finish_callback(client, "discord", query)
+            response = await grant(client, "discord", client_id, code=code, resources=(target,))
+            assert response.status_code == 200
+            assert (
+                oauth["discord"]
+                ._providers[target]
+                .proxy.jwt_issuer.verify_token(response.json()["access_token"])["aud"]
+                == target
+            )
+        remembered = await start_consent(first, "discord", client_id, DA)
+        assert remembered["redirect_uri"] == [ROOT + "/discord/auth/callback"]
+        refused = await no_cookie.get(
+            remembered["redirect_uri"][0],
+            params={"state": remembered["state"][0], "code": "upstream-code"},
+        )
+        assert refused.status_code == 403 and "location" not in refused.headers
+        denied = await start_consent(no_cookie, "discord", client_id, D19, action="deny")
+        assert denied == {"error": ["access_denied"], "state": ["client-state-19"]}
+
+
+async def test_transaction_routing_refuses_repeats_conflicts_and_storage_errors(
+    personal_app, monkeypatch
+):
+    build, _, _ = personal_app
+    app, oauth, ordinary, _ = build()
+    tracked = oauth["discord"]._providers[D19]
+    second = oauth["discord"]._providers[DA]
+    transactions = "mcp-oauth-transactions"
+    message = "Invalid or expired authorization transaction. Please try authenticating again."
+    async with browser(app) as client:
+        for path, key in (("consent", "txn_id"), ("auth/callback", "state")):
+            response = await client.get(
+                f"/base/discord/{path}", params=[(key, "example"), (key, "example")]
+            )
+            assert response.status_code == 400 and response.text == message
+        await tracked.storage.put("example", {"present": True}, collection=transactions)
+        await second.storage.put("example", {"present": True}, collection=transactions)
+        response = await client.get("/base/discord/consent", params={"txn_id": "example"})
+        assert response.status_code == 400 and response.text == message
+
+        calls = []
+
+        async def fail(*args, **kwargs):
+            calls.append(kwargs)
+            raise RuntimeError("private storage details")
+
+        monkeypatch.setattr(tracked.storage, "get", fail)
+        ordinary_app = Starlette(
+            routes=[Mount("/discord", routes=ordinary["discord"].get_routes(mcp_path="/mcp"))]
+        )
+        async with browser(ordinary_app) as original:
+            for path, key in (("consent", "txn_id"), ("auth/callback", "state")):
+                for query in ({}, {key: ""}):
+                    response = await client.get(f"/base/discord/{path}", params=query)
+                    expected = await original.get(f"/base/discord/{path}", params=query)
+                    assert (response.status_code, response.text) == (
+                        expected.status_code,
+                        expected.text,
+                    )
+        assert calls == []
+        response = await client.get("/base/discord/consent", params={"txn_id": "example"})
+        assert response.status_code == 503
+        assert response.text == "Daimon can’t check your access right now. Try again later."
+
+
+@pytest.mark.parametrize(("query", "form"), [(D19, ()), (D19, (D19,)), (DA, (D19,))])
+async def test_personal_post_rejects_resource_in_the_query(personal_app, query, form):
+    build, _, _ = personal_app
+    app, _, _, _ = build()
+    async with browser(app) as client:
+        client_id = await register(client, "discord")
+        fields = [*authorization(client_id).items(), *(("resource", value) for value in form)]
+        response = await client.post(
+            "/base/discord/authorize",
+            params={"resource": query},
+            content=urlencode(fields),
+            headers={"content-type": "application/x-www-form-urlencoded"},
+        )
+        assert response.status_code == 400 and response.json() == INVALID_TARGET
+        code = await issue_code(client, "discord", client_id, D19)
+        response = await grant(
+            client, "discord", client_id, code=code, query={"resource": query}, resources=form
+        )
+        assert response.status_code == 400 and response.json() == INVALID_TARGET
+        valid = await grant(client, "discord", client_id, code=code, resources=(D19,))
+        assert valid.status_code == 200
+        refresh = valid.json()["refresh_token"]
+        response = await grant(
+            client, "discord", client_id, refresh=refresh, query={"resource": query}, resources=form
+        )
+        assert response.status_code == 400 and response.json() == INVALID_TARGET
+        valid = await grant(client, "discord", client_id, refresh=refresh, resources=(D19,))
+        assert valid.status_code == 200
+
+
+async def test_bound_provider_rechecks_the_target_without_mutating_authorize_parameters(
+    personal_app,
+):
+    from mcp.server.auth.provider import AuthorizationParams, AuthorizeError
+    from pydantic import AnyUrl
+
+    build, _, _ = personal_app
+    app, oauth, _, _ = build()
+    proxy = oauth["discord"]._providers[D19].proxy
+    async with browser(app) as client:
+        client_id = await register(client, "discord")
+        registered = await proxy.get_client(client_id)
+        for invalid in (None, DA):
+            params = AuthorizationParams(
+                state="client-state-19",
+                scopes=[],
+                code_challenge=CHALLENGE,
+                redirect_uri=AnyUrl(REDIRECT),
+                resource=invalid,
+                redirect_uri_provided_explicitly=True,
+            )
+            with pytest.raises(AuthorizeError) as error:
+                await proxy.authorize(registered, params)
+            assert (error.value.error, error.value.error_description) == (
+                "invalid_target",
+                "Resource does not match this server",
+            )
+        valid = params.model_copy(update={"resource": D19})
+        assert "/consent?" in await proxy.authorize(registered, valid)
+        assert valid.resource == D19
+
+
+@pytest.mark.parametrize(
+    ("platform", "resource", "ordinary_url"), [("discord", D19, DO), ("slack", S19, SO)]
+)
+async def test_personal_revocation_preserves_the_registered_client_and_resource(
+    personal_app, platform, resource, ordinary_url
+):
+    from daimon.adapters.mcp.hub.personal import revocation_provider
+
+    build, upstream, _ = personal_app
+    if platform == "slack":
+        upstream.slack_grant = {
+            **SLACK_GRANT,
+            "authed_user": {
+                **SLACK_GRANT["authed_user"],
+                "refresh_token": "refresh-one",
+                "expires_in": 43200,
+            },
+        }
+    app, oauth, ordinary, _ = build()
+    provider = ordinary[platform]
+    aggregate = oauth[platform]
+    assert all(route.path != "/revoke" for route in provider.get_routes(mcp_path="/mcp"))
+    assert all(route.path != "/revoke" for route in aggregate.oauth_routes())
+    async with browser(app) as client:
+        metadata = await client.get(f"/.well-known/oauth-authorization-server/base/{platform}")
+        assert "revocation_endpoint" not in metadata.json()
+        client_id = await register(client, platform)
+        personal = await login(client, platform, client_id, resource)
+        normal = await login(client, platform, client_id, ordinary_url)
+    entries = tuple(aggregate._providers.values())
+    before = len(upstream.requests)
+    for name in ("access_token", "refresh_token"):
+        assert (
+            revocation_provider(provider, entries, personal[name])
+            is aggregate._providers[resource].proxy
+        )
+        assert revocation_provider(provider, entries, normal[name]) is provider
+    assert revocation_provider(provider, entries, "unknown-token") is provider
+    assert len(upstream.requests) == before
+
+
+async def test_personal_oauth_records_are_encrypted_and_separate(personal_app, db_session):
+    from daimon_door import digest
+    from sqlalchemy import text
+
+    build, _, _ = personal_app
+    app, _, _, _ = build()
+    async with browser(app) as client:
+        client_id = await register(client, "discord")
+        for target in (DO, D19, DA):
+            await login(client, "discord", client_id, target)
+            await issue_code(client, "discord", client_id, target)
+            await start_consent(client, "discord", client_id, target)
+    rows = (
+        await db_session.execute(text("SELECT collection, value::text FROM hub_oauth_kv"))
+    ).all()
+    collections = {row[0] for row in rows}
+    for collection in (
+        "mcp-authorization-codes",
+        "mcp-oauth-transactions",
+        "mcp-upstream-tokens",
+        "mcp-jti-mappings",
+        "mcp-refresh-tokens",
+    ):
+        assert {
+            f"discord__{collection}",
+            f"discord__{digest(D19)}__{collection}",
+            f"discord__{digest(DA)}__{collection}",
+        } <= collections
+    assert [row[0] for row in rows if row[0].endswith("mcp-oauth-proxy-clients")] == [
+        "discord__mcp-oauth-proxy-clients"
+    ]
+    assert all("user-one" not in row[1] and "refresh-one" not in row[1] for row in rows)
+
+
+async def test_transparent_refresh_keeps_the_signed_personal_identity(
+    personal_app, committing_sessionmaker, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from fastmcp.server.auth import jwt_issuer
+    from fastmcp.server.auth.oauth_proxy import proxy as oauth_proxy
+
+    build, upstream, _ = personal_app
+    app, oauth, _, resources = build()
+    ticking = [2000000000]
+    clock = SimpleNamespace(time=lambda: ticking[0])
+    monkeypatch.setattr(jwt_issuer, "time", clock)
+    monkeypatch.setattr(oauth_proxy, "time", clock)
+    async with browser(app) as client:
+        client_id = await register(client, "discord")
+        tokens = await login(client, "discord", client_id, D19)
+    ticking[0] += 3600
+    upstream.discord_verified = False
+    upstream.guilds[0]["name"] = "Renamed"
+    upstream.guilds.pop(0)
+    access = tokens["access_token"]
+    provider = oauth["discord"]._providers[D19].proxy
+    identity = await oauth["discord"].authenticate(resources[D19], access)
+    assert identity.tenant.workspace_name == "Workspace 19"
+    assert upstream.refresh_calls == 1
+    payload = provider.jwt_issuer.verify_token(access)
+    assert payload["upstream_claims"] == CLAIMS and payload["aud"] == D19
+    await change_identity(committing_sessionmaker, "nonmember")
+    response = await oauth["discord"].authenticate(resources[D19], access)
+    assert response.status_code == 403
+
+
+async def test_personal_assembly_rejects_duplicate_and_contradictory_resources(
+    personal_app,
+    platform_http,
+    committing_sessionmaker,
+    oauth_storage,
+):
+    from dataclasses import replace
+
+    from daimon.adapters.mcp.hub.app import build_personal_oauth
+
+    build, _, settings = personal_app
+    _, _, ordinary, resources = build()
+    resource = resources[D19]
+    _, http = platform_http
+    for supplied, message in (
+        ((resource, resource), "duplicate personal resource"),
+        ((replace(resource, server="archive"),), "invalid personal resource"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            build_personal_oauth(
+                settings=settings,
+                sessionmaker=committing_sessionmaker,
+                hub_kv=oauth_storage,
+                signing_key=SIGNING,
+                app_root_url=ROOT,
+                platform="discord",
+                ordinary=ordinary["discord"],
+                http_client=http,
+                resources=supplied,
+            )
+
+
+@pytest.mark.parametrize("field", ["team", "authed_user"])
+async def test_personal_slack_exchange_requires_both_lifted_ids(personal_app, field):
+    build, upstream, _ = personal_app
+    upstream.slack_grant = {
+        **SLACK_GRANT,
+        field: {name: value for name, value in SLACK_GRANT[field].items() if name != "id"},
+    }
+    app, _, _, _ = build()
+    async with browser(app) as client:
+        client_id = await register(client, "slack")
+        code = await issue_code(client, "slack", client_id, S19)
+        response = await grant(client, "slack", client_id, code=code, resources=(S19,))
+    assert response.is_client_error
+    assert response.json() == INVALID_GRANT
+
+
+async def test_concurrent_personal_refresh_keeps_identity_local_and_restores_it_on_cancel(
+    personal_app,
+    committing_sessionmaker,
+):
+    import asyncio
+
+    from daimon.adapters.mcp.hub.personal import previous_refresh_identity, refresh_personal
+    from daimon.core.stores.tenants import get_tenant
+    from mcp.shared.auth import OAuthToken
+
+    build, upstream, _ = personal_app
+    async with committing_sessionmaker.begin() as session:
+        tenant = await get_tenant(session, TENANT)
+        await make_platform_principal(session, tenant=tenant, platform="discord", external_id="72")
+    app, oauth, _, _ = build()
+    proxy = oauth["discord"]._providers[D19].proxy
+    async with browser(app) as client:
+        client_id = await register(client, "discord")
+        first = await login(client, "discord", client_id, D19)
+        upstream.discord_user = "72"
+        second = await login(client, "discord", client_id, D19)
+    registered = await proxy.get_client(client_id)
+    active = [asyncio.Event(), asyncio.Event()]
+    release = [asyncio.Event(), asyncio.Event()]
+    completed = []
+
+    async def run(index, signed):
+        refresh = await proxy.load_refresh_token(registered, signed)
+
+        async def exchange(client, refresh, scopes):
+            active[index].set()
+            await release[index].wait()
+            identity = previous_refresh_identity()
+            completed.append(identity.platform_user_id)
+            return OAuthToken(access_token="example", token_type="Bearer")
+
+        try:
+            return await refresh_personal(
+                proxy, proxy.personal_binding, registered, refresh, [], exchange
+            )
+        finally:
+            assert previous_refresh_identity() is None
+
+    async with asyncio.TaskGroup() as group:
+        first_task = group.create_task(run(0, first["refresh_token"]))
+        second_task = group.create_task(run(1, second["refresh_token"]))
+        await active[0].wait()
+        await active[1].wait()
+        release[1].set()
+        await second_task
+        release[0].set()
+        await first_task
+    assert completed == ["72", "71"]
+    active[0].clear()
+    release[0].clear()
+    async with asyncio.TaskGroup() as group:
+        cancelled = group.create_task(run(0, first["refresh_token"]))
+        await active[0].wait()
+        cancelled.cancel()
+    assert cancelled.cancelled()
+    async with browser(app) as client:
+        assert (await login(client, "discord", client_id, D19))["access_token"]

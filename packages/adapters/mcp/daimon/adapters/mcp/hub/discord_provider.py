@@ -19,16 +19,23 @@ from typing import Any
 
 import httpx
 from daimon.adapters.mcp.hub.claims import encode_hub_claims
+from daimon.adapters.mcp.hub.personal import (
+    BindableHubOAuthProxy,
+    personal_login_for_grant,
+    previous_refresh_identity,
+)
 from daimon.core.hub_identity import resolve_hub_tenants
 from daimon.core.platform_sign_in import fetch_discord_workspaces
 from fastmcp.server.auth.providers.discord import DiscordProvider
 from key_value.aio.protocols import AsyncKeyValue
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from mcp.server.auth.provider import TokenError
+
 _SCOPES = ["identify", "guilds"]
 
 
-class DaimonDiscordProvider(DiscordProvider):
+class DaimonDiscordProvider(BindableHubOAuthProxy, DiscordProvider):
     def __init__(
         self,
         *,
@@ -55,6 +62,31 @@ class DaimonDiscordProvider(DiscordProvider):
         self._http = http_client or httpx.AsyncClient(timeout=10.0)
 
     async def _extract_upstream_claims(self, idp_tokens: dict[str, Any]) -> dict[str, Any] | None:
+        binding = self.personal_binding
+        if binding is not None:
+            access_token = idp_tokens.get("access_token")
+            if not isinstance(access_token, str) or not access_token:
+                raise TokenError("invalid_grant", "Sign in to Daimon again.")
+            try:
+                user_id, guilds = await fetch_discord_workspaces(
+                    self._http, access_token=access_token
+                )
+            except (httpx.HTTPError, KeyError, TypeError, ValueError):
+                raise TokenError("invalid_grant", "Sign in to Daimon again.") from None
+            identity = await personal_login_for_grant(
+                binding.sessions,
+                binding.resource,
+                platform_user_id=user_id,
+                workspaces=guilds,
+                previous=previous_refresh_identity(),
+            )
+            if identity is None:
+                raise TokenError("invalid_grant", "Sign in to Daimon again.")
+            return encode_hub_claims(
+                platform=identity.platform,
+                platform_user_id=identity.platform_user_id,
+                tenants=identity.tenants,
+            )
         user_id, guilds = await fetch_discord_workspaces(
             self._http, access_token=str(idp_tokens["access_token"])
         )

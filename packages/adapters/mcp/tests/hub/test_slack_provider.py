@@ -112,7 +112,7 @@ async def test_extract_upstream_claims_bakes_single_tenant(
 async def test_verifier_accepts_live_token_and_rejects_dead_one() -> None:
     live = SlackTokenVerifier(http_client=_slack_http(_EXCHANGE_OK))
     token = await live.verify_token("xoxp-user")
-    assert token is not None and token.claims["sub"] == "U1", f"got {token!r}"
+    assert token is not None and token.claims == {"sub": "U1", "team_id": "T1"}, f"got {token!r}"
 
     dead = SlackTokenVerifier(
         http_client=_slack_http(_EXCHANGE_OK, auth_test={"ok": False, "error": "invalid_auth"})

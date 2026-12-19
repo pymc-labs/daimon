@@ -247,6 +247,8 @@ async def test_hub_public_url_sets_the_login_issuer_apart_from_mcp_public_url(
 ) -> None:
     key = Fernet.generate_key()
     hub = _discord_hub(signing_key=key.decode())
+    hub.slack_client_id = "application-1"
+    hub.slack_client_secret = SecretStr("application-secret")
     hub.public_url = HttpUrl("https://login.example.com")
     app = Starlette()
     mount_hub_apps(
@@ -261,6 +263,16 @@ async def test_hub_public_url_sets_the_login_issuer_apart_from_mcp_public_url(
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
         auth = await c.get("/.well-known/oauth-authorization-server/discord")
         resource = await c.get("/.well-known/oauth-protected-resource/discord/mcp")
+        slack_auth = await c.get("/.well-known/oauth-authorization-server/slack")
+        slack_resource = await c.get("/.well-known/oauth-protected-resource/slack/mcp")
+        for platform, workspace in (("discord", "19"), ("slack", "T19")):
+            personal_path = f"/{platform}/mcp-identity/{workspace}/records"
+            assert (
+                await c.get(f"/.well-known/oauth-protected-resource{personal_path}")
+            ).status_code == 404
+            assert (await c.post(personal_path, json={})).status_code == 404
 
+    assert slack_auth.json()["issuer"] == "https://login.example.com/slack"
+    assert slack_resource.json()["resource"] == "https://login.example.com/slack/mcp"
     assert auth.json()["issuer"] == "https://login.example.com/discord", auth.text
     assert resource.json()["resource"] == "https://login.example.com/discord/mcp", resource.text
