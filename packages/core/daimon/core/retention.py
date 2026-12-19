@@ -165,6 +165,10 @@ async def _conversations(
     totals: Counter[str] = Counter()
 
     async def tenant(tenant_id: uuid.UUID, cutoff: datetime) -> None:
+        # Before the journal: a continue finds no conversation, never one with no history.
+        totals["agent_chats.deleted"] += await _drain(
+            sm, retention.delete_idle_agent_chats, tenant_id=tenant_id, before=cutoff
+        )
         totals["thread_sessions.deleted"] += await _drain(
             sm, retention.delete_idle_thread_sessions, tenant_id=tenant_id, before=cutoff
         )

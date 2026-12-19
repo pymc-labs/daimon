@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from typing import Any, cast
 
 from daimon.core._models import (
+    AgentChatConversation,
     ChannelChange,
     ComputeTaskRecord,
     CredentialRequest,
@@ -495,6 +496,32 @@ async def delete_idle_dm_conversations(
         condition,
         limit,
         order=DirectMessageConversation.updated_at,
+        cursor=cursor,
+    )
+
+
+async def delete_idle_agent_chats(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    before: datetime,
+    limit: int,
+    cursor: Position | None = None,
+) -> int:
+    """A tenant's agent chat conversations with no activity since the cutoff and no turn
+    running; their charts go with the unowned uploads (`delete_stale_unowned_uploads`)."""
+    _check(before)
+    condition = and_(
+        AgentChatConversation.tenant_id == tenant_id,
+        AgentChatConversation.updated_at < before,
+        AgentChatConversation.status != "running",
+    )
+    return await _delete_batch(
+        session,
+        AgentChatConversation,
+        condition,
+        limit,
+        order=AgentChatConversation.updated_at,
         cursor=cursor,
     )
 
