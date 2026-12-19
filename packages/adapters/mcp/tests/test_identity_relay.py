@@ -557,13 +557,37 @@ async def test_person_turn_is_signed_and_forwarded(
                         "workspaces": ["discord:1"],
                         "door": {"tools": []},
                     },
+                    {
+                        **SERVER.model_dump(),
+                        "name": "example-alias",
+                        "url": "https://orchard.example:443/a/../mcp/?alias=1",
+                    },
                 ],
             }
         )
-        assert tuple(server.name for server in identity.ordinary_servers) == ("tools",)
     async with _relay(
         db_session_factory, upstream, key, identity=identity if mixed else None
     ) as client:
+        if mixed:
+            refused = await client.post(
+                "/mcp-identity/orchard-ledger",
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                headers={"authorization": f"Bearer {token}"},
+            )
+            assert (refused.status_code, refused.content) == (503, b"")
+            assert upstream.requests == [], "the reserved route sends no request"
+            alias = await client.post(
+                "/mcp-identity/example-alias",
+                json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                headers={"authorization": f"Bearer {token}"},
+            )
+            assert (alias.status_code, alias.json()) == (
+                200,
+                {"jsonrpc": "2.0", "id": 1, "result": {}},
+            )
+            (alias_request,) = upstream.requests
+            assert alias_request.url.host == "orchard.example"
+            assert _identity(alias_request, key)["sub"] == "discord:user-1"
         response = await client.post(
             "/mcp-identity/tools",
             content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
@@ -575,7 +599,8 @@ async def test_person_turn_is_signed_and_forwarded(
         )
     assert response.status_code == 200, "the server's answer passes back"
     assert response.headers["mcp-session-id"] == "up-1", "the server's session id passes back"
-    (sent,) = upstream.requests
+    assert len(upstream.requests) == (2 if mixed else 1), "each ordinary route forwards once"
+    sent = upstream.requests[-1]
     assert str(sent.url) == SERVER.url, "the request goes to the configured server"
     assert sent.headers["mcp-session-id"] == "up-1", "the client's session id is forwarded"
     claims = _identity(sent, key)

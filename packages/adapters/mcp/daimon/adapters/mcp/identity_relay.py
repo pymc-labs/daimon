@@ -205,16 +205,16 @@ def build_relay_clients(servers: Iterable[SignedIdentityServer]) -> dict[str, ht
     return clients
 
 
-async def read_capped_body(request: Request) -> bytes | None:
-    """The request body, or None once it passes `MAX_BODY_BYTES`."""
+async def read_capped_body(request: Request, *, limit: int = MAX_BODY_BYTES) -> bytes | None:
+    """The request body, or None once it passes the byte limit."""
     declared = request.headers.get("content-length")
-    if declared is not None and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+    if declared is not None and declared.isdigit() and int(declared) > limit:
         return None
     body = bytearray()
     async for chunk in request.stream():
-        body += chunk
-        if len(body) > MAX_BODY_BYTES:
+        if len(body) + len(chunk) > limit:
             return None
+        body.extend(chunk)
     return bytes(body)
 
 

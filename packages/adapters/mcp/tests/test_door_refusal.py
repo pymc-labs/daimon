@@ -22,7 +22,7 @@ from daimon.adapters.mcp.middleware.door_refusal import DoorRefusalMiddleware
 from daimon.adapters.mcp.runtime import McpRuntime
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.config import McpIdentitySettings, Settings, SignedIdentityServer
-from daimon.core.mcp_identity import IdentitySigner, generate_signing_key
+from daimon.core.mcp_identity import IdentitySigner, encode_seed, generate_signing_key
 from daimon.core.scope import DeploymentDefault
 from daimon.testing.ma_models import ma_agent
 from daimon_door import Door, MemorySpentIds, Refused, key_id
@@ -33,14 +33,14 @@ from starlette.applications import Starlette
 from starlette.routing import Mount, Route
 
 
-def _settings(*, mixed: bool = False) -> Settings:
+def _settings(*, mixed: bool = False, with_signer: bool = False) -> Settings:
     door = {
         "name": "orchard-ledger",
         "url": "https://orchard.example/mcp",
         "issuer": "daimon",
         "audience": "orchard-ledger",
         "workspaces": ["discord:1"],
-        "door": {"tools": []},
+        "door": {"tools": [["summary", "read"]]},
     }
     ordinary = (
         [
@@ -55,13 +55,19 @@ def _settings(*, mixed: bool = False) -> Settings:
         if mixed
         else []
     )
+    signer_settings = {"signing_key": encode_seed(generate_signing_key())} if with_signer else {}
     return Settings.model_validate(
         {
+            **({"discord": {"bot_token": "example"}} if with_signer else {}),
             "database": {"url": "postgresql+asyncpg://example:example@localhost/example"},
-            "mcp": {"public_url": "https://app.example/mcp"},
+            "mcp": {
+                "public_url": "https://app.example/mcp",
+                **({"jwt_secret": "x" * 32} if with_signer else {}),
+            },
             "mcp_identity": McpIdentitySettings.model_validate(
                 {
                     "servers": [*ordinary, door],
+                    **signer_settings,
                     "bearers": {"billing": SecretStr("synthetic-bearer")} if mixed else {},
                 }
             ),
@@ -107,15 +113,16 @@ def test_app_constructs_clients_for_ordinary_entries_only(
     assert selected == ([("billing",)] if mixed else [])
 
 
-@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize(("mixed", "with_signer"), [(False, False), (True, True)])
 @pytest.mark.parametrize("prefix", ["", "/prefix", "/mcp-identity"])
 async def test_mounted_door_refuses_all_methods_before_reading_the_body(
     sessionmaker: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
     mixed: bool,
     prefix: str,
+    with_signer: bool,
 ) -> None:
-    settings = _settings(mixed=mixed)
+    settings = _settings(mixed=mixed, with_signer=with_signer)
     verifier = StaticTokenVerifier(tokens={})
     verifications = 0
     effects: list[str] = []

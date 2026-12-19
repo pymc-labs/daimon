@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import posixpath
 import uuid
-from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
+from urllib.parse import SplitResult, parse_qsl, unquote, urlencode, urlsplit, urlunsplit
+
+import httpx
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 
@@ -118,21 +120,43 @@ def same_mcp_endpoint(candidate: str, public_url: str) -> bool:
     a proxy/router may, so renamed management servers cannot evade exclusion.
     """
 
-    def endpoint(value: str) -> tuple[str, str, int | None, str]:
-        parts = urlsplit(value.strip())
-        path = parts.path
-        for _ in range(3):
-            path = unquote(path)
-        path = "/".join(part.split(";", 1)[0] for part in path.replace("\\", "/").split("/"))
-        path = posixpath.normpath("/" + path.lstrip("/")).casefold()
-        return (
-            parts.scheme.lower(),
-            (parts.hostname or "").lower().rstrip("."),
-            parts.port or _DEFAULT_PORTS.get(parts.scheme.lower()),
-            path,
-        )
-
     try:
-        return endpoint(candidate) == endpoint(public_url)
+        left, right = urlsplit(candidate.strip()), urlsplit(public_url.strip())
+        # Preserve the ordinary exclusion check's treatment of a zero port as absent.
+        return _endpoint(left, left.hostname or "", left.port or None) == _endpoint(
+            right, right.hostname or "", right.port or None
+        )
     except ValueError:
         return False
+
+
+def _endpoint(
+    parts: SplitResult, hostname: str, port: int | None
+) -> tuple[str, str, int | None, str]:
+    path = parts.path
+    for _ in range(3):
+        path = unquote(path)
+    path = "/".join(part.split(";", 1)[0] for part in path.replace("\\", "/").split("/"))
+    path = posixpath.normpath("/" + path.lstrip("/")).casefold()
+    scheme = parts.scheme.lower()
+    return (
+        scheme,
+        hostname.lower().rstrip("."),
+        _DEFAULT_PORTS.get(scheme) if port is None else port,
+        path,
+    )
+
+
+def same_receiver_endpoint(left: str, right: str) -> bool | None:
+    """Compare receiver destinations using the HTTP client's hostname. None means unproved."""
+    endpoints: list[tuple[str, str, int | None, str]] = []
+    try:
+        for value in (left.strip(), right.strip()):
+            url = httpx.URL(value)
+            parts = urlsplit(value)
+            if not url.raw_host.rstrip(b".") or url.scheme not in _DEFAULT_PORTS:
+                return None
+            endpoints.append(_endpoint(parts, url.raw_host.decode("ascii"), parts.port))
+    except (httpx.InvalidURL, ValueError):
+        return None
+    return endpoints[0] == endpoints[1]

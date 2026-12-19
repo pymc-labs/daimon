@@ -1555,6 +1555,76 @@ def test_declared_door_refuses_ordinary_audience_collision_in_either_order() -> 
             McpIdentitySettings.model_validate({"servers": items})
 
 
+def test_registration_digest_tracks_scope_but_ignores_set_order() -> None:
+    from daimon.core.door_registration import registration_digest
+
+    tools = [["summary", "read"], ["replace", "write"], ["remove", "needs_a_person"]]
+    fields = {
+        "name": "records",
+        "url": "https://records.example/mcp",
+        "issuer": "daimon",
+        "audience": "records",
+        "workspaces": ["discord:19"],
+        "agents": ["item-a", "item-b"],
+        "channel_scoped": False,
+        "door": {"tools": tools, "cannot_undo": ["replace", "remove"]},
+    }
+    open_registration = DoorServer.model_validate(fields)
+    reordered = DoorServer.model_validate(
+        fields
+        | {
+            "agents": ["item-b", "item-a"],
+            "door": {"tools": tools, "cannot_undo": ["remove", "replace"]},
+        }
+    )
+    held = DoorServer.model_validate(fields | {"channel_scoped": True})
+    assert registration_digest(open_registration) == "aUFGHfrBc9USYR3cPtZYhqi34UuzbGsl9S34yRcHYoQ"
+    assert registration_digest(reordered) == "aUFGHfrBc9USYR3cPtZYhqi34UuzbGsl9S34yRcHYoQ"
+    assert registration_digest(held) == "88VZhyvQkKV8H4Uqe3EU2E1y8z3KDplL3kFgHjsTUtY"
+
+
+def test_registration_comparison_binds_its_exact_local_and_upstream_urls() -> None:
+    from daimon.core.door_registration import DoorRegistration
+
+    door = DoorServer.model_validate(_door_input())
+    comparison = DoorRegistration.from_declaration(
+        door, HttpUrl("https://relay.example/nested/mcp")
+    )
+    assert comparison is not None, "a validated deployment URL supplies the local route"
+    assert comparison.name == "orchard-ledger", "the declaration supplies the route name"
+    assert comparison.local_url == "https://relay.example/nested/mcp-identity/orchard-ledger"
+    assert comparison.upstream_url == "https://orchard.example/mcp"
+    moved = DoorRegistration.from_declaration(door, HttpUrl("https://other.example/mcp"))
+    assert moved is not None and moved.digest == comparison.digest
+    assert moved.local_url == "https://other.example/mcp-identity/orchard-ledger"
+    assert DoorRegistration.from_declaration(door, None) is None
+    assert DoorRegistration.from_declaration(door, HttpUrl("https://relay.example/mcp?q=1")) is None
+
+
+@pytest.mark.parametrize(
+    ("candidate", "receiver_match", "ordinary_match"),
+    [
+        ("https://bücher.example/mcp", True, False),
+        ("https://xn--bcher-kva.example.:443/mcp/?page=2", True, True),
+        ("https://xn--bcher-kva.example/a/../%6dcp", True, True),
+        ("https://other.example/mcp", False, False),
+        ("https://xn--bcher-kva.example:9443/mcp", False, False),
+        ("https://xn--bcher-kva.example:0/mcp", False, True),
+        ("https://xn--bcher-kva.example/tools", False, False),
+        ("https://xn--bcher-kva.example:bad/mcp", None, False),
+        ("/mcp", None, False),
+    ],
+)
+def test_only_the_receiver_comparison_uses_the_http_hostname(
+    candidate: str, receiver_match: bool | None, ordinary_match: bool
+) -> None:
+    from daimon.core.mcp_server_url import same_mcp_endpoint, same_receiver_endpoint
+
+    endpoint = "https://xn--bcher-kva.example/mcp"
+    assert same_receiver_endpoint(candidate, endpoint) is receiver_match
+    assert same_mcp_endpoint(candidate, endpoint) is ordinary_match
+
+
 def test_declared_door_accepts_a_bare_root_path() -> None:
     identity = McpIdentitySettings.model_validate(
         {"servers": [{**_door_input(), "url": "https://orchard.example/"}]}
