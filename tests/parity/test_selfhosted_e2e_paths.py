@@ -4,6 +4,7 @@ gateway are fakes."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -13,35 +14,60 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
+import discord
 import httpx
 import pytest
 from aioresponses import aioresponses
 from anthropic import AsyncAnthropic
 from cryptography.fernet import Fernet
+from daimon.adapters.discord import timer_delivery
+from daimon.adapters.discord.bot import DaimonBot
+from daimon.adapters.discord.runtime import DiscordRuntime
+from daimon.adapters.discord.timer_delivery import ChannelAccess
+from daimon.adapters.scheduler.main import _build_fire  # pyright: ignore[reportPrivateUsage]
 from daimon.adapters.slack import direct_messages as slack_dms
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.adapters.web.app import create_app
 from daimon.adapters.web.cookies import new_session_token, token_sha256
 from daimon.adapters.web.runtime import WebRuntime
 from daimon.adapters.web.turns import WebTurns
+from daimon.core.access_policy import CHANNEL_SCOPE_PREFIX
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.config import Settings, WebSettings
+from daimon.core.continuity.continuation import ContinuationRequest
+from daimon.core.continuity.wakes import enqueue_wake, poll_wakes_once
 from daimon.core.github_credentials import build_multifernet, encrypt_token
+from daimon.core.ma_resolver import new_resolver_cache
+from daimon.core.scheduler import run_one_tick
+from daimon.core.scope import DeploymentDefault
 from daimon.core.stores import web_logins, web_people, web_sessions
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
+from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
+from daimon.testing.membership import FixtureMembershipResolver
 from mux.testing.drivers.anthropic.ma import MARouter
 from mux.testing.fake_model_server import Usage, say
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
+from .drivers.discord_driver import DiscordDriver
 from .drivers.slack_driver import (
     SlackDriver,
     _extract_posted_texts,  # pyright: ignore[reportPrivateUsage]
     _register_slack_defaults,  # pyright: ignore[reportPrivateUsage]
 )
-from .selfhosted_e2e import CHANNEL, E2E, MARKUP, PERSON, WORKSPACE, cost, replying, selfhosted_e2e
+from .selfhosted_e2e import (
+    CHANNEL,
+    E2E,
+    MARKUP,
+    PERSON,
+    WORKSPACE,
+    cost,
+    replying,
+    selfhosted_e2e,
+)
 
 SLACK_API = "https://slack.com/api"
 
@@ -236,3 +262,150 @@ async def test_a_web_chat_gets_a_self_hosted_reply(e2e: E2E) -> None:
 
     assert done["type"] == "done" and "Hello on the web" in done["message"]["content"], done
     await billed_once(e2e, 100, 20)
+
+
+async def fire_due_routines(e2e: E2E) -> None:
+    """One scheduler tick, as the scheduler process builds it, run to completion."""
+    fire = await _build_fire(
+        client=e2e.deps.anthropic,
+        sm=e2e.sessionmaker,
+        settings=Settings(_env_file=None),  # pyright: ignore[reportCallIssue]
+        deployment_default=DeploymentDefault(),
+        resolver_cache=new_resolver_cache(),
+        dm_turn_deps=e2e.deps,
+    )
+    dispatcher = await run_one_tick(
+        now=datetime.now(UTC),
+        sm=e2e.sessionmaker,
+        fire=fire,
+        max_age=timedelta(minutes=15),
+        max_concurrent_fires=4,
+        dispatch_timeout_s=60.0,
+    )
+    await asyncio.wait_for(dispatcher.drain(), timeout=60)
+
+
+async def test_a_routine_fires_unattended_and_gets_a_self_hosted_reply(
+    e2e: E2E, instant_routine_file_settle: None
+) -> None:
+    e2e.pi.script(replying("The daily digest"))
+    e2e.gateway.script([say("The daily digest", usage=Usage(input_tokens=100, output_tokens=20))])
+    async with e2e.sessionmaker.begin() as db:
+        routine = await create_routine(
+            db,
+            tenant_id=e2e.tenant_id,
+            created_by_user_id=PERSON,
+            agent_id=e2e.agent_id,
+            agent_name="e2e",
+            cron_expr="0 9 * * *",
+            timezone_="UTC",
+            trigger_message="Post the daily digest",
+            next_fire_at=datetime.now(UTC) - timedelta(minutes=1),
+            destination_kind="channel",
+            destination_id=CHANNEL,
+        )
+
+    await fire_due_routines(e2e)
+
+    async with e2e.sessionmaker() as db:
+        fired = await get_routine(db, routine.id, tenant_id=e2e.tenant_id)
+    assert fired is not None and fired.last_error is None, fired
+    assert fired.delivery_status == "pending", fired
+    assert "The daily digest" in (fired.delivery_payload or ""), fired
+    await billed_once(e2e, 100, 20)
+
+
+GUILD, ROOM = "710000099", "4241"
+
+
+@pytest.fixture
+async def discord_e2e(
+    db_committing_engine: AsyncEngine,
+    db_clean: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> AsyncIterator[E2E]:
+    sm = async_sessionmaker(db_committing_engine, expire_on_commit=False)
+    async with selfhosted_e2e(
+        sm, tmp_path, monkeypatch, platform="discord", workspace_id=GUILD
+    ) as kit:
+        yield kit
+
+
+@dataclass
+class SelfHostedDiscord(DiscordDriver):
+    """The Discord bot over the kit's turn parts."""
+
+    e2e: Any = None
+
+    def _make_runtime(self, *args: Any, **kwargs: Any) -> DiscordRuntime:
+        runtime = super()._make_runtime(*args, **kwargs)
+        deps = self.e2e.deps
+        runtime.settings.mcp = deps.mcp
+        return replace(runtime, turn_deps=deps, anthropic=deps.anthropic)
+
+    def _make_bot(self, runtime: DiscordRuntime) -> DaimonBot:
+        bot = super()._make_bot(runtime)
+        bot.membership_resolver = FixtureMembershipResolver(PERSON)  # a member of the server
+        deps = replace(bot.runtime.turn_deps, membership_resolver=bot.membership_resolver)
+        bot.runtime = replace(bot.runtime, turn_deps=deps)
+        return bot
+
+    async def channel_timer_comes_due(self, monkeypatch: pytest.MonkeyPatch, work: str) -> str:
+        """A timer the agent set in a channel, polled once it is due; what the bot posted there.
+        The owner's access to the channel is taken as proved (the adapter's own tests prove
+        the REST check)."""
+        e2e = self.e2e
+        request = ContinuationRequest(
+            tenant_id=e2e.tenant_id,
+            platform="discord",
+            parent_channel_id=ROOM,
+            thread_id=f"{CHANNEL_SCOPE_PREFIX}{uuid.uuid4()}",
+            requester_account_id=e2e.account_id,
+            requester_external_user_id=PERSON,
+            target_ma_agent_id=e2e.agent_id,
+            target_name="e2e",
+            requested_work=work,
+            reason="timer",
+            idempotency_key=uuid.uuid4(),
+        )
+        await enqueue_wake(
+            e2e.sessionmaker, request, available_at=datetime.now(UTC) - timedelta(seconds=1)
+        )
+        member = MagicMock(spec=discord.Member)
+        member.id, member.roles = PERSON, []
+        member.guild = MagicMock(owner_id=1)
+        member.guild_permissions = discord.Permissions.none()
+        monkeypatch.setattr(
+            timer_delivery,
+            "require_channel_timer_access",
+            AsyncMock(return_value=ChannelAccess(member=member, category_id=None)),
+        )
+        bot = self._make_bot(self._make_runtime(e2e.sessionmaker, MARouter()))
+        channel = MagicMock(send=AsyncMock())
+        bot.get_partial_messageable = MagicMock(return_value=channel)  # pyright: ignore[reportAttributeAccessIssue]
+        await poll_wakes_once(
+            e2e.sessionmaker,
+            platform="discord",
+            open_thread=bot._open_wake_thread,  # pyright: ignore[reportPrivateUsage]
+            now=datetime.now(UTC),
+        )
+        for task in list(bot._bg_tasks):  # pyright: ignore[reportPrivateUsage]
+            await task
+        return "".join(call.kwargs["content"] for call in channel.send.await_args_list)
+
+
+async def test_a_timer_the_agent_set_gets_a_self_hosted_reply_when_due(
+    discord_e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    discord_e2e.pi.script(replying("Time to stretch"))
+    discord_e2e.gateway.script(
+        [say("Time to stretch", usage=Usage(input_tokens=100, output_tokens=20))]
+    )
+
+    posted = await SelfHostedDiscord(e2e=discord_e2e).channel_timer_comes_due(
+        monkeypatch, "remind the room to stretch"
+    )
+
+    assert "Time to stretch" in posted, posted
+    await billed_once(discord_e2e, 100, 20)

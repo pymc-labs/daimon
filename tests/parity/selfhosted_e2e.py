@@ -36,7 +36,7 @@ from daimon.core.media.files import WorkspaceFile
 from daimon.core.selfhosted_models import refresh_catalog
 from daimon.core.stores import selfhosted_catalog, tenant_ledger, usage_events
 from daimon.core.stores.access_policy import set_access_policy
-from daimon.core.stores.domain import SelfHostedSetupRow, TenantLedgerRow
+from daimon.core.stores.domain import Platform, SelfHostedSetupRow, TenantLedgerRow
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from daimon.core.stores.tenants import set_funding_mode
@@ -82,7 +82,8 @@ MODEL = "openrouter/m"
 INPUT_USD, OUTPUT_USD = Decimal(2), Decimal(10)
 """What the harness lists the model at, USD per million tokens."""
 MARKUP = Decimal("1.5")
-PLATFORM, WORKSPACE, CHANNEL, THREAD, PERSON = "slack", "T1", "C1", "1.0", "U1"
+PLATFORM: Platform = "slack"
+WORKSPACE, CHANNEL, THREAD, PERSON = "T1", "C1", "1.0", "U1"
 HARNESS_TOKEN = "e2e-harness-token"
 TOKEN_ENV = "DAIMON_SELFHOSTED__HARNESS_TOKEN_E2E"
 SIGNING = "offline-e2e-signing-material-32-bytes"
@@ -176,6 +177,8 @@ class E2E:
     pi: Pi
     home: Path
     harness_port: int
+    agent_id: str = ""
+    """The team's own agent, as `daimon selfhosted init` records it."""
     harness: AsyncExitStack | None = None
     steering: steering.Reply | None = None
     """The running reply's steering, set when `reply` starts it."""
@@ -287,10 +290,15 @@ def _free_port() -> int:
 
 @asynccontextmanager
 async def selfhosted_e2e(
-    sm: async_sessionmaker[AsyncSession], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    sm: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    platform: Platform = PLATFORM,
+    workspace_id: str = WORKSPACE,
 ) -> AsyncIterator[E2E]:
-    """The gateway, Daimon's MCP server and the harness on loopback, and a team set up as
-    `daimon selfhosted init` leaves it, its catalog read from the harness."""
+    """The gateway, Daimon's MCP server and the harness on loopback, and a team on `platform`
+    set up as `daimon selfhosted init` leaves it, its catalog read from the harness."""
     database_url = os.environ["DAIMON_DATABASE__TEST_URL"]
     mcp_port, harness_port = _free_port(), _free_port()
     mcp = McpSettings.model_validate(
@@ -315,10 +323,10 @@ async def selfhosted_e2e(
     }.items():
         monkeypatch.setenv(name, value)
     async with sm() as db, db.begin():
-        tenant = await make_tenant(db, platform=PLATFORM, workspace_id=WORKSPACE)
+        tenant = await make_tenant(db, platform=platform, workspace_id=workspace_id)
         account = await make_account(db, tenant=tenant)
         await make_platform_principal(
-            db, tenant=tenant, account=account, platform=PLATFORM, external_id=PERSON
+            db, tenant=tenant, account=account, platform=platform, external_id=PERSON
         )
         await make_tenant_config(db, tenant=tenant, agent_name="e2e", environment_name="e2e")
         await set_funding_mode(db, tenant_id=tenant.id, funding_mode="prepaid")
@@ -404,7 +412,8 @@ async def selfhosted_e2e(
         gateway_url = await stack.enter_async_context(serve_app(gateway))
         providers.write_text(PROVIDERS.format(url=gateway_url))
         await stack.enter_async_context(serve_app(mcp_app, port=mcp_port))
-        kit = E2E(sm, deps, tenant.id, account.id, gateway, pi, tmp_path / "home", harness_port)
+        home = tmp_path / "home"
+        kit = E2E(sm, deps, tenant.id, account.id, gateway, pi, home, harness_port, agent.ref.id)
         stack.push_async_callback(kit.stop_harness)
         await kit.start_harness()
         async with httpx.AsyncClient() as http:
