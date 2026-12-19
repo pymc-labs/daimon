@@ -211,7 +211,7 @@ def door_conflicts(
     vault_urls: Collection[str] = (),
 ) -> bool:
     try:
-        saved_servers, saved_tools = _agent_arrays(saved)
+        saved_servers, saved_tools = agent_arrays(saved)
         effective_servers, effective_tools = checked_door_arrays(servers=servers, tools=tools)
     except ValueError:
         return True
@@ -265,7 +265,7 @@ async def placed_doors(
     ):
         return ()
     try:
-        servers, _ = _agent_arrays(agent)
+        servers, _ = agent_arrays(agent)
     except ValueError:
         return ()
     if identity_relay_urls((server.url for server in servers), public_url=str(public_url)):
@@ -333,16 +333,22 @@ def _plain(value: object) -> object:
     raise ValueError
 
 
-def _agent_arrays(
+def agent_arrays(
     agent: BetaManagedAgentsAgent,
 ) -> tuple[tuple[BetaManagedAgentsMCPServerURLDefinition, ...], tuple[MaTool, ...]]:
-    if (
-        not {"mcp_servers", "tools"} <= agent.model_fields_set
-        or type(agent.mcp_servers) is not list
-        or type(agent.tools) is not list
-    ):
-        raise ValueError("invalid receiver array evidence")
-    return checked_door_arrays(servers=agent.mcp_servers, tools=agent.tools)
+    try:
+        if (
+            {"mcp_servers", "tools"} <= agent.model_fields_set
+            and type(agent.mcp_servers) is list
+            and type(agent.tools) is list
+        ):
+            return checked_door_arrays(servers=agent.mcp_servers, tools=agent.tools)
+    except (AttributeError, RecursionError, TypeError, ValueError):
+        pass
+    raise ValueError("invalid receiver array evidence") from None
+
+
+_agent_arrays = agent_arrays
 
 
 def _personal_caller(caller: CallPlace) -> bool:
@@ -363,34 +369,68 @@ def _personal_caller(caller: CallPlace) -> bool:
     )
 
 
+def operator_permits_door_read(
+    policy: ToolSafetyPolicy,
+    *,
+    server: str,
+    tool: str,
+    arguments: Mapping[str, object] | None,
+) -> bool:
+    return (
+        operator_denied_key(
+            policy,
+            server_name=server,
+            tool_name=tool,
+            arguments=arguments,
+            own=False,
+        )
+        is None
+        and policy.effects.get(f"{server}/{tool}", policy.effects.get(server)) != "write"
+    )
+
+
 def _read_permitted(decision: Placed, policy: ToolSafetyPolicy, server: str, tool: str) -> bool:
-    key = f"{server}/{tool}"
-    if (
-        operator_denied_key(policy, server_name=server, tool_name=tool) is not None
-        or policy.effects.get(key, policy.effects.get(server)) == "write"
-    ):
+    return operator_permits_door_read(
+        policy, server=server, tool=tool, arguments=None
+    ) and not is_receiver_tool_restricted(decision.restrictions, server=server, tool=tool)
+
+
+def saved_agent_matches(
+    saved: BetaManagedAgentsAgent,
+    *,
+    tenant_id: uuid.UUID,
+    ma_agent_id: str,
+    agent_name: str,
+) -> bool:
+    try:
+        if (
+            not {"id", "name", "version", "metadata", "tools", "mcp_servers"}
+            <= saved.model_fields_set
+        ):
+            return False
+        metadata = cast("Mapping[object, object]", saved.metadata)
+        return (
+            _nonblank(saved.id)
+            and not saved.id.startswith(DAIMON_ID_PREFIXES)
+            and saved.id == ma_agent_id
+            and _nonblank(saved.name)
+            and saved.name == agent_name
+            and type(saved.version) is int
+            and saved.archived_at is None
+            and isinstance(cast("object", metadata), Mapping)
+            and all(type(key) is str and type(value) is str for key, value in metadata.items())
+            and metadata.get(MA_METADATA_KEY_TENANT) == str(tenant_id)
+        )
+    except (AttributeError, RecursionError, TypeError, ValueError):
         return False
-    return not is_receiver_tool_restricted(decision.restrictions, server=server, tool=tool)
 
 
 def _saved_agent_matches(
     saved: BetaManagedAgentsAgent, *, agent: BetaManagedAgentsAgent, tenant_id: uuid.UUID
 ) -> bool:
-    if not {"id", "name", "version", "metadata", "tools", "mcp_servers"} <= saved.model_fields_set:
-        return False
-    metadata = cast("Mapping[object, object]", saved.metadata)
     return (
-        _nonblank(saved.id)
-        and not saved.id.startswith(DAIMON_ID_PREFIXES)
-        and saved.id == agent.id
-        and _nonblank(saved.name)
-        and saved.name == agent.name
-        and type(saved.version) is int
+        saved_agent_matches(saved, tenant_id=tenant_id, ma_agent_id=agent.id, agent_name=agent.name)
         and saved.version == agent.version
-        and saved.archived_at is None
-        and isinstance(cast("object", metadata), Mapping)
-        and all(type(key) is str and type(value) is str for key, value in metadata.items())
-        and metadata.get(MA_METADATA_KEY_TENANT) == str(tenant_id)
     )
 
 
@@ -519,7 +559,7 @@ async def select_door_mount(
         return ()
 
     try:
-        admitted_servers, admitted_tools = _agent_arrays(agent)
+        admitted_servers, admitted_tools = agent_arrays(agent)
         effective_servers, effective_tools = checked_door_arrays(servers=servers, tools=tools)
     except ValueError:
         return ()
@@ -557,7 +597,7 @@ async def select_door_mount(
     if not _saved_agent_matches(saved, agent=agent, tenant_id=tenant_id):
         return ()
     try:
-        saved_servers, _ = _agent_arrays(saved)
+        saved_servers, _ = agent_arrays(saved)
     except ValueError:
         return ()
     if identity_relay_urls((server.url for server in saved_servers), public_url=str(public_url)):

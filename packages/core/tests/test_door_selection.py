@@ -377,7 +377,10 @@ async def test_selection_checks_saved_hidden_and_effective_connections(
     transport.assert_consumed()
 
 
-async def test_selection_checks_applicable_database_connections(db_session) -> None:
+@pytest.mark.parametrize("endpoint", ["upstream", "local"])
+async def test_selection_checks_applicable_database_connections(
+    db_session, committing_sessionmaker, endpoint
+) -> None:
     labels = (
         "revision",
         "reports",
@@ -404,6 +407,12 @@ async def test_selection_checks_applicable_database_connections(db_session) -> N
     )
     inputs = _selection_inputs(settings=settings)
     agent_id = inputs["agent_id"]
+    registrations = {choice.registration.name: choice.registration for choice in inputs["choices"]}
+
+    def connection_url(name):
+        registration = registrations[name]
+        return registration.local_url if endpoint == "local" else registration.upstream_url
+
     tenant = await make_tenant(db_session, workspace_id="400", id=TENANT)
     account = await make_account(db_session, tenant=tenant, id=ACCOUNT)
     await make_platform_principal(
@@ -417,7 +426,7 @@ async def test_selection_checks_applicable_database_connections(db_session) -> N
         db_session,
         tenant_id=TENANT,
         agent_id=agent_id,
-        mcp_server_url="https://service.example/revision",
+        mcp_server_url=connection_url("revision"),
         encrypted_token=b"example",
     )
     for index, (name, account, agent, completed) in enumerate(
@@ -475,7 +484,7 @@ async def test_selection_checks_applicable_database_connections(db_session) -> N
             tenant_id=TENANT,
             account_id=account,
             agent_id=agent,
-            server_url=f"https://service.example/{name}",
+            server_url=connection_url(name),
             access_token_encrypted=b"example",
             refresh_token_encrypted=None,
             token_endpoint="https://service.example/token",
@@ -492,6 +501,24 @@ async def test_selection_checks_applicable_database_connections(db_session) -> N
             await db_session.execute(
                 update(ConnectorToken).where(ConnectorToken.id == row.id).values(space_id=room_id)
             )
+
+    from daimon.core.door_comparison import ordinary_connections_clear
+    from daimon.core.door_selection import door_connections, door_pair
+    from mux.testing.drivers.anthropic.ma_models import ma_session, ma_session_agent
+
+    await db_session.commit()
+    async with committing_sessionmaker() as reader:
+        connections = await door_connections(
+            reader, tenant_id=TENANT, agent_id=agent_id, account_id=ACCOUNT
+        )
+    expected_clear = {"pending", "other-person", "other-agent"}
+    saved = ma_agent(name="reader", tenant_id=TENANT)
+    for choice in inputs["choices"]:
+        server, toolset = door_pair(choice)
+        effective = ma_session(agent=ma_session_agent(mcp_servers=[server], tools=[toolset]))
+        assert ordinary_connections_clear(effective, saved, choice, "summary", connections) is (
+            choice.registration.name in expected_clear
+        ), choice.registration.name
 
     transport = ScriptedTransport()
     transport.queue(_saved_reply(), _credential_page())
@@ -990,6 +1017,36 @@ def _second_receiver(**changes):
         "door": {"tools": [["summary", "read"]]},
         **changes,
     }
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize(
+    ("denied", "effects", "expected"),
+    [
+        ((), {}, True),
+        (("reports/spend_report",), {}, False),
+        (("reports",), {}, False),
+        ((), {"reports": "write"}, False),
+        ((), {"reports": "write", "reports/spend_report": "read"}, True),
+        ((), {"reports": "read", "reports/spend_report": "write"}, False),
+    ],
+)
+def test_operator_permits_only_a_declared_read_without_an_override(
+    enabled, denied, effects, expected
+):
+    from daimon.core.door_selection import operator_permits_door_read
+
+    settings = _settings(reports={"door": {"tools": [["spend_report", "read"]]}})
+    (registration,) = eligible_door_registrations(settings)
+    assert (
+        operator_permits_door_read(
+            ToolSafetyPolicy(enabled=enabled, denied=denied, effects=effects),
+            server=registration.name,
+            tool="spend_report",
+            arguments={"period": "previous"},
+        )
+        is expected
+    )
 
 
 @pytest.mark.parametrize(

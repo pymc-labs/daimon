@@ -10,6 +10,7 @@ from typing import Final
 from daimon.core.audience_facts import PUBLIC_THREAD_TYPES, is_client_name
 from daimon.core.channel_visibility import (
     DISCORD_ADMINISTRATOR,
+    DISCORD_MANAGE_GUILD,
     DISCORD_READ_HISTORY,
     DISCORD_VIEW_CHANNEL,
 )
@@ -17,6 +18,7 @@ from daimon.core.stores.audience_facts import StoredChannelFact, StoredRoom
 from daimon.core.stores.discord_raw_facts import MEMBER, ROLE, RawFacts
 
 _PERMISSION_MASK: Final = DISCORD_ADMINISTRATOR | DISCORD_VIEW_CHANNEL | DISCORD_READ_HISTORY
+_ROLE_PERMISSION_MASK: Final = _PERMISSION_MASK | DISCORD_MANAGE_GUILD
 _ROOM_TYPES: Final = frozenset({0, 2, 5, 13, 15, 16})
 _THREAD_TYPES: Final = PUBLIC_THREAD_TYPES | {12}
 _ID = re.compile(r"[1-9][0-9]*")
@@ -28,10 +30,10 @@ def _id(value: object) -> str:
     return value
 
 
-def _masked(bits: int) -> int:
+def _validated_bits(bits: int) -> int:
     if type(bits) is not int or not 0 <= bits < 1 << 63:
         raise ValueError("expected permission bits representable in the raw store")
-    return bits & _PERMISSION_MASK
+    return bits
 
 
 def signed_contents(
@@ -45,7 +47,10 @@ def signed_contents(
     guild_id = _id(raw.guild_id)
     owner_id = _id(raw.owner_id)
     bot_user_id = _id(bot_user_id)
-    roles = sorted((_id(role_id), _masked(bits)) for role_id, bits in raw.roles.items())
+    roles = sorted(
+        (_id(role_id), _validated_bits(bits) & _ROLE_PERMISSION_MASK)
+        for role_id, bits in raw.roles.items()
+    )
     members: dict[str, tuple[bool, list[str]]] = {}
     for member in raw.members:
         member_id = _id(member.id)
@@ -85,7 +90,10 @@ def signed_contents(
                 or (target_type == ROLE and target_id not in raw.roles)
             ):
                 raise ValueError("invalid overwrite target")
-            overwrites[target] = (_masked(overwrite.allow), _masked(overwrite.deny))
+            overwrites[target] = (
+                _validated_bits(overwrite.allow) & _PERMISSION_MASK,
+                _validated_bits(overwrite.deny) & _PERMISSION_MASK,
+            )
         channel_rows.append(
             (
                 channel_id,
