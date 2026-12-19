@@ -491,9 +491,7 @@ async def _restrictions(
     )
 
 
-def _open_spaces(
-    facts: dict[str, Any], found: Audience, server: str
-) -> tuple[OpenSpace, ...]:
+def _open_spaces(facts: dict[str, Any], found: Audience, server: str) -> tuple[OpenSpace, ...]:
     named = spaces.spaces_of(facts["policy"])
     opened: list[OpenSpace] = []
     for name in found.spaces:
@@ -508,9 +506,7 @@ def _open_spaces(
                 spec.mcp_servers,
                 None
                 if block is None
-                else json.dumps(
-                    block, sort_keys=True, separators=(",", ":"), allow_nan=False
-                ),
+                else json.dumps(block, sort_keys=True, separators=(",", ":"), allow_nan=False),
             )
         )
     return tuple(opened)

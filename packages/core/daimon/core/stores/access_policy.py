@@ -312,10 +312,12 @@ def _check_spaces(policy: TenantAccessPolicy) -> None:
         return
     from daimon.core.spaces import spaces_of
 
-    spaces_of({
-        "spaces": policy.spaces,
-        "excluded_room_ids": policy.excluded_room_ids,
-    })
+    spaces_of(
+        {
+            "spaces": policy.spaces,
+            "excluded_room_ids": policy.excluded_room_ids,
+        }
+    )
 
 
 _SHADOW_LOGGED: dict[uuid.UUID, float] = {}
