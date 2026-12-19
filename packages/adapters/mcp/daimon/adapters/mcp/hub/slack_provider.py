@@ -25,10 +25,15 @@ from typing import Any, cast
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
-from daimon.adapters.mcp.hub.claims import encode_hub_claims, valid_platform_user_id
+from daimon.adapters.mcp.hub.claims import (
+    encode_hub_claims,
+    valid_platform_user_id,
+    valid_workspace_id,
+)
 from daimon.adapters.mcp.hub.personal import (
     BindableHubOAuthProxy,
     PersonalBinding,
+    personal_identity_response,
     personal_login_for_grant,
     previous_refresh_identity,
 )
@@ -54,24 +59,22 @@ async def _slack_auth_test(http: httpx.AsyncClient, token: str) -> httpx.Respons
 async def _personal_slack_proof(
     http: httpx.AsyncClient, *, access_token: str
 ) -> tuple[str, str, object] | None:
-    response = await _slack_auth_test(http, access_token)
-    if response.status_code != 200:
-        return None
-    try:
-        body: object = response.json()
-    except ValueError:
-        return None
-    if not isinstance(body, Mapping):
-        return None
-    proof = cast("Mapping[str, object]", body)
-    user_id, team_id = proof.get("user_id"), proof.get("team_id")
-    if (
-        proof.get("ok") is not True
-        or not valid_platform_user_id(user_id)
-        or not valid_platform_user_id(team_id)
-    ):
-        return None
-    return user_id, team_id, proof.get("team")
+    def read_proof(body: object) -> tuple[str, str, object]:
+        proof = cast("Mapping[str, object]", body)
+        user_id, team_id = proof.get("user_id"), proof.get("team_id")
+        if not valid_platform_user_id(user_id) or not valid_workspace_id(team_id):
+            raise ValueError
+        return user_id, team_id, proof.get("team")
+
+    return await personal_identity_response(
+        "slack",
+        http.post(
+            SLACK_AUTH_TEST_URL,
+            headers={"Authorization": f"Bearer {access_token}"},
+            follow_redirects=False,
+        ),
+        read_proof,
+    )
 
 
 class SlackTokenVerifier(TokenVerifier):

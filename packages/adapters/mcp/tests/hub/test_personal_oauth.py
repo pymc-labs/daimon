@@ -39,9 +39,153 @@ INVALID_CODE = {"error": "invalid_grant", "error_description": "authorization co
 INVALID_REFRESH = {"error": "invalid_grant", "error_description": "refresh token does not exist"}
 INVALID_VERIFIER = {"error": "invalid_grant", "error_description": "incorrect code_verifier"}
 ACCESS_UNAVAILABLE = "Daimon can’t check your access right now. Try again later."
+IDENTITY_FAILURES = {
+    "connection-refused": (httpx.ConnectError, 503),
+    "timeout": (httpx.ReadTimeout, 503),
+    "302": ((302, b""), 503),
+    "400": ((400, b"{}"), 503),
+    "401": ((401, b""), 503),
+    "403": ((403, b"{}"), 503),
+    "404": ((404, b"{}"), 503),
+    "408": ((408, b""), 503),
+    "422": ((422, b"{}"), 503),
+    "429": ((429, b'{"retry_after":1}'), 503),
+    "500": ((500, b"{}"), 503),
+    "502": ((502, b""), 503),
+    "503": ((503, b'{"ok":false,"error":"invalid_auth"}'), 503),
+    "504": ((504, b""), 503),
+    "599": ((599, b""), 503),
+    "204": ((204, b""), 503),
+    "206": ((206, b"[]"), 503),
+    "bad-json": ((200, b"invalid JSON"), 503),
+    "null": ((200, b"null"), 503),
+}
 DISCORD_IDENTITY_FAILURES = {
-    "user-timeout": ("/users/@me", httpx.ReadTimeout),
-    "guild-connection-refused": ("/users/@me/guilds", httpx.ConnectError),
+    f"{point}-{label}": (point, reply, status)
+    for point in ("user", "guild", "later")
+    for label, (reply, status) in IDENTITY_FAILURES.items()
+}
+for point in ("user", "guild", "later"):
+    for label, data in {
+        "missing": b"{}" if point == "user" else b"[{}]",
+        "number": {
+            "user": b'{"id":71}',
+            "guild": b'[{"id":19}]',
+            "later": b'[{"id":1200}]',
+        }[point],
+        "wrong-container": b"[]" if point == "user" else b"{}",
+        "blank": b'{"id":" "}' if point == "user" else b'[{"id":" "}]',
+        "boolean": b'{"id":true}' if point == "user" else b'[{"id":true}]',
+        "null-id": b'{"id":null}' if point == "user" else b'[{"id":null}]',
+    }.items():
+        DISCORD_IDENTITY_FAILURES[f"{point}-{label}"] = (point, (200, data), 503)
+DISCORD_IDENTITY_FAILURES.update(
+    {
+        "duplicate-guild": ("guild", (200, b'[{"id":"19"},{"id":"19"}]'), 503),
+        "guild-empty": ("guild", (200, b"[]"), 400),
+        "guild-bad-row": ("guild", (200, b'[{"id":"19"},null]'), 503),
+        "later-overlap": ("later", (200, b'[{"id":"1199"}]'), 503),
+        "guild-oversized": (
+            "guild",
+            (200, b"[" + b",".join(b'{"id":"%d"}' % i for i in range(1, 202)) + b"]"),
+            503,
+        ),
+    }
+)
+UNAVAILABLE = object()
+DISCORD_ERRORS = {
+    "scope": (b'{"code":50026,"message":"Missing required OAuth2 scope"}', 400),
+    "oauth": (b'{"code":50025,"message":"Invalid OAuth2 access token provided"}', 400),
+    "auth": (b'{"code":50014,"message":"Invalid authentication token provided"}', 400),
+    "valid-token": (b'{"code":40001,"message":"Provide a valid token"}', 400),
+    "verify": (b'{"code":40002,"message":"Verify your account"}', 503),
+    "access": (b'{"code":50001,"message":"Missing access"}', 503),
+    "permission": (b'{"code":50013,"message":"Missing permissions"}', 503),
+    "text": (b'{"code":"50026","message":"Scope"}', 503),
+    "float": (b'{"code":50026.0,"message":"Scope"}', 503),
+    "no-message": (b'{"code":50026}', 503),
+    "empty-message": (b'{"code":50026,"message":" "}', 503),
+    "array": (b'[{"code":50026,"message":"Scope"}]', 503),
+    "html": (b"<html>Forbidden</html>", 503),
+    "malformed": (b'{"code":', 503),
+}
+for point in ("user", "guild", "later"):
+    for http_status in (401, 403):
+        for label, (data, expected) in DISCORD_ERRORS.items():
+            DISCORD_IDENTITY_FAILURES[f"{point}-{http_status}-{label}"] = (
+                point,
+                (http_status, data),
+                expected,
+            )
+        for label, data in (
+            ("general", b'{"message": "401: Unauthorized", "code": 0}'),
+            ("unknown", b'{"code":999999,"message":"Missing required OAuth2 scope"}'),
+        ):
+            DISCORD_IDENTITY_FAILURES[f"{point}-{http_status}-{label}"] = (
+                point,
+                (http_status, data),
+                400 if http_status == 401 else 503,
+            )
+    for http_status in (200, 400, 404, 429, 503):
+        DISCORD_IDENTITY_FAILURES[f"{point}-{http_status}-scope"] = (
+            point,
+            (http_status, DISCORD_ERRORS["scope"][0]),
+            503,
+        )
+SLACK_REFUSED = (
+    "account_inactive",
+    "invalid_auth",
+    "missing_scope",
+    "no_permission",
+    "not_allowed_token_type",
+    "team_access_not_granted",
+    "token_expired",
+    "token_revoked",
+)
+SLACK_UNAVAILABLE = (
+    "access_denied",
+    "accesslimited",
+    "deprecated_endpoint",
+    "ekm_access_denied",
+    "enterprise_is_restricted",
+    "fatal_error",
+    "internal_error",
+    "invalid_arg_name",
+    "invalid_arguments",
+    "invalid_array_arg",
+    "invalid_charset",
+    "invalid_form_data",
+    "invalid_post_type",
+    "method_deprecated",
+    "missing_argument",
+    "missing_post_type",
+    "not_authed",
+    "org_login_required",
+    "ratelimited",
+    "request_timeout",
+    "service_unavailable",
+    "team_added_to_org",
+    "two_factor_setup_required",
+    "future_error",
+)
+SLACK_FAILURES = {
+    **IDENTITY_FAILURES,
+    **{
+        code: ((200, b'{"ok":false,"error":"' + code.encode() + b'"}'), expected)
+        for codes, expected in ((SLACK_REFUSED, 400), (SLACK_UNAVAILABLE, 503))
+        for code in codes
+    },
+    **{
+        f"{status}-{label}": ((status, body), expected)
+        for status in (401, 403)
+        for label, body, expected in (
+            ("scope", b'{"ok":false,"error":"missing_scope"}', 400),
+            ("absent", b'{"ok":false,"error":"not_authed"}', 503),
+            ("unknown", b'{"ok":false,"error":"future_error"}', 503),
+            ("success", b'{"ok":true,"user_id":"U71","team_id":"T19"}', 503),
+        )
+    },
+    "429-scope": ((429, b'{"ok":false,"error":"missing_scope"}'), 503),
 }
 # The platform response fields come from the OAuth and identity references (2026-12-19).
 SLACK_GRANT = {
@@ -143,27 +287,85 @@ class PlatformHTTP:
         pytest.fail(f"unexpected upstream endpoint {path}")
 
 
-def fail_discord_identity_request(http, case):
-    endpoint, failure = DISCORD_IDENTITY_FAILURES[case]
+def identity_reply(request, reply):
+    if isinstance(reply, type):
+        raise reply("identity request failed", request=request)
+    status, content = reply
+    headers = {"Location": "/unexpected-redirect"} if status == 302 else {}
+    return httpx.Response(status, content=content, headers=headers)
 
-    async def fail(request):
-        if request.url.path.endswith(endpoint):
-            raise failure("identity request failed", request=request)
 
-    http.event_hooks["request"].append(fail)
+async def credential_keys(sessions):
+    from sqlalchemy import text
+
+    async with sessions() as session:
+        rows = await session.execute(text("SELECT collection, key FROM hub_oauth_kv"))
+        return {
+            (collection, key)
+            for collection, key in rows
+            if collection.endswith(("__mcp-jti-mappings", "__mcp-refresh-tokens"))
+        }
+
+
+async def assert_failed_proof(response, status, sessions, before):
+    assert response.status_code == status
+    if status == 503:
+        assert response.text == ACCESS_UNAVAILABLE
+        assert response.headers["content-type"].startswith("text/plain")
+        assert "www-authenticate" not in response.headers
+    else:
+        assert status == 400
+        assert response.json() == INVALID_GRANT
+    assert "location" not in response.headers
+    assert b"access_token" not in response.content
+    assert b"refresh_token" not in response.content
+    assert await credential_keys(sessions) <= before
+
+
+def fail_discord_identity_request(upstream, case):
+    point, reply, _ = DISCORD_IDENTITY_FAILURES[case]
+    if point == "later":
+        upstream.guilds = [{"id": "19"}, *({"id": str(i)} for i in range(1001, 1200))]
+    upstream.identity_failure = point, reply
 
 
 @pytest.fixture
 async def platform_http(monkeypatch):
     platform = PlatformHTTP()
-    transport = httpx.MockTransport(platform.dispatch)
+    platform.identity_failure = None
+    platform.failure_hits = []
+
+    async def dispatch(request):
+        path = request.url.path
+        if platform.identity_failure is not None:
+            point, reply = platform.identity_failure
+            if path.endswith("/users/@me"):
+                here = "user"
+            elif path.endswith("/users/@me/guilds"):
+                assert request.url.params["limit"] == "200"
+                here = "later" if "after" in request.url.params else "guild"
+                if here == "later":
+                    assert request.url.params["after"] == "1199"
+            elif path == "/api/auth.test":
+                here = "slack"
+            else:
+                return await platform.dispatch(request)
+            if here == point:
+                auth = request.headers["authorization"]
+                platform.requests.append((path, auth))
+                platform.failure_hits.append((point, auth))
+                assert len(platform.failure_hits) == 1
+                return identity_reply(request, reply)
+        return await platform.dispatch(request)
+
+    transport = httpx.MockTransport(dispatch)
     original = AsyncOAuth2Client.__init__
 
     def inject_transport(self, *args, **kwargs):
         original(self, *args, **kwargs, transport=transport)
 
     monkeypatch.setattr(AsyncOAuth2Client, "__init__", inject_transport)
-    async with httpx.AsyncClient(transport=transport) as http:
+    async with httpx.AsyncClient(transport=transport, follow_redirects=True) as http:
         yield platform, http
 
 
@@ -577,7 +779,6 @@ async def test_personal_resource_selects_one_workspace_from_the_login(
     [
         "missing-guild",
         "nonmember",
-        "duplicate-guild",
         "slack-team",
         "missing-principal",
         "missing-account",
@@ -593,14 +794,12 @@ async def test_personal_resource_selects_one_workspace_from_the_login(
     ],
 )
 async def test_personal_resource_refuses_another_platform_or_ambiguous_workspace(
-    personal_app, committing_sessionmaker, platform_http, case
+    personal_app, committing_sessionmaker, case
 ):
     build, upstream, _ = personal_app
     if case == "missing-guild":
         await change_identity(committing_sessionmaker, "member")
         upstream.guilds.pop(0)
-    elif case == "duplicate-guild":
-        upstream.guilds.append(upstream.guilds[0])
     elif case == "slack-team":
         upstream.slack_grant = {**SLACK_GRANT, "team": {"id": "T20", "name": "Workspace 20"}}
     elif case not in {"wrong-verifier", "wrong-client", *DISCORD_IDENTITY_FAILURES}:
@@ -612,7 +811,8 @@ async def test_personal_resource_refuses_another_platform_or_ambiguous_workspace
         client_id = await register(client, platform)
         code = await issue_code(client, platform, client_id, url)
         if case in DISCORD_IDENTITY_FAILURES:
-            fail_discord_identity_request(platform_http[1], case)
+            keys = await credential_keys(committing_sessionmaker)
+            fail_discord_identity_request(upstream, case)
         response = await grant(
             client,
             platform,
@@ -622,8 +822,9 @@ async def test_personal_resource_refuses_another_platform_or_ambiguous_workspace
             proof="incorrect-proof" if case == "wrong-verifier" else PROOF,
         )
     if case in DISCORD_IDENTITY_FAILURES:
-        assert response.status_code == 503
-        assert response.text == ACCESS_UNAVAILABLE
+        point, _, status = DISCORD_IDENTITY_FAILURES[case]
+        assert upstream.failure_hits == [(point, "Bearer user-one")]
+        await assert_failed_proof(response, status, committing_sessionmaker, keys)
     else:
         assert response.status_code == 400
         assert response.json() == {
@@ -852,17 +1053,49 @@ async def test_personal_slack_identity_is_checked_on_every_use(personal_app):
         login_identity.tenant.workspace_name,
     ) == ("U71", "T19", "Workspace 19")
     assert upstream.requests[before:] == [("/api/auth.test", "Bearer user-one")]
+
+    for reply, status in SLACK_FAILURES.values():
+        upstream.identity_failure = "slack", reply
+        upstream.failure_hits.clear()
+        response = await binding.authenticate(resource, tokens["access_token"])
+        assert isinstance(response, Response)
+        assert upstream.failure_hits == [("slack", "Bearer user-one")]
+        if status == 503:
+            assert response.status_code == 503
+            assert response.body.decode() == ACCESS_UNAVAILABLE
+            assert "www-authenticate" not in response.headers
+        else:
+            assert response.status_code == 401
+            assert response.body == b"Sign in to Daimon again, or reconnect with your personal key."
+            assert response.headers["www-authenticate"] == binding.challenge(resource)
+
+    upstream.identity_failure = None
     for proof in (
-        {"ok": True, "user_id": "U71", "team_id": "T20"},
-        {"ok": True, "user_id": "U72", "team_id": "T19"},
         {"ok": False},
+        {"ok": True, "user_id": "U71"},
+        {"ok": True, "team_id": "T19"},
+        {"ok": True, "team_id": "T19", "user_id": 71},
     ):
         upstream.slack_proof = proof
         response = await binding.authenticate(resource, tokens["access_token"])
-        assert isinstance(response, Response), (
-            "a different live workspace or user opened the address"
-        )
+        assert isinstance(response, Response)
+        assert response.status_code == 503
+        assert response.body.decode() == ACCESS_UNAVAILABLE
+        assert "www-authenticate" not in response.headers
+
+    upstream.slack_proof = {"ok": True, "user_id": "U71", "team_id": "T19"}
+    recovered = await binding.authenticate(resource, tokens["access_token"])
+    assert isinstance(recovered, PersonalLogin)
+
+    for proof in (
+        {"ok": True, "user_id": "U71", "team_id": "T20"},
+        {"ok": True, "user_id": "U72", "team_id": "T19"},
+    ):
+        upstream.slack_proof = proof
+        response = await binding.authenticate(resource, tokens["access_token"])
+        assert isinstance(response, Response)
         assert response.status_code == 401
+        assert response.body == b"Sign in to Daimon again, or reconnect with your personal key."
         assert (
             response.headers["www-authenticate"]
             == 'Bearer resource_metadata="https://login.example.test/.well-known/oauth-protected-resource/base/slack/mcp-identity/T19/records"'
@@ -986,7 +1219,8 @@ async def test_refresh_preserves_the_authorized_resource_without_widening_it(
         elif case == "changed-user":
             upstream.discord_user = "72"
         elif case in DISCORD_IDENTITY_FAILURES:
-            fail_discord_identity_request(platform_http[1], case)
+            keys = await credential_keys(committing_sessionmaker)
+            fail_discord_identity_request(upstream, case)
         elif case == "unconfigured":
             without_resource, _, _, _ = build(excluded=(D19,))
             async with browser(without_resource) as other:
@@ -1020,8 +1254,9 @@ async def test_refresh_preserves_the_authorized_resource_without_widening_it(
         else:
             response = await request
         if case in DISCORD_IDENTITY_FAILURES:
-            assert response.status_code == 503
-            assert response.text == ACCESS_UNAVAILABLE
+            point, _, status = DISCORD_IDENTITY_FAILURES[case]
+            assert upstream.failure_hits == [(point, "Bearer user-two")]
+            await assert_failed_proof(response, status, committing_sessionmaker, keys)
             assert upstream.refresh_calls == 1
             return
         if not rotates:
@@ -1070,20 +1305,30 @@ async def test_refresh_preserves_the_authorized_resource_without_widening_it(
         ),
         pytest.param({"ok": True, "user_id": "U71", "team_id": "T20"}, None, id="wrong-team"),
         pytest.param({"ok": True, "user_id": "U72", "team_id": "T19"}, None, id="wrong-user"),
-        ({"ok": False}, None),
-        ({"ok": True, "user_id": "U71"}, None),
-        ({"ok": True, "team_id": "T19"}, None),
-        (httpx.Response(502), None),
-        (httpx.Response(200, content=b"invalid JSON"), None),
+        *(
+            pytest.param(reply, None if status == 400 else UNAVAILABLE, id=f"slack-{label}")
+            for label, (reply, status) in SLACK_FAILURES.items()
+        ),
+        ({"ok": False}, UNAVAILABLE),
+        ({"ok": False, "error": []}, UNAVAILABLE),
+        ({"ok": True, "user_id": "U71"}, UNAVAILABLE),
+        ({"ok": True, "team_id": "T19"}, UNAVAILABLE),
+        ({"user_id": "U71", "team_id": "T19"}, UNAVAILABLE),
+        ({"ok": 1, "user_id": "U71", "team_id": "T19"}, UNAVAILABLE),
+        (
+            {"ok": True, "error": "invalid_auth", "user_id": "U71", "team_id": "T19"},
+            UNAVAILABLE,
+        ),
+        ([], UNAVAILABLE),
         *[
-            ({**{"ok": True, "user_id": "U71", "team_id": "T19"}, key: value}, None)
+            ({"ok": True, "user_id": "U71", "team_id": "T19", key: value}, UNAVAILABLE)
             for key in ("team_id", "user_id")
             for value in (None, "", " ", False, 19, [], {})
         ],
     ],
 )
 async def test_personal_slack_refresh_requires_fresh_team_and_user(
-    personal_app, committing_sessionmaker, proof, name
+    personal_app, committing_sessionmaker, monkeypatch, proof, name
 ):
     from daimon.adapters.mcp.hub.personal import refresh_personal
     from mcp.server.auth.provider import TokenError
@@ -1108,7 +1353,10 @@ async def test_personal_slack_refresh_requires_fresh_team_and_user(
     original = proxy.jwt_issuer.verify_token(refresh.token, expected_token_use="refresh")
     bound = proxy.personal_binding
     assert bound.resource == resources[S19]
-    upstream.slack_proof = proof
+    if isinstance(proof, (tuple, type)):
+        upstream.identity_failure = "slack", proof
+    else:
+        upstream.slack_proof = proof
     merged = {
         "access_token": "user-two",
         "team": {"id": "T19", "name": "Workspace 19"},
@@ -1122,12 +1370,31 @@ async def test_personal_slack_refresh_requires_fresh_team_and_user(
         extracted.append(await proxy._extract_upstream_claims(merged))
         return OAuthToken(access_token="example", token_type="Bearer")
 
-    if name is None:
-        with pytest.raises(TokenError) as error:
-            await refresh_personal(proxy, bound, client, refresh, [], exchange)
-        assert (
-            error.value.error == "invalid_grant"
-            and error.value.error_description == "Sign in to Daimon again."
+    if name is None or name is UNAVAILABLE:
+        from fastmcp.server.auth.oauth_proxy import OAuthProxy
+
+        async def upstream_exchange(self, client, refresh_token, scopes):
+            assert self is proxy
+            try:
+                return await exchange(client, refresh_token, scopes)
+            except TokenError as exc:
+                assert name is None
+                assert exc.error == "invalid_grant"
+                assert exc.error_description == "Sign in to Daimon again."
+                raise
+
+        monkeypatch.setattr(OAuthProxy, "exchange_refresh_token", upstream_exchange)
+        keys = await credential_keys(committing_sessionmaker)
+        async with browser(app) as browser_client:
+            response = await grant(
+                browser_client,
+                "slack",
+                client_id,
+                refresh=tokens["refresh_token"],
+                resources=(S19,),
+            )
+        await assert_failed_proof(
+            response, 503 if name is UNAVAILABLE else 400, committing_sessionmaker, keys
         )
         assert extracted == []
     else:

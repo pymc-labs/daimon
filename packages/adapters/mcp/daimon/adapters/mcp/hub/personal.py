@@ -67,7 +67,85 @@ _BEARER_ERROR = "Sign in to Daimon again, or reconnect with your personal key."
 _WORKSPACE_ERROR = "You don’t have access to company data in this team."
 _OPERATION_ERROR = "Daimon can’t check your access right now. Try again later."
 _ASSEMBLY_ERROR = "personal OAuth assembly mismatch"
-_OPERATION_ERRORS = (SQLAlchemyError, asyncpg.PostgresError, asyncpg.InterfaceError, OSError)
+
+
+class IdentityUnavailable(Exception):
+    pass
+
+
+_OPERATION_ERRORS = (
+    SQLAlchemyError,
+    asyncpg.PostgresError,
+    asyncpg.InterfaceError,
+    OSError,
+    IdentityUnavailable,
+)
+
+_bearer_errors: ContextVar[list[Response] | None] = ContextVar(
+    "personal_bearer_errors", default=None
+)
+
+
+_DISCORD_REFUSALS = (50026, 50025, 50014, 40001)
+_SLACK_REFUSALS = (
+    "account_inactive",
+    "invalid_auth",
+    "missing_scope",
+    "no_permission",
+    "not_allowed_token_type",
+    "team_access_not_granted",
+    "token_expired",
+    "token_revoked",
+)
+
+
+async def personal_identity_response[T](
+    platform: HubPlatform,
+    request: Awaitable[httpx.Response],
+    decode: Callable[[object], T],
+) -> T | None:
+    try:
+        try:
+            response = await request
+        except httpx.HTTPStatusError as exc:
+            response = exc.response
+
+        status = response.status_code
+        if status not in (200, 401, 403):
+            raise IdentityUnavailable
+        body: object = response.json()
+        if platform == "discord":
+            if status == 200:
+                return decode(body)
+            if not isinstance(body, Mapping):
+                raise IdentityUnavailable
+            error = cast("Mapping[str, object]", body)
+            code, message = error.get("code"), error.get("message")
+            if (
+                type(code) is int
+                and (
+                    code in _DISCORD_REFUSALS
+                    or (status == 401 and code not in (40002, 50001, 50013))
+                )
+                and isinstance(message, str)
+                and message.strip()
+            ):
+                return None
+            raise IdentityUnavailable
+
+        if not isinstance(body, Mapping):
+            raise IdentityUnavailable
+        proof = cast("Mapping[str, object]", body)
+        if proof.get("ok") is False and proof.get("error") in _SLACK_REFUSALS:
+            return None
+        if status != 200 or proof.get("ok") is not True or "error" in proof:
+            raise IdentityUnavailable
+        return decode(proof)
+    except (httpx.HTTPError, OSError, ValueError, RecursionError, IdentityUnavailable):
+        errors = _bearer_errors.get()
+        if errors is not None:
+            errors.append(PlainTextResponse(_OPERATION_ERROR, status_code=503))
+        raise IdentityUnavailable from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -536,7 +614,14 @@ class PersonalOAuth:
             _BEARER_ERROR, status_code=401, headers={"WWW-Authenticate": self.challenge(resource)}
         )
         try:
-            access = await provider.proxy.load_access_token(token) if token else None
+            errors: list[Response] = []
+            context = _bearer_errors.set(errors)
+            try:
+                access = await provider.proxy.load_access_token(token) if token else None
+            finally:
+                _bearer_errors.reset(context)
+            if errors:
+                return errors[0]
             if not isinstance(access, AccessToken):
                 return unauthorized
             identity = decode_personal_claims(access.claims)
