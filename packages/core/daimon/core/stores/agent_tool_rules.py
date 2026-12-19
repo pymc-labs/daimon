@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterable, Sequence
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 
@@ -62,7 +62,21 @@ class RuleRecord(Protocol):
     def scope(self) -> str: ...
 
 
-def _current[Record: RuleRecord | AgentToolRuleRecord](rows: Sequence[Record]) -> list[Record]:
+def current_rows[R, P: Hashable](
+    rows: Iterable[R], *, key: Callable[[R], tuple[P, str]]
+) -> list[R]:
+    keyed = [(key(row), row) for row in rows]
+    held = {k for k, _ in keyed}
+    return [
+        row
+        for (place, name), row in keyed
+        if (new := _NEW_KEY.get(name)) is None or (place, new) not in held
+    ]
+
+
+def current_agent_rows[Record: RuleRecord | AgentToolRuleRecord](
+    rows: Iterable[Record],
+) -> list[Record]:
     """`rows` as the current tool names see them.
 
     A rule stored under a renamed tool's old key stands for the tool until the same
@@ -73,13 +87,9 @@ def _current[Record: RuleRecord | AgentToolRuleRecord](rows: Sequence[Record]) -
     during a deploy is not seen once the new key has a row. `rows` must hold both
     keys, whatever their rule, for the places being judged.
     """
-    held = {(row.tenant_id, row.agent_id, row.channel_id, row.tool_key) for row in rows}
-    return [
-        row
-        for row in rows
-        if (new := _NEW_KEY.get(row.tool_key)) is None
-        or (row.tenant_id, row.agent_id, row.channel_id, new) not in held
-    ]
+    return current_rows(
+        rows, key=lambda row: ((row.tenant_id, row.agent_id, row.channel_id), row.tool_key)
+    )
 
 
 class StaleAgentToolRule(Exception):
@@ -191,7 +201,7 @@ async def list_rules(
         )
     ).all()
     # One row a tool: an old-name row is listed only while nothing replaces it.
-    return [_view(row) for row in _current(rows)]
+    return [_view(row) for row in current_agent_rows(rows)]
 
 
 _STORED_RULE_COLUMNS = (
@@ -295,7 +305,9 @@ def call_matches[Record: RuleRecord | AgentToolRuleRecord](
         and row.channel_id in channels
     ]
     return tuple(
-        row for row in _current(candidates) if row.server_url == server_url and row.rule is not None
+        row
+        for row in current_agent_rows(candidates)
+        if row.server_url == server_url and row.rule is not None
     )
 
 
@@ -361,7 +373,7 @@ async def deny_rules_for_trusted_tool(
     `uq_agent_tool_rules_global` (leading `tenant_id`). Channel rules are left
     out: the server does not know the channel. Tombstones (`rule IS NULL`),
     `allow` and `ask` rows are read only to tell whether a renamed tool's old
-    key still stands for it (`_current`), then left out. A deny holds in every
+    key still stands for it (`current_agent_rows`), then left out. A deny holds in every
     scope, so scope is not read.
     """
     rows = (
@@ -373,7 +385,7 @@ async def deny_rules_for_trusted_tool(
             )
         )
     ).all()
-    return [_view(row) for row in _current(rows) if row.rule == "deny"]
+    return [_view(row) for row in current_agent_rows(rows) if row.rule == "deny"]
 
 
 async def gate_rules_for_trusted_tool(
@@ -395,7 +407,7 @@ async def gate_rules_for_trusted_tool(
     ).all()
     return [
         _view(row)
-        for row in _current(rows)
+        for row in current_agent_rows(rows)
         if row.rule == "ask" or (row.rule == "deny" and row.channel_id is not None)
     ]
 
@@ -434,7 +446,7 @@ async def daimon_rule_tools(
         )
     ).all()
     names: set[str] = set()
-    for row in _current(rows):
+    for row in current_agent_rows(rows):
         if row.rule not in ("ask", "deny"):
             continue
         # A rule still under a renamed tool's old key holds the tool by its new name.
