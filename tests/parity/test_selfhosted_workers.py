@@ -71,7 +71,7 @@ def test_workers_run_only_where_helpers_would_serve(grant: object, runs: bool) -
     """Copies serve only a reply a person asked for: no routine, watch or helper's turn."""
     agent = SimpleNamespace(id="lead", multiagent=SimpleNamespace(agents=[{"type": "self"}]))
     revision = SimpleNamespace(profile="selfhosted.loop")
-    admitted = SimpleNamespace(backend_revision=revision, agent=agent, grant=grant)
+    admitted = SimpleNamespace(backend_revision=revision, agent=agent, grant=grant, request=None)
     assert runs_workers(cast(Admission, admitted)) is runs
 
 
@@ -130,6 +130,7 @@ async def _record(
         config_revision=1,
     )
     monkeypatch.setattr(mux_state, "config_agent_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(mux_state, "running_turn_start", AsyncMock(return_value=-1))
 
     async def read_events(db: object, session_id: str, *, after: int = -1) -> list[Event]:
         return [e.model_copy(update={"sequence": i}) for i, e in enumerate(journal) if i > after]

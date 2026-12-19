@@ -83,6 +83,7 @@ async def test_a_selfhosted_conversation_is_read_from_the_journal_without_anthro
         config_revision=1,
     )
     monkeypatch.setattr(mux_state, "config_agent_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(mux_state, "running_turn_start", AsyncMock(return_value=-1))
 
     async def read_events(db: object, session_id: str, *, after: int = -1) -> list[Event]:
         return [e.model_copy(update={"sequence": i}) for i, e in enumerate(journal) if i > after]

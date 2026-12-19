@@ -96,7 +96,7 @@ async def test_a_turn_serves_asks_only_while_ask_agents_is_on(
 ) -> None:
     """Off, and asking no copies, the turn reads nothing; on, it goes on to read its origin."""
     admission = SimpleNamespace(
-        grant=SimpleNamespace(human_invocation=True),
+        grant=SimpleNamespace(human_invocation=True, asked_by=None),
         request=SimpleNamespace(tenant_id=uuid.uuid4(), platform="slack"),
         backend_revision=None,
         agent=SimpleNamespace(multiagent=None),

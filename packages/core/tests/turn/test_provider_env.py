@@ -59,7 +59,7 @@ async def test_the_file_is_claudes_bytes_and_hash_without_github_tokens(monkeypa
 
 def request(*, env_file: bool = True, thread: str = "th") -> Any:
     return SimpleNamespace(
-        admission=SimpleNamespace(toolset=SimpleNamespace(env_file=env_file)),
+        admission=SimpleNamespace(toolset=SimpleNamespace(env_file=env_file), request=None),
         thread_id=thread,
         deps=SimpleNamespace(settings=object()),
         answers_on=("discord",),

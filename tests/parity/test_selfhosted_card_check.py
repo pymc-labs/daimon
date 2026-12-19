@@ -128,6 +128,7 @@ async def _gap(
         config_revision=1,
     )
     monkeypatch.setattr(mux_state, "config_agent_id", AsyncMock(return_value=None))
+    monkeypatch.setattr(mux_state, "running_turn_start", AsyncMock(return_value=-1))
     journals = {SESSION.id: journal}
 
     async def read_events(db: object, session_id: str, *, after: int = -1) -> list[Event]:
