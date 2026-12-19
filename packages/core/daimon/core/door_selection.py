@@ -530,9 +530,9 @@ async def select_door_mount(
     if (
         public_url is None
         or not _personal_caller(caller)
-        or type(tenant_id) is not uuid.UUID
-        or type(account_id) is not uuid.UUID
-        or type(agent_id) is not uuid.UUID
+        or not isinstance(cast(object, tenant_id), uuid.UUID)
+        or not isinstance(account_id, uuid.UUID)
+        or not isinstance(cast(object, agent_id), uuid.UUID)
         or scope.is_platform
         or scope.is_legacy_host_authorized
         or type(scope.tenant_id) is not str

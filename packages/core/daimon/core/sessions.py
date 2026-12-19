@@ -1065,10 +1065,10 @@ async def create_session(
             and app_mode
             and candidate_caller_vault is True
             and personal_memory
-            and type(account_id) is uuid.UUID
-            and type(tenant_id) is uuid.UUID
-            and type(agent_uuid) is uuid.UUID
-            and type(relay_session_key) is uuid.UUID
+            and isinstance(account_id, uuid.UUID)
+            and isinstance(tenant_id, uuid.UUID)
+            and isinstance(agent_uuid, uuid.UUID)
+            and isinstance(relay_session_key, uuid.UUID)
             and session_factory is not None
             and caller.tenant_id == tenant_id
             and caller.person == account_id

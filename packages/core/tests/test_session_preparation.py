@@ -5625,6 +5625,7 @@ async def _receiver_creation_world(
     response_edit=None,
     request_observer=None,
     before_request=None,
+    account_id=None,
 ):
     from daimon.core import sessions
     from daimon.core._models import FeatureValue
@@ -5689,7 +5690,7 @@ async def _receiver_creation_world(
     transport.extra_handlers.append(vaults.handler)
     async with committing_sessionmaker.begin() as db:
         tenant = await make_tenant(db, workspace_id=_RECEIVER_GUILD)
-        account = await make_account(db, tenant=tenant, id=uuid.UUID(int=42))
+        account = await make_account(db, tenant=tenant, id=account_id)
         await make_platform_principal(
             db, tenant=tenant, platform="discord", external_id=_RECEIVER_USER, account=account
         )
@@ -5778,9 +5779,25 @@ async def _receiver_creation_world(
         )
         await mark_dead(db, id=previous.id)
 
+    from daimon.core.stores.identity import find_platform_principal
+
+    async with committing_sessionmaker() as db:
+        principal = await find_platform_principal(
+            db,
+            tenant_id=tenant.id,
+            platform="discord",
+            external_id=_RECEIVER_USER,
+        )
+
+    assert principal is not None
+    assert principal.account_id == account.id
+    assert isinstance(principal.account_id, uuid.UUID)
+    assert type(principal.account_id) is not uuid.UUID
+
     place = Place(channel_id=_RECEIVER_THREAD, parent_channel_id=_RECEIVER_ROOM, public_thread=True)
     admission = replace(
         _admission(account=account, agent=agent),
+        account_id=principal.account_id,
         config=ResolvedConfig(
             agent_name="reader", environment_name="default", responder_ma_agent_id=agent.id
         ),
@@ -5788,7 +5805,7 @@ async def _receiver_creation_world(
         origin_thread_id=_RECEIVER_THREAD,
         budget_channel_id=_RECEIVER_ROOM,
         grant=AdmissionGrant(
-            tenant_id=tenant.id,
+            tenant_id=principal.tenant_id,
             subject=Subject(platform_user_id=_RECEIVER_USER),
             surface=Surface.CHANNEL,
             turn_place=place,
@@ -5813,10 +5830,10 @@ async def _receiver_creation_world(
         create_fresh_session,
         deps,
         admission,
-        tenant_id=tenant.id,
+        tenant_id=principal.tenant_id,
         platform="discord",
         thread_id=_RECEIVER_THREAD,
-        session_account_id=account.id,
+        session_account_id=principal.account_id,
         door_candidates=candidates,
     )
     return deps, create, transport, vaults, watch_id
@@ -5862,6 +5879,8 @@ async def test_fresh_personal_creation_records_verified_mount(committing_session
         async with committing_sessionmaker() as db:
             row = await get_thread_session_by_id(db, id=fresh.mapping_id)
             assert row is not None and row.effective_config == fresh.snapshot
+            assert row.account_id == create.args[1].account_id
+            assert row.tenant_id == create.keywords["tenant_id"]
             assert row.ma_session_id == fresh.ma_session_id
             assert row.identity_fingerprint == fingerprint_identity(fresh.snapshot)
             assert row.mutable_fingerprint == fingerprint_mutable(fresh.snapshot)
@@ -5870,6 +5889,8 @@ async def test_fresh_personal_creation_records_verified_mount(committing_session
             for slot in mount.slots:
                 token = await get_mcp_token(db, jti=uuid.UUID(slot.first_jti))
                 assert token is not None and token.revoked_at is None
+                assert token.account_id == row.account_id
+                assert token.tenant_id == row.tenant_id
     finally:
         await deps.anthropic.close()
         await observer.dispose()
@@ -6541,7 +6562,10 @@ async def test_receiver_creation_keeps_ordinary_wire_and_sql(
         raise NotHandled
 
     deps, create, transport, _, _ = await _receiver_creation_world(
-        committing_sessionmaker, monkeypatch, request_observer=observe_request
+        committing_sessionmaker,
+        monkeypatch,
+        request_observer=observe_request,
+        account_id=uuid.UUID(int=42),
     )
     create.keywords.pop("door_candidates")
     engine = committing_sessionmaker.kw["bind"]

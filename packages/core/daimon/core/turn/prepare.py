@@ -421,7 +421,7 @@ def _door_request(
         or admission.config.thread_binding_kind is not None
         or admission.config.responder_ma_agent_id != admission.agent.id
         or admission.agent.id.startswith(DAIMON_ID_PREFIXES)
-        or type(admission.account_id) is not uuid.UUID
+        or not isinstance(cast(object, admission.account_id), uuid.UUID)
         or grant.channel_id != admission.origin_channel_id
         or grant.thread_id != admission.origin_thread_id
         or grant.channel_id == grant.thread_id
