@@ -1466,7 +1466,9 @@ async def test_production_shell_admits_before_http_records_and_revokes(
             await store.release_lease(lease)
 
     if scenario == "restarted_decision":
-        await decide_after_restart(request, admitted, binding, wire, requests, turn_headers[0])
+        await decide_after_restart(
+            request, admitted, binding, wire, requests, turn_headers[0], monkeypatch
+        )
 
     if scenario == "receipt_restart":
         from mux.contracts.ids import PageRequest
@@ -1607,7 +1609,9 @@ async def test_production_shell_admits_before_http_records_and_revokes(
         assert wire.posts == 2
 
 
-async def decide_after_restart(request, admitted, binding, wire, requests, reply_header):
+async def decide_after_restart(
+    request, admitted, binding, wire, requests, reply_header, monkeypatch
+):
     """A host request that did not start the turn (one run again after a restart) sends the
     decision: it mints the reply's credential the same way, sends it only to the reply's own
     harness on the decision route, and ends it with the request."""
@@ -1690,6 +1694,23 @@ async def decide_after_restart(request, admitted, binding, wire, requests, reply
     async with request.deps.sessionmaker() as db:
         token = await get_mcp_token(db, jti=uuid.UUID(sent["jti"]))
     assert token is not None and token.revoked_at is not None, "ended as the reply's is"
+    # A request after cleanup (a steering ask settled late) closes the client it opens.
+    opened = []
+    real_client = httpx.AsyncClient
+
+    class Counted(real_client):
+        def __init__(self, *args, **kwargs):
+            opened.append(self)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", Counted)
+    await transport.request(
+        "GET",
+        f"/v0/sessions/{segment(session_id)}/events?after_seq=0",
+        session_id=session_id,
+        after_seq=0,
+    )
+    assert len(opened) == 1 and opened[0].is_closed
 
 
 async def test_batched_host_approvals_submit_independent_idempotent_actions(composed, monkeypatch):

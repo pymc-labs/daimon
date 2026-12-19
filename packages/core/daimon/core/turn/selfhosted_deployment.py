@@ -225,7 +225,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
     prepared_spec: AgentSpec | None = None
     minted: MintedMcpAuthorization | None = None
     client: httpx.AsyncClient | None = None
-
+    finalized = False  # cleaned up: a later request opens a client of its own and closes it
     transport_impl: DirectTransport | None = None
     environment_pin: Revision | None = None
     active_turn: tuple[str, str] | None = None
@@ -550,17 +550,6 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 active.check_session(turn_scope, session_ref(session_id))
                 minted = await mint_reply_credential()
 
-            if transport_impl is None:
-                token = os.environ.get(setup.auth_ref, "")
-                if not token.strip():
-                    raise AdmissionDenied(reason="backend_unsupported")
-                client = httpx.AsyncClient(timeout=30)
-                transport_impl = DirectTransport(
-                    client,
-                    base_url=config.harness_url,
-                    token=token,
-                    plain_http=config.allow_insecure_http,
-                )
             # Cleanup and reconciliation need a small independent budget after the host deadline.
             limit = (
                 request.deadline
@@ -583,17 +572,35 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 if "replay_after_seq" in query or replay_cursor < fence:
                     query["replay_after_seq"] = str(replay_cursor)
                 path = parsed.path + "?" + urlencode(query)
-            result = await transport_impl.request(
-                method,
-                path,
-                session_id=session_id,
-                after_seq=after_seq,
-                body=body,
-                deadline=min(limit, deadline) if deadline is not None else limit,
-                mcp_authorization=minted.header.get_secret_value()
-                if carries_mcp_authorization(method, route) and minted is not None
-                else None,
-            )
+            own, transport = None, transport_impl
+            if transport is None:
+                token = os.environ.get(setup.auth_ref, "")
+                if not token.strip():
+                    raise AdmissionDenied(reason="backend_unsupported")
+                own = httpx.AsyncClient(timeout=30)
+                transport = DirectTransport(
+                    own,
+                    base_url=config.harness_url,
+                    token=token,
+                    plain_http=config.allow_insecure_http,
+                )
+                if not finalized:
+                    client, transport_impl, own = own, transport, None
+            try:
+                result = await transport.request(
+                    method,
+                    path,
+                    session_id=session_id,
+                    after_seq=after_seq,
+                    body=body,
+                    deadline=min(limit, deadline) if deadline is not None else limit,
+                    mcp_authorization=minted.header.get_secret_value()
+                    if carries_mcp_authorization(method, route) and minted is not None
+                    else None,
+                )
+            finally:
+                if own is not None:
+                    await own.aclose()
             if method == "GET" and "/events?" in path:
                 await reconcile_receipts(session_id, result)
             return result
@@ -738,7 +745,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
             )
 
     async def finalize() -> None:
-        nonlocal minted, client, transport_impl
+        nonlocal minted, client, transport_impl, finalized
         unread = False
         try:
             if active_turn is not None:
@@ -790,6 +797,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
                 minted = None
         except Exception:
             logging.getLogger(__name__).warning("self-hosted MCP token revocation failed")
+        finalized = True
         if client is not None:
             try:
                 await client.aclose()

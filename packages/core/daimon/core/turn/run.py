@@ -1617,18 +1617,21 @@ async def run_prepared_turn(
         try:
             SEND_ATTEMPTED.reset(marking)
             SEND_CLAIM.reset(claiming)
-            finalize = prepared._finalize  # pyright: ignore[reportPrivateUsage]
-            if finalize is not None:
-                # Credential revocation must survive a second cancel of this task:
-                # the shielded call keeps running even if this wait is cancelled.
-                pending = asyncio.ensure_future(finalize())
-                _PENDING_FINALIZERS.add(pending)
-                pending.add_done_callback(_finalizer_done)
-                try:
-                    await asyncio.wait_for(asyncio.shield(pending), timeout=_FINALIZE_TIMEOUT_S)
-                except TimeoutError:
-                    log.warning("turn.finalize_timeout", timeout_s=_FINALIZE_TIMEOUT_S)
-            await steering.settle(reply)
+            try:
+                # Before cleanup, while the backend still answers for what it was offered.
+                await steering.settle(reply)
+            finally:
+                finalize = prepared._finalize  # pyright: ignore[reportPrivateUsage]
+                if finalize is not None:
+                    # Credential revocation must survive a second cancel of this task:
+                    # the shielded call keeps running even if this wait is cancelled.
+                    pending = asyncio.ensure_future(finalize())
+                    _PENDING_FINALIZERS.add(pending)
+                    pending.add_done_callback(_finalizer_done)
+                    try:
+                        await asyncio.wait_for(asyncio.shield(pending), timeout=_FINALIZE_TIMEOUT_S)
+                    except TimeoutError:
+                        log.warning("turn.finalize_timeout", timeout_s=_FINALIZE_TIMEOUT_S)
         finally:
             # Even when a second cancel or the finalizer itself raises: a caller
             # that carries on in this task must not inherit this turn's fields.
