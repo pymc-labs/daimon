@@ -55,8 +55,13 @@ def snapshot() -> GuildSnapshot:
     )
 
 
+@pytest.mark.parametrize(
+    ("bits", "expected"),
+    [(8, _BYTES), (40, _BYTES.replace(b'["21",8]', b'["21",40]'))],
+    ids=["ordinary", "manage-server"],
+)
 async def test_fixed_vector_matches_scan_and_readback(
-    db_session: AsyncSession, snapshot: GuildSnapshot
+    db_session: AsyncSession, snapshot: GuildSnapshot, bits: int, expected: bytes
 ) -> None:
     tenant = await make_tenant(db_session, workspace_id="10")
     ordinary = stored_rooms(
@@ -67,10 +72,12 @@ async def test_fixed_vector_matches_scan_and_readback(
         },
         snapshot.channels,
     )
+    snapshot = replace(snapshot, role_permissions={**snapshot.role_permissions, "21": bits})
     raw = raw_facts_of(snapshot)
     from_scan = signed_contents(raw, ordinary, bot_user_id="11", categories={})
-    assert from_scan == _BYTES, "the encoded bytes are part of the proof contract"
-    assert sha256(from_scan).hexdigest() == _DIGEST, "the proof records the fixed digest"
+    assert from_scan == expected, "the encoded bytes are part of the proof contract"
+    if bits == 8:
+        assert sha256(from_scan).hexdigest() == _DIGEST, "the proof records the fixed digest"
     generation = await publish_facts(
         db_session, tenant_id=tenant.id, rooms=ordinary, now=_NOW, fresh_until=_NOW
     )
@@ -81,10 +88,10 @@ async def test_fixed_vector_matches_scan_and_readback(
     assert stored is not None, "published raw facts must round-trip"
     rows = await list_channel_facts(db_session, tenant_id=tenant.id)
     from_rows = signed_contents(stored.facts, rows, bot_user_id="11", categories={})
-    assert from_rows == _BYTES, "storage order and omitted unknown rows yield the same bytes"
+    assert from_rows == expected, "storage order and omitted unknown rows yield the same bytes"
     assert (
         signed_contents(stored.facts, rows, bot_user_id="11", categories={"20": "100"})
-        == b'{"bot":"11","categories":[["20","100"]],' + _BYTES.split(b"[],", 1)[1]
+        == b'{"bot":"11","categories":[["20","100"]],' + expected.split(b"[],", 1)[1]
     ), "the category map is distinct from the ordinary thread parent"
 
 

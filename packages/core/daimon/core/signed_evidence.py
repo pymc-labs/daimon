@@ -15,6 +15,7 @@ from daimon.core.access_policy import TenantAccessPolicy
 from daimon.core.call_place import CallPlace
 from daimon.core.channel_visibility import (
     DISCORD_ADMINISTRATOR,
+    DISCORD_MANAGE_GUILD,
     DISCORD_READ_HISTORY,
     DISCORD_VIEW_CHANNEL,
     DiscordMember,
@@ -23,6 +24,7 @@ from daimon.core.channel_visibility import (
     discord_channel_permissions,
 )
 from daimon.core.ma_identity import derive_tenant_uuid
+from daimon.core.native_admins import is_guild_admin_by_permissions
 from daimon.core.permissions import ChannelPermissions, channel_permissions
 from daimon.core.place_decision import (
     History,
@@ -90,6 +92,7 @@ class _RoomEvidence:
     receiver: str
     asker_id: str
     asker_standing: Literal["member"]
+    asker_platform_admin: bool
     space_name: str
     room_claim: Literal["team", "narrow"]
     viewers: tuple[SignedViewer, ...]
@@ -488,6 +491,22 @@ async def signed_evidence_in(
     deadline = sampled_at + (valid_until - checked_at).total_seconds()
     if _monotonic() >= deadline:
         return EvidenceRefused("unavailable")
+    member = members_by_id[asker_id]
+    bits = discord_base_permissions(
+        DiscordMember(
+            user_id=member.id,
+            role_ids=frozenset(member.role_ids),
+            is_owner=member.id == raw.facts.owner_id,
+        ),
+        guild_id=raw.facts.guild_id,
+        role_permissions=raw.facts.roles,
+    )
+    asker_platform_admin = is_guild_admin_by_permissions(
+        user_id=int(member.id),
+        owner_id=int(raw.facts.owner_id),
+        administrator=bool(bits & DISCORD_ADMINISTRATOR),
+        manage_guild=bool(bits & DISCORD_MANAGE_GUILD),
+    )
     return EvidenceCandidate(
         _RoomEvidence(
             tenant_id,
@@ -499,6 +518,7 @@ async def signed_evidence_in(
             operation.server,
             asker_id,
             "member",
+            asker_platform_admin,
             space_name,
             room_claim,
             tuple(viewers),
