@@ -47,6 +47,7 @@ from daimon.core.mux_compat import (
     store_credential,
     update_credential,
 )
+from daimon.core.session_exit import preserving, release_failed
 from daimon.core.session_snapshot import SessionSnapshot, TokenScope, token_scope_parts
 from daimon.core.stores.github_access import (
     MAX_AGENT_INSTALLATIONS,
@@ -471,7 +472,10 @@ async def create_session_vault(
                 )
                 await store_credential(anthropic, vault.id, payload, scope=scope)
     except BaseException:
-        await archive_vault(anthropic, vault.id, scope=scope)
+        if release_failed(sessionmaker):
+            raise
+        with preserving(sessionmaker):
+            await archive_vault(anthropic, vault.id, scope=scope)
         raise
     return vault.id
 
@@ -769,9 +773,13 @@ async def prepare_app_access(
                         turn_origin_id=current_origin_id.get(),
                     )
             except GitHubTokenRowClosedError:
+                if release_failed(sessionmaker):
+                    raise
                 await revoke_token(client, token)
                 raise
             except Exception:
+                if release_failed(sessionmaker):
+                    raise
                 await revoke_token(client, token)
                 raise
             credential_name = installation_credential_name(installation_id, chunk)
@@ -792,19 +800,24 @@ async def prepare_app_access(
             if any(row.token_id == pending.token_id for row in stale):
                 raise ValueError("GitHub access changed during token mint")
     except Exception:
-        if pending_token_id is not None:
-            try:
-                async with sessionmaker.begin() as session:
-                    await mark_revoked(session, token_id=pending_token_id)
-            except Exception:
-                _log.exception("Failed to close pending GitHub token row %s", pending_token_id)
-        for issued in tokens:
-            try:
-                await revoke_token(client, issued.token)
-                async with sessionmaker.begin() as session:
-                    await mark_revoked(session, token_id=issued.token_id)
-            except Exception:
-                _log.exception("Failed to revoke partially minted GitHub token %s", issued.token_id)
+        if release_failed(sessionmaker):
+            raise
+        with preserving(sessionmaker):
+            if pending_token_id is not None:
+                try:
+                    async with sessionmaker.begin() as session:
+                        await mark_revoked(session, token_id=pending_token_id)
+                except Exception:
+                    _log.exception("Failed to close pending GitHub token row %s", pending_token_id)
+            for issued in tokens:
+                try:
+                    await revoke_token(client, issued.token)
+                    async with sessionmaker.begin() as session:
+                        await mark_revoked(session, token_id=issued.token_id)
+                except Exception:
+                    _log.exception(
+                        "Failed to revoke partially minted GitHub token %s", issued.token_id
+                    )
         raise
     by_repo = {repo_id: item.token for item in tokens for repo_id in item.repo_ids}
     resources: list[Resource] = []

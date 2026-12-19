@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 
 import structlog
+from daimon.core.session_exit import ReleaseFailed
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -109,6 +110,8 @@ async def retry_fences[T](
             try:
                 return await operation()
             except FenceUnavailable as error:
+                if isinstance(error.__cause__, ReleaseFailed):
+                    raise
                 seen.add(error.reason)
                 remaining = error.deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
