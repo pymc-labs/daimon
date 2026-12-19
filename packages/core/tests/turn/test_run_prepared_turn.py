@@ -78,6 +78,7 @@ from .conftest import make_status_idle
 
 from daimon.testing.factories import (  # isort: skip
     make_account,
+    make_platform_principal,
     make_tenant,
     make_thread_session,
 )
@@ -4475,6 +4476,14 @@ async def binding_clock(
             )
         ],
         pytest.param("ordinary-stop", True, True, False, id="ordinary-stop"),
+        *[
+            pytest.param(kind, True, True, False, id=kind)
+            for kind in (
+                "missing-principal",
+                "wrong-original-author",
+                "superseded-subject-mismatch",
+            )
+        ],
     ],
 )
 async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
@@ -4523,6 +4532,15 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
     monkeypatch.setattr(asyncio, "create_task", track_task)
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
+    original_author = "101"
+    if kind != "missing-principal":
+        await make_platform_principal(
+            db_session,
+            tenant=tenant,
+            account=account,
+            platform="discord",
+            external_id=original_author,
+        )
     grant = "initial-grant"
     session_id = "session-initial"
     row = await make_thread_session(
@@ -4965,6 +4983,8 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                     )
                 case "superseded-shared-channel":
                     return dataclasses.replace(current, shared_channel=True)
+                case "superseded-subject-mismatch":
+                    return with_invocation(current, tenant.id, human=True, external_user_id="102")
                 case "superseded-client-hold":
                     return dataclasses.replace(current, hold=TurnHold("discord", "C1", client=True))
                 case _:
@@ -5068,13 +5088,13 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         ),
         tenant.id,
         human=kind not in ("github_access_ready", "private_input_applied"),
-        external_user_id="user-1",
+        external_user_id=original_author,
     )
     prepared = _prepared_turn(
         deps=deps,
         admission=admission,
         tenant_id=tenant.id,
-        external_user_id="user-1",
+        external_user_id=original_author,
         ma_session_id=row.ma_session_id,
         mapping_id=row.id,
         session_account_id=account.id,
@@ -5128,6 +5148,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         and not cancelled_before_send
         and kind != "nested-no-evidence"
         and not (expires_while_binding or evidence_failure or no_grant)
+        and kind not in ("missing-principal", "wrong-original-author")
     )
     cancel = asyncio.Event()
     if kind == "pre-cancelled":
@@ -5208,6 +5229,21 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
 
     monkeypatch.setattr(run_module, "bind_origin_session", bind)
     monkeypatch.setattr(run_module, "revoke_origin_read_stamp", revoke)
+    stored_author = (
+        ("102" if kind == "wrong-original-author" else original_author) if record_holder else None
+    )
+    release_evidence = (
+        {
+            "v": 1,
+            "thread_type": 11,
+            "category_id": "601",
+            "viewer_ids": ["101"],
+            "policy_digest": "example",
+            "receivers": [],
+        }
+        if quiet_stop
+        else None
+    )
     async with turn_origin(
         committing_sessionmaker,
         tenant_id=tenant.id,
@@ -5224,11 +5260,17 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         public_thread=True,
         platform_message_id="trigger",
         direct_mention_message_id="trigger" if record_holder else None,
+        direct_mention_user_id=stored_author,
         mention_check=lambda: True,
     ) as origin:
         async with committing_sessionmaker.begin() as db:
             await db.execute(
-                update(TurnOrigin).where(TurnOrigin.id == origin.id).values(door_release_revision=7)
+                update(TurnOrigin)
+                .where(TurnOrigin.id == origin.id)
+                .values(
+                    door_release_revision=7,
+                    door_release_evidence=release_evidence,
+                )
             )
 
         async def read_origin():
@@ -5241,6 +5283,17 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                     platform="discord",
                     now=datetime.now(UTC),
                 )
+
+        async def assert_preserved_evidence() -> None:
+            async with committing_sessionmaker() as db:
+                evidence = (
+                    await db.execute(
+                        select(
+                            TurnOrigin.direct_mention_user_id, TurnOrigin.door_release_evidence
+                        ).where(TurnOrigin.id == origin.id)
+                    )
+                ).one()
+            assert evidence == (stored_author, release_evidence)
 
         async def before_send() -> None:
             bound = await read_origin()
@@ -5282,7 +5335,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             tenant_id=tenant.id,
             platform="discord",
             thread_id="thread-1",
-            external_user_id="user-1",
+            external_user_id=original_author,
             user_message="hello",
             lifecycle=lifecycle,
             cancel=cancel,
@@ -5434,16 +5487,16 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                             assert lease.fence > 0
                             assert before_stop.direct_mention_message_id == "trigger"
                             assert before_stop.attended and before_stop.human_invocation
-                            if quiet_stop:
-                                assert (
-                                    await turn_origins.committed_read_stamp(
-                                        committing_sessionmaker,
-                                        origin_id=origin.id,
-                                        grant=stop_grant,
-                                        lease=lease,
-                                    )
-                                    == expected_binding
+                            await assert_preserved_evidence()
+                            assert (
+                                await turn_origins.committed_read_stamp(
+                                    committing_sessionmaker,
+                                    origin_id=origin.id,
+                                    grant=stop_grant,
+                                    lease=lease,
                                 )
+                                == expected_binding
+                            )
                         if kind == "superseded-stop-replacement":
                             assert replacement_cancel is not None
                             replacement_cancel.set()
@@ -5491,6 +5544,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                                 7,
                             ), "the execution binding and restrictions survive the early revoke"
                             assert read_revocations == [expected_binding]
+                            await assert_preserved_evidence()
                         assert not binding_clears, "final cleanup waits for execution to exit"
                         if quiet_stop or kind == "stop":
                             async with committing_sessionmaker() as db:
@@ -5632,6 +5686,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                 assert released.direct_mention_message_id == origin.direct_mention_message_id
             assert released.platform_message_id == "trigger"
             assert released.door_release_revision == 7
+            await assert_preserved_evidence()
             if failed_clear:
                 assert released.chat_session_id == grant
                 assert released.lease_holder is not None
@@ -5706,6 +5761,7 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
             "superseded-shared-owner",
             "superseded-shared-channel",
             "superseded-client-hold",
+            "superseded-subject-mismatch",
         ):
             assert observed == [("recovery-grant", None)]
         else:
@@ -6058,6 +6114,7 @@ async def test_queued_attended_turn_cannot_borrow_or_revoke_unattended_holders_g
     waiter_end: str,
 ) -> None:
     """Two real mux executions share a Postgres slot and a signed session grant."""
+    from daimon.core._models import TurnOrigin
     from daimon.core.session_snapshot import (
         fingerprint_identity,
         fingerprint_mutable,
@@ -6075,6 +6132,9 @@ async def test_queued_attended_turn_cannot_borrow_or_revoke_unattended_holders_g
     async with sessions.begin() as db_session:
         tenant = await make_tenant(db_session)
         account = await make_account(db_session, tenant=tenant)
+        await make_platform_principal(
+            db_session, tenant=tenant, account=account, platform="discord", external_id="101"
+        )
         grant = str(uuid.uuid4())
         row = await make_thread_session(
             db_session,
@@ -6115,7 +6175,7 @@ async def test_queued_attended_turn_cannot_borrow_or_revoke_unattended_holders_g
         deps=deps,
         admission=admission,
         tenant_id=tenant.id,
-        external_user_id="user-1",
+        external_user_id="101",
         ma_session_id=row.ma_session_id,
         mapping_id=row.id,
         session_account_id=account.id,
@@ -6184,6 +6244,10 @@ async def test_queued_attended_turn_cannot_borrow_or_revoke_unattended_holders_g
                 platform="discord",
                 now=datetime.now(UTC),
             )
+            author = await db.scalar(
+                select(TurnOrigin.direct_mention_user_id).where(TurnOrigin.id == ids[name])
+            )
+            assert author == ("101" if name == "waiter" else None)
             if name == "holder" and "waiter" in ids:
                 waiter = await get_active_origin(
                     db,
@@ -6227,6 +6291,7 @@ async def test_queued_attended_turn_cannot_borrow_or_revoke_unattended_holders_g
             public_thread=True,
             platform_message_id="waiter-message" if name == "waiter" else None,
             direct_mention_message_id="waiter-message" if name == "waiter" else None,
+            direct_mention_user_id="101" if name == "waiter" else None,
             mention_check=lambda: True,
         ) as origin:
             ids[name] = origin.id
@@ -6238,7 +6303,7 @@ async def test_queued_attended_turn_cannot_borrow_or_revoke_unattended_holders_g
                 await finish[name].wait()
 
             admitted = with_invocation(
-                prepared.admission, tenant.id, human=name == "waiter", external_user_id="user-1"
+                prepared.admission, tenant.id, human=name == "waiter", external_user_id="101"
             )
             return await run_prepared(
                 deps,
@@ -6246,6 +6311,7 @@ async def test_queued_attended_turn_cannot_borrow_or_revoke_unattended_holders_g
                 tenant_id=tenant.id,
                 thread_id="thread-1",
                 user_message=name,
+                external_user_id="101",
                 cancel=stop if name == "waiter" else asyncio.Event(),
                 attended=name == "waiter",
                 origin="chat",

@@ -8,9 +8,9 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 
 import pytest
-from daimon.core._models import TurnOrigin
-from daimon.core.stores import mux_state, turn_origins
-from daimon.core.stores.domain import Role, TurnOriginRow
+from daimon.core._models import PlatformPrincipal, ThreadLease, TurnOrigin
+from daimon.core.stores import UnflushedReadState, mux_state, turn_origins
+from daimon.core.stores.domain import PlatformPrincipalRow, ReadStamp, Role, TurnOriginRow
 from daimon.core.stores.turn_origins import (
     bind_origin_session,
     committed_read_stamp,
@@ -18,12 +18,13 @@ from daimon.core.stores.turn_origins import (
     get_active_origin,
     get_session_origin,
     list_active_origins,
+    read_stamp_in,
     revoke_origin_read_stamp,
 )
-from daimon.testing.factories import make_account, make_tenant
+from daimon.testing.factories import make_account, make_platform_principal, make_tenant
 from mux.contracts.ids import ChannelRef, ThreadRef
 from mux.state.lease import Lease, Slot, StaleFence
-from sqlalchemy import Select, Update, func, select, update
+from sqlalchemy import Select, Update, delete, event, func, inspect, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from ..conftest import OriginClock, OriginClockFactory, wait_for_origin_lock
@@ -267,6 +268,9 @@ async def _check_stale_acquisition(clock: OriginClock, monkeypatch: pytest.Monke
     async with sessions.begin() as db:
         tenant = await make_tenant(db)
         account = await make_account(db, tenant=tenant)
+        await make_platform_principal(
+            db, tenant=tenant, account=account, platform="discord", external_id="101"
+        )
         origins = [
             await _origin(
                 db,
@@ -281,6 +285,7 @@ async def _check_stale_acquisition(clock: OriginClock, monkeypatch: pytest.Monke
                 public_thread=True,
                 platform_message_id="message-1",
                 direct_mention_message_id="message-1",
+                direct_mention_user_id="101",
                 now=now,
                 expires_at=now + timedelta(hours=1),
             )
@@ -308,6 +313,7 @@ async def _check_stale_acquisition(clock: OriginClock, monkeypatch: pytest.Monke
             chat_session_id=grant,
             lease=old,
             direct_mention_message_id="message-1",
+            direct_mention_user_id="101",
             attended=True,
             human_invocation=True,
             mention_check=lambda: True,
@@ -358,6 +364,7 @@ async def _check_stale_acquisition(clock: OriginClock, monkeypatch: pytest.Monke
                 chat_session_id=grant,
                 lease=old,
                 direct_mention_message_id="message-1",
+                direct_mention_user_id="101",
                 attended=True,
                 human_invocation=True,
                 mention_check=lambda: True,
@@ -372,6 +379,53 @@ async def _check_stale_acquisition(clock: OriginClock, monkeypatch: pytest.Monke
     current = await store.acquire_lease(
         slot, holder="worker", turn_id="next", now=clock.now(), ttl=timedelta(minutes=5)
     )
+    malformed_slot = Slot(
+        thread=ThreadRef(
+            channel=ChannelRef(tenant_id="invalid", platform="discord", channel_id="parent"),
+            thread_id="thread",
+        ),
+        account_id=slot.account_id,
+    )
+    for stale in (
+        current.model_copy(update={"turn_id": "other-turn"}),
+        current.model_copy(
+            update={"slot": slot.model_copy(update={"account_id": str(uuid.uuid4())})}
+        ),
+        current.model_copy(update={"slot": malformed_slot}),
+    ):
+        with pytest.raises(StaleFence):
+            async with sessions.begin() as db:
+                await bind_origin_session(
+                    db,
+                    origin_id=origins[1].id,
+                    chat_session_id=grant,
+                    lease=stale,
+                    direct_mention_message_id="message-1",
+                    direct_mention_user_id="101",
+                    attended=True,
+                    human_invocation=True,
+                    mention_check=lambda: True,
+                )
+        assert (await read_bound()).id == origins[0].id, "a different acquisition cannot displace"
+    active_filter = ThreadLease.tenant_id == tenant.id
+    async with sessions.begin() as db:
+        await db.execute(update(ThreadLease).where(active_filter).values(last_fence=3))
+    with pytest.raises(StaleFence):
+        async with sessions.begin() as db:
+            await bind_origin_session(
+                db,
+                origin_id=origins[1].id,
+                chat_session_id=grant,
+                lease=current,
+                direct_mention_message_id="message-1",
+                direct_mention_user_id="101",
+                attended=True,
+                human_invocation=True,
+                mention_check=lambda: True,
+            )
+    assert (await read_bound()).id == origins[0].id, "a contradictory fence cannot displace"
+    async with sessions.begin() as db:
+        await db.execute(update(ThreadLease).where(active_filter).values(last_fence=2))
     async with sessions.begin() as db:
         await bind_origin_session(
             db,
@@ -379,6 +433,7 @@ async def _check_stale_acquisition(clock: OriginClock, monkeypatch: pytest.Monke
             chat_session_id=grant,
             lease=current,
             direct_mention_message_id="message-1",
+            direct_mention_user_id="101",
             attended=True,
             human_invocation=True,
             mention_check=lambda: True,
@@ -445,6 +500,7 @@ async def _check_stale_acquisition(clock: OriginClock, monkeypatch: pytest.Monke
             chat_session_id=grant,
             lease=current,
             direct_mention_message_id="message-1",
+            direct_mention_user_id="101",
             attended=True,
             human_invocation=True,
             mention_check=lambda: True,
@@ -512,6 +568,7 @@ async def _check_stale_acquisition(clock: OriginClock, monkeypatch: pytest.Monke
             chat_session_id=grant,
             lease=current,
             direct_mention_message_id="message-1",
+            direct_mention_user_id="101",
             attended=True,
             human_invocation=True,
             mention_check=lambda: True,
@@ -540,6 +597,7 @@ async def _check_stale_acquisition(clock: OriginClock, monkeypatch: pytest.Monke
                 chat_session_id=grant,
                 lease=current,
                 direct_mention_message_id="message-1",
+                direct_mention_user_id="101",
                 attended=True,
                 human_invocation=True,
                 mention_check=lambda: True,
@@ -577,6 +635,7 @@ async def _check_stale_acquisition(clock: OriginClock, monkeypatch: pytest.Monke
                     chat_session_id=grant,
                     lease=owner,
                     direct_mention_message_id="message-1",
+                    direct_mention_user_id="101",
                     attended=True,
                     human_invocation=True,
                     mention_check=lambda: True,
@@ -604,7 +663,18 @@ async def _check_stale_acquisition(clock: OriginClock, monkeypatch: pytest.Monke
 
 @pytest.mark.parametrize(
     "case",
-    ["qualified", "origin-unattended", "wrong-message", "wrong-thread", "wrong-platform-message"],
+    [
+        "qualified",
+        "origin-unattended",
+        "wrong-message",
+        "wrong-thread",
+        "wrong-platform-message",
+        "absent-author",
+        "wrong-author",
+        "missing-expected-author",
+        "wrong-account",
+        "missing-principal",
+    ],
 )
 async def test_original_message_evidence_and_attendance_at_leased_binding(
     db_committing_engine: AsyncEngine, db_clean: None, case: str
@@ -615,6 +685,13 @@ async def test_original_message_evidence_and_attendance_at_leased_binding(
     async with sessions.begin() as db:
         tenant = await make_tenant(db)
         account = await make_account(db, tenant=tenant)
+        lease_account = (
+            await make_account(db, tenant=tenant) if case == "wrong-account" else account
+        )
+        if case != "missing-principal":
+            await make_platform_principal(
+                db, tenant=tenant, account=account, platform="discord", external_id="101"
+            )
         origin = await _origin(
             db,
             tenant_id=tenant.id,
@@ -628,6 +705,7 @@ async def test_original_message_evidence_and_attendance_at_leased_binding(
             public_thread=True,
             platform_message_id="different" if case == "wrong-platform-message" else "message",
             direct_mention_message_id="message",
+            direct_mention_user_id=None if case == "absent-author" else "101",
             now=now,
             expires_at=now + timedelta(hours=1),
         )
@@ -645,7 +723,7 @@ async def test_original_message_evidence_and_attendance_at_leased_binding(
             channel=ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id="mapping"),
             thread_id="thread",
         ),
-        account_id=str(account.id),
+        account_id=str(lease_account.id),
     )
     lease = await store.acquire_lease(
         slot, holder="worker", turn_id="turn", now=now, ttl=timedelta(minutes=1)
@@ -657,8 +735,12 @@ async def test_original_message_evidence_and_attendance_at_leased_binding(
             chat_session_id="ordinary",
             lease=lease,
             direct_mention_message_id="other" if case == "wrong-message" else "message",
+            direct_mention_user_id={"wrong-author": "102", "missing-expected-author": None}.get(
+                case, "101"
+            ),
             attended=True,
             human_invocation=True,
+            memory_read_only=True,
             mention_check=lambda: True,
         )
     assert stamped == (("ordinary", lease.holder, lease.fence) if case == "qualified" else None), (
@@ -673,7 +755,7 @@ async def test_original_message_evidence_and_attendance_at_leased_binding(
             platform="discord",
             now=now,
         )
-    assert bound is not None
+    assert bound is not None and bound.memory_read_only is True
     assert (bound.direct_mention_message_id, bound.attended, bound.chat_session_id) == (
         "message",
         attended,
@@ -689,11 +771,12 @@ async def test_original_message_evidence_and_attendance_at_leased_binding(
 async def test_signed_origin_keeps_attendance_separate_from_calling_grant(
     db_session: AsyncSession, human: bool
 ) -> None:
-    from daimon.core.stores.turn_origins import bind_origin_session
-
     tenant = await make_tenant(db_session)
     account = await make_account(db_session, tenant=tenant)
     now = datetime.now(UTC)
+    await make_platform_principal(
+        db_session, tenant=tenant, account=account, platform="discord", external_id="101"
+    )
     origin = await _origin(
         db_session,
         tenant_id=tenant.id,
@@ -708,6 +791,8 @@ async def test_signed_origin_keeps_attendance_separate_from_calling_grant(
         attended=True,
         platform_message_id="trigger",
         direct_mention_message_id="trigger",
+        direct_mention_user_id="101",
+        public_thread=True,
         now=now,
         expires_at=now + timedelta(minutes=10),
     )
@@ -762,6 +847,58 @@ async def test_signed_origin_keeps_attendance_separate_from_calling_grant(
     )
     assert cleared is not None and cleared.memory_read_only is None
 
+    slot = Slot(
+        thread=ThreadRef(
+            channel=ChannelRef(tenant_id=str(tenant.id), platform="discord", channel_id="mapping"),
+            thread_id="thread",
+        ),
+        account_id=str(account.id),
+    )
+    lease = await mux_state.acquire_lease(
+        db_session,
+        slot,
+        holder="worker",
+        turn_id="turn",
+        clock=mux_state.fixed_clock(now),
+        ttl=timedelta(minutes=1),
+    )
+    for attended, invocation, expected in (
+        (True, True, ("signed-session", "worker", 1)),
+        (True, None, None),
+        (True, True, ("signed-session", "worker", 1)),
+        (True, False, None),
+        (False, True, None),
+        (True, True, None),
+    ):
+        assert (
+            await bind_origin_session(
+                db_session,
+                origin_id=origin.id,
+                chat_session_id="signed-session",
+                lease=lease,
+                attended=attended,
+                human_invocation=invocation,
+                direct_mention_message_id="trigger",
+                direct_mention_user_id="101",
+                mention_check=lambda: True,
+            )
+            == expected
+        )
+    bound = await get_active_origin(
+        db_session,
+        origin_id=origin.id,
+        tenant_id=tenant.id,
+        account_id=account.id,
+        platform="discord",
+        now=now,
+    )
+    assert bound is not None and not bound.attended
+    assert (bound.chat_session_id, bound.lease_holder, bound.lease_fence) == (
+        "signed-session",
+        None,
+        None,
+    )
+
 
 def _is_origin_update(statement: object) -> bool:
     return isinstance(statement, Update) and statement.table.name == "turn_origins"
@@ -786,6 +923,7 @@ class _OriginBinding:
     lease: Lease
     target: TurnOriginRow
     predecessor: TurnOriginRow
+    principal: PlatformPrincipalRow
     grant: str = "session-grant"
     released: bool = False
 
@@ -799,6 +937,8 @@ class _OriginBinding:
         *,
         mention_check: Callable[[], bool] | None = lambda: True,
         memory_read_only: bool = False,
+        human_invocation: bool | None = True,
+        attended: bool | None = True,
     ) -> tuple[str, str, int] | None:
         return await bind_origin_session(
             db,
@@ -806,11 +946,26 @@ class _OriginBinding:
             chat_session_id=self.grant,
             lease=self.lease,
             direct_mention_message_id="message-1",
-            attended=True,
-            human_invocation=True,
+            direct_mention_user_id="101",
+            attended=attended,
+            human_invocation=human_invocation,
             mention_check=mention_check,
             memory_read_only=memory_read_only,
         )
+
+    async def read_stamp(self, db: AsyncSession) -> ReadStamp | None:
+        return await read_stamp_in(db, origin_id=self.target.id, grant=self.grant, lease=self.lease)
+
+    async def stored_evidence(self, origin_id: uuid.UUID) -> tuple[str | None, dict | None]:
+        async with self.clock.sessions() as db:
+            row = (
+                await db.execute(
+                    select(
+                        TurnOrigin.direct_mention_user_id, TurnOrigin.door_release_evidence
+                    ).where(TurnOrigin.id == origin_id)
+                )
+            ).one()
+            return row[0], row[1]
 
     async def confirm(self) -> tuple[str, str, int] | None:
         return await committed_read_stamp(
@@ -834,6 +989,9 @@ async def origin_binding(origin_clock: OriginClockFactory) -> AsyncIterator[_Ori
         async with clock.sessions.begin() as db:
             tenant = await make_tenant(db)
             account = await make_account(db, tenant=tenant)
+            principal = await make_platform_principal(
+                db, tenant=tenant, account=account, platform="discord", external_id="101"
+            )
             target, predecessor = [
                 await _origin(
                     db,
@@ -846,6 +1004,7 @@ async def origin_binding(origin_clock: OriginClockFactory) -> AsyncIterator[_Ori
                     configuration_target_name=None,
                     platform_message_id=message_id,
                     direct_mention_message_id=message_id,
+                    direct_mention_user_id="101",
                     public_thread=True,
                     now=clock.now(),
                     expires_at=clock.now() + timedelta(hours=1),
@@ -859,7 +1018,7 @@ async def origin_binding(origin_clock: OriginClockFactory) -> AsyncIterator[_Ori
         slot = Slot(
             thread=ThreadRef(
                 channel=ChannelRef(
-                    tenant_id=str(tenant.id), platform="discord", channel_id="parent"
+                    tenant_id=str(tenant.id), platform="discord", channel_id="mapping"
                 ),
                 thread_id="thread",
             ),
@@ -868,7 +1027,7 @@ async def origin_binding(origin_clock: OriginClockFactory) -> AsyncIterator[_Ori
         lease = await store.acquire_lease(
             slot, holder="worker", turn_id="turn", now=clock.now(), ttl=timedelta(seconds=150)
         )
-        binding = _OriginBinding(clock, store, lease, target, predecessor)
+        binding = _OriginBinding(clock, store, lease, target, predecessor, principal)
         try:
             async with clock.sessions.begin() as db:
                 assert (
@@ -878,6 +1037,7 @@ async def origin_binding(origin_clock: OriginClockFactory) -> AsyncIterator[_Ori
                         chat_session_id=binding.grant,
                         lease=lease,
                         direct_mention_message_id="message-2",
+                        direct_mention_user_id="101",
                         attended=True,
                         human_invocation=True,
                         mention_check=lambda: True,
@@ -895,9 +1055,19 @@ async def origin_binding(origin_clock: OriginClockFactory) -> AsyncIterator[_Ori
                 await binding.release()
 
 
-@pytest.mark.parametrize("expires", [True, False], ids=["expires", "still-live"])
+@pytest.mark.parametrize(
+    ("expiring", "expires"),
+    [
+        ("lease", True),
+        ("lease", False),
+        ("origin", True),
+        ("origin", False),
+        ("both", True),
+        ("edit", False),
+    ],
+)
 async def test_binding_expiry_while_target_is_locked(
-    origin_binding: _OriginBinding, monkeypatch: pytest.MonkeyPatch, expires: bool
+    origin_binding: _OriginBinding, monkeypatch: pytest.MonkeyPatch, expiring: str, expires: bool
 ) -> None:
     fixture = origin_binding
     sessions = fixture.clock.sessions
@@ -905,6 +1075,7 @@ async def test_binding_expiry_while_target_is_locked(
     execute = AsyncSession.execute
     binding_db: AsyncSession | None = None
     binding_pid: int | None = None
+    original_still_eligible = True
 
     async def observe_displacement(db, statement, *args, **kwargs):
         result = await execute(db, statement, *args, **kwargs)
@@ -917,8 +1088,18 @@ async def test_binding_expiry_while_target_is_locked(
         async with sessions.begin() as db:
             binding_db = db
             binding_pid = await db.scalar(select(func.pg_backend_pid()))
-            return await fixture.bind(db)
+            return await fixture.bind(db, mention_check=lambda: original_still_eligible)
 
+    deadline = fixture.lease.expires_at
+    if expiring == "origin":
+        deadline -= timedelta(seconds=1)
+    if expiring in ("origin", "both"):
+        async with sessions.begin() as db:
+            await db.execute(
+                update(TurnOrigin)
+                .where(TurnOrigin.id == fixture.target.id)
+                .values(expires_at=deadline)
+            )
     monkeypatch.setattr(AsyncSession, "execute", observe_displacement)
     async with asyncio.TaskGroup() as group, sessions.begin() as blocker:
         blocker_pid = await blocker.scalar(select(func.pg_backend_pid()))
@@ -932,16 +1113,188 @@ async def test_binding_expiry_while_target_is_locked(
         await displacement_done.wait()
         assert isinstance(blocker_pid, int) and isinstance(binding_pid, int)
         await wait_for_origin_lock(sessions, blocker=blocker_pid, waiter=binding_pid)
-        deadline = fixture.lease.expires_at
         await fixture.clock.set(deadline if expires else deadline - timedelta(milliseconds=1))
+        if expiring == "edit":
+            original_still_eligible = False
         await wait_for_origin_lock(sessions, blocker=blocker_pid, waiter=binding_pid)
+    refused = expires or expiring == "edit"
     bound = await fixture.read(fixture.target.id)
     previous = await fixture.read(fixture.predecessor.id)
-    assert writer.result() == (None if expires else fixture.stamp)
+    assert writer.result() == (None if refused else fixture.stamp)
     assert _evidence(bound) == (
-        ("message-1", fixture.grant, None, None, 7) if expires else ("message-1", *fixture.stamp, 7)
+        ("message-1", fixture.grant, None, None, 7) if refused else ("message-1", *fixture.stamp, 7)
     )
     assert _evidence(previous) == ("message-2", None, None, None, None)
+
+
+async def test_binding_uses_the_stored_acquisition_expiry(origin_binding: _OriginBinding) -> None:
+    fixture = origin_binding
+    renewed = await fixture.store.renew_lease(
+        fixture.lease, now=fixture.clock.now(), ttl=timedelta(seconds=180)
+    )
+    await fixture.clock.set(fixture.lease.expires_at + timedelta(milliseconds=1))
+    async with fixture.clock.sessions.begin() as db:
+        assert await fixture.bind(db) == fixture.stamp, "a stale copy cannot shorten a renewal"
+    assert await fixture.confirm() == fixture.stamp
+    await fixture.clock.set(renewed.expires_at)
+    fixture.lease = renewed.model_copy(
+        update={"expires_at": renewed.expires_at + timedelta(seconds=1)}
+    )
+    async with fixture.clock.sessions.begin() as db:
+        with pytest.raises(StaleFence):
+            await fixture.bind(db)
+
+
+async def test_read_stamp_in_returns_the_current_original_principal(
+    origin_binding: _OriginBinding,
+) -> None:
+    fixture = origin_binding
+    sessions = fixture.clock.sessions
+    principal = fixture.principal
+    async with sessions.begin() as db:
+        other_tenant = await make_tenant(db)
+        other_account = await make_account(db, tenant=other_tenant)
+        db.add(
+            PlatformPrincipal(
+                tenant_id=principal.tenant_id,
+                account_id=principal.account_id,
+                platform="discord",
+                external_id="102",
+            )
+        )
+        await db.flush()
+        assert await fixture.bind(db) == fixture.stamp
+        assert await fixture.read_stamp(db) == ReadStamp(
+            fixture.target.id, "message-1", "101", principal.id, *fixture.stamp
+        )
+
+    for change in (
+        {"tenant_id": other_tenant.id},
+        {"platform": "slack"},
+        {"account_id": other_account.id},
+        {"foreign_home_id": "other-home"},
+    ):
+        async with sessions.begin() as db:
+            await db.execute(
+                update(PlatformPrincipal)
+                .where(PlatformPrincipal.id == principal.id)
+                .values(**change)
+            )
+            assert await fixture.read_stamp(db) is None, change
+            await db.execute(
+                update(PlatformPrincipal)
+                .where(PlatformPrincipal.id == principal.id)
+                .values(
+                    tenant_id=principal.tenant_id,
+                    platform="discord",
+                    account_id=principal.account_id,
+                    foreign_home_id=None,
+                )
+            )
+
+    replacement_id = uuid.uuid4()
+    async with sessions.begin() as db:
+        await db.execute(delete(PlatformPrincipal).where(PlatformPrincipal.id == principal.id))
+        assert await fixture.read_stamp(db) is None, (
+            "another identity on the same account cannot substitute"
+        )
+        db.add(
+            PlatformPrincipal(
+                id=replacement_id,
+                tenant_id=principal.tenant_id,
+                account_id=principal.account_id,
+                platform="discord",
+                external_id="101",
+            )
+        )
+        await db.flush()
+        assert await fixture.read_stamp(db) == ReadStamp(
+            fixture.target.id, "message-1", "101", replacement_id, *fixture.stamp
+        )
+
+
+async def test_read_stamp_in_uses_the_callers_transaction(origin_binding: _OriginBinding) -> None:
+    fixture = origin_binding
+    sessions = fixture.clock.sessions
+    async with sessions() as db:
+        assert await fixture.bind(db) == fixture.stamp
+        connection = await db.connection()
+        statements: list[str] = []
+        checkouts: list[object] = []
+
+        def observe_sql(conn, cursor, statement, params, context, many):
+            statements.append(statement)
+
+        def observe_checkout(*args):
+            checkouts.append(args)
+
+        event.listen(connection.sync_connection, "before_cursor_execute", observe_sql)
+        event.listen(connection.sync_engine, "checkout", observe_checkout)
+        try:
+            from daimon.core._models import Account
+
+            unrelated = Account(tenant_id=fixture.target.tenant_id)
+            db.add(unrelated)
+            assert await fixture.read_stamp(db) == ReadStamp(
+                fixture.target.id, "message-1", "101", fixture.principal.id, *fixture.stamp
+            ), "a committed-only checkout cannot see the caller's provisional binding"
+            assert unrelated in db.new and db.in_transaction()
+            assert await db.connection() is connection and checkouts == []
+            assert statements and all(
+                statement.lstrip().startswith(("SELECT", "WITH"))
+                and "FOR SHARE" not in statement
+                and "FOR UPDATE" not in statement
+                and "FOR NO KEY UPDATE" not in statement
+                for statement in statements
+            )
+            await db.rollback()
+        finally:
+            event.remove(connection.sync_connection, "before_cursor_execute", observe_sql)
+            event.remove(connection.sync_engine, "checkout", observe_checkout)
+    assert await fixture.confirm() is None, "the reader leaves rollback to the caller"
+
+
+@pytest.mark.parametrize("source", ["origin", "principal", "lease"])
+async def test_read_stamp_in_rejects_stale_and_unflushed_sources(
+    origin_binding: _OriginBinding, source: str
+) -> None:
+    fixture = origin_binding
+    sessions = fixture.clock.sessions
+    async with sessions.begin() as db:
+        assert await fixture.bind(db) == fixture.stamp
+    async with sessions() as db:
+        if source == "origin":
+            cached = await db.get(TurnOrigin, fixture.target.id)
+            field, replacement = "direct_mention_message_id", None
+        elif source == "principal":
+            cached = await db.get(PlatformPrincipal, fixture.principal.id)
+            field, replacement = "foreign_home_id", "other-home"
+        else:
+            cached = (await db.scalars(select(ThreadLease))).one()
+            field, replacement = "last_fence", 2
+        assert cached is not None
+        original = getattr(cached, field)
+        setattr(cached, field, replacement)
+        with pytest.raises(UnflushedReadState):
+            await fixture.read_stamp(db)
+        assert getattr(cached, field) == replacement
+        setattr(cached, field, original)
+        await db.delete(cached)
+        with pytest.raises(UnflushedReadState):
+            await fixture.read_stamp(db)
+        db.add(cached)
+        pending = type(cached)()
+        db.add(pending)
+        with pytest.raises(UnflushedReadState):
+            await fixture.read_stamp(db)
+        assert pending in db.new
+        db.expunge(pending)
+
+        model = type(cached)
+        async with sessions.begin() as writer:
+            await writer.execute(update(model).values(**{field: replacement}))
+        assert await fixture.read_stamp(db) is None, "stale ORM state cannot confirm"
+        assert getattr(cached, field) == original
 
 
 async def test_binding_commit_after_expiry_cannot_prove_a_stamp(
@@ -979,7 +1332,8 @@ async def test_binding_commit_at_expiry_rejected_by_second_lease_check(
     order: list[str] = []
     reader: asyncio.Task[tuple[str, str, int] | None] | None = None
     reader_db: AsyncSession | None = None
-    rejected: list[StaleFence] = []
+    rejected: list[str] = []
+    current_lease = turn_origins.current_lease
     require_lease = turn_origins.require_lease
     scalar = AsyncSession.scalar
 
@@ -993,23 +1347,21 @@ async def test_binding_commit_at_expiry_rejected_by_second_lease_check(
 
     async def observe_lease(db: AsyncSession, lease: Lease) -> None:
         nonlocal reader_db
-        if asyncio.current_task() is not reader:
-            await require_lease(db, lease)
-            return
-        if reader_db is None:
-            await require_lease(db, lease)
+        await require_lease(db, lease)
+        if asyncio.current_task() is reader:
             reader_db = db
             order.append("first check succeeded")
             first_checked.set()
             await allow_origin_read.wait()
-            return
-        assert order[-1] == "matching origin observed"
-        try:
-            await require_lease(db, lease)
-        except StaleFence as error:
-            rejected.append(error)
+
+    async def observe_current_lease(db: AsyncSession, slot: Slot, *, lock: bool):
+        result = await current_lease(db, slot, lock=lock)
+        if asyncio.current_task() is reader:
+            assert db is reader_db and not lock
+            assert order[-1] == "matching origin observed"
+            rejected.append(result)
             order.append("second check rejected")
-            raise
+        return result
 
     async def observe_origin(db, statement, *args, **kwargs):
         found = await scalar(db, statement, *args, **kwargs)
@@ -1023,6 +1375,7 @@ async def test_binding_commit_at_expiry_rejected_by_second_lease_check(
         return found
 
     monkeypatch.setattr(turn_origins, "require_lease", observe_lease)
+    monkeypatch.setattr(turn_origins, "current_lease", observe_current_lease)
     monkeypatch.setattr(AsyncSession, "scalar", observe_origin)
     async with asyncio.TaskGroup() as group:
         group.create_task(write_binding())
@@ -1054,7 +1407,7 @@ async def test_binding_commit_at_expiry_rejected_by_second_lease_check(
             allow_commit.set()
             allow_origin_read.set()
     assert reader is not None and reader.result() is None
-    assert len(rejected) == 1
+    assert rejected == ["expired"]
     assert order == [
         "first check succeeded",
         "binding committed",
@@ -1070,6 +1423,10 @@ async def test_binding_commit_before_expiry_proves_the_acquisition(
     async with fixture.clock.sessions.begin() as db:
         assert await fixture.bind(db) == fixture.stamp
     assert await fixture.confirm() == fixture.stamp
+    async with fixture.clock.sessions() as db:
+        assert await fixture.read_stamp(db) == ReadStamp(
+            fixture.target.id, "message-1", "101", fixture.principal.id, *fixture.stamp
+        )
     await fixture.clock.set(fixture.clock.now() + timedelta(seconds=30))
     renewed = await fixture.store.renew_lease(
         fixture.lease, now=fixture.clock.now(), ttl=timedelta(seconds=150)
@@ -1093,12 +1450,26 @@ async def test_binding_commit_before_expiry_proves_the_acquisition(
         await fixture.store.release_lease(successor)
 
 
+@pytest.mark.parametrize("release_present", [False, True], ids=["unreleased", "released"])
 async def test_read_revocation_preserves_the_execution_grant_until_final_cleanup(
     origin_binding: _OriginBinding,
+    release_present: bool,
 ) -> None:
     fixture = origin_binding
     sessions = fixture.clock.sessions
     origin_id = fixture.target.id
+    release = (
+        {
+            "v": 1,
+            "thread_type": 11,
+            "category_id": "601",
+            "viewer_ids": ["101"],
+            "policy_digest": "example",
+            "receivers": [],
+        }
+        if release_present
+        else None
+    )
 
     async def session_origin() -> TurnOriginRow | None:
         async with sessions() as db:
@@ -1113,6 +1484,12 @@ async def test_read_revocation_preserves_the_execution_grant_until_final_cleanup
 
     async with sessions.begin() as db:
         assert await fixture.bind(db, memory_read_only=True) == fixture.stamp
+        if release is not None:
+            await db.execute(
+                update(TurnOrigin)
+                .where(TurnOrigin.id == origin_id)
+                .values(door_release_evidence=release)
+            )
     assert await fixture.confirm() == fixture.stamp
     async with sessions.begin() as db:
         await revoke_origin_read_stamp(db, origin_id=origin_id, expected_binding=fixture.stamp)
@@ -1124,6 +1501,7 @@ async def test_read_revocation_preserves_the_execution_grant_until_final_cleanup
     assert _evidence(revoked) == (None, *fixture.stamp, 7)
     assert revoked.memory_read_only is True
     assert revoked.platform_message_id == "message-1"
+    assert await fixture.stored_evidence(origin_id) == ("101", release)
     assert revoked.attended is True and revoked.human_invocation is True
 
     async with sessions.begin() as db:
@@ -1142,16 +1520,10 @@ async def test_read_revocation_preserves_the_execution_grant_until_final_cleanup
     cleared = TurnOriginRow.model_validate(await fixture.read(origin_id))
     assert _evidence(cleared) == (None, None, None, None, 7)
     assert cleared.memory_read_only is None
+    assert await fixture.stored_evidence(origin_id) == ("101", release)
     async with sessions.begin() as db:
         await revoke_origin_read_stamp(db, origin_id=origin_id, expected_binding=fixture.stamp)
     assert TurnOriginRow.model_validate(await fixture.read(origin_id)) == cleared
-
-    async with sessions.begin() as db:
-        assert await fixture.bind(db) is None, "a stale message ID cannot stamp a revoked origin"
-    rebound = await session_origin()
-    assert rebound is not None and rebound.id == origin_id
-    assert _evidence(rebound) == (None, fixture.grant, None, None, 7)
-    assert await fixture.confirm() is None
 
     await fixture.release()
     successor = await fixture.store.acquire_lease(
@@ -1171,6 +1543,7 @@ async def test_read_revocation_preserves_the_execution_grant_until_final_cleanup
                     chat_session_id=fixture.grant,
                     lease=successor,
                     direct_mention_message_id="message-1",
+                    direct_mention_user_id="101",
                     attended=True,
                     human_invocation=True,
                     mention_check=lambda: True,
@@ -1196,6 +1569,7 @@ async def test_read_revocation_preserves_the_execution_grant_until_final_cleanup
                 configuration_target_name=None,
                 platform_message_id="message-3",
                 direct_mention_message_id="message-3",
+                direct_mention_user_id="101",
                 public_thread=True,
                 now=fixture.clock.now(),
                 expires_at=fixture.clock.now() + timedelta(hours=1),
@@ -1208,6 +1582,7 @@ async def test_read_revocation_preserves_the_execution_grant_until_final_cleanup
                     chat_session_id=fixture.grant,
                     lease=successor,
                     direct_mention_message_id="message-3",
+                    direct_mention_user_id="101",
                     attended=True,
                     human_invocation=True,
                     mention_check=lambda: True,
@@ -1224,8 +1599,34 @@ async def test_read_revocation_preserves_the_execution_grant_until_final_cleanup
         await fixture.store.release_lease(successor)
 
 
+async def test_revoked_mention_cannot_be_restored_by_binding(
+    origin_binding: _OriginBinding,
+) -> None:
+    fixture = origin_binding
+    sessions = fixture.clock.sessions
+    origin_id = fixture.target.id
+    async with sessions.begin() as db:
+        assert await fixture.bind(db) == fixture.stamp
+        await revoke_origin_read_stamp(db, origin_id=origin_id, expected_binding=fixture.stamp)
+    async with sessions.begin() as db:
+        assert await fixture.bind(db) is None, "a stale message ID cannot stamp a revoked origin"
+    rebound = await fixture.read(origin_id)
+    assert rebound is not None and rebound.id == origin_id
+    assert _evidence(rebound) == (None, fixture.grant, None, None, 7)
+    assert await fixture.confirm() is None
+
+    async with sessions.begin() as db:
+        await bind_origin_session(db, origin_id=origin_id, chat_session_id="native")
+        await bind_origin_session(db, origin_id=origin_id, chat_session_id=None)
+    cleared = await fixture.read(origin_id)
+    assert _evidence(cleared) == (None, None, None, None, 7)
+    assert await fixture.stored_evidence(origin_id) == ("101", None)
+
+
 _INELIGIBLE_ORIGIN = {
     "public_thread": False,
+    "direct_mention_user_id": None,
+    "human_invocation": False,
     "shared_channel": True,
     "sender_foreign": True,
     "is_setup": True,
@@ -1246,6 +1647,13 @@ _INELIGIBLE_ORIGIN = {
         "expired-origin",
         *_INELIGIBLE_ORIGIN,
         "timeout",
+        "database-error",
+        "cancelled",
+        "invalid-tenant",
+        "invalid-account",
+        "shared-slot",
+        "corrupt-lease",
+        "blank-grant",
     ],
 )
 async def test_read_confirmation_fails_closed(
@@ -1256,6 +1664,34 @@ async def test_read_confirmation_fails_closed(
     async with sessions.begin() as db:
         assert await fixture.bind(db) == fixture.stamp
     assert await fixture.confirm() == fixture.stamp
+
+    if case in ("database-error", "cancelled"):
+        from sqlalchemy import text
+        from sqlalchemy.exc import DBAPIError
+
+        async def failed_lease_read(db: AsyncSession, slot: Slot, *, lock: bool):
+            if case == "cancelled":
+                asyncio.current_task().cancel()
+                await asyncio.sleep(0)
+            else:
+                await db.execute(text("SELECT 1 / 0"))
+
+        monkeypatch.setattr(turn_origins, "current_lease", failed_lease_read)
+
+        async def read() -> None:
+            async with sessions() as db:
+                await fixture.read_stamp(db)
+
+        if case == "cancelled":
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.create_task(read())
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.create_task(fixture.confirm())
+        else:
+            with pytest.raises(DBAPIError):
+                await read()
+            assert await fixture.confirm() is None
+        return
 
     origin_id, grant, lease = fixture.target.id, fixture.grant, fixture.lease
     match case:
@@ -1270,6 +1706,23 @@ async def test_read_confirmation_fails_closed(
         case "wrong-account":
             slot = lease.slot.model_copy(update={"account_id": str(uuid.uuid4())})
             lease = lease.model_copy(update={"slot": slot})
+        case "invalid-account" | "shared-slot":
+            slot = lease.slot.model_copy(
+                update={"account_id": "invalid" if case == "invalid-account" else None}
+            )
+            lease = lease.model_copy(update={"slot": slot})
+        case "invalid-tenant":
+            thread = lease.slot.thread
+            channel = thread.channel.model_copy(update={"tenant_id": "invalid"})
+            slot = lease.slot.model_copy(
+                update={"thread": thread.model_copy(update={"channel": channel})}
+            )
+            lease = lease.model_copy(update={"slot": slot})
+        case "corrupt-lease":
+            async with sessions.begin() as db:
+                await db.execute(update(ThreadLease).values(active={"slot": "invalid"}))
+        case "blank-grant":
+            grant = " "
         case "wrong-turn-id":
             lease = lease.model_copy(update={"turn_id": "other-turn"})
         case "timeout":
@@ -1294,16 +1747,26 @@ async def test_read_confirmation_fails_closed(
     with monkeypatch.context() as patch:
         if case == "timeout":
             patch.setattr(turn_origins, "require_lease", fail_confirmation)
+        if case != "timeout":
+            async with sessions() as db:
+                assert (
+                    await read_stamp_in(db, origin_id=origin_id, grant=grant, lease=lease) is None
+                )
         assert (
             await committed_read_stamp(sessions, origin_id=origin_id, grant=grant, lease=lease)
             is None
         )
     after = await fixture.read(fixture.target.id)
     assert TurnOriginRow.model_validate(after) == TurnOriginRow.model_validate(before)
+    if case == "corrupt-lease":
+        async with sessions.begin() as db:
+            await db.execute(
+                update(ThreadLease).values(active=fixture.lease.model_dump(mode="json"))
+            )
 
 
 @pytest.mark.parametrize("phase", ["creation", "binding"])
-@pytest.mark.parametrize("kind", ["missing", "false", "raising"])
+@pytest.mark.parametrize("kind", ["true", "missing", "false", "raising"])
 async def test_mention_check_at_creation_and_binding(
     origin_binding: _OriginBinding, phase: str, kind: str
 ) -> None:
@@ -1312,7 +1775,10 @@ async def test_mention_check_at_creation_and_binding(
     def fail_check() -> bool:
         raise TimeoutError("evidence")
 
-    check = {"missing": None, "false": lambda: False, "raising": fail_check}[kind]
+    check = {"true": lambda: True, "missing": None, "false": lambda: False, "raising": fail_check}[
+        kind
+    ]
+    survives = kind == "true"
     if phase == "creation":
         template = fixture.target
         async with fixture.clock.sessions.begin() as db:
@@ -1327,19 +1793,215 @@ async def test_mention_check_at_creation_and_binding(
                 configuration_target_name=None,
                 platform_message_id="message-1",
                 direct_mention_message_id="message-1",
+                direct_mention_user_id="101",
                 public_thread=True,
                 now=fixture.clock.now(),
                 expires_at=fixture.clock.now() + timedelta(hours=1),
                 mention_check=check,
             )
-        assert _evidence(await fixture.read(origin.id)) == (None, None, None, None, None)
+        assert _evidence(await fixture.read(origin.id)) == (
+            "message-1" if survives else None,
+            None,
+            None,
+            None,
+            None,
+        )
+        assert await fixture.stored_evidence(origin.id) == ("101" if survives else None, None)
     else:
         async with fixture.clock.sessions.begin() as db:
-            assert await fixture.bind(db, mention_check=check) is None
+            assert await fixture.bind(db, mention_check=check) == (
+                fixture.stamp if survives else None
+            )
         assert _evidence(await fixture.read(fixture.target.id)) == (
             "message-1",
             fixture.grant,
-            None,
-            None,
+            fixture.lease.holder if survives else None,
+            fixture.lease.fence if survives else None,
             7,
         )
+        assert await fixture.stored_evidence(fixture.target.id) == ("101", None)
+
+
+async def test_ordinary_origin_reads_do_not_load_signed_columns(
+    origin_binding: _OriginBinding,
+) -> None:
+    from sqlalchemy.exc import InvalidRequestError
+
+    fixture = origin_binding
+    async with fixture.clock.sessions.begin() as db:
+        assert await fixture.bind(db) == fixture.stamp
+    async with fixture.clock.sessions.begin() as db:
+        queries: list[str] = []
+        connection = await db.connection()
+
+        def capture(conn, cursor, statement, params, context, many):
+            queries.append(statement)
+
+        event.listen(connection.sync_connection, "before_cursor_execute", capture)
+        try:
+            target = fixture.target
+            now = fixture.clock.now()
+            scope = dict(
+                tenant_id=target.tenant_id,
+                account_id=target.account_id,
+                platform="discord",
+                now=now,
+            )
+            active = await get_active_origin(db, origin_id=target.id, **scope)
+            live = await turn_origins.get_live_origin(
+                db, origin_id=target.id, tenant_id=target.tenant_id, platform="discord", now=now
+            )
+            session = await get_session_origin(db, chat_session_id=fixture.grant, **scope)
+            listed = await list_active_origins(db, **scope)
+            assert active == live == session and active in listed
+            changed = await turn_origins.update_origin_target(
+                db,
+                origin_id=target.id,
+                configuration_target_ma_agent_id="agent-2",
+                configuration_target_name="example",
+            )
+            assert changed.configuration_target_ma_agent_id == "agent-2"
+            model = await db.get(TurnOrigin, target.id)
+            fields = {"direct_mention_user_id", "door_release_evidence"}
+            assert set(changed.model_dump()).isdisjoint(fields)
+            assert fields <= inspect(model).unloaded
+            count = len(queries)
+            for field in fields:
+                with pytest.raises(InvalidRequestError):
+                    getattr(model, field)
+            assert len(queries) == count
+            assert not any(field in sql for sql in queries for field in fields)
+        finally:
+            event.remove(connection.sync_connection, "before_cursor_execute", capture)
+    assert await fixture.stored_evidence(fixture.target.id) == ("101", None)
+
+
+@pytest.fixture
+async def execution_origin_binding(origin_binding: _OriginBinding) -> _OriginBinding:
+    # The grant lock spans schemas, so workers racing these readers need separate grants.
+    grant = str(uuid.uuid4())
+    async with origin_binding.clock.sessions.begin() as db:
+        await db.execute(
+            update(TurnOrigin)
+            .where(TurnOrigin.id == origin_binding.predecessor.id)
+            .values(chat_session_id=grant)
+        )
+    origin_binding.grant = grant
+    return origin_binding
+
+
+async def _read_execution_origin(db, fixture, lock="none"):
+    return await turn_origins.read_execution_origin(
+        db,
+        tenant_id=fixture.target.tenant_id,
+        account_id=fixture.target.account_id,
+        grant=fixture.grant,
+        lock=lock,
+    )
+
+
+@pytest.mark.parametrize("lock", ["none", "share", "update"])
+async def test_execution_origin_counts_duplicates_before_eligibility(
+    execution_origin_binding, lock
+) -> None:
+    fixture = execution_origin_binding
+    async with fixture.clock.sessions.begin() as db:
+        await db.execute(
+            update(TurnOrigin)
+            .where(TurnOrigin.id == fixture.target.id)
+            .values(
+                chat_session_id=fixture.grant,
+                direct_mention_message_id=None,
+                attended=False,
+            )
+        )
+        assert await _read_execution_origin(db, fixture, lock) == "invalid"
+        await db.execute(
+            update(TurnOrigin)
+            .where(TurnOrigin.id == fixture.target.id)
+            .values(
+                expires_at=fixture.clock.now(),
+            )
+        )
+        found = await _read_execution_origin(db, fixture, lock)
+        assert isinstance(found, TurnOriginRow) and found.id == fixture.predecessor.id
+        await db.execute(
+            update(TurnOrigin)
+            .where(TurnOrigin.id == fixture.predecessor.id)
+            .values(
+                chat_session_id=None,
+            )
+        )
+        assert await _read_execution_origin(db, fixture, lock) == "expired"
+        await db.execute(update(TurnOrigin).values(chat_session_id=None))
+        assert await _read_execution_origin(db, fixture, lock) == "missing"
+        with pytest.raises(ValueError):
+            await _read_execution_origin(db, fixture, "unknown")
+
+
+@pytest.mark.parametrize("order", ["reader-first", "writer-commit", "writer-rollback"])
+async def test_execution_grant_serializes_displacement(execution_origin_binding, order) -> None:
+    from daimon.core.session_fence_retry import FenceUnavailable
+
+    fixture = execution_origin_binding
+    sessions = fixture.clock.sessions
+    async with asyncio.TaskGroup() as group, sessions() as reader, sessions.begin() as writer:
+        if order == "reader-first":
+            await turn_origins.lock_origin_grant(reader, grant=fixture.grant)
+            blocker = await reader.scalar(select(func.pg_backend_pid()))
+            waiter = await writer.scalar(select(func.pg_backend_pid()))
+            bind = group.create_task(fixture.bind(writer))
+            try:
+                await wait_for_origin_lock(sessions, blocker=blocker, waiter=waiter)
+                found = await _read_execution_origin(reader, fixture, "share")
+                assert isinstance(found, TurnOriginRow) and found.id == fixture.predecessor.id
+            finally:
+                await reader.commit()
+            assert await bind == fixture.stamp
+        else:
+            assert await fixture.bind(writer) == fixture.stamp
+            with pytest.raises(FenceUnavailable):
+                await turn_origins.lock_origin_grant(reader, grant=fixture.grant)
+            await reader.rollback()
+            if order == "writer-rollback":
+                await writer.rollback()
+
+    async with sessions.begin() as db:
+        await turn_origins.lock_origin_grant(db, grant=fixture.grant)
+        found = await _read_execution_origin(db, fixture, "update")
+        expected = fixture.predecessor.id if order == "writer-rollback" else fixture.target.id
+        assert isinstance(found, TurnOriginRow) and found.id == expected
+
+
+@pytest.mark.parametrize("withdraw_mention", [True, False])
+async def test_execution_origin_refreshes_after_cached_read(
+    execution_origin_binding, withdraw_mention
+) -> None:
+    fixture = execution_origin_binding
+    async with fixture.clock.sessions() as reader:
+        cached = await reader.get(TurnOrigin, fixture.predecessor.id)
+        assert cached is not None and cached.direct_mention_message_id == "message-2"
+        async with fixture.clock.sessions.begin() as writer:
+            await writer.execute(
+                update(TurnOrigin)
+                .where(TurnOrigin.id == cached.id)
+                .values(
+                    **(
+                        {"direct_mention_message_id": None}
+                        if withdraw_mention
+                        else {
+                            "chat_session_id": None,
+                            "lease_holder": None,
+                            "lease_fence": None,
+                        }
+                    )
+                )
+            )
+        found = await _read_execution_origin(reader, fixture, "share")
+        if withdraw_mention:
+            assert isinstance(found, TurnOriginRow)
+            assert (
+                found.direct_mention_message_id is None and found.platform_message_id == "message-2"
+            )
+        else:
+            assert found == "missing"

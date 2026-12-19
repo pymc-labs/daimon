@@ -95,6 +95,7 @@ from mux.testing.fake_model_server import FakeModelServer
 from mux.testing.fake_model_server.script import call_tool, say
 from mux.testing.isolated_sdk import build_async_anthropic
 from pydantic_core import to_jsonable_python
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .test_sandbox import fixture_ca
@@ -466,6 +467,17 @@ async def test_production_port_when_item_runs_then_fork_pod_turn_and_files_reach
             )
         ):
             origin = await read_running_origin(db_session_factory, EVAL_TENANT_ID, "web")
+            async with db_session_factory() as evidence_db:
+                assert (
+                    await evidence_db.scalar(
+                        text(
+                            "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                            "FROM turn_origins WHERE id = :id"
+                        ),
+                        {"id": origin.id},
+                    )
+                    is True
+                )
             observed.append(
                 (
                     origin.direct_mention_message_id,

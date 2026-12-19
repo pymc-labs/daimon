@@ -3205,6 +3205,16 @@ class TurnOrigin(Base):
     # The platform's word that `thread_id` is a public thread: with no room fact of its own
     # yet it takes its parent's (`daimon.core.signed_room`). Any other thread then is narrow.
     public_thread: Mapped[FalseFlag]
+    direct_mention_user_id: Mapped[str | None] = mapped_column(
+        Text(),
+        deferred=True,
+        deferred_raiseload=True,
+    )
+    door_release_evidence: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True),
+        deferred=True,
+        deferred_raiseload=True,
+    )
 
 
 class AgentHelper(Base):

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -1053,6 +1054,77 @@ async def test_receiver_token_requires_exact_signed_authority_and_a_live_row(
     await revoke_mcp_token(db_session, jti=jti, now=now)
     revoked = await verify(issued.token)
     assert revoked is None
+
+
+async def test_receiver_token_tracks_current_read_permissions(db_session: AsyncSession) -> None:
+    from daimon.core.config import Settings
+    from daimon.core.door_registration import eligible_door_registrations
+    from daimon.core.mcp_auth import mint_door_mcp_token, verify_door_mcp_token
+
+    original_settings, original, issued, now, secret = await _issue_receiver(db_session)
+    (declaration,) = original_settings.mcp_identity.doors
+    for permissions, accepts_original in (
+        ((False, False, False), True),
+        ((True, False, False), True),
+        ((False, True, False), False),
+        ((False, False, True), False),
+        ((True, True, True), False),
+    ):
+        erasure, personal, private = permissions
+        raw = declaration.model_dump(mode="json")
+        raw["door"].update(erasure=erasure, personal_claims=personal, private_answers=private)
+        settings = Settings.model_validate(
+            {
+                "database": original_settings.database,
+                "mcp": original_settings.mcp,
+                "mcp_identity": {"servers": [raw]},
+            }
+        )
+        (current,) = eligible_door_registrations(settings)
+        expected = issued.facts if accepts_original else None
+        for registration in (current, original):
+            verified = await verify_door_mcp_token(
+                db_session,
+                settings=settings,
+                registration=registration,
+                token=issued.token,
+                secret=secret,
+                now=now,
+            )
+            assert verified == expected, permissions
+
+        if permissions == (False, True, False):
+            fresh = await mint_door_mcp_token(
+                db_session,
+                settings=settings,
+                authority=replace(issued.facts.authority, registration=current),
+                jti=uuid.uuid4(),
+                secret=secret,
+                now=now,
+            )
+            assert (
+                await verify_door_mcp_token(
+                    db_session,
+                    settings=settings,
+                    registration=current,
+                    token=fresh.token,
+                    secret=secret,
+                    now=now,
+                )
+                == fresh.facts
+            )
+            for registration in (original, current):
+                assert (
+                    await verify_door_mcp_token(
+                        db_session,
+                        settings=original_settings,
+                        registration=registration,
+                        token=fresh.token,
+                        secret=secret,
+                        now=now,
+                    )
+                    is None
+                )
 
 
 @pytest.mark.parametrize(

@@ -6903,6 +6903,9 @@ class DaimonBot(commands.Bot):
             platform_channel_id=str(request.channel_id),
             platform_message_id=str(request.message_id),
             direct_mention_message_id=direct_mention_message_id,
+            direct_mention_user_id=(
+                str(request.author_id) if direct_mention_message_id is not None else None
+            ),
             mention_check=still_original,
         )
 

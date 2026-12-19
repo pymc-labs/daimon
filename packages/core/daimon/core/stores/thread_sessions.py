@@ -25,9 +25,9 @@ from __future__ import annotations
 import uuid as _uuid
 from collections.abc import Collection
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
-from daimon.core._models import JournalSession, ThreadSession, UsageEvent
+from daimon.core._models import JournalSession, Tenant, ThreadSession, UsageEvent
 from daimon.core.errors import SessionRetired
 from daimon.core.session_snapshot import (
     SessionSnapshot,
@@ -42,7 +42,7 @@ from daimon.core.stores.domain import (
     UnsavedWorkChoice,
 )
 from daimon.core.stores.worker_ownership import owner_is_alive
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 from sqlalchemy import and_, func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -94,6 +94,63 @@ async def get_live_thread_session(
     if orm is None:
         return None
     return ThreadSessionRow.model_validate(orm)
+
+
+async def lock_execution_tenant(session: AsyncSession, *, tenant_id: _uuid.UUID) -> None:
+    (
+        await session.execute(
+            select(Tenant.id).where(Tenant.id == tenant_id).with_for_update(read=True)
+        )
+    ).scalar_one()
+
+
+async def read_execution_mapping(
+    session: AsyncSession,
+    *,
+    tenant_id: _uuid.UUID,
+    account_id: _uuid.UUID,
+    thread_id: str,
+    lock: bool,
+) -> ThreadSessionRow | Literal["missing", "changed", "invalid"]:
+    from daimon.core.stores import read_persisted_columns
+
+    scope = (
+        ThreadSession.tenant_id == tenant_id,
+        ThreadSession.platform == "discord",
+        ThreadSession.thread_id == thread_id,
+        ThreadSession.account_id.is_not(None),
+        ThreadSession.account_id == account_id,
+        ThreadSession.status == "live",
+    )
+    columns = ThreadSession.__table__.c
+    query = select(*(columns[name] for name in ThreadSessionRow.model_fields)).where(*scope)
+    newest = query.order_by(ThreadSession.created_at.desc(), ThreadSession.id.desc()).limit(2)
+    rows = (await read_persisted_columns(session, newest, reject_new=True)).mappings().all()
+    if not rows:
+        return "missing"
+    if len(rows) == 2 and rows[0]["created_at"] == rows[1]["created_at"]:
+        return "invalid"
+    row = rows[0]
+    if lock:
+        # The caller holds the shared tenant row lock before selecting a mapping.
+        selected = query.where(ThreadSession.id == row["id"]).with_for_update(read=True)
+        locked = (
+            (await read_persisted_columns(session, selected, reject_new=True))
+            .mappings()
+            .one_or_none()
+        )
+        if locked is None:
+            return "changed"
+        rows = (await read_persisted_columns(session, newest, reject_new=True)).mappings().all()
+        if len(rows) == 2 and rows[0]["created_at"] == rows[1]["created_at"]:
+            return "invalid"
+        if not rows or rows[0]["id"] != locked["id"]:
+            return "changed"
+        row = locked
+    try:
+        return ThreadSessionRow.model_validate(row)
+    except ValidationError:
+        return "invalid"
 
 
 async def list_live_thread_sessions(

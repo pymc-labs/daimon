@@ -41,6 +41,7 @@ from mux.profiles.gemini import INLINE_REUSE_ID
 from mux.profiles.selfhosted import LOOP as SELFHOSTED_LOOP
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
 from mux.testing.drivers.anthropic.ma_models import ma_session
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 OWNER = "555"
@@ -226,6 +227,17 @@ async def test_only_the_owner_dm_routine_fire_is_given_own_dm_reach(
 
     async def finish(*_args, **_kwargs):
         row = await read_running_origin(db_session_factory, tenant.id, "discord")
+        async with db_session_factory() as evidence_db:
+            assert (
+                await evidence_db.scalar(
+                    text(
+                        "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                        "FROM turn_origins WHERE id = :id"
+                    ),
+                    {"id": row.id},
+                )
+                is True
+            )
         observed.append(
             (
                 row.own_dm_reach,
@@ -292,6 +304,17 @@ async def test_a_dm_timer_has_no_read_evidence_during_provider_execution(
     async def provider(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path.endswith("/events"):
             origin = await read_running_origin(sessions, tenant.id, "discord")
+            async with sessions() as evidence_db:
+                assert (
+                    await evidence_db.scalar(
+                        text(
+                            "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                            "FROM turn_origins WHERE id = :id"
+                        ),
+                        {"id": origin.id},
+                    )
+                    is True
+                )
             observed.append(
                 (
                     origin.own_dm_reach,

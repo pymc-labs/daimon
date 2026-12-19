@@ -123,7 +123,7 @@ def origin_clock(
         real_func = turn_origins.func
 
         class OriginFunctions:
-            def clock_timestamp(self) -> ColumnElement[datetime]:
+            def clock_timestamp(self, **_: object) -> ColumnElement[datetime]:
                 return literal_column(clock_sql, type_=DateTime(timezone=True))
 
             def __getattr__(self, name: str) -> Any:

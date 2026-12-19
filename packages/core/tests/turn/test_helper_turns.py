@@ -47,6 +47,7 @@ from mux.testing.drivers.anthropic.ma import (
 from mux.testing.isolated_sdk import build_async_anthropic
 from PIL import Image
 from pydantic import HttpUrl
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from daimon.testing.factories import (  # isort: skip
@@ -309,6 +310,17 @@ async def test_helper_answers_an_ask_in_its_own_conversation_and_draws_nothing(
     async def see_helper_origin(scene: Scene) -> None:
         row = await read_running_origin(scene.sessionmaker, scene.tenant.id, "slack")
         assert row.helper_of == scene.origin_id, "the provider is answering as the helper"
+        async with scene.sessionmaker() as evidence_db:
+            assert (
+                await evidence_db.scalar(
+                    text(
+                        "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                        "FROM turn_origins WHERE id = :id"
+                    ),
+                    {"id": row.id},
+                )
+                is True
+            )
         helper_evidence.append(
             (row.direct_mention_message_id, row.lease_holder, row.door_release_revision)
         )

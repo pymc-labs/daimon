@@ -45,6 +45,7 @@ from pydantic import (
     PostgresDsn,
     PrivateAttr,
     SecretStr,
+    StrictBool,
     ValidationError,
     ValidationInfo,
     field_validator,
@@ -2584,12 +2585,15 @@ class SignedIdentityServer(BaseModel):
 
 
 class DoorSettings(BaseModel):
-    """A receiver's future tool declarations; they grant no execution authority."""
+    """A receiver's reviewed declarations. They grant no execution authority."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
     tools: tuple[tuple[str, ToolKind], ...]
     cannot_undo: frozenset[str] = frozenset()
+    erasure: StrictBool = False
+    personal_claims: StrictBool = False
+    private_answers: StrictBool = False
 
     @field_validator("tools", mode="before")
     @classmethod
@@ -2695,6 +2699,12 @@ def _identity_server_item(raw: object) -> object:
         message = issue["msg"]
         if location[:2] == ("door", "cannot_undo"):
             category = "cannot_undo"
+        elif location[:2] == ("door", "erasure"):
+            category = "erasure"
+        elif location[:2] == ("door", "personal_claims"):
+            category = "personal_claims"
+        elif location[:2] == ("door", "private_answers"):
+            category = "private_answers"
         elif location[:1] == ("door",):
             category = "registration" if raw["door"] is None else "tools"
         elif location[:1] == ("workspaces",):
@@ -2707,6 +2717,14 @@ def _identity_server_item(raw: object) -> object:
 
 
 class McpIdentitySettings(BaseModel):
+    """A signed receiver can declare three choices inside its `door` object
+    in `DAIMON_MCP_IDENTITY__SERVERS`. `erasure` covers account deletion
+    requests, `personal_claims` covers reads from a person's own coding
+    tools, and `private_answers` covers comparison with what the asker
+    can read privately. Each takes true or false and defaults to false.
+    These declarations alone enable no requests.
+    """
+
     # The key is a secret: a validation error must not echo it.
     model_config = ConfigDict(hide_input_in_errors=True)
     _door_entries: tuple[tuple[int, DoorServer], ...] = PrivateAttr(default=())

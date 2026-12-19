@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 from decimal import Decimal
+from itertools import product
 from pathlib import Path
 from uuid import UUID
 
@@ -1462,7 +1463,7 @@ def _door_input() -> dict[str, object]:
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("container", ["list", "tuple", "iterator", "typed"])
+@pytest.mark.parametrize("container", ["list", "tuple", "iterator", "typed", "enabled-list"])
 def test_declared_door_partitions_with_original_order_and_revalidation(
     reverse: bool, container: str
 ) -> None:
@@ -1477,9 +1478,21 @@ def test_declared_door_partitions_with_original_order_and_revalidation(
         door = _declared_door()
         shaped = [door, plain] if reverse else [plain, door]
     else:
-        items = [_door_input(), ordinary] if reverse else [ordinary, _door_input()]
+        raw_door = _door_input()
+        if container == "enabled-list":
+            raw_door["door"] = {
+                "tools": [],
+                "erasure": True,
+                "personal_claims": True,
+                "private_answers": True,
+            }
+        items = [raw_door, ordinary] if reverse else [ordinary, raw_door]
         shaped = (
-            items if container == "list" else tuple(items) if container == "tuple" else iter(items)
+            items
+            if container in ("list", "enabled-list")
+            else tuple(items)
+            if container == "tuple"
+            else iter(items)
         )
     identity = McpIdentitySettings.model_validate({"servers": shaped})
     assert tuple(server.name for server in identity.ordinary_servers) == ("billing",)
@@ -1516,6 +1529,39 @@ def test_declared_door_partitions_with_original_order_and_revalidation(
         ({"agent_chat_requester": True}, "registration"),
         ({"wake_tools": ["x"]}, "registration"),
         ({"routine_claims": True}, "registration"),
+        *[
+            pytest.param({"door": {"tools": [], field: value}}, field, id=f"{field}-{value!r}")
+            for field in ("erasure", "personal_claims", "private_answers")
+            for value in (
+                None,
+                0,
+                1,
+                0.0,
+                1.0,
+                "true",
+                "false",
+                "0",
+                "1",
+                "",
+                [],
+                {},
+                "private-input-must-not-appear",
+            )
+        ],
+        *[
+            pytest.param({field: True}, "registration", id=f"outer-{field}")
+            for field in ("erasure", "personal_claims", "private_answers")
+        ],
+        pytest.param(
+            {"door": {"tools": [["summary"]], "personal_claims": 1}},
+            "tools",
+            id="tools-error-first",
+        ),
+        pytest.param(
+            {"door": {"tools": [], "erasure": 1, "personal_claims": 1, "private_answers": 1}},
+            "erasure",
+            id="erasure-error-first",
+        ),
     ],
 )
 def test_declared_door_rejects_invalid_input_with_index_and_fixed_category(
@@ -1527,23 +1573,37 @@ def test_declared_door_rejects_invalid_input_with_index_and_fixed_category(
     errors = str(caught.value)
     assert "servers.1" in errors
     assert f"invalid door {category}" in errors
+    door_errors = [
+        issue["msg"]
+        for issue in caught.value.errors(include_input=False)
+        if issue["loc"] == ("servers", 1)
+    ]
+    assert door_errors == [f"Value error, invalid door {category}"]
     assert "orchard-ledger" not in errors
+    assert "private-input-must-not-appear" not in errors
 
 
-def test_declared_door_refuses_ordinary_audience_collision_in_either_order() -> None:
+@pytest.mark.parametrize("collision", ["audience", "name"])
+def test_declared_door_refuses_ordinary_collision_in_either_order(collision: str) -> None:
     ordinary = {
         "name": "billing",
         "url": "https://billing.example/mcp",
         "issuer": "daimon",
         "audience": "orchard-ledger",
     }
-    for items in ([ordinary, _door_input()], [_door_input(), ordinary]):
-        with pytest.raises(ValidationError, match="invalid door audience"):
+    door = _door_input()
+    pattern = "invalid door audience"
+    if collision == "name":
+        ordinary.update(name="orchard-ledger", audience="https://billing.example")
+        door["door"] = {"tools": [], "personal_claims": True}
+        pattern = r"servers\[1\]: invalid door name"
+    for items in ([ordinary, door], [door, ordinary]):
+        with pytest.raises(ValidationError, match=pattern):
             McpIdentitySettings.model_validate({"servers": items})
 
 
 def test_registration_digest_tracks_scope_but_ignores_set_order() -> None:
-    from daimon.core.door_registration import registration_digest
+    from daimon.core.door_registration import DoorRegistration, registration_digest
 
     tools = [["summary", "read"], ["replace", "write"], ["remove", "needs_a_person"]]
     fields = {
@@ -1568,6 +1628,40 @@ def test_registration_digest_tracks_scope_but_ignores_set_order() -> None:
     assert registration_digest(open_registration) == "aUFGHfrBc9USYR3cPtZYhqi34UuzbGsl9S34yRcHYoQ"
     assert registration_digest(reordered) == "aUFGHfrBc9USYR3cPtZYhqi34UuzbGsl9S34yRcHYoQ"
     assert registration_digest(held) == "88VZhyvQkKV8H4Uqe3EU2E1y8z3KDplL3kFgHjsTUtY"
+
+    expected = {
+        (False, False): "aUFGHfrBc9USYR3cPtZYhqi34UuzbGsl9S34yRcHYoQ",
+        (True, False): "DKEa9QBdcKdA8XirW1GGfcjZzJ3dHCH9xUzfMmEI0CM",
+        (False, True): "qpwGgI3IXddqEULSABGAXouOhbW2a51qNjiX6v63Cqw",
+        (True, True): "nMEzlUn643K6t2zU_KiUoV61uF22uJixFMk39scIxjk",
+    }
+    public_url = HttpUrl("https://relay.example/mcp")
+    original = DoorRegistration.from_declaration(open_registration, public_url)
+    assert original is not None
+    for erasure, personal, private in product((None, False, True), repeat=3):
+        declarations = (erasure, personal, private)
+        supplied = {
+            field: value
+            for field, value in zip(
+                ("erasure", "personal_claims", "private_answers"), declarations, strict=True
+            )
+            if value is not None
+        }
+        door = DoorServer.model_validate(fields | {"door": fields["door"] | supplied})
+        expected_digest = expected[(personal is True, private is True)]
+        assert registration_digest(door) == expected_digest, declarations
+        registration = DoorRegistration.from_declaration(door, public_url)
+        assert registration is not None
+        assert registration.digest == expected_digest
+        assert registration.name == "records"
+        assert registration.local_url == "https://relay.example/mcp-identity/records"
+        assert registration.upstream_url == "https://records.example/mcp"
+        assert (registration == original) is (personal is not True and private is not True)
+
+    reversed_tools = DoorServer.model_validate(
+        fields | {"door": fields["door"] | {"tools": tools[::-1]}}
+    )
+    assert registration_digest(reversed_tools) == "GNV-lIHTsI9dMbW84CkzODmqPNN0T9pF0c3joIXzkco"
 
 
 def test_registration_comparison_binds_its_exact_local_and_upstream_urls() -> None:
@@ -1637,15 +1731,91 @@ def test_an_ordinary_signed_entry_may_share_the_door_address_under_another_name(
     assert identity.door_names == frozenset({"orchard-ledger"})
 
 
+@pytest.mark.parametrize(
+    ("supplied", "expected", "tools"),
+    [
+        pytest.param({}, (False, False, False), [], id="omitted"),
+        pytest.param(
+            {"erasure": False, "personal_claims": False, "private_answers": False},
+            (False, False, False),
+            [],
+            id="all-false",
+        ),
+        pytest.param({"erasure": True}, (True, False, False), [], id="erasure"),
+        pytest.param({"personal_claims": True}, (False, True, False), [], id="personal"),
+        pytest.param({"private_answers": True}, (False, False, True), [], id="private"),
+        pytest.param(
+            {"erasure": True, "personal_claims": True, "private_answers": True},
+            (True, True, True),
+            [],
+            id="all-true",
+        ),
+        pytest.param(
+            {"erasure": True, "personal_claims": True, "private_answers": True},
+            (True, True, True),
+            [["replace", "write"]],
+            id="write-only",
+        ),
+    ],
+)
 def test_deployment_json_declares_a_door_without_a_signing_key(
+    monkeypatch: pytest.MonkeyPatch,
+    supplied: dict[str, bool],
+    expected: tuple[bool, bool, bool],
+    tools: list[list[str]],
+) -> None:
+    from daimon.core.door_registration import eligible_door_registrations
+
+    monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://u:p@h:5432/d")
+    monkeypatch.delenv("DAIMON_MCP__PUBLIC_URL", raising=False)
+    monkeypatch.delenv("DAIMON_MCP_IDENTITY__SIGNING_KEY", raising=False)
+    raw = _door_input() | {"door": {"tools": tools, **supplied}}
+    if tools:
+        raw.update(agents=[], channel_scoped=False)
+    monkeypatch.setenv("DAIMON_MCP_IDENTITY__SERVERS", json.dumps([raw]))
+    settings = load_settings(_env_file=None)
+    identity = settings.mcp_identity
+    assert settings.mcp.public_url is None
+    assert identity.signing_key is None
+    assert identity.servers == []
+    assert identity.model_dump()["servers"] == []
+    assert identity.door_names == frozenset({"orchard-ledger"})
+    assert identity.needs_signing_key is False
+    (declaration,) = identity.doors
+    assert declaration.agents == ()
+    if tools:
+        assert declaration.channel_scoped is False
+        assert declaration.door.tools == (("replace", "write"),)
+    else:
+        assert declaration.door.tools == ()
+    erasure, personal, private = expected
+    assert declaration.door.erasure is erasure
+    assert declaration.door.personal_claims is personal
+    assert declaration.door.private_answers is private
+    assert eligible_door_registrations(settings) == ()
+    assert declaration.model_dump(mode="json")["door"] == {
+        "tools": tools,
+        "cannot_undo": [],
+        "erasure": erasure,
+        "personal_claims": personal,
+        "private_answers": private,
+    }
+
+
+def test_deployment_json_rejects_non_boolean_personal_claims(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("DAIMON_DATABASE__URL", "postgresql+asyncpg://u:p@h:5432/d")
-    monkeypatch.setenv("DAIMON_MCP_IDENTITY__SERVERS", json.dumps([_door_input()]))
-    identity = load_settings(_env_file=None).mcp_identity
-    assert identity.servers == []
-    assert identity.door_names == frozenset({"orchard-ledger"})
-    assert identity.needs_signing_key is False
+    raw = _door_input() | {
+        "door": {"tools": [], "personal_claims": "private-input-must-not-appear"}
+    }
+    monkeypatch.setenv("DAIMON_MCP_IDENTITY__SERVERS", json.dumps([raw]))
+    with pytest.raises(ValidationError) as caught:
+        load_settings(_env_file=None)
+    errors = str(caught.value)
+    assert "mcp_identity.servers.0" in errors
+    assert "invalid door personal_claims" in errors
+    assert "private-input-must-not-appear" not in errors
 
 
 def test_ordinary_selection_rejects_an_inserted_door_without_private_doors() -> None:
@@ -1740,6 +1910,8 @@ def test_deleting_empty_identity_preserves_ordinary_assignment_but_cannot_introd
         ("receiver-alias", ()),
         ("receiver-empty-agents-alias", ()),
         ("international-host", ()),
+        ("declared-permissions", ("receiver-a", "receiver-b")),
+        ("declared-permissions-conflict", ("receiver-b",)),
     ],
 )
 def test_receiver_eligibility_checks_all_registered_endpoints(
@@ -1813,6 +1985,15 @@ def test_receiver_eligibility_checks_all_registered_endpoints(
         case "international-host":
             first["url"] = "https://bücher.example/mcp"
             second["url"] = "https://xn--bcher-kva.example/mcp"
+        case "declared-permissions" | "declared-permissions-conflict":
+            first["door"] = {
+                "tools": [],
+                "erasure": True,
+                "personal_claims": True,
+                "private_answers": True,
+            }
+            if case == "declared-permissions-conflict":
+                ordinary["url"] = first["url"]
         case _:
             pass
     settings = Settings.model_validate(config)
