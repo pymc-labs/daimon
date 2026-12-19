@@ -12,7 +12,7 @@ With no cost reported, the price when the turn was admitted bills: cache writes 
 
 A self-hosted request bills the person, channel and agent of the reply that made it, even when the harness reports it later. If nobody writes in that conversation again, the scheduler reads every request in it until that reply could have ended, retrying for up to a day while the harness is unreachable. A request the harness closed with its own estimate is read ten minutes more. It reads those of a reply nobody pays for too, which still bill nothing.
 
-The cost of an agent chat conversation, a web chat reply, a long job, a workflow run and a turn follows each read, a request not measured yet at its estimate, marked.
+The cost of an agent chat conversation, a reply, a long job and a workflow run follows each read, a request not measured yet at its estimate, marked.
 
 Thread titles, reply checks and owner notices run on the setup's side-call model; each is checked against the balance and limits first and billed as one request. See [the self-hosted harness](self-hosted-harness.md#know-the-limits).
 
