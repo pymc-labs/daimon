@@ -372,6 +372,16 @@ def has_open_network(environment: BetaEnvironment) -> bool:
     return bool(config.networking.allowed_hosts)
 
 
+def has_unrestricted_network(environment: BetaEnvironment) -> bool:
+    """Unrestricted networking, or a self-hosted record, whose network is its host's.
+
+    A limited environment, with allowed hosts or not, is not: a reply that runs on the
+    host's whole network was never confirmed for it.
+    """
+    config = environment.config
+    return config.type != "cloud" or config.networking.type != "limited"
+
+
 async def may_pick_environment_in(
     session: AsyncSession, *, tenant_id: uuid.UUID, subject: Subject, channel_id: str | None
 ) -> bool:
@@ -884,6 +894,7 @@ __all__ = [
     "environment_choices",
     "environment_option_value",
     "has_open_network",
+    "has_unrestricted_network",
     "hidden_environment_names",
     "list_environment_names",
     "load_hidden_environment_names",

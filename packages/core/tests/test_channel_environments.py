@@ -24,6 +24,7 @@ from daimon.core.channel_environments import (
     environment_choices,
     environment_option_value,
     has_open_network,
+    has_unrestricted_network,
     hidden_environment_names,
     limited_readers_network_warning,
     list_environment_names,
@@ -306,6 +307,23 @@ def test_has_open_network_counts_any_allowed_host_as_open(
     assert has_open_network(ma_environment(config=config)) is expected, (
         "an allowed host is somewhere a sealed channel's content could go"
     )
+
+
+@pytest.mark.parametrize(
+    ("config", "expected"),
+    [
+        (EMPTY_CLOUD_CONFIG, True),
+        (_limited(), False),
+        (_limited("example.com"), False),
+    ],
+    ids=["unrestricted", "limited", "allowed-host"],
+)
+def test_has_unrestricted_network_refuses_any_limited_environment(
+    config: BetaCloudConfig, expected: bool
+) -> None:
+    """A sealed self-hosted reply runs on its host's whole network, which an allowed-host
+    list never confirmed."""
+    assert has_unrestricted_network(ma_environment(config=config)) is expected
 
 
 async def test_sealed_network_warning_flags_only_a_channels_own_open_pick(

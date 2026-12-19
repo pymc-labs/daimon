@@ -78,8 +78,8 @@ BackendRefusalCause = Literal[
     # A channel's or thread's tool switches can't be applied by the provider the agent
     # runs on (it compiles one revision per agent): refused, never run with the tool.
     "tool_limits",
-    # A sealed channel or thread whose environment isn't the self-hosted setup's, which
-    # every self-hosted reply runs in: its network was never confirmed for the place.
+    # A sealed channel or thread whose environment is limited and isn't the self-hosted
+    # setup's, which every self-hosted reply runs in: that network was never confirmed.
     "network_limits",
     # The provider key is serving as many turns as Daimon allows: "busy, try again".
     "provider_busy",

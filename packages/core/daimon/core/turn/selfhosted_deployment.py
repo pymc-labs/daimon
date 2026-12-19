@@ -160,7 +160,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         or request.admission.environment.id != setup.environment_id
     ):
         raise ScopeViolation(request.thread_id, "self-hosted setup differs from admitted resources")
-    from daimon.core.channel_environments import has_open_network
+    from daimon.core.channel_environments import has_unrestricted_network
     from daimon.core.config import load_settings
     from daimon.core.selfhosted_models import harness_matches
     from daimon.core.selfhosted_usage import (
@@ -260,10 +260,10 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         if (
             admitted.source_sealed
             and admitted.environment.id != setup.environment_id
-            and not has_open_network(admitted.environment)
+            and not has_unrestricted_network(admitted.environment)
         ):
             # Every reply here runs in the setup's environment, whose network is the host's:
-            # a sealed place on another, closed one never confirmed that network.
+            # a sealed place on another, limited one (even to some hosts) never confirmed it.
             raise AdmissionDenied(
                 reason="backend_unsupported", cause="network_limits", provider=revision.backend
             )
