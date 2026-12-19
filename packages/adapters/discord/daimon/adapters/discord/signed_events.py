@@ -362,6 +362,7 @@ _RECOGNIZED_KEYS = frozenset(
         "owner_id",
         "member",
         "members",
+        "member_count",
         "added_members",
         "removed_member_ids",
         "user",
@@ -1410,6 +1411,7 @@ _FIELDS: dict[str, dict[str, _Validator]] = {
         "id": _id,
         "owner_id": _id,
         "permissions": _bits,
+        "member_count": _integer,
         "name": _string,
         "joined_at": _nullable(_timestamp),
         "unavailable": _boolean,
@@ -1465,6 +1467,7 @@ _FIELDS: dict[str, dict[str, _Validator]] = {
         "type": _one_of(1, 2, 3, 4, 5),
         "channel_id": _id,
         "app_permissions": _bits,
+        "entitlement_sku_ids": _ids,
     },
     "legacy_interaction": _LEGACY_FIELDS,
     "interaction_metadata": {**_METADATA_IDS, "type": _one_of(2, 3, 5)},
@@ -1523,6 +1526,7 @@ _FIELDS: dict[str, dict[str, _Validator]] = {
     "component": {"id": _integer, "type": _integer, "name": _string},
     "default_selection": {"id": _id, "type": _one_of_strings("user", "role", "channel")},
     "component_media": {"flags": _integer},
+    "poll_answer": {"answer_id": _integer},
     "answer_count": {"id": _answer_id, "count": _integer, "me_voted": _boolean},
     "sticker": {
         "id": _id,
@@ -1935,12 +1939,17 @@ def _guild(node: _Node, projection: CertifiedProjection | None) -> Decision:
     data = node.data
     if data.get("unavailable") is True:
         return "unknown"
-    if "members" in data:
-        _inventory_ids(data["members"], member=True)
+    listed = _inventory_ids(data["members"], member=True) if "members" in data else set()
     for field in ("channels", "threads"):
         if field in data:
             _inventory_ids(data[field])
     effects: list[Decision] = []
+    if "member_count" in data:
+        count = _integer(data["member_count"])
+        _require(count > 0 and count >= len(listed))
+        effects.append(
+            "unknown" if projection is None else "yes" if count != len(projection.members) else "no"
+        )
     if "owner_id" in data:
         effects.append(
             "unknown"
@@ -2586,6 +2595,16 @@ def _judge(
         _require(type(raw) is int and (raw == 3 or raw in _THREAD_PARENTS))
         _id(data["owner_id"])
         owned.add("owner_id")
+    if kind == "channel" and "member_count" in data:
+        if "type" in data:
+            count_kind = _integer(data["type"])
+        else:
+            if projection is None:
+                raise ValueError("unresolved thread count")
+            count_kind = projection.channels[_row_id(node)][0]
+        _require(count_kind in _THREAD_PARENTS)
+        _integer(data["member_count"])
+        owned.add("member_count")
     if kind == "component" and "name" in data:
         _require(data.get("type") == 13)
     if kind == "snapshot" and "message" in data and _has_historical_message(node, "message"):
