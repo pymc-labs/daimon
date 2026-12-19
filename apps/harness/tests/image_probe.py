@@ -726,8 +726,10 @@ async def main() -> None:
                 try:
                     await asyncio.wait_for(task, 4)
                     assert ending == "success"
-                except (TimeoutError, asyncio.CancelledError):
-                    assert ending != "success"
+                except asyncio.CancelledError:
+                    assert ending == "cancel"
+                except ToolErrorResult as stopped:
+                    assert ending == "timeout" and "timed out" in str(stopped.output), stopped
             assert time.monotonic() - started < 4
             pid = int(first.read(marker))
             # Probe as the owner: hidepid prevents the service from enumerating it.
