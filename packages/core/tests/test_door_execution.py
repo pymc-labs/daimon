@@ -2226,3 +2226,97 @@ async def _stalled_disposal(
         event.remove(engine.sync_engine, "rollback", block_rollback)
         event.remove(engine.sync_engine, "checkin", checked_in)
         await engine.dispose()
+
+
+_WITHHELD_RELEASE_EVIDENCE = {
+    "v": 1,
+    "thread_type": 11,
+    "category_id": "11",
+    "viewer_ids": ["7"],
+    "policy_digest": "example",
+    "receivers": [],
+}
+
+
+async def _prepare_withheld_release(run: RunningExecution, api):
+    pin = (await run.identify(api)).pin
+    async with run.sessions() as db:
+        stamp = await turn_origins.read_stamp_in(
+            db, origin_id=pin.origin_id, grant=pin.grant, lease=run.lease
+        )
+        assert stamp is not None, "release starts with the original checked stamp"
+    await run.set_origin(door_release_revision=7, door_release_evidence=_WITHHELD_RELEASE_EVIDENCE)
+    return pin, stamp
+
+
+async def _mark_withheld_in_release(locked, pin, original_stamp) -> None:
+    async with locked.snapshot() as snapshot:
+        current = await turn_origins.read_stamp_in(
+            snapshot, origin_id=pin.origin_id, grant=pin.grant, lease=locked.facts.lease
+        )
+    assert current is not None and current == original_stamp, "the release must recheck the stamp"
+    assert (
+        await turn_origins.mark_private_answer_withheld(
+            locked.outer,
+            tenant_id=pin.tenant_id,
+            account_id=pin.account_id,
+            parent_channel_id=pin.parent_id,
+            thread_id=pin.thread_id,
+            stamp=current,
+            release_revision=7,
+            release_evidence=_WITHHELD_RELEASE_EVIDENCE,
+        )
+        is True
+    )
+
+
+async def _persisted_withheld_mark(run: RunningExecution) -> bool | None:
+    async with run.sessions() as db:
+        return (
+            await db.execute(
+                select(TurnOrigin.private_answer_withheld).where(TurnOrigin.id == run.origin_id)
+            )
+        ).scalar_one()
+
+
+@pytest.mark.parametrize("channel", [None, "11", "14"])
+async def test_withheld_mark_uses_the_locked_execution(execution_api, running_execution, channel):
+    api = execution_api
+    async with running_execution(channel) as run:
+        pin, stamp = await _prepare_withheld_release(run, api)
+        assert (pin.parent_id, pin.thread_id) == ("11", "12")
+        async with run.lock(api, pin, phase="release") as locked:
+            await _mark_withheld_in_release(locked, pin, stamp)
+        assert await _persisted_withheld_mark(run) is True
+
+
+async def test_cancel_before_optional_commit_rolls_back_the_mark(execution_api, running_execution):
+    api = execution_api
+    async with running_execution() as run:
+        pin, stamp = await _prepare_withheld_release(run, api)
+        with pytest.raises(api.ExecutionRefused, match="^cancelled$"):
+            async with run.lock(api, pin, phase="release") as locked:
+                await _mark_withheld_in_release(locked, pin, stamp)
+                await run.cancel()
+        assert await _persisted_withheld_mark(run) is None
+
+
+async def test_withheld_mark_cannot_follow_a_successor(execution_api, running_execution):
+    api = execution_api
+    async with running_execution() as run:
+        pin, _ = await _prepare_withheld_release(run, api)
+        async with run.sessions.begin() as db:
+            await mux_state.release_lease(db, run.lease)
+            successor = await mux_state.acquire_lease(
+                db,
+                pin.slot,
+                holder="worker-1",
+                turn_id="turn-1",
+                clock=run.clock.read,
+                ttl=TTL,
+            )
+            assert successor.fence == 2, "the same slot now has a different acquisition"
+        with pytest.raises(api.ExecutionRefused, match="^changed$"):
+            async with run.lock(api, pin, phase="release"):
+                pytest.fail("the old pin entered the release transaction")
+        assert await _persisted_withheld_mark(run) is None

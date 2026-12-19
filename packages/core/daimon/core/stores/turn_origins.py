@@ -640,6 +640,54 @@ async def mark_reach_read(session: AsyncSession, *, origin_id: uuid.UUID) -> boo
     return cast(CursorResult[Any], result).rowcount == 1
 
 
+async def mark_private_answer_withheld(
+    session: AsyncSession,
+    *,
+    tenant_id: uuid.UUID,
+    account_id: uuid.UUID,
+    parent_channel_id: str,
+    thread_id: str,
+    stamp: ReadStamp,
+    release_revision: int,
+    release_evidence: dict[str, Any],
+) -> bool:
+    """Record a positive under the caller's lock for the checked, acknowledged release."""
+    statement = (
+        update(TurnOrigin)
+        .where(
+            TurnOrigin.id == stamp.origin_id,
+            TurnOrigin.tenant_id == tenant_id,
+            TurnOrigin.account_id == account_id,
+            TurnOrigin.platform == "discord",
+            TurnOrigin.parent_channel_id == parent_channel_id,
+            TurnOrigin.thread_id == thread_id,
+            TurnOrigin.platform_message_id == stamp.message_id,
+            TurnOrigin.direct_mention_message_id == stamp.message_id,
+            TurnOrigin.direct_mention_user_id == stamp.author_id,
+            TurnOrigin.chat_session_id == stamp.grant,
+            TurnOrigin.lease_holder == stamp.holder,
+            TurnOrigin.lease_fence == stamp.fence,
+            TurnOrigin.door_release_revision == release_revision,
+            TurnOrigin.door_release_evidence == release_evidence,
+            TurnOrigin.expires_at > func.clock_timestamp(),
+            TurnOrigin.private_answer_withheld.is_(None),
+        )
+        .values(private_answer_withheld=True)
+        .returning(TurnOrigin.id)
+        .execution_options(synchronize_session=False)
+    )
+    return (await session.scalar(statement)) is not None
+
+
+def private_answer_withheld_at_cleanup() -> ColumnElement[bool]:
+    """Project the live, unwithdrawn signal from the origin being removed."""
+    return and_(
+        TurnOrigin.private_answer_withheld.is_(True),
+        TurnOrigin.direct_mention_message_id.is_not(None),
+        TurnOrigin.expires_at > func.clock_timestamp(),
+    ).label("private_answer_withheld")
+
+
 async def delete_origin(
     session: AsyncSession,
     *,
