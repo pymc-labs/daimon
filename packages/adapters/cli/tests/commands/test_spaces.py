@@ -12,6 +12,8 @@ import json
 import os
 import re
 import stat
+import subprocess
+import sys
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, contextmanager
@@ -1998,12 +2000,15 @@ async def test_convert_reports_a_stdout_device_failure(
     source = _file(tmp_path, "spaces: {}\n")
 
     class BrokenOutput(BytesIO):
+        accepted = b""
+
         def write(self, data: bytes) -> int:
             if case == "write":
                 raise OSError(errno.EIO, "Input/output error")
             return super().write(data)
 
         def flush(self) -> None:
+            self.accepted = self.getvalue()
             raise OSError(errno.EIO, "Input/output error")
 
     with BrokenOutput() as buffer, monkeypatch.context() as patch:
@@ -2011,7 +2016,46 @@ async def test_convert_reports_a_stdout_device_failure(
         result = await _invoke_spaces("convert", str(source), "--server", "records")
         _conversion_error_is(result, 1, "Cannot write the converted Spaces file to stdout.")
         accepted = b"" if case == "write" else b"spaces: {}\n"
-        assert buffer.getvalue() == accepted, "a failed flush can follow accepted bytes"
+        assert buffer.accepted == accepted, "a failed flush can follow accepted bytes"
+
+
+async def test_convert_keeps_exit_one_at_process_shutdown_after_a_stdout_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _conversion_environment(monkeypatch, tmp_path)
+    source = _file(tmp_path, "spaces: {}\n")
+    entry_point = """\
+from daimon.adapters.cli.commands import spaces
+from daimon.adapters.cli.main import main
+
+def unexpected_runtime(*args, **kwargs):
+    raise AssertionError("Conversion must run without a database runtime.")
+
+spaces.build_runtime = unexpected_runtime
+main()
+"""
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    with os.fdopen(write_fd, "wb") as stream:
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [
+                sys.executable,
+                "-c",
+                entry_point,
+                "spaces",
+                "convert",
+                source.name,
+                "--server",
+                "records",
+            ],
+            stdout=stream,
+            stderr=subprocess.PIPE,
+            check=False,
+            timeout=30,
+        )
+    assert result.returncode == 1, (result.returncode, result.stderr)
+    assert result.stderr == b"Cannot write the converted Spaces file to stdout.\n", result.stderr
 
 
 _NO_OLD = "No old settings were found. No policy was changed."

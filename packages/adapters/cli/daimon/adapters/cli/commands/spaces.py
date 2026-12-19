@@ -39,6 +39,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Mapping
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1452,10 +1453,14 @@ def spaces_convert_command(
         _conversion_error("Cannot write the converted Spaces file. Nothing was written.", 1)
 
     if output is None:
+        stdout = sys.stdout.buffer
         try:
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
+            stdout.write(data)
+            stdout.flush()
         except OSError:
+            # A second failed flush during interpreter shutdown would replace the exit code.
+            with suppress(OSError):
+                stdout.close()
             _conversion_error("Cannot write the converted Spaces file to stdout.", 1)
     else:
         try:
