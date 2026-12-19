@@ -507,7 +507,7 @@ async def test_unmetered_completion_is_retained_unresolved_and_next_turn_works()
     fake = Harness("unmetered")
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
         driver, session = await setup(client, fake)
-        receipt = await driver.events.send(SCOPE, session.ref, [MESSAGE], key="first")
+        await driver.events.send(SCOPE, session.ref, [MESSAGE], key="first")
         events = [
             event async for event in await driver.events.open_stream(SCOPE, session.ref, after="0")
         ]
