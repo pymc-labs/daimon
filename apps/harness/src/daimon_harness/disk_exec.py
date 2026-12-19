@@ -78,11 +78,11 @@ def count(roots: list[str], uid: int) -> int:
 
 def written(uid: int, home: str | None) -> list[tuple[int, int, int]]:
     """Each live process of `uid`: its pid, its session and the bytes it (and the children it
-    reaped) wrote to disk, from `/proc/<pid>/io`. With `home`, only processes started with that
-    HOME count: tools that share the service's user. A process of the conversation whose files
-    under `/proc` it may not read, one that made itself non-dumpable, gets `UNREADABLE` for its
-    bytes. Its owner comes from `status`, as `/proc/<pid>` itself then belongs to root. With
-    `home`, such a process cannot be told from another conversation's, so every one counts."""
+    reaped) wrote to disk, from `/proc/<pid>/io`. One that exited and awaits its parent writes
+    nothing more and is left out. A process of the conversation whose files under `/proc` it may
+    not read, one that made itself non-dumpable, gets `UNREADABLE` for its bytes. Its owner comes
+    from `status`, as `/proc/<pid>` itself then belongs to root. With `home`, only processes
+    started with that HOME count: tools that share the service's user (`started_with`)."""
     found: list[tuple[int, int, int]] = []
     for name in os.listdir("/proc"):
         if not name.isdecimal():
@@ -91,21 +91,39 @@ def written(uid: int, home: str | None) -> list[tuple[int, int, int]]:
             with open(f"/proc/{name}/status") as file:
                 if next(int(line.split()[1]) for line in file if line[:4] == "Uid:") != uid:
                     continue
-            with open(f"/proc/{name}/stat") as file:
-                session = int(file.read().rpartition(")")[2].split()[3])
+            state, _, _, session = _stat(name)[:4]
+            if state in ("Z", "X"):
+                continue
+            if home is not None and not started_with(name, home):
+                continue
             try:
-                if home is not None:
-                    with open(f"/proc/{name}/environ", "rb") as file:
-                        if f"HOME={home}".encode() not in file.read().split(b"\0"):
-                            continue
                 with open(f"/proc/{name}/io") as file:
                     wrote = sum(int(line[12:]) for line in file if line[:12] == "write_bytes:")
             except PermissionError:
                 wrote = UNREADABLE
         except (OSError, ValueError, IndexError, StopIteration):
             continue
-        found.append((int(name), session, wrote))
+        found.append((int(name), int(session), wrote))
     return found
+
+
+def started_with(pid: str, home: str) -> bool:
+    """Whether `pid` was started with HOME `home`. One that hides its environment (it made
+    itself non-dumpable) is judged by its nearest ancestor that does not, as another
+    conversation's or another program's must not count; with none, it does not count."""
+    while pid != "0":
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as file:
+                return f"HOME={home}".encode() in file.read().split(b"\0")
+        except PermissionError:
+            pid = _stat(pid)[1]
+    return False
+
+
+def _stat(pid: str) -> list[str]:
+    """The fields of `/proc/<pid>/stat` after the command name: state, parent, group, session."""
+    with open(f"/proc/{pid}/stat") as file:
+        return file.read().rpartition(")")[2].split()
 
 
 def _first(info: os.stat_result, linked: set[tuple[int, int]]) -> bool:

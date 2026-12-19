@@ -4,12 +4,15 @@ import asyncio
 import base64
 import json
 import os
+import signal
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
 from daimon_harness import runtime as runtime_module
-from daimon_harness.disk_exec import ENTRY_MIN, count
+from daimon_harness.disk_exec import ENTRY_MIN, count, written
 from daimon_harness.errors import HarnessError, ToolErrorResult
 from daimon_harness.runtime import TurnContext, discard_event
 from daimon_harness.workspace_setup import SetupReply, setup
@@ -125,6 +128,47 @@ async def test_a_writer_the_helper_cannot_read_stops_its_conversations_command(
         assert str(stopped.value.output).startswith("The command was stopped. The disk has ")
     finally:
         (runtime.work / "done").touch()
+
+
+def test_the_helper_lists_a_hidden_process_by_its_parent_and_leaves_out_exited_ones(
+    tmp_path: Path,
+) -> None:
+    """Tools sharing the service's user: one that hides its environment belongs to the
+    conversation its parent does, and a process that exited writes nothing more."""
+    hide = "import ctypes, time; ctypes.CDLL(None).prctl(4, 0); time.sleep(30)"
+    # The parent starts a hidden process and one that exits, which it never reaps.
+    parent = (
+        "import subprocess, sys, time\n"
+        "children = [subprocess.Popen([sys.executable, '-c', sys.argv[1]]), subprocess.Popen('true')]\n"
+        "print(*(child.pid for child in children), flush=True)\n"
+        "time.sleep(30)"
+    )
+    environment = {**os.environ, "HOME": str(tmp_path)}
+    ours = subprocess.Popen(
+        [sys.executable, "-c", parent, hide],
+        env=environment,
+        stdout=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    others = subprocess.Popen([sys.executable, "-c", hide], env={**environment, "HOME": "/"})
+    try:
+        assert ours.stdout is not None
+        hidden, exited = map(int, ours.stdout.readline().split())
+        # Non-dumpable hands `/proc/<pid>/environ` to root; an exited process awaits its parent.
+        while {os.stat(f"/proc/{pid}/environ").st_uid for pid in (hidden, others.pid)} != {0}:
+            time.sleep(0.01)
+        while Path(f"/proc/{exited}/stat").read_text().rpartition(")")[2].split()[0] != "Z":
+            time.sleep(0.01)
+        listed = {pid for pid, _, _ in written(os.getuid(), str(tmp_path))}
+        assert hidden in listed
+        assert others.pid not in listed, "another conversation's hidden process"
+        assert exited not in listed
+    finally:
+        os.killpg(ours.pid, signal.SIGKILL)
+        for process in (ours, others):
+            process.kill()
+            process.wait()
 
 
 async def test_a_count_that_cannot_finish_says_so_and_no_command_waits_on_it(
