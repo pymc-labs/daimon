@@ -6,10 +6,12 @@ The workspace has two teams. "north" holds every room whose viewers all hold the
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from io import StringIO
@@ -26,6 +28,7 @@ from daimon.adapters.cli.commands.spaces import (
     spaces_check,
     spaces_export,
 )
+from daimon.adapters.cli.main import app
 from daimon.adapters.cli.tenant import TenantSelector
 from daimon.core.access_policy import TenantAccessPolicy, is_discord_snowflake
 from daimon.core.audience_facts import RoomFacts
@@ -59,6 +62,7 @@ from hypothesis import strategies as st
 from rich.console import Console
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from typer.testing import CliRunner
 
 GUILD = "1300000000000000001"
 NORTH_ROLE, SOUTH_ROLE = "1300000000000000021", "1300000000000000022"
@@ -171,6 +175,34 @@ async def _checked(w: World, path: Path, *, full: bool = False) -> tuple[str, in
 
 async def _check(w: World, path: Path) -> str:
     return (await _checked(w, path))[0]
+
+
+@pytest.fixture
+def spaces_cli(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[bytes]]:
+    async def run(w: World, *args: str) -> bytes:
+        @asynccontextmanager
+        async def runtime(_settings: object):
+            yield SimpleNamespace(
+                sessionmaker=w.sessions,
+                deployment_default=SimpleNamespace(agent_name=DEFAULT_AGENT),
+            )
+
+        monkeypatch.setattr(spaces_cmd, "build_runtime", runtime)
+        result = await asyncio.to_thread(
+            CliRunner().invoke,
+            app,
+            ["spaces", *args, "--tenant", str(w.tenant)],
+            env={"COLUMNS": "80"},
+        )
+        assert result.exit_code == 0, (result.output, result.exception)
+        return result.stdout_bytes
+
+    monkeypatch.setattr(
+        spaces_cmd,
+        "load_settings",
+        lambda: SimpleNamespace(cli=SimpleNamespace(local_user="operator")),
+    )
+    return run
 
 
 def _base(report: str) -> str:
@@ -394,12 +426,15 @@ async def test_a_room_kept_for_an_agent_cannot_be_pinned_to_a_space(
             id="stored-json-types",
         ),
         pytest.param({"records": {"a\u0085b": "a\u0085b"}}, id="unicode-line-break"),
+        pytest.param({"records": {"project:id:123": True}}, id="literal-key"),
+        pytest.param({"records": {"新しいプロジェクトの名前": False}}, id="long-escaped-key"),
     ],
 )
 async def test_export_reads_back_as_no_change(
     schema_sessionmaker: async_sessionmaker[AsyncSession],
     tmp_path: Path,
     attachments: list[str] | dict[str, object],
+    spaces_cli: Callable[..., Awaitable[bytes]],
 ) -> None:
     w = await _world(schema_sessionmaker)
     doc = yaml.safe_load(FILE)
@@ -407,18 +442,24 @@ async def test_export_reads_back_as_no_change(
     path = _file(tmp_path, yaml.safe_dump(doc, sort_keys=False))
     first = await _check(w, path)
     applied = await _apply(w, path, _base(first), stage_only=True)
-    exported = await spaces_export(sessions=w.sessions, selector=w.selector)
-    assert "example-org/north-tools" in exported and f"'{SOUTH_ROOM}'" in exported
-    actual = yaml.safe_load(exported)["spaces"]["north"]["mcp_servers"]
-    assert json.dumps(actual, sort_keys=True) == json.dumps(attachments, sort_keys=True)
+    redirected = tmp_path / "redirected.yaml"
+    redirected.write_bytes(await spaces_cli(w, "export-yaml"))
+    output = tmp_path / "exported.yaml"
+    await spaces_cli(w, "export-yaml", "-o", str(output))
+    assert redirected.read_bytes() == output.read_bytes(), "redirected YAML differs from -o"
     if attachments == {"records": RECORDS, "archive": {}}:
         assert (
             'Space "north" changes the settings for "records" (drive, meetings). '
             "The server decides what these settings open."
         ) in applied
-    again = await _check(w, _file(tmp_path, exported))
-    assert "- Nothing: the Spaces are as stored." in again
-    assert _proposal(again) == _proposal(first)
+    for exported_file in (redirected, output):
+        exported = exported_file.read_text()
+        assert "example-org/north-tools" in exported and f"'{SOUTH_ROOM}'" in exported
+        actual = yaml.safe_load(exported)["spaces"]["north"]["mcp_servers"]
+        assert json.dumps(actual, sort_keys=True) == json.dumps(attachments, sort_keys=True)
+        again = (await spaces_cli(w, "check", str(exported_file))).decode()
+        assert "- Nothing: the Spaces are as stored." in again
+        assert _proposal(again) == _proposal(first)
 
 
 @pytest.mark.parametrize(
@@ -532,7 +573,9 @@ async def test_apply_refuses_a_server_settings_edit_after_check(
 
 
 async def test_check_reports_nested_setting_keys_without_values_or_attachment_changes(
-    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    spaces_cli: Callable[..., Awaitable[bytes]],
 ) -> None:
     w = await _world(schema_sessionmaker)
     doc = yaml.safe_load(FILE)
@@ -568,6 +611,21 @@ async def test_check_reports_nested_setting_keys_without_values_or_attachment_ch
     north["mcp_servers"]["records"]["meetings"] = ["101", "102"]
     path.write_text(yaml.safe_dump(doc, sort_keys=False))
     assert _proposal(await _check(w, path)) != _proposal(changed), "list order affects the proposal"
+
+    north["mcp_servers"]["records"].update(
+        {"": True, "[bold]": None, "drive, meetings": [], "project:id:123": [False]}
+    )
+    path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    checked = (await spaces_cli(w, "check", str(path), "--full")).decode()
+    applied = (
+        await spaces_cli(w, "apply", str(path), "--base", _base(checked), "--stage-only")
+    ).decode()
+    for report in (checked, applied):
+        assert [line for line in report.splitlines() if 'for "records"' in line] == [
+            '- Space "north" changes the settings for "records" '
+            '("", [bold], drive, "drive, meetings", project:id:123). '
+            "The server decides what these settings open."
+        ]
 
 
 async def test_check_reports_settings_when_attachments_or_spaces_change(

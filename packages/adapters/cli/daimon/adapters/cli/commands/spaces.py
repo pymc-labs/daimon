@@ -33,6 +33,8 @@ or a token.
 from __future__ import annotations
 
 import dataclasses
+import json
+import sys
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -338,9 +340,20 @@ def _settings_changes(
             if key not in was or key not in now or not _same(was[key], now[key])
         ]
         if changed_keys:
+            shown_keys: list[str] = []
+            for key in changed_keys:
+                printable = key.isprintable()
+                if (
+                    not key
+                    or not printable
+                    or key != key.strip()
+                    or any(c in key for c in ',()"\\')
+                ):
+                    key = json.dumps(key, ensure_ascii=not printable)
+                shown_keys.append(key)
             lines.append(
                 f'Space "{name}" changes the settings for "{server}" ('
-                f"{', '.join(changed_keys)}). The server decides what these settings open."
+                f"{', '.join(shown_keys)}). The server decides what these settings open."
             )
     return lines
 
@@ -1128,8 +1141,7 @@ async def spaces_check(
         lines += ["To apply:", _command(plan, path)]
     else:
         lines += ["To store these Spaces now:", _command(plan, path)]
-    for line in lines:
-        console.print(line, markup=False, highlight=False)
+    console.file.write("\n".join(lines) + "\n")
     return REFUSES if refuses else 0
 
 
@@ -1226,8 +1238,7 @@ async def spaces_apply(
         if stage_only
         else "Rooms and people reach these Spaces from their next message."
     )
-    for line in lines:
-        console.print(line, markup=False, highlight=False)
+    console.file.write("\n".join(lines) + "\n")
     return rev
 
 
@@ -1293,7 +1304,7 @@ def spaces_check_command(
 ) -> None:
     """Say what apply would change, and who would reach more or less. Changes nothing.
     Exits 3 when apply would refuse."""
-    console = Console()
+    console = Console(emoji=False, highlight=False, soft_wrap=True)
     code = 0
 
     async def run() -> None:
@@ -1325,7 +1336,7 @@ def spaces_apply_command(
     guild: Annotated[str | None, GUILD_OPTION] = None,
 ) -> None:
     """Store the file's Spaces as the next access settings revision."""
-    console = Console()
+    console = Console(emoji=False, highlight=False, soft_wrap=True)
 
     async def run() -> None:
         settings = load_settings()
@@ -1354,7 +1365,7 @@ def spaces_export_command(
     guild: Annotated[str | None, GUILD_OPTION] = None,
 ) -> None:
     """Write the stored Spaces as a Spaces file that check and apply read."""
-    console = Console()
+    console = Console(emoji=False, highlight=False, soft_wrap=True)
 
     async def run() -> None:
         async with build_runtime(load_settings()) as rt:
@@ -1362,9 +1373,9 @@ def spaces_export_command(
                 sessions=rt.sessionmaker, selector=_selector(ctx, tenant, guild)
             )
         if output is None:
-            console.print(text, markup=False, highlight=False, end="")
+            sys.stdout.write(text)
         else:
             output.write_text(text)
-            console.print(f"Wrote {output}.", markup=False, highlight=False)
+            sys.stdout.write(f"Wrote {output}.\n")
 
     run_cli(run(), console=console)
