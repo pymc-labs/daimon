@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextvars import ContextVar
@@ -653,8 +654,42 @@ class _OAuthRoute(Route):
             response = PlainTextResponse(_OPERATION_ERROR, status_code=503)
         else:
             route = self._routes[proxy]
+            send_response = send
+            if self.path == "/token" and route is not self._ordinary:
+                start: Message | None = None
+                chunks: list[Message] = []
+
+                async def send_grant_response(message: Message) -> None:
+                    nonlocal start
+                    if message["type"] == "http.response.start" and message["status"] == 401:
+                        start = message
+                        return
+                    if start is None or message["type"] != "http.response.body":
+                        await send(message)
+                        return
+                    chunks.append(message)
+                    if message.get("more_body", False):
+                        return
+                    try:
+                        body: object = json.loads(
+                            b"".join(chunk.get("body", b"") for chunk in chunks)
+                        )
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        body = None
+                    if (
+                        isinstance(body, dict)
+                        and cast("dict[str, object]", body).get("error") == "invalid_grant"
+                    ):
+                        start = {**start, "status": 400}
+                    await send(start)
+                    start = None
+                    for chunk in chunks:
+                        await send(chunk)
+                    chunks.clear()
+
+                send_response = send_grant_response
             try:
-                await route.handle(scope, receive_request, send)
+                await route.handle(scope, receive_request, send_response)
                 return
             except (*_OPERATION_ERRORS, httpx.HTTPError):
                 if route is self._ordinary:

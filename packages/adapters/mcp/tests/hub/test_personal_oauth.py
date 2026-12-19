@@ -35,6 +35,9 @@ INVALID_TARGET = {
     "error_description": "Resource does not match this server",
 }
 INVALID_GRANT = {"error": "invalid_grant", "error_description": "Sign in to Daimon again."}
+INVALID_CODE = {"error": "invalid_grant", "error_description": "authorization code does not exist"}
+INVALID_REFRESH = {"error": "invalid_grant", "error_description": "refresh token does not exist"}
+INVALID_VERIFIER = {"error": "invalid_grant", "error_description": "incorrect code_verifier"}
 # The platform response fields come from the OAuth and identity references (2026-12-19).
 SLACK_GRANT = {
     "ok": True,
@@ -575,10 +578,11 @@ async def test_personal_resource_refuses_another_platform_or_ambiguous_workspace
             resources=(url,),
             proof="incorrect-proof" if case == "wrong-verifier" else PROOF,
         )
-    assert response.is_client_error
-    assert response.json()["error"] == "invalid_grant"
-    if case not in {"wrong-verifier", "wrong-client"}:
-        assert response.json() == INVALID_GRANT
+    assert response.status_code == 400
+    assert response.json() == {
+        "wrong-verifier": INVALID_VERIFIER,
+        "wrong-client": INVALID_CODE,
+    }.get(case, INVALID_GRANT)
     assert await identity_counts(committing_sessionmaker) == counts
     if case in {"missing-principal", "missing-account"}:
         from daimon.core.stores.identity import find_platform_principal
@@ -700,23 +704,26 @@ async def test_personal_authorization_code_cannot_change_resource(
         query = await start_consent(first, "discord", discord_id, D19)
         second.cookies.update(first.cookies)
         code = await finish_callback(second, "discord", query)
-        for platform, client_id, targets in [
-            ("discord", discord_id, (DA,)),
-            ("discord", discord_id, (D20,)),
-            ("discord", discord_id, (DO,)),
-            ("discord", discord_id, ()),
-            ("slack", slack_id, (S19,)),
+        for platform, client_id, targets, status in [
+            ("discord", discord_id, (DA,), 400),
+            ("discord", discord_id, (D20,), 400),
+            ("discord", discord_id, (DO,), 401),
+            ("discord", discord_id, (), 401),
+            ("slack", slack_id, (S19,), 400),
         ]:
             response = await grant(first, platform, client_id, code=code, resources=targets)
-            assert response.is_client_error and response.json()["error"] == "invalid_grant"
+            assert response.status_code == status
+            assert response.json() == INVALID_CODE
         response = await grant(first, "discord", discord_id, code=code, resources=(S19,))
         assert response.status_code == 400 and response.json() == INVALID_TARGET
         response = await grant(old, "discord", discord_id, code=code)
-        assert response.is_client_error and response.json()["error"] == "invalid_grant"
+        assert response.status_code == 401
+        assert response.json() == INVALID_CODE
         valid = await grant(first, "discord", discord_id, code=code, resources=(D19,))
         assert valid.status_code == 200, valid.text
         spent = await grant(second, "discord", discord_id, code=code, resources=(D19,))
-        assert spent.is_client_error and spent.json()["error"] == "invalid_grant"
+        assert spent.status_code == 400
+        assert spent.json() == INVALID_CODE
 
 
 _BAD_TARGETS = [
@@ -878,7 +885,7 @@ async def test_personal_authentication_rechecks_the_stored_identity(
     ],
 )
 async def test_refresh_preserves_the_authorized_resource_without_widening_it(
-    personal_app, committing_sessionmaker, case
+    personal_app, committing_sessionmaker, oauth_storage, platform_http, case
 ):
     import asyncio
 
@@ -892,22 +899,33 @@ async def test_refresh_preserves_the_authorized_resource_without_widening_it(
             upstream.guilds[0]["name"] = "Renamed"
             upstream.guilds.append({"id": "98", "name": "Workspace 98"})
             slack_id = await register(client, "slack")
-            for platform, target_id, values, error in [
-                ("discord", client_id, (DA,), "invalid_grant"),
-                ("discord", client_id, (D20,), "invalid_grant"),
-                ("discord", client_id, (DO,), "invalid_grant"),
-                ("discord", client_id, (), "invalid_grant"),
-                ("discord", client_id, (S19,), "invalid_target"),
-                ("slack", slack_id, (S19,), "invalid_grant"),
-                ("discord", client_id, (D19[:-7] + "unknown",), "invalid_target"),
-                ("discord", client_id, ("",), "invalid_target"),
-                ("discord", client_id, (D19, D19), "invalid_target"),
+            for platform, target_id, values, status, error in [
+                ("discord", client_id, (DA,), 400, INVALID_REFRESH),
+                ("discord", client_id, (D20,), 400, INVALID_REFRESH),
+                ("discord", client_id, (DO,), 401, INVALID_REFRESH),
+                ("discord", client_id, (), 401, INVALID_REFRESH),
+                ("discord", client_id, (S19,), 400, INVALID_TARGET),
+                ("slack", slack_id, (S19,), 400, INVALID_REFRESH),
+                ("discord", client_id, (D19[:-7] + "unknown",), 400, INVALID_TARGET),
+                ("discord", client_id, ("",), 400, INVALID_TARGET),
+                ("discord", client_id, (D19, D19), 400, INVALID_TARGET),
             ]:
                 response = await grant(
                     client, platform, target_id, refresh=refresh, resources=values
                 )
-                assert response.is_client_error and response.json()["error"] == error
+                assert response.status_code == status
+                assert response.json() == error
                 assert upstream.refresh_calls == 0
+            _, http = platform_http
+            provider = ordinary_provider("discord", committing_sessionmaker, oauth_storage, http)
+            ordinary_only = Starlette(
+                routes=[Mount("/discord", routes=provider.get_routes(mcp_path="/mcp"))]
+            )
+            async with browser(ordinary_only) as old:
+                response = await grant(old, "discord", client_id, refresh=refresh)
+            assert response.status_code == 401
+            assert response.json() == INVALID_REFRESH
+            assert upstream.refresh_calls == 0
         elif case == "missing-guild":
             await change_identity(committing_sessionmaker, "member")
             upstream.guilds.pop(0)
@@ -946,7 +964,8 @@ async def test_refresh_preserves_the_authorized_resource_without_widening_it(
         else:
             response = await request
         if case != "rotates":
-            assert response.is_client_error and response.json() == INVALID_GRANT
+            assert response.status_code == 400
+            assert response.json() == INVALID_GRANT
             assert upstream.refresh_calls == (
                 0 if case in {"relinked", "nonmember", "archived", "retired"} else 1
             )
@@ -963,7 +982,8 @@ async def test_refresh_preserves_the_authorized_resource_without_widening_it(
                 "tenants": [{**CLAIMS["tenants"][0], "workspace_name": "Renamed"}],
             }
         rejected = await grant(client, "discord", client_id, refresh=refresh, resources=(D19,))
-        assert rejected.is_client_error and rejected.json()["error"] == "invalid_grant"
+        assert rejected.status_code == 400
+        assert rejected.json() == INVALID_REFRESH
 
 
 @pytest.mark.parametrize(
@@ -1432,7 +1452,7 @@ async def test_personal_slack_exchange_requires_both_lifted_ids(personal_app, fi
         client_id = await register(client, "slack")
         code = await issue_code(client, "slack", client_id, S19)
         response = await grant(client, "slack", client_id, code=code, resources=(S19,))
-    assert response.is_client_error
+    assert response.status_code == 400
     assert response.json() == INVALID_GRANT
 
 
@@ -1529,6 +1549,30 @@ async def test_personal_token_router_preserves_cors_and_request_format(personal_
         assert rejected.json() == INVALID_TARGET
         assert rejected.headers["access-control-allow-origin"] == "*"
         client_id = await register(client, "discord")
+        form = {
+            "client_id": "unregistered-client",
+            "grant_type": "authorization_code",
+            "code": "unavailable-code",
+            "redirect_uri": REDIRECT,
+            "code_verifier": PROOF,
+            "resource": D19,
+        }
+        unknown = await client.post(url, data=form, headers=origin)
+        assert unknown.status_code == 401
+        assert unknown.json() == {
+            "error": "invalid_client",
+            "error_description": "Invalid client_id",
+        }
+        refused = await client.post(url, data={**form, "client_id": client_id}, headers=origin)
+        assert refused.status_code == 400
+        assert refused.json() == INVALID_CODE
+        assert refused.headers["cache-control"] == "no-store"
+        assert refused.headers["pragma"] == "no-cache"
+        assert refused.headers["access-control-allow-origin"] == "*"
+        ordinary_code = await issue_code(client, "discord", client_id)
+        wrong_proof = await grant(client, "discord", client_id, code=ordinary_code, proof="wrong")
+        assert wrong_proof.status_code == 401
+        assert wrong_proof.json() == INVALID_VERIFIER
         started = await client.post("/base/discord/authorize", data=authorization(client_id, D19))
         assert started.status_code == 302 and "/consent?" in started.headers["location"]
 
