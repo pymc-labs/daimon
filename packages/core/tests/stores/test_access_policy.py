@@ -113,6 +113,7 @@ async def _stored(session: AsyncSession, tenant_id: object) -> dict[str, object]
     "attachments",
     [
         [],
+        {"records": {}},
         {
             "records": {
                 "v": [
@@ -133,7 +134,7 @@ async def _stored(session: AsyncSession, tenant_id: object) -> dict[str, object]
             }
         },
     ],
-    ids=["list", "mapping"],
+    ids=["list", "empty-block", "mapping"],
 )
 async def test_spaces_and_excluded_rooms_round_trip_and_are_left_out_while_empty(
     db_session: AsyncSession, attachments: object
@@ -148,17 +149,23 @@ async def test_spaces_and_excluded_rooms_round_trip_and_are_left_out_while_empty
         {"team": {"member_roles": ["301"], "agent": "a-1", "mcp_servers": attachments}},
         excluded_rooms=["401"],
     )
-    policy = TenantAccessPolicy(**compiled)
+    policy = TenantAccessPolicy(
+        **{
+            **compiled,
+            "spaces": {"team": {**compiled["spaces"]["team"], "mcp_servers": attachments}},
+        }
+    )
+    expected = ["records"] if attachments == {"records": {}} else attachments
     await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     db_session.expire_all()
     stored = await _stored(db_session, tenant.id)
     assert json.dumps(stored["spaces"]["team"]["mcp_servers"], sort_keys=True) == json.dumps(
-        attachments, sort_keys=True
+        expected, sort_keys=True
     )
     loaded = await load_access_policy(db_session, tenant_id=tenant.id)
     assert (loaded.spaces, loaded.excluded_room_ids) == (compiled["spaces"], ("401",))
     assert json.dumps(loaded.spaces["team"]["mcp_servers"], sort_keys=True) == json.dumps(
-        attachments, sort_keys=True
+        expected, sort_keys=True
     )
 
 
