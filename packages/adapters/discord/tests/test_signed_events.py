@@ -3742,3 +3742,17 @@ def _bad_reference_ids():
 )
 def test_reference_ids_preserve_the_receiving_scope(name, payload, expected, guild):
     _assert_effect(name, payload, expected, guild=guild)
+
+
+@pytest.mark.parametrize(
+    ("field", "expected"),
+    [
+        pytest.param({"role": X}, Y, id="role-changed"),
+        pytest.param({"role": BAD}, U, id="role-malformed"),
+        pytest.param({"guild_id": "21"}, GU, id="guild-conflict"),
+        pytest.param({"label": "ordinary"}, N, id="description"),
+    ],
+)
+def test_walk_includes_independent_objects_in_the_gateway_envelope(field, expected):
+    frame = {"op": 0, "t": MESSAGE, "s": 2, "d": {"guild_id": "1", **D}, "future": [[field]]}
+    assert classify_frame(json.dumps(frame), {1: _projection(), 21: P21}) == expected

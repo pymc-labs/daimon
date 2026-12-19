@@ -1046,13 +1046,13 @@ def _has_historical_message(node: _Node, key: str) -> bool:
 
 
 def _collect(
-    root: _Object, rule: _DispatchRule | None
+    frame: _Object, rule: _DispatchRule | None
 ) -> tuple[list[_Node], list[_Scope], set[int]]:
     reports: list[_Node] = []
     scopes = [_Scope([])]
     issues: set[int] = set()
     edge = _Edge(rule.kind, context=rule.context) if rule is not None else None
-    pending = [_Visit(root, edge, None, "", 0)]
+    pending = [_Visit(frame, _Edge("gateway"), None, "", 0)]
     while pending:
         visit = pending.pop()
         value, relationship = visit.value, visit.edge
@@ -1147,7 +1147,10 @@ def _collect(
         for key, child in data.items():
             if _has_historical_message(node, key):
                 continue
-            pending.append(_Visit(child, _child(node, key), node, key, scope))
+            if kind == "gateway" and key == "d":
+                pending.append(_Visit(child, edge, None, "", scope))
+            else:
+                pending.append(_Visit(child, _child(node, key), node, key, scope))
     return reports, scopes, issues
 
 
@@ -2671,7 +2674,7 @@ def classify_frame(
         if rule is not None and rule.scope == "session":
             return _GLOBAL_UNKNOWN
         root = _object(frame["d"])
-        reports, scopes, issues = _collect(root, rule)
+        reports, scopes, issues = _collect(frame, rule)
         guilds = _resolve(root, rule, scopes, projections, issues)
         guild = guilds[0]
         if rule is not None and rule.scope == "authenticated":
