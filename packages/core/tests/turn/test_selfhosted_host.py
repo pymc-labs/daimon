@@ -1630,6 +1630,11 @@ async def decide_after_restart(
     from daimon.core.stores.mcp_tokens import get_mcp_token
     from daimon.core.turn import selfhosted_tools
     from daimon.core.turn.persistence import TurnPersistence, current_persistence
+    from daimon.core.turn_origin import (
+        ExecutionFlags,
+        current_execution_origin_id,
+        execution_origin,
+    )
     from mux.drivers.selfhosted.events import segment
 
     def claims(header):
@@ -1686,9 +1691,13 @@ async def decide_after_restart(
             "POST", f"/v0/turns/{turn}/cancel", session_id=session_id, after_seq=0
         )
         assert mints == [] and requests[-1].headers.get("X-Daimon-MCP-Authorization") is None
-        await transport.request(
-            "POST", f"/v0/turns/{turn}/actions", session_id=session_id, after_seq=0, body=body
-        )
+        # The run again sends it inside its own turn's grant, attended as the reply was.
+        with execution_origin(
+            current_execution_origin_id.get(), ExecutionFlags(host_builtins=True)
+        ):
+            await transport.request(
+                "POST", f"/v0/turns/{turn}/actions", session_id=session_id, after_seq=0, body=body
+            )
     finally:
         selfhosted_tools.mint_turn_mcp_authorization = mint
         current_persistence.reset(reset)
