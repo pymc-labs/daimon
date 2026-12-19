@@ -182,7 +182,8 @@ web_search_price = "0.01"
   connectors use only the agent's own sign-ins, and Daimon's tools run as each
   asker. A tool that needs approval, such as an `ask` rule or a publishing
   confirmation, pauses for Daimon's Approve card. Replies run in the setup's
-  environment, so a channel with limited readers that picks another gets none.
+  environment, so a channel with limited readers needs open
+  internet access.
 - **Spend limit.** Each reply and side call checks the balance and limits
   first. A reply stops once its bill before markup, infrastructure included,
   passes the setup's reply limit, or at its tool-call or time limit. A

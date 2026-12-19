@@ -20,6 +20,7 @@ from typing import Any
 
 import httpx
 import pytest
+from anthropic.types.beta import BetaCloudConfig
 from daimon.adapters.cli import agent_chat as cli_agent_chat
 from daimon.adapters.cli.run import chat as cli_chat
 from daimon.core import context_provider
@@ -58,7 +59,7 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.identity import get_or_create_cli_principal
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents, SelfHostedEnvironments
 from daimon.core.stores.turn_usage import list_turn_usage
-from daimon.core.turn import steering
+from daimon.core.turn import selfhosted_records, steering
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.notices import lost_files_copy, render_termination_notice
 from daimon.core.turn.steering import Attached
@@ -752,15 +753,22 @@ async def test_another_daimon_agent_in_a_channel_pinned_to_a_self_hosted_model_r
     await e2e.assert_answered_by(e2e.agent_id)
 
 
-async def test_a_sealed_channel_on_another_environment_refuses_a_pinned_agent(
-    e2e: E2E, monkeypatch: pytest.MonkeyPatch
+async def _seal_channel_on(
+    e2e: E2E,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    name: str,
+    network: str | None,
+    seen_as: str | None = None,
 ) -> None:
-    """Every self-hosted reply runs in the setup's environment: a sealed channel whose own pick
-    is another one never confirmed that network, so the reply is refused."""
+    """The pinned channel has limited readers and picked the environment `name`. A `network`
+    makes admission see that environment as an Anthropic one with it, named `seen_as` when
+    given; None leaves the setup's record."""
     await _pin_scribe(e2e, monkeypatch, ModelRef(provider="selfhosted", id=MODEL))
     environments, scope = SelfHostedEnvironments(e2e.sessionmaker), owned_scope(e2e.tenant_id, None)
-    locked = (await environments.resolve(scope, "e2e")).spec.model_copy(update={"name": "locked"})
-    await environments.create(scope, locked, key="locked")
+    if network is not None:
+        made = (await environments.resolve(scope, "e2e")).spec
+        await environments.create(scope, made.model_copy(update={"name": name}), key=name)
     channel = ChannelScopeRef(tenant_id=e2e.tenant_id, channel_id=CHANNEL)
     async with e2e.sessionmaker.begin() as db:
         await set_access_policy(
@@ -772,11 +780,77 @@ async def test_a_sealed_channel_on_another_environment_refuses_a_pinned_agent(
             ),
         )
         await scoped_config_write.set_fields(
-            db, scope=channel, tenant_id=e2e.tenant_id, environment_name="locked"
+            db, scope=channel, tenant_id=e2e.tenant_id, environment_name=name
         )
+    if network is None:
+        return
+    config: dict[str, Any] = {
+        "type": "cloud",
+        "networking": {"type": network},
+        "packages": {tool: [] for tool in ("apt", "cargo", "gem", "go", "npm", "pip")},
+    }
+    if network == "limited":
+        config["networking"] = {
+            "type": "limited",
+            "allowed_hosts": [],
+            "allow_mcp_servers": False,
+            "allow_package_managers": False,
+        }
+    resolve = selfhosted_records.resolve_records
+
+    async def anthropic_like(*args: Any, **kwargs: Any) -> Any:
+        agent, found = await resolve(*args, **kwargs)
+        update: dict[str, Any] = {"config": BetaCloudConfig.model_validate(config)}
+        if seen_as is not None:
+            update["metadata"] = {**found.metadata, MA_METADATA_KEY_NAME: seen_as}
+        return agent, found.model_copy(update=update)
+
+    monkeypatch.setattr(selfhosted_records, "resolve_records", anthropic_like)
+
+
+async def test_a_sealed_channel_on_a_closed_environment_refuses_a_pinned_agent(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every self-hosted reply runs in the setup's environment, whose network is the host's: a
+    sealed channel whose own environment is closed never confirmed that network, so the reply
+    is refused."""
+    await _seal_channel_on(e2e, monkeypatch, name="locked", network="limited")
 
     with pytest.raises(AdmissionDenied) as refused:
         await e2e.reply("Hello")
 
     assert refused.value.cause == "network_limits"
     assert not e2e.gateway.requests
+
+
+async def test_a_closed_environment_that_shares_the_setups_name_is_refused_too(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The setup's record is told apart by its id: a closed Anthropic environment with the
+    same name (picked before `daimon selfhosted init` made the record) is not it."""
+    await _seal_channel_on(e2e, monkeypatch, name="locked", network="limited", seen_as="e2e")
+
+    with pytest.raises(AdmissionDenied) as refused:
+        await e2e.reply("Hello")
+
+    assert refused.value.cause == "network_limits"
+
+
+@pytest.mark.parametrize(
+    ("name", "network"), [("open", "unrestricted"), ("e2e", None)], ids=["another open", "own"]
+)
+async def test_a_sealed_channel_on_an_open_environment_replies(
+    e2e: E2E, monkeypatch: pytest.MonkeyPatch, name: str, network: str | None
+) -> None:
+    """Another environment the seal's rule confirmed open, or the setup's own, lets the reply
+    run."""
+    await _seal_channel_on(e2e, monkeypatch, name=name, network=network)
+
+    # The kit has no turn origin for a sealed reply's credential, so the reply fails once it
+    # starts; what counts is that the setup does not refuse it first.
+    try:
+        await e2e.reply("Hello")
+    except AdmissionDenied as refused:
+        pytest.fail(f"refused: {refused.cause}")
+    except Exception:
+        pass

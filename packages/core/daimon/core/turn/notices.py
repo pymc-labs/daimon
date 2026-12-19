@@ -323,8 +323,8 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
     ),
     "network_limits": _Copy(
         "This {scope} limits internet access, and {provider} runs in another environment.",
-        "Ask {who} to set this {scope}'s environment to the self-hosted one, or to clear"
-        " the self-hosted model here.",
+        "Ask {who} to pick an environment with open internet access for this {scope}, or to"
+        ' say "switch {agent_mid} to {default}".',
     ),
 }
 _PROVIDER_NAMES = {

@@ -112,7 +112,9 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
             return _refusal(
                 f"This chat limits internet access, and {named} runs in another environment.",
                 _NO_ANSWER,
-                "Switch back to Claude." if admin else ask,
+                "Switch back to Claude, or pick an environment with open internet access."
+                if admin
+                else ask,
                 way_back,
             )
         case "provider_busy":

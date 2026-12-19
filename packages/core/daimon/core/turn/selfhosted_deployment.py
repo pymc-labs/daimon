@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
-from daimon.core.ma_metadata_keys import MA_METADATA_KEY_NAME
 from daimon.core.turn.errors import AdmissionDenied
 from daimon.core.turn.host_spend_cap import SpendGuard, spend_cap_notifier
 from daimon.core.turn.hosted_codec import SELFHOSTED
@@ -161,6 +160,7 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         or request.admission.environment.id != setup.environment_id
     ):
         raise ScopeViolation(request.thread_id, "self-hosted setup differs from admitted resources")
+    from daimon.core.channel_environments import has_open_network
     from daimon.core.config import load_settings
     from daimon.core.selfhosted_models import harness_matches
     from daimon.core.selfhosted_usage import (
@@ -257,11 +257,13 @@ def build_selfhosted_runtime(request: ProviderPreparationRequest) -> SelfHostedH
         agent = await agents.retrieve(scope, agent_ref)
         environment = await environments.retrieve(scope, environment_ref)
         admitted = preparation.admission
-        if admitted.source_sealed and (
-            admitted.environment.metadata.get(MA_METADATA_KEY_NAME) != environment.spec.name
+        if (
+            admitted.source_sealed
+            and admitted.environment.id != setup.environment_id
+            and not has_open_network(admitted.environment)
         ):
             # Every reply here runs in the setup's environment, whose network is the host's:
-            # a sealed place picked another, so its network rule never confirmed this one.
+            # a sealed place on another, closed one never confirmed that network.
             raise AdmissionDenied(
                 reason="backend_unsupported", cause="network_limits", provider=revision.backend
             )
