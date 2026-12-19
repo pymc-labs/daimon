@@ -5025,7 +5025,8 @@ for _action in (10, 12, 20, 22, 28, 30, 32, 110, 112):
         "permissions",
         "archived",
     }:
-        _properties[_key] = "S"
+        if _key != "name" or _action in {10, 12, 110}:
+            _properties[_key] = "S"
 for _action, (_kind, _properties) in _SDK_AUDIT_KEYS_BY_ACTION.items():
     if any(meaning in {"V", "D"} for meaning in _properties.values()):
         _properties.setdefault("guild_id", "G")
@@ -5140,10 +5141,8 @@ def _audit_rows_for_tag(action, target, key, tag, reviewed):
         yield report({"key": key, allowed: value}, base)
         yield report({"key": key, allowed: invalid}, U)
         yield report({"key": key, allowed: None}, U)
-        # Cosmetic name handling for these actions has its own serialized assertions.
-        if (action, key) not in {(30, "name"), (32, "name"), (112, "name")}:
-            yield report({"key": key, wrong: value}, U)
-            yield report(_change(key, value, value), U)
+        yield report({"key": key, wrong: value}, U)
+        yield report(_change(key, value, value), U)
         if key == "id":
             yield report({"key": key, allowed: "29"}, U)
         if key == "flags":
@@ -5268,6 +5267,11 @@ def _audit_rows_for_tag(action, target, key, tag, reviewed):
                 yield report(change, U)
             else:
                 yield report(change, base if expected == N else expected)
+        if allowed and key == "name":
+            yield report(_change(key, old=None), U)
+            yield report(_change(key, new=None), U)
+            yield report(_change(key, "room", False), U)
+            yield report(_change(key, False, "room"), U)
         return
 
     if tag == "V":
@@ -5608,14 +5612,14 @@ def test_sdk_audit_change_keys_have_target_meanings():
 
 @pytest.mark.parametrize("action", (30, 32, 112))
 @pytest.mark.parametrize("form", ("opposite", "paired"))
-def test_audit_structural_name_requires_the_action_side(action, form):
+def test_audit_structural_cosmetic_name_preserves_invalidation(action, form):
     payload, _ = _AUDIT_CASES[action]
     if form == "paired":
         change = _change("name", "room", "renamed")
     else:
         side = "old_value" if _STRUCTURAL_AUDIT_SIDES[action] == "new_value" else "new_value"
         change = {"key": "name", side: "room"}
-    _assert_effect(AUDIT, {**payload, "changes": [change]}, U)
+    _assert_effect(AUDIT, {**payload, "changes": [change]}, Y)
 
 
 def test_sdk_message_components_cover_concrete_types():
