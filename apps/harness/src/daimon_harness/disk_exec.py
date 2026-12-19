@@ -1,4 +1,4 @@
-"""Count the disk space a conversation's files take, or what its commands wrote, with the
+"""Count the disk space a conversation's files take, or what its processes wrote, with the
 tool's file access only."""
 
 from __future__ import annotations
@@ -74,22 +74,29 @@ def count(roots: list[str], uid: int) -> int:
     return total
 
 
-def written(sessions: set[int]) -> int:
-    """Bytes the live processes of `sessions` (and the children they reaped) wrote to disk,
-    from `/proc/<pid>/io`; a process it cannot read adds nothing."""
-    total = 0
+def written(uid: int, home: str | None) -> list[tuple[int, int, int]]:
+    """Each live process of `uid`: its pid, its session and the bytes it (and the children it
+    reaped) wrote to disk, from `/proc/<pid>/io`. With `home`, only processes started with that
+    HOME count: tools that share the service's user. A process it cannot read is left out."""
+    found: list[tuple[int, int, int]] = []
     for name in os.listdir("/proc"):
         if not name.isdecimal():
             continue
         try:
+            if os.stat(f"/proc/{name}").st_uid != uid:
+                continue
+            if home is not None:
+                with open(f"/proc/{name}/environ", "rb") as file:
+                    if f"HOME={home}".encode() not in file.read().split(b"\0"):
+                        continue
             with open(f"/proc/{name}/stat") as file:
                 session = int(file.read().rpartition(")")[2].split()[3])
-            if session in sessions:
-                with open(f"/proc/{name}/io") as file:
-                    total += sum(int(line[12:]) for line in file if line[:12] == "write_bytes:")
+            with open(f"/proc/{name}/io") as file:
+                wrote = sum(int(line[12:]) for line in file if line[:12] == "write_bytes:")
         except (OSError, ValueError, IndexError):
             continue
-    return total
+        found.append((int(name), session, wrote))
+    return found
 
 
 def _first(info: os.stat_result, linked: set[tuple[int, int]]) -> bool:
@@ -112,7 +119,8 @@ def main() -> None:
     if isolated:
         isolate_exporter(uid, EXPORT_UID, "disk counter")
     if roots[:1] == ["--written"]:
-        print(written({int(session) for session in roots[1:]}))
+        for line in written(uid, None if isolated else roots[1]):
+            print(*line)
         return
     _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))  # one open folder per level

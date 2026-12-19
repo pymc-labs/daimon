@@ -235,7 +235,7 @@ async def setup[Reply: BaseModel](
     )
     context.process_groups.add(process.pid)
     # Its own small files (keys, git config) never stop it, even over the limit.
-    watch = asyncio.create_task(context.watch_disk(start + (1 << 20), limit))
+    watch = asyncio.create_task(context.watch_disk(start + (1 << 20), limit, process.pid))
     exchange = asyncio.create_task(process.communicate(json.dumps(payload).encode()))
     try:
         await asyncio.wait((watch, exchange), return_when=asyncio.FIRST_COMPLETED)

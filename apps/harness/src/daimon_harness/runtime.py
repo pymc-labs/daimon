@@ -93,7 +93,8 @@ def disk_full_note(free: int) -> str:
     """What the model reads when its command wrote while the disk was almost full."""
     return (
         f"The disk has {free / 2**20:,.0f} MiB free, under the {DISK_RESERVE >> 20:,} MiB "
-        "kept free, so commands that write are stopped. Delete files you do not need to continue."
+        "kept free, so commands stop while they, or processes left running in the background, "
+        "write. Delete files you do not need to continue."
     )
 
 
@@ -472,12 +473,20 @@ class TurnContext:
         if switched and os.environ.get("HARNESS_SESSION_MODE", "single") == "single":
             roots.extend(SCRATCH)  # multi-session startup refuses them writable
         counted = await self._disk_exec(*map(str, roots))
-        self.disk_used = math.inf if counted is None else float(counted)
+        self.disk_used = float(counted) if counted and counted.strip().isdecimal() else math.inf
         return self.disk_used
 
-    async def _disk_exec(self, *args: str) -> int | None:
-        """Run `disk_exec.py` with the tool's file access and its own signal identity: the
-        number it prints, or None when it fails or takes over `DISK_COUNT_TIMEOUT`."""
+    async def disk_written(self) -> dict[int, tuple[int, int]] | None:
+        """What each live process of the conversation wrote: its session and bytes, by pid."""
+        found = await self._disk_exec("--written", str(self.work))
+        if found is None:
+            return None
+        rows = (map(int, line.split()) for line in found.splitlines())
+        return {pid: (session, wrote) for pid, session, wrote in rows}
+
+    async def _disk_exec(self, *args: str) -> str | None:
+        """Run `disk_exec.py` with the tool's file access and its own signal identity: what it
+        prints, or None when it fails or takes over `DISK_COUNT_TIMEOUT`."""
         uid, gid, groups = tool_identity(self.home, self.tool_uid)
         try:
             process = await asyncio.create_subprocess_exec(
@@ -500,18 +509,18 @@ class TurnContext:
         try:
             async with asyncio.timeout(DISK_COUNT_TIMEOUT):
                 output, _ = await process.communicate()
-            return int(output) if process.returncode == 0 else None
-        except (TimeoutError, ValueError):
+            return output.decode() if process.returncode == 0 else None
+        except TimeoutError:
             return None
         finally:
             if process.returncode is None:
                 process.kill()
                 await process.wait()
 
-    async def watch_disk(self, start: float, limit: int, session: int | None = None) -> str:
-        """Watch while a command runs; return why it stops: the conversation's files over
-        `limit` and grown since `start`, or the disk under `DISK_RESERVE` free and filling as
-        the command's `session` (by default, every process of the conversation) writes."""
+    async def watch_disk(self, start: float, limit: int, session: int) -> str:
+        """Watch while a command runs in `session`; return why it stops: the conversation's
+        files over `limit` and grown since `start`, or the disk under `DISK_RESERVE` free and
+        filling as the command, or a process of the conversation no command holds, writes."""
         watches = [
             asyncio.create_task(self.watch_count(start, limit)),
             asyncio.create_task(self.watch_free(session)),
@@ -534,26 +543,32 @@ class TurnContext:
                 return disk_note(used, limit)
             pause = max(DISK_CHECK_S, loop.time() - began)
 
-    async def watch_free(self, session: int | None) -> str:
+    async def watch_free(self, session: int) -> str:
         """Read free space each second: it sees files the count cannot, such as deleted ones a
         command still holds open. Under the reserve, a second in which free space fell and the
-        command's own processes wrote over `DISK_WRITE_MIN` stops it; a command that only reads
-        runs on, whoever else fills the disk."""
-        before, written = self.disk_free(), None
+        conversation's processes wrote over `DISK_WRITE_MIN` stops the command when they are
+        its own, or in no running command's session (one that started its own), which no one
+        command can be told from. A command that only reads runs on, whoever else fills the
+        disk."""
+        before, seen = self.disk_free(), None
         while True:
             await asyncio.sleep(DISK_CHECK_S)
             free = self.disk_free()
             pairs, before = list(zip(before, free, strict=True)), free
             if not any(0 < now < DISK_RESERVE for _, now in pairs):  # 0: unread
-                written = None  # counted again from the next second under the reserve
+                seen = None  # counted again from the next second under the reserve
                 continue
-            sessions = self.process_groups if session is None else {session}
-            wrote = await self._disk_exec("--written", *map(str, sessions))
+            found = await self.disk_written()
             filling = [now for was, now in pairs if 0 < now < min(was, DISK_RESERVE)]
-            grew = None if written is None or wrote is None else wrote - written
-            if filling and grew is not None and grew > DISK_WRITE_MIN:
-                return disk_full_note(min(filling))
-            written = wrote
+            if filling and found is not None and seen is not None:
+                grew = sum(
+                    max(0, wrote - seen.get(pid, (0, 0))[1])  # a new process: all it wrote
+                    for pid, (group, wrote) in found.items()
+                    if group == session or group not in self.process_groups
+                )
+                if grew > DISK_WRITE_MIN:
+                    return disk_full_note(min(filling))
+            seen = found
 
     async def bash(self, command: str) -> str:
         uid, gid, groups = tool_identity(self.home, self.tool_uid)

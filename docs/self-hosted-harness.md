@@ -183,7 +183,7 @@ These variables of the `harness` service tune it; set one in
 - **Disk.** A conversation's files stay under `HARNESS_DISK_MB`. Over it,
   commands only read and delete; attachments are refused. A command or clone
   still writing stops within a second, plus two seconds per 100,000 files, as
-  does one writing to a disk under 1 GiB free.
+  does one writing, even in the background, under 1 GiB free disk.
 - **Connectors.** The agent's own connectors run through Daimon's relay, with
   the person's sign-in, and `github` with App tokens for that reply. The harness
   sees neither. The agent's working repo is cloned into `~/workspace/<owner>/<repo>`

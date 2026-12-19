@@ -67,11 +67,37 @@ async def test_a_command_filling_a_deleted_file_is_stopped_when_the_disk_is_almo
     with pytest.raises(ToolErrorResult) as stopped:
         await runtime.bash("exec 3>f; rm f; while :; do head -c 1M /dev/zero >&3; sleep 0.01; done")
     assert str(stopped.value.output).startswith("The command was stopped. The disk has ")
-    assert "kept free, so commands that write are stopped." in str(stopped.value.output)
+    assert "kept free, so commands stop while they, or processes left running" in str(
+        stopped.value.output
+    )
     assert not reader.done(), "the command that only reads runs on"
     (reading.work / "done").touch()
     assert (await reader).endswith("exit_code=0\nread\n")
     assert "exit_code=0" in await runtime.bash("ls"), "a command that does not write runs"
+
+
+async def test_a_writer_in_a_session_of_its_own_stops_its_conversations_command_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HARNESS_DISK_MB", "64")
+    monkeypatch.setattr(runtime_module, "DISK_CHECK_S", 0.1)
+    runtime = context(tmp_path)
+    monkeypatch.setattr(runtime_module, "DISK_RESERVE", max(runtime.disk_free()) + (1 << 30))
+    reading = context(tmp_path / "other")
+    reader = asyncio.create_task(reading.bash("until [ -e done ]; do sleep 0.05; done; echo read"))
+    # The writer leaves the command's session; the command itself only waits.
+    fill = "exec 3>f; rm f; for i in $(seq 256); do [ -e done ] && break; head -c 1M /dev/zero >&3"
+    detached = f"setsid sh -c '{fill}; sleep 0.01; done' >/dev/null 2>&1 &"
+    try:
+        async with asyncio.timeout(60):
+            with pytest.raises(ToolErrorResult) as stopped:
+                await runtime.bash(f"{detached} until [ -e done ]; do sleep 0.05; done")
+        assert str(stopped.value.output).startswith("The command was stopped. The disk has ")
+        assert not reader.done(), "another conversation's command that only reads runs on"
+    finally:
+        (runtime.work / "done").touch()
+        (reading.work / "done").touch()
+    assert (await reader).endswith("exit_code=0\nread\n")
 
 
 async def test_a_count_that_cannot_finish_says_so_and_no_command_waits_on_it(
@@ -86,7 +112,7 @@ async def test_a_count_that_cannot_finish_says_so_and_no_command_waits_on_it(
     assert uncounted in str(refused.value.output)
     hanging = asyncio.Event()
 
-    async def count(*_: str) -> int | None:
+    async def count(*_: str) -> str | None:
         await hanging.wait()
         return None
 
