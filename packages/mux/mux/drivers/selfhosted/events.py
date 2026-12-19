@@ -189,7 +189,6 @@ class SelfHostedEvents:
         self._turn = turn or TurnOptions()
         self._abilities = abilities
         self._normalized: dict[ResourceRef, dict[int, Event]] = {}
-        self.unresolved_turns: dict[ResourceRef, set[str]] = {}
         self._skill_resolver = skill_resolver
         self._tools_resolver = tools_resolver
         self.high_water = high_water
@@ -262,7 +261,6 @@ class SelfHostedEvents:
         normalized = normalize(raw, ref)
         history[raw.seq] = raw
         if raw.type == "turn_ended" and raw.turn_id not in self._metered.get(ref, set()):
-            self.unresolved_turns.setdefault(ref, set()).add(raw.turn_id)
             ended = TurnEndedPayload.model_validate(normalized.payload)
             # A stopped turn keeps why it stopped, such as its time limit, and a turn that
             # lost its volume stays failed for its lost working files.
@@ -334,7 +332,7 @@ class SelfHostedEvents:
         deadline: datetime | None = None,
         since: int | None = None,
     ) -> tuple[tuple[Event, ...], bool]:
-        """The session's events, from the end of the turn before the cursor or from `since`,
+        """The session's events from the end of the turn before the cursor, or before `since`,
         the seq a reader resumes after (an invocation recovered from its own baseline)."""
         binding = self._c.binding(scope, ref)
         spec = await self._sessions.spec(scope, ref)
@@ -347,47 +345,46 @@ class SelfHostedEvents:
             raise ContinuityLost(binding.id, ("environment changed since session creation",))
         self._c.check_environment(environment)
         after = await self.cursor(ref)
-        if since is not None and since < self._floor.get(ref, 0):
+        floor = self._floor.get(ref)
+        if floor is not None and since is not None and since < floor:
             # Read again as a fresh driver would: the events past `since` were skipped.
             for state in (self._floor, self._history, self._normalized, self._observed):
                 state.pop(ref, None)
             self._metered.pop(ref, None)
-            self.unresolved_turns.pop(ref, None)
-        if ref in self._floor:
-            start = next(reversed(self._history.get(ref, {})), self._floor[ref])
+            floor = None
+        if floor is not None:
+            start = max(self._history.get(ref, {}), default=floor)
             response = await self._read(ref, after, start, deadline)
         else:
-            # Everything up to the cursor is persisted; only the turn open across it
-            # needs its earlier events, so read back to the end of the turn before it.
+            # Everything up to the cursor is persisted; only the turn open across it, or
+            # across `since`, needs its earlier events: read back to the end of the turn before.
+            bound = after if since is None else min(after, since)
             window = REPLAY_WINDOW
             while True:
-                start = max(0, after - window)
-                if since is not None:
-                    start = min(start, since)
+                start = max(0, bound - window)
                 response = await self._read(ref, after, start, deadline)
-                ends = [e.seq for e in response.events if e.type == "turn_ended" and e.seq <= after]
+                ends = [e.seq for e in response.events if e.type == "turn_ended" and e.seq <= bound]
                 if ends or start == 0:
                     break
                 window *= 4
-            floor = max(ends, default=0)
-            self._floor[ref] = floor if since is None else min(floor, since)
+            floor = self._floor[ref] = max(ends, default=0)
         result: list[Event] = []
         last = -1
         for event in response.events:
             if event.seq <= last:
                 raise ProviderError("upstream", retryable=False, native_code="unordered_replay")
             last = event.seq
-            if event.seq <= self._floor[ref]:
+            if event.seq <= floor:
                 continue
             if event.seq not in self._history.get(ref, {}):
                 if remembered := self._remember(ref, event):
                     result.append(remembered)
             elif self._history[ref][event.seq] != event:
                 raise ContinuityLost(ref.id, ("harness changed a committed event",))
-        result = list(self._normalized.get(ref, {}).values())
+        result = [event for _, event in sorted(self._normalized.get(ref, {}).items())]
         over = {event.turn_id for event in result if event.type == "session.turn_ended"}
         for turn_id in sorted(self._lost.get(ref, set()) - over):
-            result.append(self._lost_end(ref, turn_id, result[-1].sequence))
+            result.append(self._lost_end(ref, turn_id, result[-1].sequence if result else floor))
         pending = {
             receipt.turn_id
             for (session, _), (_, receipt) in self._sends.items()

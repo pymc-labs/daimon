@@ -464,10 +464,12 @@ async def test_a_fresh_driver_reads_back_only_to_the_turn_open_at_the_persisted_
             assert events[-1].payload["outcome"] == "completed", "its usage is still seen"
 
 
+@pytest.mark.parametrize("into", [0, 2], ids=["at_its_start", "past_its_usage"])
 @pytest.mark.parametrize("reader", ["stream", "list"])
-async def test_a_fresh_driver_reads_a_recovered_turn_from_its_own_baseline(reader):
+async def test_a_fresh_driver_reads_a_recovered_turn_from_its_own_baseline(reader, into):
     """A turn recovered from its saved baseline, below a persisted cursor its own end
-    already passed, still reads its events, even after a read up to that cursor."""
+    already passed, still reads its events, even after a read up to that cursor. A reader
+    resuming inside the turn still sees its usage, read back from the turn's start."""
     fake = Harness()
     async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
         _, session = await setup(client, fake)
@@ -478,7 +480,7 @@ async def test_a_fresh_driver_reads_a_recovered_turn_from_its_own_baseline(reade
             fake.emit("usage", dict(request_id=turn_id, model="m", reasoning_tokens=0, **usage))
             fake.finish()
             if turn_id == "old":
-                baseline = len(fake.events)
+                baseline = len(fake.events) + into
         cursor = len(fake.events)
 
         async def high_water(ref):
@@ -511,7 +513,6 @@ async def test_unmetered_completion_is_retained_unresolved_and_next_turn_works()
         ]
         assert events[-1].payload["outcome"] == "errored"
         assert events[-1].payload["native_reason"] == "turn_usage_required"
-        assert driver.events.unresolved_turns[session.ref] == {receipt.turn_id}
         assert (await driver.events.reconcile(SCOPE, session.ref)).state == "idle"
         fake.mode = "complete"
         await driver.events.send(SCOPE, session.ref, [MESSAGE], key="second")
@@ -990,7 +991,6 @@ async def test_cancel_before_first_model_request_preserves_session():
                 SCOPE, cancel, deadline=datetime.now(UTC) + timedelta(seconds=1)
             )
         ).outcome == "interrupted"
-        assert receipt.turn_id in driver.events.unresolved_turns[session.ref]
         assert await driver.usage.reconcile(SCOPE, session.ref) == ()
         fake.mode = "complete"
         await driver.events.send(SCOPE, session.ref, [MESSAGE], key="second")
