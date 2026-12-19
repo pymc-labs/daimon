@@ -37,9 +37,13 @@ from daimon.core.agent_chat_turns import (
 )
 from daimon.core.authz import Surface
 from daimon.core.billing import BillingConfig
-from daimon.core.defaults.metadata import MA_METADATA_KEY_ACCOUNT, MA_METADATA_KEY_SEALED
+from daimon.core.defaults.metadata import (
+    MA_METADATA_KEY_ACCOUNT,
+    MA_METADATA_KEY_PRIVATE_DM,
+    MA_METADATA_KEY_SEALED,
+)
 from daimon.core.ma_identity import derive_agent_uuid
-from daimon.core.session_seal import origin_stamp, seal_ids_from_value
+from daimon.core.session_seal import is_private_conversation, origin_stamp, seal_ids_from_value
 from daimon.core.stores import agent_backends, mux_state, usage_events
 from daimon.core.stores import agent_chat_conversations as conversations
 from daimon.core.stores.agent_chat_conversations import AgentChatConversationRow
@@ -138,8 +142,17 @@ class _Stamp:
     metadata: Mapping[str, str] | None
 
 
-def _stamp(handle: str, account: str, channel_id: str, thread_id: str | None, seal: str) -> _Stamp:
+def _stamp(
+    handle: str,
+    account: str,
+    channel_id: str,
+    thread_id: str | None,
+    seal: str,
+    private: str | None = None,
+) -> _Stamp:
     metadata = {MA_METADATA_KEY_ACCOUNT: account}
+    if private is not None:
+        metadata[MA_METADATA_KEY_PRIVATE_DM] = private
     # A conversation's own scope is no channel: it carries no channel content.
     if not channel_id.startswith(CHANNEL_SCOPE_PREFIX):
         metadata |= origin_stamp(channel_id=channel_id, thread_id=thread_id)
@@ -153,7 +166,19 @@ def _conversation_stamp(handle: str, row: AgentChatConversationRow) -> _Stamp:
 
 
 def _thread_stamp(handle: str, thread: AgentThread) -> _Stamp:
-    return _stamp(handle, thread.account_id or "", thread.channel_id, thread.thread_id, "")
+    # A private chat carries the stamp Claude's session does, so on every provider only
+    # the person's own grant reads it and a hub caller, an admin included, is refused.
+    private = thread.thread_id or thread.channel_id
+    return _stamp(
+        handle,
+        thread.account_id or "",
+        thread.channel_id,
+        thread.thread_id,
+        "",
+        private=private
+        if is_private_conversation(thread.channel_id) or is_private_conversation(thread.thread_id)
+        else None,
+    )
 
 
 async def conversation(

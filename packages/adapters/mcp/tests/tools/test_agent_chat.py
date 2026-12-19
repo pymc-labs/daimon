@@ -4568,12 +4568,15 @@ async def test_a_caller_with_no_chat_account_runs_as_the_operator_as_on_claude(
 
 
 @pytest.mark.parametrize(
-    ("admin", "channel", "sealed", "seen"),
+    ("admin", "channel", "sealed", "own", "seen"),
     [
-        pytest.param(True, "C1", False, True, id="admin-reads-a-channel-thread"),
-        pytest.param(False, "C1", False, False, id="member-does-not"),
-        pytest.param(True, "C1", True, False, id="sealed-channel-hidden"),
-        pytest.param(True, "dm:x", False, False, id="dm-fails-closed"),
+        pytest.param(True, "C1", False, False, True, id="admin-reads-a-channel-thread"),
+        pytest.param(False, "C1", False, False, False, id="member-does-not"),
+        pytest.param(True, "C1", True, False, False, id="sealed-channel-hidden"),
+        pytest.param(True, "dm:x", False, False, False, id="dm-fails-closed"),
+        pytest.param(True, "D1", False, True, False, id="admin-own-slack-dm-hidden"),
+        pytest.param(False, "dm:x", False, True, False, id="member-own-dm-hidden"),
+        pytest.param(False, "C1", False, True, True, id="own-channel-thread-is-read"),
     ],
 )
 async def test_a_hub_read_opens_another_members_provider_thread_as_a_claude_session(
@@ -4582,6 +4585,7 @@ async def test_a_hub_read_opens_another_members_provider_thread_as_a_claude_sess
     admin: bool,
     channel: str,
     sealed: bool,
+    own: bool,
     seen: bool,
 ) -> None:
     runtime, auth, journal = await _chat_world(db_session_factory, monkeypatch)
@@ -4596,7 +4600,7 @@ async def test_a_hub_read_opens_another_members_provider_thread_as_a_claude_sess
         platform="slack",
         channel_id=channel,
         thread_id="T1",
-        account_id=str(uuid.uuid4()),
+        account_id=str(auth.account_id if own else uuid.uuid4()),
         created_at=at,
         last_appended_at=at,
         state="running",
@@ -4644,4 +4648,3 @@ async def test_a_chat_starts_as_the_keys_agent_and_a_continue_runs_as_its_sender
     await _continue_turn_impl(runtime, other, handle, "again")
     await engine.wait()
     assert (admitted[-1]["platform"], admitted[-1]["external_user_id"]) == ("discord", "bo")
-

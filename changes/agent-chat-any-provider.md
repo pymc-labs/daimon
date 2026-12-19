@@ -4,7 +4,8 @@
   balance as a Claude agent. An operator token with no person behind it runs
   them as on Claude: free, and with no person recorded.
   OpenAI agents stay refused there, as their sandbox can't run unwatched. Hub
-  admins can also read members' channel threads with such an agent.
+  admins can also read members' channel threads with such an agent, never a
+  private chat, which nobody but its person reads, as on Claude.
   `get_turn_cost` answers for any turn and thread there as on Claude, a running
   turn at its cost so far, also in a conversation nobody pays for, adding
   `"estimated": true` when part of the cost is an estimate.
