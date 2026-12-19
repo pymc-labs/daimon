@@ -284,6 +284,8 @@ _KEPT_NAME_COLUMNS = {
     ("credential_requests", "target"): "a credential's target, not an agent",
     ("session_preparations", "target_fingerprint"): "a hash, not a name",
     ("selfhosted_agent_versions", "name"): "a revision keeps the name it was saved under",
+    ("agent_chat_conversation", "agent_name"): "its agent is found by its id, the name is the conversation's own label",
+    ("agent_chat_conversation", "agent_revision"): "a digest of the version it runs on, not a name",
     ("turn_origins", "helper_key"): "a helper turn's session key, not a name",
     ("usage_reconcile_progress", "agent_chat_grant"): "an agent-chat session's grant, not a name",
     ("usage_reconcile_progress", "agent_chat_channel"): "a channel id, not a name",
