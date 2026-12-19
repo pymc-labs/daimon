@@ -86,12 +86,18 @@ def keep_json(path: Path, payload: object) -> None:
     os.replace(temporary, path)
 
 
+def drop_json(path: Path) -> None:
+    """Remove a file `keep_json` kept, and the temporary a crash in its write left."""
+    path.unlink(missing_ok=True)
+    path.with_name(f"{path.name}.tmp").unlink(missing_ok=True)
+
+
 def keep_tokens(context: TurnContext, tokens: dict[str, str]) -> None:
     """Keep the tokens where only the service reads them; no tokens remove the file."""
     assert context.state_dir is not None
     path = context.state_dir / TOKENS_FILE
     if not tokens:
-        path.unlink(missing_ok=True)
+        drop_json(path)
         return
     keep_json(path, tokens)
 
@@ -113,7 +119,7 @@ def keep_clips(state_dir: Path, turn_id: str, videos: Mapping[str, Video]) -> No
     the file."""
     path = state_dir / CLIPS_FILE
     if not videos:
-        path.unlink(missing_ok=True)
+        drop_json(path)
         return
     clips = {marker: asdict(video) for marker, video in videos.items()}
     keep_json(path, {"turn_id": turn_id, "videos": clips})

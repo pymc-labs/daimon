@@ -14,7 +14,7 @@ from daimon_harness import service
 from daimon_harness.relay import MAX_VIDEO_BYTES, MAX_VIDEOS
 from daimon_harness.runtime import TurnContext, Video, discard_event
 from daimon_harness.service import Supervisor
-from daimon_harness.workspace_setup import keep_clips, kept_clips, watched
+from daimon_harness.workspace_setup import keep_clips, keep_tokens, kept_clips, watched
 from mux.drivers.selfhosted.wire import FilePart, TextPart, TurnRequest
 from mux.testing.fake_model_server import RecordedRequest, say
 from pydantic import JsonValue
@@ -156,6 +156,22 @@ async def test_a_model_without_video_gets_no_clip_but_the_saved_file(tmp_path, m
         stream_events(await client.post("/v0/turns", json=body))
     assert videos(server.requests[0]) == [], "the relay attaches only for a model listing video"
     assert "~/uploads/clip.mp4" in json.dumps(server.requests[0].body)
+
+
+def test_removing_a_kept_file_removes_its_leftover_temporary_too(tmp_path):
+    """A crash between a write's create and its replace leaves `<name>.tmp`, which holds the
+    same secrets; the removal of the file takes it too."""
+    from types import SimpleNamespace
+
+    context = SimpleNamespace(state_dir=tmp_path)
+    for name, remove in (
+        ("repository-tokens.json", lambda: keep_tokens(context, {})),
+        ("clips.json", lambda: keep_clips(tmp_path, "t", {})),
+    ):
+        (tmp_path / f"{name}.tmp").write_text("{}")
+        (tmp_path / name).write_text("{}")
+        remove()
+        assert list(tmp_path.iterdir()) == []
 
 
 def test_clips_past_the_turns_caps_are_only_saved(tmp_path):
