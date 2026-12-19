@@ -45,6 +45,34 @@ async def join(task):
         return await asyncio.shield(task)
 
 
+class HeldOperation:
+    def __init__(self):
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self.cancelled = asyncio.Event()
+        self.interruption = None
+
+    async def hold(self):
+        self.entered.set()
+        try:
+            await self.release.wait()
+        except asyncio.CancelledError as error:
+            self.interruption = error
+            self.cancelled.set()
+            raise
+
+
+async def wait_for_event_or_caller(event, caller):
+    waiter = asyncio.create_task(event.wait())
+    try:
+        async with asyncio.timeout(2):
+            await asyncio.wait((waiter, caller), return_when=asyncio.FIRST_COMPLETED)
+        return event.is_set()
+    finally:
+        waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
+
+
 async def select_fresh(engine, *, limit=2):
     try:
         async with asyncio.timeout(limit), engine.connect() as session:

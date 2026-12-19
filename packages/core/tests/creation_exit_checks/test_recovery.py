@@ -55,6 +55,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction, async_
 
 from ..github_app_setup import seed_app_permission_groups
 from .evidence import (
+    HeldOperation,
     assert_permanent,
     baseline,
     join,
@@ -62,6 +63,7 @@ from .evidence import (
     retire_stranded_record,
     select_fresh,
     wait,
+    wait_for_event_or_caller,
 )
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
@@ -427,34 +429,6 @@ def app_creation_script(bounded_engine, monkeypatch):
                 )
 
     return source, run, requests, archives, accepted, chat_jtis
-
-
-class HeldOperation:
-    def __init__(self):
-        self.entered = asyncio.Event()
-        self.release = asyncio.Event()
-        self.cancelled = asyncio.Event()
-        self.interruption = None
-
-    async def hold(self):
-        self.entered.set()
-        try:
-            await self.release.wait()
-        except asyncio.CancelledError as error:
-            self.interruption = error
-            self.cancelled.set()
-            raise
-
-
-async def wait_for_event_or_caller(event, caller):
-    waiter = asyncio.create_task(event.wait())
-    try:
-        async with asyncio.timeout(2):
-            await asyncio.wait((waiter, caller), return_when=asyncio.FIRST_COMPLETED)
-        return event.is_set()
-    finally:
-        waiter.cancel()
-        await asyncio.gather(waiter, return_exceptions=True)
 
 
 @pytest.mark.parametrize("bounded_engine", [1], indirect=True)
@@ -1901,20 +1875,28 @@ async def test_real_exit_failure_stops_every_cleanup_owner(
         tenant_id, agent_id = await seed_app_permission_groups(source)
         monkeypatch.setattr(github_app_session, "build_app_jwt", lambda *_a, **_kw: "fixture")
         fernet = make_fernet()
-        original_error = None
+        original_errors = []
+        closed_pending = []
         mark_revoked = github_app_session.mark_revoked
+        finish = github_app_session.finish_door_recovery
+
+        async def record_original(sessions, action):
+            error = sys.exception()
+            if isinstance(error, github_app_session.GitHubTokenMintUnavailable):
+                original_errors.append(error)
+            await finish(sessions, action)
 
         async def close_pending(db, *, token_id):
-            nonlocal original_error
             row = await mark_revoked(db, token_id=token_id)
             if row.encrypted_token is None:
-                original_error = sys.exception()
+                closed_pending.append(token_id)
             return row
 
+        monkeypatch.setattr(github_app_session, "finish_door_recovery", record_original)
         monkeypatch.setattr(github_app_session, "mark_revoked", close_pending)
 
         def armed():
-            return original_error is not None
+            return bool(closed_pending)
 
         def respond(request):
             events.append(request.method)
@@ -1988,9 +1970,7 @@ async def test_real_exit_failure_stops_every_cleanup_owner(
             "the original fence error must carry the permanent stop"
         )
     elif owner == "partial_mint":
-        assert isinstance(original_error, github_app_session.GitHubTokenMintUnavailable), (
-            "the pending row must be closed while handling the original mint error"
-        )
+        (original_error,) = original_errors
         assert result.error is original_error, "the original mint error must survive"
     else:
         assert result.error is fault, "the original memory binding exit fault must survive"
