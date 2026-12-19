@@ -197,8 +197,9 @@ async def _switch_agent(e2e: E2E) -> None:
         e2e.deps.anthropic, e2e.sessionmaker, tenant_id=e2e.tenant_id, agent_name=WRITER
     )
     preview = await service.preview(agent, "selfhosted", model=MODEL)
-    # As on OpenAI: its tools, connectors and memory come along; Anthropic's sandbox does not.
-    assert preview.allowed and preview.declared_drops == ("sandbox",), preview
+    # As on OpenAI: its tools, connectors and memory come along. Its plain Anthropic
+    # environment has no package, network rule or file to lose.
+    assert preview.allowed and preview.declared_drops == (), preview
     await service.set_backend(agent, "selfhosted", preview.setting_revision, actor, model=MODEL)
 
 
