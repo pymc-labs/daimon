@@ -960,6 +960,26 @@ async def test_cancel_before_first_model_request_preserves_session():
         assert len(await driver.usage.reconcile(SCOPE, session.ref)) == 1
 
 
+async def test_a_turn_lost_before_its_first_model_call_reads_as_lost_files():
+    """Before any model call nothing is billed, and the turn still fails for its lost
+    files, as one lost after a billed call does, never as a stopped one."""
+    fake = Harness("pre_model")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fake.handle)) as client:
+        driver, session = await setup(client, fake)
+        turn = await driver.events.send(SCOPE, session.ref, [MESSAGE], key="send")
+        error = {"kind": "sandbox_lost", "message": "restarted"}
+        fake.emit("error", {**error, "retryable": False})
+        fake.emit("turn_ended", {"outcome": "interrupted", "reason": "restart", "error": error})
+        events, _ = await driver.events.replay(SCOPE, session.ref)
+        end = next(e for e in events if e.type == "session.turn_ended")
+        assert (end.turn_id, end.payload["outcome"], end.payload["native_reason"]) == (
+            turn.turn_id,
+            "errored",
+            "sandbox_lost",
+        )
+        assert await driver.usage.reconcile(SCOPE, session.ref) == ()
+
+
 @pytest.mark.parametrize("foundry", [False, True])
 async def test_refreshing_harness_token_and_per_call_mcp_credentials(foundry):
     requests = []
