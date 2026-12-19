@@ -5,7 +5,7 @@ from uuid import UUID
 import pytest
 from anthropic.types.beta import BetaManagedAgentsMCPServerURLDefinition
 from daimon.core.access_policy import AgentRule, ChannelRule, TenantAccessPolicy
-from daimon.core.authz import AgentRef
+from daimon.core.authz import AgentRef, Place, Subject
 from daimon.core.defaults.metadata import (
     MA_METADATA_KEY_AGENT_CHAT,
     MA_METADATA_KEY_CHANNEL,
@@ -52,7 +52,7 @@ from pydantic import ValidationError
 
 from .test_door_selection import ACCOUNT, NOW, TENANT, _second_receiver, _settings
 from .test_mux_vault_call_sites import script
-from .test_signed_evidence import ASKER, GENERAL, GUILD, THREAD, CertifiedRoom
+from .test_signed_evidence import ASKER, GENERAL, GUILD, TEAM, THREAD, CertifiedRoom
 from .test_signed_evidence import certified_room as certified_room
 from .test_signed_evidence import sessions as sessions
 
@@ -861,13 +861,47 @@ async def confirmed_room(certified_room: CertifiedRoom):
     return candidate, confirmed
 
 
-def test_current_permission_requires_one_matching_unheld_asker(confirmed_room):
+def test_current_permission_requires_one_matching_unheld_asker(confirmed_room, monkeypatch):
+    from daimon.core import door_comparison
     from daimon.core.door_comparison import require_current_permission
+    from daimon.core.turn.admission import require_public_discord_permission
+
+    subjects: list[Subject] = []
+
+    def observe_permission(
+        policy: TenantAccessPolicy, *, subject: Subject, agent: AgentRef, place: Place
+    ) -> None:
+        subjects.append(subject)
+        require_public_discord_permission(policy, subject=subject, agent=agent, place=place)
+
+    monkeypatch.setattr(door_comparison, "require_public_discord_permission", observe_permission)
 
     candidate, evidence = confirmed_room
     origin = _origin(tenant=evidence.tenant_id, parent=GENERAL, thread=THREAD)
     saved = ma_agent(name="reader", tenant_id=evidence.tenant_id, id=_AGENT_ID)
     assert require_current_permission(origin, evidence, saved) is None
+    (subject,) = subjects
+
+    matching_policy = evidence.policy.model_copy(
+        update={"agent_rules": {"reader": AgentRule(invoker_role_ids=(TEAM,))}}
+    )
+    assert (
+        require_current_permission(origin, replace(evidence, policy=matching_policy), saved) is None
+    ), "verified membership and the matching role should permit the read"
+    missing_role_policy = evidence.policy.model_copy(
+        update={"agent_rules": {"reader": AgentRule(invoker_role_ids=("740000000000000001",))}}
+    )
+    with pytest.raises(AdmissionDenied) as error:
+        require_current_permission(origin, replace(evidence, policy=missing_role_policy), saved)
+    assert error.value.reason == "invoker_not_allowed", (
+        "a missing required role should refuse the read"
+    )
+
+    assert subject.verified_membership is True, "the comparison has verified room evidence"
+    assert subject.membership_fresh is False, "stored room evidence has no fresh membership lookup"
+    assert subject.platform_user_id == ASKER, "permission should be checked for the asker"
+    assert subject.role_ids == (TEAM,), "permission should use the viewer's exact roles"
+
     asker = next(v for v in evidence.viewers if v.discord_id == ASKER)
     mismatches = [
         (origin.model_copy(update={field: value}), evidence, saved)

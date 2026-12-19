@@ -195,8 +195,8 @@ async def test_public_permission_matches_ordinary_discord_admission(
         platform_user_id=USER,
         role_ids=roles,
         verified_membership=True,
-        membership_fresh=True,
     )
+    assert subject.membership_fresh is False, "the comparison uses stored membership"
     agent = AgentRef.of("daimon")
     place = build_turn_place(channel_id=ROOM, thread_id=THREAD)
     if reason is None:

@@ -424,7 +424,6 @@ def require_current_permission(
         platform_user_id=evidence.asker_id,
         role_ids=viewer.role_ids,
         verified_membership=True,
-        membership_fresh=True,
         client=False,
     )
     place = build_turn_place(
