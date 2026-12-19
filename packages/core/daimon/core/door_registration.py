@@ -35,11 +35,20 @@ class DoorRegistration:
 
 
 def registration_digest(door: DoorServer) -> str:
-    """Identify the registration independently of unordered set order."""
+    """Bind read authority while preserving the original default registration."""
     fields = door.model_dump(mode="json")
     for key in ("agents", "workspaces"):
         fields[key] = sorted(fields[key])
-    fields["door"]["cannot_undo"] = sorted(door.door.cannot_undo)
+    declared = fields["door"]
+    declared["cannot_undo"] = sorted(door.door.cannot_undo)
+
+    # Erasure is separate from reads. The two read permissions enter
+    # only when enabled, so old declarations keep their exact bytes.
+    del declared["erasure"]
+    for key in ("personal_claims", "private_answers"):
+        if declared[key] is False:
+            del declared[key]
+
     return digest(json.dumps(fields, sort_keys=True, separators=(",", ":")))
 
 

@@ -101,10 +101,21 @@ sandbox.
    `Authorization: Bearer <EdDSA JWT>` valid for two minutes.
 
 A `door` entry reserves a receiver's exact connection name without enabling its
-tools. Its `tools` list declares names and intended kinds. Registered doors are
-excluded from ordinary server listings and their relay route returns an empty
-503 response. The public settings dump omits doors, so do not use that dump as
-a backup of a mixed deployment configuration.
+tools. Its `tools` list declares names and intended kinds.
+
+Inside `door`, `erasure` declares whether the receiver accepts account deletion
+requests. `personal_claims` declares whether people may use their own coding
+tools to read from it. `private_answers` declares whether the receiver may
+compare a shared answer with what the asker can read privately.
+
+Each field accepts only `true` or `false`. All three default to `false`.
+Declaring them alone enables no requests. Changing either read permission
+changes the registration used to check receiver credentials. Changing only
+`erasure` leaves those credentials unchanged.
+
+Registered doors are excluded from ordinary server listings and their relay
+route returns an empty 503 response. The public settings dump omits doors, so
+do not use that dump as a backup of a mixed deployment configuration.
 
 Ordinary JSON decoding keeps the last duplicate member and validation sees only the effective input.
 
