@@ -1,0 +1,613 @@
+"""Select declared receiver reads for a personal session."""
+
+from __future__ import annotations
+
+import datetime as dt
+import uuid
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import TypeGuard, cast
+
+from anthropic import AsyncAnthropic
+from anthropic.types.beta import (
+    BetaManagedAgentsAgent,
+    BetaManagedAgentsCustomTool,
+    BetaManagedAgentsMCPServerURLDefinition,
+    BetaManagedAgentsMCPToolset,
+)
+from anthropic.types.beta.vaults.beta_managed_agents_credential import BetaManagedAgentsCredential
+from daimon.core import spaces
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
+from daimon.core.call_place import CallPlace
+from daimon.core.config import DoorServer, Settings
+from daimon.core.door_registration import DoorRegistration, eligible_door_registrations
+from daimon.core.ma_identity import derive_agent_uuid
+from daimon.core.ma_metadata_keys import MA_METADATA_KEY_TENANT
+from daimon.core.mcp_identity import identity_relay_urls
+from daimon.core.mcp_server_url import same_receiver_endpoint
+from daimon.core.mcp_vault import lock_agent_vault
+from daimon.core.mux_compat import list_credentials, retrieve_agent
+from daimon.core.place_decision import Operation, Placed, decide_operation, rule_for
+from daimon.core.session_snapshot import MaTool
+from daimon.core.stores import agent_mcp_credentials, connector_tokens, mcp_oauth_flows
+from daimon.core.stores.accounts import get_account_with_tenant
+from daimon.core.tool_safety import ToolSafetyPolicy, operator_denied_key
+from mux.contracts.ids import Scope
+from pydantic import BaseModel, TypeAdapter
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+_SERVER: TypeAdapter[BetaManagedAgentsMCPServerURLDefinition] = TypeAdapter(
+    BetaManagedAgentsMCPServerURLDefinition
+)
+_TOOL: TypeAdapter[MaTool] = TypeAdapter(MaTool)
+
+
+@dataclass(frozen=True, slots=True)
+class DoorRequest:
+    settings: Settings = field(repr=False)
+    candidates: tuple[DoorRegistration, ...]
+    caller: CallPlace
+
+
+@dataclass(frozen=True, slots=True)
+class DoorChoice:
+    registration: DoorRegistration
+    reads: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DoorConnections:
+    names: frozenset[str]
+    urls: frozenset[str]
+
+
+def door_declaration(settings: Settings, registration: DoorRegistration) -> DoorServer | None:
+    if registration not in eligible_door_registrations(settings):
+        return None
+    return next(
+        (door for door in settings.mcp_identity.doors if door.name == registration.name), None
+    )
+
+
+def checked_door_arrays(
+    *, servers: object, tools: object
+) -> tuple[tuple[BetaManagedAgentsMCPServerURLDefinition, ...], tuple[MaTool, ...]]:
+    try:
+        if type(servers) not in (list, tuple) or type(tools) not in (list, tuple):
+            raise ValueError
+        checked_servers: list[BetaManagedAgentsMCPServerURLDefinition] = []
+        for entry in cast("Sequence[object]", servers):
+            raw = _plain(entry)
+            if not isinstance(raw, dict) or raw.keys() != {"type", "name", "url"}:
+                raise ValueError
+            server = _SERVER.validate_python(raw, strict=True)
+            if not _nonblank(server.name) or not _endpoint(server.url):
+                raise ValueError
+            checked_servers.append(server)
+
+        checked_tools: list[MaTool] = []
+        for entry in cast("Sequence[object]", tools):
+            raw = _plain(entry)
+            if not isinstance(raw, dict):
+                raise ValueError
+            fields = cast("dict[str, object]", raw)
+            if fields.get("type") not in (
+                "agent_toolset_20260401",
+                "mcp_toolset",
+                "custom",
+            ):
+                raise ValueError
+            tool = _TOOL.validate_python(fields, strict=True)
+            if isinstance(tool, BetaManagedAgentsMCPToolset):
+                names = [config.name for config in tool.configs]
+                if (
+                    not _nonblank(tool.mcp_server_name)
+                    or any(not _nonblank(name) for name in names)
+                    or len(set(names)) != len(names)
+                ):
+                    raise ValueError
+            elif isinstance(tool, BetaManagedAgentsCustomTool) and not _nonblank(tool.name):
+                raise ValueError
+            checked_tools.append(tool)
+        return tuple(checked_servers), tuple(checked_tools)
+    except (AttributeError, RecursionError, TypeError, ValueError):
+        raise ValueError("invalid receiver array evidence") from None
+
+
+def door_pair(
+    choice: DoorChoice,
+) -> tuple[BetaManagedAgentsMCPServerURLDefinition, BetaManagedAgentsMCPToolset]:
+    name = choice.registration.name
+    return (
+        BetaManagedAgentsMCPServerURLDefinition.model_validate(
+            {"type": "url", "name": name, "url": choice.registration.local_url}
+        ),
+        BetaManagedAgentsMCPToolset.model_validate(
+            {
+                "type": "mcp_toolset",
+                "mcp_server_name": name,
+                "default_config": {"enabled": False, "permission_policy": {"type": "always_ask"}},
+                "configs": [
+                    {"name": read, "enabled": True, "permission_policy": {"type": "always_ask"}}
+                    for read in choice.reads
+                ],
+            }
+        ),
+    )
+
+
+def door_pair_present(
+    choice: DoorChoice,
+    *,
+    servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
+    tools: Sequence[MaTool],
+    tool_name: str,
+) -> bool:
+    try:
+        checked_servers, checked_tools = checked_door_arrays(servers=servers, tools=tools)
+    except ValueError:
+        return False
+
+    name = choice.registration.name
+    matching_servers = [server for server in checked_servers if server.name == name]
+    matching_toolsets = [
+        tool
+        for tool in checked_tools
+        if isinstance(tool, BetaManagedAgentsMCPToolset) and tool.mcp_server_name == name
+    ]
+    if len(matching_servers) != 1 or len(matching_toolsets) != 1:
+        return False
+    (server,) = matching_servers
+    (toolset,) = matching_toolsets
+    selected = {config.name for config in toolset.configs}
+    if tool_name not in selected or not selected.issubset(choice.reads):
+        return False
+
+    expected_server, expected_toolset = door_pair(
+        DoorChoice(choice.registration, tuple(read for read in choice.reads if read in selected))
+    )
+    return (
+        server == expected_server
+        and toolset == expected_toolset
+        and _plain(server) == _plain(expected_server)
+        and _plain(toolset) == _plain(expected_toolset)
+    )
+
+
+async def door_connections(
+    session: AsyncSession, *, tenant_id: uuid.UUID, agent_id: uuid.UUID, account_id: uuid.UUID
+) -> DoorConnections:
+    revisions = await agent_mcp_credentials.list_credential_revisions(
+        session, tenant_id=tenant_id, agent_id=agent_id
+    )
+    sign_ins = await mcp_oauth_flows.list_account_sign_ins(
+        session, tenant_id=tenant_id, account_id=account_id
+    )
+    connector_urls = await connector_tokens.list_mount_token_urls(
+        session, tenant_id=tenant_id, agent_id=agent_id, account_id=account_id
+    )
+    applicable = [entry for entry in sign_ins if entry.agent_id == agent_id]
+    return DoorConnections(
+        frozenset(entry.server_name for entry in applicable),
+        connector_urls.union(
+            (url for _, url, _ in revisions), (entry.mcp_server_url for entry in applicable)
+        ),
+    )
+
+
+def door_conflicts(
+    registration: DoorRegistration,
+    *,
+    saved: BetaManagedAgentsAgent,
+    servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
+    tools: Sequence[MaTool],
+    connections: DoorConnections,
+    hidden: frozenset[str] = frozenset(),
+    vault_urls: Collection[str] = (),
+) -> bool:
+    try:
+        saved_servers, saved_tools = _agent_arrays(saved)
+        effective_servers, effective_tools = checked_door_arrays(servers=servers, tools=tools)
+    except ValueError:
+        return True
+
+    ordinary_servers = (*saved_servers, *effective_servers)
+    names = set(connections.names | hidden)
+    names.update(server.name for server in ordinary_servers)
+    names.update(
+        tool.mcp_server_name
+        for tool in (*saved_tools, *effective_tools)
+        if isinstance(tool, BetaManagedAgentsMCPToolset)
+    )
+    if registration.name in names:
+        return True
+    urls = connections.urls.union(vault_urls, (server.url for server in ordinary_servers))
+    return any(
+        same_receiver_endpoint(address, url) is not False
+        for address in (registration.local_url, registration.upstream_url)
+        for url in urls
+    )
+
+
+async def placed_doors(
+    sessions: async_sessionmaker[AsyncSession],
+    request: DoorRequest,
+    *,
+    agent: BetaManagedAgentsAgent,
+    policy: ToolSafetyPolicy,
+    clock: Callable[[], dt.datetime],
+) -> tuple[DoorChoice, ...]:
+    if not request.candidates:
+        return ()
+    eligible = eligible_door_registrations(request.settings)
+    declarations = {door.name: door for door in request.settings.mcp_identity.doors}
+    requested = [
+        (registration, declaration)
+        for registration in eligible
+        if registration in request.candidates
+        and (declaration := declarations[registration.name]).channel_scoped is False
+        and any(kind == "read" for _, kind in declaration.door.tools)
+    ]
+    public_url = request.settings.mcp.public_url
+    if not requested or public_url is None or not _personal_caller(request.caller):
+        return ()
+    if (
+        not {"id", "name", "version"} <= agent.model_fields_set
+        or not _nonblank(agent.id)
+        or agent.id.startswith(DAIMON_ID_PREFIXES)
+        or not _nonblank(agent.name)
+        or type(agent.version) is not int
+    ):
+        return ()
+    try:
+        servers, _ = _agent_arrays(agent)
+    except ValueError:
+        return ()
+    if identity_relay_urls((server.url for server in servers), public_url=str(public_url)):
+        return ()
+
+    choices: list[DoorChoice] = []
+    for registration, declaration in requested:
+        if agent.name not in declaration.agents:
+            continue
+        name = registration.name
+        decision = await decide_operation(
+            sessions,
+            request.caller,
+            Operation(agent.id, name, registration.local_url, listing=True),
+            clock=clock,
+        )
+        if (
+            not isinstance(decision, Placed)
+            or decision.classification != "space"
+            or decision.standing != "member"
+            or decision.all_readers_internal is not True
+            or len(decision.spaces) != 1
+        ):
+            continue
+        (space,) = decision.spaces
+        if space.name == spaces.WORKSPACE or name not in space.servers:
+            continue
+        reads = tuple(
+            tool
+            for tool, kind in declaration.door.tools
+            if kind == "read" and _read_permitted(decision, policy, name, tool)
+        )
+        if reads:
+            choices.append(DoorChoice(registration, reads))
+    return tuple(choices)
+
+
+def _nonblank(value: object) -> TypeGuard[str]:
+    return type(value) is str and bool(value) and value == value.strip()
+
+
+def _endpoint(value: object) -> bool:
+    return _nonblank(value) and same_receiver_endpoint(value, value) is True
+
+
+def _plain(value: object) -> object:
+    if isinstance(value, BaseModel):
+        fields: dict[str, object] = {
+            name: getattr(value, name)
+            for name in value.model_fields_set & type(value).model_fields.keys()
+        }
+        fields.update(value.model_extra or {})
+        return _plain(fields)
+    if isinstance(value, Mapping):
+        plain: dict[str, object] = {}
+        for key, child in cast("Mapping[object, object]", value).items():
+            if type(key) is not str:
+                raise ValueError
+            plain[key] = _plain(child)
+        return plain
+    if type(value) is list:
+        return [_plain(item) for item in cast("list[object]", value)]
+    if value is None or type(value) in (str, bool, int, float):
+        return value
+    raise ValueError
+
+
+def _agent_arrays(
+    agent: BetaManagedAgentsAgent,
+) -> tuple[tuple[BetaManagedAgentsMCPServerURLDefinition, ...], tuple[MaTool, ...]]:
+    if (
+        not {"mcp_servers", "tools"} <= agent.model_fields_set
+        or type(agent.mcp_servers) is not list
+        or type(agent.tools) is not list
+    ):
+        raise ValueError("invalid receiver array evidence")
+    return checked_door_arrays(servers=agent.mcp_servers, tools=agent.tools)
+
+
+def _personal_caller(caller: CallPlace) -> bool:
+    return (
+        caller.entry == "turn"
+        and caller.platform == "discord"
+        and caller.kind == "channel"
+        and isinstance(caller.person, uuid.UUID)
+        and _nonblank(caller.asker_user_id)
+        and _nonblank(caller.room_id)
+        and _nonblank(caller.thread_id)
+        and caller.room_id != caller.thread_id
+        and caller.public_thread is True
+        and caller.attended is True
+        and caller.routine_id is None
+        and caller.reach is False
+        and caller.held in (None, caller.room_id)
+    )
+
+
+def _read_permitted(decision: Placed, policy: ToolSafetyPolicy, server: str, tool: str) -> bool:
+    key = f"{server}/{tool}"
+    if (
+        operator_denied_key(policy, server_name=server, tool_name=tool) is not None
+        or policy.effects.get(key, policy.effects.get(server)) == "write"
+    ):
+        return False
+    return all(
+        restriction is None or restriction.rule not in ("ask", "deny")
+        for restriction in (rule_for(decision, key), rule_for(decision, f"{server}/*"))
+    )
+
+
+def _saved_agent_matches(
+    saved: BetaManagedAgentsAgent, *, agent: BetaManagedAgentsAgent, tenant_id: uuid.UUID
+) -> bool:
+    if not {"id", "name", "version", "metadata", "tools", "mcp_servers"} <= saved.model_fields_set:
+        return False
+    metadata = cast("Mapping[object, object]", saved.metadata)
+    return (
+        _nonblank(saved.id)
+        and not saved.id.startswith(DAIMON_ID_PREFIXES)
+        and saved.id == agent.id
+        and _nonblank(saved.name)
+        and saved.name == agent.name
+        and type(saved.version) is int
+        and saved.version == agent.version
+        and saved.archived_at is None
+        and isinstance(cast("object", metadata), Mapping)
+        and all(type(key) is str and type(value) is str for key, value in metadata.items())
+        and metadata.get(MA_METADATA_KEY_TENANT) == str(tenant_id)
+    )
+
+
+def _credential_endpoint(
+    credential: BetaManagedAgentsCredential, *, vault_id: str, seen: set[str]
+) -> str | None:
+    if (
+        not {"id", "vault_id", "auth"} <= credential.model_fields_set
+        or not _nonblank(credential.id)
+        or not _nonblank(credential.vault_id)
+        or credential.vault_id != vault_id
+        or credential.id in seen
+    ):
+        raise ValueError("invalid receiver credential evidence")
+    seen.add(credential.id)
+
+    auth = credential.auth
+    if (
+        not isinstance(cast("object", auth), BaseModel)
+        or "type" not in auth.model_fields_set
+        or type(auth.type) is not str
+    ):
+        raise ValueError("invalid receiver credential evidence")
+
+    top_level_url = "mcp_server_url" in credential.model_fields_set or "mcp_server_url" in (
+        credential.model_extra or {}
+    )
+    if auth.type == "environment_variable":
+        secret_name: object = getattr(auth, "secret_name", None)
+        if (
+            "secret_name" not in auth.model_fields_set
+            or type(secret_name) is not str
+            or not secret_name.strip()
+            or top_level_url
+            or "mcp_server_url" in auth.model_fields_set
+            or "mcp_server_url" in (auth.model_extra or {})
+        ):
+            raise ValueError("invalid receiver credential evidence")
+        return None
+
+    if (
+        auth.type not in ("static_bearer", "mcp_oauth")
+        or "mcp_server_url" not in auth.model_fields_set
+        or "secret_name" in auth.model_fields_set
+        or "secret_name" in (auth.model_extra or {})
+    ):
+        raise ValueError("invalid receiver credential evidence")
+    url = auth.mcp_server_url
+    if not _endpoint(url):
+        raise ValueError("invalid receiver credential evidence")
+    if top_level_url:
+        legacy_url: object = getattr(credential, "mcp_server_url", None)
+        if type(legacy_url) is not str or legacy_url != url:
+            raise ValueError("invalid receiver credential evidence")
+    return url
+
+
+async def _vault_endpoints(
+    client: AsyncAnthropic, *, scope: Scope, vault_ids: tuple[str, ...]
+) -> frozenset[str] | None:
+    urls: set[str] = set()
+    for vault_id in vault_ids:
+        seen: set[str] = set()
+        async for credential in list_credentials(
+            client, vault_id, scope=scope, require_complete=True
+        ):
+            try:
+                url = _credential_endpoint(credential, vault_id=vault_id, seen=seen)
+            except ValueError:
+                return None
+            if url is not None:
+                urls.add(url)
+    return frozenset(urls)
+
+
+async def select_door_mount(
+    session: AsyncSession,
+    client: AsyncAnthropic,
+    *,
+    request: DoorRequest,
+    choices: tuple[DoorChoice, ...],
+    agent: BetaManagedAgentsAgent,
+    agent_id: uuid.UUID,
+    scope: Scope,
+    servers: Sequence[BetaManagedAgentsMCPServerURLDefinition],
+    tools: Sequence[MaTool],
+    hidden: frozenset[str],
+    vault_ids: tuple[str, ...],
+) -> tuple[DoorChoice, ...]:
+    """Select placed reads while the caller holds the agent writer transaction."""
+    if not choices or not request.candidates:
+        return ()
+
+    public_url = request.settings.mcp.public_url
+    caller = request.caller
+    tenant_id, account_id = caller.tenant_id, caller.person
+    if (
+        public_url is None
+        or not _personal_caller(caller)
+        or type(tenant_id) is not uuid.UUID
+        or type(account_id) is not uuid.UUID
+        or type(agent_id) is not uuid.UUID
+        or scope.is_platform
+        or scope.is_legacy_host_authorized
+        or type(scope.tenant_id) is not str
+        or scope.tenant_id != str(tenant_id)
+        or type(scope.account_id) is not str
+        or scope.account_id != str(account_id)
+    ):
+        return ()
+    if (
+        not {"id", "name", "version", "tools", "mcp_servers"} <= agent.model_fields_set
+        or not _nonblank(agent.id)
+        or agent.id.startswith(DAIMON_ID_PREFIXES)
+        or not _nonblank(agent.name)
+        or type(agent.version) is not int
+        or agent_id != derive_agent_uuid(tenant_id=tenant_id, ma_agent_id=agent.id)
+    ):
+        return ()
+    if (
+        type(vault_ids) is not tuple
+        or not 1 <= len(vault_ids) <= 3
+        or any(not _nonblank(vault_id) for vault_id in vault_ids)
+        or len(set(vault_ids)) != len(vault_ids)
+    ):
+        return ()
+
+    try:
+        admitted_servers, admitted_tools = _agent_arrays(agent)
+        effective_servers, effective_tools = checked_door_arrays(servers=servers, tools=tools)
+    except ValueError:
+        return ()
+    if identity_relay_urls(
+        (server.url for server in (*admitted_servers, *effective_servers)),
+        public_url=str(public_url),
+    ):
+        return ()
+
+    eligible = eligible_door_registrations(request.settings)
+    declarations = {door.name: door for door in request.settings.mcp_identity.doors}
+    selected: dict[str, DoorChoice] = {}
+    for registration in eligible:
+        declaration = declarations[registration.name]
+        if (
+            registration not in request.candidates
+            or declaration.channel_scoped is not False
+            or agent.name not in declaration.agents
+        ):
+            continue
+        reads = tuple(tool for tool, kind in declaration.door.tools if kind == "read")
+        for choice in choices:
+            if (
+                choice.registration != registration
+                or not choice.reads
+                or choice.reads != tuple(tool for tool in reads if tool in choice.reads)
+            ):
+                continue
+            if selected.setdefault(registration.name, choice) != choice:
+                return ()
+    if not selected:
+        return ()
+
+    saved = await retrieve_agent(client, agent.id, scope=scope, records=None)
+    if not _saved_agent_matches(saved, agent=agent, tenant_id=tenant_id):
+        return ()
+    try:
+        saved_servers, _ = _agent_arrays(saved)
+    except ValueError:
+        return ()
+    if identity_relay_urls((server.url for server in saved_servers), public_url=str(public_url)):
+        return ()
+
+    await lock_agent_vault(session, account_id=account_id, agent_id=agent_id)
+    identity = await get_account_with_tenant(session, account_id=account_id)
+    if (
+        identity is None
+        or identity.account_id != account_id
+        or identity.tenant_id != tenant_id
+        or identity.platform != caller.platform
+        or identity.platform_user_id != caller.asker_user_id
+        or identity.foreign_home_id is not None
+        or not _nonblank(identity.external_id)
+    ):
+        return ()
+    workspace = frozenset({f"{identity.platform}:{identity.external_id}"})
+    applicable = tuple(
+        choice for name, choice in selected.items() if declarations[name].workspaces == workspace
+    )
+    if not applicable:
+        return ()
+
+    connections = await door_connections(
+        session, tenant_id=tenant_id, agent_id=agent_id, account_id=account_id
+    )
+    connections = DoorConnections(
+        connections.names.union(
+            (server.name for server in admitted_servers),
+            (
+                tool.mcp_server_name
+                for tool in admitted_tools
+                if isinstance(tool, BetaManagedAgentsMCPToolset)
+            ),
+        ),
+        connections.urls.union(server.url for server in admitted_servers),
+    )
+    vault_urls = await _vault_endpoints(client, scope=scope, vault_ids=vault_ids)
+    if vault_urls is None:
+        return ()
+
+    return tuple(
+        choice
+        for choice in applicable
+        if not door_conflicts(
+            choice.registration,
+            saved=saved,
+            servers=effective_servers,
+            tools=effective_tools,
+            connections=connections,
+            hidden=hidden,
+            vault_urls=vault_urls,
+        )
+    )
