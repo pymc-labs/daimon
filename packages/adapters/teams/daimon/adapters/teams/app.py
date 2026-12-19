@@ -107,7 +107,7 @@ from daimon.adapters.teams.thread_reader import ThreadReader
 from daimon.adapters.teams.tool_confirmation import TeamsConfirmationCards
 from daimon.adapters.teams.turn_hooks import turn_hooks
 from daimon.core.agent_identity import identity_enabled_for, is_builtin_agent
-from daimon.core.anthropic_guard import AnthropicDisabled, guard_selfhosted_channel
+from daimon.core.anthropic_guard import guard_selfhosted_channel
 from daimon.core.authz import Action, authorize, build_subject, build_turn_place
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget_notice import run_budget_alert_poller
@@ -227,7 +227,7 @@ from microsoft_teams.api import (
 )
 from microsoft_teams.apps import ActivityContext
 from microsoft_teams.cards import ExecuteAction
-from mux.errors import ScopeViolation
+from mux.errors import ProviderError, ScopeViolation
 from sqlalchemy.exc import SQLAlchemyError
 
 log = structlog.get_logger()
@@ -1994,7 +1994,9 @@ class TeamsApp:
         if isinstance(error, SessionBusyError):
             return render_current_work_must_finish(name, handoff=True), ()
         owner = "the previous agent"
-        with contextlib.suppress(anthropic.APIStatusError, ScopeViolation, AnthropicDisabled):
+        with contextlib.suppress(
+            anthropic.APIStatusError, ScopeViolation, ProviderError, DaimonError
+        ):
             owner = (
                 await retrieve_agent(
                     self.runtime.anthropic,

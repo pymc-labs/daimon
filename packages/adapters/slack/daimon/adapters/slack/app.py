@@ -264,7 +264,7 @@ from daimon.core.agent_identity import (
     is_builtin_agent,
     resolve_agent_identity,
 )
-from daimon.core.anthropic_guard import AnthropicDisabled, guard_selfhosted_channel
+from daimon.core.anthropic_guard import guard_selfhosted_channel
 from daimon.core.channel_backend import backend_refusal_causes
 from daimon.core.channel_budget_notice import run_budget_alert_poller
 from daimon.core.channel_listing import run_channel_listing
@@ -369,7 +369,7 @@ from daimon.core.turn_origin import (
 )
 from daimon.core.turn_queue import TurnQueue
 from daimon.core.workflows import answers, chat_cards
-from mux.errors import ScopeViolation
+from mux.errors import ProviderError, ScopeViolation
 from slack_sdk.errors import SlackApiError
 from slack_sdk.socket_mode.async_client import AsyncBaseSocketModeClient
 from slack_sdk.socket_mode.request import SocketModeRequest
@@ -2973,7 +2973,7 @@ class SlackApp:
                         records=self.runtime.sessionmaker,
                     )
                     owner_name = owner_agent.name
-                except (anthropic.APIStatusError, ScopeViolation, AnthropicDisabled):
+                except (anthropic.APIStatusError, ScopeViolation, ProviderError, DaimonError):
                     pass
                 explanation = render_responder_changed_without_handoff(
                     new_responder=admission.agent.name,
