@@ -6187,6 +6187,20 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
                                 outcome = await task
                             release_lease.set()
                         outcome = await task
+                        if kind in ("stop-and-final-clear-fail", "stop-and-release-pending"):
+                            await asyncio.gather(*tuple(persistence_module._PENDING_FINALIZERS))
+                            async with committing_sessionmaker() as db:
+                                active = await db.scalar(select(ThreadLease.active))
+                            assert active is None
+                            assert (
+                                await committed_read_stamp(
+                                    committing_sessionmaker,
+                                    origin_id=origin.id,
+                                    grant=live_grant,
+                                    lease=lease,
+                                )
+                                is None
+                            ), "a released acquisition cannot confirm a surviving stamp"
                         if kind == "refusal-late-return":
                             allow_refusal.set()
                             await asyncio.gather(
@@ -6325,6 +6339,8 @@ async def test_prepared_turn_binds_only_its_recorded_session_origin_grant(
         ) == ((grant, released.lease_holder, 1, 7) if failed_clear else (None, None, None, 7))
         if failed_clear:
             assert released.lease_holder is not None
+    if kind in ("stop-and-final-clear-fail", "stop-and-release-pending"):
+        assert await read_origin() is None, "leaving the origin context deletes its row"
     if controlled_binding or evidence_failure or no_grant:
         async with committing_sessionmaker() as db:
             mapping = await get_thread_session_by_id(db, id=row.id)
