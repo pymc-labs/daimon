@@ -1388,6 +1388,17 @@ def helper_thread_key(thread_id: str, helper_agent_id: str) -> str:
     return f"{thread_id}~helper~{helper_agent_id}"
 
 
+@dataclass(frozen=True)
+class ReadStamp:
+    origin_id: uuid.UUID
+    message_id: str
+    author_id: str
+    principal_id: uuid.UUID
+    grant: str
+    holder: str
+    fence: int
+
+
 class TurnOriginRow(BaseModel):
     model_config = ConfigDict(from_attributes=True, frozen=True)
 

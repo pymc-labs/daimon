@@ -50,6 +50,7 @@ from daimon.testing.factories import make_tenant
 from daimon.testing.ma import resolved_agent_env_router
 from daimon.testing.ma_models import ma_agent, ma_environment
 from mux.testing.drivers.anthropic.ma import build_fake_anthropic
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .harness import register_conversations_info
@@ -413,6 +414,17 @@ async def _run_continuation_and_capture_controls(
                 )
             assert origin is not None
             assert origin.attended is kwargs["attended"]
+            async with db_session_factory() as evidence_db:
+                assert (
+                    await evidence_db.scalar(
+                        text(
+                            "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                            "FROM turn_origins WHERE id = :id"
+                        ),
+                        {"id": origin.id},
+                    )
+                    is True
+                )
             assert (
                 origin.direct_mention_message_id,
                 origin.lease_holder,

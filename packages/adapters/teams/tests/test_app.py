@@ -54,6 +54,7 @@ from daimon.core.turn.slots import holding, wait_for_slot
 from daimon.core.turn.state import TextBlock, TurnState
 from daimon.core.turn.termination import TerminationReason
 from microsoft_teams.api import AdaptiveCardActionCardResponse, MessageActivity
+from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
@@ -1299,6 +1300,17 @@ async def test_a_turn_reads_its_role_once_for_admission_and_its_origin(
     @asynccontextmanager
     async def recording_origin(*args: Any, **kwargs: Any):
         async with real_origin(*args, **kwargs) as row:
+            async with db_session_factory() as evidence_db:
+                assert (
+                    await evidence_db.scalar(
+                        text(
+                            "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                            "FROM turn_origins WHERE id = :id"
+                        ),
+                        {"id": row.id},
+                    )
+                    is True
+                )
             origins.append(
                 (
                     row.role,

@@ -1846,6 +1846,17 @@ async def test_routine_origin_cannot_promote_handoffs_to_attended(harness: Harne
             )
         assert origin is not None
         observed.append((origin.attended, origin.direct_mention_message_id, origin.lease_holder))
+        async with harness.factory() as evidence_db:
+            assert (
+                await evidence_db.scalar(
+                    text(
+                        "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                        "FROM turn_origins WHERE id = :id"
+                    ),
+                    {"id": origin.id},
+                )
+                is True
+            )
         async for chunk in answer("unattended parent")(upstream, sid):
             yield chunk
 

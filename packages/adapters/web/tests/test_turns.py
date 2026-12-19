@@ -46,6 +46,7 @@ from daimon.testing.factories import make_platform_principal
 from daimon.testing.turn_router import AGENT_ID, AGENT_TEXT, ENV_ID, build_turn_router
 from mux.testing.drivers.anthropic.ma import MARouter, sse_response
 from mux.testing.drivers.anthropic.ma_models import DEFAULT_AGENT_NAME, ma_model_usage, ma_session
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .chat_support import (
@@ -298,6 +299,17 @@ async def test_a_web_turns_tool_calls_spend_against_its_place_and_agent(
             origin.lease_holder,
             origin.door_release_revision,
         ) == (None, None, None), "a web message supplies no Discord gateway evidence"
+        async with db_session_factory() as evidence_db:
+            assert (
+                await evidence_db.scalar(
+                    text(
+                        "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                        "FROM turn_origins WHERE id = :id"
+                    ),
+                    {"id": origin.id},
+                )
+                is True
+            )
         return await origin_spend(db_session_factory, auth, str(origin.id))
 
     def stream(_request: Any, _match: Any) -> httpx.Response:

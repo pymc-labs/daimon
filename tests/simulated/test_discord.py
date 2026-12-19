@@ -46,7 +46,7 @@ from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.mux_state import PostgresStateStore
 from daimon.core.stores.routines import create_routine
 from daimon.core.stores.tenants import set_turn_cap
-from daimon.core.stores.turn_origins import get_live_origin
+from daimon.core.stores.turn_origins import get_live_origin, read_stamp_in
 from daimon.core.turn import run as turn_run
 from daimon.core.turn.admission import Admission
 from daimon.core.turn.deps import TurnDeps
@@ -106,6 +106,7 @@ SEARCH = Tool("discord_search_messages", {"query": "launch notes"}, server="daim
         "raw-edit-before-handler",
         "raw-edit-during-lease-wait",
         "unchanged-through-prune",
+        "author-changes-before-prune",
         "edit-registration-bound",
         "edit-registration-exit",
         "stop-pending-confirmation",
@@ -131,6 +132,9 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
         if entrance_group == "native-rebind":
             await _on(w, d, "openai")
         observed: list[tuple[TurnOriginRow, Lease | None]] = []
+        authors: dict[uuid.UUID, str | None] = {}
+        released: list[uuid.UUID] = []
+        bound_origins: dict[str, TurnOriginRow] = {}
         queries: list[str] = []
         confirmations: list[tuple[bool, bool]] = []
         preparation_edit = entrance_group in {
@@ -144,6 +148,7 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
             "raw-edit-during-prune",
             "cached-edit-during-prune",
             "unchanged-through-prune",
+            "author-changes-before-prune",
         }
         raw_before_handler = entrance_group == "raw-edit-before-handler"
         raw_during_lease = entrance_group == "raw-edit-during-lease-wait"
@@ -189,7 +194,42 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
             leases[slot.thread.thread_id] = lease
             return lease
 
+        async def original_evidence(db: AsyncSession, origin_id: uuid.UUID):
+            return (
+                await db.execute(
+                    text(
+                        "SELECT direct_mention_user_id, door_release_evidence FROM turn_origins WHERE id = :id"
+                    ),
+                    {"id": origin_id},
+                )
+            ).one()
+
+        release_acquisition = PostgresStateStore.release_lease
+
+        async def observe_release(store: PostgresStateStore, lease: Lease) -> None:
+            origin = bound_origins.pop(lease.turn_id, None)
+            if origin is not None:
+                async with sessions() as db:
+                    assert await original_evidence(db, origin.id) == (str(PERSON), None)
+                    current = await get_live_origin(
+                        db,
+                        origin_id=origin.id,
+                        tenant_id=origin.tenant_id,
+                        platform="discord",
+                        now=datetime.now(UTC),
+                    )
+                assert current is not None
+                assert (current.chat_session_id, current.lease_holder, current.lease_fence) == (
+                    None,
+                    None,
+                    None,
+                )
+                assert current.platform_message_id == origin.platform_message_id
+                released.append(origin.id)
+            await release_acquisition(store, lease)
+
         monkeypatch.setattr(PostgresStateStore, "acquire_lease", acquire_lease)
+        monkeypatch.setattr(PostgresStateStore, "release_lease", observe_release)
         provider = w.openai.handle if entrance_group == "native-rebind" else w.api.handle
         sending, release_send, capacity_wait = asyncio.Event(), asyncio.Event(), asyncio.Event()
         stopping = entrance_group == "stop-pending-confirmation"
@@ -202,6 +242,7 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                 message_id for message_id, _ in expected
             ], "these messages reached the provider"
             for (row, lease), (message_id, mention) in zip(observed, expected, strict=True):
+                assert authors[row.id] == (str(PERSON) if mention is not None else None)
                 fields = (
                     row.direct_mention_message_id,
                     row.lease_holder,
@@ -234,6 +275,40 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                 row = await read_running_origin(sessions, d.tenant_id, "discord")
                 lease = leases.get(row.thread_id)
                 observed.append((row, lease))
+                async with sessions() as db:
+                    author, release = await original_evidence(db, row.id)
+                    authors[row.id] = author
+                    assert release is None
+                    if row.lease_holder is not None:
+                        assert lease is not None and row.chat_session_id is not None
+                        expected_principal = await db.scalar(
+                            text(
+                                "SELECT id FROM platform_principals WHERE tenant_id = :tenant "
+                                "AND platform = 'discord' AND external_id = :author"
+                            ),
+                            {"tenant": row.tenant_id, "author": str(PERSON)},
+                        )
+                        stamp = await read_stamp_in(
+                            db, origin_id=row.id, grant=row.chat_session_id, lease=lease
+                        )
+                        assert stamp is not None
+                        assert stamp.principal_id == expected_principal
+                        assert (
+                            stamp.author_id == str(PERSON)
+                            and stamp.message_id == row.platform_message_id
+                        )
+                        bound_origins[lease.turn_id] = row
+                    elif raw_during_lease and row.platform_message_id == "5056":
+                        assert row.chat_session_id is not None and lease is not None
+                        assert (
+                            await read_stamp_in(
+                                db,
+                                origin_id=row.id,
+                                grant=row.chat_session_id,
+                                lease=lease,
+                            )
+                            is None
+                        )
                 if row.lease_holder is not None or (
                     row.platform_message_id == "5056" and raw_during_lease
                 ):
@@ -421,17 +496,19 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                         surface="chat",
                     )
 
-                async def assert_channel_schedules() -> None:
+                async def channel_schedules() -> tuple[ScheduleList, str]:
                     listed = await _schedules_impl(runtime, auth, action="list")
                     assert isinstance(listed, ScheduleList)
                     assert [(item.kind, item.id) for item in listed.items] == [
                         ("reminder", str(timer_id))
                     ], "only the reminder is visible with channel routines turned off"
                     assert any("turned off" in note for note in listed.notes)
-                    with pytest.raises(ToolError, match="turned off"):
+                    with pytest.raises(ToolError, match="turned off") as refusal:
                         await _schedules_impl(runtime, auth, action="list", kind="routine")
 
-                await assert_channel_schedules()
+                    return listed, str(refusal.value)
+
+                schedules_before_stop = await channel_schedules()
                 clicking_stop = True
                 monkeypatch.setattr(asyncio, "create_task", track_task)
                 monkeypatch.setattr(d, "settle", drain_click)
@@ -442,7 +519,7 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                     (revoke,) = revoke_tasks
                     await revoke
                     assert posted_events == ["user.message"]
-                    await assert_channel_schedules()
+                    assert await channel_schedules() == schedules_before_stop
                     async with sessions() as db:
                         revoked = await get_live_origin(
                             db,
@@ -450,6 +527,17 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                             tenant_id=origin.tenant_id,
                             platform="discord",
                             now=datetime.now(UTC),
+                        )
+                        assert await original_evidence(db, origin.id) == (str(PERSON), None)
+                        lease = leases[origin.thread_id]
+                        assert (
+                            await read_stamp_in(
+                                db,
+                                origin_id=origin.id,
+                                grant=origin.chat_session_id,
+                                lease=lease,
+                            )
+                            is None
                         )
                     assert revoked is not None, "the running origin survives the early revoke"
                     assert revoked.chat_session_id == origin.chat_session_id
@@ -462,6 +550,7 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                     release_interrupt.set()
                     await click
             assert posted_events == ["user.message", "user.interrupt"]
+            assert released == [origin.id]
             shown = d.http.surface(thread).surviving_messages()
             assert not any(
                 {"Approve", "Stop"}.intersection(post.component_labels) for post in shown
@@ -651,6 +740,18 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                         monkeypatch.setattr(preparation_gate, "hold", watch_edit_preparation)
                     if prune_edit:
                         monkeypatch.setattr(AsyncSession, "execute", hold_prune)
+                    if entrance_group == "author-changes-before-prune":
+                        admit_mention = discord_bot.is_direct_mention_admission
+
+                        def change_message_author(*args, **kwargs):
+                            admitted = admit_mention(*args, **kwargs)
+                            if admitted:
+                                original.author = SimpleNamespace(id=102, bot=False)
+                            return admitted
+
+                        monkeypatch.setattr(
+                            discord_bot, "is_direct_mention_admission", change_message_author
+                        )
                     if raw_during_lease:
                         block_next_acquisition = True
                         monkeypatch.setattr(
@@ -659,6 +760,7 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                     gateway.parse_message_create(deepcopy(payload))
                     turn = d.bot.tasks[-1]
                     original = registrations[5056]
+                    original_author = original.author
 
                     if raw_before_handler:
                         partial_raw_edit(original)
@@ -712,7 +814,10 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                             assert original.content == update["content"]
                     if prune_edit:
                         await wait_for_barrier(pruned)
-                        if entrance_group == "cached-edit-during-prune":
+                        if entrance_group == "author-changes-before-prune":
+                            assert original.author.id == 102
+                            original.author = original_author
+                        elif entrance_group == "cached-edit-during-prune":
                             gateway.parse_message_update(update)
                             assert original.content == update["content"]
                         elif entrance_group == "raw-edit-during-prune":
@@ -746,9 +851,10 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                 }.get(entrance_group, "@daimon Original request.")
                 assert queries == [expected_query]
                 if raw_during_lease:
-                    [(row, _)] = observed
+                    [(row, lease)] = observed
                     [grant] = mapped_grants
-                    assert grant is not None
+                    assert authors[row.id] == str(PERSON)
+                    assert grant is not None and lease is not None
                     assert row.platform_message_id == row.direct_mention_message_id == "5056"
                     assert (
                         row.chat_session_id,
@@ -757,10 +863,16 @@ async def test_gateway_records_evidence_for_a_direct_mention_only(
                         row.door_release_revision,
                     ) == (grant, None, None, None)
                 else:
-                    mention = "5056" if entrance_group == "unchanged-through-prune" else None
+                    mention = (
+                        "5056"
+                        if entrance_group
+                        in {"unchanged-through-prune", "author-changes-before-prune"}
+                        else None
+                    )
                     assert_evidence(("5056", mention))
                     if mention:
                         assert mapped_grants[0] is not None
+                        assert released == [observed[0][0].id]
                 assert "Here is the answer to the original request." in answer_of(
                     d.texts(first_post)
                 )

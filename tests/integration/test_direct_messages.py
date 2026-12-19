@@ -808,6 +808,17 @@ async def test_discord_move_command_seeds_and_runs_a_real_private_turn(
             None,
             None,
         ), "a slash command's private conversation supplies no gateway evidence"
+        async with db_session_factory() as evidence_db:
+            assert (
+                await evidence_db.scalar(
+                    sql_text(
+                        "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                        "FROM turn_origins WHERE id = :id"
+                    ),
+                    {"id": row.id},
+                )
+                is True
+            )
 
     tenant, deps, admission, sent, streams, created = await _setup(
         db_session, db_session_factory, on_event=observe
@@ -1224,6 +1235,17 @@ async def test_slack_real_turn_registers_destination_for_leak_guard_and_cleans_o
             None,
             None,
         ), "a private reply cannot borrow gateway evidence"
+        async with db_session_factory() as evidence_db:
+            assert (
+                await evidence_db.scalar(
+                    sql_text(
+                        "SELECT direct_mention_user_id IS NULL AND door_release_evidence IS NULL "
+                        "FROM turn_origins WHERE id = :id"
+                    ),
+                    {"id": row.id},
+                )
+                is True
+            )
         runtime = MagicMock(session_factory=db_session_factory)
         async with db_session_factory() as session:
             context_id = await session.scalar(

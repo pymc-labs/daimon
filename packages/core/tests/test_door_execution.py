@@ -224,6 +224,7 @@ def running_execution(origin_clock):
                     public_thread=True,
                     platform_message_id="13",
                     direct_mention_message_id="13",
+                    direct_mention_user_id="7",
                     mention_check=lambda: True,
                 )
                 slot = Slot(
@@ -265,6 +266,7 @@ def running_execution(origin_clock):
                     attended=True,
                     lease=lease,
                     direct_mention_message_id="13",
+                    direct_mention_user_id="7",
                     mention_check=lambda: True,
                 )
                 assert stamp == (grant, "worker-1", 1)
@@ -518,6 +520,7 @@ async def test_successor_cannot_spend_a_pinned_execution(
                     public_thread=True,
                     platform_message_id="14",
                     direct_mention_message_id="14",
+                    direct_mention_user_id="7",
                     mention_check=lambda: True,
                 )
                 assert await turn_origins.bind_origin_session(
@@ -528,6 +531,7 @@ async def test_successor_cannot_spend_a_pinned_execution(
                     human_invocation=True,
                     lease=run.lease,
                     direct_mention_message_id="14",
+                    direct_mention_user_id="7",
                     mention_check=lambda: True,
                 ) == (pin.grant, "worker-1", 1)
             if change in {"adopted", "resent"}:
@@ -539,6 +543,7 @@ async def test_successor_cannot_spend_a_pinned_execution(
                     human_invocation=True,
                     lease=run.lease,
                     direct_mention_message_id="13" if change == "adopted" else None,
+                    direct_mention_user_id="7" if change == "adopted" else None,
                     mention_check=lambda: True,
                 )
         with pytest.raises(api.ExecutionRefused, match=f"^{reason}$"):
