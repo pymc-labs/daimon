@@ -143,17 +143,15 @@ class SelfHostedSlack(SlackDriver):
                 repeat=True,
             )
             _register_slack_defaults(slack, team_id=WORKSPACE)
-            for method, body in (
-                ("conversations.history", {"messages": []}),
-                ("conversations.open", {"channel": {"id": "D1"}}),
-                ("reactions.remove", {}),
-            ):
-                for verb in (slack.get, slack.post):  # pyright: ignore[reportUnknownMemberType]
-                    verb(
-                        re.compile(rf"{SLACK_API}/{method}.*"),
-                        payload={"ok": True, **body},
-                        repeat=True,
-                    )
+            replies: dict[str, dict[str, object]] = {
+                "conversations.history": {"ok": True, "messages": []},
+                "conversations.open": {"ok": True, "channel": {"id": "D1"}},
+                "reactions.remove": {"ok": True},
+            }
+            for method, payload in replies.items():
+                url = re.compile(rf"{SLACK_API}/{method}.*")
+                slack.get(url, payload=payload, repeat=True)  # pyright: ignore[reportUnknownMemberType]
+                slack.post(url, payload=payload, repeat=True)  # pyright: ignore[reportUnknownMemberType]
             command = {"team_id": WORKSPACE, "user_id": PERSON, "channel_id": CHANNEL, "text": ""}
             await slack_dms.handle_dm_command(runtime, command)
             await slack_dms.handle_direct_message(
@@ -220,7 +218,7 @@ async def web_chat(e2e: E2E, text: str) -> dict[str, Any]:
             login_id=login.login_id,
         )
     settings = Settings(_env_file=None)  # pyright: ignore[reportCallIssue]
-    web = WebSettings(public_url=WEB_URL, render_interval_s=0.01)  # pyright: ignore[reportCallIssue]
+    web = WebSettings.model_validate({"public_url": WEB_URL, "render_interval_s": 0.01})
     # As on an install with no Anthropic key, whose agents are all Daimon's own records.
     keyless = AsyncAnthropic(
         api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER,
@@ -360,7 +358,8 @@ class SelfHostedDiscord(DiscordDriver):
 
     def _make_bot(self, runtime: DiscordRuntime) -> DaimonBot:
         bot = super()._make_bot(runtime)
-        bot.membership_resolver = FixtureMembershipResolver(PERSON)  # a member of the server
+        # A member of the server.
+        bot.membership_resolver = FixtureMembershipResolver(PERSON)  # type: ignore[assignment]
         deps = replace(bot.runtime.turn_deps, membership_resolver=bot.membership_resolver)
         bot.runtime = replace(bot.runtime, turn_deps=deps)
         return bot
