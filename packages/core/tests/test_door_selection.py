@@ -719,12 +719,12 @@ def test_generated_pair_requires_exact_paused_read() -> None:
         checked_door_arrays(servers=[{**SERVER, "url": "invalid address"}], tools=[])
 
 
-def _selection_inputs(*, settings=None):
+def _selection_inputs(*, settings=None, native_id="ag_test"):
     from daimon.core.door_selection import DoorChoice, DoorRequest
 
     settings = settings or _settings()
     registrations = eligible_door_registrations(settings)
-    agent = ma_agent(name="reader", tenant_id=TENANT)
+    agent = ma_agent(id=native_id, name="reader", tenant_id=TENANT)
     return {
         "request": DoorRequest(settings, registrations, CALLER),
         "choices": tuple(DoorChoice(registration, ("summary",)) for registration in registrations),
@@ -751,10 +751,10 @@ async def _selection_account(
         await mark_principal_foreign(session, account_id=ACCOUNT)
 
 
-def _saved_reply(body=None, *, status=200):
+def _saved_reply(body=None, *, status=200, native_id="ag_test"):
     if body is None:
-        body = ma_agent_payload(name="reader", tenant_id=TENANT)
-    return ScriptedReply("GET", "/v1/agents/ag_test", httpx.Response(status, json=body))
+        body = ma_agent_payload(id=native_id, name="reader", tenant_id=TENANT)
+    return ScriptedReply("GET", f"/v1/agents/{native_id}", httpx.Response(status, json=body))
 
 
 def _credential_page(vault="execution", rows=(), *, cursor=None, next_page=None, status=200):
@@ -1223,7 +1223,11 @@ async def _locked_selection(sessionmaker, client, inputs):
 async def test_selection_serializes_with_agent_and_vault_writers(
     db_committing_engine, db_engine, outer
 ):
-    inputs = _selection_inputs(settings=_settings(additional=(_second_receiver(),)))
+    # PostgreSQL advisory keys are shared across the workers' schemas.
+    native_id = "ag_receiver_checkout" if outer else "ag_receiver_writers"
+    inputs = _selection_inputs(
+        settings=_settings(additional=(_second_receiver(),)), native_id=native_id
+    )
     sessions = async_sessionmaker(db_committing_engine)
     writers = async_sessionmaker(db_engine)
     async with sessions.begin() as session:
@@ -1234,7 +1238,7 @@ async def test_selection_serializes_with_agent_and_vault_writers(
 
     if outer:
         transport = ScriptedTransport()
-        transport.queue(_saved_reply(), _credential_page())
+        transport.queue(_saved_reply(native_id=native_id), _credential_page())
         with _transactions(db_committing_engine, include_reads=True) as seen:
             async with sessions.begin() as holder, transport.client() as client:
                 await holder.execute(text("SELECT 1"))
@@ -1271,12 +1275,12 @@ async def test_selection_serializes_with_agent_and_vault_writers(
 
         async def pause_saved(request):
             reply = transport.dispatch(request)
-            if request.url.path == "/v1/agents/ag_test":
+            if request.url.path == f"/v1/agents/{native_id}":
                 saved_requested.set()
                 await resume_saved.wait()
             return reply
 
-        transport.queue(_saved_reply(), _credential_page(next_page="2"))
+        transport.queue(_saved_reply(native_id=native_id), _credential_page(next_page="2"))
         async with (
             build_async_anthropic(transport=httpx.MockTransport(pause_saved)) as client,
             asyncio.timeout(2),
@@ -1302,6 +1306,7 @@ async def test_selection_serializes_with_agent_and_vault_writers(
 
         # Both locks remain held through the last page. Later writes affect the next pass.
         saved_competitor = ma_agent_payload(
+            id=native_id,
             name="reader",
             tenant_id=TENANT,
             mcp_servers=[{**ORDINARY_SERVER, "url": "https://service.example/totals"}],
@@ -1318,7 +1323,9 @@ async def test_selection_serializes_with_agent_and_vault_writers(
             return reply
 
         transport.queue(
-            _saved_reply(), _credential_page(next_page="2"), _credential_page(cursor="2")
+            _saved_reply(native_id=native_id),
+            _credential_page(next_page="2"),
+            _credential_page(cursor="2"),
         )
         with _transactions(db_committing_engine, include_reads=True) as seen:
             async with (
@@ -1330,7 +1337,7 @@ async def test_selection_serializes_with_agent_and_vault_writers(
                 await page_requested.wait()
                 assert not await _writer_key_available(db_engine, agent_key)
                 assert not await _writer_key_available(db_engine, vault_key)
-                tasks.create_task(write_agent(_saved_reply(saved_competitor)))
+                tasks.create_task(write_agent(_saved_reply(saved_competitor, native_id=native_id)))
                 tasks.create_task(
                     write_vault(
                         _credential_page(rows=[_credential(address="https://service.example/mcp")])
@@ -1376,14 +1383,19 @@ def _assert_selection_transaction(seen, *, checkout):
 
 @pytest.mark.usefixtures("db_clean")
 async def test_selection_releases_both_locks_on_cancellation(db_committing_engine, db_engine):
-    inputs = _selection_inputs()
+    native_id = "ag_receiver_cancel"
+    inputs = _selection_inputs(native_id=native_id)
     sessions = async_sessionmaker(db_committing_engine)
     async with sessions.begin() as session:
         await _selection_account(session)
     agent_key, vault_key = _writer_keys(inputs["agent_id"])
     requested, release = asyncio.Event(), asyncio.Event()
     transport = ScriptedTransport()
-    transport.queue(_saved_reply(), _credential_page(next_page="2"), _credential_page(cursor="2"))
+    transport.queue(
+        _saved_reply(native_id=native_id),
+        _credential_page(next_page="2"),
+        _credential_page(cursor="2"),
+    )
 
     async def pause_last_page(request):
         reply = transport.dispatch(request)
