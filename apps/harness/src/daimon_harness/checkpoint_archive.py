@@ -26,10 +26,12 @@ class OverLimit(ValueError):
     """An archive holds more than its limit allows."""
 
 
-def isolate_exporter(tool_uid: int, export_uid: int, helper: str) -> None:
+def isolate_exporter(
+    tool_uid: int, export_uid: int, helper: str, groups: tuple[int, ...] = ()
+) -> None:
     """Distinct signal/ptrace identity; filesystem access stays that of the tool.
 
-    Errors name `helper`, the program being isolated.
+    Errors name `helper`, the program being isolated. `groups` are its supplementary groups.
     """
     library = ctypes.CDLL(None, use_errno=True)
 
@@ -50,7 +52,7 @@ def isolate_exporter(tool_uid: int, export_uid: int, helper: str) -> None:
     # The service's CAP_SETUID launches this tiny, trusted bootstrap as root.
     # Drop all privilege before opening any workspace path or parsing file data.
     checked(library.prctl(8, 1, 0, 0, 0))  # PR_SET_KEEPCAPS
-    os.setgroups([])
+    os.setgroups(list(groups))
     os.setresgid(tool_uid, tool_uid, tool_uid)
     os.setresuid(export_uid, export_uid, export_uid)
     header, data = Header(0x20080522, 0), (Data * 2)()

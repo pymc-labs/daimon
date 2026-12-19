@@ -359,8 +359,9 @@ or unverifiable signalable process at the deadline fails cleanup and preserves
 the I5 seal. Disappearance is confirmed with ESRCH, including ENOENT stat reads.
 
 Enumeration requires verified proc mount visibility. With hidepid enabled, the
-trusted cleanup helper alone receives supplementary group **60002** and the proc
-mount must have `gid=60002`; ordinary tools and exporters never receive it.
+trusted cleanup helper and the disk helper (which lists tool processes by what they
+write) alone receive supplementary group **60002** and the proc mount must have
+`gid=60002`; ordinary tools and exporters never receive it.
 A trusted `python -I` bootstrap starts at UID 0, then drops every root UID before
 signalling: real UID is the session tool UID (Linux signal permission), effective
 and saved UIDs are **100000 + session tool UID** (preventing tool ptrace and

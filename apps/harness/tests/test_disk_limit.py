@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -98,6 +99,32 @@ async def test_a_writer_in_a_session_of_its_own_stops_its_conversations_command_
         (runtime.work / "done").touch()
         (reading.work / "done").touch()
     assert (await reader).endswith("exit_code=0\nread\n")
+
+
+@pytest.mark.parametrize(
+    "prefix", ["", "setsid "], ids=["in the session", "in a session of its own"]
+)
+async def test_a_writer_the_helper_cannot_read_stops_its_conversations_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    monkeypatch.setenv("HARNESS_DISK_MB", "64")
+    monkeypatch.setattr(runtime_module, "DISK_CHECK_S", 0.1)
+    runtime = context(tmp_path)
+    monkeypatch.setattr(runtime_module, "DISK_RESERVE", max(runtime.disk_free()) + (1 << 30))
+    # A process that made itself non-dumpable cannot be read for what it wrote.
+    fill = (
+        "import ctypes, os, time; ctypes.CDLL(None).prctl(4, 0); f = open('f', 'wb'); os.unlink('f')\n"
+        "while not os.path.exists('done'): f.write(bytes(1 << 20)); f.flush(); time.sleep(0.01)"
+    )
+    (runtime.work / "fill.py").write_text(fill)
+    writer = f"{prefix}{sys.executable} fill.py >/dev/null 2>&1 &"
+    try:
+        async with asyncio.timeout(60):
+            with pytest.raises(ToolErrorResult) as stopped:
+                await runtime.bash(f"{writer} until [ -e done ]; do sleep 0.05; done")
+        assert str(stopped.value.output).startswith("The command was stopped. The disk has ")
+    finally:
+        (runtime.work / "done").touch()
 
 
 async def test_a_count_that_cannot_finish_says_so_and_no_command_waits_on_it(

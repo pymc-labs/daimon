@@ -9,10 +9,12 @@ import stat
 import sys
 
 from .checkpoint_archive import EXPORT_UID, isolate_exporter
+from .kill_uid import PROC_VERIFY_GID
 
 ENTRY_MIN = 4096  # a file or folder counts as at least the one block most filesystems give it
 OPEN = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 GONE = (FileNotFoundError, NotADirectoryError)
+UNREADABLE = -1  # `written`: a process of the conversation whose writes cannot be read
 
 
 def count(roots: list[str], uid: int) -> int:
@@ -77,23 +79,30 @@ def count(roots: list[str], uid: int) -> int:
 def written(uid: int, home: str | None) -> list[tuple[int, int, int]]:
     """Each live process of `uid`: its pid, its session and the bytes it (and the children it
     reaped) wrote to disk, from `/proc/<pid>/io`. With `home`, only processes started with that
-    HOME count: tools that share the service's user. A process it cannot read is left out."""
+    HOME count: tools that share the service's user. A process of the conversation whose files
+    under `/proc` it may not read, one that made itself non-dumpable, gets `UNREADABLE` for its
+    bytes. Its owner comes from `status`, as `/proc/<pid>` itself then belongs to root. With
+    `home`, such a process cannot be told from another conversation's, so every one counts."""
     found: list[tuple[int, int, int]] = []
     for name in os.listdir("/proc"):
         if not name.isdecimal():
             continue
         try:
-            if os.stat(f"/proc/{name}").st_uid != uid:
-                continue
-            if home is not None:
-                with open(f"/proc/{name}/environ", "rb") as file:
-                    if f"HOME={home}".encode() not in file.read().split(b"\0"):
-                        continue
+            with open(f"/proc/{name}/status") as file:
+                if next(int(line.split()[1]) for line in file if line[:4] == "Uid:") != uid:
+                    continue
             with open(f"/proc/{name}/stat") as file:
                 session = int(file.read().rpartition(")")[2].split()[3])
-            with open(f"/proc/{name}/io") as file:
-                wrote = sum(int(line[12:]) for line in file if line[:12] == "write_bytes:")
-        except (OSError, ValueError, IndexError):
+            try:
+                if home is not None:
+                    with open(f"/proc/{name}/environ", "rb") as file:
+                        if f"HOME={home}".encode() not in file.read().split(b"\0"):
+                            continue
+                with open(f"/proc/{name}/io") as file:
+                    wrote = sum(int(line[12:]) for line in file if line[:12] == "write_bytes:")
+            except PermissionError:
+                wrote = UNREADABLE
+        except (OSError, ValueError, IndexError, StopIteration):
             continue
         found.append((int(name), session, wrote))
     return found
@@ -117,7 +126,7 @@ def _close(descriptor: int, restore: int | None) -> None:
 def main() -> None:
     uid, isolated, roots = int(sys.argv[1]), sys.argv[2] == "1", sys.argv[3:]
     if isolated:
-        isolate_exporter(uid, EXPORT_UID, "disk counter")
+        isolate_exporter(uid, EXPORT_UID, "disk counter", (PROC_VERIFY_GID,))
     if roots[:1] == ["--written"]:
         for line in written(uid, None if isolated else roots[1]):
             print(*line)

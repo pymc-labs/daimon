@@ -89,6 +89,15 @@ def disk_note(used: float, limit: int) -> str:
     )
 
 
+def written_since(wrote: int, before: int | None) -> int:
+    """What a process wrote since the last reading, all of it for a new one. One unread twice
+    running (it made itself non-dumpable) counts as writing; once, as not, as a process is
+    unreadable for a moment as it starts."""
+    if wrote < 0:
+        return DISK_WRITE_MIN + 1 if before is not None and before < 0 else 0
+    return 0 if before is not None and before < 0 else max(0, wrote - (before or 0))
+
+
 def disk_full_note(free: int) -> str:
     """What the model reads when its command wrote while the disk was almost full."""
     return (
@@ -477,7 +486,8 @@ class TurnContext:
         return self.disk_used
 
     async def disk_written(self) -> dict[int, tuple[int, int]] | None:
-        """What each live process of the conversation wrote: its session and bytes, by pid."""
+        """What each live process of the conversation wrote: its session and bytes, by pid;
+        bytes below 0 for one whose writes cannot be read."""
         found = await self._disk_exec("--written", str(self.work))
         if found is None:
             return None
@@ -548,8 +558,9 @@ class TurnContext:
         command still holds open. Under the reserve, a second in which free space fell and the
         conversation's processes wrote over `DISK_WRITE_MIN` stops the command when they are
         its own, or in no running command's session (one that started its own), which no one
-        command can be told from. A command that only reads runs on, whoever else fills the
-        disk."""
+        command can be told from. A process whose writes cannot be read (it made itself
+        non-dumpable) counts as writing, for every command of the conversation, once unread
+        twice running. A command that only reads runs on, whoever else fills the disk."""
         before, seen = self.disk_free(), None
         while True:
             await asyncio.sleep(DISK_CHECK_S)
@@ -562,9 +573,9 @@ class TurnContext:
             filling = [now for was, now in pairs if 0 < now < min(was, DISK_RESERVE)]
             if filling and found is not None and seen is not None:
                 grew = sum(
-                    max(0, wrote - seen.get(pid, (0, 0))[1])  # a new process: all it wrote
+                    written_since(wrote, seen[pid][1] if pid in seen else None)
                     for pid, (group, wrote) in found.items()
-                    if group == session or group not in self.process_groups
+                    if wrote < 0 or group == session or group not in self.process_groups
                 )
                 if grew > DISK_WRITE_MIN:
                     return disk_full_note(min(filling))

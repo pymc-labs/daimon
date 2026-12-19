@@ -134,12 +134,18 @@ for name in ("pool.sock", "egress.sock"):
 print(json.dumps(out))
 """
 
-# As root in a container: a tool process in a session of its own writes 8 MiB and waits, and the
-# disk helper measures it as the harness does, isolated under its own user.
+# As root in a container: a tool process in a session of its own writes 8 MiB and waits, and one
+# that made itself non-dumpable waits; the disk helper measures them as the harness does, isolated
+# under its own user.
 WRITTEN = r"""
 import json, subprocess, sys, time
 writer = subprocess.Popen(
     ["sh", "-c", "head -c 8M /dev/zero > /tmp/written-probe; exec sleep 60"],
+    user=10001, group=10001, extra_groups=[], start_new_session=True, cwd="/tmp",
+    env={"PATH": "/usr/bin:/bin"},
+)
+hidden = subprocess.Popen(
+    [sys.executable, "-c", "import ctypes, time; ctypes.CDLL(None).prctl(4, 0); time.sleep(60)"],
     user=10001, group=10001, extra_groups=[], start_new_session=True, cwd="/tmp",
     env={"PATH": "/usr/bin:/bin"},
 )
@@ -151,9 +157,10 @@ try:
     ).stdout
 finally:
     writer.kill()
+    hidden.kill()
     subprocess.run(["rm", "-f", "/tmp/written-probe"])
 rows = [list(map(int, line.split())) for line in found.splitlines()]
-print(json.dumps({"writer": writer.pid, "rows": rows}))
+print(json.dumps({"writer": writer.pid, "hidden": hidden.pid, "rows": rows}))
 """
 
 # Raw requests to the loopback forwarder, as a tool process sends them; one line of JSON out.
@@ -537,11 +544,16 @@ def measured(out: str, where: str) -> None:
         len(writer) == 1 and writer[0][1] == found["writer"] and writer[0][2] >= 8 << 20,
         f"{where}, the disk helper did not measure a detached tool process's writes: {found}",
     )
+    need(
+        [found["hidden"], found["hidden"], -1] in found["rows"],
+        f"{where}, the disk helper did not list a non-dumpable tool process as unreadable: {found}",
+    )
 
 
 async def write_measure(key: str) -> None:
-    """The disk helper reads what a tool process in a session of its own wrote, in a conversation
-    container and under `hidepid=2,gid=60002`, as multi-session mode runs."""
+    """The disk helper reads what a tool process in a session of its own wrote, and lists one that
+    made itself non-dumpable as unreadable, in a conversation container and under
+    `hidepid=2,gid=60002`, as multi-session mode runs."""
     name = container_name(key)
     measured(await run("docker", "exec", "-i", "-u", "0", name, "python", "-", stdin=WRITTEN), name)
     hidden = "mount -o remount,hidepid=2,gid=60002 /proc && exec python -"
