@@ -475,10 +475,12 @@ async def test_interrupt_during_replay_raises_interrupted_without_posting_user_i
 
     assert final.error is not None
     assert final.error.kind == "interrupted"
-    # No `user.interrupt` may have been posted during recovery.
-    for _sid, payload in fa.beta.sessions.events.sent_events:
-        for ev in payload:
-            assert ev.get("type") != "user.interrupt"
+    assert "replay" in final.error.message
+    assert len(lc.terminal_failures) == 1
+    assert lc.interrupts == []
+    assert [
+        event["type"] for _, payload in fa.beta.sessions.events.sent_events for event in payload
+    ] == ["user.message"], "only the already-sent input reaches the provider"
 
 
 async def test_interrupt_during_reconnect_stream_open_raises_interrupted_without_user_interrupt() -> (
