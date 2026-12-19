@@ -157,7 +157,13 @@ async def claim_first(sm: async_sessionmaker[AsyncSession], run_id: uuid.UUID) -
 async def in_step(e2e: E2E, *calls: tuple[str, dict[str, Any]], **step: Any) -> None:
     """A workflow step listing no tools, with `step`'s fields, makes Daimon's `calls`."""
     sm = e2e.sessionmaker
-    node = {"kind": "agent", "agent": "e2e", "instructions": "Read", "tools": [], "next": "f"}
+    node: dict[str, Any] = {
+        "kind": "agent",
+        "agent": "e2e",
+        "instructions": "Read",
+        "tools": [],
+        "next": "f",
+    }
     spec: dict[str, Any] = {"schema": "daimon.workflow/v1", "name": "T", "start": "r"}
     spec["nodes"] = {"r": node | step, "f": {"kind": "finish"}}
     async with sm.begin() as db:

@@ -607,7 +607,7 @@ async def test_an_operators_agent_chat_with_an_isolated_agent_keeps_only_its_mem
     assert len(starts) == 2
     for start in starts:
         tools = {tool["name"] for tool in json.loads(start["bridge"])["tools"]}
-        own = set() if bundle else {f"daimon-mcp__{name}" for name in HOST_MEMORY_TOOLS}
+        own = {f"daimon-mcp__{name}" for name in HOST_MEMORY_TOOLS if not bundle}
         assert {name for name in tools if name.startswith("daimon")} == own, tools
     assert row.isolated is bundle, "only a bundle makes the conversation isolated"
     assert await e2e.ledger() == [], "an operator's run bills nobody"
