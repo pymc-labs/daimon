@@ -72,20 +72,17 @@ Principal = CliPrincipalRow | PlatformPrincipalRow
 
 @dataclass(frozen=True)
 class Subject:
-    """An account and its principals, as erasure sees them, read before anything goes: a
-    late entry still knows the principals that earlier entries removed."""
+    """Account-owned data uses discovered tenants. User keys come from principals
+    still linked when the purge starts deleting rows."""
 
     account_id: uuid.UUID
-    cli: tuple[CliPrincipalRow, ...] = ()
-    platform: tuple[PlatformPrincipalRow, ...] = ()
+    cli: tuple[CliPrincipalRow, ...]
+    platform: tuple[PlatformPrincipalRow, ...]
+    tenant_ids: set[uuid.UUID]
 
     @property
     def principals(self) -> tuple[Principal, ...]:
         return (*self.cli, *self.platform)
-
-    @property
-    def tenant_ids(self) -> set[uuid.UUID]:
-        return {p.tenant_id for p in self.principals}
 
     @property
     def user_keys(self) -> list[tuple[uuid.UUID, str]]:
@@ -94,12 +91,12 @@ class Subject:
 
 
 async def subject_of(session: AsyncSession, account_id: uuid.UUID) -> Subject:
-    """The account's subject as stored now. Purge and the preview read it once, first."""
-    return Subject(
-        account_id,
-        tuple(await identity.list_cli_principals_for_account(session, account_id=account_id)),
-        tuple(await identity.list_platform_principals_for_account(session, account_id=account_id)),
+    """Read the account's current principals and the tenants they belong to."""
+    cli = tuple(await identity.list_cli_principals_for_account(session, account_id=account_id))
+    platform = tuple(
+        await identity.list_platform_principals_for_account(session, account_id=account_id)
     )
+    return Subject(account_id, cli, platform, {p.tenant_id for p in (*cli, *platform)})
 
 
 Count = Callable[[AsyncSession, Subject], Awaitable[int]]
@@ -407,6 +404,14 @@ async def _count_cards(session: AsyncSession, subject: Subject) -> int:
     return await host_call_cards.count_for_account(session, account_id=subject.account_id)
 
 
+async def _erase_principal_proofs(session: AsyncSession, principal: Principal) -> int:
+    if not isinstance(principal, PlatformPrincipalRow):
+        return 0
+    return await account_records.delete_write_proofs_for_principal(
+        session, tenant_id=principal.tenant_id, principal_id=principal.id
+    )
+
+
 ERASABLE: tuple[Erasable, ...] = (
     by_account(
         "gemini_records", (gemini.count_records_for_account, gemini.delete_records_for_account)
@@ -508,6 +513,17 @@ ERASABLE: tuple[Erasable, ...] = (
         count=_tpu(agent_posts.count_requester),
     ),
     by_user("host_call_cards", _tpu(host_call_cards.delete_for_platform_user), total=_count_cards),
+    Erasable(
+        "write_proofs",
+        count=lambda s, sub: account_records.count_write_proofs(
+            s, account_id=sub.account_id, principals=[(p.tenant_id, p.id) for p in sub.platform]
+        ),
+        principal=_erase_principal_proofs,
+        account=lambda s, sub: account_records.delete_write_proofs_for_account(
+            s, account_id=sub.account_id
+        ),
+        tables=("write_proofs",),
+    ),
     # An agent-chat session keeps its driver record, which names no one; where it came
     # from names its creator's account, so that is cleared and the session is not found.
     by_account(

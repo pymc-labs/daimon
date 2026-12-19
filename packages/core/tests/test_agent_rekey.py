@@ -9,7 +9,7 @@ import httpx
 import pytest
 from anthropic import AsyncAnthropic
 from daimon.core import agent_convert
-from daimon.core._models import ThreadLease
+from daimon.core._models import ThreadLease, WriteProof
 from daimon.core.access_policy import AgentRule, TenantAccessPolicy
 from daimon.core.agent_convert import convert_agent_to_anthropic, convert_agent_to_daimon
 from daimon.core.agent_ownership import record_agent_creator
@@ -33,6 +33,7 @@ from daimon.core.stores.agent_rekey import (
 from daimon.core.stores.selfhosted_resources import SelfHostedAgents
 from daimon.testing.factories import (
     make_account,
+    make_platform_principal,
     make_routine,
     make_task_continuation,
     make_tenant,
@@ -41,8 +42,10 @@ from daimon.testing.factories import (
 from daimon.testing.ma_models import ma_agent
 from mux.errors import ProviderError
 from mux.testing.drivers.anthropic.ma import FakeMAState, build_fake_anthropic, make_fake_ma_handler
-from sqlalchemy import select
+from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from .factories.write_proofs import proof_values
 
 _ADMIN = Subject(is_admin=True)
 
@@ -138,6 +141,20 @@ async def test_rekey_moves_only_this_agent_and_is_repeatable(
     assert kept_routine is not None and kept_routine.agent_id == "agent_other", "other stays"
     assert moved_thread is not None and moved_thread.ma_agent_id == "dm_x", "thread follows"
     assert owner == account.id, "owner follows"
+
+
+async def test_rekey_keeps_original_signed_approval(db_session: AsyncSession) -> None:
+    principal = await make_platform_principal(
+        db_session, platform="discord", external_id="requester"
+    )
+    table = WriteProof.__table__
+    old_id = "agent_old"
+    proof = proof_values(principal.tenant_id, principal.account_id, principal.id) | {
+        "agent_id": derive_agent_uuid(tenant_id=principal.tenant_id, ma_agent_id=old_id),
+    }
+    await db_session.execute(insert(table).values(proof))
+    await rekey_agent(db_session, tenant_id=principal.tenant_id, old_id=old_id, new_id="dm_new")
+    assert (await db_session.execute(select(table))).mappings().one() == proof
 
 
 async def test_a_resolved_issue_of_the_agent_stays_resolved_after_the_move(

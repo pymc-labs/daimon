@@ -218,9 +218,29 @@ async def get_principal_by_id(
         cli_stmt = select(CliPrincipal).where(CliPrincipal.id == principal_id)
         cli_orm = (await session.execute(cli_stmt)).scalar_one_or_none()
         return CliPrincipalRow.model_validate(cli_orm) if cli_orm is not None else None
-    pp_stmt = select(PlatformPrincipal).where(PlatformPrincipal.id == principal_id)
-    pp_orm = (await session.execute(pp_stmt)).scalar_one_or_none()
-    return PlatformPrincipalRow.model_validate(pp_orm) if pp_orm is not None else None
+    return await _platform_principal_by_id(session, principal_id=principal_id)
+
+
+async def _platform_principal_by_id(
+    session: AsyncSession,
+    *,
+    principal_id: uuid.UUID,
+    lock: Literal["share", "delete"] | None = None,
+) -> PlatformPrincipalRow | None:
+    stmt = select(PlatformPrincipal).where(PlatformPrincipal.id == principal_id)
+    if lock is not None:
+        stmt = stmt.with_for_update(read=lock == "share").execution_options(populate_existing=True)
+    row = await session.scalar(stmt)
+    return PlatformPrincipalRow.model_validate(row) if row is not None else None
+
+
+async def lock_platform_principal(
+    session: AsyncSession, *, principal_id: uuid.UUID, deleting: bool = False
+) -> PlatformPrincipalRow | None:
+    """Recheck the current identity under a lock held through approval write or erasure."""
+    return await _platform_principal_by_id(
+        session, principal_id=principal_id, lock="delete" if deleting else "share"
+    )
 
 
 async def list_cli_principals_for_account(
@@ -235,8 +255,21 @@ async def list_platform_principals_for_account(
     session: AsyncSession, *, account_id: uuid.UUID
 ) -> list[PlatformPrincipalRow]:
     stmt = select(PlatformPrincipal).where(PlatformPrincipal.account_id == account_id)
-    rows = (await session.execute(stmt)).scalars().all()
-    return [PlatformPrincipalRow.model_validate(r) for r in rows]
+    return [PlatformPrincipalRow.model_validate(row) for row in await session.scalars(stmt)]
+
+
+async def lock_platform_principals_for_delete(
+    session: AsyncSession, *, principal_ids: Collection[uuid.UUID]
+) -> list[PlatformPrincipalRow]:
+    """Lock fenced identities by UUID so moved rows can be distinguished from absent rows."""
+    stmt = (
+        select(PlatformPrincipal)
+        .where(PlatformPrincipal.id.in_(principal_ids))
+        .order_by(PlatformPrincipal.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return [PlatformPrincipalRow.model_validate(row) for row in await session.scalars(stmt)]
 
 
 async def list_tenant_chat_platforms(

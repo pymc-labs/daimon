@@ -249,9 +249,17 @@ def _short(value: object, *, limit: int = 80) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+def is_control_or_format(char: str) -> bool:
+    return unicodedata.category(char) in {"Cc", "Cf"}
+
+
 def _plain(text: str) -> str:
     """`text` without control, invisible (such as direction override) or line-break characters."""
-    return "".join(ch for ch in text if unicodedata.category(ch) not in {"Cc", "Cf", "Zl", "Zp"})
+    return "".join(
+        ch
+        for ch in text
+        if not is_control_or_format(ch) and unicodedata.category(ch) not in {"Zl", "Zp"}
+    )
 
 
 def is_plain(text: str) -> bool:

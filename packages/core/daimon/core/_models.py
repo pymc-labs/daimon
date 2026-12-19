@@ -4842,6 +4842,185 @@ class HostCallCard(Base):
     created_at: Mapped[TsNow]
 
 
+class WriteProof(Base):
+    """The immutable decision and mutable outcome for one signed write."""
+
+    __tablename__ = "write_proofs"
+    __table_args__ = (
+        UniqueConstraint("tenant_id", "run_id", "decision_id", name="uq_write_proofs_decision"),
+        CheckConstraint(
+            """
+        status IN ('pending','approved','denied','expired','retired',
+                   'claimed','done','failed','unconfirmed')
+        AND ((claimed_at IS NOT NULL) = (status IN ('claimed','done','failed','unconfirmed')))
+        AND ((finished_at IS NOT NULL)
+             = (status IN ('denied','expired','retired','done','failed','unconfirmed')))
+        AND (status != 'pending' OR answered_at IS NULL)
+        AND (status NOT IN ('approved','denied','claimed','done','failed','unconfirmed')
+             OR (answered_at IS NOT NULL AND card->'posted' = 'true'::jsonb))
+        """,
+            name="ck_write_proofs_states",
+        ),
+        CheckConstraint(
+            """
+        created_at < expires_at
+        AND (answered_at IS NULL OR (created_at <= answered_at AND answered_at < expires_at))
+        AND (claimed_at IS NULL OR (answered_at <= claimed_at AND claimed_at < expires_at))
+        AND (finished_at IS NULL
+             OR finished_at >= greatest(created_at, answered_at, claimed_at, unconfirmed_at))
+        AND (status != 'unconfirmed'
+             OR (unconfirmed_at IS NOT NULL AND unconfirmed_at = finished_at))
+        AND (unconfirmed_at IS NULL
+             OR (status IN ('unconfirmed','done','failed') AND unconfirmed_at >= claimed_at))
+        """,
+            name="ck_write_proofs_chronology",
+        ),
+        CheckConstraint(
+            """
+        (jsonb_typeof(card) = 'object' AND card - ARRAY['message_ids','posted'] = '{}'::jsonb
+        AND jsonb_typeof(card->'posted') = 'boolean' AND jsonb_typeof(card->'message_ids') = 'array'
+        AND NOT jsonb_path_exists(card, 'strict $.message_ids[*] ? (
+            @.type() != "string" || !(@ like_regex "^[^[:space:][:cntrl:]]+$"))', '{}', true)
+        AND (card->'posted' = 'false'::jsonb OR card->'message_ids' != '[]'::jsonb)) IS TRUE
+        """,
+            name="ck_write_proofs_card",
+        ),
+        CheckConstraint(
+            """
+        CASE WHEN status IN ('done','failed','unconfirmed') THEN (
+            jsonb_typeof(receipt) = 'object' AND receipt - ARRAY['text','reason'] = '{}'::jsonb
+            AND octet_length(receipt::text) <= 1048576
+            AND (NOT receipt ? 'text' OR jsonb_typeof(receipt->'text') = 'string')
+            AND (NOT receipt ? 'reason' OR (jsonb_typeof(receipt->'reason') = 'string'
+                 AND receipt->>'reason' ~ '^[a-z][a-z0-9_]{0,63}$'))
+        ) IS TRUE ELSE receipt IS NULL END
+        """,
+            name="ck_write_proofs_receipt",
+        ),
+        CheckConstraint(
+            """
+        (jsonb_typeof(evidence) = 'object'
+        AND evidence - ARRAY['source','execution','attachment','authority','declaration']
+            = '{}'::jsonb
+        AND jsonb_typeof(evidence->'source') = 'object'
+        AND (evidence->'source') - ARRAY['guild_id','parent_channel_id','thread_id',
+              'message_id','provider_session_id','principal_id'] = '{}'::jsonb
+        AND evidence #>> '{source,principal_id}' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+        AND NOT jsonb_path_exists(jsonb_build_array(
+            evidence #> '{source,guild_id}', evidence #> '{source,parent_channel_id}',
+            evidence #> '{source,thread_id}', evidence #> '{source,message_id}',
+            evidence #> '{source,provider_session_id}'),
+            'strict $[*] ? (@.type() != "string" || !(@ like_regex "^[^[:space:][:cntrl:]]+$"))',
+            '{}', true)
+        AND jsonb_typeof(evidence->'execution') = 'object'
+        AND (evidence->'execution') - ARRAY['origin_id','mapping_id','token_id',
+              'recovery_deadline','attempt_digest'] = '{}'::jsonb
+        AND evidence #>> '{execution,origin_id}' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+        AND evidence #>> '{execution,mapping_id}' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+        AND evidence #>> '{execution,token_id}' ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+        AND evidence #>> '{execution,recovery_deadline}'
+            ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{6})?Z$'
+        AND pg_input_is_valid(evidence #>> '{execution,recovery_deadline}',
+                              'timestamp with time zone')
+        AND jsonb_typeof(evidence->'attachment') = 'object'
+        AND (evidence->'attachment') - ARRAY['upstream_url','relay_url','registration_digest']
+            = '{}'::jsonb
+        AND NOT jsonb_path_exists(jsonb_build_array(
+            evidence #> '{attachment,upstream_url}', evidence #> '{attachment,relay_url}'),
+            'strict $[*] ? (@.type() != "string"
+                || !(@ like_regex "^https://[^/@?#[:space:][:cntrl:]]+/[^?#[:space:][:cntrl:]]*$"
+                    flag "i"))', '{}', true)
+        AND strpos(evidence #>> '{attachment,upstream_url}', chr(92)) = 0
+        AND strpos(evidence #>> '{attachment,relay_url}', chr(92)) = 0
+        AND jsonb_typeof(evidence->'authority') = 'object'
+        AND (evidence->'authority') - ARRAY['destination_key','authority_digest'] = '{}'::jsonb
+        AND jsonb_typeof(evidence #> '{authority,destination_key}') = 'string'
+        AND evidence #>> '{authority,destination_key}' ~ '^[^[:space:][:cntrl:]]+$'
+        AND NOT jsonb_path_exists(jsonb_build_array(
+            evidence #> '{execution,attempt_digest}',
+            evidence #> '{attachment,registration_digest}',
+            evidence #> '{authority,authority_digest}'),
+            'strict $[*] ? (@.type() != "string"
+                || !(@ like_regex "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"))', '{}', true)
+        AND jsonb_typeof(evidence->'declaration') = 'object'
+        AND (evidence->'declaration') - ARRAY['kind','cannot_undo'] = '{}'::jsonb
+        AND evidence #>> '{declaration,kind}' IN ('write','needs_a_person')
+        AND jsonb_typeof(evidence #> '{declaration,cannot_undo}') = 'boolean') IS TRUE
+        """,
+            name="ck_write_proofs_evidence",
+        ),
+        Index("ix_write_proofs_run_tool", "tenant_id", "run_id", "server", "tool"),
+        Index(
+            "ix_write_proofs_expiry",
+            "expires_at",
+            "id",
+            postgresql_where=text("status IN ('pending','approved')"),
+        ),
+        Index(
+            "ix_write_proofs_claim", "claimed_at", "id", postgresql_where=text("status = 'claimed'")
+        ),
+        Index("ix_write_proofs_account", "account_id"),
+        Index(
+            "ix_write_proofs_principal", "tenant_id", text("(evidence #>> '{source,principal_id}')")
+        ),
+        Index("ix_write_proofs_agent", "tenant_id", "agent_id"),
+        Index(
+            "ix_write_proofs_retention",
+            "finished_at",
+            "id",
+            postgresql_where=text("finished_at IS NOT NULL"),
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    tenant_id: Mapped[TenantFK]
+    account_id: Mapped[AccountFK]
+    platform_user_id: Mapped[str]
+    agent_id: Mapped[uuid.UUID]
+    run_id: Mapped[uuid.UUID]
+    decision_id: Mapped[str]
+    server: Mapped[str]
+    tool: Mapped[str]
+    arguments: Mapped[str]
+    evidence: Mapped[dict[str, Any]]
+    card: Mapped[dict[str, Any]]
+    status: Mapped[str]
+    created_at: Mapped[datetime]
+    expires_at: Mapped[datetime]
+    answered_at: Mapped[datetime | None]
+    claimed_at: Mapped[datetime | None]
+    finished_at: Mapped[datetime | None]
+    unconfirmed_at: Mapped[datetime | None]
+    receipt: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
+
+
+_WRITE_PROOF_UNCERTAINTY_GUARD = (
+    """
+    CREATE OR REPLACE FUNCTION guard_write_proof_uncertainty() RETURNS trigger
+    LANGUAGE plpgsql AS $$
+    BEGIN
+        IF OLD.unconfirmed_at IS NOT NULL
+           AND NEW.unconfirmed_at IS DISTINCT FROM OLD.unconfirmed_at THEN
+            RAISE EXCEPTION 'a recorded uncertainty time is immutable'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'ck_write_proofs_uncertainty';
+        END IF;
+        RETURN NEW;
+    END;
+    $$
+    """,
+    """
+    CREATE OR REPLACE TRIGGER write_proofs_guard_uncertainty
+    BEFORE UPDATE OF unconfirmed_at ON write_proofs
+    FOR EACH ROW EXECUTE FUNCTION guard_write_proof_uncertainty()
+    """,
+)
+for _statement in _WRITE_PROOF_UNCERTAINTY_GUARD:
+    event.listen(WriteProof.__table__, "after_create", DDL(_statement))
+event.listen(
+    WriteProof.__table__, "after_drop", DDL("DROP FUNCTION guard_write_proof_uncertainty()")
+)
+
+
 class MuxOperation(Base):
     """An idempotent operation: found by (tenant, account, key), owned by a principal.
 

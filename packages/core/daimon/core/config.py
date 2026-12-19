@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING, Annotated, Literal, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
-import httpx
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
 from daimon.core.features.registry import FEATURES, deployment_key, parse_deployment
 from daimon.core.features.removed import (
@@ -31,7 +30,7 @@ from daimon.core.features.removed import (
     without_removed_fields,
     without_removed_server_fields,
 )
-from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url
+from daimon.core.mcp_server_url import ascii_mcp_url, canonical_mcp_url, valid_door_url
 from daimon.core.outbound.reach import DEFAULT_MAX_PEOPLE
 from daimon.core.scope_cascade import CascadeMode
 from daimon.core.tool_safety import DAIMON_SERVER_NAME, ToolSafetyPolicy, is_daimon_server
@@ -2609,6 +2608,9 @@ def env_admits(
     return env_dm_policy(policies, tenant_id).allows(user_id)
 
 
+SignedServerName = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")]
+
+
 class SignedIdentityServer(BaseModel):
     """One remote MCP server reached through the identity relay.
 
@@ -2621,7 +2623,7 @@ class SignedIdentityServer(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    name: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
+    name: SignedServerName
     url: str
     auth: Literal["signed", "bearer"] = "signed"
     issuer: str = ""
@@ -2779,24 +2781,7 @@ class DoorServer(SignedIdentityServer):
 
     @model_validator(mode="after")
     def _reserved(self) -> DoorServer:
-        try:
-            parts = urlsplit(self.url)
-            port = parts.port
-            remote = httpx.URL(self.url)
-        except (ValueError, httpx.InvalidURL):
-            raise ValueError("invalid door URL") from None
-        valid_url = (
-            parts.scheme == "https"
-            and bool(parts.hostname and parts.path and remote.host)
-            and (port is None or 1 <= port <= 65535)
-            and parts.username is None
-            and parts.password is None
-            and not any(char in self.url for char in ("\\", "?", "#"))
-            and not any(
-                char.isspace() or ord(char) < 32 or 127 <= ord(char) <= 159 for char in self.url
-            )
-        )
-        if not valid_url:
+        if not valid_door_url(self.url):
             raise ValueError("invalid door URL")
         if is_daimon_server(self.name):
             raise ValueError("invalid door name")
