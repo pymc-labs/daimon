@@ -24,7 +24,7 @@ _ID = re.compile(r"[1-9][0-9]*")
 
 def _id(value: object) -> str:
     if not isinstance(value, str) or _ID.fullmatch(value) is None:
-        raise ValueError("expected a canonical Discord ID")
+        raise ValueError("expected a canonical positive decimal ID")
     return value
 
 
