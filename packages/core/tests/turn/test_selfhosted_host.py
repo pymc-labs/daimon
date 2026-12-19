@@ -21,6 +21,7 @@ from daimon.core.turn.prepare import ProviderPreparationRequest, bind_session_im
 from daimon.core.turn.run import run_prepared_turn
 from daimon.core.turn.selfhosted_host import SelfHostedHostRuntime, prepare_selfhosted
 from daimon.core.turn_hold import TurnHold
+from daimon.testing.ma_models import ma_agent
 from daimon.testing.turn_fakes import RecordingLifecycle, deps_for
 from daimon.testing.turn_leg import MUX_LEG
 from mux.contracts.config import BackendConfig, ConfigRevision, resolve_default
@@ -279,7 +280,9 @@ async def composed(request, db_committing_engine, db_clean, monkeypatch, pinned_
         )
         request = ProviderPreparationRequest(
             deps,
-            replace(admission(), backend_revision=REVISION),
+            # The channel's self-hosted pin answers with the record `test`, as admission
+            # names it: by the record's own id.
+            replace(admission(), backend_revision=REVISION, agent=ma_agent(id="sh_agent_test")),
             SCOPE,
             TENANT,
             "slack",
