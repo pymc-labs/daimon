@@ -11,9 +11,10 @@ import ast
 import json
 import os
 import re
+import sys
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -604,28 +605,96 @@ def test_the_policy_file_refuses_unknown_top_level_keys_and_old_names() -> None:
             spaces.from_yaml_spaces({"a": {"member_roles": [ACME], old: []}})
 
 
+_STORED_SERVER_SETTINGS = {
+    "records": {
+        "v": [
+            None,
+            False,
+            True,
+            0,
+            -1,
+            100000000000000000000,
+            "1e20",
+            "é",
+            "😀",
+            "\u0001",
+            "\\u0000",
+            {},
+            [],
+        ]
+    }
+}
+_INTEGER_DIGITS = min(sys.get_int_max_str_digits() or 131072, 131072)
+
+
 @pytest.mark.parametrize(
     ("attachments", "message"),
     [
-        ("{records: null}", "['records'] must be a JSON object of finite values"),
-        ("{records: []}", "['records'] must be a JSON object of finite values"),
-        ("{records: {v: .nan}}", "['records'] must be a JSON object of finite values"),
-        ("{archive: {v: .inf}, records: {}}", "['archive'] must be a JSON object of finite values"),
-        ("{records: {v: 2026-12-19}}", "['records'] must be a JSON object of finite values"),
-        ("{records: {v: {1: bad}}}", "['records'] must be a JSON object of finite values"),
-        ("{1: {}}", " must use text server names"),
-        ('{" records ": {}, records: {}}', " names 'records' twice"),
-        ("{' ': {}}", " holds an empty entry"),
+        ({"records": None}, "['records'] must be a JSON object of finite values"),
+        ({"records": []}, "['records'] must be a JSON object of finite values"),
+        ({"records": {"v": float("nan")}}, "['records'] must be a JSON object of finite values"),
+        (
+            {"archive": {"v": float("inf")}, "records": {}},
+            "['archive'] must be a JSON object of finite values",
+        ),
+        (
+            {"records": {"v": date(2026, 12, 19)}},
+            "['records'] must be a JSON object of finite values",
+        ),
+        ({"records": {"v": {1: "bad"}}}, "['records'] must be a JSON object of finite values"),
+        ({1: {}}, " must use text server names"),
+        ({" records ": {}, "records": {}}, " names 'records' twice"),
+        ({" ": {}}, " holds an empty entry"),
         ("records", " must be a list or a mapping"),
+        pytest.param(
+            {"records": {"v": [1.0]}}, "['records'] must use integers for numbers", id="one-float"
+        ),
+        pytest.param(
+            {"records": {"v": [0.25]}}, "['records'] must use integers for numbers", id="fraction"
+        ),
+        pytest.param(
+            {"records": {"v": [0.0]}}, "['records'] must use integers for numbers", id="zero-float"
+        ),
+        pytest.param(
+            {"records": {"v": [-0.0]}},
+            "['records'] must use integers for numbers",
+            id="negative-zero",
+        ),
+        pytest.param(
+            {"records": {}, "archive": {"v": [1e20]}},
+            "['archive'] must use integers for numbers",
+            id="unrelated-exponent",
+        ),
+        pytest.param(
+            {"records": {"v": [1e-20]}},
+            "['records'] must use integers for numbers",
+            id="small-exponent",
+        ),
+        pytest.param(
+            {"records": {"v": ["a\u0000b"]}}, "['records'] must not contain U+0000", id="nul-value"
+        ),
+        pytest.param(
+            {"records": {"v": [{"a\u0000b": "value"}]}},
+            "['records'] must not contain U+0000",
+            id="nul-key",
+        ),
+        pytest.param(
+            {"records": {"v": ["\ud800"]}},
+            "['records'] must be a JSON object of finite values",
+            id="unpaired-surrogate",
+        ),
+        pytest.param(
+            {"records": {"v": [10**_INTEGER_DIGITS]}},
+            "['records'] contains an integer too large to store",
+            id="over-integer-limit",
+        ),
     ],
 )
 def test_invalid_server_attachments_name_the_space_and_problem(
-    attachments: str, message: str
+    attachments: object, message: str
 ) -> None:
     with pytest.raises(ValueError) as err:
-        spaces.from_yaml_spaces(
-            {"north": {"member_roles": [ACME], "mcp_servers": yaml.safe_load(attachments)}}
-        )
+        spaces.from_yaml_spaces({"north": {"member_roles": [ACME], "mcp_servers": attachments}})
     assert str(err.value) == "space 'north' mcp_servers" + message
 
 
@@ -645,6 +714,18 @@ def test_invalid_server_attachments_name_the_space_and_problem(
             {"b": {}, "a": {"enabled": False}},
         ),
         ({"mcp_servers": {"a": {"x": None}}}, ("a",), {"a": {"x": None}}),
+        pytest.param(
+            {"mcp_servers": _STORED_SERVER_SETTINGS},
+            ("records",),
+            _STORED_SERVER_SETTINGS,
+            id="stored-json-types",
+        ),
+        pytest.param(
+            {"mcp_servers": {"records": {"": 10 ** (_INTEGER_DIGITS - 1)}}},
+            ("records",),
+            {"records": {"": 10 ** (_INTEGER_DIGITS - 1)}},
+            id="integer-limit",
+        ),
     ],
 )
 def test_server_attachments_round_trip(
@@ -674,6 +755,10 @@ def test_server_blocks_are_independent_of_input_and_serialized_copies() -> None:
     assert spec.to_json()["mcp_servers"] == {
         "records": {"nested": [{"enabled": False, "limit": 0, "folders": [], "tags": {}}]}
     }
+    invalid = replace(spec, server_settings={"records": {"nested": [1.0]}})
+    with pytest.raises(ValueError) as err:
+        invalid.to_json()
+    assert str(err.value) == "space 'north' mcp_servers['records'] must use integers for numbers"
 
 
 def test_compiling_resolves_names_and_reading_the_stored_form_back_changes_nothing() -> None:

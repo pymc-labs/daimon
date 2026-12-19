@@ -61,7 +61,6 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Collection, Iterable, Mapping
-from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Final, Literal, NamedTuple, Protocol, cast
@@ -211,12 +210,18 @@ class SpaceSpec:
 
     def to_json(self) -> dict[str, Any]:
         """The stored form: the YAML's own keys, so reading it back is the same check."""
-        blocks = {name: dict(self.server_settings.get(name, {})) for name in self.mcp_servers}
+        blocks = {
+            name: _server_block(
+                self.server_settings.get(name, {}),
+                where=f"space {self.name!r} mcp_servers[{name!r}]",
+            )
+            for name in self.mcp_servers
+        }
         return {
             "rooms": list(self.rooms),
             "member_roles": list(self.member_roles),
             "guest_roles": list(self.guest_roles),
-            "mcp_servers": deepcopy(blocks) if any(blocks.values()) else list(self.mcp_servers),
+            "mcp_servers": blocks if any(blocks.values()) else list(self.mcp_servers),
             "repos_read": list(self.repos_read),
             "repos_write": list(self.repos_write),
             "agent": self.agent,
@@ -291,6 +296,55 @@ def _discord_ids(value: object, *, where: str, strict: bool) -> tuple[str, ...]:
     return tuple(dict.fromkeys(ids))
 
 
+def _server_block(raw: object, *, where: str) -> dict[str, JsonValue]:
+    invalid = f"{where} must be a JSON object of finite values"
+    try:
+        block = json_value(raw)
+    except ValueError:
+        # The copier can hit the interpreter's integer limit before making a copy.
+        block = None
+    else:
+        if not isinstance(block, dict):
+            raise ValueError(invalid) from None
+    if not isinstance(raw, Mapping):
+        raise ValueError(invalid) from None
+
+    pending: list[object] = [raw if block is None else block]
+    seen: set[int] = set()
+    while pending:
+        item = pending.pop()
+        if isinstance(item, Mapping | list):
+            # The original input can contain cycles when the copier refused it.
+            container = cast("Mapping[object, object] | list[object]", item)
+            identity = id(container)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            if isinstance(container, Mapping):
+                pending.extend(container)
+                pending.extend(container.values())
+            else:
+                pending.extend(container)
+        elif isinstance(item, bool):
+            continue
+        elif isinstance(item, int):
+            try:
+                too_large = len(str(abs(item))) > 131072
+            except ValueError:
+                too_large = True
+            if too_large:
+                raise ValueError(f"{where} contains an integer too large to store") from None
+        elif block is not None:
+            if isinstance(item, float):
+                raise ValueError(f"{where} must use integers for numbers") from None
+            if isinstance(item, str) and "\x00" in item:
+                raise ValueError(f"{where} must not contain U+0000") from None
+
+    if block is None:
+        raise ValueError(invalid) from None
+    return block
+
+
 def _server_settings(value: object, *, where: str) -> dict[str, dict[str, JsonValue]]:
     if value is None:
         return {}
@@ -308,14 +362,7 @@ def _server_settings(value: object, *, where: str) -> dict[str, dict[str, JsonVa
         name = _text(key, where=where)
         if name in blocks:
             raise ValueError(f"{where} names {name!r} twice")
-        error = f"{where}[{name!r}] must be a JSON object of finite values"
-        try:
-            block = json_value(raw_block)
-        except ValueError:
-            raise ValueError(error) from None
-        if not isinstance(block, dict):
-            raise ValueError(error)
-        blocks[name] = block
+        blocks[name] = _server_block(raw_block, where=f"{where}[{name!r}]")
     return blocks
 
 

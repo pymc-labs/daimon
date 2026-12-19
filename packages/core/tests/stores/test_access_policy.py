@@ -5,8 +5,10 @@ from __future__ import annotations
 import ast
 import json
 import re
+import sys
 import uuid
 from collections.abc import Awaitable, Callable
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -109,7 +111,28 @@ async def _stored(session: AsyncSession, tenant_id: object) -> dict[str, object]
 
 @pytest.mark.parametrize(
     "attachments",
-    [[], {"records": {"keep": False, "empty": None}}],
+    [
+        [],
+        {
+            "records": {
+                "v": [
+                    None,
+                    False,
+                    True,
+                    0,
+                    -1,
+                    100000000000000000000,
+                    "1e20",
+                    "é",
+                    "😀",
+                    "\u0001",
+                    "\\u0000",
+                    {},
+                    [],
+                ]
+            }
+        },
+    ],
     ids=["list", "mapping"],
 )
 async def test_spaces_and_excluded_rooms_round_trip_and_are_left_out_while_empty(
@@ -128,6 +151,10 @@ async def test_spaces_and_excluded_rooms_round_trip_and_are_left_out_while_empty
     policy = TenantAccessPolicy(**compiled)
     await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
     db_session.expire_all()
+    stored = await _stored(db_session, tenant.id)
+    assert json.dumps(stored["spaces"]["team"]["mcp_servers"], sort_keys=True) == json.dumps(
+        attachments, sort_keys=True
+    )
     loaded = await load_access_policy(db_session, tenant_id=tenant.id)
     assert (loaded.spaces, loaded.excluded_room_ids) == (compiled["spaces"], ("401",))
     assert json.dumps(loaded.spaces["team"]["mcp_servers"], sort_keys=True) == json.dumps(
@@ -136,31 +163,134 @@ async def test_spaces_and_excluded_rooms_round_trip_and_are_left_out_while_empty
 
 
 @pytest.mark.parametrize(
-    ("space", "problem"),
+    ("attachments", "problem", "insert_unreadable"),
     [
-        ({"agent": "a-1"}, "role"),
-        (
-            {"member_roles": ["301"], "mcp_servers": {"notes": {}, "records": []}},
-            r"mcp_servers\['records'\] must be a JSON object of finite values",
+        pytest.param(
+            None, " names no member_roles or guest_roles: nobody could use it", True, id="no-roles"
+        ),
+        pytest.param(
+            {"archive": {}, "records": []},
+            " mcp_servers['records'] must be a JSON object of finite values",
+            True,
+            id="malformed-block",
+        ),
+        pytest.param(
+            {"records": {"v": 1.5}},
+            " mcp_servers['records'] must use integers for numbers",
+            True,
+            id="stored-float",
+        ),
+        pytest.param(
+            {"records": {"v": [1.0]}},
+            " mcp_servers['records'] must use integers for numbers",
+            False,
+            id="one-float",
+        ),
+        pytest.param(
+            {"records": {"v": [0.25]}},
+            " mcp_servers['records'] must use integers for numbers",
+            False,
+            id="fraction",
+        ),
+        pytest.param(
+            {"records": {"v": [0.0]}},
+            " mcp_servers['records'] must use integers for numbers",
+            False,
+            id="zero-float",
+        ),
+        pytest.param(
+            {"records": {"v": [-0.0]}},
+            " mcp_servers['records'] must use integers for numbers",
+            False,
+            id="negative-zero",
+        ),
+        pytest.param(
+            {"records": {"v": [1e20]}},
+            " mcp_servers['records'] must use integers for numbers",
+            False,
+            id="large-exponent",
+        ),
+        pytest.param(
+            {"records": {"v": [1e-20]}},
+            " mcp_servers['records'] must use integers for numbers",
+            False,
+            id="small-exponent",
+        ),
+        pytest.param(
+            {"records": {"v": ["a\u0000b"]}},
+            " mcp_servers['records'] must not contain U+0000",
+            False,
+            id="nul-value",
+        ),
+        pytest.param(
+            {"records": {"v": [{"a\u0000b": "value"}]}},
+            " mcp_servers['records'] must not contain U+0000",
+            False,
+            id="nul-key",
+        ),
+        pytest.param(
+            {"records": {"v": ["\ud800"]}},
+            " mcp_servers['records'] must be a JSON object of finite values",
+            False,
+            id="unpaired-surrogate",
+        ),
+        pytest.param(
+            {"records": {"v": [{1: "bad"}]}},
+            " mcp_servers['records'] must be a JSON object of finite values",
+            False,
+            id="non-text-key",
+        ),
+        pytest.param(
+            {"records": {"v": [date(2026, 12, 19)]}},
+            " mcp_servers['records'] must be a JSON object of finite values",
+            False,
+            id="date",
+        ),
+        pytest.param(
+            {"records": {"v": [float("inf")]}},
+            " mcp_servers['records'] must be a JSON object of finite values",
+            False,
+            id="infinite",
+        ),
+        pytest.param(
+            {"records": {"v": [10 ** min(sys.get_int_max_str_digits() or 131072, 131072)]}},
+            " mcp_servers['records'] contains an integer too large to store",
+            False,
+            id="over-integer-limit",
         ),
     ],
-    ids=["no-roles", "malformed-block"],
 )
 async def test_spaces_that_fail_their_checks_are_refused_and_a_stored_one_fails_closed(
-    db_session: AsyncSession, space: dict[str, object], problem: str
+    db_session: AsyncSession, attachments: object, problem: str, insert_unreadable: bool
 ) -> None:
     tenant = await make_tenant(db_session, platform="discord", workspace_id="900")
-    policy = TenantAccessPolicy(spaces={"team": space})
-    await db_session.execute(
-        text(
-            "INSERT INTO tenant_access_policies (tenant_id, policy) VALUES (:t, CAST(:p AS jsonb))"
-        ),
-        {"t": tenant.id, "p": json.dumps({"spaces": {"team": space}})},
+    space = (
+        {"agent": "a-1"}
+        if attachments is None
+        else {
+            "member_roles": ["301"],
+            "mcp_servers": attachments,
+        }
     )
-    with pytest.raises(AccessPolicyUnreadable):
-        await load_access_policy(db_session, tenant_id=tenant.id)
-    with pytest.raises(ValueError, match=problem):
+    policy = TenantAccessPolicy(spaces={"north": space})
+    assert await set_access_policy(db_session, tenant_id=tenant.id, policy=OPEN_ACCESS_POLICY) == 1
+    before = await _stored(db_session, tenant.id)
+    with pytest.raises(ValueError) as err:
         await set_access_policy(db_session, tenant_id=tenant.id, policy=policy)
+    assert str(err.value) == "space 'north'" + problem
+    assert await _stored(db_session, tenant.id) == before
+    assert await policy_revision(db_session, tenant_id=tenant.id) == 1
+
+    if insert_unreadable:
+        unreadable = await make_tenant(db_session, platform="discord", workspace_id="901")
+        await db_session.execute(
+            text(
+                "INSERT INTO tenant_access_policies (tenant_id, policy) VALUES (:t, CAST(:p AS jsonb))"
+            ),
+            {"t": unreadable.id, "p": json.dumps({"spaces": {"north": space}})},
+        )
+        with pytest.raises(AccessPolicyUnreadable):
+            await load_access_policy(db_session, tenant_id=unreadable.id)
     with pytest.raises(ValueError, match="numeric"):
         TenantAccessPolicy(excluded_room_ids=("general",))
 

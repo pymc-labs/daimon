@@ -366,13 +366,43 @@ async def test_a_room_kept_for_an_agent_cannot_be_pinned_to_a_space(
     assert await _revision(w) == 0
 
 
-@pytest.mark.parametrize("configured", [False, True], ids=["list", "mapping"])
+@pytest.mark.parametrize(
+    "attachments",
+    [
+        pytest.param(["records", "archive"], id="list"),
+        pytest.param({"records": RECORDS, "archive": {}}, id="mapping"),
+        pytest.param(
+            {
+                "records": {
+                    "v": [
+                        None,
+                        False,
+                        True,
+                        0,
+                        -1,
+                        100000000000000000000,
+                        "1e20",
+                        "é",
+                        "😀",
+                        "\u0001",
+                        "\\u0000",
+                        {},
+                        [],
+                    ]
+                }
+            },
+            id="stored-json-types",
+        ),
+        pytest.param({"records": {"a\u0085b": "a\u0085b"}}, id="unicode-line-break"),
+    ],
+)
 async def test_export_reads_back_as_no_change(
-    schema_sessionmaker: async_sessionmaker[AsyncSession], tmp_path: Path, configured: bool
+    schema_sessionmaker: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    attachments: list[str] | dict[str, object],
 ) -> None:
     w = await _world(schema_sessionmaker)
     doc = yaml.safe_load(FILE)
-    attachments = {"records": RECORDS, "archive": {}} if configured else ["records", "archive"]
     doc["spaces"]["north"]["mcp_servers"] = attachments
     path = _file(tmp_path, yaml.safe_dump(doc, sort_keys=False))
     first = await _check(w, path)
@@ -381,7 +411,7 @@ async def test_export_reads_back_as_no_change(
     assert "example-org/north-tools" in exported and f"'{SOUTH_ROOM}'" in exported
     actual = yaml.safe_load(exported)["spaces"]["north"]["mcp_servers"]
     assert json.dumps(actual, sort_keys=True) == json.dumps(attachments, sort_keys=True)
-    if configured:
+    if attachments == {"records": RECORDS, "archive": {}}:
         assert (
             'Space "north" changes the settings for "records" (drive, meetings). '
             "The server decides what these settings open."
@@ -449,18 +479,37 @@ async def test_apply_is_bound_to_the_policy_the_check_showed(
 
 
 @pytest.mark.parametrize(
-    ("before", "after"),
+    ("before", "after", "refusal"),
     [
-        ({"drive": {"folders": [{"shared": False}]}}, {"drive": {"folders": [{"shared": 0}]}}),
-        ({}, {"optional": None}),
+        pytest.param(
+            {"drive": {"folders": [{"shared": False}]}},
+            {"drive": {"folders": [{"shared": 0}]}},
+            None,
+            id="nested-type",
+        ),
+        pytest.param({}, {"optional": None}, None, id="null-presence"),
+        pytest.param(
+            {"v": 1},
+            {"v": 1.0},
+            "The Spaces file has a problem: space 'north' mcp_servers['records'] "
+            "must use integers for numbers. Nothing was changed.",
+            id="float",
+        ),
+        pytest.param(
+            {"v": 1},
+            {"v": "a\u0000b"},
+            "The Spaces file has a problem: space 'north' mcp_servers['records'] "
+            "must not contain U+0000. Nothing was changed.",
+            id="nul",
+        ),
     ],
-    ids=["nested-type", "null-presence"],
 )
 async def test_apply_refuses_a_server_settings_edit_after_check(
     schema_sessionmaker: async_sessionmaker[AsyncSession],
     tmp_path: Path,
     before: dict[str, object],
     after: dict[str, object],
+    refusal: str | None,
 ) -> None:
     w = await _world(schema_sessionmaker)
     doc = yaml.safe_load(FILE)
@@ -470,8 +519,12 @@ async def test_apply_refuses_a_server_settings_edit_after_check(
     shown = _base(await _check(w, path))
     north["mcp_servers"]["records"] = after
     path.write_text(yaml.safe_dump(doc))
-    with pytest.raises(SpacesRefused, match="differs from what the check showed"):
+    with pytest.raises(SpacesRefused) as err:
         await _apply(w, path, shown, stage_only=True)
+    if refusal is None:
+        assert "differs from what the check showed" in str(err.value)
+    else:
+        assert str(err.value) == refusal
     async with w.sessions() as session:
         assert (await space_store.space_ids(session, tenant_id=w.tenant)).named == {}
         assert await space_store.room_pins(session, tenant_id=w.tenant) == {}

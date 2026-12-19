@@ -1277,7 +1277,7 @@ async def spaces_export(
         f"# The Spaces of workspace {tenant_id}, at access settings revision {base.rev}.\n"
         "# Add why: and approved_by: before you apply a change.\n"
     )
-    return head + yaml.safe_dump(doc, sort_keys=False, allow_unicode=True)
+    return head + yaml.safe_dump(doc, sort_keys=False, allow_unicode=False)
 
 
 # ---- The commands ----------------------------------------------------------------------------
