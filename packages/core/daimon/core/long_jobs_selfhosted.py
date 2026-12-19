@@ -207,15 +207,14 @@ class SelfHostedLongJobPort:
         self.poll_s, self.clock = poll_s, clock
 
     def limit_usd(self, job: LongJob) -> Decimal:
-        """The harness's own limit, in model cost: `over_limit` adds infrastructure and markup."""
-        limit = min(job.max_usd, self.settings.long_jobs.max_usd)
-        return limit / max(self.settings.billing.markup, Decimal(1))
+        """The job's limit in provider cost before markup, as every provider's long job has."""
+        return min(job.max_usd, self.settings.long_jobs.max_usd)
 
     async def over_limit(self, job: LongJob) -> bool:
-        """Whether the job's billed cost, infrastructure and markup included, passed its limit."""
+        """Whether the job's cost before markup, infrastructure included, passed its limit."""
         async with self.sm() as db:
-            billed = await jobs_store.session_cost(db, job)
-        return billed > min(job.max_usd, self.settings.long_jobs.max_usd)
+            cost = await jobs_store.session_cost(db, job)
+        return cost > self.limit_usd(job)
 
     def scope(self, job: LongJob) -> Scope:
         return session_scope(
@@ -274,7 +273,7 @@ class SelfHostedLongJobPort:
             model=model,
             max_tool_calls=5,
             deadline_s=left,
-            # The harness stops at the job's limit, in provider cost: billing adds the markup.
+            # The harness counts model cost alone: `over_limit` adds infrastructure.
             turn=TurnOptions(max_cost_usd=self.limit_usd(job), command_s=left),
         )
         records = resource_scope(tenant_id=str(job.tenant_id))

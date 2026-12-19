@@ -166,8 +166,8 @@ async def test_each_request_is_billed_once_to_the_jobs_owner(
 async def test_a_job_whose_billed_cost_passes_its_limit_stops_at_the_next_poll(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The harness's limit is model cost alone; infrastructure and markup are billed on top,
-    so the job checks its billed cost each poll and stops itself past the limit."""
+    """The harness's limit counts model cost alone; infrastructure is billed on top, so the
+    job checks its cost each poll and stops itself past the limit."""
     events = SimpleNamespace(
         replay=AsyncMock(return_value=((), True)), observations=lambda _ref: ()
     )
@@ -179,6 +179,21 @@ async def test_a_job_whose_billed_cost_passes_its_limit_stops_at_the_next_poll(
     with pytest.raises(WorkerBudgetReached):
         await port.drive(make_job(), resume=True, send_guard=_nothing)
     port.interrupt.assert_awaited_once()
+
+
+@pytest.mark.parametrize(("cost", "over"), [("5", False), ("5.01", True)])
+async def test_a_jobs_limit_is_its_cost_before_markup_as_on_every_provider(
+    monkeypatch: pytest.MonkeyPatch, cost: str, over: bool
+) -> None:
+    """As a Claude job's poll and budget do (`long_jobs`, `long_jobs_ma`): markup never
+    lowers the limit, for the harness or for the poll."""
+    billing = SETTINGS.billing.model_copy(update={"markup": Decimal("1.25")})
+    settings = SETTINGS.model_copy(update={"billing": billing})
+    sm: Any = lambda: _nothing()  # noqa: E731
+    port = mod.SelfHostedLongJobPort(sm, settings, http=AsyncMock())
+    monkeypatch.setattr(mod.jobs_store, "session_cost", AsyncMock(return_value=Decimal(cost)))
+    assert port.limit_usd(make_job()) == Decimal(5)
+    assert await port.over_limit(make_job()) is over
 
 
 class _Driver:
