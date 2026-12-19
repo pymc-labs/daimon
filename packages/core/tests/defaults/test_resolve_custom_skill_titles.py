@@ -7,7 +7,6 @@ import uuid
 import httpx
 from anthropic import AsyncAnthropic
 from daimon.core.anthropic_guard import ANTHROPIC_UNCONFIGURED_PLACEHOLDER
-
 from daimon.core.defaults.skills import resolve_custom_skill_titles
 from daimon.testing.builders import skill_listed
 from daimon.testing.ma_models import ma_agent
