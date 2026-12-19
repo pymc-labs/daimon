@@ -62,7 +62,27 @@ mode platform checks only with its mandatory fake adapter and no credentials.
 | `HARNESS_REQUIRED_ROLE` | Optional Entra application role required in addition to caller identity |
 | `HARNESS_VERSION` | Image git SHA for the authenticated health response |
 
-The request's `model` is the Azure deployment name. MCP `headers_env` values
+The request's `model` is `<provider>/<model>` (the Azure deployment name for
+`azure`); a bare id belongs to `HARNESS_DEFAULT_PROVIDER`.
+
+A gateway's own search tool is named in the providers file. The relay adds
+`web_search_tool` to the request's `tools` and charges `web_search_price`
+(USD per search) for a model that lists no price of its own; Daimon runs no
+search itself, so a gateway without one offers none. Every model of the
+built-in `openrouter` provider searches (`{type = "openrouter:web_search"}`, at
+a ceiling of 0.015 USD).
+
+```toml
+[[provider]]
+id = "acme"
+api = "chat_completions"
+base_url = "https://llm.example.com/v1"
+key_env = "ACME_KEY"
+web_search_tool = { type = "acme:web_search" }
+web_search_price = "0.01"
+```
+
+MCP `headers_env` values
 are operator credential references, captured in memory before connecting. All
 tools default to automatic execution; `tool_policy: {"write": "ask"}` requests
 approval for a named tool (MCP names use `server/tool`). `deny` hides and refuses
@@ -75,8 +95,8 @@ virtual environment name. A fresh turn supplies its full bearer in
 in `os.environ`. Other servers cannot use that reference. The credential is
 excluded from request bodies, replay claims, logs and history, and known token
 values are redacted if an upstream tool echoes them. A replay needs no header.
-The Foundry gateway's documented allowlist does not include this header. Deployment must verify forwarding live. If stripped, use direct ACA ingress for MCP
-turns until a credential-exchange route is provided.
+The Foundry gateway's allowlist does not include this header, so MCP turns
+need direct ACA ingress.
 
 Startup credentials are captured in memory, removed from `os.environ`, and
 Linux `prctl(PR_SET_DUMPABLE, 0)` blocks same-UID reads of harness environment
@@ -191,73 +211,29 @@ older history and compacting large tool outputs, with a `context_truncated`
 notice; reasoning items and their paired calls/results from the current turn
 are retained together.
 
-## Foundry hosted-agent deployment
+## Foundry hosted agents
 
-Daimon's host does not use the Invocations transport or Entra sign-in: it
-reaches a harness with a bearer token over HTTP(S). This section is for other
-clients.
+Foundry hosted deployment is not supported. Daimon's host reaches a harness with
+a bearer token over HTTP(S), and the Foundry gateway strips `Authorization`.
+Its `x-agent-*` headers are unsigned, so a tool process could forge them over
+loopback. `HARNESS_AUTH_MODE=foundry_gateway` therefore refuses startup. Run
+the image (Linux amd64 and arm64, port 8088, `/readiness` for health probes)
+on Azure Container Apps with private ingress and bearer authentication, or
+with Compose.
 
-The image is Linux amd64, serves port 8088, and exposes `/readiness` for platform
-health probes. Build it, publish it to ACR, then register an agent version using
-the image digest and the Invocations 2.0.0 protocol. The Foundry project identity
-needs image-pull permissions; the running agent identity needs model access.
-The deployment reference specifies the container contract, protocol versions,
-and environment injection. This image uses a custom FastAPI server rather than
-a protocol-library-owned loop. [Container deployment reference](https://learn.microsoft.com/azure/foundry/agents/how-to/deploy-hosted-agent).
-
-The gateway's Responses protocol accepts OpenAI `/responses` requests and owns
-conversation/stream lifecycle. C3 is a custom protocol and uses Invocations:
+Other clients can still send the Invocations 2.0.0 envelope, which wraps one C3
+call:
 
 ```text
-POST {project}/agents/{name}/endpoint/protocols/invocations
-     ?api-version=v1&agent_session_id=<sandbox-id>
-Authorization: Bearer <Entra access token>
-Accept: application/json
+POST /invocations
+Authorization: Bearer <HARNESS_TOKEN>
 
 {"c3":{"method":"POST","path":"/v0/turns","query":{},"body":{...}}}
 ```
 
-`POST /invocations` dispatches the envelope to the same C3 handlers, preserving
-JSON status and SSE content. For replay, wrap a GET path and `query:{"after_seq":N}`;
-for approval/cancel, wrap the corresponding POST path. Every request must route
-to the same Foundry sandbox. This container's downstream Azure OpenAI Responses
-calls are separate from the gateway protocol.
-
-As documented on 2026-10-20, hosted-agent regions are Australia East, Brazil
-South, Canada Central/East, Central US, East US/2, France Central, Germany West
-Central, Italy North, Japan East/West, Korea Central, North Central US, Norway
-East, Poland Central, South Africa North, South Central US, South India,
-Southeast Asia, Spain Central, Sweden Central, Switzerland North/West, UAE
-North, UK South/West, West Central US, West Europe, West US/3. Model quota and
-availability must be checked separately. [Protocols and regions](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agents).
-
-For Invocations the sandbox ID belongs in the query string, not the C3 body.
-The driver keeps that ID separate from its mux session ID. Foundry restores
-`$HOME` and uploaded files after idle eviction; the default idle window is 15
-minutes, configurable from 2–60 minutes, and inactive sessions expire after
-30 days. A bearer token for `https://ai.azure.com/.default` authenticates gateway
-calls. [Session routing, lifetime and authentication](https://learn.microsoft.com/azure/foundry/agents/how-to/manage-hosted-sessions).
-
-Live deployment gates remain: whether a client-chosen `sh-<hash>` sandbox ID
-creates a session (the docs show server-created IDs reused later); whether
-SSE pass-through and buffering; invocation request timeout; HOME ownership and PyMC import at the
-selected CPU/memory tier. These have not been tested on Azure. Use JSON acceptance
-plus polling as the baseline; no turn depends on a long-lived gateway stream.
-Do not infer an HTTP timeout from the session idle timeout.
-
-The gateway strips `Authorization`; unsigned `x-agent-*` headers can also be
-forged by tool processes over loopback. `HARNESS_AUTH_MODE=foundry_gateway`
-therefore refuses startup until a verified platform proof or network boundary
-is available. The initial deployment uses direct ACA transport with private
-ingress and bearer authentication. Foundry hosted deployment remains
-pending verification of a secure gateway proof and UID switching.
-[Gateway headers and runtime contract](https://learn.microsoft.com/azure/foundry/agents/concepts/hosted-agent-contract).
-
-Choose ACA dynamic sessions with Azure Files mounted at HOME if the target
-region/quota, image size/Python stack, gateway isolation, custom session ID or
-concurrent polling requirements cannot be met by Foundry. Preserve the direct
-C3 endpoints and the same image; verify persistence and cancellation in that
-environment before using it for a tenant.
+`POST /invocations` dispatches the envelope to the same C3 handlers, keeping
+JSON status and SSE content. To replay, wrap a GET path with
+`query:{"after_seq":N}`; to approve or cancel, wrap the matching POST path.
 
 ## Azure Container Apps session-pool routing
 
