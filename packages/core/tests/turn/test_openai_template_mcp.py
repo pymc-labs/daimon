@@ -576,6 +576,70 @@ async def test_a_tool_the_owner_turned_off_after_the_switch_keeps_it(template, s
     assert "search_tools" not in mcp["allowed_tools"], "the tool turned off never runs"
 
 
+async def isolated_representations(request, router, monkeypatch, *, memory: bool):
+    """The agent's representation as it is, then marked isolated, from one Daimon catalogue
+    (its memory tools listed or not), at a place whose features change nothing else."""
+    from anthropic.types.beta import BetaManagedAgentsAgent
+    from daimon.core.defaults.metadata import MA_METADATA_KEY_ISOLATED
+    from daimon.core.features.snapshot import FeaturePlace, FeatureSnapshot
+    from daimon.core.host_memory import HOST_MEMORY_TOOLS
+    from daimon.core.mcp_oauth import discovery
+    from daimon.core.turn.runtime_manifest import capture_preparation_source
+
+    catalogue = frozenset({"search_tools", "call_tool", *(HOST_MEMORY_TOOLS if memory else ())})
+
+    async def listed(_url, _token):
+        return catalogue
+
+    monkeypatch.setattr(discovery, "list_mcp_tools", listed)
+    place = FeaturePlace(request.tenant_id, request.platform, "channel", None)
+    features = FeatureSnapshot(place, 0)
+    request = replace(request, admission=replace(request.admission, features=features))
+    plain = await capture_preparation_source(request, fresh=True)
+    native = request.admission.agent.model_dump(mode="json")
+    native["metadata"] = {**(native.get("metadata") or {}), MA_METADATA_KEY_ISOLATED: "true"}
+    router.add_agent(BetaManagedAgentsAgent.model_validate(native))
+    router.routes.insert(0, router.routes.pop())  # the marked record answers first
+    isolated = await capture_preparation_source(request, fresh=True)
+    assert isolated.representations and len(plain.representations) == len(isolated.representations)
+    return plain, isolated
+
+
+def assert_isolated_like_claude(plain, isolated) -> None:
+    """Claude hides an isolated agent's Daimon server and mounts its memory: the same here,
+    and every other part of the reply (tools, skills, sandbox, named losses) as it was."""
+    from daimon.core.host_memory import HOST_MEMORY_TOOLS
+    from daimon.core.turn.runtime_manifest import preview_source_drops, represented_source
+
+    for before, after in zip(plain.representations, isolated.representations, strict=True):
+        ran = set(before.target.mcp_servers[0].tool_policy["allowed_tools"])  # pyright: ignore[reportArgumentType]
+        assert {"search_tools", "call_tool"} <= ran, "not isolated, its Daimon tools run"
+        own = ran & set(HOST_MEMORY_TOOLS)  # its own memory, where the provider mounts it
+        servers = {s.name: set(s.tool_policy["allowed_tools"]) for s in after.target.mcp_servers}  # pyright: ignore[reportArgumentType]
+        assert servers == ({"daimon-mcp": own} if own else {}), "no Daimon tools"
+        kept = ("tools", "skills")
+        assert [getattr(after.target, k) for k in kept] == [getattr(before.target, k) for k in kept]
+        # The mark is part of the agent, so only its pin moves with it.
+        moved = {"target", "source_pin"}
+        assert after.model_dump(exclude=moved) == before.model_dump(exclude=moved)
+        assert represented_source(isolated, after.target) == after, "the turn verifies it"
+        model = after.target.model
+        drops = preview_source_drops(isolated, model).declared_drops
+        assert drops == preview_source_drops(plain, model).declared_drops, "nothing else is lost"
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+@pytest.mark.parametrize("memory", [True, False], ids=["memory", "no memory"])
+async def test_an_isolated_agent_gets_no_daimon_tools_and_keeps_the_rest(
+    template, switched_request, monkeypatch, memory
+):
+    request, *_ = template
+    plain, isolated = await isolated_representations(
+        request, switched_request[5], monkeypatch, memory=memory
+    )
+    assert_isolated_like_claude(plain, isolated)
+
+
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
 async def test_new_instructions_after_the_switch_keep_it(template, switched_request):
     """An edit that changes neither the model nor the losses (Daimon rewriting an

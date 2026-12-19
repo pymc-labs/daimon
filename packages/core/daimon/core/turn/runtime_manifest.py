@@ -843,11 +843,18 @@ async def _capture_source_capabilities(
             off = {name for name, on in request.admission.toolset.builtins.items() if not on}
             if off & _EXECUTION_TOOLS:
                 off |= _EXECUTION_TOOLS
+            toolset = request.admission.toolset
             hidden = (
-                request.admission.toolset.hidden_daimon_tools | (off & {WEB_FETCH_TOOL})
+                toolset.hidden_daimon_tools | (off & {WEB_FETCH_TOOL})
                 if template
                 else frozenset[str]()
             )
+            if not toolset.daimon_tools:
+                from daimon.core.host_memory import HOST_MEMORY_TOOLS
+
+                # An agent marked isolated has no Daimon tools, as Claude hides its server;
+                # its own memory stays, as Claude mounts the store (`SessionToolset`).
+                hidden = hidden | (catalogue - set(HOST_MEMORY_TOOLS))
             if settings is not None and deployment_on_everywhere(
                 settings, "host_call_gate", request.answers_on or (request.platform,)
             ):
@@ -866,7 +873,9 @@ async def _capture_source_capabilities(
                 )
                 for name, permission in permissions.items()
             }
-            if not any(permission == "auto" for permission in permissions.values()):
+            # With nothing left to run, an isolated agent's reply mounts no Daimon server.
+            serves = any(permission == "auto" for permission in permissions.values())
+            if not serves and toolset.daimon_tools:
                 raise ValueError("source has no automatically executable MCP tools")
             # URL fetching has no native hosted-Agents tool. Keep the exact
             # source capability visible as a declared loss instead of silently
@@ -1014,7 +1023,8 @@ async def _capture_source_capabilities(
                 spec,
                 connection,
                 provider=profile.provider,
-                relay_on=settings is not None
+                relay_on=serves
+                and settings is not None
                 and deployment_on_everywhere(
                     settings, "mcp_connector_relay", request.answers_on or (request.platform,)
                 ),
@@ -1145,7 +1155,7 @@ async def _capture_source_capabilities(
                 metadata=spec.metadata,
                 tools=mapped_tools,
                 skills=tuple(item.target for item in inputs.skills),
-                mcp_servers=(connection, *relayed),
+                mcp_servers=(connection, *relayed) if serves else (),
             )
             # The agent's keys go as a file in the provider's sandbox (`provider_env`).
             keys = (

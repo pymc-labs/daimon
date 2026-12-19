@@ -52,6 +52,7 @@ from .test_gemini_full_source import (
 )
 from .test_gemini_full_source import source_mcp as source_mcp
 from .test_gemini_runtime_transport import clients_for
+from .test_openai_template_mcp import assert_isolated_like_claude, isolated_representations
 
 AGENT_READS_UNSEEN: list[bool] = []
 """Agent reads Google answers not found while it holds the agent (one per entry)."""
@@ -802,6 +803,18 @@ async def test_gated_and_publishing_tools_stay_unavailable_in_a_template(templat
     assert allowed == {"search_tools", "call_tool"}
     assert set(representation.unavailable_mcp_tools) == {f"mcp_tool:daimon-mcp:{t}" for t in GATED}
     assert represented_source(captured, representation.target) == representation
+
+
+@pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
+@pytest.mark.parametrize("memory", [True, False], ids=["memory", "no memory"])
+async def test_an_isolated_agent_gets_no_daimon_tools_and_keeps_the_rest(
+    template, switched_request, monkeypatch, memory
+):
+    request, *_ = template
+    plain, isolated = await isolated_representations(
+        request, switched_request[5], monkeypatch, memory=memory
+    )
+    assert_isolated_like_claude(plain, isolated)
 
 
 @pytest.mark.parametrize("switched_request", [PARAMS], indirect=True)
