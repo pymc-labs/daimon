@@ -28,7 +28,7 @@ import pytest
 from anthropic import AsyncAnthropic
 from daimon.adapters.mcp.server import create_mcp_app
 from daimon.core.access_policy import TenantAccessPolicy
-from daimon.core.channel_backend import channel_ref, set_channel_backend
+from daimon.core.channel_backend import record_born_backend
 from daimon.core.config import DatabaseSettings, McpSettings, Settings
 from daimon.core.confirmation import ConfirmationHook
 from daimon.core.defaults.owned import owned_scope
@@ -67,7 +67,6 @@ from daimon_harness.pi_history import Entry, append_message
 from daimon_harness.providers import load_registry
 from daimon_harness.relay import provider_auth
 from daimon_harness.service import create_app
-from mux.contracts.config import BackendConfig
 from mux.contracts.extensions import ExtensionConfig
 from mux.contracts.ids import ModelRef
 from mux.contracts.resources import AgentSpec, EnvironmentSpec, ToolSpec
@@ -167,7 +166,7 @@ class Reply:
 
 @dataclass
 class E2E:
-    """A prepaid team whose channel runs `MODEL` on the harness, and the services it uses."""
+    """A prepaid team whose own agent runs `MODEL` on the harness, and the services it uses."""
 
     sessionmaker: async_sessionmaker[AsyncSession]
     deps: Any
@@ -373,10 +372,14 @@ async def selfhosted_e2e(
     )
     async with sm() as db, db.begin():
         await selfhosted_catalog.upsert_setup(db, setup)
-        await set_channel_backend(
+        # The team's own agent runs on the harness wherever it answers; no channel names it.
+        await record_born_backend(
             db,
-            channel_ref(tenant.id, PLATFORM, CHANNEL),
-            BackendConfig(backend="selfhosted", profile="selfhosted.loop", model=MODEL),
+            tenant_id=tenant.id,
+            record_id=agent.ref.id,
+            agent_name="e2e",
+            provider="selfhosted",
+            model=MODEL,
         )
     no_anthropic = cast("AsyncAnthropic", _NoAnthropic())
     deps = replace(

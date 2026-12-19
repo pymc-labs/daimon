@@ -2011,9 +2011,16 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
                         raise AgentBackendRefused("revision_busy")
     timeout = remaining_s(request.deadline, now=request.now(), refuse_expired=True)
     owned = request.admission.agent.id.startswith("dm_agent_")
+    # A self-hosted record on its own loop runs its admitted version as it is, as a
+    # channel's pin runs it: nothing is translated, so there is nothing to prove.
+    runs_itself = (
+        setting is None
+        and request.admission.agent.id.startswith("sh_agent_")
+        and revision.backend == LOOP.provider
+    )
     source = await asyncio.wait_for(
         capture_preparation_source(request, fresh=True)
-        if setting is not None or owned
+        if setting is not None or owned or runs_itself
         else capture_preparation_source(request),
         timeout=timeout,
     )
@@ -2040,7 +2047,18 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
     native = revision.profile == backend_profile(spec.model.provider)
     # A Daimon record born on this profile runs there with no switch.
     born_native = setting is None and owned and native
-    if born_native:
+    if runs_itself:
+        from daimon.core.stores.selfhosted_resources import SelfHostedAgents
+
+        records = SelfHostedAgents(request.deps.sessionmaker)
+        own = await records.retrieve_version(
+            request.scope,
+            records.record_ref(request.scope, request.admission.agent.id),
+            request.admission.agent.version,
+        )
+        model = ModelRef(provider=LOOP.provider, id=revision.model or own.spec.model.id)
+        target = own.spec.model_copy(update={"model": model})
+    elif born_native:
         target = preview_source_drops(
             source,
             ModelRef(provider=revision.backend, id=revision.model or spec.model.id),
@@ -2074,18 +2092,22 @@ async def prepare_source(request: ProviderPreparationRequest) -> ProviderPrepara
         and not target.declared_drops
         and native
     )
-    missing = classify_source_obligations(
-        source,
-        target,
-        retained_agent=source.source.ref if retain_native else None,
-        environment=source.environment.spec
-        if retain_native and source.environment
-        else represented.environment
-        if (represented := represented_source(source, target)) is not None
-        else None,
-        resources=source.resource_requirements if retain_native else (),
-        asks_before_publishing=request.admission.asks_before_publishing,
-        target_effort=revision.effort,
+    missing = (
+        frozenset[str]()
+        if runs_itself
+        else classify_source_obligations(
+            source,
+            target,
+            retained_agent=source.source.ref if retain_native else None,
+            environment=source.environment.spec
+            if retain_native and source.environment
+            else represented.environment
+            if (represented := represented_source(source, target)) is not None
+            else None,
+            resources=source.resource_requirements if retain_native else (),
+            asks_before_publishing=request.admission.asks_before_publishing,
+            target_effort=revision.effort,
+        )
     )
     if missing:
         raise UnsupportedCapability(tuple(sorted(missing)), revision.profile)

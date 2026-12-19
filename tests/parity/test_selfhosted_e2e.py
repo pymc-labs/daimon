@@ -25,7 +25,7 @@ from daimon.adapters.cli.run import chat as cli_chat
 from daimon.core import context_provider
 from daimon.core.agent_chat_turns import AgentChats, conversation_of, personless_caller
 from daimon.core.authz import Subject
-from daimon.core.channel_backend import record_born_backend
+from daimon.core.channel_backend import channel_ref, current_backend
 from daimon.core.confirmation import ConfirmationAnswer, ConfirmationPrompt
 from daimon.core.context_provider import (
     ContextProviders,
@@ -64,7 +64,6 @@ from daimon.testing.turn_fakes import RecordingLifecycle
 from daimon_harness import relay, workspace_archive
 from mux.contracts.ids import SkillRef
 from mux.contracts.resources import AgentPatch, ToolSpec
-from mux.profiles.selfhosted import LOOP
 from mux.testing.fake_model_server import Usage, say
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
@@ -73,8 +72,8 @@ from .selfhosted_e2e import (
     CHANNEL,
     E2E,
     MARKUP,
-    MODEL,
     PERSON,
+    PLATFORM,
     PROMPT,
     cost,
     replying,
@@ -553,31 +552,13 @@ async def test_a_record_that_appears_after_the_quick_lookups_settles_the_estimat
     assert not await e2e.estimated()
 
 
-async def on_its_own_backend(e2e: E2E) -> Any:
-    """The agent runs on the harness wherever it is asked, as `daimon selfhosted init` leaves
-    a team's own agent; an agent chat has no channel to name its backend."""
-    e2e.deps = replace(e2e.deps, agent_backends=True)
-    agents, scope = SelfHostedAgents(e2e.sessionmaker), owned_scope(e2e.tenant_id, None)
-    agent = await agents.resolve(scope, "e2e")
-    async with e2e.sessionmaker.begin() as db:
-        await record_born_backend(
-            db,
-            tenant_id=e2e.tenant_id,
-            record_id=agent.ref.id,
-            agent_name="e2e",
-            provider=LOOP.provider,
-            model=MODEL,
-        )
-    return agent
-
-
 @pytest.mark.parametrize("bundle", [False, True])
 async def test_an_operators_agent_chat_answers_isolated_only_when_started_with_a_bundle(
     e2e: E2E, bundle: bool
 ) -> None:
     """`daimon sessions create` then `daimon run`, twice, as the CLI drives them."""
     agents, scope = SelfHostedAgents(e2e.sessionmaker), owned_scope(e2e.tenant_id, None)
-    agent = await on_its_own_backend(e2e)
+    agent = await agents.resolve(scope, "e2e")
     marked = AgentPatch(metadata={MA_METADATA_KEY_ISOLATED: "true"})
     agent = await agents.update(scope, agent.ref, marked, expected=agent.revision, key="isolate")
     bundle_id = None
@@ -628,7 +609,6 @@ async def test_the_clis_sessions_create_and_run_reach_a_self_hosted_reply(
     async def this_tenant(db: Any) -> Any:
         return e2e.tenant_id
 
-    await on_its_own_backend(e2e)
     monkeypatch.setattr(cli_agent_chat, "agent_chats", lambda rt: AgentChats(e2e.deps))
     monkeypatch.setattr(cli_chat, "discover_tenant", this_tenant)
     rt: Any = SimpleNamespace(
@@ -656,8 +636,22 @@ async def test_the_clis_sessions_create_and_run_reach_a_self_hosted_reply(
         rt, conversation_id=conversation_id, user_message="Greet me"
     )
 
+    # Log records share stdout with the run's NDJSON lines.
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-    [terminal] = [line for line in lines if line["kind"] == "terminal"]
+    [terminal] = [line for line in lines if line.get("kind") == "terminal"]
     assert code == 0 and "error" not in terminal, terminal
     assert "Hello there" in json.dumps(terminal)
     assert await e2e.ledger() == [], "an operator's run bills nobody"
+
+
+async def test_an_agent_with_only_its_own_revision_replies_in_a_channel(e2e: E2E) -> None:
+    """As `daimon selfhosted init` leaves a team: no channel names a backend."""
+    async with e2e.sessionmaker() as db:
+        assert await current_backend(db, channel_ref(e2e.tenant_id, PLATFORM, CHANNEL)) is None
+    e2e.pi.script(replying("Hi"))
+    e2e.gateway.script([say("Hi")])
+
+    reply = await e2e.reply("Hello")
+
+    assert reply.outcome.state.error is None, reply.outcome.state.error
+    assert "Hi" in reply.text
