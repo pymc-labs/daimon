@@ -8469,6 +8469,11 @@ class AgentChatConversation(Base):
         Index(
             "ix_agent_chat_conversation_owner", "tenant_id", "account_id", "agent_id", "created_at"
         ),
+        Index(
+            "ix_agent_chat_conversation_running",
+            "runner_seen_at",
+            postgresql_where=text("status = 'running'"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True)

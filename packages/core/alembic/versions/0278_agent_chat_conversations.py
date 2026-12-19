@@ -88,6 +88,13 @@ def upgrade() -> None:
         "agent_chat_conversation",
         ["tenant_id", "account_id", "agent_id", "created_at"],
     )
+    # The housekeeping pass's stale-runner lookup (`list_stale`) reads running turns only.
+    op.create_index(
+        "ix_agent_chat_conversation_running",
+        "agent_chat_conversation",
+        ["runner_seen_at"],
+        postgresql_where=sa.text("status = 'running'"),
+    )
     op.create_table(
         "agent_chat_bundle",
         sa.Column("id", _UUID, server_default=sa.func.gen_random_uuid(), nullable=False),
@@ -106,5 +113,6 @@ def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
     op.drop_index("ix_agent_chat_bundle_expires_at", table_name="agent_chat_bundle")
     op.drop_table("agent_chat_bundle")
+    op.drop_index("ix_agent_chat_conversation_running", table_name="agent_chat_conversation")
     op.drop_index("ix_agent_chat_conversation_owner", table_name="agent_chat_conversation")
     op.drop_table("agent_chat_conversation")

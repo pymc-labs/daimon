@@ -152,3 +152,21 @@ async def test_a_conversations_turn_costs_answer_from_any_start(db_session: Asyn
     unknown = RequestCost(usd=None, estimated=False, revision=1)
     waiting = TurnCost(turn_id="t", started_at=NOW, pending={"r": unknown})
     assert cost_since([waiting], NOW).unknown, "nothing tells a request with no estimate"
+
+
+async def test_the_stale_runner_lookup_reads_running_turns_by_index(
+    db_session: AsyncSession,
+) -> None:
+    """`list_stale` runs every housekeeping pass: an index lookup, never a table scan."""
+    from sqlalchemy import text
+
+    await db_session.execute(text("SET LOCAL enable_seqscan = off"))
+    plan = (
+        await db_session.execute(
+            text(
+                "EXPLAIN SELECT id FROM agent_chat_conversation WHERE status = 'running'"
+                " AND runner_seen_at < now() ORDER BY runner_seen_at LIMIT 100"
+            )
+        )
+    ).scalars()
+    assert "ix_agent_chat_conversation_running" in "\n".join(plan)
