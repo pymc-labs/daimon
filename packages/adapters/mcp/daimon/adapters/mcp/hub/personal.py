@@ -609,7 +609,7 @@ class _OAuthRoute(Route):
 
     async def handle(self, scope: Scope, receive: Receive, send: Send) -> None:
         request = Request(scope, receive)
-        if request.method not in {"GET", "POST"} or (
+        if request.method not in {"GET", "HEAD", "POST"} or (
             self.path == "/revoke" and request.method != "POST"
         ):
             await self._ordinary.handle(scope, receive, send)

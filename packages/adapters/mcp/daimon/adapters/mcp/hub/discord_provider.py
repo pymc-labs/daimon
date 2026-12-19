@@ -71,7 +71,7 @@ class DaimonDiscordProvider(BindableHubOAuthProxy, DiscordProvider):
                 user_id, guilds = await fetch_discord_workspaces(
                     self._http, access_token=access_token
                 )
-            except (httpx.HTTPError, KeyError, TypeError, ValueError):
+            except (httpx.HTTPStatusError, KeyError, TypeError, ValueError):
                 raise TokenError("invalid_grant", "Sign in to Daimon again.") from None
             identity = await personal_login_for_grant(
                 binding.sessions,

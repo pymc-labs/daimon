@@ -38,6 +38,11 @@ INVALID_GRANT = {"error": "invalid_grant", "error_description": "Sign in to Daim
 INVALID_CODE = {"error": "invalid_grant", "error_description": "authorization code does not exist"}
 INVALID_REFRESH = {"error": "invalid_grant", "error_description": "refresh token does not exist"}
 INVALID_VERIFIER = {"error": "invalid_grant", "error_description": "incorrect code_verifier"}
+ACCESS_UNAVAILABLE = "Daimon can’t check your access right now. Try again later."
+DISCORD_IDENTITY_FAILURES = {
+    "user-timeout": ("/users/@me", httpx.ReadTimeout),
+    "guild-connection-refused": ("/users/@me/guilds", httpx.ConnectError),
+}
 # The platform response fields come from the OAuth and identity references (2026-12-19).
 SLACK_GRANT = {
     "ok": True,
@@ -136,6 +141,16 @@ class PlatformHTTP:
                 else httpx.Response(200, json=self.slack_proof)
             )
         pytest.fail(f"unexpected upstream endpoint {path}")
+
+
+def fail_discord_identity_request(http, case):
+    endpoint, failure = DISCORD_IDENTITY_FAILURES[case]
+
+    async def fail(request):
+        if request.url.path.endswith(endpoint):
+            raise failure("identity request failed", request=request)
+
+    http.event_hooks["request"].append(fail)
 
 
 @pytest.fixture
@@ -574,10 +589,11 @@ async def test_personal_resource_selects_one_workspace_from_the_login(
         "pending",
         "wrong-verifier",
         "wrong-client",
+        *DISCORD_IDENTITY_FAILURES,
     ],
 )
 async def test_personal_resource_refuses_another_platform_or_ambiguous_workspace(
-    personal_app, committing_sessionmaker, case
+    personal_app, committing_sessionmaker, platform_http, case
 ):
     build, upstream, _ = personal_app
     if case == "missing-guild":
@@ -587,7 +603,7 @@ async def test_personal_resource_refuses_another_platform_or_ambiguous_workspace
         upstream.guilds.append(upstream.guilds[0])
     elif case == "slack-team":
         upstream.slack_grant = {**SLACK_GRANT, "team": {"id": "T20", "name": "Workspace 20"}}
-    elif case not in {"wrong-verifier", "wrong-client"}:
+    elif case not in {"wrong-verifier", "wrong-client", *DISCORD_IDENTITY_FAILURES}:
         await change_identity(committing_sessionmaker, case)
     app, _, _, _ = build()
     platform, url = ("slack", S19) if case == "slack-team" else ("discord", D19)
@@ -595,6 +611,8 @@ async def test_personal_resource_refuses_another_platform_or_ambiguous_workspace
     async with browser(app) as client:
         client_id = await register(client, platform)
         code = await issue_code(client, platform, client_id, url)
+        if case in DISCORD_IDENTITY_FAILURES:
+            fail_discord_identity_request(platform_http[1], case)
         response = await grant(
             client,
             platform,
@@ -603,11 +621,15 @@ async def test_personal_resource_refuses_another_platform_or_ambiguous_workspace
             resources=(url,),
             proof="incorrect-proof" if case == "wrong-verifier" else PROOF,
         )
-    assert response.status_code == 400
-    assert response.json() == {
-        "wrong-verifier": INVALID_VERIFIER,
-        "wrong-client": INVALID_CODE,
-    }.get(case, INVALID_GRANT)
+    if case in DISCORD_IDENTITY_FAILURES:
+        assert response.status_code == 503
+        assert response.text == ACCESS_UNAVAILABLE
+    else:
+        assert response.status_code == 400
+        assert response.json() == {
+            "wrong-verifier": INVALID_VERIFIER,
+            "wrong-client": INVALID_CODE,
+        }.get(case, INVALID_GRANT)
     assert await identity_counts(committing_sessionmaker) == counts
     if case in {"missing-principal", "missing-account"}:
         from daimon.core.stores.identity import find_platform_principal
@@ -908,6 +930,7 @@ async def test_personal_authentication_rechecks_the_stored_identity(
         "changed-user",
         "membership-during",
         "account-during",
+        *DISCORD_IDENTITY_FAILURES,
     ],
 )
 async def test_refresh_preserves_the_authorized_resource_without_widening_it(
@@ -962,6 +985,8 @@ async def test_refresh_preserves_the_authorized_resource_without_widening_it(
             upstream.guilds.pop(0)
         elif case == "changed-user":
             upstream.discord_user = "72"
+        elif case in DISCORD_IDENTITY_FAILURES:
+            fail_discord_identity_request(platform_http[1], case)
         elif case == "unconfigured":
             without_resource, _, _, _ = build(excluded=(D19,))
             async with browser(without_resource) as other:
@@ -994,6 +1019,11 @@ async def test_refresh_preserves_the_authorized_resource_without_widening_it(
             response = pending.result()
         else:
             response = await request
+        if case in DISCORD_IDENTITY_FAILURES:
+            assert response.status_code == 503
+            assert response.text == ACCESS_UNAVAILABLE
+            assert upstream.refresh_calls == 1
+            return
         if not rotates:
             assert response.status_code == 400
             assert response.json() == INVALID_GRANT
@@ -1251,6 +1281,47 @@ async def test_personal_consent_callbacks_keep_their_issuing_transaction(persona
         assert refused.status_code == 403 and "location" not in refused.headers
         denied = await start_consent(no_cookie, "discord", client_id, D19, action="deny")
         assert denied == {"error": ["access_denied"], "state": ["client-state-19"]}
+
+
+async def test_personal_head_routes_use_query_resources_and_transactions(personal_app):
+    build, upstream, _ = personal_app
+    app, _, ordinary, _ = build()
+    ordinary_app = Starlette(
+        routes=[Mount("/discord", routes=ordinary["discord"].get_routes(mcp_path="/mcp"))]
+    )
+    async with browser(app) as client, browser(ordinary_app) as original:
+        client_id = await register(client, "discord")
+        query = authorization(client_id, D19)
+        refused = await client.head("/base/discord/authorize", params=query)
+        expected = await original.head("/base/discord/authorize", params=query)
+        assert refused.status_code == expected.status_code == 400
+        assert "location" not in refused.headers
+
+        invalid = await client.head("/base/discord/authorize", params={**query, "resource": ""})
+        assert invalid.status_code == 400
+        assert int(invalid.headers["content-length"]) == len(
+            b'{"error":"invalid_target","error_description":"Resource does not match this server"}'
+        )
+
+        started = await client.get("/base/discord/authorize", params=query)
+        consent = await client.head(started.headers["location"])
+        assert consent.status_code == 200 and not consent.content
+        assert "__Host-MCP_CONSENT_STATE_DISCORD" in client.cookies
+        assert upstream.requests == []
+
+        upstream_query = await start_consent(client, "discord", client_id, D19)
+        callback = await client.head(
+            upstream_query["redirect_uri"][0],
+            params={"state": upstream_query["state"][0], "code": "upstream-code"},
+        )
+        assert callback.status_code == 302 and not callback.content
+        assert callback.headers["location"].startswith(REDIRECT + "?")
+        redirect = parse_qs(urlsplit(callback.headers["location"]).query)
+        assert redirect["state"] == ["client-state-19"]
+        response = await grant(
+            client, "discord", client_id, code=redirect["code"][0], resources=(D19,)
+        )
+        assert response.status_code == 200, response.text
 
 
 @pytest.mark.parametrize("method", ["GET", "POST"])
