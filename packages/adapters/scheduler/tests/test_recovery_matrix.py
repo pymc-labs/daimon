@@ -454,6 +454,12 @@ SHUTDOWN_LANES: dict[str, tuple[str, str]] = {
         "packages/core/tests/workflows/test_runs.py"
         "::test_lost_worker_after_a_send_is_unknown_until_the_owner_decides",
     ),
+    "_reattach_agent_chats": (
+        "a turn whose runner stops beating is claimed by the next pass: a self-hosted one "
+        "goes on under its own key, any other ends as restarted, and its queued message runs",
+        "packages/core/tests/test_agent_chat_turns.py"
+        "::test_a_stale_turn_and_its_follow_up_go_on_with_no_reader",
+    ),
     "_sweep_long_jobs": (
         "the job keeps its lease; once it lapses, the next scheduler resumes the same worker "
         "and never sends its task twice",

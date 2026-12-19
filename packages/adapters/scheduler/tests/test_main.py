@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import anthropic
 import httpx
@@ -29,6 +29,7 @@ from cryptography.fernet import Fernet
 from daimon.adapters.scheduler.main import (
     _build_fire,  # pyright: ignore[reportPrivateUsage]  # test seam for balance gate + debit binding
     _close_github_app_sessions,  # pyright: ignore[reportPrivateUsage]  # vault cleanup retry
+    _reattach_agent_chats,  # pyright: ignore[reportPrivateUsage]  # --once reattach pass
     _refresh_github_app_sessions,  # pyright: ignore[reportPrivateUsage]  # MCP token renewal
     _run_loops,  # pyright: ignore[reportPrivateUsage]  # tick and usage-sweep loops
     _settle_promo_credit,  # pyright: ignore[reportPrivateUsage]  # test seam for the promo settlement wrapper
@@ -3874,6 +3875,22 @@ async def test_once_usage_pass_honours_the_switch(enabled: bool, expected: int) 
     await _usage_sweep_once(enabled=enabled, sweep=sweep)
 
     assert calls == expected, f"usage pass ran {calls} times with enabled={enabled}"
+
+
+async def test_once_reattach_pass_waits_for_the_turns_it_resumes() -> None:
+    """`--once` exits only after the agent chat turns it went on with end."""
+    calls: list[str] = []
+
+    class Chats:
+        async def reattach_stale(self) -> int:
+            calls.append("reattach")
+            return 1
+
+        async def wait(self) -> None:
+            calls.append("wait")
+
+    await _reattach_agent_chats(cast(Any, Chats()), wait=True)
+    assert calls == ["reattach", "wait"]
 
 
 async def test_only_a_routine_answering_its_owner_alone_reads_their_personal_memory(

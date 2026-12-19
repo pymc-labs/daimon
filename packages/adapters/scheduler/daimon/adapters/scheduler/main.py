@@ -412,10 +412,13 @@ async def _build_fire(
 
 
 @scheduler_step
-async def _reattach_agent_chats(chats: AgentChats) -> None:
+async def _reattach_agent_chats(chats: AgentChats, *, wait: bool = False) -> None:
     """Go on with the agent chat turns whose process stopped, and the follow-ups queued
-    behind them, which otherwise wait for someone to read their conversation."""
+    behind them, which otherwise wait for someone to read their conversation; with `wait`
+    (`--once`), until they end."""
     await chats.reattach_stale()
+    if wait:
+        await chats.wait()
 
 
 @scheduler_step
@@ -1775,6 +1778,7 @@ async def run(
                 notify_owner=notify_owner,
             )
             await _send_held_owner_notices(sm, held_dm)
+            await _reattach_agent_chats(agent_chats, wait=True)
             await _sweep_long_jobs(long_jobs)
             await _sweep_compute(compute)
             await _poll_compute_tasks(compute)
@@ -1803,6 +1807,9 @@ async def run(
             await _sweep_routine_outputs(sm)
             await _sweep_github_issued_tokens(sm)
             await _sweep_retention(sm, settings)
+            await _sweep_selfhosted_catalogs(sm)
+            for loop in staged.LOOPS:
+                await staged.run_staged_loop(loop, sm, settings)
             await _archive_idle_relay_vaults(client, sm)
             await _sweep_github_app_tokens(sm, fernet=push_resync_fernet)
             await _refresh_github_app_sessions(
