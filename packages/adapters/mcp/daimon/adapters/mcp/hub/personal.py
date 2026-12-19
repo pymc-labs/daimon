@@ -652,11 +652,12 @@ class _OAuthRoute(Route):
         except _OAuthUnavailable:
             response = PlainTextResponse(_OPERATION_ERROR, status_code=503)
         else:
+            route = self._routes[proxy]
             try:
-                await self._routes[proxy].handle(scope, receive_request, send)
+                await route.handle(scope, receive_request, send)
                 return
             except (*_OPERATION_ERRORS, httpx.HTTPError):
-                if proxy is self._ordinary:
+                if route is self._ordinary:
                     raise
                 response = PlainTextResponse(_OPERATION_ERROR, status_code=503)
         if self.path in {"/token", "/revoke"}:

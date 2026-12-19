@@ -1531,3 +1531,29 @@ async def test_personal_token_router_preserves_cors_and_request_format(personal_
         client_id = await register(client, "discord")
         started = await client.post("/base/discord/authorize", data=authorization(client_id, D19))
         assert started.status_code == 302 and "/consent?" in started.headers["location"]
+
+
+async def test_personal_token_router_reports_its_own_storage_failures_only(
+    personal_app,
+    monkeypatch,
+):
+    from sqlalchemy.exc import OperationalError
+
+    build, _, _ = personal_app
+    app, oauth, ordinary, _ = build()
+    async with browser(app) as client:
+        client_id = await register(client, "discord")
+        code = await issue_code(client, "discord", client_id, D19)
+
+        async def unavailable(*args, **kwargs):
+            raise OperationalError("private query", {}, RuntimeError("private error"))
+
+        monkeypatch.setattr(ordinary["discord"], "load_authorization_code", unavailable)
+        monkeypatch.setattr(
+            oauth["discord"]._providers[D19].proxy, "load_authorization_code", unavailable
+        )
+        personal = await grant(client, "discord", client_id, code=code, resources=(D19,))
+        assert personal.status_code == 503
+        assert personal.text == "Daimon can’t check your access right now. Try again later."
+        with pytest.raises(OperationalError):
+            await grant(client, "discord", client_id, code=code, resources=(DO,))
