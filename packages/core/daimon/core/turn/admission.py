@@ -34,6 +34,7 @@ from anthropic import APIError, APIStatusError
 from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
 from daimon.core import channel_backend
 from daimon.core.access_policy import (
+    CHANNEL_SCOPE_PREFIX,
     TenantAccessPolicy,
     agent_invoker_roles,
     with_public_thread_room,
@@ -2175,8 +2176,11 @@ async def _admit_gates(
         await take_step_model()
         _name_backend(backend_revision)
 
+    # An agent chat's own scope is no channel: as on Claude, a conversation outside one
+    # counts toward no channel budget and is no channel in a spend report.
+    own_scope = origin == "agent_chat" and channel_id.startswith(CHANNEL_SCOPE_PREFIX)
     budget_channel_id = agent_permissions(policy, grant.agent.names).budget_channel or (
-        dm_source_channel_id if is_dm else channel_id
+        dm_source_channel_id if is_dm else None if own_scope else channel_id
     )
     spend_request = SpendRequest(
         tenant_id=tenant_id,

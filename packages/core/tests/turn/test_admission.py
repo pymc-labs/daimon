@@ -247,6 +247,39 @@ async def test_a_caller_with_no_person_runs_under_its_own_account_and_records_no
     assert made == 0, "no person record is made for a caller with no person"
 
 
+@pytest.mark.parametrize(
+    ("channel_id", "budgeted"), [("ch:conversation", None), ("chan-1", "chan-1")]
+)
+async def test_an_agent_chat_outside_a_channel_counts_toward_no_channel_budget(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    tmp_path: Path,
+    channel_id: str,
+    budgeted: str | None,
+) -> None:
+    tenant = await make_tenant(db_session)
+    await _tenant_config(db_session, tenant=tenant)
+    await db_session.commit()
+    router = resolved_agent_env_router(
+        ma_agent(id="ag_1", name="daimon", tenant_id=tenant.id),
+        ma_environment(id="env_1", name="default", tenant_id=tenant.id),
+    )
+    deps = _deps(sessionmaker=db_session_factory, defaults_root=tmp_path, router=router)
+    admission = await admit(
+        deps,
+        origin="agent_chat",
+        attended=False,
+        tenant_id=tenant.id,
+        requester_org=RequesterOrg.HOST,
+        platform=tenant.platform,
+        external_user_id="user-1",
+        channel_id=channel_id,
+        now=_NOW,
+        billing_exempt="mcp-internal-caller",
+    )
+    assert admission.budget_channel_id == budgeted, "the key's channel, else none as on Claude"
+
+
 @pytest.mark.parametrize("platform", ["discord", "slack", "teams"])
 async def test_admit_over_balance_tenant_raises_admission_denied_balance_depleted(
     db_session: AsyncSession,

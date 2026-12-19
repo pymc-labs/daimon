@@ -18,3 +18,5 @@
   by itself, as does a message queued behind it. Idle conversations and their
   charts go with the team's conversation history. A signed-in person's message
   runs the agent's workers; an agent key's does not.
+  A conversation outside any channel is charged to no channel in the spend report,
+  as on Claude.
