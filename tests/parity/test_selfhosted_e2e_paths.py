@@ -27,6 +27,12 @@ from daimon.adapters.discord.bot import DaimonBot
 from daimon.adapters.discord.runtime import DiscordRuntime
 from daimon.adapters.discord.timer_delivery import ChannelAccess
 from daimon.adapters.scheduler.main import _build_fire  # pyright: ignore[reportPrivateUsage]
+from daimon.adapters.scheduler.workflows import (
+    HeadlessLaneTurn,
+    ProviderLaneTurn,
+    WorkflowEngine,
+    run_once,
+)
 from daimon.adapters.slack import direct_messages as slack_dms
 from daimon.adapters.slack.runtime import SlackRuntime
 from daimon.adapters.teams.runtime import TeamsRuntime
@@ -44,13 +50,27 @@ from daimon.core.github_credentials import build_multifernet, encrypt_token
 from daimon.core.ma_resolver import new_resolver_cache
 from daimon.core.scheduler import run_one_tick
 from daimon.core.scope import DeploymentDefault
-from daimon.core.stores import selfhosted_catalog, watches, web_logins, web_people, web_sessions
+from daimon.core.stores import (
+    accounts,
+    selfhosted_catalog,
+    tenants,
+    watches,
+    web_logins,
+    web_people,
+    web_sessions,
+)
 from daimon.core.stores.domain import FeatureTarget
 from daimon.core.stores.feature_values import set_feature_value
 from daimon.core.stores.routines import create_routine, get_routine
 from daimon.core.stores.slack_bot_tokens import upsert_slack_bot_token
+from daimon.core.stores.tenants import set_funding_mode
+from daimon.core.stores.workflow_runs import RunRow
+from daimon.core.workflows.agent_step import AgentStepExecutor
+from daimon.core.workflows.runs import start_run
+from daimon.testing.factories import make_platform_principal
 from daimon.testing.membership import FixtureMembershipResolver
 from daimon.testing.watch_fixtures import add_firing
+from daimon.testing.workflows import make_world
 from mux.testing.drivers.anthropic.ma import MARouter
 from mux.testing.fake_model_server import Usage, say
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
@@ -66,6 +86,7 @@ from .selfhosted_e2e import (
     CHANNEL,
     E2E,
     MARKUP,
+    MODEL,
     PERSON,
     PROMPT,
     WORKSPACE,
@@ -374,6 +395,57 @@ async def test_a_routine_fires_unattended_and_gets_a_self_hosted_reply(
     # Nobody opted the routine into its sandbox, so pi is given no built-in to write with.
     [start] = e2e.pi.records("start")
     assert "write" not in {tool["name"] for tool in json.loads(start["bridge"])["tools"]}
+
+
+async def test_a_workflow_step_pinned_to_a_self_hosted_model_gets_its_reply(e2e: E2E) -> None:
+    e2e.pi.script(replying("The weekly summary"))
+    e2e.gateway.script([say("The weekly summary", usage=Usage(input_tokens=100, output_tokens=20))])
+    step = {"kind": "agent", "agent": "e2e", "model": MODEL, "instructions": "Sum up the week."}
+    nodes = {"a": {**step, "next": "f"}, "f": {"kind": "finish"}}
+    async with e2e.sessionmaker() as db:
+        tenant = await tenants.get_tenant(db, e2e.tenant_id)
+        world = await make_world(db, nodes, "a", tenant=tenant, home=CHANNEL)
+        owner = await accounts.get_account(db, world.owner)
+        await make_platform_principal(
+            db, tenant=tenant, account=owner, platform="slack", external_id="U2"
+        )
+        await set_funding_mode(db, tenant_id=e2e.tenant_id, funding_mode="prepaid")
+        await db.commit()
+    # As the scheduler builds it on an install with no Anthropic key.
+    settings = Settings(_env_file=None, features={"workflows": "on"})  # pyright: ignore[reportCallIssue]
+    keyless = AsyncAnthropic(
+        api_key=ANTHROPIC_UNCONFIGURED_PLACEHOLDER,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(no_anthropic)),
+    )
+    turn = HeadlessLaneTurn(
+        keyless,
+        e2e.sessionmaker,
+        settings,
+        DeploymentDefault(),
+        new_resolver_cache(),
+        provider=ProviderLaneTurn(replace(e2e.deps, anthropic=keyless)),
+    )
+    executor = AgentStepExecutor(e2e.sessionmaker, settings, turn)
+    engine = WorkflowEngine(e2e.sessionmaker, settings, {"agent": executor}, owner="w1")
+    run = await start_run(
+        e2e.sessionmaker,
+        settings,
+        tenant_id=e2e.tenant_id,
+        start=world.start(),
+        now=datetime.now(UTC),
+    )
+    assert isinstance(run, RunRow), run
+
+    for _ in range(10):
+        await run_once(engine)
+        if (await world.get(run.id)).status != "running":
+            break
+
+    finished = await world.get(run.id)
+    ran = (await world.steps(run.id))["a"]
+    assert finished.status == "succeeded", (finished, ran)
+    assert "The weekly summary" in (ran.summary or ""), ran
+    await billed_once(e2e, 100, 20)
 
 
 async def test_a_reply_at_its_time_limit_shows_what_a_claude_reply_shows(e2e: E2E) -> None:
