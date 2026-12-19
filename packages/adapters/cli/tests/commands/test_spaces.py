@@ -2127,9 +2127,16 @@ async def test_convert_reports_render_failure_before_writing(
     assert list(tmp_path.iterdir()) == [source], result.output
 
 
-@pytest.mark.parametrize("case", ["write", "flush"])
+@pytest.mark.parametrize(
+    ("case", "accepted"),
+    [("write", b""), ("flush", b"spaces: {}\n"), ("short-then-closed", b"spa"), ("zero", b"")],
+)
 async def test_convert_reports_a_stdout_device_failure(
-    conversion_settings: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    conversion_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    accepted: bytes,
 ) -> None:
     source = _file(tmp_path, "spaces: {}\n")
 
@@ -2139,18 +2146,29 @@ async def test_convert_reports_a_stdout_device_failure(
         def write(self, data: bytes) -> int:
             if case == "write":
                 raise OSError(errno.EIO, "Input/output error")
+            if case == "short-then-closed":
+                if self.tell():
+                    raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+                return super().write(data[:3])
+            if case == "zero":
+                return 0
             return super().write(data)
 
         def flush(self) -> None:
-            self.accepted = self.getvalue()
-            raise OSError(errno.EIO, "Input/output error")
+            if case == "flush":
+                raise OSError(errno.EIO, "Input/output error")
 
-    with BrokenOutput() as buffer, monkeypatch.context() as patch:
+        def close(self) -> None:
+            self.accepted = self.getvalue()
+            super().close()
+
+    buffer = BrokenOutput()
+    with monkeypatch.context() as patch:
         patch.setattr(spaces_cmd, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=buffer)))
         result = await _invoke_spaces("convert", str(source), "--server", "records")
         _conversion_error_is(result, 1, "Cannot write the converted Spaces file to stdout.")
-        accepted = b"" if case == "write" else b"spaces: {}\n"
         assert buffer.accepted == accepted, "a failed flush can follow accepted bytes"
+    assert source.read_bytes() == b"spaces: {}\n", "the source must stay intact"
 
 
 async def test_convert_keeps_exit_one_at_process_shutdown_after_a_stdout_failure(
@@ -2259,20 +2277,35 @@ spaces:
     }, result.stdout
 
 
+@pytest.mark.parametrize("short_writes", [False, True], ids=["full-write", "short-writes"])
 async def test_convert_writes_only_yaml_to_stdout_and_reports_attachments_on_stderr(
-    conversion_settings: Settings, tmp_path: Path
+    conversion_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    short_writes: bool,
 ) -> None:
     source = _file(
         tmp_path,
         f'spaces:\n  north:\n    member_roles: ["{NORTH_ROLE}"]\n    meetings: [example]\n',
     )
-    result = await _invoke_spaces("convert", str(source), "--server=records")
+
+    class ShortOutput(BytesIO):
+        def write(self, data: bytes) -> int:
+            return super().write(data[:3])
+
+    with ShortOutput() as buffer, monkeypatch.context() as patch:
+        if short_writes:
+            patch.setattr(spaces_cmd, "sys", SimpleNamespace(stdout=SimpleNamespace(buffer=buffer)))
+        result = await _invoke_spaces("convert", str(source), "--server=records")
+        if short_writes:
+            assert result.stdout_bytes == b"", result.stdout_bytes
+        written = buffer.getvalue() if short_writes else result.stdout_bytes
     assert result.exit_code == 0, (result.output, result.exception)
-    assert result.stdout_bytes == (
+    assert written == (
         b"spaces:\n  north:\n    member_roles:\n"
         + f"    - '{NORTH_ROLE}'\n".encode()
         + b"    mcp_servers:\n      records:\n        meetings:\n        - example\n"
-    ), result.stdout_bytes
+    ), written
     assert result.stderr == (
         'Moved old settings into "records" in 1 Space. No policy was changed.\n'
         'Added "records" to 1 Space. Review these attachments with `daimon spaces check FILE`.\n'

@@ -43,7 +43,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, Final, Literal, NamedTuple, Never, cast
+from typing import Annotated, Any, BinaryIO, Final, Literal, NamedTuple, Never, cast
 
 import typer
 import yaml
@@ -1433,6 +1433,16 @@ def _publish_conversion(output: Path, data: bytes) -> None:
             # Keep the original refusal or I/O error when publication also failed.
 
 
+def _write_all(stream: BinaryIO, data: bytes) -> None:
+    remaining = memoryview(data)
+    while remaining:
+        written = stream.write(remaining)
+        if not written:
+            raise OSError("stdout write made no progress")
+        remaining = remaining[written:]
+    stream.flush()
+
+
 @spaces_app.command("convert")
 def spaces_convert_command(
     ctx: typer.Context,
@@ -1483,8 +1493,7 @@ def spaces_convert_command(
     if destination is None:
         stdout = sys.stdout.buffer
         try:
-            stdout.write(data)
-            stdout.flush()
+            _write_all(stdout, data)
         except OSError:
             # A second failed flush during interpreter shutdown would replace the exit code.
             with suppress(OSError):
