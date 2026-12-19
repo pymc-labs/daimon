@@ -205,6 +205,19 @@ async def persisted_cursor(store: StateStore, session_id: str) -> int:
     return highest
 
 
+def turn_cursor(store: StateStore) -> Callable[[ResourceRef], Awaitable[int]]:
+    """`persisted_cursor`, read once per session for one turn, as the deployment's history
+    floor is: a walk of the whole record is not repeated for each stamp."""
+    read: dict[str, int] = {}
+
+    async def cursor(ref: ResourceRef) -> int:
+        if ref.id not in read:
+            read[ref.id] = await persisted_cursor(store, ref.id)
+        return read[ref.id]
+
+    return cursor
+
+
 def driver(
     runtime: SelfHostedHostRuntime,
     revision: ConfigRevision,
@@ -301,8 +314,7 @@ def _codec(request: TurnCodecRequest) -> TurnIO:
         message_key=active.operation_key,
         explicit_ask=runtime.explicit_ask,
         # Without its own cursor a reply starts past what the record holds, never at 0.
-        history_cursor=runtime.history_cursor
-        or (lambda ref: persisted_cursor(active.store, ref.id)),
+        history_cursor=runtime.history_cursor or turn_cursor(active.store),
         notice_loader=lambda session: skipped_skill_notice(
             session, runtime.skipped_notice() if runtime.skipped_notice is not None else ""
         ),

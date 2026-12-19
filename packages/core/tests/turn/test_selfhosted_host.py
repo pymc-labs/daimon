@@ -32,6 +32,7 @@ from mux.drivers.selfhosted.transport import DirectTransport
 from mux.errors import ScopeViolation
 from mux.state.lease import Slot
 from mux.state.memory import MemoryStateStore
+from mux.state.store import StateStore
 from mux.testing.drivers.anthropic.ma import MARouter, build_fake_anthropic, list_response
 
 from .conformance_support import ACCOUNT, TENANT, admission
@@ -3105,3 +3106,25 @@ async def test_a_job_wake_runs_with_the_wake_policy_without_builtins(composed):
     assert outcome.state.error is None, outcome.state.error
     ((flag,),) = [flags]
     assert flag is not None and flag.host_builtins is False
+
+
+async def test_a_turn_reads_the_persisted_cursor_of_a_session_once():
+    """With no cursor of its own, a turn walks the record for each session once, not for each
+    stamp (the record is walked when a host notice owns the projection cursor)."""
+    from types import SimpleNamespace
+
+    reads = []
+    event = SimpleNamespace(sequence=1, native=SimpleNamespace(provider="selfhosted", cursor="41"))
+
+    class Store:
+        async def projection(self, session_id):
+            return SimpleNamespace(cursor="notice")
+
+        async def read_events(self, session_id, *, after):
+            reads.append(session_id)
+            return [event] if after < 1 else []
+
+    cursor = selfhosted_host.turn_cursor(cast(StateStore, Store()))
+    ref = ResourceRef(provider="selfhosted", kind="session", id="s", account_scope_id="a")
+    assert [await cursor(ref) for _ in range(3)] == [41, 41, 41]
+    assert reads == ["s", "s"], "one walk: the event, then the end"
