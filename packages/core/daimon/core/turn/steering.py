@@ -221,7 +221,16 @@ async def offer(
     """Whether the running reply took or holds the message (keyed `key`) for now; `load`
     reads the files it carries."""
     task = reply.offer(person, text, key, load) if reply is not None else None
-    return task is not None and await asyncio.shield(task) in ("queued", "processed")
+    if task is None:
+        return False
+    try:
+        return await asyncio.shield(task) in ("queued", "processed")
+    except asyncio.CancelledError:
+        caller = asyncio.current_task()
+        if not task.cancelled() or (caller is not None and caller.cancelling()):
+            raise
+        # Settling cut the offer short (its files still loading): the next reply takes it.
+        return False
 
 
 async def settle(reply: Reply | None) -> None:

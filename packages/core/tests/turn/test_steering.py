@@ -324,3 +324,22 @@ async def test_a_selfhosted_reply_steers_into_its_own_turn_only(monkeypatch):
     await io.interrupt(timeout_s=1)
     await io._end()
     assert cancels == ["root"], "a turn its own Stop ended is not cancelled again"
+
+
+async def test_settling_cuts_a_slow_offer_without_cancelling_its_caller(monkeypatch):
+    """A reply that settles while a steered message's files still load leaves that message to
+    the next reply; the chat handler that offered it runs on, uncancelled."""
+    monkeypatch.setattr(steering, "SETTLE_S", 0.05)
+    harness = Harness("processed")
+    reply = running(harness)
+
+    async def slow() -> steering.Attached:
+        await asyncio.sleep(10)
+        raise AssertionError("settling cuts the load")
+
+    offered = asyncio.create_task(steering.offer(reply, "ann", "also", "m1", slow))
+    await asyncio.sleep(0)
+    await steering.settle(reply)
+    assert await offered is False, "the caller hears 'not taken', never a cancellation"
+    assert not await steering.took("m1") and harness.posts == []
+
