@@ -16,6 +16,7 @@ import httpx
 import structlog
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaManagedAgentsAgent
+from daimon.core.agent_record_ports import claude_cannot_run
 from daimon.core.authz import (
     build_agent_ref,
 )
@@ -606,6 +607,10 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
         cache=deps.resolver_cache,
         records=sm,
     )
+    # Only Anthropic's own agents run here; a place on another provider fired natively above.
+    if (text := claude_cannot_run(resolved_agent_id, agent_tag)) is not None:
+        await _record_refusal(deps, subject, store, Refused("backend_unsupported", error=text))
+        return
     async with sm() as scope_s:
         scoped = await resolve(
             scope_s,
@@ -630,6 +635,7 @@ async def fire_turn(subject: Subject, store: FireStore, deps: FireDeps) -> None:
         ),
         cache=deps.resolver_cache,
         records=sm,
+        agent_id=resolved_agent_id,
     )
     # The pin and channel isolation are checked again on the agent that
     # will actually run, by every name a pin can be keyed by, after

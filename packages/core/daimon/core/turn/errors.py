@@ -69,6 +69,9 @@ BackendRefusalCause = Literal[
     # A Managed Agents agent on an install with no Anthropic key: make a copy on a
     # keyed provider, or add the key. Never a 401.
     "anthropic_unconfigured",
+    # One of Daimon's own agents where the turn would answer on Claude, which runs only
+    # Anthropic's agents: switch the agent to another provider, or clear the Claude pin.
+    "record_on_claude",
     # A channel pinned to a keyed provider whose code defaults hold no channel row
     # (OpenAI's needs a native agent): the operator adds a row, or the pin is cleared.
     "channel_row_missing",

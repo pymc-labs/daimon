@@ -344,6 +344,13 @@ def test_dm_refusal_keeps_the_pinned_agent_separate_from_the_bot_name() -> None:
             'Ask an admin to turn those tools back on, or to say "switch churn-explorer to'
             ' Anthropic".',
         ),
+        (
+            "record_on_claude",
+            "anthropic",
+            "churn-explorer is one of Daimon's own agents, which Claude can't run.",
+            "Ask an admin to switch churn-explorer to another provider, or to clear any Claude"
+            " pin here.",
+        ),
     ],
 )
 def test_a_provider_refusal_names_its_real_cause_and_the_chat_fix(cause, provider, title, fix):

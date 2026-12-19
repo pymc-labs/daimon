@@ -17,6 +17,7 @@ from typing import Final
 
 import structlog
 from anthropic import AsyncAnthropic
+from daimon.core.agent_record_ports import claude_cannot_run
 from daimon.core.authz import build_agent_ref
 from daimon.core.channel_changes import ChannelChangeRefused
 from daimon.core.config import Settings, get_repo_memory_settings
@@ -259,6 +260,8 @@ class HeadlessLaneTurn:
         if isinstance(verdict, Refused):
             reason = "run_as_lapsed" if verdict.lapsed else verdict.reason
             return engine.Failed("gate", verdict.error or verdict.reason, reason)
+        if verdict.native is None and (text := claude_cannot_run(agent_id, agent)) is not None:
+            return engine.Failed("gate", text, "backend_unsupported")
         may_post = run.mode == "live" and where is not None and verdict.direct_post == "allowed"
         admitted = replace(
             bare,
@@ -545,5 +548,6 @@ class HeadlessLaneTurn:
             apply_callable=heal,
             cache=self.resolver_cache,
             records=self.sm,
+            agent_id=agent_id,
         )
         return agent_id, environment_id

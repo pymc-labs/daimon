@@ -2148,6 +2148,55 @@ async def test_fire_gates_on_and_attributes_to_the_routine_channel(
     assert partial.keywords["channel_id"] == "chan-9"
 
 
+async def test_fire_refuses_a_record_agent_that_would_answer_on_claude(
+    db_session: AsyncSession,
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A name one of Daimon's own agents holds, at a place that answers on Claude: refused in
+    words before its environment is looked up or a turn starts."""
+    tenant = await make_tenant(db_session)
+    await make_ledger_entry(db_session, tenant=tenant, delta_usd=Decimal("10"))
+    row = await create_routine(
+        db_session,
+        created_by_user_id="u3",
+        agent_id="agent_z",
+        agent_name="aria",
+        cron_expr="* * * * *",
+        timezone_="UTC",
+        trigger_message="trigger",
+        tenant_id=tenant.id,
+        channel_id="chan-9",
+    )
+    await db_session.commit()
+    run_turn, environment = unittest.mock.AsyncMock(), unittest.mock.AsyncMock()
+    fire = await _build_fire(
+        client=AsyncAnthropic(api_key="sk-test", base_url="http://localhost:99999"),
+        sm=db_session_factory,
+        settings=_make_test_settings(monkeypatch),
+        deployment_default=DeploymentDefault(),
+        resolver_cache=new_resolver_cache(),
+    )
+    with (
+        unittest.mock.patch("daimon.adapters.scheduler.main.run_turn", run_turn),
+        unittest.mock.patch(
+            "daimon.adapters.scheduler.main.resolve_agent",
+            unittest.mock.AsyncMock(return_value="sh_agent_aria"),
+        ),
+        unittest.mock.patch("daimon.adapters.scheduler.main.resolve_environment", environment),
+    ):
+        await fire(row)
+
+    async with db_session_factory() as s:
+        fetched = await get_routine(s, row.id, tenant_id=tenant.id)
+    assert fetched is not None and fetched.last_error == (
+        "aria is one of Daimon's own agents, which Claude can't run. Switch it to another"
+        " provider, or clear the Claude pin where it runs."
+    )
+    run_turn.assert_not_called()
+    environment.assert_not_called()
+
+
 async def test_fire_stamps_a_sealed_destinations_seal_on_the_routine_session(
     db_session: AsyncSession,
     db_session_factory: async_sessionmaker[AsyncSession],

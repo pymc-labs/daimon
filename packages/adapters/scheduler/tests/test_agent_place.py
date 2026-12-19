@@ -246,6 +246,19 @@ async def test_a_step_with_no_place_is_admitted_at_home(
     assert isinstance(got, engine.Failed) and got.reason == "run_as_unlinked", got
 
 
+async def test_a_record_agent_step_that_would_answer_on_claude_is_refused_in_words(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One of Daimon's own agents can't run on Claude: the step fails at its gate, before
+    the lane's client (which has nothing) is asked anything."""
+    world = await _world(db_session)
+    lane = _lane(world, monkeypatch, None)
+    monkeypatch.setattr(lane_turn, "resolve_agent", AsyncMock(return_value="sh_agent_helper"))
+    got = await lane.admit(await _work(world))
+    assert isinstance(got, engine.Failed) and got.reason == "backend_unsupported", got
+    assert got.message.startswith("helper is one of Daimon's own agents"), got
+
+
 async def _allow(_call: ToolCall) -> ToolConfirmationResult:
     return ToolConfirmationResult(allow=True)
 

@@ -4,3 +4,6 @@
   These used to look for it at Anthropic and fail, or run an older copy kept there.
   On an install with no Anthropic key, a workflow or routine that runs before anyone
   has chatted first sets up the team's default agent, as a chat does, instead of failing.
+  A Claude agent still runs in its Anthropic environment when one of Daimon's own
+  shares the name, as `daimon selfhosted init` makes one. Where the reply would come from
+  Claude, one of Daimon's own agents is refused with how to fix it.

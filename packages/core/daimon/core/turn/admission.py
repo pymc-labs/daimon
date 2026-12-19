@@ -843,7 +843,7 @@ def _refuse_managed_fallback(
         return
     raise AdmissionDenied(
         reason="backend_unsupported",
-        cause="agent_backend",
+        cause="record_on_claude",
         provider=MANAGED_AGENTS.provider if revision is None else revision.backend,
     )
 
@@ -1722,6 +1722,7 @@ async def _admit_gates(
                 apply_callable=_apply,
                 cache=deps.resolver_cache,
                 records=deps.sessionmaker,
+                agent_id=agent_id,
             )
 
             # A bound thread resolves its responder by concrete id, never by name: a

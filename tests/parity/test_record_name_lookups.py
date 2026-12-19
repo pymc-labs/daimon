@@ -3,7 +3,9 @@
 Found by AST: every lookup of an agent or environment by name (`resolve_agent`,
 `resolve_environment`, `find_agent_id_cached`) passes `records`, so it takes the
 record first (`daimon.core.ma_resolver.named_record`) and, with no Anthropic key,
-seeds the defaults as records and reads them again. A record read by name
+seeds the defaults as records and reads them again. An environment lookup also
+names the agent it serves, so an agent kept at Anthropic never gets a record's
+environment. A record read by name
 anywhere else is a second copy of the rule, unless listed below with its reason.
 No database -- this reads the source.
 """
@@ -60,6 +62,17 @@ def test_every_name_lookup_takes_the_record_a_name_holds_first() -> None:
 
     assert len(lookups) >= 9, f"the scan found too few lookups: {sorted(lookups)}"
     assert not missing, f"lookups by name that skip the Daimon records: {missing}"
+
+
+def test_every_environment_lookup_names_the_agent_it_serves() -> None:
+    lookups = [
+        f"{module}:{call.lineno}"
+        for module, tree in SOURCES.items()
+        for call in _calls(tree, frozenset({"resolve_environment"}))
+        if "agent_id" not in {k.arg for k in call.keywords}
+    ]
+
+    assert not lookups, f"environment lookups that could hand a Claude agent a record: {lookups}"
 
 
 def test_no_path_reads_a_record_by_name_outside_the_rule() -> None:

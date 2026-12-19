@@ -14,6 +14,7 @@ import asyncpg.exceptions  # type: ignore[reportMissingTypeStubs]
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
 from daimon.adapters.cli.mux_compat import retrieve_environment
+from daimon.core.agent_record_ports import claude_cannot_run
 from daimon.core.defaults.provisioning import reconcile_tenant_defaults
 from daimon.core.errors import DaimonError
 from daimon.core.ma_resolver import (
@@ -40,6 +41,7 @@ BootstrapErrorKind = Literal[
     "no_default_agent",
     "no_default_environment",
     "agent_not_found",
+    "agent_backend",
     "environment_not_found",
     "tenant_not_found",
     "tenant_override_conflict",
@@ -157,6 +159,8 @@ async def resolve_agent_and_environment(
             "agent_not_found",
             f"no agent named {agent_name!r} found on MA for this tenant.",
         ) from err
+    if text := claude_cannot_run(agent_id, agent_name, "Pass --agent NAME for a Claude agent."):
+        raise SessionBootstrapError("agent_backend", text)
     try:
         env_id = await resolve_environment(
             anthropic,
@@ -173,6 +177,7 @@ async def resolve_agent_and_environment(
             ),
             cache=cache,
             records=session_factory,
+            agent_id=agent_id,
         )
     except MAResolverMissError as err:
         raise SessionBootstrapError(

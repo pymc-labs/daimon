@@ -120,6 +120,12 @@ def backend_refusal(err: AdmissionDenied, *, agent: str | None, admin: bool) -> 
             )
         case "anthropic_unconfigured":
             return _refusal(f"{who} runs on Anthropic, which isn't set up here.", _NO_ANSWER, ask)
+        case "record_on_claude":
+            return _refusal(
+                f"{who} is one of Daimon's own agents, which Claude can't run.",
+                _NO_ANSWER,
+                "Switch it to another provider." if admin else ask,
+            )
         case "session_lost" | "model_unavailable":
             return _shared(err)
         case None:

@@ -315,7 +315,7 @@ async def test_keyed_name_only_config_resolves_the_record_holding_the_name(
             now=datetime.now(UTC),
         )
 
-    assert denied.value.cause == "agent_backend", f"the record path refuses: {denied.value!r}"
+    assert denied.value.cause == "record_on_claude", f"the record path refuses: {denied.value!r}"
     await drain_outcomes()
 
 

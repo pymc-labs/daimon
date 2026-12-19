@@ -2,7 +2,8 @@
 
 Per fire/turn, the scheduler/Discord/CLI ask `resolve_agent` /
 `resolve_environment` for a live MA id by daimon-tag. Internal chain:
-the Daimon record the name holds (given `records`) -> cached_id retrieve
+the Daimon record the name holds (given `records`; an environment only for an
+agent that is a record) -> cached_id retrieve
 (archived_at liveness + daimon_tenant ownership check) -> TTL cache hit ->
 daimon-tag lookup -> apply_callable + retry -> MAResolverMissError.
 
@@ -25,6 +26,7 @@ from anthropic import APIStatusError, AsyncAnthropic
 from anthropic.types.beta import BetaEnvironment, BetaManagedAgentsAgent
 from anthropic.types.beta.skill_list_response import SkillListResponse
 from cachetools import TTLCache
+from daimon.core.agent_record_ports import DAIMON_ID_PREFIXES
 from daimon.core.anthropic_guard import anthropic_configured
 from daimon.core.defaults.builtin_agent import route_builtin_agent
 from daimon.core.defaults.ma_index import (
@@ -361,16 +363,14 @@ async def _list_tag_ids(
     client: AsyncAnthropic,
     tenant_id: uuid.UUID,
     kind: Kind,
-    records: async_sessionmaker[AsyncSession] | None = None,
 ) -> dict[str, str]:
     agents: list[BetaManagedAgentsAgent] | None = None
-    # `records` adds the Daimon-owned ones, such as the environment `selfhosted init` makes.
+    # Anthropic's own only: a record's name is settled before this, and the cache
+    # these fill also serves callers that must never get a record.
     if kind == "agent":
-        resources = agents = await list_agents_by_tenant(
-            client, tenant_id=tenant_id, records=records
-        )
+        resources = agents = await list_agents_by_tenant(client, tenant_id=tenant_id)
     else:
-        resources = await list_environments_by_tenant(client, tenant_id=tenant_id, records=records)
+        resources = await list_environments_by_tenant(client, tenant_id=tenant_id)
     canonical: dict[str, tuple[str, object, str | None]] = {}
     duplicates: dict[str, list[str | None]] = {}
     for resource in resources:
@@ -427,14 +427,13 @@ async def _lookup_tags(
     tenant_id: uuid.UUID,
     kind: Kind,
     cache: ResolverCache,
-    records: async_sessionmaker[AsyncSession] | None = None,
 ) -> dict[str, str]:
     scope = (tenant_id, kind)
     task = cache.inflight.get(scope)
     if task is None:
 
         async def load() -> dict[str, str]:
-            found = await _list_tag_ids(client, tenant_id, kind, records)
+            found = await _list_tag_ids(client, tenant_id, kind)
             for name, resource_id in found.items():
                 cache[(tenant_id, kind, name)] = resource_id
             return found
@@ -535,7 +534,16 @@ async def resolve_environment(
     cache: ResolverCache,
     cached_id: str | None = None,
     records: async_sessionmaker[AsyncSession] | None = None,
+    agent_id: str | None = None,
 ) -> str:
+    """`agent_id` is the agent the environment serves: one kept at Anthropic runs in an
+    Anthropic environment, never in a record that shares its name."""
+    if (
+        agent_id is not None
+        and not agent_id.startswith(DAIMON_ID_PREFIXES)
+        and anthropic_configured(client)
+    ):
+        records = None
     return await _resolve(
         kind="environment",
         client=client,
@@ -588,7 +596,7 @@ async def _resolve(
         return hit
 
     # 3. tag lookup
-    found = (await _lookup_tags(client, tenant_id, kind, cache, records)).get(daimon_tag)
+    found = (await _lookup_tags(client, tenant_id, kind, cache)).get(daimon_tag)
     if found is not None:
         cache[key] = found
         return found
@@ -602,7 +610,7 @@ async def _resolve(
     )
     await apply_callable()
 
-    retried = (await _lookup_tags(client, tenant_id, kind, cache, records)).get(daimon_tag)
+    retried = (await _lookup_tags(client, tenant_id, kind, cache)).get(daimon_tag)
     if retried is not None:
         cache[key] = retried
         return retried

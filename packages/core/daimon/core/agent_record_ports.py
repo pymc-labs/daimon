@@ -66,6 +66,16 @@ from mux.profiles.selfhosted import LOOP
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 DAIMON_ID_PREFIXES = ("sh_agent_", "sh_env_", "dm_agent_", "dm_env_")
+PLACE_FIX = "Switch it to another provider, or clear the Claude pin where it runs."
+
+
+def claude_cannot_run(agent_id: str, name: str | None, fix: str = PLACE_FIX) -> str | None:
+    """Why Claude can't run `agent_id`, when it is one of Daimon's own agents, else None."""
+    if not agent_id.startswith(DAIMON_ID_PREFIXES):
+        return None
+    return f"{name or 'This agent'} is one of Daimon's own agents, which Claude can't run. {fix}"
+
+
 _DAIMON_CURSOR = "dm:"
 _WALK = (ResourceWalk, RESOURCE_WALK_NAMESPACE, 1)
 # Records, not conversations: open in a self-hosted operation, refused only with no key.

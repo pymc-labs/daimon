@@ -53,6 +53,13 @@ def test_a_refusal_card_offers_the_way_back_only_to_an_admin() -> None:
         assert member.help == "Ask an admin.", f"{cause}: a member is sent to an admin"
 
 
+def test_a_record_on_claude_card_offers_no_way_back_to_claude() -> None:
+    """Claude is what can't run it, so the admin is told to move the agent instead."""
+    admin = backend_refusal(_denied("record_on_claude"), agent="Scout", admin=True)
+    assert admin.title == "Scout is one of Daimon's own agents, which Claude can't run."
+    assert (admin.help, admin.action) == ("Switch it to another provider.", None)
+
+
 async def test_the_way_back_answers_with_a_line_or_the_words_that_refuse(
     db_session: AsyncSession, db_session_factory: async_sessionmaker[AsyncSession]
 ) -> None:

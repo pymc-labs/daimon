@@ -304,6 +304,10 @@ _BACKEND_REFUSALS: dict[BackendRefusalCause, _Copy] = {
         "Ask {who} to make a copy of {agent_mid} on another provider, or ask whoever runs"
         " Daimon to add the Anthropic key.",
     ),
+    "record_on_claude": _Copy(
+        "{agent} is one of Daimon's own agents, which Claude can't run.",
+        "Ask {who} to switch {agent_mid} to another provider, or to clear any Claude pin here.",
+    ),
     # The provider no longer holds this thread's conversation or files (idle too long).
     "session_lost": _Copy(
         "This conversation can't be continued.",

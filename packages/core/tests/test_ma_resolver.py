@@ -1233,7 +1233,8 @@ def test_module_exports_public_api() -> None:
 
     agent_sig = inspect.signature(ma_resolver.resolve_agent)
     env_sig = inspect.signature(ma_resolver.resolve_environment)
-    assert list(agent_sig.parameters.keys()) == list(env_sig.parameters.keys()), (
+    # The environment resolver adds only the agent it serves.
+    assert [*agent_sig.parameters.keys(), "agent_id"] == list(env_sig.parameters.keys()), (
         "resolve_agent and resolve_environment must share the same parameter shape"
     )
 
